@@ -3,6 +3,10 @@ import * as ort from "onnxruntime-web";
 
 const MODEL_URL = "https://huggingface.co/edgetools/migan/resolve/main/migan_pipeline_v2.onnx";
 
+ort.env.wasm.wasmPaths = new URL("ort/", window.location.href).href;
+ort.env.wasm.numThreads = crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
+ort.env.wasm.proxy = false;
+
 type Engine = "webgpu" | "wasm";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
 
@@ -121,8 +125,6 @@ export default function App() {
     if (sessionRef.current) return sessionRef.current;
     setStatus("loading");
     setMessage("Downloading MI-GAN model (~28 MB) and initializing the browser runtime…");
-    ort.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2);
-    ort.env.wasm.proxy = true;
     const options: ort.InferenceSession.SessionOptions = {
       graphOptimizationLevel: "all",
       executionProviders: prefer === "webgpu" ? ["webgpu", "wasm"] : ["wasm"]
