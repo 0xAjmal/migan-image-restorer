@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 type Engine = "webgpu" | "wasm";
+type EnhanceModelKey = "span1x" | "span2x" | "span4x";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
 type Tool = "brush" | "eraser" | "box" | "lasso" | "crop";
 type MaxRes = "original" | "2048" | "1024";
@@ -30,6 +31,7 @@ export default function App() {
   const [tool, setTool] = useState<Tool>("brush");
   const [brush, setBrush] = useState(32);
   const [maxRes, setMaxRes] = useState<MaxRes>("original");
+  const [enhanceModel, setEnhanceModel] = useState<EnhanceModelKey>("span1x");
   const [engine, setEngine] = useState<Engine>(() => ("gpu" in navigator ? "webgpu" : "wasm"));
   const [status, setStatus] = useState<Status>("idle");
   const [message, setMessage] = useState("Open an image to begin.");
@@ -430,6 +432,61 @@ export default function App() {
     return workerRef.current;
   }
 
+  function attachWorkerHandlers(worker: Worker, sourceCanvas: HTMLCanvasElement, doneMsg: string) {
+    worker.onmessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (msg.type === "progress") {
+        const mbLoaded = (msg.loaded / 1048576).toFixed(1);
+        const label = msg.label || "model";
+        if (msg.total > 0) {
+          const pct = Math.min(100, Math.round((msg.loaded / msg.total) * 100));
+          const mbTotal = (msg.total / 1048576).toFixed(1);
+          setProgress(pct);
+          setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
+        } else {
+          setMessage(`Downloading ${label}… ${mbLoaded} MB`);
+        }
+      } else if (msg.type === "tileProgress") {
+        const pct = Math.min(100, Math.round((msg.current / msg.total) * 100));
+        setProgress(pct);
+        setStatus("running");
+        setMessage(msg.message);
+      } else if (msg.type === "status") {
+        setProgress(null);
+        setStatus("running");
+        setMessage(msg.message);
+      } else if (msg.type === "result") {
+        const outCanvas = document.createElement("canvas");
+        outCanvas.width = msg.width;
+        outCanvas.height = msg.height;
+        const outCtx = outCanvas.getContext("2d")!;
+        outCtx.putImageData(new ImageData(new Uint8ClampedArray(msg.rgba), msg.width, msg.height), 0, 0);
+        resultCanvasRef.current = outCanvas;
+        setBeforeUrl(sourceCanvas.toDataURL("image/png"));
+        setAfterUrl(outCanvas.toDataURL("image/png"));
+        setDimensions(`${msg.width.toLocaleString()} × ${msg.height.toLocaleString()}`);
+        setSplit(50);
+        setShowResult(true);
+        setStatus("ready");
+        setBusy(false);
+        setProgress(null);
+        setMessage(doneMsg);
+      } else if (msg.type === "error") {
+        setStatus("error");
+        setBusy(false);
+        setProgress(null);
+        setMessage(`Inference failed: ${msg.message}. Try WASM if WebGPU ran out of memory, or lower Max res.`);
+      }
+    };
+
+    worker.onerror = (err) => {
+      setStatus("error");
+      setBusy(false);
+      setProgress(null);
+      setMessage(`Worker error: ${err.message || "Failed to run inference worker."}`);
+    };
+  }
+
   function restore() {
     const image = imageCanvas.current;
     const mask = maskCanvas.current;
@@ -447,51 +504,11 @@ export default function App() {
     const ortPath = new URL("ort/", window.location.href).href;
     const worker = getWorker();
 
-    worker.onmessage = (event: MessageEvent) => {
-      const msg = event.data;
-      if (msg.type === "progress") {
-        const mbLoaded = (msg.loaded / 1048576).toFixed(1);
-        if (msg.total > 0) {
-          const pct = Math.min(100, Math.round((msg.loaded / msg.total) * 100));
-          const mbTotal = (msg.total / 1048576).toFixed(1);
-          setProgress(pct);
-          setMessage(`Downloading MI-GAN model… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
-        } else {
-          setMessage(`Downloading MI-GAN model… ${mbLoaded} MB`);
-        }
-      } else if (msg.type === "status") {
-        setProgress(null);
-        setStatus("running");
-        setMessage(msg.message);
-      } else if (msg.type === "result") {
-        const outCanvas = document.createElement("canvas");
-        outCanvas.width = msg.width;
-        outCanvas.height = msg.height;
-        const outCtx = outCanvas.getContext("2d")!;
-        outCtx.putImageData(new ImageData(new Uint8ClampedArray(msg.rgba), msg.width, msg.height), 0, 0);
-        resultCanvasRef.current = outCanvas;
-        setBeforeUrl(image.toDataURL("image/png"));
-        setAfterUrl(outCanvas.toDataURL("image/png"));
-        setSplit(50);
-        setShowResult(true);
-        setStatus("ready");
-        setBusy(false);
-        setProgress(null);
-        setMessage("Restoration complete. Drag the divider to compare, or use result as input for another pass.");
-      } else if (msg.type === "error") {
-        setStatus("error");
-        setBusy(false);
-        setProgress(null);
-        setMessage(`Inference failed: ${msg.message}. Try WASM if WebGPU ran out of memory, or lower Max res.`);
-      }
-    };
-
-    worker.onerror = (err) => {
-      setStatus("error");
-      setBusy(false);
-      setProgress(null);
-      setMessage(`Worker error: ${err.message || "Failed to run inference worker."}`);
-    };
+    attachWorkerHandlers(
+      worker,
+      image,
+      "Restoration complete. Drag the divider to compare, or use result as input for another pass."
+    );
 
     const imgBuf = imageData.data.buffer.slice(0);
     const maskBuf = maskData.data.buffer.slice(0);
@@ -501,11 +518,42 @@ export default function App() {
     );
   }
 
+  function enhance() {
+    const source = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+    if (!source || !fileName || busy) return;
+
+    setBusy(true);
+    setStatus("loading");
+    setProgress(null);
+    setMessage("Starting AI enhancer…");
+
+    const w = source.width;
+    const h = source.height;
+    const imageData = source.getContext("2d")!.getImageData(0, 0, w, h);
+    const ortPath = new URL("ort/", window.location.href).href;
+    const worker = getWorker();
+
+    attachWorkerHandlers(
+      worker,
+      source,
+      "AI enhancement complete. Drag the divider to compare, or export PNG."
+    );
+
+    const imgBuf = imageData.data.buffer.slice(0);
+    worker.postMessage(
+      { type: "enhance", ortPath, engine, modelKey: enhanceModel, width: w, height: h, imageRgba: imgBuf },
+      [imgBuf]
+    );
+  }
+
   function useResultAsInput() {
     const res = resultCanvasRef.current;
     const base = imageCanvas.current;
     const mask = maskCanvas.current;
-    if (!res || !base || !mask) return;
+    const overlay = overlayCanvas.current;
+    if (!res || !base || !mask || !overlay) return;
+    base.width = mask.width = overlay.width = res.width;
+    base.height = mask.height = overlay.height = res.height;
     base.getContext("2d")!.drawImage(res, 0, 0);
     const mctx = mask.getContext("2d")!;
     mctx.fillStyle = "white";
@@ -515,7 +563,10 @@ export default function App() {
     pushHistory();
     paintOverlay();
     setShowResult(false);
-    setMessage("Restored image loaded as new input. Paint another mask to continue editing.");
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setDimensions(`${res.width.toLocaleString()} × ${res.height.toLocaleString()}`);
+    setMessage("Result loaded as new input. Paint a mask or run another pass.");
   }
 
   function download() {
@@ -674,12 +725,20 @@ export default function App() {
           <div className="control-buttons">
             {showResult && (
               <>
-                <button className="subtle" onClick={() => setShowResult(false)}>Back to editor</button>
-                <button className="subtle" onClick={useResultAsInput}>Use result as input</button>
+                <button className="subtle" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
+                <button className="subtle" onClick={useResultAsInput} disabled={busy}>Use result as input</button>
               </>
             )}
+            <label className="engine-select">Enhance
+              <select value={enhanceModel} onChange={e => setEnhanceModel(e.target.value as EnhanceModelKey)} disabled={busy}>
+                <option value="span1x">1× Fine-Grain (SPAN)</option>
+                <option value="span2x">2× Upscale (SPAN)</option>
+                <option value="span4x">4× ClearReality (SPAN)</option>
+              </select>
+            </label>
+            <button className="subtle" onClick={enhance} disabled={!fileName || busy}>{busy ? "Working…" : "✨ Enhance"}</button>
             <button className="primary run-button" onClick={restore} disabled={!fileName || busy}>{busy ? "Restoring…" : "✦ Restore selection"}</button>
-            <button className="export-button" onClick={download} disabled={!resultCanvasRef.current}>↓ Export PNG</button>
+            <button className="export-button" onClick={download} disabled={!resultCanvasRef.current || busy}>↓ Export PNG</button>
           </div>
         </div>
 
