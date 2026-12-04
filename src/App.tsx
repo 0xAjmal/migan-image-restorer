@@ -23,7 +23,7 @@ export default function App() {
   const [brush, setBrush] = useState(32);
   const [status, setStatus] = useState<Status>("idle");
   const [message, setMessage] = useState("Open an image to begin.");
-  const [engine, setEngine] = useState<Engine>("wasm");
+  const [engine, setEngine] = useState<Engine>(() => ("gpu" in navigator ? "webgpu" : "wasm"));
   const [showResult, setShowResult] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -231,7 +231,7 @@ export default function App() {
           </div>
           <div className="tool-actions">
             <label className="engine-select">Engine
-              <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={busy}>
+              <select value={engine} onChange={e => { sessionRef.current?.release(); sessionRef.current = null; setEngine(e.target.value as Engine); }} disabled={busy}>
                 <option value="webgpu">WebGPU (preferred)</option>
                 <option value="wasm">WASM (compatibility)</option>
               </select>
