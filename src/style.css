@@ -2,7 +2,9 @@
 :root{font-family:'DM Sans',sans-serif;color:#e9edf5;background:#0c0f15;font-synthesis:none;text-rendering:optimizeLegibility}
 *{box-sizing:border-box}body{margin:0;min-width:320px;background:radial-gradient(ellipse at 50% -20%,#1b2637 0%,#0c0f15 48%)}
 button,select,input{font:inherit}.app-shell{max-width:1180px;margin:0 auto;padding:0 34px 36px}
-.topbar{height:76px;border-bottom:1px solid #252c38;display:flex;align-items:center;justify-content:space-between}
+.topbar{height:76px;border-bottom:1px solid #252c38;display:flex;align-items:center;justify-content:space-between}.topbar-right{display:flex;align-items:center;gap:10px}
+.shortcuts-bar{display:flex;flex-wrap:wrap;gap:16px;padding:10px 14px;margin-top:12px;border:1px solid #27313d;border-radius:10px;background:#111720;font-size:11px;color:#9aa8b9}.shortcuts-bar b{color:#70dfb9;font-family:'DM Mono',monospace;margin-right:6px}
+.check-pill{display:inline-flex;align-items:center;gap:6px;font:10px 'DM Mono';color:#9aa8b9;padding:6px 10px;border:1px solid #2c3847;border-radius:7px;background:#151d27;cursor:pointer}.check-pill input{accent-color:#70dfb9}
 .brand{display:flex;align-items:center;gap:11px}.brand-mark{width:34px;height:34px;border:1px solid #70e0bb;border-radius:10px;display:grid;place-items:center;color:#70e0bb;font-weight:800;font-family:Manrope;font-size:20px}
 .brand strong,.brand span{display:block}.brand strong{font:800 14px Manrope;letter-spacing:1.5px}.brand span{font:9px 'DM Mono';color:#778396;letter-spacing:1.5px;margin-top:2px}
 .local-pill{font:10px 'DM Mono';letter-spacing:1px;color:#9aa8b9;border:1px solid #293442;padding:8px 11px;border-radius:20px}.local-pill i,.status-dot{display:inline-block;width:7px;height:7px;background:#69d8ae;border-radius:50%;margin-right:8px;box-shadow:0 0 10px #69d8ae66}

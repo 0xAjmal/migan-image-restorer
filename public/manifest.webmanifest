@@ -1,0 +1,9 @@
+{
+  "name": "MI-GAN Image Restorer",
+  "short_name": "MI-GAN",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0c0f15",
+  "theme_color": "#10131a",
+  "description": "Local-first browser image inpainting and enhancement with MI-GAN and SPAN."
+}

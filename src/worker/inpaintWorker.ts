@@ -1,20 +1,34 @@
 import * as ort from "onnxruntime-web";
 
-const MODEL_CACHE_NAME = "migan-model-v1";
-const MIGAN_URL = "https://huggingface.co/edgetools/migan/resolve/main/migan_pipeline_v2.onnx";
+const MODEL_CACHE_NAME = "migan-model-v2";
+const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
 
-interface EnhanceModelSpec {
+interface ModelAsset {
+  localFile: string;
   url: string;
+  sha256: string;
+  label: string;
+}
+
+const MIGAN_MODEL: ModelAsset = {
+  localFile: "migan_pipeline_v2.onnx",
+  url: "https://huggingface.co/edgetools/migan/resolve/9d6739f43236827151267aa44b71b930de5edf19/migan_pipeline_v2.onnx",
+  sha256: "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+  label: "MI-GAN model (~28 MB)"
+};
+
+interface EnhanceModelSpec extends ModelAsset {
   scale: 2 | 4;
   tile: number;
   overlap: number;
   padMultiple: number;
-  label: string;
 }
 
 const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
   span2x: {
-    url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/2x-spanx2-ch48.onnx",
+    localFile: "2x-spanx2-ch48.onnx",
+    url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/2x-spanx2-ch48.onnx",
+    sha256: "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a",
     scale: 2,
     tile: 512,
     overlap: 16,
@@ -22,7 +36,9 @@ const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
     label: "2x Upscale SPAN (~1.6 MB)"
   },
   span4x: {
-    url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/4x-ClearRealityV1-fp32-opset17.onnx",
+    localFile: "4x-ClearRealityV1-fp32-opset17.onnx",
+    url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx",
+    sha256: "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce",
     scale: 4,
     tile: 320,
     overlap: 16,
@@ -36,6 +52,7 @@ type EnhanceModelKey = keyof typeof ENHANCE_MODELS;
 
 interface InpaintRequest {
   type: "run";
+  requestId: number;
   ortPath: string;
   engine: Engine;
   width: number;
@@ -46,6 +63,7 @@ interface InpaintRequest {
 
 interface EnhanceRequest {
   type: "enhance";
+  requestId: number;
   ortPath: string;
   engine: Engine;
   modelKey: EnhanceModelKey;
@@ -54,44 +72,50 @@ interface EnhanceRequest {
   imageRgba: ArrayBuffer;
 }
 
-type WorkerRequest = InpaintRequest | EnhanceRequest;
+interface DisposeRequest {
+  type: "dispose";
+  requestId: number;
+}
+
+type WorkerRequest = InpaintRequest | EnhanceRequest | DisposeRequest;
 
 let configured = false;
 let cachedSession: ort.InferenceSession | null = null;
 let cachedSessionKey: string | null = null;
-const modelBytesCache = new Map<string, Uint8Array>();
 
-async function fetchModelWithProgress(url: string, label: string): Promise<Uint8Array> {
-  const memHit = modelBytesCache.get(url);
-  if (memHit) return memHit;
+async function sha256Hex(bytes: Uint8Array): Promise<string | null> {
+  if (typeof crypto === "undefined" || !crypto.subtle) return null;
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+  return Array.from(new Uint8Array(digest))
+    .map(b => b.toString(16).padStart(2, "0"))
+    .join("");
+}
 
-  if (typeof caches !== "undefined") {
-    try {
-      const cache = await caches.open(MODEL_CACHE_NAME);
-      const hit = await cache.match(url);
-      if (hit) {
-        self.postMessage({ type: "status", message: `Loading cached ${label}…` });
-        const bytes = new Uint8Array(await hit.arrayBuffer());
-        modelBytesCache.set(url, bytes);
-        return bytes;
-      }
-    } catch {
-      // Cache API may be unavailable; fall through to network fetch.
-    }
+async function verifyIntegrity(bytes: Uint8Array, expectedSha256: string, label: string): Promise<boolean> {
+  const actual = await sha256Hex(bytes);
+  if (actual === null) return true; // SubtleCrypto unavailable in non-secure context
+  if (actual !== expectedSha256) {
+    throw new Error(`Integrity check failed for ${label} (SHA-256 mismatch)`);
   }
+  return true;
+}
 
-  self.postMessage({ type: "status", message: `Downloading ${label}…` });
+async function streamDownload(requestId: number, url: string, label: string): Promise<Uint8Array> {
   const res = await fetch(url);
   if (!res.ok) {
-    throw new Error(`Model download failed (HTTP ${res.status})`);
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const ctype = res.headers.get("content-type") || "";
+  if (ctype.includes("text/html")) {
+    throw new Error("Received HTML instead of ONNX binary");
   }
 
   const total = Number(res.headers.get("content-length")) || 0;
   const reader = res.body?.getReader();
   if (!reader) {
-    const buf = new Uint8Array(await res.arrayBuffer());
-    modelBytesCache.set(url, buf);
-    return buf;
+    return new Uint8Array(await res.arrayBuffer());
   }
 
   const chunks: Uint8Array[] = [];
@@ -101,21 +125,61 @@ async function fetchModelWithProgress(url: string, label: string): Promise<Uint8
     if (done) break;
     chunks.push(value);
     loaded += value.byteLength;
-    self.postMessage({ type: "progress", loaded, total, label });
+    self.postMessage({ type: "progress", requestId, loaded, total, label });
   }
-
   const merged = new Uint8Array(loaded);
   let offset = 0;
   for (const chunk of chunks) {
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  return merged;
+}
+
+async function fetchModelWithProgress(requestId: number, ortPath: string, asset: ModelAsset): Promise<Uint8Array> {
+  if (typeof caches !== "undefined") {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys.filter(k => k.startsWith("migan-model-") && k !== MODEL_CACHE_NAME).map(k => caches.delete(k))
+      );
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const hit = await cache.match(asset.url);
+      if (hit) {
+        self.postMessage({ type: "status", requestId, message: `Verifying cached ${asset.label}…` });
+        const bytes = new Uint8Array(await hit.arrayBuffer());
+        try {
+          await verifyIntegrity(bytes, asset.sha256, asset.label);
+          return bytes;
+        } catch {
+          await cache.delete(asset.url);
+        }
+      }
+    } catch {
+      // Cache API may be unavailable; fall through to network fetch.
+    }
+  }
+
+  // Prefer same-origin hosted models (e.g. GitHub Pages ./models/) before falling back to Hugging Face.
+  const sameOriginUrl = new URL(`../models/${asset.localFile}`, ortPath).href;
+  let merged: Uint8Array | null = null;
+
+  self.postMessage({ type: "status", requestId, message: `Downloading ${asset.label}…` });
+  try {
+    const candidate = await streamDownload(requestId, sameOriginUrl, asset.label);
+    await verifyIntegrity(candidate, asset.sha256, asset.label);
+    merged = candidate;
+  } catch {
+    merged = await streamDownload(requestId, asset.url, asset.label);
+    self.postMessage({ type: "status", requestId, message: `Verifying ${asset.label} SHA-256…` });
+    await verifyIntegrity(merged, asset.sha256, asset.label);
+  }
 
   if (typeof caches !== "undefined") {
     try {
       const cache = await caches.open(MODEL_CACHE_NAME);
       await cache.put(
-        url,
+        asset.url,
         new Response(merged, { headers: { "Content-Type": "application/octet-stream" } })
       );
     } catch {
@@ -123,11 +187,35 @@ async function fetchModelWithProgress(url: string, label: string): Promise<Uint8
     }
   }
 
-  modelBytesCache.set(url, merged);
   return merged;
 }
 
-async function getSession(ortPath: string, engine: Engine, url: string, label: string): Promise<ort.InferenceSession> {
+async function releaseSession() {
+  if (cachedSession) {
+    await cachedSession.release();
+    cachedSession = null;
+    cachedSessionKey = null;
+  }
+}
+
+async function resolveEffectiveEngine(preferred: Engine): Promise<Engine> {
+  if (preferred === "wasm") return "wasm";
+  const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
+  if (!gpu) return "wasm";
+  try {
+    const adapter = await gpu.requestAdapter();
+    return adapter ? "webgpu" : "wasm";
+  } catch {
+    return "wasm";
+  }
+}
+
+async function getSession(
+  requestId: number,
+  ortPath: string,
+  preferredEngine: Engine,
+  asset: ModelAsset
+): Promise<{ session: ort.InferenceSession; effectiveEngine: Engine }> {
   if (!configured) {
     ort.env.wasm.wasmPaths = ortPath;
     ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
@@ -135,31 +223,42 @@ async function getSession(ortPath: string, engine: Engine, url: string, label: s
     configured = true;
   }
 
-  const key = `${engine}:${url}`;
+  const effectiveEngine = await resolveEffectiveEngine(preferredEngine);
+  const key = `${effectiveEngine}:${asset.url}`;
   if (cachedSession && cachedSessionKey === key) {
-    return cachedSession;
+    return { session: cachedSession, effectiveEngine };
   }
-  if (cachedSession) {
-    await cachedSession.release();
-    cachedSession = null;
-    cachedSessionKey = null;
+  await releaseSession();
+
+  const modelBytes = await fetchModelWithProgress(requestId, ortPath, asset);
+  self.postMessage({ type: "status", requestId, message: `Initializing ${effectiveEngine.toUpperCase()} runtime…` });
+
+  try {
+    const session = await ort.InferenceSession.create(modelBytes, {
+      graphOptimizationLevel: "all",
+      executionProviders: effectiveEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"]
+    });
+    cachedSession = session;
+    cachedSessionKey = key;
+    return { session, effectiveEngine };
+  } catch (err) {
+    if (effectiveEngine === "webgpu") {
+      self.postMessage({ type: "status", requestId, message: "WebGPU initialization failed; falling back to WASM…" });
+      const fallback = await ort.InferenceSession.create(modelBytes, {
+        graphOptimizationLevel: "all",
+        executionProviders: ["wasm"]
+      });
+      cachedSession = fallback;
+      cachedSessionKey = `wasm:${asset.url}`;
+      return { session: fallback, effectiveEngine: "wasm" };
+    }
+    throw err;
   }
-
-  const modelBytes = await fetchModelWithProgress(url, label);
-  self.postMessage({ type: "status", message: `Initializing ${engine.toUpperCase()} runtime…` });
-
-  const session = await ort.InferenceSession.create(modelBytes, {
-    graphOptimizationLevel: "all",
-    executionProviders: engine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"]
-  });
-  cachedSession = session;
-  cachedSessionKey = key;
-  return session;
 }
 
 async function handleInpaint(msg: InpaintRequest) {
-  const session = await getSession(msg.ortPath, msg.engine, MIGAN_URL, "MI-GAN model (~28 MB)");
-  const { width: w, height: h } = msg;
+  const { session, effectiveEngine } = await getSession(msg.requestId, msg.ortPath, msg.engine, MIGAN_MODEL);
+  const { width: w, height: h, requestId } = msg;
   const pixels = w * h;
   const imageData = new Uint8ClampedArray(msg.imageRgba);
   const maskData = new Uint8ClampedArray(msg.maskRgba);
@@ -175,33 +274,40 @@ async function handleInpaint(msg: InpaintRequest) {
 
   self.postMessage({
     type: "status",
-    message: `Running MI-GAN (${msg.engine.toUpperCase()}) on ${w.toLocaleString()} × ${h.toLocaleString()} ROI…`
+    requestId,
+    message: `Running MI-GAN (${effectiveEngine.toUpperCase()}) on ${w.toLocaleString()} × ${h.toLocaleString()} ROI…`
   });
 
-  const output = await session.run({
-    image: new ort.Tensor("uint8", rgb, [1, 3, h, w]),
-    mask: new ort.Tensor("uint8", mask, [1, 1, h, w])
-  });
+  const imgTensor = new ort.Tensor("uint8", rgb, [1, 3, h, w]);
+  const maskTensor = new ort.Tensor("uint8", mask, [1, 1, h, w]);
+  let outTensor: ort.Tensor | undefined;
 
-  const outputName = session.outputNames.includes("result") ? "result" : session.outputNames[0];
-  const tensor = output[outputName];
-  if (!tensor || tensor.dims.length !== 4 || tensor.dims[1] !== 3 || tensor.dims[2] !== h || tensor.dims[3] !== w) {
-    throw new Error(`Unexpected MI-GAN output shape: [${tensor?.dims?.join(", ") ?? "none"}]`);
+  try {
+    const output = await session.run({ image: imgTensor, mask: maskTensor });
+    const outputName = session.outputNames.includes("result") ? "result" : session.outputNames[0];
+    outTensor = output[outputName];
+    if (!outTensor || outTensor.dims.length !== 4 || outTensor.dims[1] !== 3 || outTensor.dims[2] !== h || outTensor.dims[3] !== w) {
+      throw new Error(`Unexpected MI-GAN output shape: [${outTensor?.dims?.join(", ") ?? "none"}]`);
+    }
+
+    const data = outTensor.data as Uint8Array;
+    const outRgba = new Uint8ClampedArray(4 * pixels);
+    for (let p = 0; p < pixels; p++) {
+      outRgba[p * 4] = data[p];
+      outRgba[p * 4 + 1] = data[pixels + p];
+      outRgba[p * 4 + 2] = data[2 * pixels + p];
+      outRgba[p * 4 + 3] = imageData[p * 4 + 3];
+    }
+
+    self.postMessage(
+      { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h },
+      { transfer: [outRgba.buffer] }
+    );
+  } finally {
+    imgTensor.dispose();
+    maskTensor.dispose();
+    outTensor?.dispose();
   }
-
-  const data = tensor.data as Uint8Array;
-  const outRgba = new Uint8ClampedArray(4 * pixels);
-  for (let p = 0; p < pixels; p++) {
-    outRgba[p * 4] = data[p];
-    outRgba[p * 4 + 1] = data[pixels + p];
-    outRgba[p * 4 + 2] = data[2 * pixels + p];
-    outRgba[p * 4 + 3] = 255;
-  }
-
-  self.postMessage(
-    { type: "result", rgba: outRgba.buffer, width: w, height: h },
-    { transfer: [outRgba.buffer] }
-  );
 }
 
 function padToMultiple(val: number, multiple: number): number {
@@ -215,17 +321,23 @@ async function handleEnhance(msg: EnhanceRequest) {
     throw new Error(`Unknown enhance model key: ${String(msg.modelKey)}`);
   }
 
-  const session = await getSession(msg.ortPath, msg.engine, spec.url, spec.label);
+  const { width: w, height: h, requestId } = msg;
+  const { scale, tile, overlap, padMultiple } = spec;
+  const outW = w * scale;
+  const outH = h * scale;
+  const outPixels = outW * outH;
+  if (outPixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Upscaled output (${outW.toLocaleString()} × ${outH.toLocaleString()} = ${(outPixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard. Crop the image first or use 2×.`
+    );
+  }
+
+  const { session, effectiveEngine } = await getSession(requestId, msg.ortPath, msg.engine, spec);
   if (session.inputNames.length < 1 || session.outputNames.length < 1) {
     throw new Error(`Invalid ONNX model I/O contract for ${spec.label}`);
   }
   const inputName = session.inputNames[0];
   const outputName = session.outputNames[0];
-
-  const { width: w, height: h } = msg;
-  const { scale, tile, overlap, padMultiple } = spec;
-  const outW = w * scale;
-  const outH = h * scale;
 
   const srcRgba = new Uint8ClampedArray(msg.imageRgba);
   let outRgba: Uint8ClampedArray | null = null;
@@ -269,56 +381,63 @@ async function handleEnhance(msg: EnhanceRequest) {
 
       self.postMessage({
         type: "tileProgress",
+        requestId,
         current: tileIdx,
         total: totalTiles,
-        message: `Enhancing (${spec.scale}× SPAN · ${msg.engine.toUpperCase()}) tile ${tileIdx} / ${totalTiles}…`
+        message: `Enhancing (${spec.scale}× SPAN · ${effectiveEngine.toUpperCase()}) tile ${tileIdx} / ${totalTiles}…`
       });
 
-      const outMap = await session.run({
-        [inputName]: new ort.Tensor("float32", tileRgb, [1, 3, th, tw])
-      });
-      const outTensor = outMap[outputName];
-      const expectedH = th * scale;
-      const expectedW = tw * scale;
-      if (
-        !outTensor ||
-        outTensor.type !== "float32" ||
-        outTensor.dims.length !== 4 ||
-        outTensor.dims[1] !== 3 ||
-        outTensor.dims[2] !== expectedH ||
-        outTensor.dims[3] !== expectedW
-      ) {
-        throw new Error(
-          `Model output contract mismatch for ${spec.label}: expected float32 [1, 3, ${expectedH}, ${expectedW}], got ${outTensor?.type ?? "none"} [${outTensor?.dims?.join(", ") ?? "none"}]`
-        );
-      }
+      const inTensor = new ort.Tensor("float32", tileRgb, [1, 3, th, tw]);
+      let outTensor: ort.Tensor | undefined;
 
-      if (!outRgba) {
-        outRgba = new Uint8ClampedArray(4 * outW * outH);
-      }
-
-      const outData = outTensor.data as Float32Array;
-      const outTPixels = expectedW * expectedH;
-      const validX0 = (xStart - padLeft) * scale;
-      const validY0 = (yStart - padTop) * scale;
-      const validW = (xEnd - xStart) * scale;
-      const validH = (yEnd - yStart) * scale;
-      const dstX0 = xStart * scale;
-      const dstY0 = yStart * scale;
-
-      for (let py = 0; py < validH; py++) {
-        const sy = validY0 + py;
-        const dy = dstY0 + py;
-        for (let px = 0; px < validW; px++) {
-          const sx = validX0 + px;
-          const dx = dstX0 + px;
-          const sIdx = sy * expectedW + sx;
-          const dIdx = (dy * outW + dx) * 4;
-          outRgba[dIdx] = Math.max(0, Math.min(255, Math.round(outData[sIdx] * 255)));
-          outRgba[dIdx + 1] = Math.max(0, Math.min(255, Math.round(outData[outTPixels + sIdx] * 255)));
-          outRgba[dIdx + 2] = Math.max(0, Math.min(255, Math.round(outData[2 * outTPixels + sIdx] * 255)));
-          outRgba[dIdx + 3] = 255;
+      try {
+        const outMap = await session.run({ [inputName]: inTensor });
+        outTensor = outMap[outputName];
+        const expectedH = th * scale;
+        const expectedW = tw * scale;
+        if (
+          !outTensor ||
+          outTensor.type !== "float32" ||
+          outTensor.dims.length !== 4 ||
+          outTensor.dims[1] !== 3 ||
+          outTensor.dims[2] !== expectedH ||
+          outTensor.dims[3] !== expectedW
+        ) {
+          throw new Error(
+            `Model output contract mismatch for ${spec.label}: expected float32 [1, 3, ${expectedH}, ${expectedW}], got ${outTensor?.type ?? "none"} [${outTensor?.dims?.join(", ") ?? "none"}]`
+          );
         }
+
+        if (!outRgba) {
+          outRgba = new Uint8ClampedArray(4 * outPixels);
+        }
+
+        const outData = outTensor.data as Float32Array;
+        const outTPixels = expectedW * expectedH;
+        const validX0 = (xStart - padLeft) * scale;
+        const validY0 = (yStart - padTop) * scale;
+        const validW = (xEnd - xStart) * scale;
+        const validH = (yEnd - yStart) * scale;
+        const dstX0 = xStart * scale;
+        const dstY0 = yStart * scale;
+
+        for (let py = 0; py < validH; py++) {
+          const sy = validY0 + py;
+          const dy = dstY0 + py;
+          for (let px = 0; px < validW; px++) {
+            const sx = validX0 + px;
+            const dx = dstX0 + px;
+            const sIdx = sy * expectedW + sx;
+            const dIdx = (dy * outW + dx) * 4;
+            outRgba[dIdx] = Math.max(0, Math.min(255, Math.round(outData[sIdx] * 255)));
+            outRgba[dIdx + 1] = Math.max(0, Math.min(255, Math.round(outData[outTPixels + sIdx] * 255)));
+            outRgba[dIdx + 2] = Math.max(0, Math.min(255, Math.round(outData[2 * outTPixels + sIdx] * 255)));
+            outRgba[dIdx + 3] = 255;
+          }
+        }
+      } finally {
+        inTensor.dispose();
+        outTensor?.dispose();
       }
     }
   }
@@ -328,7 +447,7 @@ async function handleEnhance(msg: EnhanceRequest) {
   }
 
   self.postMessage(
-    { type: "result", rgba: outRgba.buffer, width: outW, height: outH },
+    { type: "result", requestId, rgba: outRgba.buffer, width: outW, height: outH },
     { transfer: [outRgba.buffer] }
   );
 }
@@ -336,13 +455,16 @@ async function handleEnhance(msg: EnhanceRequest) {
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   try {
-    if (msg.type === "run") {
+    if (msg.type === "dispose") {
+      await releaseSession();
+      self.postMessage({ type: "disposed", requestId: msg.requestId });
+    } else if (msg.type === "run") {
       await handleInpaint(msg);
     } else if (msg.type === "enhance") {
       await handleEnhance(msg);
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    self.postMessage({ type: "error", message: detail });
+    self.postMessage({ type: "error", requestId: msg.requestId, message: detail });
   }
 };

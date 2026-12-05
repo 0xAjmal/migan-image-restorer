@@ -1,0 +1,42 @@
+import { describe, expect, it } from "vitest";
+import { applySharpenAndGrain, compositeMaskedRegion } from "./compositing";
+
+describe("compositeMaskedRegion", () => {
+  it("preserves untouched pixels and original alpha exactly", () => {
+    const orig = new Uint8ClampedArray([10, 20, 30, 128, 40, 50, 60, 200]);
+    const repaired = new Uint8ClampedArray([200, 210, 220, 255, 100, 110, 120, 255]);
+    const mask = new Uint8ClampedArray([255, 255, 255, 255, 0, 0, 0, 255]); // px0 preserve, px1 repair
+
+    const out = compositeMaskedRegion(orig, repaired, mask);
+    expect(Array.from(out.slice(0, 4))).toEqual([10, 20, 30, 128]);
+    expect(Array.from(out.slice(4, 8))).toEqual([100, 110, 120, 200]);
+  });
+
+  it("blends feathered boundary pixels proportionally", () => {
+    const orig = new Uint8ClampedArray([0, 0, 0, 255]);
+    const repaired = new Uint8ClampedArray([255, 255, 255, 255]);
+    const mask = new Uint8ClampedArray([128, 128, 128, 255]);
+
+    const out = compositeMaskedRegion(orig, repaired, mask);
+    expect(out[0]).toBeGreaterThan(120);
+    expect(out[0]).toBeLessThan(135);
+    expect(out[3]).toBe(255);
+  });
+});
+
+describe("applySharpenAndGrain", () => {
+  it("only modifies masked pixels when maskRgba is provided", () => {
+    const src = new Uint8ClampedArray([
+      100, 100, 100, 255,
+      100, 100, 100, 180
+    ]);
+    const mask = new Uint8ClampedArray([
+      255, 255, 255, 255, // preserved
+      0, 0, 0, 255 // enhanced
+    ]);
+
+    const out = applySharpenAndGrain(src, 2, 1, 50, 50, mask);
+    expect(Array.from(out.slice(0, 4))).toEqual([100, 100, 100, 255]);
+    expect(out[7]).toBe(180); // alpha preserved
+  });
+});
