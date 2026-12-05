@@ -1,15 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ExportModal } from "./components/ExportModal";
 import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
+import {
+  applyCanvasAdjustments,
+  applyFrameToCanvas,
+  DEFAULT_ADJUSTMENTS,
+  drawTextOnCanvas,
+  expandCanvasForOutpaint,
+  flipCanvas,
+  resizeCanvas,
+  rotateCanvas,
+  type AdjustmentValues,
+  type ExpandBgMode,
+  type ResizeMode
+} from "./utils/imageOps";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 
+type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
 type Engine = "webgpu" | "wasm";
-type EnhanceMode = "sharpen" | "span2x" | "span4x";
+type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
 type Tool = "brush" | "eraser" | "box" | "lasso" | "crop";
 type ProcRes = "2048" | "1024" | "4096";
-type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
-type ExportScale = "1" | "0.5" | "0.25";
+type CompareLayout = "slider" | "side";
 
 const MAX_COMMANDS = 100;
 const MAX_SOURCE_PIXELS = 64_000_000;
@@ -166,6 +180,9 @@ export default function App() {
   const commandIdxRef = useRef<number>(0);
   const activeStrokeRef = useRef<Point[]>([]);
 
+  const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
+  const [showExport, setShowExport] = useState(false);
+
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
   const [canUndoEdit, setCanUndoEdit] = useState(false);
@@ -174,6 +191,7 @@ export default function App() {
 
   const [fileName, setFileName] = useState("");
   const [dimensions, setDimensions] = useState("");
+  const [imgInfo, setImgInfo] = useState("");
   const [tool, setTool] = useState<Tool>("brush");
   const [brush, setBrush] = useState(32);
   const [hardness, setHardness] = useState(90);
@@ -182,16 +200,40 @@ export default function App() {
   const [showMask, setShowMask] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
 
+  // Edit workspace states
+  const [resizeW, setResizeW] = useState(0);
+  const [resizeH, setResizeH] = useState(0);
+  const [resizeLock, setResizeLock] = useState(true);
+  const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
+  const [straightenDeg, setStraightenDeg] = useState(0);
+  const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
+  const [adjMaskOnly, setAdjMaskOnly] = useState(false);
+  const [textInput, setTextInput] = useState("");
+  const [textSize, setTextSize] = useState(48);
+  const [textColor, setTextColor] = useState("#ffffff");
+  const [textStroke, setTextStroke] = useState("#000000");
+  const [textX, setTextX] = useState(50);
+  const [textY, setTextY] = useState(85);
+  const [framePad, setFramePad] = useState(24);
+  const [frameRadius, setFrameRadius] = useState(0);
+  const [frameColor, setFrameColor] = useState("#10131a");
+
+  // Expand / Outpaint workspace states
+  const [expandLeft, setExpandLeft] = useState(128);
+  const [expandRight, setExpandRight] = useState(128);
+  const [expandTop, setExpandTop] = useState(0);
+  const [expandBottom, setExpandBottom] = useState(0);
+  const [anchorX, setAnchorX] = useState<0 | 1 | 2>(1);
+  const [anchorY, setAnchorY] = useState<0 | 1 | 2>(1);
+  const [expandBg, setExpandBg] = useState<ExpandBgMode>("edge");
+  const [expandSolid, setExpandSolid] = useState("#000000");
+
+  // Inference & Enhance states
   const [procRes, setProcRes] = useState<ProcRes>("2048");
   const [enhanceMode, setEnhanceMode] = useState<EnhanceMode>("sharpen");
   const [enhanceMaskOnly, setEnhanceMaskOnly] = useState(false);
   const [detailAmount, setDetailAmount] = useState(45);
   const [grainAmount, setGrainAmount] = useState(14);
-  const [exportFormat, setExportFormat] = useState<ExportFormat>("image/png");
-  const [exportQuality, setExportQuality] = useState(92);
-  const [exportScale, setExportScale] = useState<ExportScale>("1");
-  const [estExportSize, setEstExportSize] = useState<string>("");
-
   const [engine, setEngine] = useState<Engine>(() => ("gpu" in navigator ? "webgpu" : "wasm"));
   const [status, setStatus] = useState<Status>("idle");
   const [message, setMessage] = useState("Open an image to begin.");
@@ -199,6 +241,7 @@ export default function App() {
   const [progress, setProgress] = useState<number | null>(null);
 
   const [showResult, setShowResult] = useState(false);
+  const [compareLayout, setCompareLayout] = useState<CompareLayout>("slider");
   const [beforeUrl, setBeforeUrl] = useState("");
   const [afterUrl, setAfterUrl] = useState("");
   const [split, setSplit] = useState(50);
@@ -342,7 +385,7 @@ export default function App() {
   }, [busy, replayMask, syncHistoryFlags]);
 
   const loadWorkingCanvas = useCallback(
-    (source: HTMLCanvasElement, crop?: Rect) => {
+    (source: HTMLCanvasElement, crop?: Rect, customMask?: HTMLCanvasElement) => {
       const base = imageCanvas.current;
       const mask = maskCanvas.current;
       const overlay = overlayCanvas.current;
@@ -353,11 +396,16 @@ export default function App() {
       base.getContext("2d")!.drawImage(source, 0, 0);
 
       const mctx = mask.getContext("2d")!;
-      mctx.fillStyle = "white";
-      mctx.fillRect(0, 0, source.width, source.height);
+      if (customMask && customMask.width === source.width && customMask.height === source.height) {
+        mctx.drawImage(customMask, 0, 0);
+        recomputeBoundsFromMask();
+      } else {
+        mctx.fillStyle = "white";
+        mctx.fillRect(0, 0, source.width, source.height);
+        maskBoundsRef.current = null;
+      }
 
       checkpointMaskRef.current = null;
-      maskBoundsRef.current = null;
       commandsRef.current = [];
       commandIdxRef.current = 0;
       paintOverlay(null);
@@ -366,17 +414,19 @@ export default function App() {
       setZoom(1);
       setPan({ x: 0, y: 0 });
       setHasCrop(Boolean(crop));
+      setResizeW(source.width);
+      setResizeH(source.height);
       setDimensions(`${source.width.toLocaleString()} × ${source.height.toLocaleString()}`);
       if (docRef.current) {
         docRef.current.working = { width: source.width, height: source.height, crop };
       }
       syncHistoryFlags();
     },
-    [paintOverlay, syncHistoryFlags]
+    [paintOverlay, recomputeBoundsFromMask, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
-    (source: HTMLCanvasElement, op?: EditOperation, crop?: Rect) => {
+    (source: HTMLCanvasElement, op?: EditOperation, crop?: Rect, customMask?: HTMLCanvasElement) => {
       const snap = document.createElement("canvas");
       snap.width = source.width;
       snap.height = source.height;
@@ -390,7 +440,7 @@ export default function App() {
       if (docRef.current && op) {
         docRef.current.operations = next.map(s => s.op).filter((x): x is EditOperation => Boolean(x));
       }
-      loadWorkingCanvas(snap, crop);
+      loadWorkingCanvas(snap, crop, customMask);
     },
     [loadWorkingCanvas]
   );
@@ -420,7 +470,9 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === "Space" && !e.repeat && document.activeElement?.tagName !== "INPUT") {
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.code === "Space" && !e.repeat) {
         e.preventDefault();
         setSpaceDown(true);
       }
@@ -430,7 +482,7 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
         e.preventDefault();
         redo();
-      } else if (e.key === "?" && document.activeElement?.tagName !== "INPUT") {
+      } else if (e.key === "?") {
         setShowShortcuts(s => !s);
       }
     };
@@ -448,7 +500,6 @@ export default function App() {
     };
   }, [undo, redo]);
 
-  // Zoom toward cursor position
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
@@ -472,28 +523,6 @@ export default function App() {
     stage.addEventListener("wheel", onWheel, { passive: false });
     return () => stage.removeEventListener("wheel", onWheel);
   }, [fileName]);
-
-  // Estimate export file size whenever result or export settings change
-  useEffect(() => {
-    const canvas = resultCanvasRef.current;
-    if (!canvas) {
-      setEstExportSize("");
-      return;
-    }
-    const s = Number(exportScale);
-    const outW = Math.max(1, Math.round(canvas.width * s));
-    const outH = Math.max(1, Math.round(canvas.height * s));
-    const tmp = document.createElement("canvas");
-    tmp.width = outW;
-    tmp.height = outH;
-    tmp.getContext("2d")!.drawImage(canvas, 0, 0, outW, outH);
-    const q = exportFormat === "image/png" ? undefined : exportQuality / 100;
-    tmp.toBlob(blob => {
-      if (!blob) return;
-      const kb = blob.size / 1024;
-      setEstExportSize(kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${Math.round(kb)} KB`);
-    }, exportFormat, q);
-  }, [showResult, afterUrl, exportFormat, exportQuality, exportScale]);
 
   function openImage(file?: File) {
     if (!file) return;
@@ -536,11 +565,15 @@ export default function App() {
         mask: { commands: [] }
       };
 
+      const sizeStr = file.size >= 1048576 ? `${(file.size / 1048576).toFixed(2)} MB` : `${Math.round(file.size / 1024)} KB`;
+      setImgInfo(`${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`);
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setStraightenDeg(0);
       docStatesRef.current = [];
       docStateIdxRef.current = -1;
       pushDocumentState(docCanvas);
       setFileName(file.name);
-      setMessage("Paint over the area you want to repair. Scroll to zoom, Space + drag to pan.");
+      setMessage("Image loaded. Use Restore, Edit, Outpaint, or Enhance tabs above.");
     };
     img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode this image."); };
     img.src = url;
@@ -575,9 +608,11 @@ export default function App() {
     ctx.restore();
   }
 
+  const canPaint = workspace === "restore" || workspace === "expand";
+
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (!maskCanvas.current || busy) return;
-    if (spaceDown || e.button === 1) {
+    if (spaceDown || e.button === 1 || !canPaint) {
       panningRef.current = true;
       panStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -744,7 +779,7 @@ export default function App() {
     cropped.getContext("2d")!.drawImage(base, cropRect.x, cropRect.y, cropRect.w, cropRect.h, 0, 0, cropRect.w, cropRect.h);
     pushDocumentState(cropped, { id: String(Date.now()), kind: "crop", label: `Crop (${cropRect.w}×${cropRect.h})`, crop: cropRect }, cropRect);
     setTool("brush");
-    setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px (reversible via Undo edit).`);
+    setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
   }
 
   function resetCrop() {
@@ -815,14 +850,93 @@ export default function App() {
     img.onload = () => {
       URL.revokeObjectURL(url);
       const mask = maskCanvas.current!;
-      const mctx = mask.getContext("2d")!;
-      mctx.drawImage(img, 0, 0, mask.width, mask.height);
+      mask.getContext("2d")!.drawImage(img, 0, 0, mask.width, mask.height);
       recomputeBoundsFromMask();
       paintOverlay(null);
       setMessage("Loaded mask image.");
     };
     img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode mask file."); };
     img.src = url;
+  }
+
+  // Edit workspace operations
+  function applyResize() {
+    const base = imageCanvas.current;
+    if (!base || resizeW < 1 || resizeH < 1) return;
+    const resized = resizeCanvas(base, resizeW, resizeH, resizeMode);
+    pushDocumentState(resized, { id: String(Date.now()), kind: "enhance", label: `Resize (${resized.width}×${resized.height})`, scale: 1 });
+    setMessage(`Resized working image to ${resized.width} × ${resized.height} px.`);
+  }
+
+  function applyRotate(deg: number) {
+    const base = imageCanvas.current;
+    if (!base) return;
+    const rotated = rotateCanvas(base, deg);
+    pushDocumentState(rotated, { id: String(Date.now()), kind: "crop", label: `Rotate ${deg}°`, crop: { x: 0, y: 0, w: rotated.width, h: rotated.height } });
+    setStraightenDeg(0);
+    setMessage(`Rotated image by ${deg}°.`);
+  }
+
+  function applyFlip(h: boolean, v: boolean) {
+    const base = imageCanvas.current;
+    if (!base) return;
+    const flipped = flipCanvas(base, h, v);
+    pushDocumentState(flipped, { id: String(Date.now()), kind: "crop", label: h ? "Flip horizontal" : "Flip vertical", crop: { x: 0, y: 0, w: flipped.width, h: flipped.height } });
+    setMessage(`Flipped image ${h ? "horizontally" : "vertically"}.`);
+  }
+
+  function applyAdjustments() {
+    const base = imageCanvas.current;
+    if (!base) return;
+    const out = applyCanvasAdjustments(base, adj, adjMaskOnly ? maskCanvas.current : null);
+    pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
+    setAdj(DEFAULT_ADJUSTMENTS);
+    setMessage("Adjustments applied to working image.");
+  }
+
+  function applyText() {
+    const base = imageCanvas.current;
+    if (!base || !textInput.trim()) return;
+    const out = drawTextOnCanvas(base, {
+      text: textInput,
+      xPct: textX,
+      yPct: textY,
+      fontSize: textSize,
+      color: textColor,
+      strokeColor: textStroke,
+      align: "center"
+    });
+    pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: `Text "${textInput.slice(0, 12)}"`, scale: 1 });
+    setTextInput("");
+    setMessage("Text added to working image.");
+  }
+
+  function applyFrame() {
+    const base = imageCanvas.current;
+    if (!base) return;
+    const out = applyFrameToCanvas(base, framePad, frameRadius, frameColor);
+    pushDocumentState(out, { id: String(Date.now()), kind: "crop", label: `Frame (+${framePad}px)`, crop: { x: 0, y: 0, w: out.width, h: out.height } });
+    setMessage(`Frame applied (${out.width} × ${out.height} px).`);
+  }
+
+  // Expand / Outpaint workspace
+  function applyExpandCanvas() {
+    const base = imageCanvas.current;
+    if (!base) return;
+    const targetW = base.width + expandLeft + expandRight;
+    const targetH = base.height + expandTop + expandBottom;
+    if (targetW === base.width && targetH === base.height) {
+      setMessage("Increase at least one border expansion value (> 0 px) first.");
+      return;
+    }
+    if (targetW * targetH > MAX_SOURCE_PIXELS) {
+      setStatus("error");
+      setMessage(`Expanded canvas (${targetW} × ${targetH}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`);
+      return;
+    }
+    const { canvas, mask } = expandCanvasForOutpaint(base, targetW, targetH, anchorX, anchorY, expandBg, expandSolid);
+    pushDocumentState(canvas, { id: String(Date.now()), kind: "crop", label: `Expand (${targetW}×${targetH})`, crop: { x: 0, y: 0, w: targetW, h: targetH } }, undefined, mask);
+    setMessage(`Canvas expanded to ${targetW} × ${targetH} px and border auto-masked. Click Fill Expanded Border to run MI-GAN.`);
   }
 
   function getWorker(): Worker {
@@ -979,7 +1093,7 @@ export default function App() {
       }
 
       if (docIdRef.current !== activeDocId) return;
-      await showComparison(image, outCanvas, `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Drag the divider to compare.`);
+      await showComparison(image, outCanvas, `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`);
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
@@ -995,7 +1109,7 @@ export default function App() {
     const source = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
     if (!source || !fileName || busy) return;
 
-    if (enhanceMode === "sharpen") {
+    if (enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") {
       const w = source.width;
       const h = source.height;
       const src = source.getContext("2d")!.getImageData(0, 0, w, h);
@@ -1003,12 +1117,17 @@ export default function App() {
       if (enhanceMaskOnly && maskCanvas.current && maskCanvas.current.width === w && maskCanvas.current.height === h) {
         maskData = maskCanvas.current.getContext("2d")!.getImageData(0, 0, w, h).data;
       }
-      const outData = applySharpenAndGrain(src.data, w, h, detailAmount, grainAmount, maskData);
+      const grain = enhanceMode === "sharpen_grain" ? grainAmount : 0;
+      const outData = applySharpenAndGrain(src.data, w, h, detailAmount, grain, maskData);
       const outCanvas = document.createElement("canvas");
       outCanvas.width = w;
       outCanvas.height = h;
       outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(outData), w, h), 0, 0);
-      await showComparison(source, outCanvas, "Sharpen + Grain applied (CPU filter). Drag the divider to compare.");
+      await showComparison(
+        source,
+        outCanvas,
+        `${enhanceMode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`
+      );
       return;
     }
 
@@ -1033,7 +1152,7 @@ export default function App() {
       outCanvas.width = res.width;
       outCanvas.height = res.height;
       outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-      await showComparison(source, outCanvas, "AI upscale complete. Drag the divider to compare, or export.");
+      await showComparison(source, outCanvas, "AI upscale complete. Compare or export.");
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
@@ -1048,36 +1167,8 @@ export default function App() {
   function useResultAsInput() {
     const res = resultCanvasRef.current;
     if (!res) return;
-    pushDocumentState(res, { id: String(Date.now()), kind: "restore", label: "Applied result", regions: 1 });
-    setMessage("Result committed to document history. Paint a mask or run another pass.");
-  }
-
-  function download() {
-    const canvas = resultCanvasRef.current;
-    if (!canvas) return;
-    const s = Number(exportScale);
-    const outW = Math.max(1, Math.round(canvas.width * s));
-    const outH = Math.max(1, Math.round(canvas.height * s));
-    const out = document.createElement("canvas");
-    out.width = outW;
-    out.height = outH;
-    out.getContext("2d")!.drawImage(canvas, 0, 0, outW, outH);
-
-    const ext = exportFormat === "image/jpeg" ? "jpg" : exportFormat === "image/webp" ? "webp" : "png";
-    const quality = exportFormat === "image/png" ? undefined : exportQuality / 100;
-    out.toBlob(
-      blob => {
-        if (!blob) return;
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `${fileName.replace(/\.[^.]+$/, "") || "restored"}-restored.${ext}`;
-        a.click();
-        URL.revokeObjectURL(url);
-      },
-      exportFormat,
-      quality
-    );
+    pushDocumentState(res, { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 });
+    setMessage("Result committed to document history.");
   }
 
   function updateSplit(clientX: number, el: HTMLDivElement) {
@@ -1096,13 +1187,35 @@ export default function App() {
     setPan({ x: 0, y: 0 });
   }
 
+  const liveFilter =
+    workspace === "edit" && !showResult
+      ? `brightness(${100 + adj.brightness + adj.exposure * 0.6}%) contrast(${100 + adj.contrast}%) saturate(${adj.grayscale ? 0 : 100 + adj.saturation}%) blur(${adj.blur}px)`
+      : undefined;
+
+  const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+
   return (
     <main className="app-shell">
       <header className="topbar">
-        <div className="brand"><div className="brand-mark">M</div><div><strong>MI-GAN</strong><span>IMAGE RESTORER</span></div></div>
+        <div className="brand">
+          <div className="brand-mark">M</div>
+          <div><strong>MI-GAN STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
+        </div>
+        <nav className="nav-tabs">
+          {(["restore", "edit", "expand", "enhance"] as WorkspaceTab[]).map(tab => (
+            <button
+              key={tab}
+              className={`nav-tab ${workspace === tab ? "active" : ""}`}
+              onClick={() => { setWorkspace(tab); if (tab !== "restore") setCropRect(null); }}
+              disabled={busy}
+            >
+              {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : "Enhance"}
+            </button>
+          ))}
+        </nav>
         <div className="topbar-right">
-          <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">? Shortcuts</button>
-          <div className="local-pill"><i /> LOCAL WORKER INFERENCE</div>
+          <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
+          <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
         </div>
       </header>
 
@@ -1115,85 +1228,240 @@ export default function App() {
         </div>
       )}
 
-      <section className="hero">
-        <div className="eyebrow">AI INPAINTING WORKSPACE</div>
-        <h1>Restore the image.<br /><em>Keep the resolution.</em></h1>
-        <p>Repair selected areas in your images with MI-GAN, directly in your browser. Your source image stays on your device.</p>
-      </section>
-
       <section className="workspace">
         <div className="toolbar">
           <div className="file-control">
             <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
             <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden onChange={e => openImage(e.target.files?.[0])} />
-            <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{dimensions || "PNG · JPG · WEBP"}</span></div>
+            <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
           </div>
           <div className="tool-actions">
             <button className="subtle small-btn" onClick={undoEdit} disabled={!canUndoEdit || busy}>↶ Undo edit</button>
             <button className="subtle small-btn" onClick={redoEdit} disabled={!canRedoEdit || busy}>↷ Redo edit</button>
-            <label className="engine-select" title="Caps per-ROI inference dimensions without shrinking your exported image">ROI budget
+            <label className="engine-select" title="Caps per-ROI inference dimensions">ROI budget
               <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={busy}>
-                <option value="2048">Max 2048px (Recommended)</option>
-                <option value="1024">Max 1024px (Low VRAM)</option>
-                <option value="4096">Max 4096px (High VRAM)</option>
+                <option value="2048">Max 2048px</option>
+                <option value="1024">Max 1024px</option>
+                <option value="4096">Max 4096px</option>
               </select>
             </label>
             <label className="engine-select">Engine
               <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={busy}>
-                <option value="webgpu">WebGPU (preferred)</option>
-                <option value="wasm">WASM (compatibility)</option>
+                <option value="webgpu">WebGPU</option>
+                <option value="wasm">WASM</option>
               </select>
             </label>
           </div>
         </div>
 
-        <div className="subbar">
-          <div className="tool-group">
-            {(["brush", "eraser", "box", "lasso", "crop"] as Tool[]).map(t => (
-              <button
-                key={t}
-                className={`tool-btn ${tool === t ? "active" : ""}`}
-                onClick={() => { setTool(t); if (t !== "crop") { setCropRect(null); paintOverlay(null); } }}
-                disabled={!fileName || busy || showResult}
-              >
-                {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : t === "lasso" ? "Lasso" : "Crop"}
-              </button>
-            ))}
-            {cropRect && tool === "crop" && (
-              <>
-                <button className="primary small-btn" onClick={applyCrop}>Apply crop</button>
-                <button className="subtle small-btn" onClick={cancelCrop}>Cancel</button>
-              </>
-            )}
-            {hasCrop && !showResult && (
-              <button className="subtle small-btn" onClick={resetCrop} disabled={busy}>Reset</button>
-            )}
-          </div>
-          <div className="tool-group">
-            <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
-            <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
-            <button className="subtle small-btn" onClick={invertMask} disabled={!fileName || busy || showResult}>Invert</button>
-            <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>All</button>
-            <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || busy || showResult}>Clear</button>
-            <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide mask" : "Show mask"}</button>
-            <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || busy}>Save mask</button>
-            <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load mask</button>
-            <input ref={maskFileRef} type="file" accept="image/png,image/webp" hidden onChange={e => loadMaskPng(e.target.files?.[0])} />
-            <div className="zoom-pill">
-              <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
-              <span>{Math.round(zoom * 100)}%</span>
-              <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
-              <button onClick={zoomToActualPixels} disabled={!fileName || showResult} title="100% pixel inspection">1:1</button>
-              <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
+        {/* Workspace-specific controls */}
+        {workspace === "restore" && (
+          <div className="subbar">
+            <div className="tool-group">
+              {(["brush", "eraser", "box", "lasso", "crop"] as Tool[]).map(t => (
+                <button
+                  key={t}
+                  className={`tool-btn ${tool === t ? "active" : ""}`}
+                  onClick={() => { setTool(t); if (t !== "crop") { setCropRect(null); paintOverlay(null); } }}
+                  disabled={!fileName || busy || showResult}
+                >
+                  {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : t === "lasso" ? "Lasso" : "Crop"}
+                </button>
+              ))}
+              {cropRect && tool === "crop" && (
+                <>
+                  <button className="primary small-btn" onClick={applyCrop}>Apply crop</button>
+                  <button className="subtle small-btn" onClick={cancelCrop}>Cancel</button>
+                </>
+              )}
+              {hasCrop && !showResult && <button className="subtle small-btn" onClick={resetCrop} disabled={busy}>Reset</button>}
+            </div>
+            <div className="tool-group">
+              <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult}>Undo</button>
+              <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult}>Redo</button>
+              <button className="subtle small-btn" onClick={invertMask} disabled={!fileName || busy || showResult}>Invert</button>
+              <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>All</button>
+              <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || busy || showResult}>Clear</button>
+              <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide mask" : "Show mask"}</button>
+              <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || busy}>Save mask</button>
+              <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load mask</button>
+              <input ref={maskFileRef} type="file" accept="image/png,image/webp" hidden onChange={e => loadMaskPng(e.target.files?.[0])} />
             </div>
           </div>
-        </div>
+        )}
 
+        {workspace === "edit" && (
+          <div className="panel-grid">
+            <div className="panel-card">
+              <strong>Resize</strong>
+              <div className="row-inputs">
+                <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
+                  const w = Number(e.target.value) || 1;
+                  setResizeW(w);
+                  if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
+                }} />
+                <span>×</span>
+                <input type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
+                  const h = Number(e.target.value) || 1;
+                  setResizeH(h);
+                  if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
+                }} />
+                <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>
+                <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
+                  <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
+                </select>
+                <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>Apply</button>
+              </div>
+              <strong style={{ marginTop: 10 }}>Transform</strong>
+              <div className="row-inputs">
+                <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>↻ 90°</button>
+                <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
+                <button className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy}>↺ 270°</button>
+                <button className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy}>Flip H</button>
+                <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
+                <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 58 }} />
+                <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
+              </div>
+            </div>
+
+            <div className="panel-card">
+              <div className="card-head">
+                <strong>Color & Tone Adjustments</strong>
+                <div className="row-inputs">
+                  <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
+                  <label className="check-pill"><input type="checkbox" checked={adjMaskOnly} onChange={e => setAdjMaskOnly(e.target.checked)} />Mask only</label>
+                  <button className="subtle small-btn" onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}>Reset</button>
+                  <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
+                </div>
+              </div>
+              <div className="adj-sliders">
+                <label>Brightness <b>{adj.brightness}</b><input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} /></label>
+                <label>Contrast <b>{adj.contrast}</b><input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} /></label>
+                <label>Saturation <b>{adj.saturation}</b><input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} /></label>
+                <label>Exposure <b>{adj.exposure}</b><input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} /></label>
+                <label>Temp <b>{adj.temperature}</b><input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} /></label>
+                <label>Tint <b>{adj.tint}</b><input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} /></label>
+                <label>Vignette <b>{adj.vignette}%</b><input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} /></label>
+                <label>Blur <b>{adj.blur}px</b><input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} /></label>
+                <label>Pixelate <b>{adj.pixelate}px</b><input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} /></label>
+              </div>
+            </div>
+
+            <div className="panel-card">
+              <strong>Text & Frame</strong>
+              <div className="row-inputs">
+                <input type="text" placeholder="Overlay text…" value={textInput} onChange={e => setTextInput(e.target.value)} style={{ flex: 1, minWidth: 110 }} />
+                <input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} title="Font size" style={{ width: 58 }} />
+                <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
+                <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
+                <label className="engine-select">X%<input type="number" min={0} max={100} value={textX} onChange={e => setTextX(Number(e.target.value))} style={{ width: 52 }} /></label>
+                <label className="engine-select">Y%<input type="number" min={0} max={100} value={textY} onChange={e => setTextY(Number(e.target.value))} style={{ width: 52 }} /></label>
+                <button className="primary small-btn" onClick={applyText} disabled={!fileName || !textInput.trim() || busy}>Add text</button>
+              </div>
+              <div className="row-inputs" style={{ marginTop: 8 }}>
+                <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 56 }} /></label>
+                <label className="engine-select">Radius<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 56 }} /></label>
+                <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
+                <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Apply frame</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {workspace === "expand" && (
+          <div className="panel-grid">
+            <div className="panel-card">
+              <strong>Expand Canvas Borders (px)</strong>
+              <div className="row-inputs">
+                <label className="engine-select">Left<input type="number" min={0} max={2048} value={expandLeft} onChange={e => setExpandLeft(Number(e.target.value) || 0)} style={{ width: 68 }} /></label>
+                <label className="engine-select">Right<input type="number" min={0} max={2048} value={expandRight} onChange={e => setExpandRight(Number(e.target.value) || 0)} style={{ width: 68 }} /></label>
+                <label className="engine-select">Top<input type="number" min={0} max={2048} value={expandTop} onChange={e => setExpandTop(Number(e.target.value) || 0)} style={{ width: 68 }} /></label>
+                <label className="engine-select">Bottom<input type="number" min={0} max={2048} value={expandBottom} onChange={e => setExpandBottom(Number(e.target.value) || 0)} style={{ width: 68 }} /></label>
+              </div>
+            </div>
+            <div className="panel-card">
+              <strong>Anchor & Fill Mode</strong>
+              <div className="row-inputs">
+                <div className="anchor-grid">
+                  {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
+                    <button
+                      key={`${ax}-${ay}`}
+                      className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
+                      onClick={() => { setAnchorX(ax as 0 | 1 | 2); setAnchorY(ay as 0 | 1 | 2); }}
+                      title={`Anchor (${ax},${ay})`}
+                    />
+                  )))}
+                </div>
+                <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
+                  <option value="edge">Edge Extend (Recommended for MI-GAN)</option>
+                  <option value="solid">Solid Color</option>
+                  <option value="transparent">Transparent</option>
+                </select>
+                {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
+                <button className="primary small-btn" onClick={applyExpandCanvas} disabled={!fileName || busy}>1. Expand & Mask Border</button>
+              </div>
+              <small className="hint-text">Note: MI-GAN uses an internal 512×512 repair crop; moderate border extensions give the best continuity.</small>
+            </div>
+          </div>
+        )}
+
+        {workspace === "enhance" && (
+          <div className="subbar">
+            <div className="tool-group">
+              <label className="engine-select">Mode
+                <select value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
+                  <option value="sharpen">Sharpen (CPU, No Grain)</option>
+                  <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
+                  <option value="span2x">2× AI Upscale (SPAN)</option>
+                  <option value="span4x">4× AI Upscale (ClearReality)</option>
+                </select>
+              </label>
+              {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") && (
+                <>
+                  <label className="engine-select">Strength {detailAmount}%<input type="range" min={0} max={100} value={detailAmount} onChange={e => setDetailAmount(Number(e.target.value))} /></label>
+                  {enhanceMode === "sharpen_grain" && (
+                    <label className="engine-select">Grain {grainAmount}%<input type="range" min={0} max={100} value={grainAmount} onChange={e => setGrainAmount(Number(e.target.value))} /></label>
+                  )}
+                  <label className="check-pill"><input type="checkbox" checked={enhanceMaskOnly} onChange={e => setEnhanceMaskOnly(e.target.checked)} />Mask only</label>
+                </>
+              )}
+            </div>
+            <div className="tool-group">
+              {busy ? (
+                <button className="subtle small-btn" onClick={cancelInference}>✕ Cancel</button>
+              ) : (
+                <button className="primary small-btn" onClick={enhance} disabled={!fileName}>✨ Run Enhance</button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Canvas Frame */}
         <div className="canvas-frame">
           <div className="canvas-head">
-            <span>{showResult ? "BEFORE / AFTER COMPARISON · DRAG DIVIDER" : `EDITOR · ${tool.toUpperCase()} TOOL`}</span>
-            <span>{dimensions}</span>
+            <span>
+              {showResult
+                ? "COMPARISON"
+                : `${workspace.toUpperCase()} · ${canPaint ? tool.toUpperCase() : "PREVIEW"}`}
+            </span>
+            <div className="head-right">
+              {showResult && (
+                <div className="zoom-pill">
+                  <button className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
+                  <button className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
+                </div>
+              )}
+              <div className="zoom-pill">
+                <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
+                <span>{Math.round(zoom * 100)}%</span>
+                <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
+                <button onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
+                <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
+              </div>
+              <span>{dimensions}</span>
+            </div>
           </div>
+
           <div
             ref={stageRef}
             className="canvas-stage"
@@ -1205,10 +1473,14 @@ export default function App() {
               style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
             >
               <canvas ref={maskCanvas} hidden />
-              <canvas ref={imageCanvas} className="base-canvas" style={{ display: fileName && !showResult ? "block" : "none" }} />
+              <canvas
+                ref={imageCanvas}
+                className="base-canvas"
+                style={{ display: fileName && !showResult ? "block" : "none", filter: liveFilter }}
+              />
               <canvas
                 ref={overlayCanvas}
-                className={`overlay-canvas ${spaceDown ? "panning" : ""}`}
+                className={`overlay-canvas ${spaceDown || !canPaint ? "panning" : ""}`}
                 style={{ display: fileName && !showResult ? "block" : "none", opacity: showMask ? 1 : 0 }}
                 onPointerDown={startPointer}
                 onPointerMove={movePointer}
@@ -1216,7 +1488,7 @@ export default function App() {
                 onPointerCancel={endPointer}
                 onLostPointerCapture={endPointer}
               />
-              {showResult && beforeUrl && afterUrl && (
+              {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
                 <div
                   className="compare-box"
                   onPointerDown={e => { slidingRef.current = true; e.currentTarget.setPointerCapture(e.pointerId); updateSplit(e.clientX, e.currentTarget); }}
@@ -1228,7 +1500,7 @@ export default function App() {
                   <img
                     className="result-image compare-after"
                     src={afterUrl}
-                    alt="Restored"
+                    alt="Processed"
                     draggable={false}
                     style={{ clipPath: `inset(0 0 0 ${split}%)` }}
                   />
@@ -1239,89 +1511,54 @@ export default function App() {
                   <span className="compare-tag right">AFTER</span>
                 </div>
               )}
+              {showResult && beforeUrl && afterUrl && compareLayout === "side" && (
+                <div className="side-by-side">
+                  <div><img className="result-image" src={beforeUrl} alt="Before" draggable={false} /><span>BEFORE</span></div>
+                  <div><img className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
+                </div>
+              )}
             </div>
-            {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image into your workspace</strong><span>or use Open image above</span></div>}
+            {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image into MI-GAN Studio</strong><span>or click Open image above</span></div>}
           </div>
+
           <div className="canvas-foot">
-            <span><i className="red-dot" /> Repair mask · Scroll to zoom toward cursor · Space + drag to pan</span>
+            <span><i className="red-dot" /> Scroll to zoom toward cursor · Space + drag to pan</span>
             <span>Working dimensions preserved in export</span>
           </div>
         </div>
 
+        {/* Bottom action bar */}
         <div className="controls">
-          <div className="brush-control">
-            <label htmlFor="brush">Brush / Eraser size <b>{brush}px</b></label>
-            <input id="brush" type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} disabled={tool !== "brush" && tool !== "eraser"} />
-            <div className="enhance-sliders">
-              <label>Hardness <b>{hardness}%</b>
-                <input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} />
-              </label>
-              <label>Opacity <b>{opacity}%</b>
-                <input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} />
-              </label>
-              <label>Edge feather <b>{featherPx}px</b>
-                <input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} />
-              </label>
-              {enhanceMode === "sharpen" && (
-                <>
-                  <label>Sharpen <b>{detailAmount}%</b>
-                    <input type="range" min="0" max="100" value={detailAmount} onChange={e => setDetailAmount(Number(e.target.value))} />
-                  </label>
-                  <label>Grain <b>{grainAmount}%</b>
-                    <input type="range" min="0" max="100" value={grainAmount} onChange={e => setGrainAmount(Number(e.target.value))} />
-                  </label>
-                </>
-              )}
+          {canPaint ? (
+            <div className="brush-control">
+              <label htmlFor="brush">Brush / Eraser size <b>{brush}px</b></label>
+              <input id="brush" type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
+              <div className="enhance-sliders">
+                <label>Hardness <b>{hardness}%</b><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} /></label>
+                <label>Opacity <b>{opacity}%</b><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} /></label>
+                <label>Edge feather <b>{featherPx}px</b><input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} /></label>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="brush-control"><span className="hint-text">Switch to <b>Restore</b> to paint masks, or click <b>↓ Export</b> at the top-right.</span></div>
+          )}
+
           <div className="control-buttons">
             {showResult && (
               <>
                 <button className="subtle" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
-                <button className="subtle" onClick={useResultAsInput} disabled={busy}>Use result as input</button>
+                <button className="subtle" onClick={useResultAsInput} disabled={busy}>Commit to document</button>
               </>
             )}
-            <label className="engine-select">Enhance
-              <select value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
-                <option value="sharpen">Sharpen + Grain (CPU, Non-AI)</option>
-                <option value="span2x">2× AI Upscale (SPAN)</option>
-                <option value="span4x">4× AI Upscale (ClearReality)</option>
-              </select>
-            </label>
-            {enhanceMode === "sharpen" && (
-              <label className="check-pill">
-                <input type="checkbox" checked={enhanceMaskOnly} onChange={e => setEnhanceMaskOnly(e.target.checked)} />
-                Mask only
-              </label>
+            {(workspace === "restore" || workspace === "expand") && (
+              busy ? (
+                <button className="subtle" onClick={cancelInference}>✕ Cancel</button>
+              ) : (
+                <button className="primary run-button" onClick={restore} disabled={!fileName}>
+                  {workspace === "expand" ? "✦ Fill Expanded Border (MI-GAN)" : "✦ Restore selection"}
+                </button>
+              )
             )}
-            <button className="subtle" onClick={enhance} disabled={!fileName || busy}>{busy ? "Working…" : "✨ Enhance"}</button>
-            {busy ? (
-              <button className="subtle" onClick={cancelInference}>✕ Cancel</button>
-            ) : (
-              <button className="primary run-button" onClick={restore} disabled={!fileName}>✦ Restore selection</button>
-            )}
-            <label className="engine-select">Format
-              <select value={exportFormat} onChange={e => setExportFormat(e.target.value as ExportFormat)} disabled={busy}>
-                <option value="image/png">PNG</option>
-                <option value="image/jpeg">JPEG</option>
-                <option value="image/webp">WEBP</option>
-              </select>
-            </label>
-            <label className="engine-select">Size
-              <select value={exportScale} onChange={e => setExportScale(e.target.value as ExportScale)} disabled={busy}>
-                <option value="1">1×</option>
-                <option value="0.5">0.5×</option>
-                <option value="0.25">0.25×</option>
-              </select>
-            </label>
-            {exportFormat !== "image/png" && (
-              <label className="engine-select">{exportQuality}%
-                <input type="range" min="50" max="100" value={exportQuality} onChange={e => setExportQuality(Number(e.target.value))} style={{ width: 64 }} />
-              </label>
-            )}
-            <button className="export-button" onClick={download} disabled={!resultCanvasRef.current || busy}>
-              ↓ Export{estExportSize ? ` (~${estExportSize})` : ""}
-            </button>
           </div>
         </div>
 
@@ -1333,12 +1570,15 @@ export default function App() {
         </div>
       </section>
 
-      <section className="notes">
-        <div><span className="note-number">01</span><strong>Precision masking</strong><p>Brush hardness/opacity, invert, select all, save/load mask, dirty-rect redraw, and 100-step checkpointed history.</p></div>
-        <div><span className="note-number">02</span><strong>Clustered ROI inference</strong><p>Distant mask regions process separately within your ROI budget and blend via soft edge feathering.</p></div>
-        <div><span className="note-number">03</span><strong>PWA & verified models</strong><p>Models are SHA-256 verified and cached on disk. Once cached, the editor shell and models work offline.</p></div>
-      </section>
-      <footer>MI-GAN is an image-inpainting model. Results are generated estimates, not recovered original pixels. Exports via browser canvas do not preserve EXIF/ICC metadata.</footer>
+      <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
+
+      {showExport && exportSource && (
+        <ExportModal
+          sourceCanvas={exportSource}
+          defaultName={fileName}
+          onClose={() => setShowExport(false)}
+        />
+      )}
     </main>
   );
 }
