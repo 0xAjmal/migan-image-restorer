@@ -199,6 +199,8 @@ export default function App() {
   const [featherPx, setFeatherPx] = useState(4);
   const [showMask, setShowMask] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showAdvancedBrush, setShowAdvancedBrush] = useState(false);
+  const [showMaskMore, setShowMaskMore] = useState(false);
 
   // Edit workspace states
   const [resizeW, setResizeW] = useState(0);
@@ -1254,312 +1256,362 @@ export default function App() {
           </div>
         </div>
 
-        {/* Workspace-specific controls */}
-        {workspace === "restore" && (
-          <div className="subbar">
-            <div className="tool-group">
-              {(["brush", "eraser", "box", "lasso", "crop"] as Tool[]).map(t => (
-                <button
-                  key={t}
-                  className={`tool-btn ${tool === t ? "active" : ""}`}
-                  onClick={() => { setTool(t); if (t !== "crop") { setCropRect(null); paintOverlay(null); } }}
-                  disabled={!fileName || busy || showResult}
-                >
-                  {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : t === "lasso" ? "Lasso" : "Crop"}
-                </button>
-              ))}
-              {cropRect && tool === "crop" && (
-                <>
-                  <button className="primary small-btn" onClick={applyCrop}>Apply crop</button>
-                  <button className="subtle small-btn" onClick={cancelCrop}>Cancel</button>
-                </>
-              )}
-              {hasCrop && !showResult && <button className="subtle small-btn" onClick={resetCrop} disabled={busy}>Reset</button>}
-            </div>
-            <div className="tool-group">
-              <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult}>Undo</button>
-              <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult}>Redo</button>
-              <button className="subtle small-btn" onClick={invertMask} disabled={!fileName || busy || showResult}>Invert</button>
-              <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>All</button>
-              <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || busy || showResult}>Clear</button>
-              <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide mask" : "Show mask"}</button>
-              <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || busy}>Save mask</button>
-              <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load mask</button>
-              <input ref={maskFileRef} type="file" accept="image/png,image/webp" hidden onChange={e => loadMaskPng(e.target.files?.[0])} />
-            </div>
-          </div>
-        )}
-
-        {workspace === "edit" && (
-          <div className="panel-grid">
-            <div className="panel-card">
-              <strong>Resize</strong>
-              <div className="row-inputs">
-                <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
-                  const w = Number(e.target.value) || 1;
-                  setResizeW(w);
-                  if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
-                }} />
-                <span>×</span>
-                <input type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
-                  const h = Number(e.target.value) || 1;
-                  setResizeH(h);
-                  if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
-                }} />
-                <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>
-                <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
-                  <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
-                </select>
-                <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>Apply</button>
-              </div>
-              <strong style={{ marginTop: 10 }}>Transform</strong>
-              <div className="row-inputs">
-                <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>↻ 90°</button>
-                <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
-                <button className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy}>↺ 270°</button>
-                <button className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy}>Flip H</button>
-                <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
-                <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 58 }} />
-                <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
-              </div>
-            </div>
-
-            <div className="panel-card">
-              <div className="card-head">
-                <strong>Color & Tone Adjustments</strong>
-                <div className="row-inputs">
-                  <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
-                  <label className="check-pill"><input type="checkbox" checked={adjMaskOnly} onChange={e => setAdjMaskOnly(e.target.checked)} />Mask only</label>
-                  <button className="subtle small-btn" onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}>Reset</button>
-                  <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
-                </div>
-              </div>
-              <div className="adj-sliders">
-                <label>Brightness <b>{adj.brightness}</b><input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} /></label>
-                <label>Contrast <b>{adj.contrast}</b><input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} /></label>
-                <label>Saturation <b>{adj.saturation}</b><input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} /></label>
-                <label>Exposure <b>{adj.exposure}</b><input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} /></label>
-                <label>Temp <b>{adj.temperature}</b><input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} /></label>
-                <label>Tint <b>{adj.tint}</b><input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} /></label>
-                <label>Vignette <b>{adj.vignette}%</b><input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} /></label>
-                <label>Blur <b>{adj.blur}px</b><input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} /></label>
-                <label>Pixelate <b>{adj.pixelate}px</b><input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} /></label>
-              </div>
-            </div>
-
-            <div className="panel-card">
-              <strong>Text & Frame</strong>
-              <div className="row-inputs">
-                <input type="text" placeholder="Overlay text…" value={textInput} onChange={e => setTextInput(e.target.value)} style={{ flex: 1, minWidth: 110 }} />
-                <input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} title="Font size" style={{ width: 58 }} />
-                <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
-                <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
-                <label className="engine-select">X%<input type="number" min={0} max={100} value={textX} onChange={e => setTextX(Number(e.target.value))} style={{ width: 52 }} /></label>
-                <label className="engine-select">Y%<input type="number" min={0} max={100} value={textY} onChange={e => setTextY(Number(e.target.value))} style={{ width: 52 }} /></label>
-                <button className="primary small-btn" onClick={applyText} disabled={!fileName || !textInput.trim() || busy}>Add text</button>
-              </div>
-              <div className="row-inputs" style={{ marginTop: 8 }}>
-                <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 56 }} /></label>
-                <label className="engine-select">Radius<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 56 }} /></label>
-                <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
-                <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Apply frame</button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {workspace === "expand" && (
-          <div className="panel-grid">
-            <div className="panel-card">
-              <strong>Expand Canvas Borders (px)</strong>
-              <div className="row-inputs">
-                <label className="engine-select">Left<input type="number" min={0} max={2048} value={expandLeft} onChange={e => setExpandLeft(Number(e.target.value) || 0)} style={{ width: 68 }} /></label>
-                <label className="engine-select">Right<input type="number" min={0} max={2048} value={expandRight} onChange={e => setExpandRight(Number(e.target.value) || 0)} style={{ width: 68 }} /></label>
-                <label className="engine-select">Top<input type="number" min={0} max={2048} value={expandTop} onChange={e => setExpandTop(Number(e.target.value) || 0)} style={{ width: 68 }} /></label>
-                <label className="engine-select">Bottom<input type="number" min={0} max={2048} value={expandBottom} onChange={e => setExpandBottom(Number(e.target.value) || 0)} style={{ width: 68 }} /></label>
-              </div>
-            </div>
-            <div className="panel-card">
-              <strong>Anchor & Fill Mode</strong>
-              <div className="row-inputs">
-                <div className="anchor-grid">
-                  {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
-                    <button
-                      key={`${ax}-${ay}`}
-                      className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
-                      onClick={() => { setAnchorX(ax as 0 | 1 | 2); setAnchorY(ay as 0 | 1 | 2); }}
-                      title={`Anchor (${ax},${ay})`}
-                    />
-                  )))}
-                </div>
-                <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
-                  <option value="edge">Edge Extend (Recommended for MI-GAN)</option>
-                  <option value="solid">Solid Color</option>
-                  <option value="transparent">Transparent</option>
-                </select>
-                {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
-                <button className="primary small-btn" onClick={applyExpandCanvas} disabled={!fileName || busy}>1. Expand & Mask Border</button>
-              </div>
-              <small className="hint-text">Note: MI-GAN uses an internal 512×512 repair crop; moderate border extensions give the best continuity.</small>
-            </div>
-          </div>
-        )}
-
-        {workspace === "enhance" && (
-          <div className="subbar">
-            <div className="tool-group">
-              <label className="engine-select">Mode
-                <select value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
-                  <option value="sharpen">Sharpen (CPU, No Grain)</option>
-                  <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
-                  <option value="span2x">2× AI Upscale (SPAN)</option>
-                  <option value="span4x">4× AI Upscale (ClearReality)</option>
-                </select>
-              </label>
-              {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") && (
-                <>
-                  <label className="engine-select">Strength {detailAmount}%<input type="range" min={0} max={100} value={detailAmount} onChange={e => setDetailAmount(Number(e.target.value))} /></label>
-                  {enhanceMode === "sharpen_grain" && (
-                    <label className="engine-select">Grain {grainAmount}%<input type="range" min={0} max={100} value={grainAmount} onChange={e => setGrainAmount(Number(e.target.value))} /></label>
+        {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) */}
+        <div className="studio-body">
+          <div className="studio-main">
+            <div className="canvas-frame">
+              <div className="canvas-head">
+                <span>
+                  {showResult
+                    ? "COMPARISON"
+                    : `${workspace.toUpperCase()} · ${canPaint ? tool.toUpperCase() : "PREVIEW"}`}
+                </span>
+                <div className="head-right">
+                  {showResult && (
+                    <div className="zoom-pill">
+                      <button className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
+                      <button className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
+                    </div>
                   )}
-                  <label className="check-pill"><input type="checkbox" checked={enhanceMaskOnly} onChange={e => setEnhanceMaskOnly(e.target.checked)} />Mask only</label>
-                </>
-              )}
-            </div>
-            <div className="tool-group">
-              {busy ? (
-                <button className="subtle small-btn" onClick={cancelInference}>✕ Cancel</button>
-              ) : (
-                <button className="primary small-btn" onClick={enhance} disabled={!fileName}>✨ Run Enhance</button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Canvas Frame */}
-        <div className="canvas-frame">
-          <div className="canvas-head">
-            <span>
-              {showResult
-                ? "COMPARISON"
-                : `${workspace.toUpperCase()} · ${canPaint ? tool.toUpperCase() : "PREVIEW"}`}
-            </span>
-            <div className="head-right">
-              {showResult && (
-                <div className="zoom-pill">
-                  <button className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
-                  <button className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
-                </div>
-              )}
-              <div className="zoom-pill">
-                <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
-                <span>{Math.round(zoom * 100)}%</span>
-                <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
-                <button onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
-                <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
-              </div>
-              <span>{dimensions}</span>
-            </div>
-          </div>
-
-          <div
-            ref={stageRef}
-            className="canvas-stage"
-            onDragOver={e => e.preventDefault()}
-            onDrop={e => { e.preventDefault(); openImage(e.dataTransfer.files?.[0]); }}
-          >
-            <div
-              className="canvas-viewport"
-              style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
-            >
-              <canvas ref={maskCanvas} hidden />
-              <canvas
-                ref={imageCanvas}
-                className="base-canvas"
-                style={{ display: fileName && !showResult ? "block" : "none", filter: liveFilter }}
-              />
-              <canvas
-                ref={overlayCanvas}
-                className={`overlay-canvas ${spaceDown || !canPaint ? "panning" : ""}`}
-                style={{ display: fileName && !showResult ? "block" : "none", opacity: showMask ? 1 : 0 }}
-                onPointerDown={startPointer}
-                onPointerMove={movePointer}
-                onPointerUp={endPointer}
-                onPointerCancel={endPointer}
-                onLostPointerCapture={endPointer}
-              />
-              {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
-                <div
-                  className="compare-box"
-                  onPointerDown={e => { slidingRef.current = true; e.currentTarget.setPointerCapture(e.pointerId); updateSplit(e.clientX, e.currentTarget); }}
-                  onPointerMove={e => { if (slidingRef.current) updateSplit(e.clientX, e.currentTarget); }}
-                  onPointerUp={() => { slidingRef.current = false; }}
-                  onPointerCancel={() => { slidingRef.current = false; }}
-                >
-                  <img className="result-image" src={beforeUrl} alt="Original" draggable={false} />
-                  <img
-                    className="result-image compare-after"
-                    src={afterUrl}
-                    alt="Processed"
-                    draggable={false}
-                    style={{ clipPath: `inset(0 0 0 ${split}%)` }}
-                  />
-                  <div className="compare-divider" style={{ left: `${split}%` }}>
-                    <div className="compare-handle">⇄</div>
+                  <div className="zoom-pill">
+                    <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
+                    <span>{Math.round(zoom * 100)}%</span>
+                    <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
+                    <button onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
+                    <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
                   </div>
-                  <span className="compare-tag left">BEFORE</span>
-                  <span className="compare-tag right">AFTER</span>
+                  <span>{dimensions}</span>
                 </div>
-              )}
-              {showResult && beforeUrl && afterUrl && compareLayout === "side" && (
-                <div className="side-by-side">
-                  <div><img className="result-image" src={beforeUrl} alt="Before" draggable={false} /><span>BEFORE</span></div>
-                  <div><img className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
+              </div>
+
+              <div
+                ref={stageRef}
+                className="canvas-stage"
+                onDragOver={e => e.preventDefault()}
+                onDrop={e => { e.preventDefault(); openImage(e.dataTransfer.files?.[0]); }}
+              >
+                <div
+                  className="canvas-viewport"
+                  style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+                >
+                  <canvas ref={maskCanvas} hidden />
+                  <canvas
+                    ref={imageCanvas}
+                    className="base-canvas"
+                    style={{ display: fileName && !showResult ? "block" : "none", filter: liveFilter }}
+                  />
+                  <canvas
+                    ref={overlayCanvas}
+                    className={`overlay-canvas ${spaceDown || !canPaint ? "panning" : ""}`}
+                    style={{ display: fileName && !showResult ? "block" : "none", opacity: showMask ? 1 : 0 }}
+                    onPointerDown={startPointer}
+                    onPointerMove={movePointer}
+                    onPointerUp={endPointer}
+                    onPointerCancel={endPointer}
+                    onLostPointerCapture={endPointer}
+                  />
+                  {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
+                    <div
+                      className="compare-box"
+                      onPointerDown={e => { slidingRef.current = true; e.currentTarget.setPointerCapture(e.pointerId); updateSplit(e.clientX, e.currentTarget); }}
+                      onPointerMove={e => { if (slidingRef.current) updateSplit(e.clientX, e.currentTarget); }}
+                      onPointerUp={() => { slidingRef.current = false; }}
+                      onPointerCancel={() => { slidingRef.current = false; }}
+                    >
+                      <img className="result-image" src={beforeUrl} alt="Original" draggable={false} />
+                      <img
+                        className="result-image compare-after"
+                        src={afterUrl}
+                        alt="Processed"
+                        draggable={false}
+                        style={{ clipPath: `inset(0 0 0 ${split}%)` }}
+                      />
+                      <div className="compare-divider" style={{ left: `${split}%` }}>
+                        <div className="compare-handle">⇄</div>
+                      </div>
+                      <span className="compare-tag left">BEFORE</span>
+                      <span className="compare-tag right">AFTER</span>
+                    </div>
+                  )}
+                  {showResult && beforeUrl && afterUrl && compareLayout === "side" && (
+                    <div className="side-by-side">
+                      <div><img className="result-image" src={beforeUrl} alt="Before" draggable={false} /><span>BEFORE</span></div>
+                      <div><img className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-            {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image into MI-GAN Studio</strong><span>or click Open image above</span></div>}
-          </div>
+                {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image here</strong><span>or click Open image above</span></div>}
+              </div>
 
-          <div className="canvas-foot">
-            <span><i className="red-dot" /> Scroll to zoom toward cursor · Space + drag to pan</span>
-            <span>Working dimensions preserved in export</span>
-          </div>
-        </div>
-
-        {/* Bottom action bar */}
-        <div className="controls">
-          {canPaint ? (
-            <div className="brush-control">
-              <label htmlFor="brush">Brush / Eraser size <b>{brush}px</b></label>
-              <input id="brush" type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
-              <div className="enhance-sliders">
-                <label>Hardness <b>{hardness}%</b><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} /></label>
-                <label>Opacity <b>{opacity}%</b><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} /></label>
-                <label>Edge feather <b>{featherPx}px</b><input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} /></label>
+              <div className="canvas-foot">
+                <span>Scroll to zoom toward cursor · Space + drag to pan</span>
+                <span>{showResult ? "Drag divider to compare" : "Working dimensions preserved"}</span>
               </div>
             </div>
-          ) : (
-            <div className="brush-control"><span className="hint-text">Switch to <b>Restore</b> to paint masks, or click <b>↓ Export</b> at the top-right.</span></div>
-          )}
+          </div>
 
-          <div className="control-buttons">
-            {showResult && (
+          {/* Right Inspector Sidebar */}
+          <aside className="inspector">
+            {workspace === "restore" && (
               <>
-                <button className="subtle" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
-                <button className="subtle" onClick={useResultAsInput} disabled={busy}>Commit to document</button>
+                <div className="insp-section">
+                  <div className="insp-title">Selection Tool</div>
+                  <div className="tool-pills">
+                    {(["brush", "eraser", "box", "lasso", "crop"] as Tool[]).map(t => (
+                      <button
+                        key={t}
+                        className={`tool-btn ${tool === t ? "active" : ""}`}
+                        onClick={() => { setTool(t); if (t !== "crop") { setCropRect(null); paintOverlay(null); } }}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : t === "lasso" ? "Lasso" : "Crop"}
+                      </button>
+                    ))}
+                  </div>
+                  {cropRect && tool === "crop" && (
+                    <div className="row-inputs">
+                      <button className="primary small-btn" onClick={applyCrop}>Apply crop</button>
+                      <button className="subtle small-btn" onClick={cancelCrop}>Cancel</button>
+                    </div>
+                  )}
+                  {hasCrop && !showResult && (
+                    <button className="subtle small-btn" onClick={resetCrop} disabled={busy}>Reset crop</button>
+                  )}
+                </div>
+
+                <div className="insp-section">
+                  <label className="slider-field">
+                    <span>Brush size <b>{brush}px</b></span>
+                    <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
+                  </label>
+                  <button className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>
+                    {showAdvancedBrush ? "▾ Hide brush & edge options" : "▸ Brush & edge options"}
+                  </button>
+                  {showAdvancedBrush && (
+                    <div className="insp-sub">
+                      <label className="slider-field"><span>Hardness <b>{hardness}%</b></span><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} /></label>
+                      <label className="slider-field"><span>Opacity <b>{opacity}%</b></span><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} /></label>
+                      <label className="slider-field"><span>Edge feather <b>{featherPx}px</b></span><input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} /></label>
+                    </div>
+                  )}
+                </div>
+
+                <div className="insp-section">
+                  <div className="insp-title">Mask History & Actions</div>
+                  <div className="row-inputs">
+                    <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
+                    <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
+                    <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || busy || showResult}>Clear</button>
+                    <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide" : "Show"}</button>
+                  </div>
+                  <button className="link-btn" onClick={() => setShowMaskMore(v => !v)}>
+                    {showMaskMore ? "▾ Hide extra mask tools" : "▸ Invert, Select All, Save/Load mask"}
+                  </button>
+                  {showMaskMore && (
+                    <div className="row-inputs">
+                      <button className="subtle small-btn" onClick={invertMask} disabled={!fileName || busy || showResult}>Invert</button>
+                      <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>Select all</button>
+                      <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || busy}>Save PNG</button>
+                      <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load PNG</button>
+                      <input ref={maskFileRef} type="file" accept="image/png,image/webp" hidden onChange={e => loadMaskPng(e.target.files?.[0])} />
+                    </div>
+                  )}
+                </div>
+
+                <div className="insp-actions">
+                  {showResult && (
+                    <div className="row-inputs">
+                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
+                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
+                    </div>
+                  )}
+                  {busy ? (
+                    <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                  ) : (
+                    <button className="primary full-btn" onClick={restore} disabled={!fileName}>✦ Restore selection</button>
+                  )}
+                </div>
               </>
             )}
-            {(workspace === "restore" || workspace === "expand") && (
-              busy ? (
-                <button className="subtle" onClick={cancelInference}>✕ Cancel</button>
-              ) : (
-                <button className="primary run-button" onClick={restore} disabled={!fileName}>
-                  {workspace === "expand" ? "✦ Fill Expanded Border (MI-GAN)" : "✦ Restore selection"}
-                </button>
-              )
+
+            {workspace === "edit" && (
+              <>
+                <div className="insp-section">
+                  <div className="insp-title">Resize</div>
+                  <div className="row-inputs">
+                    <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
+                      const w = Number(e.target.value) || 1;
+                      setResizeW(w);
+                      if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
+                    }} />
+                    <span>×</span>
+                    <input type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
+                      const h = Number(e.target.value) || 1;
+                      setResizeH(h);
+                      if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
+                    }} />
+                  </div>
+                  <div className="row-inputs">
+                    <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>
+                    <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
+                      <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
+                    </select>
+                    <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>Apply</button>
+                  </div>
+                </div>
+
+                <div className="insp-section">
+                  <div className="insp-title">Rotate & Flip</div>
+                  <div className="row-inputs">
+                    <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>↻ 90°</button>
+                    <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
+                    <button className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy}>↺ 270°</button>
+                    <button className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy}>Flip H</button>
+                    <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
+                  </div>
+                  <div className="row-inputs">
+                    <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
+                    <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
+                  </div>
+                </div>
+
+                <div className="insp-section">
+                  <div className="card-head">
+                    <div className="insp-title">Color & Tone</div>
+                    <div className="row-inputs">
+                      <button className="subtle small-btn" onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}>Reset</button>
+                      <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
+                    </div>
+                  </div>
+                  <div className="row-inputs">
+                    <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
+                    <label className="check-pill"><input type="checkbox" checked={adjMaskOnly} onChange={e => setAdjMaskOnly(e.target.checked)} />Mask only</label>
+                  </div>
+                  <div className="adj-sliders">
+                    <label>Brightness <b>{adj.brightness}</b><input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} /></label>
+                    <label>Contrast <b>{adj.contrast}</b><input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} /></label>
+                    <label>Saturation <b>{adj.saturation}</b><input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} /></label>
+                    <label>Exposure <b>{adj.exposure}</b><input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} /></label>
+                    <label>Temp <b>{adj.temperature}</b><input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} /></label>
+                    <label>Tint <b>{adj.tint}</b><input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} /></label>
+                    <label>Vignette <b>{adj.vignette}%</b><input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} /></label>
+                    <label>Blur <b>{adj.blur}px</b><input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} /></label>
+                    <label>Pixelate <b>{adj.pixelate}px</b><input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} /></label>
+                  </div>
+                </div>
+
+                <div className="insp-section">
+                  <div className="insp-title">Text & Frame</div>
+                  <div className="row-inputs">
+                    <input type="text" placeholder="Overlay text…" value={textInput} onChange={e => setTextInput(e.target.value)} style={{ flex: 1, minWidth: 100 }} />
+                    <input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} title="Font size" style={{ width: 54 }} />
+                    <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
+                    <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
+                  </div>
+                  <div className="row-inputs">
+                    <label className="engine-select">X%<input type="number" min={0} max={100} value={textX} onChange={e => setTextX(Number(e.target.value))} style={{ width: 50 }} /></label>
+                    <label className="engine-select">Y%<input type="number" min={0} max={100} value={textY} onChange={e => setTextY(Number(e.target.value))} style={{ width: 50 }} /></label>
+                    <button className="primary small-btn" onClick={applyText} disabled={!fileName || !textInput.trim() || busy}>Add text</button>
+                  </div>
+                  <div className="row-inputs">
+                    <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
+                    <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
+                    <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
+                    <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
+                  </div>
+                </div>
+              </>
             )}
-          </div>
+
+            {workspace === "expand" && (
+              <>
+                <div className="insp-section">
+                  <div className="insp-title">Expand Borders (px)</div>
+                  <div className="adj-sliders">
+                    <label>Left<input type="number" min={0} max={2048} value={expandLeft} onChange={e => setExpandLeft(Number(e.target.value) || 0)} /></label>
+                    <label>Right<input type="number" min={0} max={2048} value={expandRight} onChange={e => setExpandRight(Number(e.target.value) || 0)} /></label>
+                    <label>Top<input type="number" min={0} max={2048} value={expandTop} onChange={e => setExpandTop(Number(e.target.value) || 0)} /></label>
+                    <label>Bottom<input type="number" min={0} max={2048} value={expandBottom} onChange={e => setExpandBottom(Number(e.target.value) || 0)} /></label>
+                  </div>
+                </div>
+
+                <div className="insp-section">
+                  <div className="insp-title">Anchor & Fill</div>
+                  <div className="row-inputs">
+                    <div className="anchor-grid">
+                      {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
+                        <button
+                          key={`${ax}-${ay}`}
+                          className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
+                          onClick={() => { setAnchorX(ax as 0 | 1 | 2); setAnchorY(ay as 0 | 1 | 2); }}
+                          title={`Anchor (${ax},${ay})`}
+                        />
+                      )))}
+                    </div>
+                    <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
+                      <option value="edge">Edge Extend</option>
+                      <option value="solid">Solid Color</option>
+                      <option value="transparent">Transparent</option>
+                    </select>
+                    {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
+                  </div>
+                  <button className="subtle full-btn" onClick={applyExpandCanvas} disabled={!fileName || busy}>1. Expand & Mask Border</button>
+                  <small className="hint-text">MI-GAN uses a 512×512 repair crop; moderate border extensions work best.</small>
+                </div>
+
+                <div className="insp-actions">
+                  {showResult && (
+                    <div className="row-inputs">
+                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
+                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
+                    </div>
+                  )}
+                  {busy ? (
+                    <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                  ) : (
+                    <button className="primary full-btn" onClick={restore} disabled={!fileName}>✦ 2. Fill Expanded Border</button>
+                  )}
+                </div>
+              </>
+            )}
+
+            {workspace === "enhance" && (
+              <>
+                <div className="insp-section">
+                  <div className="insp-title">Enhancement Mode</div>
+                  <select className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
+                    <option value="sharpen">Sharpen (CPU, No Grain)</option>
+                    <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
+                    <option value="span2x">2× AI Upscale (SPAN)</option>
+                    <option value="span4x">4× AI Upscale (ClearReality)</option>
+                  </select>
+                  {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") && (
+                    <div className="insp-sub">
+                      <label className="slider-field"><span>Strength <b>{detailAmount}%</b></span><input type="range" min={0} max={100} value={detailAmount} onChange={e => setDetailAmount(Number(e.target.value))} /></label>
+                      {enhanceMode === "sharpen_grain" && (
+                        <label className="slider-field"><span>Grain <b>{grainAmount}%</b></span><input type="range" min={0} max={100} value={grainAmount} onChange={e => setGrainAmount(Number(e.target.value))} /></label>
+                      )}
+                      <label className="check-pill"><input type="checkbox" checked={enhanceMaskOnly} onChange={e => setEnhanceMaskOnly(e.target.checked)} />Apply to mask only</label>
+                    </div>
+                  )}
+                </div>
+
+                <div className="insp-actions">
+                  {showResult && (
+                    <div className="row-inputs">
+                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
+                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
+                    </div>
+                  )}
+                  {busy ? (
+                    <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                  ) : (
+                    <button className="primary full-btn" onClick={enhance} disabled={!fileName}>✨ Run Enhance</button>
+                  )}
+                </div>
+              </>
+            )}
+          </aside>
         </div>
 
         <div className={`status-line ${status === "error" ? "error" : ""}`}>

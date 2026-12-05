@@ -62,3 +62,20 @@ footer{margin-top:20px;border-top:1px solid #252c38;padding-top:16px;color:#6572
 .modal-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:#9aa8b8}.field.full{grid-column:1/-1}.field input,.field select{background:#1b2531;border:1px solid #344152;color:#dce5ef;border-radius:7px;padding:8px;font:12px 'DM Mono'}
 .modal-foot{margin-top:16px;padding-top:14px;border-top:1px solid #252e3b;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}.est-meta{display:flex;flex-direction:column;gap:3px;font-size:11px;color:#9aa8b8}.est-meta b{color:#70dfb9}.est-meta small{font-size:10px;color:#718095}
 @media(max-width:760px){.app-shell{padding:0 12px 24px}.controls{align-items:stretch;flex-direction:column}.canvas-stage{height:380px}.modal-grid{grid-template-columns:1fr}}
+
+.studio-body{display:grid;grid-template-columns:1fr 300px;gap:0;border-bottom:1px solid #222d39}
+.studio-main{min-width:0;padding:14px}
+.studio-main .canvas-frame{margin:0}
+.inspector{border-left:1px solid #222d39;background:#0e141c;padding:14px;display:flex;flex-direction:column;gap:12px;max-height:640px;overflow-y:auto}
+.insp-section{border:1px solid #202a36;border-radius:10px;padding:11px;background:#121923;display:flex;flex-direction:column;gap:9px}
+.insp-title{font:700 11px Manrope;color:#dce6f1;letter-spacing:.3px}
+.tool-pills{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.slider-field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:#9aa8b8}.slider-field span{display:flex;justify-content:space-between}.slider-field b{color:#70dfb9;font:11px 'DM Mono'}.slider-field input{width:100%;accent-color:#70dfb9}
+.insp-sub{display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:1px solid #1e2835}
+.link-btn{background:transparent;color:#70dfb9;padding:2px 0;font-size:11px;font-weight:500;text-align:left;border-radius:0}
+.link-btn:hover{text-decoration:underline}
+.insp-actions{margin-top:auto;display:flex;flex-direction:column;gap:8px}
+.full-btn{width:100%;padding:11px 14px}
+.full-select{width:100%;background:#1b2531;border:1px solid #344152;color:#dce5ef;border-radius:7px;padding:8px;font:11px 'DM Mono'}
+.status-line{margin-top:14px}
+@media(max-width:960px){.studio-body{grid-template-columns:1fr}.inspector{border-left:0;border-top:1px solid #222d39;max-height:none}}
