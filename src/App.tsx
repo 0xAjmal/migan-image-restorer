@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 type Engine = "webgpu" | "wasm";
-type EnhanceModelKey = "span1x" | "span2x" | "span4x";
+type EnhanceMode = "finegrain" | "span2x" | "span4x";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
 type Tool = "brush" | "eraser" | "box" | "lasso" | "crop";
-type MaxRes = "original" | "2048" | "1024";
+type ProcRes = "original" | "2048" | "1024";
 
 interface Point { x: number; y: number; }
 interface Rect { x: number; y: number; w: number; h: number; }
 
-const MAX_HISTORY = 25;
+type MaskCommand =
+  | { kind: "stroke"; eraser: boolean; brush: number; points: Point[] }
+  | { kind: "box"; rect: Rect }
+  | { kind: "lasso"; points: Point[] }
+  | { kind: "clear" };
 
 export default function App() {
   const imageCanvas = useRef<HTMLCanvasElement>(null);
@@ -18,20 +22,25 @@ export default function App() {
   const stageRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const workerRef = useRef<Worker | null>(null);
-  const originalRef = useRef<HTMLImageElement | null>(null);
+  const docBaseRef = useRef<HTMLCanvasElement | null>(null);
+  const appliedCropRef = useRef<Rect | null>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const historyRef = useRef<ImageData[]>([]);
-  const historyIdxRef = useRef<number>(-1);
+  const commandsRef = useRef<MaskCommand[]>([]);
+  const commandIdxRef = useRef<number>(0);
+  const activeStrokeRef = useRef<Point[]>([]);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
+  const [hasCrop, setHasCrop] = useState(false);
 
   const [fileName, setFileName] = useState("");
   const [dimensions, setDimensions] = useState("");
   const [tool, setTool] = useState<Tool>("brush");
   const [brush, setBrush] = useState(32);
-  const [maxRes, setMaxRes] = useState<MaxRes>("original");
-  const [enhanceModel, setEnhanceModel] = useState<EnhanceModelKey>("span1x");
+  const [procRes, setProcRes] = useState<ProcRes>("original");
+  const [enhanceMode, setEnhanceMode] = useState<EnhanceMode>("finegrain");
+  const [detailAmount, setDetailAmount] = useState(45);
+  const [grainAmount, setGrainAmount] = useState(14);
   const [engine, setEngine] = useState<Engine>(() => ("gpu" in navigator ? "webgpu" : "wasm"));
   const [status, setStatus] = useState<Status>("idle");
   const [message, setMessage] = useState("Open an image to begin.");
@@ -57,23 +66,9 @@ export default function App() {
   const slidingRef = useRef(false);
 
   const syncHistoryFlags = useCallback(() => {
-    setCanUndo(historyIdxRef.current > 0);
-    setCanRedo(historyIdxRef.current >= 0 && historyIdxRef.current < historyRef.current.length - 1);
+    setCanUndo(commandIdxRef.current > 0);
+    setCanRedo(commandIdxRef.current < commandsRef.current.length);
   }, []);
-
-  const pushHistory = useCallback(() => {
-    const mask = maskCanvas.current;
-    if (!mask) return;
-    const ctx = mask.getContext("2d", { willReadFrequently: true });
-    if (!ctx) return;
-    const snap = ctx.getImageData(0, 0, mask.width, mask.height);
-    const next = historyRef.current.slice(0, historyIdxRef.current + 1);
-    next.push(snap);
-    if (next.length > MAX_HISTORY) next.shift();
-    historyRef.current = next;
-    historyIdxRef.current = next.length - 1;
-    syncHistoryFlags();
-  }, [syncHistoryFlags]);
 
   const paintOverlay = useCallback((preview?: (ctx: CanvasRenderingContext2D, w: number, h: number) => void) => {
     const mask = maskCanvas.current;
@@ -94,25 +89,71 @@ export default function App() {
     if (preview) preview(ctx, width, height);
   }, []);
 
-  const undo = useCallback(() => {
-    if (busy || historyIdxRef.current <= 0) return;
+  const replayMask = useCallback((count: number) => {
     const mask = maskCanvas.current;
     if (!mask) return;
-    historyIdxRef.current -= 1;
-    mask.getContext("2d")!.putImageData(historyRef.current[historyIdxRef.current], 0, 0);
+    const mctx = mask.getContext("2d")!;
+    mctx.fillStyle = "white";
+    mctx.fillRect(0, 0, mask.width, mask.height);
+
+    const cmds = commandsRef.current.slice(0, count);
+    for (const cmd of cmds) {
+      if (cmd.kind === "clear") {
+        mctx.fillStyle = "white";
+        mctx.fillRect(0, 0, mask.width, mask.height);
+      } else if (cmd.kind === "box") {
+        mctx.fillStyle = "black";
+        mctx.fillRect(cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h);
+      } else if (cmd.kind === "lasso" && cmd.points.length >= 3) {
+        mctx.fillStyle = "black";
+        mctx.beginPath();
+        mctx.moveTo(cmd.points[0].x, cmd.points[0].y);
+        for (let i = 1; i < cmd.points.length; i++) mctx.lineTo(cmd.points[i].x, cmd.points[i].y);
+        mctx.closePath();
+        mctx.fill();
+      } else if (cmd.kind === "stroke" && cmd.points.length > 0) {
+        const color = cmd.eraser ? "white" : "black";
+        if (cmd.points.length === 1) {
+          mctx.fillStyle = color;
+          mctx.beginPath();
+          mctx.arc(cmd.points[0].x, cmd.points[0].y, cmd.brush / 2, 0, Math.PI * 2);
+          mctx.fill();
+        } else {
+          mctx.strokeStyle = color;
+          mctx.lineWidth = cmd.brush;
+          mctx.lineCap = "round";
+          mctx.lineJoin = "round";
+          mctx.beginPath();
+          mctx.moveTo(cmd.points[0].x, cmd.points[0].y);
+          for (let i = 1; i < cmd.points.length; i++) mctx.lineTo(cmd.points[i].x, cmd.points[i].y);
+          mctx.stroke();
+        }
+      }
+    }
     paintOverlay();
+  }, [paintOverlay]);
+
+  const pushCommand = useCallback((cmd: MaskCommand) => {
+    const next = commandsRef.current.slice(0, commandIdxRef.current);
+    next.push(cmd);
+    commandsRef.current = next;
+    commandIdxRef.current = next.length;
     syncHistoryFlags();
-  }, [busy, paintOverlay, syncHistoryFlags]);
+  }, [syncHistoryFlags]);
+
+  const undo = useCallback(() => {
+    if (busy || commandIdxRef.current <= 0) return;
+    commandIdxRef.current -= 1;
+    replayMask(commandIdxRef.current);
+    syncHistoryFlags();
+  }, [busy, replayMask, syncHistoryFlags]);
 
   const redo = useCallback(() => {
-    if (busy || historyIdxRef.current >= historyRef.current.length - 1) return;
-    const mask = maskCanvas.current;
-    if (!mask) return;
-    historyIdxRef.current += 1;
-    mask.getContext("2d")!.putImageData(historyRef.current[historyIdxRef.current], 0, 0);
-    paintOverlay();
+    if (busy || commandIdxRef.current >= commandsRef.current.length) return;
+    commandIdxRef.current += 1;
+    replayMask(commandIdxRef.current);
     syncHistoryFlags();
-  }, [busy, paintOverlay, syncHistoryFlags]);
+  }, [busy, replayMask, syncHistoryFlags]);
 
   useEffect(() => {
     return () => { workerRef.current?.terminate(); };
@@ -159,38 +200,33 @@ export default function App() {
     return () => stage.removeEventListener("wheel", onWheel);
   }, [fileName]);
 
-  function loadImageToCanvases(img: HTMLImageElement, resMode: MaxRes) {
+  function renderDocumentFromBase(crop: Rect | null) {
+    const doc = docBaseRef.current;
     const base = imageCanvas.current;
     const mask = maskCanvas.current;
     const overlay = overlayCanvas.current;
-    if (!base || !mask || !overlay) return;
+    if (!doc || !base || !mask || !overlay) return;
 
-    let w = img.naturalWidth;
-    let h = img.naturalHeight;
-    const limit = resMode === "original" ? Infinity : Number(resMode);
-    if (Math.max(w, h) > limit) {
-      const scale = limit / Math.max(w, h);
-      w = Math.max(1, Math.round(w * scale));
-      h = Math.max(1, Math.round(h * scale));
-    }
+    const r = crop ?? { x: 0, y: 0, w: doc.width, h: doc.height };
+    base.width = mask.width = overlay.width = r.w;
+    base.height = mask.height = overlay.height = r.h;
+    base.getContext("2d")!.drawImage(doc, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
 
-    base.width = mask.width = overlay.width = w;
-    base.height = mask.height = overlay.height = h;
-    base.getContext("2d")!.drawImage(img, 0, 0, w, h);
     const mctx = mask.getContext("2d")!;
     mctx.fillStyle = "white";
-    mctx.fillRect(0, 0, w, h);
+    mctx.fillRect(0, 0, r.w, r.h);
 
-    historyRef.current = [];
-    historyIdxRef.current = -1;
-    pushHistory();
+    commandsRef.current = [];
+    commandIdxRef.current = 0;
+    syncHistoryFlags();
     paintOverlay();
     resultCanvasRef.current = null;
     setShowResult(false);
     setCropRect(null);
     setZoom(1);
     setPan({ x: 0, y: 0 });
-    setDimensions(`${w.toLocaleString()} × ${h.toLocaleString()}`);
+    setHasCrop(crop !== null);
+    setDimensions(`${r.w.toLocaleString()} × ${r.h.toLocaleString()}`);
   }
 
   function openImage(file?: File) {
@@ -202,22 +238,19 @@ export default function App() {
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
-      originalRef.current = img;
-      loadImageToCanvases(img, maxRes);
+      const doc = document.createElement("canvas");
+      doc.width = img.naturalWidth;
+      doc.height = img.naturalHeight;
+      doc.getContext("2d")!.drawImage(img, 0, 0);
+      docBaseRef.current = doc;
+      appliedCropRef.current = null;
+      renderDocumentFromBase(null);
       setFileName(file.name);
       setMessage("Paint over the area you want to repair. Scroll to zoom, Space + drag to pan.");
       URL.revokeObjectURL(url);
     };
     img.onerror = () => setMessage("Could not decode this image.");
     img.src = url;
-  }
-
-  function handleMaxResChange(nextRes: MaxRes) {
-    setMaxRes(nextRes);
-    if (originalRef.current && fileName && !busy) {
-      loadImageToCanvases(originalRef.current, nextRes);
-      setMessage(`Working resolution updated (${nextRes === "original" ? "Original" : `Max ${nextRes}px`}).`);
-    }
   }
 
   function pointerPosition(e: React.PointerEvent<HTMLCanvasElement>): Point {
@@ -263,6 +296,7 @@ export default function App() {
 
     if (tool === "brush" || tool === "eraser") {
       lastPtRef.current = p;
+      activeStrokeRef.current = [p];
       const ctx = maskCanvas.current.getContext("2d")!;
       ctx.fillStyle = tool === "eraser" ? "white" : "black";
       ctx.beginPath();
@@ -296,6 +330,7 @@ export default function App() {
       ctx.lineTo(p.x, p.y);
       ctx.stroke();
       lastPtRef.current = p;
+      activeStrokeRef.current.push(p);
       paintOverlay();
     } else if (tool === "box" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
@@ -344,14 +379,18 @@ export default function App() {
 
     if (tool === "brush" || tool === "eraser") {
       lastPtRef.current = null;
-      pushHistory();
+      const pts = activeStrokeRef.current;
+      activeStrokeRef.current = [];
+      if (pts.length > 0) {
+        pushCommand({ kind: "stroke", eraser: tool === "eraser", brush, points: pts });
+      }
     } else if (tool === "box" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
       shapeStartRef.current = null;
       if (r.w > 1 && r.h > 1) {
         mctx.fillStyle = "black";
         mctx.fillRect(r.x, r.y, r.w, r.h);
-        pushHistory();
+        pushCommand({ kind: "box", rect: r });
       }
       paintOverlay();
     } else if (tool === "lasso") {
@@ -364,7 +403,7 @@ export default function App() {
         for (let i = 1; i < pts.length; i++) mctx.lineTo(pts[i].x, pts[i].y);
         mctx.closePath();
         mctx.fill();
-        pushHistory();
+        pushCommand({ kind: "lasso", points: pts });
       }
       paintOverlay();
     } else if (tool === "crop" && shapeStartRef.current) {
@@ -382,30 +421,26 @@ export default function App() {
   }
 
   function applyCrop() {
-    const base = imageCanvas.current;
-    const mask = maskCanvas.current;
-    const overlay = overlayCanvas.current;
-    if (!base || !mask || !overlay || !cropRect || cropRect.w < 16 || cropRect.h < 16) return;
-
-    const { x, y, w, h } = cropRect;
-    const imgSnap = base.getContext("2d")!.getImageData(x, y, w, h);
-    const maskSnap = mask.getContext("2d")!.getImageData(x, y, w, h);
-
-    base.width = mask.width = overlay.width = w;
-    base.height = mask.height = overlay.height = h;
-    base.getContext("2d")!.putImageData(imgSnap, 0, 0);
-    mask.getContext("2d")!.putImageData(maskSnap, 0, 0);
-
-    historyRef.current = [];
-    historyIdxRef.current = -1;
-    pushHistory();
-    paintOverlay();
-    setCropRect(null);
+    if (!cropRect || cropRect.w < 16 || cropRect.h < 16) return;
+    const prev = appliedCropRef.current;
+    const nextCrop: Rect = {
+      x: (prev ? prev.x : 0) + cropRect.x,
+      y: (prev ? prev.y : 0) + cropRect.y,
+      w: cropRect.w,
+      h: cropRect.h
+    };
+    appliedCropRef.current = nextCrop;
+    renderDocumentFromBase(nextCrop);
     setTool("brush");
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-    setDimensions(`${w.toLocaleString()} × ${h.toLocaleString()}`);
-    setMessage(`Cropped image to ${w.toLocaleString()} × ${h.toLocaleString()} pixels.`);
+    setMessage(`Cropped working area to ${nextCrop.w.toLocaleString()} × ${nextCrop.h.toLocaleString()} px (reversible via Reset crop).`);
+  }
+
+  function resetCrop() {
+    if (!docBaseRef.current) return;
+    appliedCropRef.current = null;
+    renderDocumentFromBase(null);
+    setTool("brush");
+    setMessage("Crop reset to full original dimensions.");
   }
 
   function cancelCrop() {
@@ -420,7 +455,7 @@ export default function App() {
     const ctx = mask.getContext("2d")!;
     ctx.fillStyle = "white";
     ctx.fillRect(0, 0, mask.width, mask.height);
-    pushHistory();
+    pushCommand({ kind: "clear" });
     paintOverlay();
     setMessage("Mask cleared.");
   }
@@ -432,7 +467,12 @@ export default function App() {
     return workerRef.current;
   }
 
-  function attachWorkerHandlers(worker: Worker, sourceCanvas: HTMLCanvasElement, doneMsg: string) {
+  function attachWorkerHandlers(
+    worker: Worker,
+    sourceCanvas: HTMLCanvasElement,
+    onResultCanvas: (rawOut: HTMLCanvasElement) => HTMLCanvasElement,
+    doneMsg: string
+  ) {
     worker.onmessage = (event: MessageEvent) => {
       const msg = event.data;
       if (msg.type === "progress") {
@@ -456,15 +496,19 @@ export default function App() {
         setStatus("running");
         setMessage(msg.message);
       } else if (msg.type === "result") {
-        const outCanvas = document.createElement("canvas");
-        outCanvas.width = msg.width;
-        outCanvas.height = msg.height;
-        const outCtx = outCanvas.getContext("2d")!;
-        outCtx.putImageData(new ImageData(new Uint8ClampedArray(msg.rgba), msg.width, msg.height), 0, 0);
-        resultCanvasRef.current = outCanvas;
+        const rawOut = document.createElement("canvas");
+        rawOut.width = msg.width;
+        rawOut.height = msg.height;
+        rawOut.getContext("2d")!.putImageData(
+          new ImageData(new Uint8ClampedArray(msg.rgba), msg.width, msg.height),
+          0,
+          0
+        );
+        const finalOut = onResultCanvas(rawOut);
+        resultCanvasRef.current = finalOut;
         setBeforeUrl(sourceCanvas.toDataURL("image/png"));
-        setAfterUrl(outCanvas.toDataURL("image/png"));
-        setDimensions(`${msg.width.toLocaleString()} × ${msg.height.toLocaleString()}`);
+        setAfterUrl(finalOut.toDataURL("image/png"));
+        setDimensions(`${finalOut.width.toLocaleString()} × ${finalOut.height.toLocaleString()}`);
         setSplit(50);
         setShowResult(true);
         setStatus("ready");
@@ -475,7 +519,7 @@ export default function App() {
         setStatus("error");
         setBusy(false);
         setProgress(null);
-        setMessage(`Inference failed: ${msg.message}. Try WASM if WebGPU ran out of memory, or lower Max res.`);
+        setMessage(`Inference failed: ${msg.message}. Try WASM if WebGPU ran out of memory, or lower Processing res.`);
       }
     };
 
@@ -487,45 +531,181 @@ export default function App() {
     };
   }
 
+  function findMaskBounds(mask: HTMLCanvasElement): Rect | null {
+    const { width: w, height: h } = mask;
+    const data = mask.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data;
+    let minX = w, minY = h, maxX = -1, maxY = -1;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (data[(y * w + x) * 4] < 128) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < minX || maxY < minY) return null;
+    const boxW = maxX - minX + 1;
+    const boxH = maxY - minY + 1;
+    const pad = Math.max(256, Math.round(Math.max(boxW, boxH) * 0.75));
+    const rx = Math.max(0, minX - pad);
+    const ry = Math.max(0, minY - pad);
+    const rx2 = Math.min(w, maxX + 1 + pad);
+    const ry2 = Math.min(h, maxY + 1 + pad);
+    return { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry };
+  }
+
   function restore() {
     const image = imageCanvas.current;
     const mask = maskCanvas.current;
     if (!image || !mask || !fileName || busy) return;
 
+    const roi = findMaskBounds(mask);
+    if (!roi) {
+      setStatus("error");
+      setMessage("Paint a repair mask over the area you want to restore first.");
+      return;
+    }
+
     setBusy(true);
     setStatus("loading");
     setProgress(null);
-    setMessage("Starting worker…");
+    setMessage(`Extracting ${roi.w.toLocaleString()} × ${roi.h.toLocaleString()} ROI…`);
 
-    const w = image.width;
-    const h = image.height;
-    const imageData = image.getContext("2d")!.getImageData(0, 0, w, h);
-    const maskData = mask.getContext("2d")!.getImageData(0, 0, w, h);
+    const limit = procRes === "original" ? Infinity : Number(procRes);
+    const scale = Math.max(roi.w, roi.h) > limit ? limit / Math.max(roi.w, roi.h) : 1;
+    const inferW = Math.max(1, Math.round(roi.w * scale));
+    const inferH = Math.max(1, Math.round(roi.h * scale));
+
+    const roiImgCanvas = document.createElement("canvas");
+    roiImgCanvas.width = inferW;
+    roiImgCanvas.height = inferH;
+    roiImgCanvas.getContext("2d")!.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+
+    const roiMaskCanvas = document.createElement("canvas");
+    roiMaskCanvas.width = inferW;
+    roiMaskCanvas.height = inferH;
+    const rmCtx = roiMaskCanvas.getContext("2d")!;
+    rmCtx.imageSmoothingEnabled = false;
+    rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+
+    const imageData = roiImgCanvas.getContext("2d")!.getImageData(0, 0, inferW, inferH);
+    const maskData = rmCtx.getImageData(0, 0, inferW, inferH);
     const ortPath = new URL("ort/", window.location.href).href;
     const worker = getWorker();
 
     attachWorkerHandlers(
       worker,
       image,
+      (rawRoiOut) => {
+        const fullOut = document.createElement("canvas");
+        fullOut.width = image.width;
+        fullOut.height = image.height;
+        const fctx = fullOut.getContext("2d")!;
+        fctx.drawImage(image, 0, 0);
+
+        // Composite repaired ROI onto full-resolution image, preserving untouched pixels outside the mask.
+        const roiScaled = document.createElement("canvas");
+        roiScaled.width = roi.w;
+        roiScaled.height = roi.h;
+        roiScaled.getContext("2d")!.drawImage(rawRoiOut, 0, 0, roi.w, roi.h);
+
+        const origRoi = image.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
+        const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
+        const maskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
+
+        for (let i = 0; i < repRoi.data.length; i += 4) {
+          if (maskRoi.data[i] >= 128) {
+            repRoi.data[i] = origRoi.data[i];
+            repRoi.data[i + 1] = origRoi.data[i + 1];
+            repRoi.data[i + 2] = origRoi.data[i + 2];
+            repRoi.data[i + 3] = 255;
+          }
+        }
+        fctx.putImageData(repRoi, roi.x, roi.y);
+        return fullOut;
+      },
       "Restoration complete. Drag the divider to compare, or use result as input for another pass."
     );
 
     const imgBuf = imageData.data.buffer.slice(0);
     const maskBuf = maskData.data.buffer.slice(0);
     worker.postMessage(
-      { type: "run", ortPath, engine, width: w, height: h, imageRgba: imgBuf, maskRgba: maskBuf },
+      { type: "run", ortPath, engine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
       [imgBuf, maskBuf]
     );
+  }
+
+  function runFineGrainEnhance(source: HTMLCanvasElement, detailPct: number, grainPct: number) {
+    const w = source.width;
+    const h = source.height;
+    const src = source.getContext("2d")!.getImageData(0, 0, w, h);
+    const outCanvas = document.createElement("canvas");
+    outCanvas.width = w;
+    outCanvas.height = h;
+    const outCtx = outCanvas.getContext("2d")!;
+    const out = outCtx.createImageData(w, h);
+
+    const s = src.data;
+    const d = out.data;
+    const amount = (detailPct / 100) * 1.6;
+    const grainAmp = (grainPct / 100) * 28;
+
+    let seed = 1337;
+    const nextRand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return (seed / 4294967296) - 0.5;
+    };
+
+    for (let y = 0; y < h; y++) {
+      const ym = Math.max(0, y - 1);
+      const yp = Math.min(h - 1, y + 1);
+      for (let x = 0; x < w; x++) {
+        const xm = Math.max(0, x - 1);
+        const xp = Math.min(w - 1, x + 1);
+        const idx = (y * w + x) * 4;
+        const lum = (0.299 * s[idx] + 0.587 * s[idx + 1] + 0.114 * s[idx + 2]) / 255;
+        const midWeight = 4 * lum * (1 - lum);
+        const grain = nextRand() * grainAmp * (0.35 + 0.65 * midWeight);
+
+        for (let c = 0; c < 3; c++) {
+          const center = s[idx + c];
+          const blur =
+            (s[(ym * w + xm) * 4 + c] + s[(ym * w + x) * 4 + c] * 2 + s[(ym * w + xp) * 4 + c] +
+             s[(y * w + xm) * 4 + c] * 2 + center * 4 + s[(y * w + xp) * 4 + c] * 2 +
+             s[(yp * w + xm) * 4 + c] + s[(yp * w + x) * 4 + c] * 2 + s[(yp * w + xp) * 4 + c]) / 16;
+          const sharpened = center + (center - blur) * amount + grain;
+          d[idx + c] = Math.max(0, Math.min(255, Math.round(sharpened)));
+        }
+        d[idx + 3] = 255;
+      }
+    }
+
+    outCtx.putImageData(out, 0, 0);
+    resultCanvasRef.current = outCanvas;
+    setBeforeUrl(source.toDataURL("image/png"));
+    setAfterUrl(outCanvas.toDataURL("image/png"));
+    setDimensions(`${w.toLocaleString()} × ${h.toLocaleString()}`);
+    setSplit(50);
+    setShowResult(true);
+    setStatus("ready");
+    setMessage("Fine-grain enhancement applied. Drag the divider to compare.");
   }
 
   function enhance() {
     const source = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
     if (!source || !fileName || busy) return;
 
+    if (enhanceMode === "finegrain") {
+      runFineGrainEnhance(source, detailAmount, grainAmount);
+      return;
+    }
+
     setBusy(true);
     setStatus("loading");
     setProgress(null);
-    setMessage("Starting AI enhancer…");
+    setMessage("Starting AI upscaler…");
 
     const w = source.width;
     const h = source.height;
@@ -536,37 +716,28 @@ export default function App() {
     attachWorkerHandlers(
       worker,
       source,
-      "AI enhancement complete. Drag the divider to compare, or export PNG."
+      (rawOut) => rawOut,
+      "AI upscale complete. Drag the divider to compare, or export PNG."
     );
 
     const imgBuf = imageData.data.buffer.slice(0);
     worker.postMessage(
-      { type: "enhance", ortPath, engine, modelKey: enhanceModel, width: w, height: h, imageRgba: imgBuf },
+      { type: "enhance", ortPath, engine, modelKey: enhanceMode, width: w, height: h, imageRgba: imgBuf },
       [imgBuf]
     );
   }
 
   function useResultAsInput() {
     const res = resultCanvasRef.current;
-    const base = imageCanvas.current;
-    const mask = maskCanvas.current;
-    const overlay = overlayCanvas.current;
-    if (!res || !base || !mask || !overlay) return;
-    base.width = mask.width = overlay.width = res.width;
-    base.height = mask.height = overlay.height = res.height;
-    base.getContext("2d")!.drawImage(res, 0, 0);
-    const mctx = mask.getContext("2d")!;
-    mctx.fillStyle = "white";
-    mctx.fillRect(0, 0, mask.width, mask.height);
-    historyRef.current = [];
-    historyIdxRef.current = -1;
-    pushHistory();
-    paintOverlay();
-    setShowResult(false);
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-    setDimensions(`${res.width.toLocaleString()} × ${res.height.toLocaleString()}`);
-    setMessage("Result loaded as new input. Paint a mask or run another pass.");
+    if (!res) return;
+    const doc = document.createElement("canvas");
+    doc.width = res.width;
+    doc.height = res.height;
+    doc.getContext("2d")!.drawImage(res, 0, 0);
+    docBaseRef.current = doc;
+    appliedCropRef.current = null;
+    renderDocumentFromBase(null);
+    setMessage("Result loaded as new working document. Paint a mask or run another pass.");
   }
 
   function download() {
@@ -610,11 +781,11 @@ export default function App() {
             <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{dimensions || "PNG · JPG · WEBP"}</span></div>
           </div>
           <div className="tool-actions">
-            <label className="engine-select">Max res
-              <select value={maxRes} onChange={e => handleMaxResChange(e.target.value as MaxRes)} disabled={busy}>
+            <label className="engine-select" title="Bounds inference memory without shrinking your exported image">Processing res
+              <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={busy}>
                 <option value="original">Original</option>
-                <option value="2048">2048px</option>
-                <option value="1024">1024px</option>
+                <option value="2048">Max 2048px</option>
+                <option value="1024">Max 1024px</option>
               </select>
             </label>
             <label className="engine-select">Engine
@@ -643,6 +814,9 @@ export default function App() {
                 <button className="primary small-btn" onClick={applyCrop}>Apply crop</button>
                 <button className="subtle small-btn" onClick={cancelCrop}>Cancel</button>
               </>
+            )}
+            {hasCrop && !showResult && (
+              <button className="subtle small-btn" onClick={resetCrop} disabled={busy}>Reset crop</button>
             )}
           </div>
           <div className="tool-group">
@@ -713,7 +887,7 @@ export default function App() {
           </div>
           <div className="canvas-foot">
             <span><i className="red-dot" /> Repair mask · Scroll to zoom · Space + drag to pan</span>
-            <span>Original dimensions preserved in export</span>
+            <span>Working dimensions preserved in export</span>
           </div>
         </div>
 
@@ -721,6 +895,16 @@ export default function App() {
           <div className="brush-control">
             <label htmlFor="brush">Brush / Eraser size <b>{brush}px</b></label>
             <input id="brush" type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} disabled={tool !== "brush" && tool !== "eraser"} />
+            {enhanceMode === "finegrain" && (
+              <div className="enhance-sliders">
+                <label>Detail <b>{detailAmount}%</b>
+                  <input type="range" min="0" max="100" value={detailAmount} onChange={e => setDetailAmount(Number(e.target.value))} />
+                </label>
+                <label>Grain <b>{grainAmount}%</b>
+                  <input type="range" min="0" max="100" value={grainAmount} onChange={e => setGrainAmount(Number(e.target.value))} />
+                </label>
+              </div>
+            )}
           </div>
           <div className="control-buttons">
             {showResult && (
@@ -730,10 +914,10 @@ export default function App() {
               </>
             )}
             <label className="engine-select">Enhance
-              <select value={enhanceModel} onChange={e => setEnhanceModel(e.target.value as EnhanceModelKey)} disabled={busy}>
-                <option value="span1x">1× Fine-Grain (SPAN)</option>
-                <option value="span2x">2× Upscale (SPAN)</option>
-                <option value="span4x">4× ClearReality (SPAN)</option>
+              <select value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
+                <option value="finegrain">Fine-Grain + Detail (Instant)</option>
+                <option value="span2x">2× AI Upscale (SPAN)</option>
+                <option value="span4x">4× AI Upscale (ClearReality)</option>
               </select>
             </label>
             <button className="subtle" onClick={enhance} disabled={!fileName || busy}>{busy ? "Working…" : "✨ Enhance"}</button>
@@ -751,8 +935,8 @@ export default function App() {
       </section>
 
       <section className="notes">
-        <div><span className="note-number">01</span><strong>Mask precisely</strong><p>Use Brush, Eraser, Box, or Lasso with zoom & pan. Undo/Redo with Ctrl+Z / Ctrl+Y.</p></div>
-        <div><span className="note-number">02</span><strong>Non-blocking inference</strong><p>MI-GAN runs in a Web Worker with WebGPU or WASM and caches the model after the first download.</p></div>
+        <div><span className="note-number">01</span><strong>Mask precisely</strong><p>Use Brush, Eraser, Box, or Lasso with zoom & pan. Vector undo/redo keeps memory tiny.</p></div>
+        <div><span className="note-number">02</span><strong>Bounded ROI inference</strong><p>MI-GAN extracts only the masked region with context padding and composites back at full working resolution.</p></div>
         <div><span className="note-number">03</span><strong>Compare & iterate</strong><p>Drag the Before/After divider to inspect repairs, then export PNG or click Use result as input.</p></div>
       </section>
       <footer>MI-GAN is an image-inpainting model. Results are generated estimates, not recovered original pixels.</footer>

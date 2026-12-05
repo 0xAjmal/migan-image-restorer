@@ -3,29 +3,33 @@ import * as ort from "onnxruntime-web";
 const MODEL_CACHE_NAME = "migan-model-v1";
 const MIGAN_URL = "https://huggingface.co/edgetools/migan/resolve/main/migan_pipeline_v2.onnx";
 
-const ENHANCE_MODELS = {
-  span1x: {
-    url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/1x-SuperScale_SPAN.onnx",
-    scale: 1,
-    tile: 256,
-    overlap: 16,
-    label: "1x Fine-Grain SPAN (~1.6 MB)"
-  },
+interface EnhanceModelSpec {
+  url: string;
+  scale: 2 | 4;
+  tile: number;
+  overlap: number;
+  padMultiple: number;
+  label: string;
+}
+
+const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
   span2x: {
     url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/2x-spanx2-ch48.onnx",
     scale: 2,
-    tile: 256,
+    tile: 512,
     overlap: 16,
+    padMultiple: 8,
     label: "2x Upscale SPAN (~1.6 MB)"
   },
   span4x: {
     url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/4x-ClearRealityV1-fp32-opset17.onnx",
     scale: 4,
-    tile: 192,
+    tile: 320,
     overlap: 16,
+    padMultiple: 8,
     label: "4x ClearReality SPAN (~1.6 MB)"
   }
-} as const;
+};
 
 type Engine = "webgpu" | "wasm";
 type EnhanceModelKey = keyof typeof ENHANCE_MODELS;
@@ -171,7 +175,7 @@ async function handleInpaint(msg: InpaintRequest) {
 
   self.postMessage({
     type: "status",
-    message: `Running MI-GAN (${msg.engine.toUpperCase()}) on ${w.toLocaleString()} × ${h.toLocaleString()} pixels…`
+    message: `Running MI-GAN (${msg.engine.toUpperCase()}) on ${w.toLocaleString()} × ${h.toLocaleString()} ROI…`
   });
 
   const output = await session.run({
@@ -180,7 +184,12 @@ async function handleInpaint(msg: InpaintRequest) {
   });
 
   const outputName = session.outputNames.includes("result") ? "result" : session.outputNames[0];
-  const data = output[outputName].data as Uint8Array;
+  const tensor = output[outputName];
+  if (!tensor || tensor.dims.length !== 4 || tensor.dims[1] !== 3 || tensor.dims[2] !== h || tensor.dims[3] !== w) {
+    throw new Error(`Unexpected MI-GAN output shape: [${tensor?.dims?.join(", ") ?? "none"}]`);
+  }
+
+  const data = tensor.data as Uint8Array;
   const outRgba = new Uint8ClampedArray(4 * pixels);
   for (let p = 0; p < pixels; p++) {
     outRgba[p * 4] = data[p];
@@ -195,19 +204,31 @@ async function handleInpaint(msg: InpaintRequest) {
   );
 }
 
+function padToMultiple(val: number, multiple: number): number {
+  const rem = val % multiple;
+  return rem === 0 ? val : val + (multiple - rem);
+}
+
 async function handleEnhance(msg: EnhanceRequest) {
   const spec = ENHANCE_MODELS[msg.modelKey];
+  if (!spec) {
+    throw new Error(`Unknown enhance model key: ${String(msg.modelKey)}`);
+  }
+
   const session = await getSession(msg.ortPath, msg.engine, spec.url, spec.label);
+  if (session.inputNames.length < 1 || session.outputNames.length < 1) {
+    throw new Error(`Invalid ONNX model I/O contract for ${spec.label}`);
+  }
   const inputName = session.inputNames[0];
   const outputName = session.outputNames[0];
 
   const { width: w, height: h } = msg;
-  const { scale, tile, overlap } = spec;
+  const { scale, tile, overlap, padMultiple } = spec;
   const outW = w * scale;
   const outH = h * scale;
 
   const srcRgba = new Uint8ClampedArray(msg.imageRgba);
-  const outRgba = new Uint8ClampedArray(4 * outW * outH);
+  let outRgba: Uint8ClampedArray | null = null;
 
   const cols = Math.max(1, Math.ceil(w / tile));
   const rows = Math.max(1, Math.ceil(h / tile));
@@ -227,15 +248,17 @@ async function handleEnhance(msg: EnhanceRequest) {
       const padRight = Math.min(w, xEnd + overlap);
       const padBottom = Math.min(h, yEnd + overlap);
 
-      const tw = padRight - padLeft;
-      const th = padBottom - padTop;
+      const rawTw = padRight - padLeft;
+      const rawTh = padBottom - padTop;
+      const tw = padToMultiple(rawTw, padMultiple);
+      const th = padToMultiple(rawTh, padMultiple);
       const tPixels = tw * th;
 
       const tileRgb = new Float32Array(3 * tPixels);
       for (let py = 0; py < th; py++) {
-        const sy = padTop + py;
+        const sy = Math.min(padBottom - 1, padTop + py);
         for (let px = 0; px < tw; px++) {
-          const sx = padLeft + px;
+          const sx = Math.min(padRight - 1, padLeft + px);
           const srcIdx = (sy * w + sx) * 4;
           const dstIdx = py * tw + px;
           tileRgb[dstIdx] = srcRgba[srcIdx] / 255;
@@ -254,11 +277,28 @@ async function handleEnhance(msg: EnhanceRequest) {
       const outMap = await session.run({
         [inputName]: new ort.Tensor("float32", tileRgb, [1, 3, th, tw])
       });
-      const outData = outMap[outputName].data as Float32Array;
-      const outTw = tw * scale;
-      const outTh = th * scale;
-      const outTPixels = outTw * outTh;
+      const outTensor = outMap[outputName];
+      const expectedH = th * scale;
+      const expectedW = tw * scale;
+      if (
+        !outTensor ||
+        outTensor.type !== "float32" ||
+        outTensor.dims.length !== 4 ||
+        outTensor.dims[1] !== 3 ||
+        outTensor.dims[2] !== expectedH ||
+        outTensor.dims[3] !== expectedW
+      ) {
+        throw new Error(
+          `Model output contract mismatch for ${spec.label}: expected float32 [1, 3, ${expectedH}, ${expectedW}], got ${outTensor?.type ?? "none"} [${outTensor?.dims?.join(", ") ?? "none"}]`
+        );
+      }
 
+      if (!outRgba) {
+        outRgba = new Uint8ClampedArray(4 * outW * outH);
+      }
+
+      const outData = outTensor.data as Float32Array;
+      const outTPixels = expectedW * expectedH;
       const validX0 = (xStart - padLeft) * scale;
       const validY0 = (yStart - padTop) * scale;
       const validW = (xEnd - xStart) * scale;
@@ -272,7 +312,7 @@ async function handleEnhance(msg: EnhanceRequest) {
         for (let px = 0; px < validW; px++) {
           const sx = validX0 + px;
           const dx = dstX0 + px;
-          const sIdx = sy * outTw + sx;
+          const sIdx = sy * expectedW + sx;
           const dIdx = (dy * outW + dx) * 4;
           outRgba[dIdx] = Math.max(0, Math.min(255, Math.round(outData[sIdx] * 255)));
           outRgba[dIdx + 1] = Math.max(0, Math.min(255, Math.round(outData[outTPixels + sIdx] * 255)));
@@ -281,6 +321,10 @@ async function handleEnhance(msg: EnhanceRequest) {
         }
       }
     }
+  }
+
+  if (!outRgba) {
+    throw new Error("Enhancement produced no output tiles.");
   }
 
   self.postMessage(
