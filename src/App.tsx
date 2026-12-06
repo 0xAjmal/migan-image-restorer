@@ -221,8 +221,8 @@ export default function App() {
   const [frameColor, setFrameColor] = useState("#10131a");
 
   // Expand / Outpaint workspace states
-  const [expandLeft, setExpandLeft] = useState(128);
-  const [expandRight, setExpandRight] = useState(128);
+  const [expandLeft, setExpandLeft] = useState(0);
+  const [expandRight, setExpandRight] = useState(0);
   const [expandTop, setExpandTop] = useState(0);
   const [expandBottom, setExpandBottom] = useState(0);
   const [anchorX, setAnchorX] = useState<0 | 1 | 2>(1);
@@ -610,7 +610,7 @@ export default function App() {
     ctx.restore();
   }
 
-  const canPaint = workspace === "restore" || workspace === "expand";
+  const canPaint = workspace === "restore";
 
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (!maskCanvas.current || busy) return;
@@ -921,24 +921,70 @@ export default function App() {
     setMessage(`Frame applied (${out.width} × ${out.height} px).`);
   }
 
-  // Expand / Outpaint workspace
-  function applyExpandCanvas() {
-    const base = imageCanvas.current;
-    if (!base) return;
-    const targetW = base.width + expandLeft + expandRight;
-    const targetH = base.height + expandTop + expandBottom;
-    if (targetW === base.width && targetH === base.height) {
-      setMessage("Increase at least one border expansion value (> 0 px) first.");
-      return;
+  // Expand / Outpaint workspace (automatic live preview from current committed document state)
+  const previewOutpaint = useCallback(
+    (l: number, r: number, t: number, b: number, ax: 0 | 1 | 2, ay: 0 | 1 | 2, bg: ExpandBgMode, solid: string) => {
+      const state = docStatesRef.current[docStateIdxRef.current];
+      if (!state) return;
+      const src = state.canvas;
+      if (l === 0 && r === 0 && t === 0 && b === 0) {
+        loadWorkingCanvas(src, state.crop);
+        return;
+      }
+      const targetW = src.width + l + r;
+      const targetH = src.height + t + b;
+      if (targetW * targetH > MAX_SOURCE_PIXELS) {
+        setStatus("error");
+        setMessage(`Expanded canvas (${targetW} × ${targetH}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`);
+        return;
+      }
+      // Compute effective anchor based on explicit left/right/top/bottom offsets
+      const { canvas, mask } = expandCanvasForOutpaint(
+        src,
+        targetW,
+        targetH,
+        l + r > 0 ? (l === 0 ? 0 : r === 0 ? 2 : ax) : 1,
+        t + b > 0 ? (t === 0 ? 0 : b === 0 ? 2 : ay) : 1,
+        bg,
+        solid
+      );
+      loadWorkingCanvas(canvas, state.crop, mask);
+      setStatus("ready");
+      setMessage(`Outpaint preview: ${targetW.toLocaleString()} × ${targetH.toLocaleString()} px. Click Generate Outpaint to fill.`);
+    },
+    [loadWorkingCanvas]
+  );
+
+  function applyOutpaintRatio(targetRatio: number, label: string) {
+    const state = docStatesRef.current[docStateIdxRef.current];
+    if (!state) return;
+    const src = state.canvas;
+    const curRatio = src.width / Math.max(1, src.height);
+    let addW = 0;
+    let addH = 0;
+    if (curRatio < targetRatio) {
+      addW = Math.max(0, Math.round(src.height * targetRatio) - src.width);
+    } else if (curRatio > targetRatio) {
+      addH = Math.max(0, Math.round(src.width / targetRatio) - src.height);
     }
-    if (targetW * targetH > MAX_SOURCE_PIXELS) {
-      setStatus("error");
-      setMessage(`Expanded canvas (${targetW} × ${targetH}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`);
-      return;
-    }
-    const { canvas, mask } = expandCanvasForOutpaint(base, targetW, targetH, anchorX, anchorY, expandBg, expandSolid);
-    pushDocumentState(canvas, { id: String(Date.now()), kind: "crop", label: `Expand (${targetW}×${targetH})`, crop: { x: 0, y: 0, w: targetW, h: targetH } }, undefined, mask);
-    setMessage(`Canvas expanded to ${targetW} × ${targetH} px and border auto-masked. Click Fill Expanded Border to run MI-GAN.`);
+    const l = anchorX === 0 ? 0 : anchorX === 2 ? addW : Math.floor(addW / 2);
+    const r = addW - l;
+    const t = anchorY === 0 ? 0 : anchorY === 2 ? addH : Math.floor(addH / 2);
+    const b = addH - t;
+    setExpandLeft(l);
+    setExpandRight(r);
+    setExpandTop(t);
+    setExpandBottom(b);
+    previewOutpaint(l, r, t, b, anchorX, anchorY, expandBg, expandSolid);
+    setMessage(`Preset ${label}: ${src.width + addW} × ${src.height + addH} px ready.`);
+  }
+
+  function applyUniformExpand(px: number) {
+    setExpandLeft(px);
+    setExpandRight(px);
+    setExpandTop(px);
+    setExpandBottom(px);
+    previewOutpaint(px, px, px, px, 1, 1, expandBg, expandSolid);
   }
 
   function getWorker(): Worker {
@@ -1530,12 +1576,27 @@ export default function App() {
             {workspace === "expand" && (
               <>
                 <div className="insp-section">
-                  <div className="insp-title">Expand Borders (px)</div>
+                  <div className="insp-title">Aspect Ratio & Quick Presets</div>
+                  <div className="tool-pills">
+                    <button className="tool-btn" onClick={() => applyOutpaintRatio(16 / 9, "16:9")} disabled={!fileName || busy}>16:9</button>
+                    <button className="tool-btn" onClick={() => applyOutpaintRatio(9 / 16, "9:16")} disabled={!fileName || busy}>9:16</button>
+                    <button className="tool-btn" onClick={() => applyOutpaintRatio(4 / 5, "4:5")} disabled={!fileName || busy}>4:5</button>
+                    <button className="tool-btn" onClick={() => applyOutpaintRatio(1, "1:1")} disabled={!fileName || busy}>1:1</button>
+                    <button className="tool-btn" onClick={() => applyOutpaintRatio(3 / 2, "3:2")} disabled={!fileName || busy}>3:2</button>
+                    <button className="tool-btn" onClick={() => applyOutpaintRatio(4 / 3, "4:3")} disabled={!fileName || busy}>4:3</button>
+                    <button className="tool-btn" onClick={() => applyUniformExpand(64)} disabled={!fileName || busy}>+64px</button>
+                    <button className="tool-btn" onClick={() => applyUniformExpand(128)} disabled={!fileName || busy}>+128px</button>
+                    <button className="tool-btn" onClick={() => applyUniformExpand(0)} disabled={!fileName || busy}>Reset</button>
+                  </div>
+                </div>
+
+                <div className="insp-section">
+                  <div className="insp-title">Custom Borders (px)</div>
                   <div className="adj-sliders">
-                    <label>Left<input type="number" min={0} max={2048} value={expandLeft} onChange={e => setExpandLeft(Number(e.target.value) || 0)} /></label>
-                    <label>Right<input type="number" min={0} max={2048} value={expandRight} onChange={e => setExpandRight(Number(e.target.value) || 0)} /></label>
-                    <label>Top<input type="number" min={0} max={2048} value={expandTop} onChange={e => setExpandTop(Number(e.target.value) || 0)} /></label>
-                    <label>Bottom<input type="number" min={0} max={2048} value={expandBottom} onChange={e => setExpandBottom(Number(e.target.value) || 0)} /></label>
+                    <label>Left<input type="number" min={0} max={2048} value={expandLeft} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandLeft(v); previewOutpaint(v, expandRight, expandTop, expandBottom, anchorX, anchorY, expandBg, expandSolid); }} /></label>
+                    <label>Right<input type="number" min={0} max={2048} value={expandRight} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandRight(v); previewOutpaint(expandLeft, v, expandTop, expandBottom, anchorX, anchorY, expandBg, expandSolid); }} /></label>
+                    <label>Top<input type="number" min={0} max={2048} value={expandTop} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandTop(v); previewOutpaint(expandLeft, expandRight, v, expandBottom, anchorX, anchorY, expandBg, expandSolid); }} /></label>
+                    <label>Bottom<input type="number" min={0} max={2048} value={expandBottom} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandBottom(v); previewOutpaint(expandLeft, expandRight, expandTop, v, anchorX, anchorY, expandBg, expandSolid); }} /></label>
                   </div>
                 </div>
 
@@ -1547,20 +1608,32 @@ export default function App() {
                         <button
                           key={`${ax}-${ay}`}
                           className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
-                          onClick={() => { setAnchorX(ax as 0 | 1 | 2); setAnchorY(ay as 0 | 1 | 2); }}
+                          onClick={() => {
+                            const nx = ax as 0 | 1 | 2;
+                            const ny = ay as 0 | 1 | 2;
+                            setAnchorX(nx);
+                            setAnchorY(ny);
+                            const addW = expandLeft + expandRight;
+                            const addH = expandTop + expandBottom;
+                            const l = nx === 0 ? 0 : nx === 2 ? addW : Math.floor(addW / 2);
+                            const r = addW - l;
+                            const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
+                            const b = addH - t;
+                            setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
+                            previewOutpaint(l, r, t, b, nx, ny, expandBg, expandSolid);
+                          }}
                           title={`Anchor (${ax},${ay})`}
                         />
                       )))}
                     </div>
-                    <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
+                    <select value={expandBg} onChange={e => { const bg = e.target.value as ExpandBgMode; setExpandBg(bg); previewOutpaint(expandLeft, expandRight, expandTop, expandBottom, anchorX, anchorY, bg, expandSolid); }}>
                       <option value="edge">Edge Extend</option>
                       <option value="solid">Solid Color</option>
                       <option value="transparent">Transparent</option>
                     </select>
-                    {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
+                    {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => { const c = e.target.value; setExpandSolid(c); previewOutpaint(expandLeft, expandRight, expandTop, expandBottom, anchorX, anchorY, expandBg, c); }} />}
                   </div>
-                  <button className="subtle full-btn" onClick={applyExpandCanvas} disabled={!fileName || busy}>1. Expand & Mask Border</button>
-                  <small className="hint-text">MI-GAN uses a 512×512 repair crop; moderate border extensions work best.</small>
+                  <small className="hint-text">Canvas updates automatically. Drag to pan; MI-GAN works best on 32–128px extensions.</small>
                 </div>
 
                 <div className="insp-actions">
@@ -1573,7 +1646,7 @@ export default function App() {
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
-                    <button className="primary full-btn" onClick={restore} disabled={!fileName}>✦ 2. Fill Expanded Border</button>
+                    <button className="primary full-btn" onClick={restore} disabled={!fileName || (expandLeft + expandRight + expandTop + expandBottom === 0)}>✦ Generate Outpaint</button>
                   )}
                 </div>
               </>
