@@ -198,15 +198,23 @@ async function releaseSession() {
   }
 }
 
-async function resolveEffectiveEngine(preferred: Engine): Promise<Engine> {
-  if (preferred === "wasm") return "wasm";
-  const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
-  if (!gpu) return "wasm";
+interface GpuAdapterLike {
+  info?: { vendor?: string; architecture?: string; description?: string };
+}
+
+async function resolveEffectiveEngine(preferred: Engine): Promise<{ engine: Engine; gpuLabel: string }> {
+  if (preferred === "wasm") return { engine: "wasm", gpuLabel: "" };
+  const gpu = (navigator as Navigator & {
+    gpu?: { requestAdapter: (opts?: { powerPreference?: string }) => Promise<GpuAdapterLike | null> };
+  }).gpu;
+  if (!gpu) return { engine: "wasm", gpuLabel: "" };
   try {
-    const adapter = await gpu.requestAdapter();
-    return adapter ? "webgpu" : "wasm";
+    const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter) return { engine: "wasm", gpuLabel: "" };
+    const label = adapter.info?.description || adapter.info?.vendor || "WebGPU";
+    return { engine: "webgpu", gpuLabel: label };
   } catch {
-    return "wasm";
+    return { engine: "wasm", gpuLabel: "" };
   }
 }
 
@@ -215,23 +223,28 @@ async function getSession(
   ortPath: string,
   preferredEngine: Engine,
   asset: ModelAsset
-): Promise<{ session: ort.InferenceSession; effectiveEngine: Engine }> {
+): Promise<{ session: ort.InferenceSession; effectiveEngine: Engine; gpuLabel: string }> {
   if (!configured) {
     ort.env.wasm.wasmPaths = ortPath;
     ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
     ort.env.wasm.proxy = false;
+    ort.env.webgpu.powerPreference = "high-performance";
     configured = true;
   }
 
-  const effectiveEngine = await resolveEffectiveEngine(preferredEngine);
+  const { engine: effectiveEngine, gpuLabel } = await resolveEffectiveEngine(preferredEngine);
   const key = `${effectiveEngine}:${asset.url}`;
   if (cachedSession && cachedSessionKey === key) {
-    return { session: cachedSession, effectiveEngine };
+    return { session: cachedSession, effectiveEngine, gpuLabel };
   }
   await releaseSession();
 
   const modelBytes = await fetchModelWithProgress(requestId, ortPath, asset);
-  self.postMessage({ type: "status", requestId, message: `Initializing ${effectiveEngine.toUpperCase()} runtime…` });
+  self.postMessage({
+    type: "status",
+    requestId,
+    message: `Initializing ${effectiveEngine.toUpperCase()}${gpuLabel ? ` (${gpuLabel})` : ""} runtime…`
+  });
 
   try {
     const session = await ort.InferenceSession.create(modelBytes, {
@@ -240,17 +253,22 @@ async function getSession(
     });
     cachedSession = session;
     cachedSessionKey = key;
-    return { session, effectiveEngine };
+    return { session, effectiveEngine, gpuLabel };
   } catch (err) {
     if (effectiveEngine === "webgpu") {
-      self.postMessage({ type: "status", requestId, message: "WebGPU initialization failed; falling back to WASM…" });
+      const reason = err instanceof Error ? err.message : String(err);
+      self.postMessage({
+        type: "status",
+        requestId,
+        message: `WebGPU failed (${reason}); falling back to WASM…`
+      });
       const fallback = await ort.InferenceSession.create(modelBytes, {
         graphOptimizationLevel: "all",
         executionProviders: ["wasm"]
       });
       cachedSession = fallback;
       cachedSessionKey = `wasm:${asset.url}`;
-      return { session: fallback, effectiveEngine: "wasm" };
+      return { session: fallback, effectiveEngine: "wasm", gpuLabel: "" };
     }
     throw err;
   }
