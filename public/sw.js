@@ -1,4 +1,4 @@
-const SHELL_CACHE = "migan-shell-v2";
+const SHELL_CACHE = "migan-shell-v3";
 const SHELL_ASSETS = ["./", "./index.html", "./manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
@@ -20,19 +20,24 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
-  // Let Cache API in the worker handle large ONNX model files directly.
   if (url.pathname.endsWith(".onnx")) return;
 
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;
-      return fetch(request).then((res) => {
-        if (res.ok && (url.pathname.includes("/assets/") || url.pathname.includes("/ort/") || url.pathname.endsWith(".html"))) {
-          const clone = res.clone();
-          caches.open(SHELL_CACHE).then((cache) => cache.put(request, clone));
-        }
-        return res;
-      });
+      return fetch(request)
+        .then((res) => {
+          const ctype = res.headers.get("content-type") || "";
+          const isAssetOrOrt = url.pathname.includes("/assets/") || url.pathname.includes("/ort/");
+          const validAsset = isAssetOrOrt && !ctype.includes("text/html");
+          const validHtml = (url.pathname.endsWith(".html") || url.pathname.endsWith("/")) && ctype.includes("text/html");
+          if (res.ok && (validAsset || validHtml)) {
+            const clone = res.clone();
+            caches.open(SHELL_CACHE).then((cache) => cache.put(request, clone)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => new Response("Offline and not cached", { status: 503, statusText: "Service Unavailable" }));
     })
   );
 });

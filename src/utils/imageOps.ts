@@ -244,14 +244,59 @@ export function expandCanvasForOutpaint(
     ctx.fillStyle = solidColor;
     ctx.fillRect(0, 0, w, h);
   } else if (bgMode === "edge") {
-    ctx.drawImage(src, 0, 0, w, h);
-    ctx.filter = "blur(18px)";
-    ctx.drawImage(canvas, 0, 0);
+    // Mirror-reflect border strips outward for natural local color/texture continuity
+    const temp = document.createElement("canvas");
+    temp.width = w;
+    temp.height = h;
+    const tctx = temp.getContext("2d")!;
+    tctx.drawImage(src, offsetX, offsetY);
+
+    if (offsetX > 0) {
+      tctx.save();
+      tctx.translate(offsetX * 2, 0);
+      tctx.scale(-1, 1);
+      tctx.drawImage(src, 0, 0, Math.min(src.width, offsetX), src.height, 0, offsetY, Math.min(src.width, offsetX), src.height);
+      tctx.restore();
+    }
+    const rightGap = w - (offsetX + src.width);
+    if (rightGap > 0) {
+      const sw = Math.min(src.width, rightGap);
+      tctx.save();
+      tctx.translate((offsetX + src.width) * 2, 0);
+      tctx.scale(-1, 1);
+      tctx.drawImage(src, src.width - sw, 0, sw, src.height, offsetX + src.width - sw, offsetY, sw, src.height);
+      tctx.restore();
+    }
+    if (offsetY > 0) {
+      const sh = Math.min(src.height, offsetY);
+      tctx.save();
+      tctx.translate(0, offsetY * 2);
+      tctx.scale(1, -1);
+      tctx.drawImage(temp, 0, offsetY, w, sh, 0, offsetY, w, sh);
+      tctx.restore();
+    }
+    const bottomGap = h - (offsetY + src.height);
+    if (bottomGap > 0) {
+      const sh = Math.min(src.height, bottomGap);
+      tctx.save();
+      tctx.translate(0, (offsetY + src.height) * 2);
+      tctx.scale(1, -1);
+      tctx.drawImage(temp, 0, offsetY + src.height - sh, w, sh, 0, offsetY + src.height - sh, w, sh);
+      tctx.restore();
+    }
+
+    ctx.filter = "blur(10px)";
+    ctx.drawImage(temp, 0, 0);
     ctx.filter = "none";
   }
   ctx.drawImage(src, offsetX, offsetY);
 
-  // Paint newly exposed border as black (0 = inpaint) and original image area as white (255 = preserve)
+  // Inset the preserved white mask by 3px on expanded edges so feathering blends across the seam cleanly
+  const insetL = offsetX > 0 ? Math.min(3, Math.floor(src.width / 4)) : 0;
+  const insetR = offsetX + src.width < w ? Math.min(3, Math.floor(src.width / 4)) : 0;
+  const insetT = offsetY > 0 ? Math.min(3, Math.floor(src.height / 4)) : 0;
+  const insetB = offsetY + src.height < h ? Math.min(3, Math.floor(src.height / 4)) : 0;
+
   const mask = document.createElement("canvas");
   mask.width = w;
   mask.height = h;
@@ -259,7 +304,12 @@ export function expandCanvasForOutpaint(
   mctx.fillStyle = "black";
   mctx.fillRect(0, 0, w, h);
   mctx.fillStyle = "white";
-  mctx.fillRect(offsetX, offsetY, src.width, src.height);
+  mctx.fillRect(
+    offsetX + insetL,
+    offsetY + insetT,
+    Math.max(1, src.width - insetL - insetR),
+    Math.max(1, src.height - insetT - insetB)
+  );
 
   return { canvas, mask, offsetX, offsetY };
 }

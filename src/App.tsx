@@ -994,7 +994,11 @@ export default function App() {
         }
       };
 
-      worker.onerror = (err) => reject(new Error(err.message || "Worker execution failed."));
+      worker.onerror = (err) => {
+        workerRef.current?.terminate();
+        workerRef.current = null;
+        reject(new Error(err.message || "Worker execution failed."));
+      };
       worker.postMessage({ ...payload, requestId }, transfer);
     });
   }
