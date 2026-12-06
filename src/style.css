@@ -27,7 +27,8 @@ button,select,input{font:inherit}.app-shell{max-width:1220px;margin:0 auto;paddi
 .panel-card strong{font:700 12px Manrope;color:#dce6f1}
 .card-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 .row-inputs{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.row-inputs input[type=number],.row-inputs input[type=text],.row-inputs select{background:#1b2531;border:1px solid #344152;color:#dce5ef;border-radius:6px;padding:6px 8px;font:11px 'DM Mono';width:76px}
+.row-inputs input[type=number],.row-inputs input[type=text],.adj-sliders input[type=number]{background:#1b2531;border:1px solid #344152;color:#dce5ef;border-radius:6px;padding:6px 8px;font:11px 'DM Mono';width:76px}
+.row-inputs select{background:#1b2531;border:1px solid #344152;color:#dce5ef;border-radius:6px;padding:6px 8px;font:11px 'DM Mono';width:auto;min-width:115px;flex:1}
 .row-inputs input[type=color]{width:32px;height:28px;border:1px solid #344152;border-radius:6px;background:transparent;padding:1px;cursor:pointer}
 .adj-sliders{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}
 .adj-sliders label{display:flex;flex-direction:column;gap:3px;font-size:10px;color:#9aa8b8}.adj-sliders b{color:#70dfb9;font:10px 'DM Mono';margin-left:4px}.adj-sliders input{width:100%;accent-color:#70dfb9}

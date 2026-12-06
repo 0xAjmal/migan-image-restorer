@@ -244,21 +244,25 @@ export function expandCanvasForOutpaint(
     ctx.fillStyle = solidColor;
     ctx.fillRect(0, 0, w, h);
   } else if (bgMode === "edge") {
-    // Clamp-extend only the outermost 1px edge strips (no mirrored subjects)
+    // Clamp-extend outermost 1px edge strips AND all 4 corners (no black corners)
     const rightGap = w - (offsetX + src.width);
     const bottomGap = h - (offsetY + src.height);
     if (offsetX > 0) ctx.drawImage(src, 0, 0, 1, src.height, 0, offsetY, offsetX, src.height);
     if (rightGap > 0) ctx.drawImage(src, src.width - 1, 0, 1, src.height, offsetX + src.width, offsetY, rightGap, src.height);
     if (offsetY > 0) ctx.drawImage(src, 0, 0, src.width, 1, offsetX, 0, src.width, offsetY);
     if (bottomGap > 0) ctx.drawImage(src, 0, src.height - 1, src.width, 1, offsetX, offsetY + src.height, src.width, bottomGap);
+    if (offsetX > 0 && offsetY > 0) ctx.drawImage(src, 0, 0, 1, 1, 0, 0, offsetX, offsetY);
+    if (rightGap > 0 && offsetY > 0) ctx.drawImage(src, src.width - 1, 0, 1, 1, offsetX + src.width, 0, rightGap, offsetY);
+    if (offsetX > 0 && bottomGap > 0) ctx.drawImage(src, 0, src.height - 1, 1, 1, 0, offsetY + src.height, offsetX, bottomGap);
+    if (rightGap > 0 && bottomGap > 0) ctx.drawImage(src, src.width - 1, src.height - 1, 1, 1, offsetX + src.width, offsetY + src.height, rightGap, bottomGap);
   }
   ctx.drawImage(src, offsetX, offsetY);
 
-  // Inset the preserved white mask by 3px on expanded edges so feathering blends across the seam cleanly
-  const insetL = offsetX > 0 ? Math.min(3, Math.floor(src.width / 4)) : 0;
-  const insetR = offsetX + src.width < w ? Math.min(3, Math.floor(src.width / 4)) : 0;
-  const insetT = offsetY > 0 ? Math.min(3, Math.floor(src.height / 4)) : 0;
-  const insetB = offsetY + src.height < h ? Math.min(3, Math.floor(src.height / 4)) : 0;
+  // Inset the preserved white mask by 6px on expanded edges so feathering blends strictly inside real pixels
+  const insetL = offsetX > 0 ? Math.min(6, Math.floor(src.width / 4)) : 0;
+  const insetR = offsetX + src.width < w ? Math.min(6, Math.floor(src.width / 4)) : 0;
+  const insetT = offsetY > 0 ? Math.min(6, Math.floor(src.height / 4)) : 0;
+  const insetB = offsetY + src.height < h ? Math.min(6, Math.floor(src.height / 4)) : 0;
 
   const mask = document.createElement("canvas");
   mask.width = w;

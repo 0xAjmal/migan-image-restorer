@@ -1101,7 +1101,18 @@ export default function App() {
         const roiImgCanvas = document.createElement("canvas");
         roiImgCanvas.width = inferW;
         roiImgCanvas.height = inferH;
-        roiImgCanvas.getContext("2d")!.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+        const roiImgCtx = roiImgCanvas.getContext("2d")!;
+        roiImgCtx.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+
+        // Replace transparent pixels with neutral mid-gray before passing RGB to MI-GAN (avoids black-box artifacts)
+        const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
+        for (let p = 0; p < roiImgData.data.length; p += 4) {
+          if (roiImgData.data[p + 3] === 0) {
+            roiImgData.data[p] = 128;
+            roiImgData.data[p + 1] = 128;
+            roiImgData.data[p + 2] = 128;
+          }
+        }
 
         const roiMaskCanvas = document.createElement("canvas");
         roiMaskCanvas.width = inferW;
@@ -1110,7 +1121,7 @@ export default function App() {
         rmCtx.imageSmoothingEnabled = false;
         rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
 
-        const imgBuf = roiImgCanvas.getContext("2d")!.getImageData(0, 0, inferW, inferH).data.buffer.slice(0);
+        const imgBuf = roiImgData.data.buffer.slice(0);
         const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer.slice(0);
 
         const res = await runWorkerTask(
@@ -1139,7 +1150,12 @@ export default function App() {
 
         const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
         const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
+        const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
         const maskRoi = fmCtx.getImageData(0, 0, roi.w, roi.h);
+        // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
+        for (let p = 0; p < maskRoi.data.length; p += 4) {
+          if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
+        }
         const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
         outCtx.putImageData(new ImageData(new Uint8ClampedArray(blended), roi.w, roi.h), roi.x, roi.y);
       }
