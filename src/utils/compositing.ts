@@ -14,16 +14,18 @@ export function compositeMaskedRegion(
       out[p] = originalRgba[p];
       out[p + 1] = originalRgba[p + 1];
       out[p + 2] = originalRgba[p + 2];
+      out[p + 3] = originalRgba[p + 3];
     } else if (alpha >= 1) {
       out[p] = repairedRgba[p];
       out[p + 1] = repairedRgba[p + 1];
       out[p + 2] = repairedRgba[p + 2];
+      out[p + 3] = 255;
     } else {
       out[p] = Math.round(originalRgba[p] * (1 - alpha) + repairedRgba[p] * alpha);
       out[p + 1] = Math.round(originalRgba[p + 1] * (1 - alpha) + repairedRgba[p + 1] * alpha);
       out[p + 2] = Math.round(originalRgba[p + 2] * (1 - alpha) + repairedRgba[p + 2] * alpha);
+      out[p + 3] = Math.round(originalRgba[p + 3] * (1 - alpha) + 255 * alpha);
     }
-    out[p + 3] = originalRgba[p + 3];
   }
   return out;
 }

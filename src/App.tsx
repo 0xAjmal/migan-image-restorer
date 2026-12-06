@@ -227,7 +227,7 @@ export default function App() {
   const [expandBottom, setExpandBottom] = useState(0);
   const [anchorX, setAnchorX] = useState<0 | 1 | 2>(1);
   const [anchorY, setAnchorY] = useState<0 | 1 | 2>(1);
-  const [expandBg, setExpandBg] = useState<ExpandBgMode>("edge");
+  const [expandBg, setExpandBg] = useState<ExpandBgMode>("transparent");
   const [expandSolid, setExpandSolid] = useState("#000000");
 
   // Inference & Enhance states

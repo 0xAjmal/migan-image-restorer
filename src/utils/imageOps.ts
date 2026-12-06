@@ -244,50 +244,13 @@ export function expandCanvasForOutpaint(
     ctx.fillStyle = solidColor;
     ctx.fillRect(0, 0, w, h);
   } else if (bgMode === "edge") {
-    // Mirror-reflect border strips outward for natural local color/texture continuity
-    const temp = document.createElement("canvas");
-    temp.width = w;
-    temp.height = h;
-    const tctx = temp.getContext("2d")!;
-    tctx.drawImage(src, offsetX, offsetY);
-
-    if (offsetX > 0) {
-      tctx.save();
-      tctx.translate(offsetX * 2, 0);
-      tctx.scale(-1, 1);
-      tctx.drawImage(src, 0, 0, Math.min(src.width, offsetX), src.height, 0, offsetY, Math.min(src.width, offsetX), src.height);
-      tctx.restore();
-    }
+    // Clamp-extend only the outermost 1px edge strips (no mirrored subjects)
     const rightGap = w - (offsetX + src.width);
-    if (rightGap > 0) {
-      const sw = Math.min(src.width, rightGap);
-      tctx.save();
-      tctx.translate((offsetX + src.width) * 2, 0);
-      tctx.scale(-1, 1);
-      tctx.drawImage(src, src.width - sw, 0, sw, src.height, offsetX + src.width - sw, offsetY, sw, src.height);
-      tctx.restore();
-    }
-    if (offsetY > 0) {
-      const sh = Math.min(src.height, offsetY);
-      tctx.save();
-      tctx.translate(0, offsetY * 2);
-      tctx.scale(1, -1);
-      tctx.drawImage(temp, 0, offsetY, w, sh, 0, offsetY, w, sh);
-      tctx.restore();
-    }
     const bottomGap = h - (offsetY + src.height);
-    if (bottomGap > 0) {
-      const sh = Math.min(src.height, bottomGap);
-      tctx.save();
-      tctx.translate(0, (offsetY + src.height) * 2);
-      tctx.scale(1, -1);
-      tctx.drawImage(temp, 0, offsetY + src.height - sh, w, sh, 0, offsetY + src.height - sh, w, sh);
-      tctx.restore();
-    }
-
-    ctx.filter = "blur(10px)";
-    ctx.drawImage(temp, 0, 0);
-    ctx.filter = "none";
+    if (offsetX > 0) ctx.drawImage(src, 0, 0, 1, src.height, 0, offsetY, offsetX, src.height);
+    if (rightGap > 0) ctx.drawImage(src, src.width - 1, 0, 1, src.height, offsetX + src.width, offsetY, rightGap, src.height);
+    if (offsetY > 0) ctx.drawImage(src, 0, 0, src.width, 1, offsetX, 0, src.width, offsetY);
+    if (bottomGap > 0) ctx.drawImage(src, 0, src.height - 1, src.width, 1, offsetX, offsetY + src.height, src.width, bottomGap);
   }
   ctx.drawImage(src, offsetX, offsetY);
 
