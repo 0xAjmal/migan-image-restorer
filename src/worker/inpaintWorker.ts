@@ -202,18 +202,31 @@ interface GpuAdapterLike {
   info?: { vendor?: string; architecture?: string; description?: string };
 }
 
+let cachedWebGpuProbe: { available: boolean; gpuLabel: string } | null = null;
+
 async function resolveEffectiveEngine(preferred: Engine): Promise<{ engine: Engine; gpuLabel: string }> {
   if (preferred === "wasm") return { engine: "wasm", gpuLabel: "" };
+  if (cachedWebGpuProbe) {
+    return { engine: cachedWebGpuProbe.available ? "webgpu" : "wasm", gpuLabel: cachedWebGpuProbe.gpuLabel };
+  }
   const gpu = (navigator as Navigator & {
-    gpu?: { requestAdapter: (opts?: { powerPreference?: string }) => Promise<GpuAdapterLike | null> };
+    gpu?: { requestAdapter: () => Promise<GpuAdapterLike | null> };
   }).gpu;
-  if (!gpu) return { engine: "wasm", gpuLabel: "" };
+  if (!gpu) {
+    cachedWebGpuProbe = { available: false, gpuLabel: "" };
+    return { engine: "wasm", gpuLabel: "" };
+  }
   try {
-    const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
-    if (!adapter) return { engine: "wasm", gpuLabel: "" };
+    const adapter = await gpu.requestAdapter();
+    if (!adapter) {
+      cachedWebGpuProbe = { available: false, gpuLabel: "" };
+      return { engine: "wasm", gpuLabel: "" };
+    }
     const label = adapter.info?.description || adapter.info?.vendor || "WebGPU";
+    cachedWebGpuProbe = { available: true, gpuLabel: label };
     return { engine: "webgpu", gpuLabel: label };
   } catch {
+    cachedWebGpuProbe = { available: false, gpuLabel: "" };
     return { engine: "wasm", gpuLabel: "" };
   }
 }
@@ -228,7 +241,6 @@ async function getSession(
     ort.env.wasm.wasmPaths = ortPath;
     ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
     ort.env.wasm.proxy = false;
-    ort.env.webgpu.powerPreference = "high-performance";
     configured = true;
   }
 

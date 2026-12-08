@@ -1,5 +1,5 @@
 export type ResizeMode = "fit" | "fill" | "stretch";
-export type ExpandBgMode = "transparent" | "solid" | "edge";
+export type ExpandBgMode = "edge" | "solid";
 
 export interface AdjustmentValues {
   brightness: number; // -100..100
@@ -32,6 +32,7 @@ export interface TextOverlayOptions {
   xPct: number;
   yPct: number;
   fontSize: number;
+  fontFamily: string;
   color: string;
   strokeColor: string;
   align: CanvasTextAlign;
@@ -205,7 +206,7 @@ export function applyCanvasAdjustments(
   const working = document.createElement("canvas");
   working.width = w;
   working.height = h;
-  const wctx = working.getContext("2d")!;
+  const wctx = working.getContext("2d", { willReadFrequently: true })!;
   if (adj.blur > 0) wctx.filter = `blur(${adj.blur}px)`;
   wctx.drawImage(src, 0, 0);
   wctx.filter = "none";
@@ -221,14 +222,17 @@ export function applyCanvasAdjustments(
   return out;
 }
 
+/**
+ * Creates a clean transparent-border preview canvas + auto-masked border for Outpaint.
+ * The preview and BEFORE comparison stay transparent; `fillCanvasForOutpaint` applies
+ * Edge Extend or Solid Color only inside the buffer sent to MI-GAN.
+ */
 export function expandCanvasForOutpaint(
   src: HTMLCanvasElement,
   targetW: number,
   targetH: number,
   anchorX: 0 | 1 | 2,
-  anchorY: 0 | 1 | 2,
-  bgMode: ExpandBgMode,
-  solidColor = "#000000"
+  anchorY: 0 | 1 | 2
 ): { canvas: HTMLCanvasElement; mask: HTMLCanvasElement; offsetX: number; offsetY: number } {
   const w = Math.max(src.width, Math.round(targetW));
   const h = Math.max(src.height, Math.round(targetH));
@@ -238,25 +242,7 @@ export function expandCanvasForOutpaint(
   const canvas = document.createElement("canvas");
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext("2d")!;
-
-  if (bgMode === "solid") {
-    ctx.fillStyle = solidColor;
-    ctx.fillRect(0, 0, w, h);
-  } else if (bgMode === "edge") {
-    // Clamp-extend outermost 1px edge strips AND all 4 corners (no black corners)
-    const rightGap = w - (offsetX + src.width);
-    const bottomGap = h - (offsetY + src.height);
-    if (offsetX > 0) ctx.drawImage(src, 0, 0, 1, src.height, 0, offsetY, offsetX, src.height);
-    if (rightGap > 0) ctx.drawImage(src, src.width - 1, 0, 1, src.height, offsetX + src.width, offsetY, rightGap, src.height);
-    if (offsetY > 0) ctx.drawImage(src, 0, 0, src.width, 1, offsetX, 0, src.width, offsetY);
-    if (bottomGap > 0) ctx.drawImage(src, 0, src.height - 1, src.width, 1, offsetX, offsetY + src.height, src.width, bottomGap);
-    if (offsetX > 0 && offsetY > 0) ctx.drawImage(src, 0, 0, 1, 1, 0, 0, offsetX, offsetY);
-    if (rightGap > 0 && offsetY > 0) ctx.drawImage(src, src.width - 1, 0, 1, 1, offsetX + src.width, 0, rightGap, offsetY);
-    if (offsetX > 0 && bottomGap > 0) ctx.drawImage(src, 0, src.height - 1, 1, 1, 0, offsetY + src.height, offsetX, bottomGap);
-    if (rightGap > 0 && bottomGap > 0) ctx.drawImage(src, src.width - 1, src.height - 1, 1, 1, offsetX + src.width, offsetY + src.height, rightGap, bottomGap);
-  }
-  ctx.drawImage(src, offsetX, offsetY);
+  canvas.getContext("2d")!.drawImage(src, offsetX, offsetY);
 
   // Inset the preserved white mask by 6px on expanded edges so feathering blends strictly inside real pixels
   const insetL = offsetX > 0 ? Math.min(6, Math.floor(src.width / 4)) : 0;
@@ -267,7 +253,7 @@ export function expandCanvasForOutpaint(
   const mask = document.createElement("canvas");
   mask.width = w;
   mask.height = h;
-  const mctx = mask.getContext("2d")!;
+  const mctx = mask.getContext("2d", { willReadFrequently: true })!;
   mctx.fillStyle = "black";
   mctx.fillRect(0, 0, w, h);
   mctx.fillStyle = "white";
@@ -281,6 +267,76 @@ export function expandCanvasForOutpaint(
   return { canvas, mask, offsetX, offsetY };
 }
 
+/**
+ * Fills transparent pixels (`alpha === 0`) in an ROI canvas using clamped nearest opaque
+ * edge colors (for `edge` mode) or `solidColor` (for `solid` mode) before MI-GAN inference.
+ */
+export function fillTransparentForInpaint(
+  imgData: ImageData,
+  bgMode: ExpandBgMode,
+  solidColor = "#000000"
+): void {
+  const { width: w, height: h, data } = imgData;
+  if (bgMode === "solid") {
+    const hex = solidColor.replace("#", "");
+    const r = parseInt(hex.slice(0, 2), 16) || 0;
+    const g = parseInt(hex.slice(2, 4), 16) || 0;
+    const b = parseInt(hex.slice(4, 6), 16) || 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] === 0) {
+        data[i] = r;
+        data[i + 1] = g;
+        data[i + 2] = b;
+      }
+    }
+    return;
+  }
+
+  // Horizontal pass: clamp nearest opaque pixel left/right on each row
+  for (let y = 0; y < h; y++) {
+    let lastR = -1, lastG = 0, lastB = 0;
+    const row = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      const i = row + x * 4;
+      if (data[i + 3] > 0) {
+        lastR = data[i]; lastG = data[i + 1]; lastB = data[i + 2];
+      } else if (lastR >= 0) {
+        data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB; data[i + 3] = 1;
+      }
+    }
+    lastR = -1;
+    for (let x = w - 1; x >= 0; x--) {
+      const i = row + x * 4;
+      if (data[i + 3] > 1) {
+        lastR = data[i]; lastG = data[i + 1]; lastB = data[i + 2];
+      } else if (data[i + 3] === 0 && lastR >= 0) {
+        data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB; data[i + 3] = 1;
+      }
+    }
+  }
+  // Vertical pass: fill any remaining empty rows (top/bottom corners)
+  for (let x = 0; x < w; x++) {
+    let lastR = -1, lastG = 0, lastB = 0;
+    for (let y = 0; y < h; y++) {
+      const i = (y * w + x) * 4;
+      if (data[i + 3] > 0) {
+        lastR = data[i]; lastG = data[i + 1]; lastB = data[i + 2];
+      } else if (lastR >= 0) {
+        data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB; data[i + 3] = 1;
+      }
+    }
+    lastR = -1;
+    for (let y = h - 1; y >= 0; y--) {
+      const i = (y * w + x) * 4;
+      if (data[i + 3] > 0) {
+        lastR = data[i]; lastG = data[i + 1]; lastB = data[i + 2];
+      } else if (data[i + 3] === 0 && lastR >= 0) {
+        data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB;
+      }
+    }
+  }
+}
+
 export function drawTextOnCanvas(src: HTMLCanvasElement, opts: TextOverlayOptions): HTMLCanvasElement {
   const out = document.createElement("canvas");
   out.width = src.width;
@@ -291,7 +347,7 @@ export function drawTextOnCanvas(src: HTMLCanvasElement, opts: TextOverlayOption
   if (!opts.text.trim()) return out;
   const x = (opts.xPct / 100) * src.width;
   const y = (opts.yPct / 100) * src.height;
-  ctx.font = `700 ${opts.fontSize}px 'Manrope', 'DM Sans', sans-serif`;
+  ctx.font = `700 ${opts.fontSize}px "${opts.fontFamily}", 'DM Sans', sans-serif`;
   ctx.textAlign = opts.align;
   ctx.textBaseline = "middle";
   ctx.lineJoin = "round";

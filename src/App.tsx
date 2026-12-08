@@ -8,6 +8,7 @@ import {
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
   expandCanvasForOutpaint,
+  fillTransparentForInpaint,
   flipCanvas,
   resizeCanvas,
   rotateCanvas,
@@ -26,8 +27,35 @@ type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 
 const MAX_COMMANDS = 100;
+const BASE_FONTS = [
+  "Manrope",
+  "DM Sans",
+  "Arial",
+  "Georgia",
+  "Impact",
+  "Segoe UI",
+  "Times New Roman",
+  "Trebuchet MS",
+  "Verdana",
+  "Courier New"
+];
+
 const MAX_SOURCE_PIXELS = 64_000_000;
 
+function isDefaultAdj(a: AdjustmentValues): boolean {
+  return (
+    a.brightness === 0 &&
+    a.contrast === 0 &&
+    a.saturation === 0 &&
+    a.exposure === 0 &&
+    a.temperature === 0 &&
+    a.tint === 0 &&
+    !a.grayscale &&
+    a.vignette === 0 &&
+    a.blur === 0 &&
+    a.pixelate === 1
+  );
+}
 function canvasToObjectUrl(canvas: HTMLCanvasElement): Promise<string> {
   return new Promise((resolve, reject) => {
     canvas.toBlob(blob => {
@@ -210,12 +238,16 @@ export default function App() {
   const [straightenDeg, setStraightenDeg] = useState(0);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
   const [adjMaskOnly, setAdjMaskOnly] = useState(false);
-  const [textInput, setTextInput] = useState("");
+  const [textActive, setTextActive] = useState(false);
+  const [textInput, setTextInput] = useState("Double-click or type here");
+  const [textFont, setTextFont] = useState("Manrope");
+  const [availableFonts, setAvailableFonts] = useState<string[]>(BASE_FONTS);
   const [textSize, setTextSize] = useState(48);
   const [textColor, setTextColor] = useState("#ffffff");
   const [textStroke, setTextStroke] = useState("#000000");
   const [textX, setTextX] = useState(50);
-  const [textY, setTextY] = useState(85);
+  const [textY, setTextY] = useState(50);
+  const textDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const [framePad, setFramePad] = useState(24);
   const [frameRadius, setFrameRadius] = useState(0);
   const [frameColor, setFrameColor] = useState("#10131a");
@@ -227,7 +259,7 @@ export default function App() {
   const [expandBottom, setExpandBottom] = useState(0);
   const [anchorX, setAnchorX] = useState<0 | 1 | 2>(1);
   const [anchorY, setAnchorY] = useState<0 | 1 | 2>(1);
-  const [expandBg, setExpandBg] = useState<ExpandBgMode>("transparent");
+  const [expandBg, setExpandBg] = useState<ExpandBgMode>("edge");
   const [expandSolid, setExpandSolid] = useState("#000000");
 
   // Inference & Enhance states
@@ -236,7 +268,8 @@ export default function App() {
   const [enhanceMaskOnly, setEnhanceMaskOnly] = useState(false);
   const [detailAmount, setDetailAmount] = useState(45);
   const [grainAmount, setGrainAmount] = useState(14);
-  const [engine, setEngine] = useState<Engine>(() => ("gpu" in navigator ? "webgpu" : "wasm"));
+  const [webGpuSupported, setWebGpuSupported] = useState(false);
+  const [engine, setEngine] = useState<Engine>("wasm");
   const [status, setStatus] = useState<Status>("idle");
   const [message, setMessage] = useState("Open an image to begin.");
   const [busy, setBusy] = useState(false);
@@ -395,9 +428,9 @@ export default function App() {
 
       base.width = mask.width = overlay.width = source.width;
       base.height = mask.height = overlay.height = source.height;
-      base.getContext("2d")!.drawImage(source, 0, 0);
+      base.getContext("2d", { willReadFrequently: true })!.drawImage(source, 0, 0);
 
-      const mctx = mask.getContext("2d")!;
+      const mctx = mask.getContext("2d", { willReadFrequently: true })!;
       if (customMask && customMask.width === source.width && customMask.height === source.height) {
         mctx.drawImage(customMask, 0, 0);
         recomputeBoundsFromMask();
@@ -462,6 +495,36 @@ export default function App() {
     loadWorkingCanvas(state.canvas, state.crop);
     setMessage(`Reapplied ${state.op?.label ?? "edit"}.`);
   }, [busy, loadWorkingCanvas]);
+
+  useEffect(() => {
+    const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
+    if (!gpu) return;
+    gpu.requestAdapter()
+      .then(adapter => {
+        if (adapter) {
+          setWebGpuSupported(true);
+          setEngine("webgpu");
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Live preview of ALL Edit adjustments (including Temp, Tint, Vignette, Pixelate)
+  useEffect(() => {
+    if (workspace !== "edit" || showResult || !fileName) return;
+    const state = docStatesRef.current[docStateIdxRef.current];
+    const base = imageCanvas.current;
+    if (!state || !base) return;
+    if (isDefaultAdj(adj)) {
+      base.getContext("2d", { willReadFrequently: true })!.drawImage(state.canvas, 0, 0);
+      return;
+    }
+    const timer = setTimeout(() => {
+      const preview = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
+      base.getContext("2d", { willReadFrequently: true })!.drawImage(preview, 0, 0);
+    }, 35);
+    return () => clearTimeout(timer);
+  }, [adj, adjMaskOnly, workspace, showResult, fileName]);
 
   useEffect(() => {
     return () => {
@@ -898,19 +961,39 @@ export default function App() {
 
   function applyText() {
     const base = imageCanvas.current;
-    if (!base || !textInput.trim()) return;
+    if (!base || !textInput.trim()) {
+      setTextActive(false);
+      return;
+    }
     const out = drawTextOnCanvas(base, {
       text: textInput,
       xPct: textX,
       yPct: textY,
       fontSize: textSize,
+      fontFamily: textFont,
       color: textColor,
       strokeColor: textStroke,
       align: "center"
     });
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: `Text "${textInput.slice(0, 12)}"`, scale: 1 });
-    setTextInput("");
-    setMessage("Text added to working image.");
+    setTextActive(false);
+    setMessage("Text committed to image.");
+  }
+
+  async function loadSystemFonts() {
+    const w = window as Window & { queryLocalFonts?: () => Promise<{ family: string }[]> };
+    if (!w.queryLocalFonts) {
+      setMessage("Local Font Access API is not supported in this browser; using built-in font list.");
+      return;
+    }
+    try {
+      const fonts = await w.queryLocalFonts();
+      const unique = Array.from(new Set([...BASE_FONTS, ...fonts.map(f => f.family)])).sort((a, b) => a.localeCompare(b));
+      setAvailableFonts(unique);
+      setMessage(`Loaded ${unique.length} system & web fonts.`);
+    } catch {
+      setMessage("Permission to read system fonts was declined.");
+    }
   }
 
   function applyFrame() {
@@ -921,9 +1004,9 @@ export default function App() {
     setMessage(`Frame applied (${out.width} × ${out.height} px).`);
   }
 
-  // Expand / Outpaint workspace (automatic live preview from current committed document state)
+  // Expand / Outpaint workspace (automatic transparent-border preview from committed state)
   const previewOutpaint = useCallback(
-    (l: number, r: number, t: number, b: number, ax: 0 | 1 | 2, ay: 0 | 1 | 2, bg: ExpandBgMode, solid: string) => {
+    (l: number, r: number, t: number, b: number, ax: 0 | 1 | 2, ay: 0 | 1 | 2) => {
       const state = docStatesRef.current[docStateIdxRef.current];
       if (!state) return;
       const src = state.canvas;
@@ -938,15 +1021,12 @@ export default function App() {
         setMessage(`Expanded canvas (${targetW} × ${targetH}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`);
         return;
       }
-      // Compute effective anchor based on explicit left/right/top/bottom offsets
       const { canvas, mask } = expandCanvasForOutpaint(
         src,
         targetW,
         targetH,
         l + r > 0 ? (l === 0 ? 0 : r === 0 ? 2 : ax) : 1,
-        t + b > 0 ? (t === 0 ? 0 : b === 0 ? 2 : ay) : 1,
-        bg,
-        solid
+        t + b > 0 ? (t === 0 ? 0 : b === 0 ? 2 : ay) : 1
       );
       loadWorkingCanvas(canvas, state.crop, mask);
       setStatus("ready");
@@ -975,7 +1055,7 @@ export default function App() {
     setExpandRight(r);
     setExpandTop(t);
     setExpandBottom(b);
-    previewOutpaint(l, r, t, b, anchorX, anchorY, expandBg, expandSolid);
+    previewOutpaint(l, r, t, b, anchorX, anchorY);
     setMessage(`Preset ${label}: ${src.width + addW} × ${src.height + addH} px ready.`);
   }
 
@@ -984,7 +1064,7 @@ export default function App() {
     setExpandRight(px);
     setExpandTop(px);
     setExpandBottom(px);
-    previewOutpaint(px, px, px, px, 1, 1, expandBg, expandSolid);
+    previewOutpaint(px, px, px, px, 1, 1);
   }
 
   function getWorker(): Worker {
@@ -1085,7 +1165,7 @@ export default function App() {
     const outCanvas = document.createElement("canvas");
     outCanvas.width = image.width;
     outCanvas.height = image.height;
-    const outCtx = outCanvas.getContext("2d")!;
+    const outCtx = outCanvas.getContext("2d", { willReadFrequently: true })!;
     outCtx.drawImage(image, 0, 0);
 
     const ortPath = new URL("ort/", window.location.href).href;
@@ -1101,23 +1181,16 @@ export default function App() {
         const roiImgCanvas = document.createElement("canvas");
         roiImgCanvas.width = inferW;
         roiImgCanvas.height = inferH;
-        const roiImgCtx = roiImgCanvas.getContext("2d")!;
+        const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
         roiImgCtx.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
 
-        // Replace transparent pixels with neutral mid-gray before passing RGB to MI-GAN (avoids black-box artifacts)
         const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
-        for (let p = 0; p < roiImgData.data.length; p += 4) {
-          if (roiImgData.data[p + 3] === 0) {
-            roiImgData.data[p] = 128;
-            roiImgData.data[p + 1] = 128;
-            roiImgData.data[p + 2] = 128;
-          }
-        }
+        fillTransparentForInpaint(roiImgData, expandBg, expandSolid);
 
         const roiMaskCanvas = document.createElement("canvas");
         roiMaskCanvas.width = inferW;
         roiMaskCanvas.height = inferH;
-        const rmCtx = roiMaskCanvas.getContext("2d")!;
+        const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
         rmCtx.imageSmoothingEnabled = false;
         rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
 
@@ -1133,17 +1206,17 @@ export default function App() {
         const rawRoi = document.createElement("canvas");
         rawRoi.width = res.width;
         rawRoi.height = res.height;
-        rawRoi.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+        rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
 
         const roiScaled = document.createElement("canvas");
         roiScaled.width = roi.w;
         roiScaled.height = roi.h;
-        roiScaled.getContext("2d")!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
+        roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
 
         const featherMaskCanvas = document.createElement("canvas");
         featherMaskCanvas.width = roi.w;
         featherMaskCanvas.height = roi.h;
-        const fmCtx = featherMaskCanvas.getContext("2d")!;
+        const fmCtx = featherMaskCanvas.getContext("2d", { willReadFrequently: true })!;
         if (featherPx > 0) fmCtx.filter = `blur(${featherPx}px)`;
         fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
         fmCtx.filter = "none";
@@ -1255,19 +1328,14 @@ export default function App() {
     setPan({ x: 0, y: 0 });
   }
 
-  const liveFilter =
-    workspace === "edit" && !showResult
-      ? `brightness(${100 + adj.brightness + adj.exposure * 0.6}%) contrast(${100 + adj.contrast}%) saturate(${adj.grayscale ? 0 : 100 + adj.saturation}%) blur(${adj.blur}px)`
-      : undefined;
-
   const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
 
   return (
     <main className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark">M</div>
-          <div><strong>MI-GAN STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
+          <img src="./logo.svg" alt="Kroma Studio" className="brand-logo" />
+          <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
         </div>
         <nav className="nav-tabs">
           {(["restore", "edit", "expand", "enhance"] as WorkspaceTab[]).map(tab => (
@@ -1315,8 +1383,10 @@ export default function App() {
             </label>
             <label className="engine-select">Engine
               <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={busy}>
-                <option value="webgpu">WebGPU</option>
-                <option value="wasm">WASM</option>
+                <option value="webgpu" disabled={!webGpuSupported}>
+                  {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
+                </option>
+                <option value="wasm">WASM (CPU)</option>
               </select>
             </label>
           </div>
@@ -1364,7 +1434,7 @@ export default function App() {
                   <canvas
                     ref={imageCanvas}
                     className="base-canvas"
-                    style={{ display: fileName && !showResult ? "block" : "none", filter: liveFilter }}
+                    style={{ display: fileName && !showResult ? "block" : "none" }}
                   />
                   <canvas
                     ref={overlayCanvas}
@@ -1376,6 +1446,42 @@ export default function App() {
                     onPointerCancel={endPointer}
                     onLostPointerCapture={endPointer}
                   />
+                  {textActive && fileName && !showResult && (
+                    <div
+                      className="oncanvas-text-wrap"
+                      style={{ left: `${textX}%`, top: `${textY}%` }}
+                      onPointerDown={e => {
+                        if ((e.target as HTMLElement).tagName === "TEXTAREA") return;
+                        e.stopPropagation();
+                        textDragRef.current = { startX: e.clientX, startY: e.clientY, origX: textX, origY: textY };
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                      }}
+                      onPointerMove={e => {
+                        if (!textDragRef.current || !imageCanvas.current) return;
+                        const rect = imageCanvas.current.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) return;
+                        const dxPct = ((e.clientX - textDragRef.current.startX) / rect.width) * 100;
+                        const dyPct = ((e.clientY - textDragRef.current.startY) / rect.height) * 100;
+                        setTextX(Math.max(2, Math.min(98, textDragRef.current.origX + dxPct)));
+                        setTextY(Math.max(2, Math.min(98, textDragRef.current.origY + dyPct)));
+                      }}
+                      onPointerUp={() => { textDragRef.current = null; }}
+                    >
+                      <div className="text-drag-bar">⠿ Drag to move</div>
+                      <textarea
+                        className="oncanvas-textarea"
+                        rows={1}
+                        value={textInput}
+                        onChange={e => setTextInput(e.target.value)}
+                        style={{
+                          fontFamily: `"${textFont}", sans-serif`,
+                          fontSize: `${Math.max(12, Math.round((textSize * (imageCanvas.current?.getBoundingClientRect().width || 400)) / (imageCanvas.current?.width || 400)))}px`,
+                          color: textColor,
+                          textShadow: textStroke !== "none" ? `0 0 3px ${textStroke}, 0 0 6px ${textStroke}` : "none"
+                        }}
+                      />
+                    </div>
+                  )}
                   {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
                     <div
                       className="compare-box"
@@ -1567,18 +1673,29 @@ export default function App() {
                 </div>
 
                 <div className="insp-section">
-                  <div className="insp-title">Text & Frame</div>
+                  <div className="card-head">
+                    <div className="insp-title">Text on Image</div>
+                    {!textActive ? (
+                      <button className="primary small-btn" onClick={() => setTextActive(true)} disabled={!fileName || busy || showResult}>+ Type on image</button>
+                    ) : (
+                      <div className="row-inputs">
+                        <button className="subtle small-btn" onClick={() => setTextActive(false)}>Cancel</button>
+                        <button className="primary small-btn" onClick={applyText} disabled={!textInput.trim()}>✓ Done</button>
+                      </div>
+                    )}
+                  </div>
                   <div className="row-inputs">
-                    <input type="text" placeholder="Overlay text…" value={textInput} onChange={e => setTextInput(e.target.value)} style={{ flex: 1, minWidth: 100 }} />
-                    <input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} title="Font size" style={{ width: 54 }} />
+                    <select value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
+                      {availableFonts.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
+                    </select>
+                    <button className="subtle small-btn" onClick={loadSystemFonts} title="Load all fonts installed on your computer">System fonts</button>
+                  </div>
+                  <div className="row-inputs">
+                    <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
                     <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
                     <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
                   </div>
-                  <div className="row-inputs">
-                    <label className="engine-select">X%<input type="number" min={0} max={100} value={textX} onChange={e => setTextX(Number(e.target.value))} style={{ width: 50 }} /></label>
-                    <label className="engine-select">Y%<input type="number" min={0} max={100} value={textY} onChange={e => setTextY(Number(e.target.value))} style={{ width: 50 }} /></label>
-                    <button className="primary small-btn" onClick={applyText} disabled={!fileName || !textInput.trim() || busy}>Add text</button>
-                  </div>
+                  <div className="insp-title" style={{ marginTop: 6 }}>Frame</div>
                   <div className="row-inputs">
                     <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
                     <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
@@ -1609,15 +1726,15 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Custom Borders (px)</div>
                   <div className="adj-sliders">
-                    <label>Left<input type="number" min={0} max={2048} value={expandLeft} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandLeft(v); previewOutpaint(v, expandRight, expandTop, expandBottom, anchorX, anchorY, expandBg, expandSolid); }} /></label>
-                    <label>Right<input type="number" min={0} max={2048} value={expandRight} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandRight(v); previewOutpaint(expandLeft, v, expandTop, expandBottom, anchorX, anchorY, expandBg, expandSolid); }} /></label>
-                    <label>Top<input type="number" min={0} max={2048} value={expandTop} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandTop(v); previewOutpaint(expandLeft, expandRight, v, expandBottom, anchorX, anchorY, expandBg, expandSolid); }} /></label>
-                    <label>Bottom<input type="number" min={0} max={2048} value={expandBottom} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandBottom(v); previewOutpaint(expandLeft, expandRight, expandTop, v, anchorX, anchorY, expandBg, expandSolid); }} /></label>
+                    <label>Left<input type="number" min={0} max={2048} value={expandLeft} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandLeft(v); previewOutpaint(v, expandRight, expandTop, expandBottom, anchorX, anchorY); }} /></label>
+                    <label>Right<input type="number" min={0} max={2048} value={expandRight} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandRight(v); previewOutpaint(expandLeft, v, expandTop, expandBottom, anchorX, anchorY); }} /></label>
+                    <label>Top<input type="number" min={0} max={2048} value={expandTop} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandTop(v); previewOutpaint(expandLeft, expandRight, v, expandBottom, anchorX, anchorY); }} /></label>
+                    <label>Bottom<input type="number" min={0} max={2048} value={expandBottom} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandBottom(v); previewOutpaint(expandLeft, expandRight, expandTop, v, anchorX, anchorY); }} /></label>
                   </div>
                 </div>
 
                 <div className="insp-section">
-                  <div className="insp-title">Anchor & Fill</div>
+                  <div className="insp-title">Anchor & Context Fill</div>
                   <div className="row-inputs">
                     <div className="anchor-grid">
                       {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
@@ -1636,20 +1753,19 @@ export default function App() {
                             const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
                             const b = addH - t;
                             setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
-                            previewOutpaint(l, r, t, b, nx, ny, expandBg, expandSolid);
+                            previewOutpaint(l, r, t, b, nx, ny);
                           }}
                           title={`Anchor (${ax},${ay})`}
                         />
                       )))}
                     </div>
-                    <select value={expandBg} onChange={e => { const bg = e.target.value as ExpandBgMode; setExpandBg(bg); previewOutpaint(expandLeft, expandRight, expandTop, expandBottom, anchorX, anchorY, bg, expandSolid); }}>
+                    <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
                       <option value="edge">Edge Extend</option>
                       <option value="solid">Solid Color</option>
-                      <option value="transparent">Transparent</option>
                     </select>
-                    {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => { const c = e.target.value; setExpandSolid(c); previewOutpaint(expandLeft, expandRight, expandTop, expandBottom, anchorX, anchorY, expandBg, c); }} />}
+                    {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
                   </div>
-                  <small className="hint-text">Canvas updates automatically. Drag to pan; MI-GAN works best on 32–128px extensions.</small>
+                  <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
                 </div>
 
                 <div className="insp-actions">

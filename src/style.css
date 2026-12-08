@@ -80,3 +80,8 @@ footer{margin-top:20px;border-top:1px solid #252c38;padding-top:16px;color:#6572
 .full-select{width:100%;background:#1b2531;border:1px solid #344152;color:#dce5ef;border-radius:7px;padding:8px;font:11px 'DM Mono'}
 .status-line{margin-top:14px}
 @media(max-width:960px){.studio-body{grid-template-columns:1fr}.inspector{border-left:0;border-top:1px solid #222d39;max-height:none}}
+
+.brand-logo{width:34px;height:34px;border-radius:9px;display:block}
+.oncanvas-text-wrap{position:absolute;transform:translate(-50%,-50%);z-index:20;display:flex;flex-direction:column;align-items:center;border:1px dashed #70dfb9;border-radius:6px;padding:4px 8px;background:#0b0f1555;cursor:move}
+.text-drag-bar{font:9px 'DM Mono';color:#70dfb9;letter-spacing:.5px;margin-bottom:2px;user-select:none}
+.oncanvas-textarea{background:transparent;border:0;outline:none;text-align:center;resize:none;min-width:140px;font-weight:700;line-height:1.15;overflow:hidden}
