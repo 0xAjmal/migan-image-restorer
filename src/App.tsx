@@ -516,12 +516,50 @@ export default function App() {
     const base = imageCanvas.current;
     if (!state || !base) return;
     if (isDefaultAdj(adj)) {
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(state.canvas, 0, 0);
+      const bctx = base.getContext("2d", { willReadFrequently: true })!;
+      bctx.clearRect(0, 0, base.width, base.height);
+      bctx.drawImage(state.canvas, 0, 0);
       return;
     }
     const timer = setTimeout(() => {
-      const preview = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(preview, 0, 0);
+      const MAX_PREVIEW_DIM = 1280;
+      const srcW = state.canvas.width;
+      const srcH = state.canvas.height;
+      const maxDim = Math.max(srcW, srcH);
+      const scale = maxDim > MAX_PREVIEW_DIM ? MAX_PREVIEW_DIM / maxDim : 1;
+
+      let previewSrc: HTMLCanvasElement = state.canvas;
+      let previewMask: HTMLCanvasElement | null = adjMaskOnly ? maskCanvas.current : null;
+      let previewAdj: AdjustmentValues = adj;
+
+      if (scale < 1) {
+        const pw = Math.max(1, Math.round(srcW * scale));
+        const ph = Math.max(1, Math.round(srcH * scale));
+        const scaledSrc = document.createElement("canvas");
+        scaledSrc.width = pw;
+        scaledSrc.height = ph;
+        scaledSrc.getContext("2d")!.drawImage(state.canvas, 0, 0, pw, ph);
+        previewSrc = scaledSrc;
+
+        if (previewMask) {
+          const scaledMask = document.createElement("canvas");
+          scaledMask.width = pw;
+          scaledMask.height = ph;
+          scaledMask.getContext("2d")!.drawImage(previewMask, 0, 0, pw, ph);
+          previewMask = scaledMask;
+        }
+
+        previewAdj = {
+          ...adj,
+          blur: adj.blur * scale,
+          pixelate: adj.pixelate > 1 ? Math.max(1, Math.round(adj.pixelate * scale)) : 1
+        };
+      }
+
+      const preview = applyCanvasAdjustments(previewSrc, previewAdj, previewMask);
+      const bctx = base.getContext("2d", { willReadFrequently: true })!;
+      bctx.clearRect(0, 0, base.width, base.height);
+      bctx.drawImage(preview, 0, 0, base.width, base.height);
     }, 35);
     return () => clearTimeout(timer);
   }, [adj, adjMaskOnly, workspace, showResult, fileName]);
@@ -951,9 +989,9 @@ export default function App() {
   }
 
   function applyAdjustments() {
-    const base = imageCanvas.current;
-    if (!base) return;
-    const out = applyCanvasAdjustments(base, adj, adjMaskOnly ? maskCanvas.current : null);
+    const source = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!source) return;
+    const out = applyCanvasAdjustments(source, adj, adjMaskOnly ? maskCanvas.current : null);
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
     setAdj(DEFAULT_ADJUSTMENTS);
     setMessage("Adjustments applied to working image.");

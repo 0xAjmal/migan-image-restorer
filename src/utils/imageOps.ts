@@ -116,6 +116,20 @@ export function flipCanvas(src: HTMLCanvasElement, horizontal: boolean, vertical
   return out;
 }
 
+function hasPixelAdjustments(adj: AdjustmentValues): boolean {
+  return (
+    adj.brightness !== 0 ||
+    adj.contrast !== 0 ||
+    adj.saturation !== 0 ||
+    adj.exposure !== 0 ||
+    adj.temperature !== 0 ||
+    adj.tint !== 0 ||
+    adj.grayscale ||
+    adj.vignette > 0 ||
+    Math.max(1, Math.round(adj.pixelate)) > 1
+  );
+}
+
 export function applyPixelAdjustments(
   srcRgba: Uint8ClampedArray,
   w: number,
@@ -124,6 +138,11 @@ export function applyPixelAdjustments(
   maskRgba?: Uint8ClampedArray
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(srcRgba.length);
+  if (!hasPixelAdjustments(adj)) {
+    out.set(srcRgba);
+    return out;
+  }
+
   const bright = (adj.brightness / 100) * 255;
   const expGain = Math.pow(2, adj.exposure / 50);
   const contrastFactor = adj.contrast === 0 ? 1 : (259 * (adj.contrast * 2.55 + 255)) / (255 * (259 - adj.contrast * 2.55));
@@ -132,63 +151,122 @@ export function applyPixelAdjustments(
   const tintShift = adj.tint * 0.6;
   const vigStrength = adj.vignette / 100;
   const block = Math.max(1, Math.round(adj.pixelate));
+
+  const rLut = new Float64Array(256);
+  const gLut = new Float64Array(256);
+  const bLut = new Float64Array(256);
+  for (let i = 0; i < 256; i++) {
+    rLut[i] = contrastFactor * (i * expGain + bright + tempShift - 128) + 128;
+    gLut[i] = contrastFactor * (i * expGain + bright - tintShift - 128) + 128;
+    bLut[i] = contrastFactor * (i * expGain + bright - tempShift - 128) + 128;
+  }
+
+  const hasGrayscale = adj.grayscale;
+  const hasSat = !hasGrayscale && adj.saturation !== 0;
+  const hasVignette = vigStrength > 0;
+  const hasPixelate = block > 1;
+  const hasMask = maskRgba !== undefined;
+
+  if (!hasGrayscale && !hasSat && !hasVignette && !hasPixelate && !hasMask) {
+    const rU8 = new Uint8Array(256);
+    const gU8 = new Uint8Array(256);
+    const bU8 = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      const rv = rLut[i];
+      const gv = gLut[i];
+      const bv = bLut[i];
+      rU8[i] = rv <= 0 ? 0 : rv >= 255 ? 255 : (rv + 0.5) | 0;
+      gU8[i] = gv <= 0 ? 0 : gv >= 255 ? 255 : (gv + 0.5) | 0;
+      bU8[i] = bv <= 0 ? 0 : bv >= 255 ? 255 : (bv + 0.5) | 0;
+    }
+    for (let i = 0, len = srcRgba.length; i < len; i += 4) {
+      out[i] = rU8[srcRgba[i]];
+      out[i + 1] = gU8[srcRgba[i + 1]];
+      out[i + 2] = bU8[srcRgba[i + 2]];
+      out[i + 3] = srcRgba[i + 3];
+    }
+    return out;
+  }
+
+  const needsLuma = hasGrayscale || hasSat;
   const cx = w / 2;
   const cy = h / 2;
-  const maxDist = Math.hypot(cx, cy) || 1;
+  const maxDistSq = cx * cx + cy * cy || 1;
+  const vigScale = (vigStrength * 0.9) / maxDistSq;
+  const halfBlock = block >> 1;
 
-  for (let y = 0; y < h; y++) {
-    const sy = block > 1 ? Math.min(h - 1, Math.floor(y / block) * block + Math.floor(block / 2)) : y;
+  let sxOffsets: Int32Array | null = null;
+  if (hasPixelate) {
+    sxOffsets = new Int32Array(w);
+    const maxX = w - 1;
     for (let x = 0; x < w; x++) {
-      const sx = block > 1 ? Math.min(w - 1, Math.floor(x / block) * block + Math.floor(block / 2)) : x;
-      const idx = (y * w + x) * 4;
-      const sIdx = (sy * w + sx) * 4;
-      const maskAlpha = maskRgba ? 1 - maskRgba[idx] / 255 : 1;
+      const sx = Math.floor(x / block) * block + halfBlock;
+      sxOffsets[x] = (sx < maxX ? sx : maxX) * 4;
+    }
+  }
 
-      if (maskAlpha <= 0) {
-        out[idx] = srcRgba[idx];
-        out[idx + 1] = srcRgba[idx + 1];
-        out[idx + 2] = srcRgba[idx + 2];
-        out[idx + 3] = srcRgba[idx + 3];
-        continue;
+  const rowStride = w * 4;
+  for (let y = 0; y < h; y++) {
+    const rowOffset = y * rowStride;
+    const sy = hasPixelate ? Math.min(h - 1, Math.floor(y / block) * block + halfBlock) : y;
+    const srcRowOffset = sy * rowStride;
+    const dy = y - cy;
+    const dySq = dy * dy;
+
+    for (let x = 0, idx = rowOffset; x < w; x++, idx += 4) {
+      let maskAlpha = 1;
+      if (hasMask) {
+        const m = maskRgba[idx];
+        if (m === 255) {
+          out[idx] = srcRgba[idx];
+          out[idx + 1] = srcRgba[idx + 1];
+          out[idx + 2] = srcRgba[idx + 2];
+          out[idx + 3] = srcRgba[idx + 3];
+          continue;
+        }
+        if (m > 0) {
+          maskAlpha = 1 - m / 255;
+        }
       }
 
-      let r = srcRgba[sIdx] * expGain + bright + tempShift;
-      let g = srcRgba[sIdx + 1] * expGain + bright - tintShift;
-      let b = srcRgba[sIdx + 2] * expGain + bright - tempShift;
+      const sIdx = sxOffsets ? srcRowOffset + sxOffsets[x] : idx;
+      let r = rLut[srcRgba[sIdx]];
+      let g = gLut[srcRgba[sIdx + 1]];
+      let b = bLut[srcRgba[sIdx + 2]];
 
-      r = contrastFactor * (r - 128) + 128;
-      g = contrastFactor * (g - 128) + 128;
-      b = contrastFactor * (b - 128) + 128;
-
-      const gray = 0.299 * r + 0.587 * g + 0.114 * b;
-      if (adj.grayscale) {
-        r = g = b = gray;
-      } else if (adj.saturation !== 0) {
-        r = gray + (r - gray) * satFactor;
-        g = gray + (g - gray) * satFactor;
-        b = gray + (b - gray) * satFactor;
+      if (needsLuma) {
+        const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+        if (hasGrayscale) {
+          r = g = b = gray;
+        } else {
+          r = gray + (r - gray) * satFactor;
+          g = gray + (g - gray) * satFactor;
+          b = gray + (b - gray) * satFactor;
+        }
       }
 
-      if (vigStrength > 0) {
-        const d = Math.hypot(x - cx, y - cy) / maxDist;
-        const factor = Math.max(0, 1 - vigStrength * d * d * 0.9);
+      if (hasVignette) {
+        const dx = x - cx;
+        const rawFactor = 1 - (dx * dx + dySq) * vigScale;
+        const factor = rawFactor > 0 ? rawFactor : 0;
         r *= factor;
         g *= factor;
         b *= factor;
       }
 
-      const nr = Math.max(0, Math.min(255, Math.round(r)));
-      const ng = Math.max(0, Math.min(255, Math.round(g)));
-      const nb = Math.max(0, Math.min(255, Math.round(b)));
+      const nr = r <= 0 ? 0 : r >= 255 ? 255 : (r + 0.5) | 0;
+      const ng = g <= 0 ? 0 : g >= 255 ? 255 : (g + 0.5) | 0;
+      const nb = b <= 0 ? 0 : b >= 255 ? 255 : (b + 0.5) | 0;
 
       if (maskAlpha >= 1) {
         out[idx] = nr;
         out[idx + 1] = ng;
         out[idx + 2] = nb;
       } else {
-        out[idx] = Math.round(srcRgba[idx] * (1 - maskAlpha) + nr * maskAlpha);
-        out[idx + 1] = Math.round(srcRgba[idx + 1] * (1 - maskAlpha) + ng * maskAlpha);
-        out[idx + 2] = Math.round(srcRgba[idx + 2] * (1 - maskAlpha) + nb * maskAlpha);
+        const invAlpha = 1 - maskAlpha;
+        out[idx] = (srcRgba[idx] * invAlpha + nr * maskAlpha + 0.5) | 0;
+        out[idx + 1] = (srcRgba[idx + 1] * invAlpha + ng * maskAlpha + 0.5) | 0;
+        out[idx + 2] = (srcRgba[idx + 2] * invAlpha + nb * maskAlpha + 0.5) | 0;
       }
       out[idx + 3] = srcRgba[idx + 3];
     }
@@ -211,15 +289,16 @@ export function applyCanvasAdjustments(
   wctx.drawImage(src, 0, 0);
   wctx.filter = "none";
 
+  if (!hasPixelAdjustments(adj)) {
+    return working;
+  }
+
   const srcData = wctx.getImageData(0, 0, w, h);
   const maskData = maskCanvas ? maskCanvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data : undefined;
   const adjusted = applyPixelAdjustments(srcData.data, w, h, adj, maskData);
 
-  const out = document.createElement("canvas");
-  out.width = w;
-  out.height = h;
-  out.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(adjusted), w, h), 0, 0);
-  return out;
+  wctx.putImageData(new ImageData(adjusted as Uint8ClampedArray<ArrayBuffer>, w, h), 0, 0);
+  return working;
 }
 
 /**
