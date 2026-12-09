@@ -45,6 +45,7 @@ button{border:0;border-radius:8px;padding:9px 14px;cursor:pointer;font-size:12px
 .base-canvas,.overlay-canvas,.result-image{display:block;max-width:100%;max-height:520px;width:auto;height:auto;object-fit:contain}
 .overlay-canvas{position:absolute;inset:0;margin:auto;touch-action:none;cursor:crosshair}
 .overlay-canvas.panning{cursor:grab}.overlay-canvas.panning:active{cursor:grabbing}
+.preview-svg{position:absolute;inset:0;margin:auto;width:100%;height:100%;pointer-events:none;display:block}
 .compare-box{position:relative;display:inline-block;user-select:none;touch-action:none;cursor:ew-resize}
 .compare-after{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .compare-divider{position:absolute;top:0;bottom:0;width:2px;background:#70dfb9;box-shadow:0 0 8px #000a;transform:translateX(-1px);pointer-events:none}

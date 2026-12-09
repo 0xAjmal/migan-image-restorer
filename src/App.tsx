@@ -17,6 +17,12 @@ import {
   type ResizeMode
 } from "./utils/imageOps";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
+import {
+  createSelectionPreviewController,
+  shouldAppendLassoPoint,
+  syncPreviewViewBox,
+  type SelectionPreviewController
+} from "./utils/selectionPreview";
 
 type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
 type Engine = "webgpu" | "wasm";
@@ -189,6 +195,11 @@ export default function App() {
   const imageCanvas = useRef<HTMLCanvasElement>(null);
   const maskCanvas = useRef<HTMLCanvasElement>(null);
   const overlayCanvas = useRef<HTMLCanvasElement>(null);
+  const previewSvgRef = useRef<SVGSVGElement>(null);
+  const boxPreviewRef = useRef<SVGRectElement>(null);
+  const lassoPreviewRef = useRef<SVGPolygonElement>(null);
+  const cropBackdropRef = useRef<SVGPathElement>(null);
+  const cropBorderRef = useRef<SVGRectElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
@@ -291,8 +302,27 @@ export default function App() {
   const panStartRef = useRef<Point>({ x: 0, y: 0 });
   const lastPtRef = useRef<Point | null>(null);
   const shapeStartRef = useRef<Point | null>(null);
+  const cropDragRectRef = useRef<Rect | null>(null);
   const lassoPtsRef = useRef<Point[]>([]);
+  const previewControllerRef = useRef<SelectionPreviewController | null>(null);
   const slidingRef = useRef(false);
+
+  const getPreviewController = useCallback(() => {
+    if (!previewControllerRef.current) {
+      previewControllerRef.current = createSelectionPreviewController(() => ({
+        svg: previewSvgRef.current,
+        boxRect: boxPreviewRef.current,
+        lassoPolygon: lassoPreviewRef.current,
+        cropBackdrop: cropBackdropRef.current,
+        cropBorder: cropBorderRef.current
+      }));
+    }
+    return previewControllerRef.current;
+  }, []);
+
+  const clearSelectionPreview = useCallback(() => {
+    previewControllerRef.current?.clear();
+  }, []);
 
   const syncHistoryFlags = useCallback(() => {
     setCanUndo(commandIdxRef.current > 0);
@@ -307,35 +337,31 @@ export default function App() {
     previewUrlsRef.current = { before: "", after: "" };
   }, []);
 
-  const paintOverlay = useCallback(
-    (dirty?: Rect | null, preview?: (ctx: CanvasRenderingContext2D, w: number, h: number) => void) => {
-      const mask = maskCanvas.current;
-      const overlay = overlayCanvas.current;
-      if (!mask || !overlay) return;
-      const ctx = overlay.getContext("2d");
-      const mctx = mask.getContext("2d", { willReadFrequently: true });
-      if (!ctx || !mctx) return;
+  const paintOverlay = useCallback((dirty?: Rect | null) => {
+    const mask = maskCanvas.current;
+    const overlay = overlayCanvas.current;
+    if (!mask || !overlay) return;
+    const ctx = overlay.getContext("2d");
+    const mctx = mask.getContext("2d", { willReadFrequently: true });
+    if (!ctx || !mctx) return;
 
-      const { width, height } = mask;
-      const region = dirty ? clampRect(dirty, width, height) : { x: 0, y: 0, w: width, h: height };
-      if (region) {
-        const src = mctx.getImageData(region.x, region.y, region.w, region.h);
-        const out = ctx.createImageData(region.w, region.h);
-        for (let i = 0; i < src.data.length; i += 4) {
-          const strength = 255 - src.data[i];
-          if (strength > 2) {
-            out.data[i] = 255;
-            out.data[i + 1] = 65;
-            out.data[i + 2] = 75;
-            out.data[i + 3] = Math.round((strength / 255) * 125);
-          }
+    const { width, height } = mask;
+    const region = dirty ? clampRect(dirty, width, height) : { x: 0, y: 0, w: width, h: height };
+    if (region) {
+      const src = mctx.getImageData(region.x, region.y, region.w, region.h);
+      const out = ctx.createImageData(region.w, region.h);
+      for (let i = 0; i < src.data.length; i += 4) {
+        const strength = 255 - src.data[i];
+        if (strength > 2) {
+          out.data[i] = 255;
+          out.data[i + 1] = 65;
+          out.data[i + 2] = 75;
+          out.data[i + 3] = Math.round((strength / 255) * 125);
         }
-        ctx.putImageData(out, region.x, region.y);
       }
-      if (preview) preview(ctx, width, height);
-    },
-    []
-  );
+      ctx.putImageData(out, region.x, region.y);
+    }
+  }, []);
 
   const recomputeBoundsFromMask = useCallback(() => {
     const mask = maskCanvas.current;
@@ -428,6 +454,9 @@ export default function App() {
 
       base.width = mask.width = overlay.width = source.width;
       base.height = mask.height = overlay.height = source.height;
+      syncPreviewViewBox(previewSvgRef.current, source.width, source.height);
+      cropDragRectRef.current = null;
+      clearSelectionPreview();
       base.getContext("2d", { willReadFrequently: true })!.drawImage(source, 0, 0);
 
       const mctx = mask.getContext("2d", { willReadFrequently: true })!;
@@ -457,7 +486,7 @@ export default function App() {
       }
       syncHistoryFlags();
     },
-    [paintOverlay, recomputeBoundsFromMask, syncHistoryFlags]
+    [clearSelectionPreview, paintOverlay, recomputeBoundsFromMask, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
@@ -528,6 +557,7 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      previewControllerRef.current?.dispose();
       workerRef.current?.terminate();
       revokePreviewUrls();
     };
@@ -662,17 +692,6 @@ export default function App() {
     };
   }
 
-  function drawCropPreview(ctx: CanvasRenderingContext2D, cw: number, ch: number, r: Rect) {
-    ctx.save();
-    ctx.fillStyle = "rgba(8, 12, 18, 0.62)";
-    ctx.fillRect(0, 0, cw, ch);
-    ctx.clearRect(r.x, r.y, r.w, r.h);
-    ctx.strokeStyle = "#70dfb9";
-    ctx.lineWidth = Math.max(2, cw / 450);
-    ctx.strokeRect(r.x, r.y, r.w, r.h);
-    ctx.restore();
-  }
-
   const canPaint = workspace === "restore";
 
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
@@ -699,6 +718,7 @@ export default function App() {
       paintOverlay(dirty);
     } else if (tool === "box" || tool === "crop") {
       shapeStartRef.current = p;
+      if (tool === "crop") cropDragRectRef.current = null;
     } else if (tool === "lasso") {
       lassoPtsRef.current = [p];
     }
@@ -733,37 +753,18 @@ export default function App() {
       paintOverlay(dirty);
     } else if (tool === "box" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
-      paintOverlay(null, (ctx, cw) => {
-        ctx.save();
-        ctx.fillStyle = "rgba(255, 65, 75, 0.42)";
-        ctx.strokeStyle = "#ff5965";
-        ctx.lineWidth = Math.max(2, cw / 500);
-        ctx.fillRect(r.x, r.y, r.w, r.h);
-        ctx.strokeRect(r.x, r.y, r.w, r.h);
-        ctx.restore();
-      });
+      getPreviewController().schedule({ kind: "box", rect: r }, maskCanvas.current.width, maskCanvas.current.height);
     } else if (tool === "crop" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
-      setCropRect(r);
-      paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
+      cropDragRectRef.current = r;
+      getPreviewController().schedule({ kind: "crop", rect: r }, maskCanvas.current.width, maskCanvas.current.height);
     } else if (tool === "lasso") {
       const pts = lassoPtsRef.current;
-      const last = pts[pts.length - 1];
-      if (!last || (p.x - last.x) ** 2 + (p.y - last.y) ** 2 >= 4) pts.push(p);
-      paintOverlay(null, (ctx, cw) => {
-        if (pts.length < 2) return;
-        ctx.save();
-        ctx.strokeStyle = "#ff5965";
-        ctx.fillStyle = "rgba(255, 65, 75, 0.28)";
-        ctx.lineWidth = Math.max(2, cw / 500);
-        ctx.beginPath();
-        ctx.moveTo(pts[0].x, pts[0].y);
-        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-        ctx.restore();
-      });
+      if (!shouldAppendLassoPoint(pts, p)) return;
+      pts.push(p);
+      if (pts.length >= 2) {
+        getPreviewController().schedule({ kind: "lasso", points: pts }, maskCanvas.current.width, maskCanvas.current.height);
+      }
     }
   }
 
@@ -788,18 +789,18 @@ export default function App() {
     } else if (tool === "box" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
       shapeStartRef.current = null;
+      clearSelectionPreview();
       if (r.w > 1 && r.h > 1) {
         mctx.fillStyle = "black";
         mctx.fillRect(r.x, r.y, r.w, r.h);
         maskBoundsRef.current = mergeBounds(maskBoundsRef.current, r);
         pushCommand({ kind: "box", rect: r });
         paintOverlay(r);
-      } else {
-        paintOverlay(null);
       }
     } else if (tool === "lasso") {
       const pts = lassoPtsRef.current;
       lassoPtsRef.current = [];
+      clearSelectionPreview();
       if (pts.length >= 3) {
         mctx.fillStyle = "black";
         mctx.beginPath();
@@ -818,19 +819,18 @@ export default function App() {
         maskBoundsRef.current = mergeBounds(maskBoundsRef.current, bounds);
         pushCommand({ kind: "lasso", points: pts });
         paintOverlay(bounds);
-      } else {
-        paintOverlay(null);
       }
     } else if (tool === "crop" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
       shapeStartRef.current = null;
+      cropDragRectRef.current = null;
       if (r.w >= 16 && r.h >= 16) {
         setCropRect(r);
-        paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
+        getPreviewController().renderNow({ kind: "crop", rect: r }, maskCanvas.current.width, maskCanvas.current.height);
         setMessage(`Crop region: ${r.w} × ${r.h} px. Click Apply crop or Cancel.`);
       } else {
         setCropRect(null);
-        paintOverlay(null);
+        clearSelectionPreview();
       }
     }
   }
@@ -838,6 +838,8 @@ export default function App() {
   function applyCrop() {
     const base = imageCanvas.current;
     if (!base || !cropRect || cropRect.w < 16 || cropRect.h < 16) return;
+    cropDragRectRef.current = null;
+    clearSelectionPreview();
     const cropped = document.createElement("canvas");
     cropped.width = cropRect.w;
     cropped.height = cropRect.h;
@@ -857,9 +859,10 @@ export default function App() {
   }
 
   function cancelCrop() {
+    cropDragRectRef.current = null;
     setCropRect(null);
     setTool("brush");
-    paintOverlay(null);
+    clearSelectionPreview();
   }
 
   function clearMask() {
@@ -1342,7 +1345,14 @@ export default function App() {
             <button
               key={tab}
               className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => { setWorkspace(tab); if (tab !== "restore") setCropRect(null); }}
+              onClick={() => {
+                setWorkspace(tab);
+                if (tab !== "restore") {
+                  cropDragRectRef.current = null;
+                  setCropRect(null);
+                  clearSelectionPreview();
+                }
+              }}
               disabled={busy}
             >
               {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : "Enhance"}
@@ -1446,6 +1456,37 @@ export default function App() {
                     onPointerCancel={endPointer}
                     onLostPointerCapture={endPointer}
                   />
+                  <svg
+                    ref={previewSvgRef}
+                    className="preview-svg"
+                    aria-hidden="true"
+                    style={{ display: fileName && !showResult ? "block" : "none" }}
+                  >
+                    <rect
+                      ref={boxPreviewRef}
+                      fill="rgba(255, 65, 75, 0.42)"
+                      stroke="#ff5965"
+                      display="none"
+                    />
+                    <polygon
+                      ref={lassoPreviewRef}
+                      fill="rgba(255, 65, 75, 0.28)"
+                      stroke="#ff5965"
+                      display="none"
+                    />
+                    <path
+                      ref={cropBackdropRef}
+                      fill="rgba(8, 12, 18, 0.62)"
+                      fillRule="evenodd"
+                      display="none"
+                    />
+                    <rect
+                      ref={cropBorderRef}
+                      fill="none"
+                      stroke="#70dfb9"
+                      display="none"
+                    />
+                  </svg>
                   {textActive && fileName && !showResult && (
                     <div
                       className="oncanvas-text-wrap"
@@ -1533,7 +1574,16 @@ export default function App() {
                       <button
                         key={t}
                         className={`tool-btn ${tool === t ? "active" : ""}`}
-                        onClick={() => { setTool(t); if (t !== "crop") { setCropRect(null); paintOverlay(null); } }}
+                        onClick={() => {
+                          setTool(t);
+                          if (t !== "crop") {
+                            cropDragRectRef.current = null;
+                            setCropRect(null);
+                            clearSelectionPreview();
+                          } else if (tool !== "crop") {
+                            clearSelectionPreview();
+                          }
+                        }}
                         disabled={!fileName || busy || showResult}
                       >
                         {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : t === "lasso" ? "Lasso" : "Crop"}
