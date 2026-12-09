@@ -1035,6 +1035,18 @@ export default function App() {
     [loadWorkingCanvas]
   );
 
+  function applyOutpaintBorders(addW: number, addH: number, ax: 0 | 1 | 2, ay: 0 | 1 | 2) {
+    const l = ax === 0 ? 0 : ax === 2 ? addW : Math.floor(addW / 2);
+    const r = addW - l;
+    const t = ay === 0 ? 0 : ay === 2 ? addH : Math.floor(addH / 2);
+    const b = addH - t;
+    setExpandLeft(l);
+    setExpandRight(r);
+    setExpandTop(t);
+    setExpandBottom(b);
+    previewOutpaint(l, r, t, b, ax, ay);
+  }
+
   function applyOutpaintRatio(targetRatio: number, label: string) {
     const state = docStatesRef.current[docStateIdxRef.current];
     if (!state) return;
@@ -1047,15 +1059,7 @@ export default function App() {
     } else if (curRatio > targetRatio) {
       addH = Math.max(0, Math.round(src.width / targetRatio) - src.height);
     }
-    const l = anchorX === 0 ? 0 : anchorX === 2 ? addW : Math.floor(addW / 2);
-    const r = addW - l;
-    const t = anchorY === 0 ? 0 : anchorY === 2 ? addH : Math.floor(addH / 2);
-    const b = addH - t;
-    setExpandLeft(l);
-    setExpandRight(r);
-    setExpandTop(t);
-    setExpandBottom(b);
-    previewOutpaint(l, r, t, b, anchorX, anchorY);
+    applyOutpaintBorders(addW, addH, anchorX, anchorY);
     setMessage(`Preset ${label}: ${src.width + addW} × ${src.height + addH} px ready.`);
   }
 
@@ -1748,12 +1752,7 @@ export default function App() {
                             setAnchorY(ny);
                             const addW = expandLeft + expandRight;
                             const addH = expandTop + expandBottom;
-                            const l = nx === 0 ? 0 : nx === 2 ? addW : Math.floor(addW / 2);
-                            const r = addW - l;
-                            const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
-                            const b = addH - t;
-                            setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
-                            previewOutpaint(l, r, t, b, nx, ny);
+                            applyOutpaintBorders(addW, addH, nx, ny);
                           }}
                           title={`Anchor (${ax},${ay})`}
                         />
