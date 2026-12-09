@@ -1,5 +1,120 @@
 import { describe, expect, it } from "vitest";
-import { applyPixelAdjustments, DEFAULT_ADJUSTMENTS } from "./imageOps";
+import {
+  applyPixelAdjustments,
+  computePreviewProxyDimensions,
+  createPreviewAdjustmentContext,
+  DEFAULT_ADJUSTMENTS,
+  MAX_PREVIEW_PROXY_EDGE,
+  scaleAdjustmentsForProxy
+} from "./imageOps";
+
+interface MockCanvasMetrics {
+  canvasesCreated: number;
+  getImageDataCalls: number;
+  createImageDataCalls: number;
+  putImageDataCalls: number;
+  drawImageCalls: number;
+  lastFilter: string;
+}
+
+function createMockCanvasFactory(metrics: MockCanvasMetrics) {
+  return () => {
+    metrics.canvasesCreated += 1;
+    let width = 0;
+    let height = 0;
+    let pixels = new Uint8ClampedArray(0);
+    let filter = "none";
+    let fillStyle = "transparent";
+
+    const ctx = {
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "high",
+      get filter() {
+        return filter;
+      },
+      set filter(v: string) {
+        filter = v;
+        if (v !== "none") metrics.lastFilter = v;
+      },
+      get fillStyle() {
+        return fillStyle;
+      },
+      set fillStyle(v: string) {
+        fillStyle = v;
+      },
+      clearRect() {
+        pixels.fill(0);
+      },
+      fillRect() {
+        const v = fillStyle === "white" ? 255 : 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          pixels[i] = v;
+          pixels[i + 1] = v;
+          pixels[i + 2] = v;
+          pixels[i + 3] = 255;
+        }
+      },
+      drawImage(src: { width: number; height: number; __pixels?: Uint8ClampedArray }) {
+        metrics.drawImageCalls += 1;
+        const srcPixels = src.__pixels;
+        if (!srcPixels || width === 0 || height === 0) return;
+        for (let y = 0; y < height; y++) {
+          const sy = Math.min(src.height - 1, Math.floor((y * src.height) / height));
+          for (let x = 0; x < width; x++) {
+            const sx = Math.min(src.width - 1, Math.floor((x * src.width) / width));
+            const sIdx = (sy * src.width + sx) * 4;
+            const dIdx = (y * width + x) * 4;
+            pixels[dIdx] = srcPixels[sIdx];
+            pixels[dIdx + 1] = srcPixels[sIdx + 1];
+            pixels[dIdx + 2] = srcPixels[sIdx + 2];
+            pixels[dIdx + 3] = srcPixels[sIdx + 3];
+          }
+        }
+      },
+      getImageData() {
+        metrics.getImageDataCalls += 1;
+        return { width, height, data: new Uint8ClampedArray(pixels) };
+      },
+      createImageData(w: number, h: number) {
+        metrics.createImageDataCalls += 1;
+        return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+      },
+      putImageData(imgData: { data: Uint8ClampedArray }) {
+        metrics.putImageDataCalls += 1;
+        pixels.set(imgData.data);
+      }
+    };
+
+    return {
+      get width() {
+        return width;
+      },
+      set width(w: number) {
+        width = w;
+        pixels = new Uint8ClampedArray(width * height * 4);
+      },
+      get height() {
+        return height;
+      },
+      set height(h: number) {
+        height = h;
+        pixels = new Uint8ClampedArray(width * height * 4);
+      },
+      get __pixels() {
+        return pixels;
+      },
+      getContext: () => ctx
+    } as unknown as HTMLCanvasElement;
+  };
+}
+
+function createPixelCanvas(w: number, h: number, data: Uint8ClampedArray): HTMLCanvasElement {
+  return {
+    width: w,
+    height: h,
+    __pixels: data
+  } as unknown as HTMLCanvasElement;
+}
 
 describe("applyPixelAdjustments", () => {
   it("converts to grayscale while preserving alpha", () => {
@@ -33,5 +148,168 @@ describe("applyPixelAdjustments", () => {
     // Center sample (1,1) is 200 across the whole 2x2 block
     expect(out[0]).toBe(200);
     expect(out[4]).toBe(200);
+  });
+});
+
+describe("computePreviewProxyDimensions", () => {
+  it("caps 4K and 64 MP images at 1280px longest edge when viewport * dpr exceeds cap", () => {
+    const proxy4k = computePreviewProxyDimensions(3840, 2160, 900, 540, 2);
+    expect(proxy4k.width).toBe(MAX_PREVIEW_PROXY_EDGE);
+    expect(proxy4k.height).toBe(720);
+    expect(proxy4k.scale).toBeCloseTo(1280 / 3840, 6);
+
+    const proxy64mp = computePreviewProxyDimensions(10667, 6000, 900, 540, 2);
+    expect(proxy64mp.width).toBe(MAX_PREVIEW_PROXY_EDGE);
+    expect(proxy64mp.height).toBe(720);
+    expect(proxy64mp.scale).toBeCloseTo(1280 / 10667, 6);
+  });
+
+  it("fits inside viewport * devicePixelRatio when smaller than 1280px cap", () => {
+    const proxy = computePreviewProxyDimensions(3840, 2160, 880, 540, 1);
+    expect(proxy.width).toBe(880);
+    expect(proxy.height).toBe(495);
+    expect(proxy.scale).toBeCloseTo(880 / 3840, 6);
+  });
+
+  it("never upscales images smaller than the viewport or 1280px cap", () => {
+    const proxy = computePreviewProxyDimensions(640, 480, 900, 540, 2);
+    expect(proxy.width).toBe(640);
+    expect(proxy.height).toBe(480);
+    expect(proxy.scale).toBe(1);
+  });
+
+  it("falls back to longest-edge cap when viewport dimensions are omitted or zero", () => {
+    const portrait = computePreviewProxyDimensions(2000, 4000, 0, 0, 1);
+    expect(portrait.width).toBe(640);
+    expect(portrait.height).toBe(1280);
+    expect(portrait.scale).toBeCloseTo(640 / 2000, 6);
+  });
+});
+
+describe("scaleAdjustmentsForProxy", () => {
+  it("scales blur and pixelate proportionally to proxy scale while preserving other values", () => {
+    const input = {
+      ...DEFAULT_ADJUSTMENTS,
+      brightness: 25,
+      contrast: 15,
+      blur: 12,
+      pixelate: 18
+    };
+    const scaled = scaleAdjustmentsForProxy(input, 1 / 3);
+    expect(scaled.blur).toBeCloseTo(4, 6);
+    expect(scaled.pixelate).toBeCloseTo(6, 6);
+    expect(scaled.brightness).toBe(25);
+    expect(scaled.contrast).toBe(15);
+  });
+
+  it("clamps scaled pixelate to at least 1 and keeps blur at 0 when unset", () => {
+    const scaled = scaleAdjustmentsForProxy({ ...DEFAULT_ADJUSTMENTS, blur: 0, pixelate: 2 }, 0.2);
+    expect(scaled.blur).toBe(0);
+    expect(scaled.pixelate).toBe(1);
+  });
+
+  it("returns original adjustments untouched when scale is 1", () => {
+    const input = { ...DEFAULT_ADJUSTMENTS, blur: 10, pixelate: 8 };
+    expect(scaleAdjustmentsForProxy(input, 1)).toBe(input);
+  });
+});
+
+describe("createPreviewAdjustmentContext", () => {
+  it("reuses canvases and typed-array buffers across slider ticks with zero per-tick allocations", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0,
+      lastFilter: "none"
+    };
+    const ctx = createPreviewAdjustmentContext({ createCanvas: createMockCanvasFactory(metrics) });
+    const srcPixels = new Uint8ClampedArray(8 * 4 * 4).fill(120);
+    const srcCanvas = createPixelCanvas(8, 4, srcPixels);
+
+    ctx.syncSource(srcCanvas, 4, 2);
+    expect(ctx.width).toBe(4);
+    expect(ctx.height).toBe(2);
+    expect(ctx.scale).toBeCloseTo(0.5, 6);
+
+    const outCanvas1 = ctx.render({ ...DEFAULT_ADJUSTMENTS, brightness: 10 });
+    const outBuffer1 = ctx.outputBuffer;
+    const canvasesAfterInit = metrics.canvasesCreated;
+    const createImageDataAfterInit = metrics.createImageDataCalls;
+    const getImageDataAfterInit = metrics.getImageDataCalls;
+
+    // Subsequent slider ticks should reuse the exact same canvases and buffers
+    const outCanvas2 = ctx.render({ ...DEFAULT_ADJUSTMENTS, brightness: 20, contrast: 15 });
+    const outCanvas3 = ctx.render({ ...DEFAULT_ADJUSTMENTS, exposure: 30, vignette: 40 });
+
+    expect(outCanvas2).toBe(outCanvas1);
+    expect(outCanvas3).toBe(outCanvas1);
+    expect(ctx.outputBuffer).toBe(outBuffer1);
+    expect(metrics.canvasesCreated).toBe(canvasesAfterInit);
+    expect(metrics.createImageDataCalls).toBe(createImageDataAfterInit);
+    expect(metrics.getImageDataCalls).toBe(getImageDataAfterInit);
+
+    // Blur scales by proxy ratio (0.5) and caches across identical blur ticks
+    ctx.render({ ...DEFAULT_ADJUSTMENTS, blur: 8, brightness: 5 });
+    expect(metrics.lastFilter).toBe("blur(4px)");
+    const getImageDataAfterBlur = metrics.getImageDataCalls;
+    ctx.render({ ...DEFAULT_ADJUSTMENTS, blur: 8, brightness: 15 });
+    expect(metrics.getImageDataCalls).toBe(getImageDataAfterBlur);
+
+    // Dispose releases canvases and resets dimensions
+    ctx.dispose();
+    expect(ctx.width).toBe(0);
+    expect(ctx.height).toBe(0);
+    expect(ctx.outputCanvas).toBeNull();
+    expect(ctx.outputBuffer).toBeNull();
+  });
+
+  it("matches applyPixelAdjustments on masked previews and invalidates cached mask on demand", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0,
+      lastFilter: "none"
+    };
+    const ctx = createPreviewAdjustmentContext({ createCanvas: createMockCanvasFactory(metrics) });
+
+    // 2x1 source image
+    const srcPixels = new Uint8ClampedArray([
+      100, 100, 100, 255,
+      100, 100, 100, 255
+    ]);
+    // Mask: pixel 0 untouched (255), pixel 1 selected (0)
+    const maskPixels = new Uint8ClampedArray([
+      255, 255, 255, 255,
+      0, 0, 0, 255
+    ]);
+
+    const srcCanvas = createPixelCanvas(2, 1, srcPixels);
+    const maskCanvas = createPixelCanvas(2, 1, maskPixels);
+    const adj = { ...DEFAULT_ADJUSTMENTS, brightness: 40, saturation: 20 };
+
+    ctx.syncSource(srcCanvas, 2, 1);
+    ctx.render(adj, maskCanvas);
+
+    const expected = applyPixelAdjustments(srcPixels, 2, 1, adj, maskPixels);
+    expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expected));
+
+    // Repeated render with same mask reuses cached mask without re-reading getImageData
+    const readsBefore = metrics.getImageDataCalls;
+    ctx.render({ ...adj, brightness: 50 }, maskCanvas);
+    expect(metrics.getImageDataCalls).toBe(readsBefore);
+
+    // Mutate mask and invalidate: pixel 0 now selected too
+    maskPixels[0] = 0;
+    maskPixels[1] = 0;
+    maskPixels[2] = 0;
+    ctx.invalidateMask();
+    ctx.render(adj, maskCanvas);
+    expect(metrics.getImageDataCalls).toBe(readsBefore + 1);
+    const expectedAfterInvalidation = applyPixelAdjustments(srcPixels, 2, 1, adj, maskPixels);
+    expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expectedAfterInvalidation));
   });
 });

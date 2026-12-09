@@ -5,6 +5,8 @@ import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing
 import {
   applyCanvasAdjustments,
   applyFrameToCanvas,
+  computePreviewProxyDimensions,
+  createPreviewAdjustmentContext,
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
   expandCanvasForOutpaint,
@@ -14,6 +16,7 @@ import {
   rotateCanvas,
   type AdjustmentValues,
   type ExpandBgMode,
+  type PreviewAdjustmentContext,
   type ResizeMode
 } from "./utils/imageOps";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
@@ -207,9 +210,13 @@ export default function App() {
   const commandsRef = useRef<MaskCommand[]>([]);
   const commandIdxRef = useRef<number>(0);
   const activeStrokeRef = useRef<Point[]>([]);
+  const previewCtxRef = useRef<PreviewAdjustmentContext | null>(null);
+  const previewRafRef = useRef<number | null>(null);
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
   const [showExport, setShowExport] = useState(false);
+  const [docVersion, setDocVersion] = useState(0);
+  const [maskVersion, setMaskVersion] = useState(0);
 
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -307,6 +314,37 @@ export default function App() {
     previewUrlsRef.current = { before: "", after: "" };
   }, []);
 
+  const cancelPreviewFrame = useCallback(() => {
+    if (previewRafRef.current !== null) {
+      cancelAnimationFrame(previewRafRef.current);
+      previewRafRef.current = null;
+    }
+  }, []);
+
+  const disposePreviewContext = useCallback(() => {
+    cancelPreviewFrame();
+    if (previewCtxRef.current) {
+      previewCtxRef.current.dispose();
+      previewCtxRef.current = null;
+    }
+  }, [cancelPreviewFrame]);
+
+  const invalidateMaskProxy = useCallback(() => {
+    previewCtxRef.current?.invalidateMask();
+    setMaskVersion(v => v + 1);
+  }, []);
+
+  const restoreCommittedCanvas = useCallback(() => {
+    const state = docStatesRef.current[docStateIdxRef.current];
+    const base = imageCanvas.current;
+    if (!state || !base) return;
+    if (base.width !== state.canvas.width || base.height !== state.canvas.height) return;
+    const baseCtx = base.getContext("2d", { willReadFrequently: true });
+    if (!baseCtx) return;
+    baseCtx.clearRect(0, 0, base.width, base.height);
+    baseCtx.drawImage(state.canvas, 0, 0);
+  }, []);
+
   const paintOverlay = useCallback(
     (dirty?: Rect | null, preview?: (ctx: CanvasRenderingContext2D, w: number, h: number) => void) => {
       const mask = maskCanvas.current;
@@ -375,9 +413,10 @@ export default function App() {
         drawCommand(mctx, cmd, mask.width, mask.height);
       }
       recomputeBoundsFromMask();
+      invalidateMaskProxy();
       paintOverlay(null);
     },
-    [paintOverlay, recomputeBoundsFromMask]
+    [invalidateMaskProxy, paintOverlay, recomputeBoundsFromMask]
   );
 
   const pushCommand = useCallback(
@@ -400,9 +439,10 @@ export default function App() {
       commandsRef.current = next;
       commandIdxRef.current = next.length;
       if (docRef.current) docRef.current.mask.commands = next;
+      invalidateMaskProxy();
       syncHistoryFlags();
     },
-    [syncHistoryFlags]
+    [invalidateMaskProxy, syncHistoryFlags]
   );
 
   const undo = useCallback(() => {
@@ -443,6 +483,9 @@ export default function App() {
       checkpointMaskRef.current = null;
       commandsRef.current = [];
       commandIdxRef.current = 0;
+      cancelPreviewFrame();
+      previewCtxRef.current?.invalidateMask();
+      setDocVersion(v => v + 1);
       paintOverlay(null);
       setShowResult(false);
       setCropRect(null);
@@ -457,7 +500,7 @@ export default function App() {
       }
       syncHistoryFlags();
     },
-    [paintOverlay, recomputeBoundsFromMask, syncHistoryFlags]
+    [cancelPreviewFrame, paintOverlay, recomputeBoundsFromMask, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
@@ -509,29 +552,97 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Live preview of ALL Edit adjustments (including Temp, Tint, Vignette, Pixelate)
+  // Build and cache a viewport-capped preview proxy when Edit workspace is active or document changes
+  useEffect(() => {
+    if (workspace !== "edit" || showResult || !fileName) {
+      disposePreviewContext();
+      return;
+    }
+    const state = docStatesRef.current[docStateIdxRef.current];
+    const stage = stageRef.current;
+    if (state) {
+      const { width, height } = computePreviewProxyDimensions(
+        state.canvas.width,
+        state.canvas.height,
+        stage?.clientWidth,
+        stage?.clientHeight,
+        window.devicePixelRatio || 1
+      );
+      if (!previewCtxRef.current) {
+        previewCtxRef.current = createPreviewAdjustmentContext();
+      }
+      previewCtxRef.current.syncSource(state.canvas, width, height);
+    }
+    return () => {
+      disposePreviewContext();
+      restoreCommittedCanvas();
+    };
+  }, [workspace, showResult, fileName, docVersion, disposePreviewContext, restoreCommittedCanvas]);
+
+  // Live preview of ALL Edit adjustments on the capped proxy with rAF coalescing
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) return;
     const state = docStatesRef.current[docStateIdxRef.current];
     const base = imageCanvas.current;
     if (!state || !base) return;
+
+    cancelPreviewFrame();
+
     if (isDefaultAdj(adj)) {
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(state.canvas, 0, 0);
+      restoreCommittedCanvas();
       return;
     }
-    const timer = setTimeout(() => {
-      const preview = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(preview, 0, 0);
-    }, 35);
-    return () => clearTimeout(timer);
-  }, [adj, adjMaskOnly, workspace, showResult, fileName]);
+
+    previewRafRef.current = requestAnimationFrame(() => {
+      previewRafRef.current = null;
+      const currentState = docStatesRef.current[docStateIdxRef.current];
+      const currentBase = imageCanvas.current;
+      if (!currentState || !currentBase) return;
+
+      const stage = stageRef.current;
+      const { width, height } = computePreviewProxyDimensions(
+        currentState.canvas.width,
+        currentState.canvas.height,
+        stage?.clientWidth,
+        stage?.clientHeight,
+        window.devicePixelRatio || 1
+      );
+      if (!previewCtxRef.current) {
+        previewCtxRef.current = createPreviewAdjustmentContext();
+      }
+      previewCtxRef.current.syncSource(currentState.canvas, width, height);
+      const preview = previewCtxRef.current.render(adj, adjMaskOnly ? maskCanvas.current : null);
+      if (!preview) return;
+
+      const baseCtx = currentBase.getContext("2d", { willReadFrequently: true })!;
+      baseCtx.imageSmoothingEnabled = true;
+      baseCtx.imageSmoothingQuality = "high";
+      baseCtx.clearRect(0, 0, currentBase.width, currentBase.height);
+      baseCtx.drawImage(
+        preview,
+        0,
+        0,
+        preview.width,
+        preview.height,
+        0,
+        0,
+        currentBase.width,
+        currentBase.height
+      );
+    });
+
+    return () => {
+      cancelPreviewFrame();
+    };
+  }, [adj, adjMaskOnly, workspace, showResult, fileName, docVersion, maskVersion, cancelPreviewFrame, restoreCommittedCanvas]);
 
   useEffect(() => {
     return () => {
+      disposePreviewContext();
       workerRef.current?.terminate();
       revokePreviewUrls();
     };
-  }, [revokePreviewUrls]);
+  }, [disposePreviewContext, revokePreviewUrls]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -606,6 +717,7 @@ export default function App() {
       }
       docIdRef.current += 1;
       reqIdRef.current += 1;
+      disposePreviewContext();
       revokePreviewUrls();
       setBeforeUrl("");
       setAfterUrl("");
@@ -917,6 +1029,7 @@ export default function App() {
       const mask = maskCanvas.current!;
       mask.getContext("2d")!.drawImage(img, 0, 0, mask.width, mask.height);
       recomputeBoundsFromMask();
+      invalidateMaskProxy();
       paintOverlay(null);
       setMessage("Loaded mask image.");
     };
@@ -951,9 +1064,10 @@ export default function App() {
   }
 
   function applyAdjustments() {
-    const base = imageCanvas.current;
-    if (!base) return;
-    const out = applyCanvasAdjustments(base, adj, adjMaskOnly ? maskCanvas.current : null);
+    const state = docStatesRef.current[docStateIdxRef.current];
+    if (!state) return;
+    cancelPreviewFrame();
+    const out = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
     setAdj(DEFAULT_ADJUSTMENTS);
     setMessage("Adjustments applied to working image.");
