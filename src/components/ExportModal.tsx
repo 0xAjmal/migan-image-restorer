@@ -1,7 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { resizeCanvas, type ResizeMode } from "../utils/imageOps";
+import {
+  coerceExportOptionsForFormat,
+  getDefaultExportName,
+  getExportFormatCapabilities,
+  resolveDownloadFilename,
+  type ExportBgMode,
+  type ExportFormat
+} from "../utils/uiHelpers";
 
-export type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
+export type { ExportFormat };
 
 interface ExportPreset {
   label: string;
@@ -42,19 +50,44 @@ function formatBytes(bytes: number): string {
 }
 
 export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalProps) {
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
   const [format, setFormat] = useState<ExportFormat>("image/png");
   const [width, setWidth] = useState(sourceCanvas.width);
   const [height, setHeight] = useState(sourceCanvas.height);
   const [lockAspect, setLockAspect] = useState(true);
   const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
   const [quality, setQuality] = useState(92);
-  const [bgMode, setBgMode] = useState<"transparent" | "white" | "black" | "custom">("transparent");
+  const [bgMode, setBgMode] = useState<ExportBgMode>("transparent");
   const [customBg, setCustomBg] = useState("#ffffff");
   const [targetKb, setTargetKb] = useState<string>("");
-  const [fileName, setFileName] = useState(defaultName.replace(/\.[^.]+$/, "") || "migan-export");
+  const [fileName, setFileName] = useState(() => getDefaultExportName(defaultName));
   const [estimate, setEstimate] = useState<string>("Calculating…");
   const [exporting, setExporting] = useState(false);
   const [note, setNote] = useState("");
+
+  const capabilities = getExportFormatCapabilities(format);
+
+  useEffect(() => {
+    closeBtnRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (!exporting) onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [exporting, onClose]);
+
+  function handleFormatChange(nextFormat: ExportFormat) {
+    const coerced = coerceExportOptionsForFormat(nextFormat, bgMode, targetKb);
+    setFormat(nextFormat);
+    setBgMode(coerced.bgMode);
+    setTargetKb(coerced.targetKb);
+  }
 
   const aspect = useMemo(() => sourceCanvas.width / Math.max(1, sourceCanvas.height), [sourceCanvas]);
   const effectiveBg =
@@ -158,11 +191,10 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
         }
       }
 
-      const ext = format === "image/jpeg" ? "jpg" : format === "image/webp" ? "webp" : "png";
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `${fileName.trim() || "migan-export"}.${ext}`;
+      a.download = resolveDownloadFilename(fileName, format);
       a.click();
       URL.revokeObjectURL(url);
     } finally {
@@ -171,11 +203,29 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   }
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={e => e.stopPropagation()}>
+    <div className="modal-backdrop" onClick={() => { if (!exporting) onClose(); }}>
+      <div
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="export-modal-title"
+        onClick={e => e.stopPropagation()}
+      >
         <div className="modal-head">
-          <strong>Export Image</strong>
-          <button className="subtle small-btn" onClick={onClose}>✕</button>
+          <h2 id="export-modal-title">Export Image</h2>
+          <div className="modal-head-actions">
+            <span className="esc-hint" aria-hidden="true">Esc</span>
+            <button
+              ref={closeBtnRef}
+              type="button"
+              className="subtle small-btn modal-close-btn"
+              aria-label="Close Export Image modal"
+              onClick={onClose}
+              disabled={exporting}
+            >
+              ✕
+            </button>
+          </div>
         </div>
 
         <div className="modal-grid">
@@ -186,7 +236,7 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
           </label>
 
           <label className="field">Format
-            <select value={format} onChange={e => setFormat(e.target.value as ExportFormat)}>
+            <select value={format} onChange={e => handleFormatChange(e.target.value as ExportFormat)}>
               <option value="image/png">PNG (Lossless · Alpha)</option>
               <option value="image/jpeg">JPEG (Smallest photos)</option>
               <option value="image/webp">WebP (Modern · Alpha)</option>
@@ -214,24 +264,28 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
             </select>
           </label>
 
-          {format !== "image/png" && (
+          {capabilities.supportsQuality && (
             <label className="field">Quality ({quality}%)
               <input type="range" min={10} max={100} value={quality} onChange={e => setQuality(Number(e.target.value))} />
             </label>
           )}
 
-          <label className="field">Target file size (KB, optional)
-            <select value={targetKb} onChange={e => setTargetKb(e.target.value)}>
-              <option value="">No limit</option>
-              <option value="500">Under 500 KB</option>
-              <option value="1024">Under 1 MB</option>
-              <option value="2048">Under 2 MB</option>
-            </select>
-          </label>
+          {capabilities.supportsTargetSize && (
+            <label className="field">Target file size (KB, optional)
+              <select value={targetKb} onChange={e => setTargetKb(e.target.value)}>
+                <option value="">No limit</option>
+                <option value="500">Under 500 KB</option>
+                <option value="1024">Under 1 MB</option>
+                <option value="2048">Under 2 MB</option>
+              </select>
+            </label>
+          )}
 
           <label className="field">Background / Alpha
-            <select value={bgMode} onChange={e => setBgMode(e.target.value as typeof bgMode)}>
-              <option value="transparent">Preserve transparency</option>
+            <select value={bgMode} onChange={e => setBgMode(e.target.value as ExportBgMode)}>
+              {capabilities.supportsTransparency && (
+                <option value="transparent">Preserve transparency</option>
+              )}
               <option value="white">White</option>
               <option value="black">Black</option>
               <option value="custom">Custom color</option>
@@ -242,6 +296,12 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
             <label className="field">Custom color
               <input type="color" value={customBg} onChange={e => setCustomBg(e.target.value)} />
             </label>
+          )}
+
+          {!capabilities.supportsTargetSize && (
+            <p className={`modal-format-note${bgMode === "custom" ? " full" : ""}`}>
+              Lossless PNG · Switch to JPEG or WebP for quality and size limits
+            </p>
           )}
 
           <label className="field full">Filename

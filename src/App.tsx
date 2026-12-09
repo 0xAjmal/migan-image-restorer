@@ -17,8 +17,15 @@ import {
   type ResizeMode
 } from "./utils/imageOps";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
+import {
+  computeBrushCursorDiameter,
+  getCanvasHeaderLabel,
+  getOutpaintAnchorLabel,
+  getWorkspaceDisplayName,
+  type AnchorCoord,
+  type WorkspaceTab
+} from "./utils/uiHelpers";
 
-type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
 type Engine = "webgpu" | "wasm";
 type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
@@ -192,6 +199,7 @@ export default function App() {
   const stageRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
+  const exportBtnRef = useRef<HTMLButtonElement>(null);
   const workerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
   const docIdRef = useRef<number>(0);
@@ -210,6 +218,7 @@ export default function App() {
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
   const [showExport, setShowExport] = useState(false);
+  const [brushCursor, setBrushCursor] = useState<{ x: number; y: number; diameter: number } | null>(null);
 
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -534,7 +543,15 @@ export default function App() {
   }, [revokePreviewUrls]);
 
   useEffect(() => {
+    if (showExport) {
+      setSpaceDown(false);
+      panningRef.current = false;
+    }
+  }, [showExport]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (showExport) return;
       const tag = document.activeElement?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.code === "Space" && !e.repeat) {
@@ -563,7 +580,7 @@ export default function App() {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [undo, redo]);
+  }, [undo, redo, showExport]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -674,15 +691,43 @@ export default function App() {
   }
 
   const canPaint = workspace === "restore";
+  const showBrushCursor =
+    canPaint &&
+    (tool === "brush" || tool === "eraser") &&
+    !spaceDown &&
+    !showResult &&
+    !busy &&
+    !showExport &&
+    Boolean(fileName);
+
+  useEffect(() => {
+    if (!showBrushCursor) setBrushCursor(null);
+  }, [showBrushCursor]);
+
+  function updateBrushCursor(e: React.PointerEvent<HTMLCanvasElement>) {
+    if (!showBrushCursor || panningRef.current || !stageRef.current || !overlayCanvas.current) {
+      setBrushCursor(null);
+      return;
+    }
+    const stageRect = stageRef.current.getBoundingClientRect();
+    const overlayRect = overlayCanvas.current.getBoundingClientRect();
+    if (stageRect.width <= 0 || stageRect.height <= 0 || overlayRect.width <= 0) return;
+    const x = Math.max(0, Math.min(stageRect.width, e.clientX - stageRect.left));
+    const y = Math.max(0, Math.min(stageRect.height, e.clientY - stageRect.top));
+    const diameter = computeBrushCursorDiameter(brush, overlayRect.width, overlayCanvas.current.width);
+    setBrushCursor({ x, y, diameter });
+  }
 
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (!maskCanvas.current || busy) return;
     if (spaceDown || e.button === 1 || !canPaint) {
+      setBrushCursor(null);
       panningRef.current = true;
       panStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
+    updateBrushCursor(e);
 
     drawingRef.current = true;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -706,9 +751,11 @@ export default function App() {
 
   function movePointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (panningRef.current) {
+      setBrushCursor(null);
       setPan({ x: e.clientX - panStartRef.current.x, y: e.clientY - panStartRef.current.y });
       return;
     }
+    updateBrushCursor(e);
     if (!drawingRef.current || !maskCanvas.current) return;
     const p = pointerPosition(e);
 
@@ -1345,13 +1392,13 @@ export default function App() {
               onClick={() => { setWorkspace(tab); if (tab !== "restore") setCropRect(null); }}
               disabled={busy}
             >
-              {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : "Enhance"}
+              {getWorkspaceDisplayName(tab)}
             </button>
           ))}
         </nav>
         <div className="topbar-right">
           <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
-          <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
+          <button ref={exportBtnRef} className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
         </div>
       </header>
 
@@ -1398,9 +1445,7 @@ export default function App() {
             <div className="canvas-frame">
               <div className="canvas-head">
                 <span>
-                  {showResult
-                    ? "COMPARISON"
-                    : `${workspace.toUpperCase()} · ${canPaint ? tool.toUpperCase() : "PREVIEW"}`}
+                  {getCanvasHeaderLabel(workspace, showResult, canPaint, tool)}
                 </span>
                 <div className="head-right">
                   {showResult && (
@@ -1438,12 +1483,13 @@ export default function App() {
                   />
                   <canvas
                     ref={overlayCanvas}
-                    className={`overlay-canvas ${spaceDown || !canPaint ? "panning" : ""}`}
+                    className={`overlay-canvas ${spaceDown || !canPaint ? "panning" : showBrushCursor ? "brush-active" : ""}`}
                     style={{ display: fileName && !showResult ? "block" : "none", opacity: showMask ? 1 : 0 }}
                     onPointerDown={startPointer}
                     onPointerMove={movePointer}
                     onPointerUp={endPointer}
-                    onPointerCancel={endPointer}
+                    onPointerLeave={() => setBrushCursor(null)}
+                    onPointerCancel={e => { setBrushCursor(null); endPointer(e); }}
                     onLostPointerCapture={endPointer}
                   />
                   {textActive && fileName && !showResult && (
@@ -1512,7 +1558,30 @@ export default function App() {
                     </div>
                   )}
                 </div>
-                {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image here</strong><span>or click Open image above</span></div>}
+                {showBrushCursor && brushCursor && (
+                  <div
+                    className={`brush-cursor ${tool === "eraser" ? "eraser" : ""}`}
+                    aria-hidden="true"
+                    style={{
+                      left: `${brushCursor.x}px`,
+                      top: `${brushCursor.y}px`,
+                      width: `${brushCursor.diameter}px`,
+                      height: `${brushCursor.diameter}px`
+                    }}
+                  />
+                )}
+                {!fileName && (
+                  <button
+                    type="button"
+                    className="empty-state"
+                    onClick={() => fileRef.current?.click()}
+                    disabled={busy}
+                  >
+                    <div className="upload-icon">↥</div>
+                    <strong>Drop an image here</strong>
+                    <span>or click to browse files</span>
+                  </button>
+                )}
               </div>
 
               <div className="canvas-foot">
@@ -1736,28 +1805,33 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Anchor & Context Fill</div>
                   <div className="row-inputs">
-                    <div className="anchor-grid">
-                      {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
-                        <button
-                          key={`${ax}-${ay}`}
-                          className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
-                          onClick={() => {
-                            const nx = ax as 0 | 1 | 2;
-                            const ny = ay as 0 | 1 | 2;
-                            setAnchorX(nx);
-                            setAnchorY(ny);
-                            const addW = expandLeft + expandRight;
-                            const addH = expandTop + expandBottom;
-                            const l = nx === 0 ? 0 : nx === 2 ? addW : Math.floor(addW / 2);
-                            const r = addW - l;
-                            const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
-                            const b = addH - t;
-                            setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
-                            previewOutpaint(l, r, t, b, nx, ny);
-                          }}
-                          title={`Anchor (${ax},${ay})`}
-                        />
-                      )))}
+                    <div className="anchor-grid" role="group" aria-label="Outpaint anchor position">
+                      {([0, 1, 2] as AnchorCoord[]).map(ay => ([0, 1, 2] as AnchorCoord[]).map(ax => {
+                        const label = getOutpaintAnchorLabel(ax, ay);
+                        const isActive = anchorX === ax && anchorY === ay;
+                        return (
+                          <button
+                            key={`${ax}-${ay}`}
+                            type="button"
+                            className={`anchor-cell ${isActive ? "active" : ""}`}
+                            onClick={() => {
+                              setAnchorX(ax);
+                              setAnchorY(ay);
+                              const addW = expandLeft + expandRight;
+                              const addH = expandTop + expandBottom;
+                              const l = ax === 0 ? 0 : ax === 2 ? addW : Math.floor(addW / 2);
+                              const r = addW - l;
+                              const t = ay === 0 ? 0 : ay === 2 ? addH : Math.floor(addH / 2);
+                              const b = addH - t;
+                              setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
+                              previewOutpaint(l, r, t, b, ax, ay);
+                            }}
+                            title={label}
+                            aria-label={label}
+                            aria-pressed={isActive}
+                          />
+                        );
+                      }))}
                     </div>
                     <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
                       <option value="edge">Edge Extend</option>
@@ -1831,13 +1905,16 @@ export default function App() {
         </div>
       </section>
 
-      <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
+      <footer>Kroma Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
 
       {showExport && exportSource && (
         <ExportModal
           sourceCanvas={exportSource}
           defaultName={fileName}
-          onClose={() => setShowExport(false)}
+          onClose={() => {
+            setShowExport(false);
+            requestAnimationFrame(() => exportBtnRef.current?.focus());
+          }}
         />
       )}
     </main>
