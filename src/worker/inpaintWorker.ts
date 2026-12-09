@@ -72,12 +72,7 @@ interface EnhanceRequest {
   imageRgba: ArrayBuffer;
 }
 
-interface DisposeRequest {
-  type: "dispose";
-  requestId: number;
-}
-
-type WorkerRequest = InpaintRequest | EnhanceRequest | DisposeRequest;
+type WorkerRequest = InpaintRequest | EnhanceRequest;
 
 let configured = false;
 let cachedSession: ort.InferenceSession | null = null;
@@ -485,10 +480,7 @@ async function handleEnhance(msg: EnhanceRequest) {
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   try {
-    if (msg.type === "dispose") {
-      await releaseSession();
-      self.postMessage({ type: "disposed", requestId: msg.requestId });
-    } else if (msg.type === "run") {
+    if (msg.type === "run") {
       await handleInpaint(msg);
     } else if (msg.type === "enhance") {
       await handleEnhance(msg);
