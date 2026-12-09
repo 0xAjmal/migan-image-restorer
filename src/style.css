@@ -20,7 +20,7 @@ button,select,input{font:inherit}.app-shell{max-width:1220px;margin:0 auto;paddi
 .zoom-pill{display:inline-flex;align-items:center;border:1px solid #2c3847;border-radius:8px;background:#151d27;overflow:hidden}
 .zoom-pill button{padding:5px 8px;border-radius:0;background:transparent;color:#bdc7d5;font-size:10px}
 .zoom-pill button:hover:not(:disabled),.zoom-pill button.active-mini{background:#24303e;color:#70dfb9}
-.zoom-pill span{font:10px 'DM Mono';color:#9aa8b9;padding:0 6px;min-width:40px;text-align:center}
+.zoom-pill>span{font:10px 'DM Mono';color:#9aa8b9;padding:0 6px;min-width:40px;text-align:center}
 .check-pill{display:inline-flex;align-items:center;gap:6px;font:10px 'DM Mono';color:#9aa8b9;padding:6px 10px;border:1px solid #2c3847;border-radius:7px;background:#151d27;cursor:pointer}.check-pill input{accent-color:#70dfb9}
 .panel-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;padding:12px 18px;border-bottom:1px solid #1e2733;background:#0e141c}
 .panel-card{border:1px solid #232d3b;border-radius:10px;padding:12px;background:#121923;display:flex;flex-direction:column;gap:8px}
@@ -32,6 +32,7 @@ button,select,input{font:inherit}.app-shell{max-width:1220px;margin:0 auto;paddi
 .row-inputs input[type=color]{width:32px;height:28px;border:1px solid #344152;border-radius:6px;background:transparent;padding:1px;cursor:pointer}
 .adj-sliders{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}
 .adj-sliders label{display:flex;flex-direction:column;gap:3px;font-size:10px;color:#9aa8b8}.adj-sliders b{color:#70dfb9;font:10px 'DM Mono';margin-left:4px}.adj-sliders input{width:100%;accent-color:#70dfb9}
+.anchor-fieldset{border:0;margin:0;padding:0;min-inline-size:0}
 .anchor-grid{display:grid;grid-template-columns:repeat(3,14px);gap:3px}
 .anchor-cell{width:14px;height:14px;padding:0;border-radius:3px;background:#202a36;border:1px solid #344152}
 .anchor-cell.active{background:#70dfb9;border-color:#70dfb9}
@@ -85,3 +86,6 @@ footer{margin-top:20px;border-top:1px solid #252c38;padding-top:16px;color:#6572
 .oncanvas-text-wrap{position:absolute;transform:translate(-50%,-50%);z-index:20;display:flex;flex-direction:column;align-items:center;border:1px dashed #70dfb9;border-radius:6px;padding:4px 8px;background:#0b0f1555;cursor:move}
 .text-drag-bar{font:9px 'DM Mono';color:#70dfb9;letter-spacing:.5px;margin-bottom:2px;user-select:none}
 .oncanvas-textarea{background:transparent;border:0;outline:none;text-align:center;resize:none;min-width:140px;font-weight:700;line-height:1.15;overflow:hidden}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.insp-field{gap:9px}
+.field .full-select{font:11px 'DM Mono'}

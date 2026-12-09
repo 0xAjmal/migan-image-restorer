@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AnchorGrid } from "./components/AnchorGrid";
 import { ExportModal } from "./components/ExportModal";
+import { IconButton } from "./components/IconButton";
+import { LabeledField } from "./components/LabeledField";
 import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
 import {
@@ -1350,7 +1353,14 @@ export default function App() {
           ))}
         </nav>
         <div className="topbar-right">
-          <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
+          <IconButton
+            className="subtle small-btn"
+            onClick={() => setShowShortcuts(s => !s)}
+            ariaLabel="Keyboard shortcuts"
+            ariaExpanded={showShortcuts}
+            title="Keyboard shortcuts (?)"
+            icon="?"
+          />
           <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
         </div>
       </header>
@@ -1410,9 +1420,21 @@ export default function App() {
                     </div>
                   )}
                   <div className="zoom-pill">
-                    <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
+                    <IconButton
+                      onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))}
+                      disabled={!fileName}
+                      ariaLabel="Zoom out"
+                      title="Zoom out"
+                      icon="−"
+                    />
                     <span>{Math.round(zoom * 100)}%</span>
-                    <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
+                    <IconButton
+                      onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))}
+                      disabled={!fileName}
+                      ariaLabel="Zoom in"
+                      title="Zoom in"
+                      icon="+"
+                    />
                     <button onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
                     <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
                   </div>
@@ -1468,18 +1490,23 @@ export default function App() {
                       onPointerUp={() => { textDragRef.current = null; }}
                     >
                       <div className="text-drag-bar">⠿ Drag to move</div>
-                      <textarea
-                        className="oncanvas-textarea"
-                        rows={1}
-                        value={textInput}
-                        onChange={e => setTextInput(e.target.value)}
-                        style={{
-                          fontFamily: `"${textFont}", sans-serif`,
-                          fontSize: `${Math.max(12, Math.round((textSize * (imageCanvas.current?.getBoundingClientRect().width || 400)) / (imageCanvas.current?.width || 400)))}px`,
-                          color: textColor,
-                          textShadow: textStroke !== "none" ? `0 0 3px ${textStroke}, 0 0 6px ${textStroke}` : "none"
-                        }}
-                      />
+                      <LabeledField label="Text overlay content" hideLabel>
+                        {id => (
+                          <textarea
+                            id={id}
+                            className="oncanvas-textarea"
+                            rows={1}
+                            value={textInput}
+                            onChange={e => setTextInput(e.target.value)}
+                            style={{
+                              fontFamily: `"${textFont}", sans-serif`,
+                              fontSize: `${Math.max(12, Math.round((textSize * (imageCanvas.current?.getBoundingClientRect().width || 400)) / (imageCanvas.current?.width || 400)))}px`,
+                              color: textColor,
+                              textShadow: textStroke !== "none" ? `0 0 3px ${textStroke}, 0 0 6px ${textStroke}` : "none"
+                            }}
+                          />
+                        )}
+                      </LabeledField>
                     </div>
                   )}
                   {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
@@ -1611,23 +1638,35 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Resize</div>
                   <div className="row-inputs">
-                    <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
-                      const w = Number(e.target.value) || 1;
-                      setResizeW(w);
-                      if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
-                    }} />
-                    <span>×</span>
-                    <input type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
-                      const h = Number(e.target.value) || 1;
-                      setResizeH(h);
-                      if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
-                    }} />
+                    <LabeledField label="Resize width" hideLabel>
+                      {id => (
+                        <input id={id} type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
+                          const w = Number(e.target.value) || 1;
+                          setResizeW(w);
+                          if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
+                        }} />
+                      )}
+                    </LabeledField>
+                    <span aria-hidden="true">×</span>
+                    <LabeledField label="Resize height" hideLabel>
+                      {id => (
+                        <input id={id} type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
+                          const h = Number(e.target.value) || 1;
+                          setResizeH(h);
+                          if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
+                        }} />
+                      )}
+                    </LabeledField>
                   </div>
                   <div className="row-inputs">
                     <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>
-                    <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
-                      <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
-                    </select>
+                    <LabeledField label="Resize mode" hideLabel>
+                      {id => (
+                        <select id={id} value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
+                          <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
+                        </select>
+                      )}
+                    </LabeledField>
                     <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>Apply</button>
                   </div>
                 </div>
@@ -1642,7 +1681,11 @@ export default function App() {
                     <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
                   </div>
                   <div className="row-inputs">
-                    <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
+                    <LabeledField label="Straighten angle" hideLabel>
+                      {id => (
+                        <input id={id} type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
+                      )}
+                    </LabeledField>
                     <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
                   </div>
                 </div>
@@ -1685,21 +1728,37 @@ export default function App() {
                     )}
                   </div>
                   <div className="row-inputs">
-                    <select value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
-                      {availableFonts.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
-                    </select>
+                    <LabeledField label="Text font" hideLabel>
+                      {id => (
+                        <select id={id} value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
+                          {availableFonts.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
+                        </select>
+                      )}
+                    </LabeledField>
                     <button className="subtle small-btn" onClick={loadSystemFonts} title="Load all fonts installed on your computer">System fonts</button>
                   </div>
                   <div className="row-inputs">
                     <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
-                    <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
-                    <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
+                    <LabeledField label="Text fill color" hideLabel>
+                      {id => (
+                        <input id={id} type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Text fill color" />
+                      )}
+                    </LabeledField>
+                    <LabeledField label="Text outline color" hideLabel>
+                      {id => (
+                        <input id={id} type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Text outline color" />
+                      )}
+                    </LabeledField>
                   </div>
                   <div className="insp-title" style={{ marginTop: 6 }}>Frame</div>
                   <div className="row-inputs">
                     <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
                     <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
-                    <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
+                    <LabeledField label="Frame color" hideLabel>
+                      {id => (
+                        <input id={id} type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} title="Frame color" />
+                      )}
+                    </LabeledField>
                     <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
                   </div>
                 </div>
@@ -1736,34 +1795,38 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Anchor & Context Fill</div>
                   <div className="row-inputs">
-                    <div className="anchor-grid">
-                      {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
-                        <button
-                          key={`${ax}-${ay}`}
-                          className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
-                          onClick={() => {
-                            const nx = ax as 0 | 1 | 2;
-                            const ny = ay as 0 | 1 | 2;
-                            setAnchorX(nx);
-                            setAnchorY(ny);
-                            const addW = expandLeft + expandRight;
-                            const addH = expandTop + expandBottom;
-                            const l = nx === 0 ? 0 : nx === 2 ? addW : Math.floor(addW / 2);
-                            const r = addW - l;
-                            const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
-                            const b = addH - t;
-                            setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
-                            previewOutpaint(l, r, t, b, nx, ny);
-                          }}
-                          title={`Anchor (${ax},${ay})`}
-                        />
-                      )))}
-                    </div>
-                    <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
-                      <option value="edge">Edge Extend</option>
-                      <option value="solid">Solid Color</option>
-                    </select>
-                    {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
+                    <AnchorGrid
+                      label="Anchor position"
+                      anchorX={anchorX}
+                      anchorY={anchorY}
+                      onSelect={(nx, ny) => {
+                        setAnchorX(nx);
+                        setAnchorY(ny);
+                        const addW = expandLeft + expandRight;
+                        const addH = expandTop + expandBottom;
+                        const l = nx === 0 ? 0 : nx === 2 ? addW : Math.floor(addW / 2);
+                        const r = addW - l;
+                        const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
+                        const b = addH - t;
+                        setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
+                        previewOutpaint(l, r, t, b, nx, ny);
+                      }}
+                    />
+                    <LabeledField label="Context fill mode" hideLabel>
+                      {id => (
+                        <select id={id} value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
+                          <option value="edge">Edge Extend</option>
+                          <option value="solid">Solid Color</option>
+                        </select>
+                      )}
+                    </LabeledField>
+                    {expandBg === "solid" && (
+                      <LabeledField label="Solid fill color" hideLabel>
+                        {id => (
+                          <input id={id} type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} title="Solid fill color" />
+                        )}
+                      </LabeledField>
+                    )}
                   </div>
                   <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
                 </div>
@@ -1787,13 +1850,16 @@ export default function App() {
             {workspace === "enhance" && (
               <>
                 <div className="insp-section">
-                  <div className="insp-title">Enhancement Mode</div>
-                  <select className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
-                    <option value="sharpen">Sharpen (CPU, No Grain)</option>
-                    <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
-                    <option value="span2x">2× AI Upscale (SPAN)</option>
-                    <option value="span4x">4× AI Upscale (ClearReality)</option>
-                  </select>
+                  <LabeledField label="Enhancement Mode" className="insp-field" labelClassName="insp-title">
+                    {id => (
+                      <select id={id} className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
+                        <option value="sharpen">Sharpen (CPU, No Grain)</option>
+                        <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
+                        <option value="span2x">2× AI Upscale (SPAN)</option>
+                        <option value="span4x">4× AI Upscale (ClearReality)</option>
+                      </select>
+                    )}
+                  </LabeledField>
                   {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") && (
                     <div className="insp-sub">
                       <label className="slider-field"><span>Strength <b>{detailAmount}%</b></span><input type="range" min={0} max={100} value={detailAmount} onChange={e => setDetailAmount(Number(e.target.value))} /></label>
