@@ -185,6 +185,44 @@ function drawCommand(ctx: CanvasRenderingContext2D, cmd: MaskCommand, w: number,
   }
 }
 
+type InspectorActionFooterProps = {
+  showResult: boolean;
+  busy: boolean;
+  onBackToEditor: () => void;
+  onCommitResult: () => void;
+  onCancel: () => void;
+  primaryLabel: string;
+  onPrimaryClick: () => void;
+  primaryDisabled: boolean;
+};
+
+function InspectorActionFooter({
+  showResult,
+  busy,
+  onBackToEditor,
+  onCommitResult,
+  onCancel,
+  primaryLabel,
+  onPrimaryClick,
+  primaryDisabled
+}: InspectorActionFooterProps) {
+  return (
+    <div className="insp-actions">
+      {showResult && (
+        <div className="row-inputs">
+          <button className="subtle small-btn" onClick={onBackToEditor} disabled={busy}>Back to editor</button>
+          <button className="subtle small-btn" onClick={onCommitResult} disabled={busy}>Commit result</button>
+        </div>
+      )}
+      {busy ? (
+        <button className="subtle full-btn" onClick={onCancel}>✕ Cancel</button>
+      ) : (
+        <button className="primary full-btn" onClick={onPrimaryClick} disabled={primaryDisabled}>{primaryLabel}</button>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   const imageCanvas = useRef<HTMLCanvasElement>(null);
   const maskCanvas = useRef<HTMLCanvasElement>(null);
@@ -1590,19 +1628,16 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-actions">
-                  {showResult && (
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
-                    </div>
-                  )}
-                  {busy ? (
-                    <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
-                  ) : (
-                    <button className="primary full-btn" onClick={restore} disabled={!fileName}>✦ Restore selection</button>
-                  )}
-                </div>
+                <InspectorActionFooter
+                  showResult={showResult}
+                  busy={busy}
+                  onBackToEditor={() => setShowResult(false)}
+                  onCommitResult={useResultAsInput}
+                  onCancel={cancelInference}
+                  primaryLabel="✦ Restore selection"
+                  onPrimaryClick={restore}
+                  primaryDisabled={!fileName}
+                />
               </>
             )}
 
@@ -1768,19 +1803,16 @@ export default function App() {
                   <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
                 </div>
 
-                <div className="insp-actions">
-                  {showResult && (
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
-                    </div>
-                  )}
-                  {busy ? (
-                    <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
-                  ) : (
-                    <button className="primary full-btn" onClick={restore} disabled={!fileName || (expandLeft + expandRight + expandTop + expandBottom === 0)}>✦ Generate Outpaint</button>
-                  )}
-                </div>
+                <InspectorActionFooter
+                  showResult={showResult}
+                  busy={busy}
+                  onBackToEditor={() => setShowResult(false)}
+                  onCommitResult={useResultAsInput}
+                  onCancel={cancelInference}
+                  primaryLabel="✦ Generate Outpaint"
+                  onPrimaryClick={restore}
+                  primaryDisabled={!fileName || (expandLeft + expandRight + expandTop + expandBottom === 0)}
+                />
               </>
             )}
 
@@ -1805,19 +1837,16 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-actions">
-                  {showResult && (
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
-                    </div>
-                  )}
-                  {busy ? (
-                    <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
-                  ) : (
-                    <button className="primary full-btn" onClick={enhance} disabled={!fileName}>✨ Run Enhance</button>
-                  )}
-                </div>
+                <InspectorActionFooter
+                  showResult={showResult}
+                  busy={busy}
+                  onBackToEditor={() => setShowResult(false)}
+                  onCommitResult={useResultAsInput}
+                  onCancel={cancelInference}
+                  primaryLabel="✨ Run Enhance"
+                  onPrimaryClick={enhance}
+                  primaryDisabled={!fileName}
+                />
               </>
             )}
           </aside>
