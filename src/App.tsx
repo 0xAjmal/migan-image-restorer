@@ -1194,8 +1194,8 @@ export default function App() {
         rmCtx.imageSmoothingEnabled = false;
         rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
 
-        const imgBuf = roiImgData.data.buffer.slice(0);
-        const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer.slice(0);
+        const imgBuf = roiImgData.data.buffer;
+        const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
 
         const res = await runWorkerTask(
           { type: "run", ortPath, engine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
@@ -1230,7 +1230,7 @@ export default function App() {
           if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
         }
         const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
-        outCtx.putImageData(new ImageData(new Uint8ClampedArray(blended), roi.w, roi.h), roi.x, roi.y);
+        outCtx.putImageData(new ImageData(blended, roi.w, roi.h), roi.x, roi.y);
       }
 
       if (docIdRef.current !== activeDocId) return;
@@ -1263,7 +1263,7 @@ export default function App() {
       const outCanvas = document.createElement("canvas");
       outCanvas.width = w;
       outCanvas.height = h;
-      outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(outData), w, h), 0, 0);
+      outCanvas.getContext("2d")!.putImageData(new ImageData(outData, w, h), 0, 0);
       await showComparison(
         source,
         outCanvas,
@@ -1280,7 +1280,7 @@ export default function App() {
 
     const w = source.width;
     const h = source.height;
-    const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer.slice(0);
+    const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
     const ortPath = new URL("ort/", window.location.href).href;
 
     try {

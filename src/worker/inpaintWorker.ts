@@ -83,17 +83,15 @@ let configured = false;
 let cachedSession: ort.InferenceSession | null = null;
 let cachedSessionKey: string | null = null;
 
-async function sha256Hex(bytes: Uint8Array): Promise<string | null> {
+async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string | null> {
   if (typeof crypto === "undefined" || !crypto.subtle) return null;
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest))
     .map(b => b.toString(16).padStart(2, "0"))
     .join("");
 }
 
-async function verifyIntegrity(bytes: Uint8Array, expectedSha256: string, label: string): Promise<boolean> {
+async function verifyIntegrity(bytes: Uint8Array<ArrayBuffer>, expectedSha256: string, label: string): Promise<boolean> {
   const actual = await sha256Hex(bytes);
   if (actual === null) return true; // SubtleCrypto unavailable in non-secure context
   if (actual !== expectedSha256) {
@@ -102,7 +100,7 @@ async function verifyIntegrity(bytes: Uint8Array, expectedSha256: string, label:
   return true;
 }
 
-async function streamDownload(requestId: number, url: string, label: string): Promise<Uint8Array> {
+async function streamDownload(requestId: number, url: string, label: string): Promise<Uint8Array<ArrayBuffer>> {
   const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
@@ -136,7 +134,7 @@ async function streamDownload(requestId: number, url: string, label: string): Pr
   return merged;
 }
 
-async function fetchModelWithProgress(requestId: number, ortPath: string, asset: ModelAsset): Promise<Uint8Array> {
+async function fetchModelWithProgress(requestId: number, ortPath: string, asset: ModelAsset): Promise<Uint8Array<ArrayBuffer>> {
   if (typeof caches !== "undefined") {
     try {
       const keys = await caches.keys();
@@ -162,7 +160,7 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
 
   // Prefer same-origin hosted models (e.g. GitHub Pages ./models/) before falling back to Hugging Face.
   const sameOriginUrl = new URL(`../models/${asset.localFile}`, ortPath).href;
-  let merged: Uint8Array | null = null;
+  let merged: Uint8Array<ArrayBuffer> | null = null;
 
   self.postMessage({ type: "status", requestId, message: `Downloading ${asset.label}…` });
   try {
