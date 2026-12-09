@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
 import { resizeCanvas, type ResizeMode } from "../utils/imageOps";
 
 export type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
@@ -54,6 +55,7 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   const [fileName, setFileName] = useState(defaultName.replace(/\.[^.]+$/, "") || "migan-export");
   const [estimate, setEstimate] = useState<string>("Calculating…");
   const [exporting, setExporting] = useState(false);
+  const [copying, setCopying] = useState(false);
   const [note, setNote] = useState("");
 
   const aspect = useMemo(() => sourceCanvas.width / Math.max(1, sourceCanvas.height), [sourceCanvas]);
@@ -170,6 +172,28 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
     }
   }
 
+  async function handleCopyPng() {
+    setCopying(true);
+    setNote("");
+    try {
+      const pngBg =
+        bgMode === "transparent"
+          ? "transparent"
+          : bgMode === "white"
+          ? "#ffffff"
+          : bgMode === "black"
+          ? "#000000"
+          : customBg;
+      const outCanvas = resizeCanvas(sourceCanvas, width, height, resizeMode, pngBg);
+      await writeCanvasToClipboard(outCanvas);
+      setNote(`Copied ${outCanvas.width} × ${outCanvas.height} PNG to clipboard.`);
+    } catch (error) {
+      setNote(getClipboardErrorMessage(error, "Could not copy PNG to clipboard."));
+    } finally {
+      setCopying(false);
+    }
+  }
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={e => e.stopPropagation()}>
@@ -254,9 +278,14 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
             <span>Output: <b>{width} × {height} px</b> · Est. size: <b>{estimate}</b></span>
             <small>Canvas export strips EXIF/ICC metadata.{note ? ` ${note}` : ""}</small>
           </div>
-          <button className="primary" onClick={handleExport} disabled={exporting}>
-            {exporting ? "Exporting…" : "↓ Download file"}
-          </button>
+          <div className="row-inputs">
+            <button className="subtle" onClick={handleCopyPng} disabled={exporting || copying}>
+              {copying ? "Copying…" : "Copy PNG"}
+            </button>
+            <button className="primary" onClick={handleExport} disabled={exporting || copying}>
+              {exporting ? "Exporting…" : "↓ Download file"}
+            </button>
+          </div>
         </div>
       </div>
     </div>
