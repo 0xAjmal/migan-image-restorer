@@ -17,6 +17,18 @@ import {
   type ResizeMode
 } from "./utils/imageOps";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
+import {
+  createHistoryTimeline,
+  getActiveState,
+  initHistoryTimeline,
+  pushDocumentEntry,
+  pushMaskEntry,
+  stepRedo,
+  stepUndo,
+  type ActiveHistoryState,
+  type DocumentHistoryEntry,
+  type HistoryTimeline
+} from "./utils/historyTimeline";
 
 type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
 type Engine = "webgpu" | "wasm";
@@ -26,7 +38,6 @@ type Tool = "brush" | "eraser" | "box" | "lasso" | "crop";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 
-const MAX_COMMANDS = 100;
 const BASE_FONTS = [
   "Manrope",
   "DM Sans",
@@ -182,6 +193,8 @@ function drawCommand(ctx: CanvasRenderingContext2D, cmd: MaskCommand, w: number,
     ctx.fill();
   } else if (cmd.kind === "stroke") {
     drawStrokePath(ctx, cmd.points, cmd.brush, cmd.eraser, cmd.hardness, cmd.opacity);
+  } else if (cmd.kind === "loadImage") {
+    ctx.drawImage(cmd.image, 0, 0, w, h);
   }
 }
 
@@ -198,14 +211,10 @@ export default function App() {
   const previewUrlsRef = useRef<{ before: string; after: string }>({ before: "", after: "" });
 
   const docRef = useRef<ImageDocument | null>(null);
-  const docStatesRef = useRef<{ canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation }[]>([]);
-  const docStateIdxRef = useRef<number>(-1);
-  const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
+  const timelineRef = useRef<HistoryTimeline>(createHistoryTimeline());
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const maskBoundsRef = useRef<Rect | null>(null);
 
-  const commandsRef = useRef<MaskCommand[]>([]);
-  const commandIdxRef = useRef<number>(0);
   const activeStrokeRef = useRef<Point[]>([]);
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
@@ -213,9 +222,9 @@ export default function App() {
 
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
-  const [canUndoEdit, setCanUndoEdit] = useState(false);
-  const [canRedoEdit, setCanRedoEdit] = useState(false);
-  const [hasCrop, setHasCrop] = useState(false);
+  const [canReset, setCanReset] = useState(false);
+  const [undoLabel, setUndoLabel] = useState<string | null>(null);
+  const [redoLabel, setRedoLabel] = useState<string | null>(null);
 
   const [fileName, setFileName] = useState("");
   const [dimensions, setDimensions] = useState("");
@@ -294,11 +303,17 @@ export default function App() {
   const lassoPtsRef = useRef<Point[]>([]);
   const slidingRef = useRef(false);
 
-  const syncHistoryFlags = useCallback(() => {
-    setCanUndo(commandIdxRef.current > 0);
-    setCanRedo(commandIdxRef.current < commandsRef.current.length);
-    setCanUndoEdit(docStateIdxRef.current > 0);
-    setCanRedoEdit(docStateIdxRef.current >= 0 && docStateIdxRef.current < docStatesRef.current.length - 1);
+  const syncHistoryFlags = useCallback((state?: ActiveHistoryState) => {
+    const active = state ?? getActiveState(timelineRef.current);
+    setCanUndo(active.canUndo);
+    setCanRedo(active.canRedo);
+    setCanReset(active.canReset);
+    setUndoLabel(active.undoLabel);
+    setRedoLabel(active.redoLabel);
+    if (docRef.current) {
+      docRef.current.operations = active.operations;
+      docRef.current.mask.commands = active.activeMaskCommands;
+    }
   }, []);
 
   const revokePreviewUrls = useCallback(() => {
@@ -359,18 +374,18 @@ export default function App() {
   }, []);
 
   const replayMask = useCallback(
-    (count: number) => {
+    (docEntry: DocumentHistoryEntry | null, cmds: MaskCommand[]) => {
       const mask = maskCanvas.current;
       if (!mask) return;
       const mctx = mask.getContext("2d")!;
-      if (checkpointMaskRef.current && checkpointMaskRef.current.width === mask.width && checkpointMaskRef.current.height === mask.height) {
-        mctx.drawImage(checkpointMaskRef.current, 0, 0);
+      const cp = docEntry?.checkpointMask ?? null;
+      if (cp && cp.width === mask.width && cp.height === mask.height) {
+        mctx.drawImage(cp, 0, 0);
       } else {
         mctx.fillStyle = "white";
         mctx.fillRect(0, 0, mask.width, mask.height);
       }
 
-      const cmds = commandsRef.current.slice(0, count);
       for (const cmd of cmds) {
         drawCommand(mctx, cmd, mask.width, mask.height);
       }
@@ -382,45 +397,33 @@ export default function App() {
 
   const pushCommand = useCallback(
     (cmd: MaskCommand) => {
-      const next = commandsRef.current.slice(0, commandIdxRef.current);
-      next.push(cmd);
-      if (next.length > MAX_COMMANDS && maskCanvas.current) {
-        const overflow = next.shift()!;
-        if (!checkpointMaskRef.current || checkpointMaskRef.current.width !== maskCanvas.current.width || checkpointMaskRef.current.height !== maskCanvas.current.height) {
+      const state = pushMaskEntry(timelineRef.current, cmd, (docEntry, overflow) => {
+        const mask = maskCanvas.current;
+        if (!mask) return;
+        if (!docEntry.checkpointMask || docEntry.checkpointMask.width !== mask.width || docEntry.checkpointMask.height !== mask.height) {
           const cp = document.createElement("canvas");
-          cp.width = maskCanvas.current.width;
-          cp.height = maskCanvas.current.height;
+          cp.width = mask.width;
+          cp.height = mask.height;
           const cpCtx = cp.getContext("2d")!;
           cpCtx.fillStyle = "white";
           cpCtx.fillRect(0, 0, cp.width, cp.height);
-          checkpointMaskRef.current = cp;
+          docEntry.checkpointMask = cp;
         }
-        drawCommand(checkpointMaskRef.current.getContext("2d")!, overflow, maskCanvas.current.width, maskCanvas.current.height);
-      }
-      commandsRef.current = next;
-      commandIdxRef.current = next.length;
-      if (docRef.current) docRef.current.mask.commands = next;
-      syncHistoryFlags();
+        drawCommand(docEntry.checkpointMask.getContext("2d")!, overflow, mask.width, mask.height);
+      });
+      syncHistoryFlags(state);
     },
     [syncHistoryFlags]
   );
 
-  const undo = useCallback(() => {
-    if (busy || commandIdxRef.current <= 0) return;
-    commandIdxRef.current -= 1;
-    replayMask(commandIdxRef.current);
-    syncHistoryFlags();
-  }, [busy, replayMask, syncHistoryFlags]);
-
-  const redo = useCallback(() => {
-    if (busy || commandIdxRef.current >= commandsRef.current.length) return;
-    commandIdxRef.current += 1;
-    replayMask(commandIdxRef.current);
-    syncHistoryFlags();
-  }, [busy, replayMask, syncHistoryFlags]);
-
   const loadWorkingCanvas = useCallback(
-    (source: HTMLCanvasElement, crop?: Rect, customMask?: HTMLCanvasElement) => {
+    (
+      source: HTMLCanvasElement,
+      crop?: Rect,
+      customMask?: HTMLCanvasElement,
+      maskCommands?: MaskCommand[],
+      docEntry?: DocumentHistoryEntry | null
+    ) => {
       const base = imageCanvas.current;
       const mask = maskCanvas.current;
       const overlay = overlayCanvas.current;
@@ -430,71 +433,120 @@ export default function App() {
       base.height = mask.height = overlay.height = source.height;
       base.getContext("2d", { willReadFrequently: true })!.drawImage(source, 0, 0);
 
-      const mctx = mask.getContext("2d", { willReadFrequently: true })!;
       if (customMask && customMask.width === source.width && customMask.height === source.height) {
+        const mctx = mask.getContext("2d", { willReadFrequently: true })!;
         mctx.drawImage(customMask, 0, 0);
         recomputeBoundsFromMask();
+        paintOverlay(null);
+      } else if (maskCommands !== undefined) {
+        replayMask(docEntry ?? null, maskCommands);
       } else {
+        const mctx = mask.getContext("2d", { willReadFrequently: true })!;
         mctx.fillStyle = "white";
         mctx.fillRect(0, 0, source.width, source.height);
         maskBoundsRef.current = null;
+        paintOverlay(null);
       }
 
-      checkpointMaskRef.current = null;
-      commandsRef.current = [];
-      commandIdxRef.current = 0;
-      paintOverlay(null);
       setShowResult(false);
       setCropRect(null);
       setZoom(1);
       setPan({ x: 0, y: 0 });
-      setHasCrop(Boolean(crop));
       setResizeW(source.width);
       setResizeH(source.height);
       setDimensions(`${source.width.toLocaleString()} × ${source.height.toLocaleString()}`);
       if (docRef.current) {
         docRef.current.working = { width: source.width, height: source.height, crop };
       }
-      syncHistoryFlags();
     },
-    [paintOverlay, recomputeBoundsFromMask, syncHistoryFlags]
+    [paintOverlay, recomputeBoundsFromMask, replayMask]
   );
 
   const pushDocumentState = useCallback(
-    (source: HTMLCanvasElement, op?: EditOperation, crop?: Rect, customMask?: HTMLCanvasElement) => {
+    (source: HTMLCanvasElement, op?: EditOperation, crop?: Rect) => {
       const snap = document.createElement("canvas");
       snap.width = source.width;
       snap.height = source.height;
       snap.getContext("2d")!.drawImage(source, 0, 0);
 
-      const next = docStatesRef.current.slice(0, docStateIdxRef.current + 1);
-      next.push({ canvas: snap, crop, op });
-      if (next.length > 15) next.shift();
-      docStatesRef.current = next;
-      docStateIdxRef.current = next.length - 1;
-      if (docRef.current && op) {
-        docRef.current.operations = next.map(s => s.op).filter((x): x is EditOperation => Boolean(x));
-      }
-      loadWorkingCanvas(snap, crop, customMask);
+      const state = pushDocumentEntry(timelineRef.current, snap, op, crop);
+      loadWorkingCanvas(snap, crop);
+      syncHistoryFlags(state);
     },
-    [loadWorkingCanvas]
+    [loadWorkingCanvas, syncHistoryFlags]
   );
 
-  const undoEdit = useCallback(() => {
-    if (busy || docStateIdxRef.current <= 0) return;
-    docStateIdxRef.current -= 1;
-    const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop);
-    setMessage(`Reverted to ${state.op?.label ?? "original image"}.`);
-  }, [busy, loadWorkingCanvas]);
+  const undo = useCallback(() => {
+    if (busy) return;
+    const res = stepUndo(timelineRef.current);
+    if (!res.changed || !res.state.activeDoc) return;
 
-  const redoEdit = useCallback(() => {
-    if (busy || docStateIdxRef.current >= docStatesRef.current.length - 1) return;
-    docStateIdxRef.current += 1;
-    const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop);
-    setMessage(`Reapplied ${state.op?.label ?? "edit"}.`);
-  }, [busy, loadWorkingCanvas]);
+    const activeDoc = res.state.activeDoc;
+    const base = imageCanvas.current;
+    const dimensionsMismatch = !base || base.width !== activeDoc.canvas.width || base.height !== activeDoc.canvas.height;
+
+    if (res.documentChanged || dimensionsMismatch) {
+      loadWorkingCanvas(activeDoc.canvas, activeDoc.crop, undefined, res.state.activeMaskCommands, activeDoc);
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setStraightenDeg(0);
+      setExpandLeft(0);
+      setExpandRight(0);
+      setExpandTop(0);
+      setExpandBottom(0);
+      setTextActive(false);
+    } else {
+      setShowResult(false);
+      replayMask(activeDoc, res.state.activeMaskCommands);
+    }
+    syncHistoryFlags(res.state);
+    if (res.stepLabel) {
+      setMessage(`Undid ${res.stepLabel}.`);
+    }
+  }, [busy, loadWorkingCanvas, replayMask, syncHistoryFlags]);
+
+  const redo = useCallback(() => {
+    if (busy) return;
+    const res = stepRedo(timelineRef.current);
+    if (!res.changed || !res.state.activeDoc) return;
+
+    const activeDoc = res.state.activeDoc;
+    const base = imageCanvas.current;
+    const dimensionsMismatch = !base || base.width !== activeDoc.canvas.width || base.height !== activeDoc.canvas.height;
+
+    if (res.documentChanged || dimensionsMismatch) {
+      loadWorkingCanvas(activeDoc.canvas, activeDoc.crop, undefined, res.state.activeMaskCommands, activeDoc);
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setStraightenDeg(0);
+      setExpandLeft(0);
+      setExpandRight(0);
+      setExpandTop(0);
+      setExpandBottom(0);
+      setTextActive(false);
+    } else {
+      setShowResult(false);
+      replayMask(activeDoc, res.state.activeMaskCommands);
+    }
+    syncHistoryFlags(res.state);
+    if (res.stepLabel) {
+      setMessage(`Redid ${res.stepLabel}.`);
+    }
+  }, [busy, loadWorkingCanvas, replayMask, syncHistoryFlags]);
+
+  const resetToOriginal = useCallback(() => {
+    if (busy) return;
+    const orig = timelineRef.current.originalCanvas;
+    if (!orig) return;
+    setAdj(DEFAULT_ADJUSTMENTS);
+    setStraightenDeg(0);
+    setExpandLeft(0);
+    setExpandRight(0);
+    setExpandTop(0);
+    setExpandBottom(0);
+    setTextActive(false);
+    setTool("brush");
+    pushDocumentState(orig, { id: String(Date.now()), kind: "reset", label: "Reset to original" });
+    setMessage("Reset to original image. Press Ctrl+Z to undo.");
+  }, [busy, pushDocumentState]);
 
   useEffect(() => {
     const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
@@ -512,7 +564,7 @@ export default function App() {
   // Live preview of ALL Edit adjustments (including Temp, Tint, Vignette, Pixelate)
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) return;
-    const state = docStatesRef.current[docStateIdxRef.current];
+    const state = getActiveState(timelineRef.current).activeDoc;
     const base = imageCanvas.current;
     if (!state || !base) return;
     if (isDefaultAdj(adj)) {
@@ -634,9 +686,15 @@ export default function App() {
       setImgInfo(`${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`);
       setAdj(DEFAULT_ADJUSTMENTS);
       setStraightenDeg(0);
-      docStatesRef.current = [];
-      docStateIdxRef.current = -1;
-      pushDocumentState(docCanvas);
+      setExpandLeft(0);
+      setExpandRight(0);
+      setExpandTop(0);
+      setExpandBottom(0);
+      setTextActive(false);
+      timelineRef.current = initHistoryTimeline(docCanvas);
+      const initialState = getActiveState(timelineRef.current);
+      loadWorkingCanvas(docCanvas);
+      syncHistoryFlags(initialState);
       setFileName(file.name);
       setMessage("Image loaded. Use Restore, Edit, Outpaint, or Enhance tabs above.");
     };
@@ -847,15 +905,6 @@ export default function App() {
     setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
   }
 
-  function resetCrop() {
-    if (docStatesRef.current.length === 0) return;
-    docStateIdxRef.current = 0;
-    const orig = docStatesRef.current[0];
-    loadWorkingCanvas(orig.canvas, orig.crop);
-    setTool("brush");
-    setMessage("Reset to original working document.");
-  }
-
   function cancelCrop() {
     setCropRect(null);
     setTool("brush");
@@ -915,8 +964,17 @@ export default function App() {
     img.onload = () => {
       URL.revokeObjectURL(url);
       const mask = maskCanvas.current!;
-      mask.getContext("2d")!.drawImage(img, 0, 0, mask.width, mask.height);
+      const imported = document.createElement("canvas");
+      imported.width = mask.width;
+      imported.height = mask.height;
+      const ictx = imported.getContext("2d")!;
+      ictx.fillStyle = "white";
+      ictx.fillRect(0, 0, imported.width, imported.height);
+      ictx.drawImage(img, 0, 0, imported.width, imported.height);
+
+      mask.getContext("2d")!.drawImage(imported, 0, 0);
       recomputeBoundsFromMask();
+      pushCommand({ kind: "loadImage", image: imported });
       paintOverlay(null);
       setMessage("Loaded mask image.");
     };
@@ -929,7 +987,7 @@ export default function App() {
     const base = imageCanvas.current;
     if (!base || resizeW < 1 || resizeH < 1) return;
     const resized = resizeCanvas(base, resizeW, resizeH, resizeMode);
-    pushDocumentState(resized, { id: String(Date.now()), kind: "enhance", label: `Resize (${resized.width}×${resized.height})`, scale: 1 });
+    pushDocumentState(resized, { id: String(Date.now()), kind: "transform", label: `Resize (${resized.width}×${resized.height})` });
     setMessage(`Resized working image to ${resized.width} × ${resized.height} px.`);
   }
 
@@ -937,7 +995,7 @@ export default function App() {
     const base = imageCanvas.current;
     if (!base) return;
     const rotated = rotateCanvas(base, deg);
-    pushDocumentState(rotated, { id: String(Date.now()), kind: "crop", label: `Rotate ${deg}°`, crop: { x: 0, y: 0, w: rotated.width, h: rotated.height } });
+    pushDocumentState(rotated, { id: String(Date.now()), kind: "transform", label: `Rotate ${deg}°` });
     setStraightenDeg(0);
     setMessage(`Rotated image by ${deg}°.`);
   }
@@ -946,7 +1004,7 @@ export default function App() {
     const base = imageCanvas.current;
     if (!base) return;
     const flipped = flipCanvas(base, h, v);
-    pushDocumentState(flipped, { id: String(Date.now()), kind: "crop", label: h ? "Flip horizontal" : "Flip vertical", crop: { x: 0, y: 0, w: flipped.width, h: flipped.height } });
+    pushDocumentState(flipped, { id: String(Date.now()), kind: "transform", label: h ? "Flip horizontal" : "Flip vertical" });
     setMessage(`Flipped image ${h ? "horizontally" : "vertically"}.`);
   }
 
@@ -1000,18 +1058,19 @@ export default function App() {
     const base = imageCanvas.current;
     if (!base) return;
     const out = applyFrameToCanvas(base, framePad, frameRadius, frameColor);
-    pushDocumentState(out, { id: String(Date.now()), kind: "crop", label: `Frame (+${framePad}px)`, crop: { x: 0, y: 0, w: out.width, h: out.height } });
+    pushDocumentState(out, { id: String(Date.now()), kind: "frame", label: `Frame (+${framePad}px)`, pad: framePad, radius: frameRadius });
     setMessage(`Frame applied (${out.width} × ${out.height} px).`);
   }
 
   // Expand / Outpaint workspace (automatic transparent-border preview from committed state)
   const previewOutpaint = useCallback(
     (l: number, r: number, t: number, b: number, ax: 0 | 1 | 2, ay: 0 | 1 | 2) => {
-      const state = docStatesRef.current[docStateIdxRef.current];
+      const active = getActiveState(timelineRef.current);
+      const state = active.activeDoc;
       if (!state) return;
       const src = state.canvas;
       if (l === 0 && r === 0 && t === 0 && b === 0) {
-        loadWorkingCanvas(src, state.crop);
+        loadWorkingCanvas(src, state.crop, undefined, active.activeMaskCommands, state);
         return;
       }
       const targetW = src.width + l + r;
@@ -1036,7 +1095,7 @@ export default function App() {
   );
 
   function applyOutpaintRatio(targetRatio: number, label: string) {
-    const state = docStatesRef.current[docStateIdxRef.current];
+    const state = getActiveState(timelineRef.current).activeDoc;
     if (!state) return;
     const src = state.canvas;
     const curRatio = src.width / Math.max(1, src.height);
@@ -1308,7 +1367,20 @@ export default function App() {
   function useResultAsInput() {
     const res = resultCanvasRef.current;
     if (!res) return;
-    pushDocumentState(res, { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 });
+    const op: EditOperation =
+      workspace === "enhance"
+        ? { id: String(Date.now()), kind: "enhance", label: "Enhance result", scale: 1 }
+        : {
+            id: String(Date.now()),
+            kind: "restore",
+            label: workspace === "expand" ? "Outpaint result" : "Restore result",
+            regions: 1
+          };
+    setExpandLeft(0);
+    setExpandRight(0);
+    setExpandTop(0);
+    setExpandBottom(0);
+    pushDocumentState(res, op);
     setMessage("Result committed to document history.");
   }
 
@@ -1357,7 +1429,7 @@ export default function App() {
 
       {showShortcuts && (
         <div className="shortcuts-bar">
-          <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
+          <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo</span>
           <span><b>Scroll</b> Zoom toward cursor</span>
           <span><b>Space + Drag</b> Pan canvas</span>
           <span><b>?</b> Toggle shortcuts</span>
@@ -1372,8 +1444,40 @@ export default function App() {
             <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
           </div>
           <div className="tool-actions">
-            <button className="subtle small-btn" onClick={undoEdit} disabled={!canUndoEdit || busy}>↶ Undo edit</button>
-            <button className="subtle small-btn" onClick={redoEdit} disabled={!canRedoEdit || busy}>↷ Redo edit</button>
+            <div className="history-controls">
+              <button
+                className="subtle small-btn icon-btn"
+                onClick={undo}
+                disabled={!canUndo || busy}
+                title={undoLabel ? `Undo: ${undoLabel} (Ctrl+Z)` : "Nothing to undo (Ctrl+Z)"}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M9 14L4 9l5-5" />
+                  <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5 5.5 5.5 0 0 1-5.5 5.5H11" />
+                </svg>
+                Undo
+              </button>
+              <button
+                className="subtle small-btn icon-btn"
+                onClick={redo}
+                disabled={!canRedo || busy}
+                title={redoLabel ? `Redo: ${redoLabel} (Ctrl+Y)` : "Nothing to redo (Ctrl+Y)"}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M15 14l5-5-5-5" />
+                  <path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5 5.5 5.5 0 0 0 9.5 20H13" />
+                </svg>
+                Redo
+              </button>
+              <button
+                className="subtle small-btn"
+                onClick={resetToOriginal}
+                disabled={!canReset || busy}
+                title="Reset to original image (reversible)"
+              >
+                Reset
+              </button>
+            </div>
             <label className="engine-select" title="Caps per-ROI inference dimensions">ROI budget
               <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={busy}>
                 <option value="2048">Max 2048px</option>
@@ -1546,9 +1650,6 @@ export default function App() {
                       <button className="subtle small-btn" onClick={cancelCrop}>Cancel</button>
                     </div>
                   )}
-                  {hasCrop && !showResult && (
-                    <button className="subtle small-btn" onClick={resetCrop} disabled={busy}>Reset crop</button>
-                  )}
                 </div>
 
                 <div className="insp-section">
@@ -1569,10 +1670,8 @@ export default function App() {
                 </div>
 
                 <div className="insp-section">
-                  <div className="insp-title">Mask History & Actions</div>
-                  <div className="row-inputs">
-                    <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
-                    <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
+                  <div className="insp-title">Mask Actions</div>
+                  <div className="mask-actions-grid">
                     <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || busy || showResult}>Clear</button>
                     <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide" : "Show"}</button>
                   </div>
@@ -1585,7 +1684,7 @@ export default function App() {
                       <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>Select all</button>
                       <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || busy}>Save PNG</button>
                       <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load PNG</button>
-                      <input ref={maskFileRef} type="file" accept="image/png,image/webp" hidden onChange={e => loadMaskPng(e.target.files?.[0])} />
+                      <input ref={maskFileRef} type="file" accept="image/png,image/webp" hidden onChange={e => { loadMaskPng(e.target.files?.[0]); e.target.value = ""; }} />
                     </div>
                   )}
                 </div>
