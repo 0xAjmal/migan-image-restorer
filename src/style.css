@@ -83,5 +83,32 @@ footer{margin-top:20px;border-top:1px solid #252c38;padding-top:16px;color:#6572
 
 .brand-logo{width:34px;height:34px;border-radius:9px;display:block}
 .oncanvas-text-wrap{position:absolute;transform:translate(-50%,-50%);z-index:20;display:flex;flex-direction:column;align-items:center;border:1px dashed #70dfb9;border-radius:6px;padding:4px 8px;background:#0b0f1555;cursor:move}
-.text-drag-bar{font:9px 'DM Mono';color:#70dfb9;letter-spacing:.5px;margin-bottom:2px;user-select:none}
+.text-drag-bar{background:transparent;border:1px solid transparent;border-radius:4px;padding:2px 6px;font:9px 'DM Mono';color:#70dfb9;letter-spacing:.5px;margin-bottom:2px;user-select:none;cursor:grab}
+.text-drag-bar:focus-visible{outline:2px solid #70dfb9;outline-offset:2px;background:#111720cc}
 .oncanvas-textarea{background:transparent;border:0;outline:none;text-align:center;resize:none;min-width:140px;font-weight:700;line-height:1.15;overflow:hidden}
+.oncanvas-textarea:focus-visible{outline:1px solid #70dfb9;border-radius:4px}
+
+.pan-pill{display:inline-flex;align-items:center;border:1px solid #2c3847;border-radius:999px;background:#151d27;padding:2px;gap:2px}
+.pan-pill button{width:22px;height:22px;padding:0;border-radius:999px;background:transparent;color:#9eb0c4;display:inline-flex;align-items:center;justify-content:center}
+.pan-pill button:hover:not(:disabled){background:#24303e;color:#70dfb9}
+.pan-pill button:focus-visible,.zoom-pill button:focus-visible{outline:2px solid #70dfb9;outline-offset:-1px}
+.pan-pill svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.pan-center-dot{width:5px;height:5px;border-radius:50%;background:currentColor;display:block}
+
+.overlay-canvas:focus-visible{outline:2px solid #70dfb9;outline-offset:-2px}
+
+.compare-range{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:36px;height:36px;margin:0;opacity:0;cursor:ew-resize;pointer-events:auto;z-index:3}
+.compare-range:focus-visible + .compare-handle{outline:2px solid #e9edf5;outline-offset:2px;box-shadow:0 0 0 4px #70dfb955;background:#182b25}
+
+.coord-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.coord-field{display:flex;flex-direction:column;gap:4px}
+.coord-field label{font-size:10px;color:#9aa8b8}
+.coord-field input[type=number]{width:100%;background:#1b2531;border:1px solid #344152;color:#dce5ef;border-radius:6px;padding:6px 8px;font:11px 'DM Mono'}
+.coord-field input[type=number]:focus-visible{outline:2px solid #70dfb9;outline-offset:1px;border-color:#70dfb9}
+.coord-apply-btn{flex:1}
+
+.nudge-controls{display:flex;flex-direction:column;gap:8px;padding-top:6px;border-top:1px solid #1e2835}
+.nudge-row{display:grid;grid-template-columns:repeat(5,1fr);gap:5px}
+.nudge-btn{padding:5px 0;text-align:center;font-size:12px}
+.nudge-btn:focus-visible,.tool-btn:focus-visible,.small-btn:focus-visible,.primary:focus-visible,.subtle:focus-visible{outline:2px solid #70dfb9;outline-offset:2px}
+

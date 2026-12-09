@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AccessibleCompareSlider } from "./components/AccessibleCompareSlider";
 import { ExportModal } from "./components/ExportModal";
+import { PositionNudgeControls } from "./components/PositionNudgeControls";
+import { RegionCoordinateControls } from "./components/RegionCoordinateControls";
 import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
+import {
+  clampTextPct,
+  DEFAULT_PAN_STEP,
+  defaultRegionRect,
+  FAST_PAN_STEP,
+  nextPanFromKey,
+  nextTextPosFromKey
+} from "./utils/a11yControls";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
 import {
   applyCanvasAdjustments,
@@ -284,15 +295,23 @@ export default function App() {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
   const [spaceDown, setSpaceDown] = useState(false);
+  const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [cropRect, setCropRect] = useState<Rect | null>(null);
+  const [boxRect, setBoxRect] = useState<Rect | null>(null);
+  const [pendingCorner, setPendingCorner] = useState<Point | null>(null);
+  const [lassoVertices, setLassoVertices] = useState<Point[]>([]);
 
   const drawingRef = useRef(false);
+  const didDragRef = useRef(false);
   const panningRef = useRef(false);
+  const panDidMoveRef = useRef(false);
+  const panPointerDownRef = useRef<Point>({ x: 0, y: 0 });
   const panStartRef = useRef<Point>({ x: 0, y: 0 });
   const lastPtRef = useRef<Point | null>(null);
   const shapeStartRef = useRef<Point | null>(null);
+  const pendingCornerRef = useRef<Point | null>(null);
   const lassoPtsRef = useRef<Point[]>([]);
-  const slidingRef = useRef(false);
+  const lassoVerticesRef = useRef<Point[]>([]);
 
   const syncHistoryFlags = useCallback(() => {
     setCanUndo(commandIdxRef.current > 0);
@@ -445,7 +464,13 @@ export default function App() {
       commandIdxRef.current = 0;
       paintOverlay(null);
       setShowResult(false);
+      setCanvasSize({ w: source.width, h: source.height });
       setCropRect(null);
+      setBoxRect(null);
+      pendingCornerRef.current = null;
+      setPendingCorner(null);
+      lassoVerticesRef.current = [];
+      setLassoVertices([]);
       setZoom(1);
       setPan({ x: 0, y: 0 });
       setHasCrop(Boolean(crop));
@@ -662,6 +687,52 @@ export default function App() {
     };
   }
 
+  function drawCornerAnchor(ctx: CanvasRenderingContext2D, cw: number, pt: Point, color: string) {
+    const r = Math.max(4, cw / 180);
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.strokeStyle = "#0b0f14";
+    ctx.lineWidth = Math.max(1.5, cw / 500);
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawBoxPreview(ctx: CanvasRenderingContext2D, cw: number, r: Rect) {
+    ctx.save();
+    ctx.fillStyle = "rgba(255, 65, 75, 0.24)";
+    ctx.strokeStyle = "#ff5965";
+    ctx.lineWidth = Math.max(2, cw / 500);
+    ctx.fillRect(r.x, r.y, r.w, r.h);
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+    ctx.restore();
+    drawCornerAnchor(ctx, cw, { x: r.x, y: r.y }, "#ff5965");
+    drawCornerAnchor(ctx, cw, { x: r.x + r.w, y: r.y + r.h }, "#ff5965");
+  }
+
+  function drawLassoPreview(ctx: CanvasRenderingContext2D, cw: number, pts: Point[], hoverPt?: Point) {
+    if (pts.length === 0) return;
+    ctx.save();
+    ctx.strokeStyle = "#ff5965";
+    ctx.fillStyle = "rgba(255, 65, 75, 0.24)";
+    ctx.lineWidth = Math.max(2, cw / 500);
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    if (hoverPt) ctx.lineTo(hoverPt.x, hoverPt.y);
+    if (pts.length >= 3) {
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.stroke();
+    ctx.restore();
+    for (const pt of pts) {
+      drawCornerAnchor(ctx, cw, pt, "#ff5965");
+    }
+  }
+
   function drawCropPreview(ctx: CanvasRenderingContext2D, cw: number, ch: number, r: Rect) {
     ctx.save();
     ctx.fillStyle = "rgba(8, 12, 18, 0.62)";
@@ -671,6 +742,66 @@ export default function App() {
     ctx.lineWidth = Math.max(2, cw / 450);
     ctx.strokeRect(r.x, r.y, r.w, r.h);
     ctx.restore();
+    drawCornerAnchor(ctx, cw, { x: r.x, y: r.y }, "#70dfb9");
+    drawCornerAnchor(ctx, cw, { x: r.x + r.w, y: r.y + r.h }, "#70dfb9");
+  }
+
+  function applyBoxMask(r: Rect) {
+    const mask = maskCanvas.current;
+    if (!mask || r.w <= 1 || r.h <= 1) return;
+    const mctx = mask.getContext("2d")!;
+    mctx.fillStyle = "black";
+    mctx.fillRect(r.x, r.y, r.w, r.h);
+    maskBoundsRef.current = mergeBounds(maskBoundsRef.current, r);
+    pushCommand({ kind: "box", rect: r });
+    setBoxRect(r);
+    paintOverlay(null);
+    setMessage(`Box mask applied (${r.x}, ${r.y}, ${r.w} × ${r.h} px).`);
+  }
+
+  function commitLassoPoints(pts: Point[]) {
+    const mask = maskCanvas.current;
+    if (!mask || pts.length < 3) return;
+    const mctx = mask.getContext("2d")!;
+    mctx.fillStyle = "black";
+    mctx.beginPath();
+    mctx.moveTo(pts[0].x, pts[0].y);
+    let minX = pts[0].x, minY = pts[0].y, maxX = pts[0].x, maxY = pts[0].y;
+    for (let i = 1; i < pts.length; i++) {
+      mctx.lineTo(pts[i].x, pts[i].y);
+      if (pts[i].x < minX) minX = pts[i].x;
+      if (pts[i].x > maxX) maxX = pts[i].x;
+      if (pts[i].y < minY) minY = pts[i].y;
+      if (pts[i].y > maxY) maxY = pts[i].y;
+    }
+    mctx.closePath();
+    mctx.fill();
+    const bounds = {
+      x: Math.floor(minX),
+      y: Math.floor(minY),
+      w: Math.ceil(maxX - minX) + 1,
+      h: Math.ceil(maxY - minY) + 1
+    };
+    maskBoundsRef.current = mergeBounds(maskBoundsRef.current, bounds);
+    pushCommand({ kind: "lasso", points: pts });
+    paintOverlay(null);
+  }
+
+  function closeLassoSelection() {
+    const pts = lassoVerticesRef.current;
+    if (pts.length < 3) return;
+    lassoVerticesRef.current = [];
+    setLassoVertices([]);
+    commitLassoPoints(pts);
+    setMessage(`Lasso mask applied (${pts.length} vertices).`);
+  }
+
+  function cancelPendingSelection() {
+    pendingCornerRef.current = null;
+    setPendingCorner(null);
+    lassoVerticesRef.current = [];
+    setLassoVertices([]);
+    paintOverlay(null);
   }
 
   const canPaint = workspace === "restore";
@@ -679,14 +810,42 @@ export default function App() {
     if (!maskCanvas.current || busy) return;
     if (spaceDown || e.button === 1 || !canPaint) {
       panningRef.current = true;
+      panDidMoveRef.current = false;
+      panPointerDownRef.current = { x: e.clientX, y: e.clientY };
       panStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
 
-    drawingRef.current = true;
-    e.currentTarget.setPointerCapture(e.pointerId);
     const p = pointerPosition(e);
+
+    if ((tool === "box" || tool === "crop") && pendingCornerRef.current) {
+      const start = pendingCornerRef.current;
+      pendingCornerRef.current = null;
+      setPendingCorner(null);
+      const r = normalizeRect(start, p);
+      if (tool === "box") {
+        if (r.w > 1 && r.h > 1) {
+          applyBoxMask(r);
+        } else {
+          paintOverlay(null);
+        }
+      } else {
+        if (r.w >= 16 && r.h >= 16) {
+          setCropRect(r);
+          paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
+          setMessage(`Crop region: ${r.w} × ${r.h} px. Click Apply crop or Cancel.`);
+        } else {
+          setCropRect(null);
+          paintOverlay(null);
+        }
+      }
+      return;
+    }
+
+    drawingRef.current = true;
+    didDragRef.current = false;
+    e.currentTarget.setPointerCapture(e.pointerId);
 
     if (tool === "brush" || tool === "eraser") {
       lastPtRef.current = p;
@@ -700,16 +859,42 @@ export default function App() {
     } else if (tool === "box" || tool === "crop") {
       shapeStartRef.current = p;
     } else if (tool === "lasso") {
-      lassoPtsRef.current = [p];
+      shapeStartRef.current = p;
+      if (lassoVerticesRef.current.length === 0) {
+        lassoPtsRef.current = [p];
+      }
     }
   }
 
   function movePointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (panningRef.current) {
-      setPan({ x: e.clientX - panStartRef.current.x, y: e.clientY - panStartRef.current.y });
+      if (Math.hypot(e.clientX - panPointerDownRef.current.x, e.clientY - panPointerDownRef.current.y) > 4) {
+        panDidMoveRef.current = true;
+      }
+      if (panDidMoveRef.current || !(workspace === "edit" && textActive && !spaceDown)) {
+        setPan({ x: e.clientX - panStartRef.current.x, y: e.clientY - panStartRef.current.y });
+      }
       return;
     }
-    if (!drawingRef.current || !maskCanvas.current) return;
+    if (!maskCanvas.current) return;
+
+    if (!drawingRef.current) {
+      if (!canPaint || busy) return;
+      if ((tool === "box" || tool === "crop") && pendingCornerRef.current) {
+        const p = pointerPosition(e);
+        const r = normalizeRect(pendingCornerRef.current, p);
+        if (tool === "box") {
+          paintOverlay(null, (ctx, cw) => drawBoxPreview(ctx, cw, r));
+        } else {
+          paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
+        }
+      } else if (tool === "lasso" && lassoVerticesRef.current.length > 0) {
+        const p = pointerPosition(e);
+        paintOverlay(null, (ctx, cw) => drawLassoPreview(ctx, cw, lassoVerticesRef.current, p));
+      }
+      return;
+    }
+
     const p = pointerPosition(e);
 
     if (tool === "brush" || tool === "eraser") {
@@ -732,50 +917,56 @@ export default function App() {
       if (tool === "brush") maskBoundsRef.current = mergeBounds(maskBoundsRef.current, dirty);
       paintOverlay(dirty);
     } else if (tool === "box" && shapeStartRef.current) {
-      const r = normalizeRect(shapeStartRef.current, p);
-      paintOverlay(null, (ctx, cw) => {
-        ctx.save();
-        ctx.fillStyle = "rgba(255, 65, 75, 0.42)";
-        ctx.strokeStyle = "#ff5965";
-        ctx.lineWidth = Math.max(2, cw / 500);
-        ctx.fillRect(r.x, r.y, r.w, r.h);
-        ctx.strokeRect(r.x, r.y, r.w, r.h);
-        ctx.restore();
-      });
+      if (Math.hypot(p.x - shapeStartRef.current.x, p.y - shapeStartRef.current.y) > 4) {
+        didDragRef.current = true;
+      }
+      if (didDragRef.current) {
+        const r = normalizeRect(shapeStartRef.current, p);
+        paintOverlay(null, (ctx, cw) => drawBoxPreview(ctx, cw, r));
+      }
     } else if (tool === "crop" && shapeStartRef.current) {
-      const r = normalizeRect(shapeStartRef.current, p);
-      setCropRect(r);
-      paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
-    } else if (tool === "lasso") {
-      const pts = lassoPtsRef.current;
-      const last = pts[pts.length - 1];
-      if (!last || (p.x - last.x) ** 2 + (p.y - last.y) ** 2 >= 4) pts.push(p);
-      paintOverlay(null, (ctx, cw) => {
-        if (pts.length < 2) return;
-        ctx.save();
-        ctx.strokeStyle = "#ff5965";
-        ctx.fillStyle = "rgba(255, 65, 75, 0.28)";
-        ctx.lineWidth = Math.max(2, cw / 500);
-        ctx.beginPath();
-        ctx.moveTo(pts[0].x, pts[0].y);
-        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-        ctx.restore();
-      });
+      if (Math.hypot(p.x - shapeStartRef.current.x, p.y - shapeStartRef.current.y) > 4) {
+        didDragRef.current = true;
+      }
+      if (didDragRef.current) {
+        const r = normalizeRect(shapeStartRef.current, p);
+        setCropRect(r);
+        paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
+      }
+    } else if (tool === "lasso" && lassoVerticesRef.current.length === 0 && shapeStartRef.current) {
+      if (Math.hypot(p.x - shapeStartRef.current.x, p.y - shapeStartRef.current.y) > 4) {
+        didDragRef.current = true;
+      }
+      if (didDragRef.current) {
+        const pts = lassoPtsRef.current;
+        const last = pts[pts.length - 1];
+        if (!last || (p.x - last.x) ** 2 + (p.y - last.y) ** 2 >= 4) pts.push(p);
+        paintOverlay(null, (ctx, cw) => drawLassoPreview(ctx, cw, pts));
+      }
     }
   }
 
   function endPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (panningRef.current) {
       panningRef.current = false;
+      if (
+        !panDidMoveRef.current &&
+        workspace === "edit" &&
+        textActive &&
+        !spaceDown &&
+        overlayCanvas.current &&
+        overlayCanvas.current.width > 0 &&
+        overlayCanvas.current.height > 0
+      ) {
+        const p = pointerPosition(e);
+        setTextX(clampTextPct((p.x / overlayCanvas.current.width) * 100));
+        setTextY(clampTextPct((p.y / overlayCanvas.current.height) * 100));
+      }
       return;
     }
     if (!drawingRef.current || !maskCanvas.current) return;
     drawingRef.current = false;
     const p = pointerPosition(e);
-    const mctx = maskCanvas.current.getContext("2d")!;
 
     if (tool === "brush" || tool === "eraser") {
       lastPtRef.current = null;
@@ -786,65 +977,74 @@ export default function App() {
         if (tool === "eraser") recomputeBoundsFromMask();
       }
     } else if (tool === "box" && shapeStartRef.current) {
-      const r = normalizeRect(shapeStartRef.current, p);
+      const start = shapeStartRef.current;
       shapeStartRef.current = null;
-      if (r.w > 1 && r.h > 1) {
-        mctx.fillStyle = "black";
-        mctx.fillRect(r.x, r.y, r.w, r.h);
-        maskBoundsRef.current = mergeBounds(maskBoundsRef.current, r);
-        pushCommand({ kind: "box", rect: r });
-        paintOverlay(r);
+      if (didDragRef.current) {
+        const r = normalizeRect(start, p);
+        if (r.w > 1 && r.h > 1) {
+          applyBoxMask(r);
+        } else {
+          paintOverlay(null);
+        }
       } else {
-        paintOverlay(null);
+        pendingCornerRef.current = p;
+        setPendingCorner(p);
+        paintOverlay(null, (ctx, cw) => drawCornerAnchor(ctx, cw, p, "#ff5965"));
+        setMessage(`First corner set at (${Math.round(p.x)}, ${Math.round(p.y)}). Click opposite corner to apply box mask.`);
       }
     } else if (tool === "lasso") {
-      const pts = lassoPtsRef.current;
-      lassoPtsRef.current = [];
-      if (pts.length >= 3) {
-        mctx.fillStyle = "black";
-        mctx.beginPath();
-        mctx.moveTo(pts[0].x, pts[0].y);
-        let minX = pts[0].x, minY = pts[0].y, maxX = pts[0].x, maxY = pts[0].y;
-        for (let i = 1; i < pts.length; i++) {
-          mctx.lineTo(pts[i].x, pts[i].y);
-          if (pts[i].x < minX) minX = pts[i].x;
-          if (pts[i].x > maxX) maxX = pts[i].x;
-          if (pts[i].y < minY) minY = pts[i].y;
-          if (pts[i].y > maxY) maxY = pts[i].y;
+      shapeStartRef.current = null;
+      if (didDragRef.current) {
+        const pts = lassoPtsRef.current;
+        lassoPtsRef.current = [];
+        if (pts.length >= 3) {
+          commitLassoPoints(pts);
+        } else {
+          paintOverlay(null);
         }
-        mctx.closePath();
-        mctx.fill();
-        const bounds = { x: Math.floor(minX), y: Math.floor(minY), w: Math.ceil(maxX - minX) + 1, h: Math.ceil(maxY - minY) + 1 };
-        maskBoundsRef.current = mergeBounds(maskBoundsRef.current, bounds);
-        pushCommand({ kind: "lasso", points: pts });
-        paintOverlay(bounds);
       } else {
-        paintOverlay(null);
+        lassoPtsRef.current = [];
+        const next = [...lassoVerticesRef.current, p];
+        lassoVerticesRef.current = next;
+        setLassoVertices(next);
+        paintOverlay(null, (ctx, cw) => drawLassoPreview(ctx, cw, next));
+        setMessage(
+          `Lasso vertex ${next.length} added.${next.length >= 3 ? " Click more points or press Close lasso." : " Add at least 3 points."}`
+        );
       }
     } else if (tool === "crop" && shapeStartRef.current) {
-      const r = normalizeRect(shapeStartRef.current, p);
+      const start = shapeStartRef.current;
       shapeStartRef.current = null;
-      if (r.w >= 16 && r.h >= 16) {
-        setCropRect(r);
-        paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
-        setMessage(`Crop region: ${r.w} × ${r.h} px. Click Apply crop or Cancel.`);
+      if (didDragRef.current) {
+        const r = normalizeRect(start, p);
+        if (r.w >= 16 && r.h >= 16) {
+          setCropRect(r);
+          paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
+          setMessage(`Crop region: ${r.w} × ${r.h} px. Click Apply crop or Cancel.`);
+        } else {
+          setCropRect(null);
+          paintOverlay(null);
+        }
       } else {
-        setCropRect(null);
-        paintOverlay(null);
+        pendingCornerRef.current = p;
+        setPendingCorner(p);
+        paintOverlay(null, (ctx, cw) => drawCornerAnchor(ctx, cw, p, "#70dfb9"));
+        setMessage(`First corner set at (${Math.round(p.x)}, ${Math.round(p.y)}). Click opposite corner to set crop region.`);
       }
     }
   }
 
-  function applyCrop() {
+  function applyCrop(explicitRect?: Rect) {
     const base = imageCanvas.current;
-    if (!base || !cropRect || cropRect.w < 16 || cropRect.h < 16) return;
+    const target = explicitRect ?? cropRect;
+    if (!base || !target || target.w < 16 || target.h < 16) return;
     const cropped = document.createElement("canvas");
-    cropped.width = cropRect.w;
-    cropped.height = cropRect.h;
-    cropped.getContext("2d")!.drawImage(base, cropRect.x, cropRect.y, cropRect.w, cropRect.h, 0, 0, cropRect.w, cropRect.h);
-    pushDocumentState(cropped, { id: String(Date.now()), kind: "crop", label: `Crop (${cropRect.w}×${cropRect.h})`, crop: cropRect }, cropRect);
+    cropped.width = target.w;
+    cropped.height = target.h;
+    cropped.getContext("2d")!.drawImage(base, target.x, target.y, target.w, target.h, 0, 0, target.w, target.h);
+    pushDocumentState(cropped, { id: String(Date.now()), kind: "crop", label: `Crop (${target.w}×${target.h})`, crop: target }, target);
     setTool("brush");
-    setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
+    setMessage(`Cropped to ${target.w.toLocaleString()} × ${target.h.toLocaleString()} px.`);
   }
 
   function resetCrop() {
@@ -1312,10 +1512,9 @@ export default function App() {
     setMessage("Result committed to document history.");
   }
 
-  function updateSplit(clientX: number, el: HTMLDivElement) {
-    const rect = el.getBoundingClientRect();
-    const pct = ((clientX - rect.left) / rect.width) * 100;
-    setSplit(Math.max(0, Math.min(100, pct)));
+  function panBy(dx: number, dy: number, shiftKey = false) {
+    const step = shiftKey ? FAST_PAN_STEP : DEFAULT_PAN_STEP;
+    setPan(p => ({ x: p.x + dx * step, y: p.y + dy * step }));
   }
 
   function zoomToActualPixels() {
@@ -1342,7 +1541,7 @@ export default function App() {
             <button
               key={tab}
               className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => { setWorkspace(tab); if (tab !== "restore") setCropRect(null); }}
+              onClick={() => { setWorkspace(tab); if (tab !== "restore") { setCropRect(null); cancelPendingSelection(); } }}
               disabled={busy}
             >
               {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : "Enhance"}
@@ -1350,8 +1549,8 @@ export default function App() {
           ))}
         </nav>
         <div className="topbar-right">
-          <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
-          <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
+          <button type="button" className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+          <button type="button" className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
         </div>
       </header>
 
@@ -1359,7 +1558,10 @@ export default function App() {
         <div className="shortcuts-bar">
           <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
           <span><b>Scroll</b> Zoom toward cursor</span>
-          <span><b>Space + Drag</b> Pan canvas</span>
+          <span><b>Arrows / Space+Drag</b> Pan canvas</span>
+          <span><b>Click × 2</b> Box / Crop corners</span>
+          <span><b>Arrows / Shift+Arrows</b> Compare split &amp; text nudge</span>
+          <span><b>Home / End</b> Comparison 0% / 100%</span>
           <span><b>?</b> Toggle shortcuts</span>
         </div>
       )}
@@ -1404,17 +1606,64 @@ export default function App() {
                 </span>
                 <div className="head-right">
                   {showResult && (
-                    <div className="zoom-pill">
-                      <button className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
-                      <button className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
+                    <div className="zoom-pill" role="group" aria-label="Comparison layout">
+                      <button type="button" className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
+                      <button type="button" className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
                     </div>
                   )}
-                  <div className="zoom-pill">
-                    <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
+                  <div className="pan-pill" role="group" aria-label="Pan canvas controls">
+                    <button
+                      type="button"
+                      aria-label="Pan left"
+                      title="Pan left"
+                      disabled={!fileName}
+                      onClick={e => panBy(-1, 0, e.shiftKey)}
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 19l-7-7 7-7" /></svg>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Pan up"
+                      title="Pan up"
+                      disabled={!fileName}
+                      onClick={e => panBy(0, -1, e.shiftKey)}
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 15l7-7 7 7" /></svg>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Center"
+                      title="Center view"
+                      disabled={!fileName}
+                      onClick={() => setPan({ x: 0, y: 0 })}
+                    >
+                      <span className="pan-center-dot" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Pan down"
+                      title="Pan down"
+                      disabled={!fileName}
+                      onClick={e => panBy(0, 1, e.shiftKey)}
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 9l-7 7-7-7" /></svg>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Pan right"
+                      title="Pan right"
+                      disabled={!fileName}
+                      onClick={e => panBy(1, 0, e.shiftKey)}
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7" /></svg>
+                    </button>
+                  </div>
+                  <div className="zoom-pill" role="group" aria-label="Zoom controls">
+                    <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
                     <span>{Math.round(zoom * 100)}%</span>
-                    <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
-                    <button onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
-                    <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
+                    <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
+                    <button type="button" onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
+                    <button type="button" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
                   </div>
                   <span>{dimensions}</span>
                 </div>
@@ -1438,6 +1687,9 @@ export default function App() {
                   />
                   <canvas
                     ref={overlayCanvas}
+                    tabIndex={fileName && !showResult ? 0 : -1}
+                    role="region"
+                    aria-label="Image editing canvas. Use arrow keys to pan."
                     className={`overlay-canvas ${spaceDown || !canPaint ? "panning" : ""}`}
                     style={{ display: fileName && !showResult ? "block" : "none", opacity: showMask ? 1 : 0 }}
                     onPointerDown={startPointer}
@@ -1445,6 +1697,21 @@ export default function App() {
                     onPointerUp={endPointer}
                     onPointerCancel={endPointer}
                     onLostPointerCapture={endPointer}
+                    onKeyDown={e => {
+                      if (e.key === "Escape") {
+                        if (pendingCornerRef.current || lassoVerticesRef.current.length > 0) {
+                          e.preventDefault();
+                          cancelPendingSelection();
+                          setMessage("Selection cancelled.");
+                        }
+                        return;
+                      }
+                      const next = nextPanFromKey(pan, e.key, e.shiftKey);
+                      if (next) {
+                        e.preventDefault();
+                        setPan(next);
+                      }
+                    }}
                   />
                   {textActive && fileName && !showResult && (
                     <div
@@ -1462,14 +1729,30 @@ export default function App() {
                         if (rect.width <= 0 || rect.height <= 0) return;
                         const dxPct = ((e.clientX - textDragRef.current.startX) / rect.width) * 100;
                         const dyPct = ((e.clientY - textDragRef.current.startY) / rect.height) * 100;
-                        setTextX(Math.max(2, Math.min(98, textDragRef.current.origX + dxPct)));
-                        setTextY(Math.max(2, Math.min(98, textDragRef.current.origY + dyPct)));
+                        setTextX(clampTextPct(textDragRef.current.origX + dxPct));
+                        setTextY(clampTextPct(textDragRef.current.origY + dyPct));
                       }}
                       onPointerUp={() => { textDragRef.current = null; }}
                     >
-                      <div className="text-drag-bar">⠿ Drag to move</div>
+                      <button
+                        type="button"
+                        className="text-drag-bar"
+                        aria-label={`Move text overlay, currently at ${Math.round(textX)}% X and ${Math.round(textY)}% Y. Use arrow keys to nudge, Shift with arrow keys for larger steps.`}
+                        onKeyDown={e => {
+                          const next = nextTextPosFromKey({ x: textX, y: textY }, e.key, e.shiftKey);
+                          if (next) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setTextX(next.x);
+                            setTextY(next.y);
+                          }
+                        }}
+                      >
+                        ⠿ Drag or Arrow keys
+                      </button>
                       <textarea
                         className="oncanvas-textarea"
+                        aria-label="Text overlay content"
                         rows={1}
                         value={textInput}
                         onChange={e => setTextInput(e.target.value)}
@@ -1483,27 +1766,12 @@ export default function App() {
                     </div>
                   )}
                   {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
-                    <div
-                      className="compare-box"
-                      onPointerDown={e => { slidingRef.current = true; e.currentTarget.setPointerCapture(e.pointerId); updateSplit(e.clientX, e.currentTarget); }}
-                      onPointerMove={e => { if (slidingRef.current) updateSplit(e.clientX, e.currentTarget); }}
-                      onPointerUp={() => { slidingRef.current = false; }}
-                      onPointerCancel={() => { slidingRef.current = false; }}
-                    >
-                      <img className="result-image" src={beforeUrl} alt="Original" draggable={false} />
-                      <img
-                        className="result-image compare-after"
-                        src={afterUrl}
-                        alt="Processed"
-                        draggable={false}
-                        style={{ clipPath: `inset(0 0 0 ${split}%)` }}
-                      />
-                      <div className="compare-divider" style={{ left: `${split}%` }}>
-                        <div className="compare-handle">⇄</div>
-                      </div>
-                      <span className="compare-tag left">BEFORE</span>
-                      <span className="compare-tag right">AFTER</span>
-                    </div>
+                    <AccessibleCompareSlider
+                      beforeUrl={beforeUrl}
+                      afterUrl={afterUrl}
+                      split={split}
+                      onChange={setSplit}
+                    />
                   )}
                   {showResult && beforeUrl && afterUrl && compareLayout === "side" && (
                     <div className="side-by-side">
@@ -1516,8 +1784,8 @@ export default function App() {
               </div>
 
               <div className="canvas-foot">
-                <span>Scroll to zoom toward cursor · Space + drag to pan</span>
-                <span>{showResult ? "Drag divider to compare" : "Working dimensions preserved"}</span>
+                <span>Arrows pan · Click two corners or type coordinates · ? shortcuts</span>
+                <span>{showResult ? "Drag divider or use Arrow keys to compare" : "Working dimensions preserved"}</span>
               </div>
             </div>
           </div>
@@ -1532,24 +1800,110 @@ export default function App() {
                     {(["brush", "eraser", "box", "lasso", "crop"] as Tool[]).map(t => (
                       <button
                         key={t}
+                        type="button"
+                        aria-pressed={tool === t}
                         className={`tool-btn ${tool === t ? "active" : ""}`}
-                        onClick={() => { setTool(t); if (t !== "crop") { setCropRect(null); paintOverlay(null); } }}
+                        onClick={() => {
+                          setTool(t);
+                          cancelPendingSelection();
+                          if (t !== "crop") setCropRect(null);
+                          if (t === "box" && canvasSize.w > 0 && canvasSize.h > 0) {
+                            const initial = boxRect ?? defaultRegionRect(canvasSize.w, canvasSize.h, 2);
+                            setBoxRect(initial);
+                            paintOverlay(null, (ctx, cw) => drawBoxPreview(ctx, cw, initial));
+                          } else if (t === "crop" && canvasSize.w > 0 && canvasSize.h > 0) {
+                            const initial = cropRect ?? defaultRegionRect(canvasSize.w, canvasSize.h, 16);
+                            setCropRect(initial);
+                            paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, initial));
+                          }
+                        }}
                         disabled={!fileName || busy || showResult}
                       >
                         {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : t === "lasso" ? "Lasso" : "Crop"}
                       </button>
                     ))}
                   </div>
-                  {cropRect && tool === "crop" && (
+                  {pendingCorner && (tool === "box" || tool === "crop") && (
                     <div className="row-inputs">
-                      <button className="primary small-btn" onClick={applyCrop}>Apply crop</button>
-                      <button className="subtle small-btn" onClick={cancelCrop}>Cancel</button>
+                      <small className="hint-text">Corner 1: ({Math.round(pendingCorner.x)}, {Math.round(pendingCorner.y)})</small>
+                      <button type="button" className="subtle small-btn" onClick={cancelPendingSelection}>Clear corner</button>
                     </div>
                   )}
                   {hasCrop && !showResult && (
-                    <button className="subtle small-btn" onClick={resetCrop} disabled={busy}>Reset crop</button>
+                    <button type="button" className="subtle small-btn" onClick={resetCrop} disabled={busy}>Reset crop</button>
                   )}
                 </div>
+
+                {(tool === "box" || tool === "crop") && !showResult && (
+                  <RegionCoordinateControls
+                    mode={tool}
+                    rect={
+                      tool === "box"
+                        ? (boxRect ?? (canvasSize.w > 0 && canvasSize.h > 0 ? defaultRegionRect(canvasSize.w, canvasSize.h, 2) : { x: 0, y: 0, w: 0, h: 0 }))
+                        : (cropRect ?? (canvasSize.w > 0 && canvasSize.h > 0 ? defaultRegionRect(canvasSize.w, canvasSize.h, 16) : { x: 0, y: 0, w: 0, h: 0 }))
+                    }
+                    maxWidth={canvasSize.w}
+                    maxHeight={canvasSize.h}
+                    disabled={!fileName || busy || showResult}
+                    onChange={nextRect => {
+                      if (tool === "box") {
+                        setBoxRect(nextRect);
+                        paintOverlay(null, (ctx, cw) => drawBoxPreview(ctx, cw, nextRect));
+                      } else {
+                        setCropRect(nextRect);
+                        paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, nextRect));
+                      }
+                    }}
+                    onApply={() => {
+                      if (tool === "box") {
+                        const target = boxRect ?? (canvasSize.w > 0 && canvasSize.h > 0 ? defaultRegionRect(canvasSize.w, canvasSize.h, 2) : null);
+                        if (target) applyBoxMask(target);
+                      } else {
+                        const target = cropRect ?? (canvasSize.w > 0 && canvasSize.h > 0 ? defaultRegionRect(canvasSize.w, canvasSize.h, 16) : null);
+                        if (target) applyCrop(target);
+                      }
+                    }}
+                    onCancel={tool === "crop" ? cancelCrop : undefined}
+                  />
+                )}
+
+                {tool === "lasso" && !showResult && (
+                  <div className="insp-section" role="group" aria-label="Lasso polygon controls">
+                    <div className="insp-title">Lasso Polygon ({lassoVertices.length} pts)</div>
+                    <div className="row-inputs">
+                      <button
+                        type="button"
+                        className="primary small-btn"
+                        onClick={closeLassoSelection}
+                        disabled={!fileName || busy || lassoVertices.length < 3}
+                      >
+                        Close lasso
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={() => {
+                          const next = lassoVerticesRef.current.slice(0, -1);
+                          lassoVerticesRef.current = next;
+                          setLassoVertices(next);
+                          paintOverlay(null, (ctx, cw) => drawLassoPreview(ctx, cw, next));
+                        }}
+                        disabled={lassoVertices.length === 0 || busy}
+                      >
+                        Undo point
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={cancelPendingSelection}
+                        disabled={lassoVertices.length === 0 || busy}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                    <small className="hint-text">Drag freehand or click individual vertices, then activate Close lasso.</small>
+                  </div>
+                )}
 
                 <div className="insp-section">
                   <label className="slider-field">
@@ -1685,16 +2039,26 @@ export default function App() {
                     )}
                   </div>
                   <div className="row-inputs">
-                    <select value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
+                    <select aria-label="Text font family" value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
                       {availableFonts.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
                     </select>
-                    <button className="subtle small-btn" onClick={loadSystemFonts} title="Load all fonts installed on your computer">System fonts</button>
+                    <button type="button" className="subtle small-btn" onClick={loadSystemFonts} title="Load all fonts installed on your computer">System fonts</button>
                   </div>
                   <div className="row-inputs">
                     <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
-                    <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
-                    <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
+                    <input type="color" aria-label="Text fill color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
+                    <input type="color" aria-label="Text outline color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
                   </div>
+                  {textActive && (
+                    <PositionNudgeControls
+                      x={textX}
+                      y={textY}
+                      disabled={!fileName || busy || showResult}
+                      onChangeX={setTextX}
+                      onChangeY={setTextY}
+                      onCenter={() => { setTextX(50); setTextY(50); }}
+                    />
+                  )}
                   <div className="insp-title" style={{ marginTop: 6 }}>Frame</div>
                   <div className="row-inputs">
                     <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
