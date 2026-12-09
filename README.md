@@ -15,10 +15,13 @@ Requirements: Node.js 20+ recommended.
 
 ```bash
 npm install
+npm run typecheck
 npm test
 npm run build
 npm run preview
 ```
+
+`npm install` automatically enables Husky pre-commit hooks (`tsc -b` and related Vitest tests on staged `src/` files). See [AGENTS.md](./AGENTS.md) for contributor and coding-agent verification guidelines.
 
 ## Privacy & Limitations
 - All image editing and AI inference run locally in your browser; no images are uploaded to any server.
