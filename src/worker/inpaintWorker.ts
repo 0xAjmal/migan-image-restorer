@@ -1,4 +1,5 @@
 import * as ort from "onnxruntime-web";
+import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache, sha256Hex } from "./sessionCache";
 
 const MODEL_CACHE_NAME = "migan-model-v2";
 const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
@@ -80,18 +81,7 @@ interface DisposeRequest {
 type WorkerRequest = InpaintRequest | EnhanceRequest | DisposeRequest;
 
 let configured = false;
-let cachedSession: ort.InferenceSession | null = null;
-let cachedSessionKey: string | null = null;
-
-async function sha256Hex(bytes: Uint8Array): Promise<string | null> {
-  if (typeof crypto === "undefined" || !crypto.subtle) return null;
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
-  return Array.from(new Uint8Array(digest))
-    .map(b => b.toString(16).padStart(2, "0"))
-    .join("");
-}
+const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_CACHE_CAPACITY);
 
 async function verifyIntegrity(bytes: Uint8Array, expectedSha256: string, label: string): Promise<boolean> {
   const actual = await sha256Hex(bytes);
@@ -191,11 +181,7 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
 }
 
 async function releaseSession() {
-  if (cachedSession) {
-    await cachedSession.release();
-    cachedSession = null;
-    cachedSessionKey = null;
-  }
+  await sessionCache.clear();
 }
 
 interface GpuAdapterLike {
@@ -245,11 +231,13 @@ async function getSession(
   }
 
   const { engine: effectiveEngine, gpuLabel } = await resolveEffectiveEngine(preferredEngine);
+  await sessionCache.evictOtherEngines(effectiveEngine);
+
   const key = `${effectiveEngine}:${asset.url}`;
-  if (cachedSession && cachedSessionKey === key) {
-    return { session: cachedSession, effectiveEngine, gpuLabel };
+  const warmSession = sessionCache.get(key);
+  if (warmSession) {
+    return { session: warmSession, effectiveEngine, gpuLabel };
   }
-  await releaseSession();
 
   const modelBytes = await fetchModelWithProgress(requestId, ortPath, asset);
   self.postMessage({
@@ -258,13 +246,24 @@ async function getSession(
     message: `Initializing ${effectiveEngine.toUpperCase()}${gpuLabel ? ` (${gpuLabel})` : ""} runtime…`
   });
 
+  const createOptions: ort.InferenceSession.SessionOptions = {
+    graphOptimizationLevel: "all",
+    executionProviders: effectiveEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"]
+  };
+
   try {
-    const session = await ort.InferenceSession.create(modelBytes, {
-      graphOptimizationLevel: "all",
-      executionProviders: effectiveEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"]
-    });
-    cachedSession = session;
-    cachedSessionKey = key;
+    let session: ort.InferenceSession;
+    try {
+      session = await ort.InferenceSession.create(modelBytes, createOptions);
+    } catch (err) {
+      if (sessionCache.size > 0) {
+        await sessionCache.clear();
+        session = await ort.InferenceSession.create(modelBytes, createOptions);
+      } else {
+        throw err;
+      }
+    }
+    await sessionCache.set(key, session);
     return { session, effectiveEngine, gpuLabel };
   } catch (err) {
     if (effectiveEngine === "webgpu") {
@@ -274,12 +273,12 @@ async function getSession(
         requestId,
         message: `WebGPU failed (${reason}); falling back to WASM…`
       });
+      await sessionCache.evictOtherEngines("wasm");
       const fallback = await ort.InferenceSession.create(modelBytes, {
         graphOptimizationLevel: "all",
         executionProviders: ["wasm"]
       });
-      cachedSession = fallback;
-      cachedSessionKey = `wasm:${asset.url}`;
+      await sessionCache.set(`wasm:${asset.url}`, fallback);
       return { session: fallback, effectiveEngine: "wasm", gpuLabel: "" };
     }
     throw err;
@@ -482,7 +481,7 @@ async function handleEnhance(msg: EnhanceRequest) {
   );
 }
 
-self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
+async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
   const msg = event.data;
   try {
     if (msg.type === "dispose") {
@@ -497,4 +496,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     const detail = err instanceof Error ? err.message : String(err);
     self.postMessage({ type: "error", requestId: msg.requestId, message: detail });
   }
-};
+}
+
+if (typeof self !== "undefined") {
+  self.onmessage = handleWorkerMessage;
+}
