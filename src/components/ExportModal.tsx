@@ -1,7 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
-import { resizeCanvas, type ResizeMode } from "../utils/imageOps";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { type ResizeMode } from "../utils/imageOps";
+import {
+  formatBytes,
+  prepareExportBlob,
+  type ExportFormat,
+  type PrepareExportResult
+} from "../utils/exportOps";
 
-export type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
+export type { ExportFormat };
 
 interface ExportPreset {
   label: string;
@@ -26,19 +32,16 @@ interface ExportModalProps {
   onClose: () => void;
 }
 
-function encodeCanvas(canvas: HTMLCanvasElement, format: ExportFormat, quality?: number): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      blob => (blob ? resolve(blob) : reject(new Error("Canvas export failed"))),
-      format,
-      quality
-    );
-  });
+interface CachedExport {
+  key: string;
+  sourceCanvas: HTMLCanvasElement;
+  result: PrepareExportResult;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(2)} MB`;
-  return `${Math.round(bytes / 1024)} KB`;
+function formatLabel(format: ExportFormat): string {
+  if (format === "image/jpeg") return "JPEG";
+  if (format === "image/webp") return "WebP";
+  return "PNG";
 }
 
 export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalProps) {
@@ -55,6 +58,14 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   const [estimate, setEstimate] = useState<string>("Calculating…");
   const [exporting, setExporting] = useState(false);
   const [note, setNote] = useState("");
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewResult, setPreviewResult] = useState<PrepareExportResult | null>(null);
+  const [previewUpdating, setPreviewUpdating] = useState(true);
+  const [previewError, setPreviewError] = useState(false);
+
+  const previewUrlRef = useRef<string | null>(null);
+  const cachedExportRef = useRef<CachedExport | null>(null);
+  const isMountedRef = useRef(true);
 
   const aspect = useMemo(() => sourceCanvas.width / Math.max(1, sourceCanvas.height), [sourceCanvas]);
   const effectiveBg =
@@ -67,23 +78,71 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
       : bgMode === "black"
       ? "#000000"
       : customBg;
+  const parsedTargetKb = Number(targetKb) > 0 ? Number(targetKb) : 0;
+
+  const settingsKey = useMemo(
+    () => JSON.stringify([width, height, resizeMode, effectiveBg, format, quality, parsedTargetKb]),
+    [width, height, resizeMode, effectiveBg, format, quality, parsedTargetKb]
+  );
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  function applyPreparedResult(key: string, result: PrepareExportResult) {
+    const nextUrl = URL.createObjectURL(result.blob);
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+    }
+    previewUrlRef.current = nextUrl;
+    cachedExportRef.current = { key, sourceCanvas, result };
+    setPreviewUrl(nextUrl);
+    setPreviewResult(result);
+    setEstimate(formatBytes(result.blob.size));
+    setNote(result.note);
+    setPreviewError(false);
+    setPreviewUpdating(false);
+  }
 
   useEffect(() => {
     let cancelled = false;
+    setPreviewUpdating(true);
     const timer = setTimeout(async () => {
       try {
-        const prepared = resizeCanvas(sourceCanvas, width, height, resizeMode, effectiveBg);
-        const blob = await encodeCanvas(prepared, format, format === "image/png" ? undefined : quality / 100);
-        if (!cancelled) setEstimate(formatBytes(blob.size));
+        const result = await prepareExportBlob({
+          sourceCanvas,
+          width,
+          height,
+          resizeMode,
+          bgColor: effectiveBg,
+          format,
+          quality,
+          targetKb: parsedTargetKb
+        });
+        if (cancelled) return;
+        applyPreparedResult(settingsKey, result);
       } catch {
-        if (!cancelled) setEstimate("Unavailable");
+        if (!cancelled) {
+          cachedExportRef.current = null;
+          setEstimate("Unavailable");
+          setNote("");
+          setPreviewError(true);
+          setPreviewUpdating(false);
+        }
       }
     }, 120);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [sourceCanvas, width, height, resizeMode, effectiveBg, format, quality]);
+  }, [sourceCanvas, width, height, resizeMode, effectiveBg, format, quality, parsedTargetKb, settingsKey]);
 
   function onWidthChange(val: number) {
     const w = Math.max(1, Math.min(8192, val || 1));
@@ -111,147 +170,155 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
 
   async function handleExport() {
     setExporting(true);
-    setNote("");
     try {
-      const targetBytes = Number(targetKb) > 0 ? Number(targetKb) * 1024 : 0;
-      let outCanvas = resizeCanvas(sourceCanvas, width, height, resizeMode, effectiveBg);
-      let blob = await encodeCanvas(outCanvas, format, format === "image/png" ? undefined : quality / 100);
-
-      if (targetBytes > 0 && blob.size > targetBytes) {
-        if (format === "image/png") {
-          setNote(`PNG is ${formatBytes(blob.size)} (lossless PNG cannot target file size; switch to JPEG or WebP for automatic size fitting).`);
-        } else {
-          // Binary search quality first
-          let lo = 10;
-          let hi = quality;
-          let bestBlob: Blob | null = null;
-          while (lo <= hi) {
-            const mid = Math.floor((lo + hi) / 2);
-            const attempt = await encodeCanvas(outCanvas, format, mid / 100);
-            if (attempt.size <= targetBytes) {
-              bestBlob = attempt;
-              lo = mid + 1;
-            } else {
-              hi = mid - 1;
-            }
-          }
-          // If even quality 10% exceeds targetBytes, progressively downscale dimensions
-          if (!bestBlob) {
-            let scale = 0.85;
-            while (scale >= 0.25) {
-              const scaled = resizeCanvas(sourceCanvas, width * scale, height * scale, resizeMode, effectiveBg);
-              const attempt = await encodeCanvas(scaled, format, 0.55);
-              if (attempt.size <= targetBytes) {
-                outCanvas = scaled;
-                bestBlob = attempt;
-                break;
-              }
-              scale *= 0.8;
-            }
-          }
-          if (bestBlob) {
-            blob = bestBlob;
-            setNote(`Fitted to ${formatBytes(blob.size)} (${outCanvas.width} × ${outCanvas.height}).`);
-          } else {
-            setNote(`Smallest possible output (${formatBytes(blob.size)}) still exceeds ${targetKb} KB.`);
-          }
+      const cached = cachedExportRef.current;
+      let result: PrepareExportResult;
+      if (cached && cached.key === settingsKey && cached.sourceCanvas === sourceCanvas) {
+        result = cached.result;
+      } else {
+        result = await prepareExportBlob({
+          sourceCanvas,
+          width,
+          height,
+          resizeMode,
+          bgColor: effectiveBg,
+          format,
+          quality,
+          targetKb: parsedTargetKb
+        });
+        if (isMountedRef.current) {
+          applyPreparedResult(settingsKey, result);
         }
       }
 
       const ext = format === "image/jpeg" ? "jpg" : format === "image/webp" ? "webp" : "png";
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(result.blob);
       const a = document.createElement("a");
       a.href = url;
       a.download = `${fileName.trim() || "migan-export"}.${ext}`;
       a.click();
       URL.revokeObjectURL(url);
     } finally {
-      setExporting(false);
+      if (isMountedRef.current) {
+        setExporting(false);
+      }
     }
   }
 
+  const outWidth = previewResult?.width ?? width;
+  const outHeight = previewResult?.height ?? height;
+  const captionQuality =
+    previewResult && previewResult.effectiveQuality !== null
+      ? ` ${previewResult.effectiveQuality}%`
+      : "";
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={e => e.stopPropagation()}>
+      <div className="modal-card" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
         <div className="modal-head">
-          <strong>Export Image</strong>
-          <button className="subtle small-btn" onClick={onClose}>✕</button>
+          <strong id="export-modal-title">Export Image</strong>
+          <button className="subtle small-btn" onClick={onClose} aria-label="Close export modal">✕</button>
         </div>
 
-        <div className="modal-grid">
-          <label className="field">Preset
-            <select onChange={e => applyPreset(Number(e.target.value))}>
-              {PRESETS.map((p, i) => <option key={p.label} value={i}>{p.label}</option>)}
-            </select>
-          </label>
+        <div className="modal-body">
+          <div className="modal-preview">
+            <div className="preview-stage">
+              {previewUrl ? (
+                <img
+                  src={previewUrl}
+                  alt={`Live export preview (${outWidth} × ${outHeight} px)`}
+                  className={`preview-img${previewUpdating ? " updating" : ""}`}
+                />
+              ) : (
+                <div className="preview-empty">
+                  {previewError ? "Preview unavailable" : "Rendering preview…"}
+                </div>
+              )}
+            </div>
+            <div className="preview-caption">
+              {previewError
+                ? "Preview unavailable"
+                : previewResult
+                ? `Live preview · ${outWidth} × ${outHeight} px · ${formatLabel(format)}${captionQuality} · ${formatBytes(previewResult.blob.size)}${previewUpdating ? " · Updating…" : ""}`
+                : "Generating live preview…"}
+            </div>
+          </div>
 
-          <label className="field">Format
-            <select value={format} onChange={e => setFormat(e.target.value as ExportFormat)}>
-              <option value="image/png">PNG (Lossless · Alpha)</option>
-              <option value="image/jpeg">JPEG (Smallest photos)</option>
-              <option value="image/webp">WebP (Modern · Alpha)</option>
-            </select>
-          </label>
-
-          <label className="field">Width (px)
-            <input type="number" min={1} max={8192} value={width} onChange={e => onWidthChange(Number(e.target.value))} />
-          </label>
-
-          <label className="field">Height (px)
-            <input type="number" min={1} max={8192} value={height} onChange={e => onHeightChange(Number(e.target.value))} />
-          </label>
-
-          <label className="check-pill">
-            <input type="checkbox" checked={lockAspect} onChange={e => setLockAspect(e.target.checked)} />
-            Lock aspect ratio
-          </label>
-
-          <label className="field">Resize mode
-            <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
-              <option value="fit">Fit (preserve aspect)</option>
-              <option value="fill">Fill (cover & crop)</option>
-              <option value="stretch">Stretch</option>
-            </select>
-          </label>
-
-          {format !== "image/png" && (
-            <label className="field">Quality ({quality}%)
-              <input type="range" min={10} max={100} value={quality} onChange={e => setQuality(Number(e.target.value))} />
+          <div className="modal-grid">
+            <label className="field">Preset
+              <select onChange={e => applyPreset(Number(e.target.value))}>
+                {PRESETS.map((p, i) => <option key={p.label} value={i}>{p.label}</option>)}
+              </select>
             </label>
-          )}
 
-          <label className="field">Target file size (KB, optional)
-            <select value={targetKb} onChange={e => setTargetKb(e.target.value)}>
-              <option value="">No limit</option>
-              <option value="500">Under 500 KB</option>
-              <option value="1024">Under 1 MB</option>
-              <option value="2048">Under 2 MB</option>
-            </select>
-          </label>
-
-          <label className="field">Background / Alpha
-            <select value={bgMode} onChange={e => setBgMode(e.target.value as typeof bgMode)}>
-              <option value="transparent">Preserve transparency</option>
-              <option value="white">White</option>
-              <option value="black">Black</option>
-              <option value="custom">Custom color</option>
-            </select>
-          </label>
-
-          {bgMode === "custom" && (
-            <label className="field">Custom color
-              <input type="color" value={customBg} onChange={e => setCustomBg(e.target.value)} />
+            <label className="field">Format
+              <select value={format} onChange={e => setFormat(e.target.value as ExportFormat)}>
+                <option value="image/png">PNG (Lossless · Alpha)</option>
+                <option value="image/jpeg">JPEG (Smallest photos)</option>
+                <option value="image/webp">WebP (Modern · Alpha)</option>
+              </select>
             </label>
-          )}
 
-          <label className="field full">Filename
-            <input type="text" value={fileName} onChange={e => setFileName(e.target.value)} />
-          </label>
+            <label className="field">Width (px)
+              <input type="number" min={1} max={8192} value={width} onChange={e => onWidthChange(Number(e.target.value))} />
+            </label>
+
+            <label className="field">Height (px)
+              <input type="number" min={1} max={8192} value={height} onChange={e => onHeightChange(Number(e.target.value))} />
+            </label>
+
+            <label className="check-pill">
+              <input type="checkbox" checked={lockAspect} onChange={e => setLockAspect(e.target.checked)} />
+              Lock aspect ratio
+            </label>
+
+            <label className="field">Resize mode
+              <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
+                <option value="fit">Fit (preserve aspect)</option>
+                <option value="fill">Fill (cover & crop)</option>
+                <option value="stretch">Stretch</option>
+              </select>
+            </label>
+
+            {format !== "image/png" && (
+              <label className="field full">Quality ({quality}%)
+                <input type="range" min={10} max={100} value={quality} onChange={e => setQuality(Number(e.target.value))} />
+              </label>
+            )}
+
+            <label className="field">Target file size (KB, optional)
+              <select value={targetKb} onChange={e => setTargetKb(e.target.value)}>
+                <option value="">No limit</option>
+                <option value="500">Under 500 KB</option>
+                <option value="1024">Under 1 MB</option>
+                <option value="2048">Under 2 MB</option>
+              </select>
+            </label>
+
+            <label className="field">Background / Alpha
+              <select value={bgMode} onChange={e => setBgMode(e.target.value as typeof bgMode)}>
+                <option value="transparent">Preserve transparency</option>
+                <option value="white">White</option>
+                <option value="black">Black</option>
+                <option value="custom">Custom color</option>
+              </select>
+            </label>
+
+            {bgMode === "custom" && (
+              <label className="field">Custom color
+                <input type="color" value={customBg} onChange={e => setCustomBg(e.target.value)} />
+              </label>
+            )}
+
+            <label className="field full">Filename
+              <input type="text" value={fileName} onChange={e => setFileName(e.target.value)} />
+            </label>
+          </div>
         </div>
 
         <div className="modal-foot">
           <div className="est-meta">
-            <span>Output: <b>{width} × {height} px</b> · Est. size: <b>{estimate}</b></span>
+            <span>Output: <b>{outWidth} × {outHeight} px</b> · Est. size: <b>{estimate}</b></span>
             <small>Canvas export strips EXIF/ICC metadata.{note ? ` ${note}` : ""}</small>
           </div>
           <button className="primary" onClick={handleExport} disabled={exporting}>
