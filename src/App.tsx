@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ExportModal } from "./components/ExportModal";
 import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
+import { applyAlphaMatteToRgba, refineAlphaMatte } from "./utils/cutout";
 import {
   applyCanvasAdjustments,
   applyFrameToCanvas,
@@ -18,9 +19,11 @@ import {
 } from "./utils/imageOps";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 
-type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
+type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout";
 type Engine = "webgpu" | "wasm";
 type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
+type CutoutBackdrop = "transparent" | "white" | "black" | "custom";
+type CutoutBrushMode = "keep" | "remove";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
 type Tool = "brush" | "eraser" | "box" | "lasso" | "crop";
 type ProcRes = "2048" | "1024" | "4096";
@@ -203,6 +206,13 @@ export default function App() {
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const maskBoundsRef = useRef<Rect | null>(null);
+  const cutoutSourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cutoutSourceRgbaRef = useRef<Uint8ClampedArray | null>(null);
+  const cutoutRawAlphaRef = useRef<Uint8ClampedArray | null>(null);
+  const cutoutTouchupCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cutoutPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cutoutLastPtRef = useRef<Point | null>(null);
+  const cutoutRafRef = useRef<number | null>(null);
 
   const commandsRef = useRef<MaskCommand[]>([]);
   const commandIdxRef = useRef<number>(0);
@@ -268,6 +278,17 @@ export default function App() {
   const [enhanceMaskOnly, setEnhanceMaskOnly] = useState(false);
   const [detailAmount, setDetailAmount] = useState(45);
   const [grainAmount, setGrainAmount] = useState(14);
+
+  // Cutout workspace states
+  const [cutoutBackdrop, setCutoutBackdrop] = useState<CutoutBackdrop>("transparent");
+  const [cutoutCustomBg, setCutoutCustomBg] = useState("#1e293b");
+  const [cutoutFeather, setCutoutFeather] = useState(2);
+  const [cutoutThreshold, setCutoutThreshold] = useState(50);
+  const [cutoutBrushMode, setCutoutBrushMode] = useState<CutoutBrushMode>("keep");
+  const [cutoutBrushSize, setCutoutBrushSize] = useState(24);
+  const [cutoutActive, setCutoutActive] = useState(false);
+  const [cutoutHasTouchup, setCutoutHasTouchup] = useState(false);
+
   const [webGpuSupported, setWebGpuSupported] = useState(false);
   const [engine, setEngine] = useState<Engine>("wasm");
   const [status, setStatus] = useState<Status>("idle");
@@ -443,6 +464,13 @@ export default function App() {
       checkpointMaskRef.current = null;
       commandsRef.current = [];
       commandIdxRef.current = 0;
+      cutoutSourceCanvasRef.current = null;
+      cutoutSourceRgbaRef.current = null;
+      cutoutRawAlphaRef.current = null;
+      cutoutTouchupCanvasRef.current = null;
+      cutoutPreviewCanvasRef.current = null;
+      setCutoutActive(false);
+      setCutoutHasTouchup(false);
       paintOverlay(null);
       setShowResult(false);
       setCropRect(null);
@@ -526,8 +554,86 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [adj, adjMaskOnly, workspace, showResult, fileName]);
 
+  const clearCutoutState = useCallback(
+    (restoreBase: boolean) => {
+      if (cutoutRafRef.current !== null) {
+        cancelAnimationFrame(cutoutRafRef.current);
+        cutoutRafRef.current = null;
+      }
+      cutoutSourceCanvasRef.current = null;
+      cutoutSourceRgbaRef.current = null;
+      cutoutRawAlphaRef.current = null;
+      cutoutTouchupCanvasRef.current = null;
+      cutoutPreviewCanvasRef.current = null;
+      cutoutLastPtRef.current = null;
+      setCutoutActive(false);
+      setCutoutHasTouchup(false);
+      if (restoreBase) {
+        const state = docStatesRef.current[docStateIdxRef.current];
+        const base = imageCanvas.current;
+        if (state && base) {
+          base.width = state.canvas.width;
+          base.height = state.canvas.height;
+          const ctx = base.getContext("2d", { willReadFrequently: true })!;
+          ctx.clearRect(0, 0, base.width, base.height);
+          ctx.drawImage(state.canvas, 0, 0);
+        }
+        resultCanvasRef.current = null;
+      }
+    },
+    []
+  );
+
+  const renderCutoutPreview = useCallback((featherVal: number, thresholdVal: number) => {
+    const srcRgba = cutoutSourceRgbaRef.current;
+    const rawAlpha = cutoutRawAlphaRef.current;
+    const srcCanvas = cutoutSourceCanvasRef.current;
+    const base = imageCanvas.current;
+    if (!srcRgba || !rawAlpha || !srcCanvas || !base) return;
+
+    const w = srcCanvas.width;
+    const h = srcCanvas.height;
+    const touchupCanvas = cutoutTouchupCanvasRef.current;
+    const touchupRgba = touchupCanvas
+      ? touchupCanvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data
+      : undefined;
+
+    const refinedMatte = refineAlphaMatte(rawAlpha, w, h, thresholdVal, featherVal, touchupRgba);
+    const outRgba = applyAlphaMatteToRgba(srcRgba, refinedMatte);
+    const imgData = new ImageData(new Uint8ClampedArray(outRgba), w, h);
+
+    if (!cutoutPreviewCanvasRef.current || cutoutPreviewCanvasRef.current.width !== w || cutoutPreviewCanvasRef.current.height !== h) {
+      const preview = document.createElement("canvas");
+      preview.width = w;
+      preview.height = h;
+      cutoutPreviewCanvasRef.current = preview;
+    }
+    cutoutPreviewCanvasRef.current.getContext("2d", { willReadFrequently: true })!.putImageData(imgData, 0, 0);
+    base.getContext("2d", { willReadFrequently: true })!.putImageData(imgData, 0, 0);
+    resultCanvasRef.current = cutoutPreviewCanvasRef.current;
+  }, []);
+
+  // Live update Cutout edge feather & alpha threshold sliders
+  useEffect(() => {
+    if (workspace !== "cutout" || !cutoutActive) return;
+    const timer = setTimeout(() => {
+      renderCutoutPreview(cutoutFeather, cutoutThreshold);
+      if (showResult && cutoutPreviewCanvasRef.current) {
+        canvasToObjectUrl(cutoutPreviewCanvasRef.current)
+          .then(url => {
+            if (previewUrlsRef.current.after) URL.revokeObjectURL(previewUrlsRef.current.after);
+            previewUrlsRef.current.after = url;
+            setAfterUrl(url);
+          })
+          .catch(() => {});
+      }
+    }, 25);
+    return () => clearTimeout(timer);
+  }, [cutoutFeather, cutoutThreshold, workspace, cutoutActive, showResult, renderCutoutPreview]);
+
   useEffect(() => {
     return () => {
+      if (cutoutRafRef.current !== null) cancelAnimationFrame(cutoutRafRef.current);
       workerRef.current?.terminate();
       revokePreviewUrls();
     };
@@ -638,7 +744,7 @@ export default function App() {
       docStateIdxRef.current = -1;
       pushDocumentState(docCanvas);
       setFileName(file.name);
-      setMessage("Image loaded. Use Restore, Edit, Outpaint, or Enhance tabs above.");
+      setMessage("Image loaded. Use Restore, Edit, Outpaint, Enhance, or Cutout tabs above.");
     };
     img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode this image."); };
     img.src = url;
@@ -673,7 +779,23 @@ export default function App() {
     ctx.restore();
   }
 
-  const canPaint = workspace === "restore";
+  const canPaintCutout = workspace === "cutout" && cutoutActive && !showResult;
+  const canPaint = workspace === "restore" || canPaintCutout;
+
+  function drawCutoutTouchupStroke(pts: Point[]) {
+    const tCanvas = cutoutTouchupCanvasRef.current;
+    if (!tCanvas || pts.length === 0) return;
+    const ctx = tCanvas.getContext("2d", { willReadFrequently: true })!;
+    const isKeep = cutoutBrushMode === "keep";
+    drawStrokePath(ctx, pts, cutoutBrushSize, isKeep, 75, 100);
+    if (!cutoutHasTouchup) setCutoutHasTouchup(true);
+    if (cutoutRafRef.current === null) {
+      cutoutRafRef.current = requestAnimationFrame(() => {
+        cutoutRafRef.current = null;
+        renderCutoutPreview(cutoutFeather, cutoutThreshold);
+      });
+    }
+  }
 
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (!maskCanvas.current || busy) return;
@@ -687,6 +809,12 @@ export default function App() {
     drawingRef.current = true;
     e.currentTarget.setPointerCapture(e.pointerId);
     const p = pointerPosition(e);
+
+    if (canPaintCutout) {
+      cutoutLastPtRef.current = p;
+      drawCutoutTouchupStroke([p]);
+      return;
+    }
 
     if (tool === "brush" || tool === "eraser") {
       lastPtRef.current = p;
@@ -711,6 +839,16 @@ export default function App() {
     }
     if (!drawingRef.current || !maskCanvas.current) return;
     const p = pointerPosition(e);
+
+    if (canPaintCutout) {
+      const prev = cutoutLastPtRef.current || p;
+      const dx = p.x - prev.x;
+      const dy = p.y - prev.y;
+      if (dx * dx + dy * dy < 4) return;
+      cutoutLastPtRef.current = p;
+      drawCutoutTouchupStroke([prev, p]);
+      return;
+    }
 
     if (tool === "brush" || tool === "eraser") {
       const prev = lastPtRef.current || p;
@@ -775,6 +913,17 @@ export default function App() {
     if (!drawingRef.current || !maskCanvas.current) return;
     drawingRef.current = false;
     const p = pointerPosition(e);
+
+    if (canPaintCutout) {
+      cutoutLastPtRef.current = null;
+      if (cutoutRafRef.current !== null) {
+        cancelAnimationFrame(cutoutRafRef.current);
+        cutoutRafRef.current = null;
+      }
+      renderCutoutPreview(cutoutFeather, cutoutThreshold);
+      return;
+    }
+
     const mctx = maskCanvas.current.getContext("2d")!;
 
     if (tool === "brush" || tool === "eraser") {
@@ -1129,6 +1278,49 @@ export default function App() {
     });
   }
 
+  function runCutoutTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[]
+  ): Promise<{ alpha: ArrayBuffer; width: number; height: number; engine: Engine }> {
+    return new Promise((resolve, reject) => {
+      const requestId = ++reqIdRef.current;
+      const worker = getWorker();
+
+      worker.onmessage = (event: MessageEvent) => {
+        const msg = event.data;
+        if (msg.requestId !== reqIdRef.current) return;
+
+        if (msg.type === "progress") {
+          const mbLoaded = (msg.loaded / 1048576).toFixed(1);
+          const label = msg.label || "model";
+          if (msg.total > 0) {
+            const pct = Math.min(100, Math.round((msg.loaded / msg.total) * 100));
+            const mbTotal = (msg.total / 1048576).toFixed(1);
+            setProgress(pct);
+            setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
+          } else {
+            setMessage(`Downloading ${label}… ${mbLoaded} MB`);
+          }
+        } else if (msg.type === "status") {
+          setProgress(null);
+          setStatus("running");
+          setMessage(msg.message);
+        } else if (msg.type === "cutoutResult") {
+          resolve({ alpha: msg.alpha, width: msg.width, height: msg.height, engine: msg.engine });
+        } else if (msg.type === "error") {
+          reject(new Error(msg.message));
+        }
+      };
+
+      worker.onerror = (err) => {
+        workerRef.current?.terminate();
+        workerRef.current = null;
+        reject(new Error(err.message || "Worker execution failed."));
+      };
+      worker.postMessage({ ...payload, requestId }, transfer);
+    });
+  }
+
   async function showComparison(beforeCanvas: HTMLCanvasElement, afterCanvas: HTMLCanvasElement, doneMsg: string) {
     const [bUrl, aUrl] = await Promise.all([canvasToObjectUrl(beforeCanvas), canvasToObjectUrl(afterCanvas)]);
     revokePreviewUrls();
@@ -1305,11 +1497,95 @@ export default function App() {
     }
   }
 
+  async function runCutout() {
+    const committed = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!committed || !fileName || busy) return;
+
+    const w = committed.width;
+    const h = committed.height;
+    if (w * h > MAX_SOURCE_PIXELS) {
+      setStatus("error");
+      setMessage(`Image (${w.toLocaleString()} × ${h.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser memory limit.`);
+      return;
+    }
+
+    const activeDocId = docIdRef.current;
+    setBusy(true);
+    setStatus("loading");
+    setProgress(null);
+    setMessage("Starting background cutout…");
+
+    const srcSnapshot = document.createElement("canvas");
+    srcSnapshot.width = w;
+    srcSnapshot.height = h;
+    const srcCtx = srcSnapshot.getContext("2d", { willReadFrequently: true })!;
+    srcCtx.drawImage(committed, 0, 0);
+    const srcImageData = srcCtx.getImageData(0, 0, w, h);
+    const imgBuf = srcImageData.data.buffer.slice(0);
+    const ortPath = new URL("ort/", window.location.href).href;
+
+    try {
+      const res = await runCutoutTask(
+        { type: "cutout", ortPath, engine, width: w, height: h, imageRgba: imgBuf },
+        [imgBuf]
+      );
+      if (docIdRef.current !== activeDocId) return;
+
+      cutoutSourceCanvasRef.current = srcSnapshot;
+      cutoutSourceRgbaRef.current = new Uint8ClampedArray(srcImageData.data);
+      cutoutRawAlphaRef.current = new Uint8ClampedArray(res.alpha);
+
+      const touchup = document.createElement("canvas");
+      touchup.width = w;
+      touchup.height = h;
+      cutoutTouchupCanvasRef.current = touchup;
+
+      setCutoutHasTouchup(false);
+      setShowResult(false);
+      setCutoutActive(true);
+      renderCutoutPreview(cutoutFeather, cutoutThreshold);
+      setStatus("ready");
+      setProgress(null);
+      setMessage(
+        `Background removed (${res.engine === "webgpu" ? "WebGPU" : "WASM"}). Inspect edges or commit result.`
+      );
+    } catch (err) {
+      if (docIdRef.current !== activeDocId) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      setStatus("error");
+      setProgress(null);
+      setMessage(`Cutout failed: ${detail}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function compareCutout() {
+    if (!cutoutSourceCanvasRef.current || !cutoutPreviewCanvasRef.current || busy) return;
+    await showComparison(
+      cutoutSourceCanvasRef.current,
+      cutoutPreviewCanvasRef.current,
+      "Comparing original vs cutout. Drag divider or commit result."
+    );
+  }
+
+  function clearCutoutTouchups() {
+    const tCanvas = cutoutTouchupCanvasRef.current;
+    if (!tCanvas) return;
+    tCanvas.getContext("2d")!.clearRect(0, 0, tCanvas.width, tCanvas.height);
+    setCutoutHasTouchup(false);
+    renderCutoutPreview(cutoutFeather, cutoutThreshold);
+  }
+
   function useResultAsInput() {
-    const res = resultCanvasRef.current;
+    const res = workspace === "cutout" && cutoutPreviewCanvasRef.current ? cutoutPreviewCanvasRef.current : resultCanvasRef.current;
     if (!res) return;
-    pushDocumentState(res, { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 });
-    setMessage("Result committed to document history.");
+    const op: EditOperation =
+      workspace === "cutout"
+        ? { id: String(Date.now()), kind: "cutout", label: "Background cutout" }
+        : { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 };
+    pushDocumentState(res, op);
+    setMessage(workspace === "cutout" ? "Cutout committed to document history." : "Result committed to document history.");
   }
 
   function updateSplit(clientX: number, el: HTMLDivElement) {
@@ -1328,7 +1604,23 @@ export default function App() {
     setPan({ x: 0, y: 0 });
   }
 
-  const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+  const exportSource =
+    workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current
+      ? cutoutPreviewCanvasRef.current
+      : showResult && resultCanvasRef.current
+      ? resultCanvasRef.current
+      : imageCanvas.current;
+
+  const cutoutBackdropColor =
+    workspace === "cutout" && (cutoutActive || showResult)
+      ? cutoutBackdrop === "white"
+        ? "#ffffff"
+        : cutoutBackdrop === "black"
+        ? "#000000"
+        : cutoutBackdrop === "custom"
+        ? cutoutCustomBg
+        : undefined
+      : undefined;
 
   return (
     <main className="app-shell">
@@ -1338,14 +1630,29 @@ export default function App() {
           <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
         </div>
         <nav className="nav-tabs">
-          {(["restore", "edit", "expand", "enhance"] as WorkspaceTab[]).map(tab => (
+          {(["restore", "edit", "expand", "enhance", "cutout"] as WorkspaceTab[]).map(tab => (
             <button
               key={tab}
               className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => { setWorkspace(tab); if (tab !== "restore") setCropRect(null); }}
+              onClick={() => {
+                if (workspace === "cutout" && tab !== "cutout" && cutoutActive) {
+                  clearCutoutState(true);
+                  setShowResult(false);
+                }
+                setWorkspace(tab);
+                if (tab !== "restore") setCropRect(null);
+              }}
               disabled={busy}
             >
-              {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : "Enhance"}
+              {tab === "restore"
+                ? "Restore"
+                : tab === "edit"
+                ? "Edit"
+                : tab === "expand"
+                ? "Outpaint"
+                : tab === "enhance"
+                ? "Enhance"
+                : "Cutout"}
             </button>
           ))}
         </nav>
@@ -1400,9 +1707,14 @@ export default function App() {
                 <span>
                   {showResult
                     ? "COMPARISON"
+                    : workspace === "cutout"
+                    ? "CUTOUT · PREVIEW"
                     : `${workspace.toUpperCase()} · ${canPaint ? tool.toUpperCase() : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
+                  {workspace === "cutout" && cutoutActive && !showResult && (
+                    <button className="subtle small-btn" onClick={compareCutout} disabled={busy}>Compare</button>
+                  )}
                   {showResult && (
                     <div className="zoom-pill">
                       <button className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
@@ -1434,12 +1746,18 @@ export default function App() {
                   <canvas
                     ref={imageCanvas}
                     className="base-canvas"
-                    style={{ display: fileName && !showResult ? "block" : "none" }}
+                    style={{
+                      display: fileName && !showResult ? "block" : "none",
+                      backgroundColor: cutoutBackdropColor
+                    }}
                   />
                   <canvas
                     ref={overlayCanvas}
                     className={`overlay-canvas ${spaceDown || !canPaint ? "panning" : ""}`}
-                    style={{ display: fileName && !showResult ? "block" : "none", opacity: showMask ? 1 : 0 }}
+                    style={{
+                      display: fileName && !showResult ? "block" : "none",
+                      opacity: workspace === "cutout" ? 0 : showMask ? 1 : 0
+                    }}
                     onPointerDown={startPointer}
                     onPointerMove={movePointer}
                     onPointerUp={endPointer}
@@ -1485,12 +1803,19 @@ export default function App() {
                   {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
                     <div
                       className="compare-box"
+                      style={{ backgroundColor: cutoutBackdropColor }}
                       onPointerDown={e => { slidingRef.current = true; e.currentTarget.setPointerCapture(e.pointerId); updateSplit(e.clientX, e.currentTarget); }}
                       onPointerMove={e => { if (slidingRef.current) updateSplit(e.clientX, e.currentTarget); }}
                       onPointerUp={() => { slidingRef.current = false; }}
                       onPointerCancel={() => { slidingRef.current = false; }}
                     >
-                      <img className="result-image" src={beforeUrl} alt="Original" draggable={false} />
+                      <img
+                        className="result-image"
+                        src={beforeUrl}
+                        alt="Original"
+                        draggable={false}
+                        style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}
+                      />
                       <img
                         className="result-image compare-after"
                         src={afterUrl}
@@ -1508,7 +1833,7 @@ export default function App() {
                   {showResult && beforeUrl && afterUrl && compareLayout === "side" && (
                     <div className="side-by-side">
                       <div><img className="result-image" src={beforeUrl} alt="Before" draggable={false} /><span>BEFORE</span></div>
-                      <div><img className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
+                      <div style={{ backgroundColor: cutoutBackdropColor }}><img className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
                     </div>
                   )}
                 </div>
@@ -1816,6 +2141,139 @@ export default function App() {
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
                     <button className="primary full-btn" onClick={enhance} disabled={!fileName}>✨ Run Enhance</button>
+                  )}
+                </div>
+              </>
+            )}
+
+            {workspace === "cutout" && (
+              <>
+                <div className="insp-section">
+                  <div className="insp-title">Backdrop Preview</div>
+                  <div className="cutout-backdrop-grid">
+                    {(["transparent", "white", "black", "custom"] as CutoutBackdrop[]).map(mode => (
+                      <button
+                        key={mode}
+                        className={`tool-btn ${cutoutBackdrop === mode ? "active" : ""}`}
+                        onClick={() => setCutoutBackdrop(mode)}
+                        disabled={!fileName || busy}
+                      >
+                        {mode === "transparent"
+                          ? "Transparent"
+                          : mode === "white"
+                          ? "White"
+                          : mode === "black"
+                          ? "Black"
+                          : "Custom"}
+                      </button>
+                    ))}
+                  </div>
+                  {cutoutBackdrop === "custom" && (
+                    <label className="cutout-color-row">
+                      <span>Backdrop color ({cutoutCustomBg})</span>
+                      <input
+                        type="color"
+                        aria-label="Custom backdrop color"
+                        value={cutoutCustomBg}
+                        onChange={e => setCutoutCustomBg(e.target.value)}
+                      />
+                    </label>
+                  )}
+                </div>
+
+                <div className="insp-section">
+                  <div className="insp-title">Edge Refinement</div>
+                  <label className="slider-field">
+                    <span>Edge feather <b>{cutoutFeather}px</b></span>
+                    <input
+                      type="range"
+                      aria-label="Edge feather"
+                      min={0}
+                      max={20}
+                      value={cutoutFeather}
+                      onChange={e => setCutoutFeather(Number(e.target.value))}
+                      disabled={!fileName || busy}
+                    />
+                  </label>
+                  <label className="slider-field">
+                    <span>Alpha threshold <b>{cutoutThreshold}%</b></span>
+                    <input
+                      type="range"
+                      aria-label="Alpha threshold"
+                      min={0}
+                      max={100}
+                      value={cutoutThreshold}
+                      onChange={e => setCutoutThreshold(Number(e.target.value))}
+                      disabled={!fileName || busy}
+                    />
+                  </label>
+                </div>
+
+                <div className="insp-section">
+                  <div className="insp-title">Touch-up Brush</div>
+                  <div className="cutout-brush-grid">
+                    <button
+                      className={`tool-btn ${cutoutBrushMode === "keep" ? "active" : ""}`}
+                      onClick={() => setCutoutBrushMode("keep")}
+                      disabled={!fileName || busy}
+                    >
+                      Keep
+                    </button>
+                    <button
+                      className={`tool-btn ${cutoutBrushMode === "remove" ? "active" : ""}`}
+                      onClick={() => setCutoutBrushMode("remove")}
+                      disabled={!fileName || busy}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                  <label className="slider-field">
+                    <span>Brush size <b>{cutoutBrushSize}px</b></span>
+                    <input
+                      type="range"
+                      aria-label="Brush size"
+                      min={4}
+                      max={128}
+                      value={cutoutBrushSize}
+                      onChange={e => setCutoutBrushSize(Number(e.target.value))}
+                      disabled={!fileName || busy}
+                    />
+                  </label>
+                  {cutoutHasTouchup && (
+                    <button className="link-btn" onClick={clearCutoutTouchups} disabled={busy}>
+                      Reset touch-up strokes
+                    </button>
+                  )}
+                </div>
+
+                <div className="insp-actions">
+                  {(cutoutActive || showResult) && (
+                    <div className="cutout-action-row">
+                      <button
+                        className="subtle small-btn"
+                        onClick={() => {
+                          if (showResult) {
+                            setShowResult(false);
+                          } else {
+                            clearCutoutState(true);
+                            setMessage("Discarded uncommitted cutout preview.");
+                          }
+                        }}
+                        disabled={busy}
+                      >
+                        Back to editor
+                      </button>
+                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>
+                        Commit result
+                      </button>
+                    </div>
+                  )}
+                  {busy ? (
+                    <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                  ) : (
+                    <button className="primary full-btn" onClick={runCutout} disabled={!fileName}>
+                      ✦ Remove background
+                    </button>
                   )}
                 </div>
               </>

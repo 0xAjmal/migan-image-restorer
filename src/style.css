@@ -85,3 +85,12 @@ footer{margin-top:20px;border-top:1px solid #252c38;padding-top:16px;color:#6572
 .oncanvas-text-wrap{position:absolute;transform:translate(-50%,-50%);z-index:20;display:flex;flex-direction:column;align-items:center;border:1px dashed #70dfb9;border-radius:6px;padding:4px 8px;background:#0b0f1555;cursor:move}
 .text-drag-bar{font:9px 'DM Mono';color:#70dfb9;letter-spacing:.5px;margin-bottom:2px;user-select:none}
 .oncanvas-textarea{background:transparent;border:0;outline:none;text-align:center;resize:none;min-width:140px;font-weight:700;line-height:1.15;overflow:hidden}
+.cutout-backdrop-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:5px}
+.cutout-backdrop-grid .tool-btn{padding:6px 4px;font-size:10px;text-align:center}
+.cutout-brush-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+.cutout-brush-grid .tool-btn{padding:7px 8px;font-size:11px;text-align:center}
+.cutout-color-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px;font:10px 'DM Mono';color:#9aa8b8}
+.cutout-color-row input[type=color]{width:34px;height:24px;border:1px solid #344152;border-radius:6px;background:transparent;padding:1px;cursor:pointer}
+.cutout-action-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.cutout-action-row button{width:100%}
+
