@@ -1,17 +1,42 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { EditStackPanel, type EditToolSection } from "./components/EditStackPanel";
 import { ExportModal } from "./components/ExportModal";
-import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
+import {
+  formatNodeLabel,
+  isAiCheckpointNode,
+  type EditNode,
+  type ImageDocument,
+  type MaskCommand,
+  type Point
+} from "./types/document";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
 import {
+  acknowledgeAiCheckpoint,
+  appendEditNode,
+  canRedoHistory,
+  canUndoHistory,
+  createEditHistory,
+  currentHistoryEntry,
+  deleteEditNode,
+  pushHistoryEntry,
+  redoHistory,
+  reorderEditNode,
+  toggleEditNode,
+  undoHistory,
+  updateEditNode,
+  type EditHistoryState
+} from "./utils/editHistory";
+import {
+  computeUpstreamSignature,
+  evaluateEditPipeline,
+  MAX_SOURCE_PIXELS,
+  PipelineCache
+} from "./utils/editPipeline";
+import {
   applyCanvasAdjustments,
-  applyFrameToCanvas,
   DEFAULT_ADJUSTMENTS,
-  drawTextOnCanvas,
   expandCanvasForOutpaint,
   fillTransparentForInpaint,
-  flipCanvas,
-  resizeCanvas,
-  rotateCanvas,
   type AdjustmentValues,
   type ExpandBgMode,
   type ResizeMode
@@ -40,7 +65,18 @@ const BASE_FONTS = [
   "Courier New"
 ];
 
-const MAX_SOURCE_PIXELS = 64_000_000;
+let nextNodeSeq = 1;
+function makeNodeId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${nextNodeSeq++}`;
+}
+
+function cloneCanvas(src: HTMLCanvasElement): HTMLCanvasElement {
+  const out = document.createElement("canvas");
+  out.width = src.width;
+  out.height = src.height;
+  out.getContext("2d")!.drawImage(src, 0, 0);
+  return out;
+}
 
 function isDefaultAdj(a: AdjustmentValues): boolean {
   return (
@@ -198,8 +234,11 @@ export default function App() {
   const previewUrlsRef = useRef<{ before: string; after: string }>({ before: "", after: "" });
 
   const docRef = useRef<ImageDocument | null>(null);
-  const docStatesRef = useRef<{ canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation }[]>([]);
-  const docStateIdxRef = useRef<number>(-1);
+  const originalCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const evaluatedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pipelineCacheRef = useRef<PipelineCache<HTMLCanvasElement>>(new PipelineCache(MAX_SOURCE_PIXELS));
+  const editHistoryRef = useRef<EditHistoryState>(createEditHistory());
+  const lastResultMetaRef = useRef<{ kind: "restore" | "outpaint" | "enhance"; regions?: number; mode?: string; scale?: number } | null>(null);
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const maskBoundsRef = useRef<Rect | null>(null);
@@ -210,6 +249,17 @@ export default function App() {
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
   const [showExport, setShowExport] = useState(false);
+
+  const [editNodes, setEditNodes] = useState<EditNode[]>([]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [staleNodeIds, setStaleNodeIds] = useState<string[]>([]);
+  const [openEditSections, setOpenEditSections] = useState<Record<EditToolSection, boolean>>({
+    resize: false,
+    rotate: false,
+    adjustments: true,
+    text: true,
+    frame: false
+  });
 
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -297,8 +347,8 @@ export default function App() {
   const syncHistoryFlags = useCallback(() => {
     setCanUndo(commandIdxRef.current > 0);
     setCanRedo(commandIdxRef.current < commandsRef.current.length);
-    setCanUndoEdit(docStateIdxRef.current > 0);
-    setCanRedoEdit(docStateIdxRef.current >= 0 && docStateIdxRef.current < docStatesRef.current.length - 1);
+    setCanUndoEdit(canUndoHistory(editHistoryRef.current));
+    setCanRedoEdit(canRedoHistory(editHistoryRef.current));
   }, []);
 
   const revokePreviewUrls = useCallback(() => {
@@ -420,37 +470,53 @@ export default function App() {
   }, [busy, replayMask, syncHistoryFlags]);
 
   const loadWorkingCanvas = useCallback(
-    (source: HTMLCanvasElement, crop?: Rect, customMask?: HTMLCanvasElement) => {
+    (
+      source: HTMLCanvasElement,
+      crop?: Rect,
+      customMask?: HTMLCanvasElement,
+      options?: { preserveMaskIfSameSize?: boolean; resetView?: boolean; skipResizeInputs?: boolean }
+    ) => {
       const base = imageCanvas.current;
       const mask = maskCanvas.current;
       const overlay = overlayCanvas.current;
       if (!base || !mask || !overlay) return;
 
-      base.width = mask.width = overlay.width = source.width;
-      base.height = mask.height = overlay.height = source.height;
+      const sameDimensions = base.width === source.width && base.height === source.height;
+      const preserveMask = Boolean(options?.preserveMaskIfSameSize && sameDimensions && !customMask);
+
+      if (!sameDimensions) {
+        base.width = mask.width = overlay.width = source.width;
+        base.height = mask.height = overlay.height = source.height;
+      }
       base.getContext("2d", { willReadFrequently: true })!.drawImage(source, 0, 0);
 
-      const mctx = mask.getContext("2d", { willReadFrequently: true })!;
-      if (customMask && customMask.width === source.width && customMask.height === source.height) {
-        mctx.drawImage(customMask, 0, 0);
-        recomputeBoundsFromMask();
-      } else {
-        mctx.fillStyle = "white";
-        mctx.fillRect(0, 0, source.width, source.height);
-        maskBoundsRef.current = null;
+      if (!preserveMask) {
+        const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+        if (customMask && customMask.width === source.width && customMask.height === source.height) {
+          mctx.drawImage(customMask, 0, 0);
+          recomputeBoundsFromMask();
+        } else {
+          mctx.fillStyle = "white";
+          mctx.fillRect(0, 0, source.width, source.height);
+          maskBoundsRef.current = null;
+        }
+        checkpointMaskRef.current = null;
+        commandsRef.current = [];
+        commandIdxRef.current = 0;
+        paintOverlay(null);
       }
 
-      checkpointMaskRef.current = null;
-      commandsRef.current = [];
-      commandIdxRef.current = 0;
-      paintOverlay(null);
       setShowResult(false);
       setCropRect(null);
-      setZoom(1);
-      setPan({ x: 0, y: 0 });
+      if (options?.resetView !== false && (!sameDimensions || options?.resetView)) {
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+      }
       setHasCrop(Boolean(crop));
-      setResizeW(source.width);
-      setResizeH(source.height);
+      if (!options?.skipResizeInputs) {
+        setResizeW(source.width);
+        setResizeH(source.height);
+      }
       setDimensions(`${source.width.toLocaleString()} × ${source.height.toLocaleString()}`);
       if (docRef.current) {
         docRef.current.working = { width: source.width, height: source.height, crop };
@@ -460,41 +526,120 @@ export default function App() {
     [paintOverlay, recomputeBoundsFromMask, syncHistoryFlags]
   );
 
-  const pushDocumentState = useCallback(
-    (source: HTMLCanvasElement, op?: EditOperation, crop?: Rect, customMask?: HTMLCanvasElement) => {
-      const snap = document.createElement("canvas");
-      snap.width = source.width;
-      snap.height = source.height;
-      snap.getContext("2d")!.drawImage(source, 0, 0);
-
-      const next = docStatesRef.current.slice(0, docStateIdxRef.current + 1);
-      next.push({ canvas: snap, crop, op });
-      if (next.length > 15) next.shift();
-      docStatesRef.current = next;
-      docStateIdxRef.current = next.length - 1;
-      if (docRef.current && op) {
-        docRef.current.operations = next.map(s => s.op).filter((x): x is EditOperation => Boolean(x));
+  const evaluateAndDisplayNodes = useCallback(
+    (nodes: EditNode[], options?: { resetView?: boolean; preserveMaskIfSameSize?: boolean }) => {
+      const original = originalCanvasRef.current;
+      if (!original) return false;
+      try {
+        const result = evaluateEditPipeline(original, nodes, {
+          docKey: String(docIdRef.current),
+          cache: pipelineCacheRef.current
+        });
+        evaluatedCanvasRef.current = result.canvas;
+        setStaleNodeIds(result.staleNodeIds);
+        const latestCrop = [...nodes].reverse().find(n => n.kind === "crop" && n.enabled);
+        if (docRef.current) {
+          docRef.current.operations = nodes;
+        }
+        loadWorkingCanvas(
+          result.canvas,
+          latestCrop && latestCrop.kind === "crop" ? latestCrop.crop : undefined,
+          undefined,
+          {
+            preserveMaskIfSameSize: options?.preserveMaskIfSameSize ?? true,
+            resetView: options?.resetView ?? false
+          }
+        );
+        return true;
+      } catch (err) {
+        setStatus("error");
+        setMessage(err instanceof Error ? err.message : String(err));
+        return false;
       }
-      loadWorkingCanvas(snap, crop, customMask);
     },
     [loadWorkingCanvas]
   );
 
+  const syncToolControlsFromNode = useCallback((node: EditNode | null) => {
+    if (!node) {
+      setTextActive(false);
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setAdjMaskOnly(false);
+      return;
+    }
+    if (node.kind === "text") {
+      setTextInput(node.options.text);
+      setTextFont(node.options.fontFamily);
+      setTextSize(node.options.fontSize);
+      setTextColor(node.options.color);
+      setTextStroke(node.options.strokeColor);
+      setTextX(node.options.xPct);
+      setTextY(node.options.yPct);
+      setTextActive(true);
+      setOpenEditSections(s => ({ ...s, text: true }));
+    } else {
+      setTextActive(false);
+      if (node.kind === "adjustments") {
+        setAdj({ ...node.values });
+        setAdjMaskOnly(node.maskOnly);
+        setOpenEditSections(s => ({ ...s, adjustments: true }));
+      } else if (node.kind === "frame") {
+        setFramePad(node.padding);
+        setFrameRadius(node.radius);
+        setFrameColor(node.bgColor);
+        setOpenEditSections(s => ({ ...s, frame: true }));
+      } else if (node.kind === "resize") {
+        setResizeW(node.width);
+        setResizeH(node.height);
+        setResizeLock(node.lockAspect);
+        setResizeMode(node.mode);
+        setOpenEditSections(s => ({ ...s, resize: true }));
+      } else if (node.kind === "rotate") {
+        setStraightenDeg(node.angleDeg);
+        setOpenEditSections(s => ({ ...s, rotate: true }));
+      } else if (node.kind === "flip") {
+        setOpenEditSections(s => ({ ...s, rotate: true }));
+      }
+    }
+  }, []);
+
+  const commitNodeStack = useCallback(
+    (nextNodes: EditNode[], historyLabel: string, nextSelectedId: string | null = null) => {
+      if (!evaluateAndDisplayNodes(nextNodes, { preserveMaskIfSameSize: true })) return false;
+      editHistoryRef.current = pushHistoryEntry(editHistoryRef.current, historyLabel, nextNodes, nextSelectedId);
+      setEditNodes(nextNodes);
+      setSelectedNodeId(nextSelectedId);
+      syncHistoryFlags();
+      return true;
+    },
+    [evaluateAndDisplayNodes, syncHistoryFlags]
+  );
+
   const undoEdit = useCallback(() => {
-    if (busy || docStateIdxRef.current <= 0) return;
-    docStateIdxRef.current -= 1;
-    const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop);
-    setMessage(`Reverted to ${state.op?.label ?? "original image"}.`);
-  }, [busy, loadWorkingCanvas]);
+    if (busy || !canUndoHistory(editHistoryRef.current)) return;
+    editHistoryRef.current = undoHistory(editHistoryRef.current);
+    const entry = currentHistoryEntry(editHistoryRef.current);
+    setEditNodes(entry.nodes);
+    setSelectedNodeId(entry.selectedNodeId);
+    const selected = entry.selectedNodeId ? entry.nodes.find(n => n.id === entry.selectedNodeId) ?? null : null;
+    syncToolControlsFromNode(selected);
+    evaluateAndDisplayNodes(entry.nodes, { preserveMaskIfSameSize: true });
+    syncHistoryFlags();
+    setMessage(`Reverted to ${entry.label}.`);
+  }, [busy, evaluateAndDisplayNodes, syncHistoryFlags, syncToolControlsFromNode]);
 
   const redoEdit = useCallback(() => {
-    if (busy || docStateIdxRef.current >= docStatesRef.current.length - 1) return;
-    docStateIdxRef.current += 1;
-    const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop);
-    setMessage(`Reapplied ${state.op?.label ?? "edit"}.`);
-  }, [busy, loadWorkingCanvas]);
+    if (busy || !canRedoHistory(editHistoryRef.current)) return;
+    editHistoryRef.current = redoHistory(editHistoryRef.current);
+    const entry = currentHistoryEntry(editHistoryRef.current);
+    setEditNodes(entry.nodes);
+    setSelectedNodeId(entry.selectedNodeId);
+    const selected = entry.selectedNodeId ? entry.nodes.find(n => n.id === entry.selectedNodeId) ?? null : null;
+    syncToolControlsFromNode(selected);
+    evaluateAndDisplayNodes(entry.nodes, { preserveMaskIfSameSize: true });
+    syncHistoryFlags();
+    setMessage(`Reapplied ${entry.label}.`);
+  }, [busy, evaluateAndDisplayNodes, syncHistoryFlags, syncToolControlsFromNode]);
 
   useEffect(() => {
     const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
@@ -509,22 +654,75 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Live preview of ALL Edit adjustments (including Temp, Tint, Vignette, Pixelate)
+  const selectedNode = selectedNodeId ? editNodes.find(n => n.id === selectedNodeId) ?? null : null;
+
+  // Live preview of Edit adjustments and in-place Text editing
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) return;
-    const state = docStatesRef.current[docStateIdxRef.current];
     const base = imageCanvas.current;
-    if (!state || !base) return;
-    if (isDefaultAdj(adj)) {
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(state.canvas, 0, 0);
+    const original = originalCanvasRef.current;
+    const evaluated = evaluatedCanvasRef.current;
+    if (!base || !original || !evaluated) return;
+
+    // When editing an existing Text node on canvas, exclude it from the underlying canvas so text doesn't double-render
+    if (textActive && selectedNode?.kind === "text") {
+      try {
+        const preview = evaluateEditPipeline(original, editNodes, {
+          docKey: String(docIdRef.current),
+          cache: pipelineCacheRef.current,
+          excludeNodeIds: new Set([selectedNode.id])
+        });
+        if (base.width !== preview.canvas.width || base.height !== preview.canvas.height) {
+          base.width = preview.canvas.width;
+          base.height = preview.canvas.height;
+        }
+        base.getContext("2d", { willReadFrequently: true })!.drawImage(preview.canvas, 0, 0);
+      } catch {
+        // Ignore transient preview errors
+      }
       return;
     }
+
+    // When editing an existing Color & Tone node, preview it in place with downstream nodes replayed
+    if (selectedNode?.kind === "adjustments") {
+      const timer = setTimeout(() => {
+        try {
+          const overrideNode: EditNode = {
+            ...selectedNode,
+            values: adj,
+            maskOnly: adjMaskOnly,
+            maskSnapshot: adjMaskOnly ? (selectedNode.maskSnapshot ?? maskCanvas.current) : null
+          };
+          const preview = evaluateEditPipeline(original, editNodes, {
+            docKey: String(docIdRef.current),
+            cache: pipelineCacheRef.current,
+            liveOverride: { nodeId: selectedNode.id, node: overrideNode }
+          });
+          if (base.width !== preview.canvas.width || base.height !== preview.canvas.height) {
+            base.width = preview.canvas.width;
+            base.height = preview.canvas.height;
+          }
+          base.getContext("2d", { willReadFrequently: true })!.drawImage(preview.canvas, 0, 0);
+        } catch {
+          // Ignore transient preview errors
+        }
+      }, 25);
+      return () => clearTimeout(timer);
+    }
+
+    if (isDefaultAdj(adj)) {
+      if (base.width === evaluated.width && base.height === evaluated.height) {
+        base.getContext("2d", { willReadFrequently: true })!.drawImage(evaluated, 0, 0);
+      }
+      return;
+    }
+
     const timer = setTimeout(() => {
-      const preview = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
+      const preview = applyCanvasAdjustments(evaluated, adj, adjMaskOnly ? maskCanvas.current : null);
       base.getContext("2d", { willReadFrequently: true })!.drawImage(preview, 0, 0);
-    }, 35);
+    }, 30);
     return () => clearTimeout(timer);
-  }, [adj, adjMaskOnly, workspace, showResult, fileName]);
+  }, [adj, adjMaskOnly, workspace, showResult, fileName, textActive, selectedNode, editNodes]);
 
   useEffect(() => {
     return () => {
@@ -543,10 +741,14 @@ export default function App() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        if (e.shiftKey) redo(); else undo();
+        if (workspace === "edit") {
+          if (e.shiftKey) redoEdit(); else undoEdit();
+        } else {
+          if (e.shiftKey) redo(); else undo();
+        }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
         e.preventDefault();
-        redo();
+        if (workspace === "edit") redoEdit(); else redo();
       } else if (e.key === "?") {
         setShowShortcuts(s => !s);
       }
@@ -563,7 +765,7 @@ export default function App() {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [undo, redo]);
+  }, [undo, redo, undoEdit, redoEdit, workspace]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -633,11 +835,19 @@ export default function App() {
       const sizeStr = file.size >= 1048576 ? `${(file.size / 1048576).toFixed(2)} MB` : `${Math.round(file.size / 1024)} KB`;
       setImgInfo(`${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`);
       setAdj(DEFAULT_ADJUSTMENTS);
+      setAdjMaskOnly(false);
       setStraightenDeg(0);
-      docStatesRef.current = [];
-      docStateIdxRef.current = -1;
-      pushDocumentState(docCanvas);
+      setTextActive(false);
+      setSelectedNodeId(null);
+      setStaleNodeIds([]);
+      setEditNodes([]);
+      originalCanvasRef.current = docCanvas;
+      evaluatedCanvasRef.current = docCanvas;
+      pipelineCacheRef.current.clear();
+      editHistoryRef.current = createEditHistory();
+      loadWorkingCanvas(docCanvas, undefined, undefined, { preserveMaskIfSameSize: false, resetView: true });
       setFileName(file.name);
+      setStatus("ready");
       setMessage("Image loaded. Use Restore, Edit, Outpaint, or Enhance tabs above.");
     };
     img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode this image."); };
@@ -836,24 +1046,28 @@ export default function App() {
   }
 
   function applyCrop() {
-    const base = imageCanvas.current;
-    if (!base || !cropRect || cropRect.w < 16 || cropRect.h < 16) return;
-    const cropped = document.createElement("canvas");
-    cropped.width = cropRect.w;
-    cropped.height = cropRect.h;
-    cropped.getContext("2d")!.drawImage(base, cropRect.x, cropRect.y, cropRect.w, cropRect.h, 0, 0, cropRect.w, cropRect.h);
-    pushDocumentState(cropped, { id: String(Date.now()), kind: "crop", label: `Crop (${cropRect.w}×${cropRect.h})`, crop: cropRect }, cropRect);
-    setTool("brush");
-    setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
+    if (!originalCanvasRef.current || !cropRect || cropRect.w < 16 || cropRect.h < 16) return;
+    const node: EditNode = {
+      id: makeNodeId("crop"),
+      kind: "crop",
+      label: `Crop (${cropRect.w}×${cropRect.h})`,
+      enabled: true,
+      crop: { ...cropRect }
+    };
+    const nextNodes = appendEditNode(editNodes, node);
+    if (commitNodeStack(nextNodes, `Add ${node.label}`, null)) {
+      setTool("brush");
+      setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
+    }
   }
 
   function resetCrop() {
-    if (docStatesRef.current.length === 0) return;
-    docStateIdxRef.current = 0;
-    const orig = docStatesRef.current[0];
-    loadWorkingCanvas(orig.canvas, orig.crop);
-    setTool("brush");
-    setMessage("Reset to original working document.");
+    if (!originalCanvasRef.current) return;
+    const nextNodes = editNodes.filter(n => n.kind !== "crop");
+    if (commitNodeStack(nextNodes, "Reset crop", null)) {
+      setTool("brush");
+      setMessage("Removed crop steps from edit stack.");
+    }
   }
 
   function cancelCrop() {
@@ -924,48 +1138,231 @@ export default function App() {
     img.src = url;
   }
 
-  // Edit workspace operations
+  // Edit workspace operations (non-destructive procedural stack)
+  function handleSelectNode(nodeId: string | null) {
+    setSelectedNodeId(nodeId);
+    const node = nodeId ? editNodes.find(n => n.id === nodeId) ?? null : null;
+    syncToolControlsFromNode(node);
+    if (!node && evaluatedCanvasRef.current && imageCanvas.current) {
+      const ev = evaluatedCanvasRef.current;
+      const base = imageCanvas.current;
+      if (base.width !== ev.width || base.height !== ev.height) {
+        base.width = ev.width;
+        base.height = ev.height;
+      }
+      base.getContext("2d", { willReadFrequently: true })!.drawImage(ev, 0, 0);
+    }
+  }
+
+  function handleToggleNode(nodeId: string) {
+    const target = editNodes.find(n => n.id === nodeId);
+    if (!target) return;
+    const nextNodes = toggleEditNode(editNodes, nodeId);
+    const action = target.enabled ? "Hide" : "Show";
+    if (commitNodeStack(nextNodes, `${action} ${target.label}`, selectedNodeId)) {
+      setMessage(`${target.enabled ? "Hidden" : "Shown"} "${target.label}".`);
+    }
+  }
+
+  function handleReorderNode(nodeId: string, delta: -1 | 1) {
+    const target = editNodes.find(n => n.id === nodeId);
+    if (!target) return;
+    const nextNodes = reorderEditNode(editNodes, nodeId, delta);
+    if (nextNodes === editNodes) return;
+    if (commitNodeStack(nextNodes, `Reorder ${target.label}`, selectedNodeId)) {
+      setMessage(`Moved "${target.label}" ${delta > 0 ? "up" : "down"} in the stack.`);
+    }
+  }
+
+  function handleDeleteNode(nodeId: string) {
+    const target = editNodes.find(n => n.id === nodeId);
+    if (!target) return;
+    const nextNodes = deleteEditNode(editNodes, nodeId);
+    const nextSelected = selectedNodeId === nodeId ? null : selectedNodeId;
+    if (selectedNodeId === nodeId) {
+      syncToolControlsFromNode(null);
+    }
+    if (commitNodeStack(nextNodes, `Delete ${target.label}`, nextSelected)) {
+      setMessage(`Removed "${target.label}" from Edit Stack.`);
+    }
+  }
+
+  function handleAddToolFromMenu(section: EditToolSection) {
+    setSelectedNodeId(null);
+    setAdj(DEFAULT_ADJUSTMENTS);
+    setAdjMaskOnly(false);
+    setOpenEditSections(s => ({ ...s, [section]: true }));
+    if (section === "text") {
+      setTextInput("New text");
+      setTextX(50);
+      setTextY(50);
+      setTextActive(true);
+    } else {
+      setTextActive(false);
+    }
+  }
+
+  function handleKeepCachedAi(nodeId: string) {
+    const nextNodes = acknowledgeAiCheckpoint(editNodes, nodeId);
+    if (commitNodeStack(nextNodes, "Keep cached AI checkpoint", selectedNodeId)) {
+      setMessage("Kept cached AI checkpoint with updated upstream edits.");
+    }
+  }
+
+  function handleRerunAi(nodeId: string) {
+    const node = editNodes.find(n => n.id === nodeId);
+    if (!node || !isAiCheckpointNode(node) || !originalCanvasRef.current) return;
+    try {
+      const upstream = evaluateEditPipeline(originalCanvasRef.current, editNodes, {
+        docKey: String(docIdRef.current),
+        cache: pipelineCacheRef.current,
+        stopBeforeNodeId: nodeId
+      });
+      loadWorkingCanvas(upstream.canvas, undefined, undefined, { preserveMaskIfSameSize: true });
+      setSelectedNodeId(null);
+      setWorkspace(node.kind === "outpaint" ? "expand" : node.kind === "enhance" ? "enhance" : "restore");
+      setMessage(`Loaded upstream pixels before "${node.label}". Re-run AI and commit the updated result.`);
+    } catch (err) {
+      setStatus("error");
+      setMessage(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   function applyResize() {
-    const base = imageCanvas.current;
-    if (!base || resizeW < 1 || resizeH < 1) return;
-    const resized = resizeCanvas(base, resizeW, resizeH, resizeMode);
-    pushDocumentState(resized, { id: String(Date.now()), kind: "enhance", label: `Resize (${resized.width}×${resized.height})`, scale: 1 });
-    setMessage(`Resized working image to ${resized.width} × ${resized.height} px.`);
+    if (!originalCanvasRef.current || resizeW < 1 || resizeH < 1) return;
+    const w = Math.max(1, Math.round(resizeW));
+    const h = Math.max(1, Math.round(resizeH));
+    if (selectedNode?.kind === "resize") {
+      const updated: EditNode = {
+        ...selectedNode,
+        width: w,
+        height: h,
+        mode: resizeMode,
+        lockAspect: resizeLock,
+        label: `Resize (${w}×${h})`
+      };
+      const nextNodes = updateEditNode(editNodes, updated);
+      if (commitNodeStack(nextNodes, `Update ${updated.label}`, updated.id)) {
+        setMessage(`Updated resize step to ${w} × ${h} px.`);
+      }
+      return;
+    }
+    const node: EditNode = {
+      id: makeNodeId("resize"),
+      kind: "resize",
+      label: `Resize (${w}×${h})`,
+      enabled: true,
+      width: w,
+      height: h,
+      mode: resizeMode,
+      lockAspect: resizeLock
+    };
+    const nextNodes = appendEditNode(editNodes, node);
+    if (commitNodeStack(nextNodes, `Add ${node.label}`, null)) {
+      setMessage(`Added resize step (${w} × ${h} px).`);
+    }
   }
 
   function applyRotate(deg: number) {
-    const base = imageCanvas.current;
-    if (!base) return;
-    const rotated = rotateCanvas(base, deg);
-    pushDocumentState(rotated, { id: String(Date.now()), kind: "crop", label: `Rotate ${deg}°`, crop: { x: 0, y: 0, w: rotated.width, h: rotated.height } });
-    setStraightenDeg(0);
-    setMessage(`Rotated image by ${deg}°.`);
+    if (!originalCanvasRef.current) return;
+    if (selectedNode?.kind === "rotate") {
+      const updated: EditNode = {
+        ...selectedNode,
+        angleDeg: deg,
+        label: `Rotate ${deg}°`
+      };
+      const nextNodes = updateEditNode(editNodes, updated);
+      if (commitNodeStack(nextNodes, `Update ${updated.label}`, updated.id)) {
+        setStraightenDeg(deg);
+        setMessage(`Updated rotation step to ${deg}°.`);
+      }
+      return;
+    }
+    const node: EditNode = {
+      id: makeNodeId("rotate"),
+      kind: "rotate",
+      label: `Rotate ${deg}°`,
+      enabled: true,
+      angleDeg: deg
+    };
+    const nextNodes = appendEditNode(editNodes, node);
+    if (commitNodeStack(nextNodes, `Add ${node.label}`, null)) {
+      setStraightenDeg(0);
+      setMessage(`Added rotate step (${deg}°).`);
+    }
   }
 
   function applyFlip(h: boolean, v: boolean) {
-    const base = imageCanvas.current;
-    if (!base) return;
-    const flipped = flipCanvas(base, h, v);
-    pushDocumentState(flipped, { id: String(Date.now()), kind: "crop", label: h ? "Flip horizontal" : "Flip vertical", crop: { x: 0, y: 0, w: flipped.width, h: flipped.height } });
-    setMessage(`Flipped image ${h ? "horizontally" : "vertically"}.`);
+    if (!originalCanvasRef.current) return;
+    if (selectedNode?.kind === "flip") {
+      const updated: EditNode = {
+        ...selectedNode,
+        horizontal: h,
+        vertical: v,
+        label: h && v ? "Flip H & V" : h ? "Flip Horizontal" : "Flip Vertical"
+      };
+      const nextNodes = updateEditNode(editNodes, updated);
+      if (commitNodeStack(nextNodes, `Update ${updated.label}`, updated.id)) {
+        setMessage(`Updated flip step (${updated.label}).`);
+      }
+      return;
+    }
+    const node: EditNode = {
+      id: makeNodeId("flip"),
+      kind: "flip",
+      label: h && v ? "Flip H & V" : h ? "Flip Horizontal" : "Flip Vertical",
+      enabled: true,
+      horizontal: h,
+      vertical: v
+    };
+    const nextNodes = appendEditNode(editNodes, node);
+    if (commitNodeStack(nextNodes, `Add ${node.label}`, null)) {
+      setMessage(`Added ${node.label} step.`);
+    }
   }
 
   function applyAdjustments() {
-    const base = imageCanvas.current;
-    if (!base) return;
-    const out = applyCanvasAdjustments(base, adj, adjMaskOnly ? maskCanvas.current : null);
-    pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
-    setAdj(DEFAULT_ADJUSTMENTS);
-    setMessage("Adjustments applied to working image.");
+    if (!originalCanvasRef.current) return;
+    const maskSnap = adjMaskOnly && maskCanvas.current ? cloneCanvas(maskCanvas.current) : null;
+    if (selectedNode?.kind === "adjustments") {
+      const updated: EditNode = {
+        ...selectedNode,
+        values: { ...adj },
+        maskOnly: adjMaskOnly,
+        maskSnapshot: adjMaskOnly ? (selectedNode.maskSnapshot ?? maskSnap) : null,
+        label: adj.grayscale ? "Color & Tone (B&W)" : "Color & Tone"
+      };
+      const nextNodes = updateEditNode(editNodes, updated);
+      if (commitNodeStack(nextNodes, `Update ${updated.label}`, null)) {
+        setAdj(DEFAULT_ADJUSTMENTS);
+        setAdjMaskOnly(false);
+        setMessage("Updated Color & Tone step.");
+      }
+      return;
+    }
+    const node: EditNode = {
+      id: makeNodeId("adj"),
+      kind: "adjustments",
+      label: adj.grayscale ? "Color & Tone (B&W)" : "Color & Tone",
+      enabled: true,
+      values: { ...adj },
+      maskOnly: adjMaskOnly,
+      maskSnapshot: maskSnap
+    };
+    const nextNodes = appendEditNode(editNodes, node);
+    if (commitNodeStack(nextNodes, `Add ${node.label}`, null)) {
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setAdjMaskOnly(false);
+      setMessage("Added Color & Tone step to Edit Stack.");
+    }
   }
 
   function applyText() {
-    const base = imageCanvas.current;
-    if (!base || !textInput.trim()) {
+    if (!originalCanvasRef.current || !textInput.trim()) {
       setTextActive(false);
       return;
     }
-    const out = drawTextOnCanvas(base, {
+    const opts = {
       text: textInput,
       xPct: textX,
       yPct: textY,
@@ -973,11 +1370,33 @@ export default function App() {
       fontFamily: textFont,
       color: textColor,
       strokeColor: textStroke,
-      align: "center"
-    });
-    pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: `Text "${textInput.slice(0, 12)}"`, scale: 1 });
-    setTextActive(false);
-    setMessage("Text committed to image.");
+      align: "center" as CanvasTextAlign
+    };
+    if (selectedNode?.kind === "text") {
+      const updated: EditNode = {
+        ...selectedNode,
+        options: opts,
+        label: formatNodeLabel({ ...selectedNode, options: opts })
+      };
+      const nextNodes = updateEditNode(editNodes, updated);
+      if (commitNodeStack(nextNodes, `Update ${updated.label}`, null)) {
+        setTextActive(false);
+        setMessage(`Updated "${updated.label}".`);
+      }
+      return;
+    }
+    const node: EditNode = {
+      id: makeNodeId("text"),
+      kind: "text",
+      label: `Text: ${textInput.trim().slice(0, 18)}`,
+      enabled: true,
+      options: opts
+    };
+    const nextNodes = appendEditNode(editNodes, node);
+    if (commitNodeStack(nextNodes, `Add ${node.label}`, null)) {
+      setTextActive(false);
+      setMessage("Text step added to Edit Stack.");
+    }
   }
 
   async function loadSystemFonts() {
@@ -997,21 +1416,43 @@ export default function App() {
   }
 
   function applyFrame() {
-    const base = imageCanvas.current;
-    if (!base) return;
-    const out = applyFrameToCanvas(base, framePad, frameRadius, frameColor);
-    pushDocumentState(out, { id: String(Date.now()), kind: "crop", label: `Frame (+${framePad}px)`, crop: { x: 0, y: 0, w: out.width, h: out.height } });
-    setMessage(`Frame applied (${out.width} × ${out.height} px).`);
+    if (!originalCanvasRef.current) return;
+    if (selectedNode?.kind === "frame") {
+      const updated: EditNode = {
+        ...selectedNode,
+        padding: framePad,
+        radius: frameRadius,
+        bgColor: frameColor,
+        label: `Frame (+${framePad}px)`
+      };
+      const nextNodes = updateEditNode(editNodes, updated);
+      if (commitNodeStack(nextNodes, `Update ${updated.label}`, null)) {
+        setMessage(`Updated frame step (+${framePad}px).`);
+      }
+      return;
+    }
+    const node: EditNode = {
+      id: makeNodeId("frame"),
+      kind: "frame",
+      label: `Frame (+${framePad}px)`,
+      enabled: true,
+      padding: framePad,
+      radius: frameRadius,
+      bgColor: frameColor
+    };
+    const nextNodes = appendEditNode(editNodes, node);
+    if (commitNodeStack(nextNodes, `Add ${node.label}`, null)) {
+      setMessage(`Frame step (+${framePad}px) added to Edit Stack.`);
+    }
   }
 
   // Expand / Outpaint workspace (automatic transparent-border preview from committed state)
   const previewOutpaint = useCallback(
     (l: number, r: number, t: number, b: number, ax: 0 | 1 | 2, ay: 0 | 1 | 2) => {
-      const state = docStatesRef.current[docStateIdxRef.current];
-      if (!state) return;
-      const src = state.canvas;
+      const src = evaluatedCanvasRef.current;
+      if (!src) return;
       if (l === 0 && r === 0 && t === 0 && b === 0) {
-        loadWorkingCanvas(src, state.crop);
+        loadWorkingCanvas(src, undefined, undefined, { preserveMaskIfSameSize: false });
         return;
       }
       const targetW = src.width + l + r;
@@ -1028,7 +1469,7 @@ export default function App() {
         l + r > 0 ? (l === 0 ? 0 : r === 0 ? 2 : ax) : 1,
         t + b > 0 ? (t === 0 ? 0 : b === 0 ? 2 : ay) : 1
       );
-      loadWorkingCanvas(canvas, state.crop, mask);
+      loadWorkingCanvas(canvas, undefined, mask, { preserveMaskIfSameSize: false });
       setStatus("ready");
       setMessage(`Outpaint preview: ${targetW.toLocaleString()} × ${targetH.toLocaleString()} px. Click Generate Outpaint to fill.`);
     },
@@ -1036,9 +1477,8 @@ export default function App() {
   );
 
   function applyOutpaintRatio(targetRatio: number, label: string) {
-    const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
-    const src = state.canvas;
+    const src = evaluatedCanvasRef.current;
+    if (!src) return;
     const curRatio = src.width / Math.max(1, src.height);
     let addW = 0;
     let addH = 0;
@@ -1234,6 +1674,10 @@ export default function App() {
       }
 
       if (docIdRef.current !== activeDocId) return;
+      lastResultMetaRef.current = {
+        kind: workspace === "expand" ? "outpaint" : "restore",
+        regions: clusters.length
+      };
       await showComparison(image, outCanvas, `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`);
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
@@ -1264,6 +1708,7 @@ export default function App() {
       outCanvas.width = w;
       outCanvas.height = h;
       outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(outData), w, h), 0, 0);
+      lastResultMetaRef.current = { kind: "enhance", mode: enhanceMode, scale: 1 };
       await showComparison(
         source,
         outCanvas,
@@ -1293,6 +1738,11 @@ export default function App() {
       outCanvas.width = res.width;
       outCanvas.height = res.height;
       outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+      lastResultMetaRef.current = {
+        kind: "enhance",
+        mode: enhanceMode,
+        scale: enhanceMode === "span4x" ? 4 : 2
+      };
       await showComparison(source, outCanvas, "AI upscale complete. Compare or export.");
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
@@ -1307,9 +1757,58 @@ export default function App() {
 
   function useResultAsInput() {
     const res = resultCanvasRef.current;
-    if (!res) return;
-    pushDocumentState(res, { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 });
-    setMessage("Result committed to document history.");
+    if (!res || !originalCanvasRef.current) return;
+    const checkpoint = cloneCanvas(res);
+    const upstreamSignature = computeUpstreamSignature(editNodes, editNodes.length);
+    const meta = lastResultMetaRef.current;
+    let node: EditNode;
+    if (meta?.kind === "outpaint") {
+      node = {
+        id: makeNodeId("outpaint"),
+        kind: "outpaint",
+        label: "AI Outpaint (Pinned)",
+        enabled: true,
+        pinned: true,
+        left: expandLeft,
+        right: expandRight,
+        top: expandTop,
+        bottom: expandBottom,
+        anchorX,
+        anchorY,
+        bgMode: expandBg,
+        solidColor: expandSolid,
+        checkpoint,
+        upstreamSignature
+      };
+    } else if (meta?.kind === "enhance") {
+      const scale = meta.scale ?? 1;
+      node = {
+        id: makeNodeId("enhance"),
+        kind: "enhance",
+        label: scale > 1 ? `AI Upscale ${scale}× (Pinned)` : "Enhance (Pinned)",
+        enabled: true,
+        pinned: true,
+        mode: meta.mode ?? enhanceMode,
+        scale,
+        checkpoint,
+        upstreamSignature
+      };
+    } else {
+      node = {
+        id: makeNodeId("restore"),
+        kind: "restore",
+        label: "AI Restore (Pinned)",
+        enabled: true,
+        pinned: true,
+        regions: meta?.regions ?? 1,
+        checkpoint,
+        upstreamSignature
+      };
+    }
+    const nextNodes = appendEditNode(editNodes, node);
+    if (commitNodeStack(nextNodes, `Add ${node.label}`, null)) {
+      setMessage(`${node.label} pinned to Edit Stack.`);
+    }
   }
 
   function updateSplit(clientX: number, el: HTMLDivElement) {
@@ -1328,7 +1827,10 @@ export default function App() {
     setPan({ x: 0, y: 0 });
   }
 
-  const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+  const exportSource =
+    showResult && resultCanvasRef.current
+      ? resultCanvasRef.current
+      : evaluatedCanvasRef.current ?? imageCanvas.current;
 
   return (
     <main className="app-shell">
@@ -1608,100 +2110,208 @@ export default function App() {
 
             {workspace === "edit" && (
               <>
-                <div className="insp-section">
-                  <div className="insp-title">Resize</div>
-                  <div className="row-inputs">
-                    <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
-                      const w = Number(e.target.value) || 1;
-                      setResizeW(w);
-                      if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
-                    }} />
-                    <span>×</span>
-                    <input type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
-                      const h = Number(e.target.value) || 1;
-                      setResizeH(h);
-                      if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
-                    }} />
-                  </div>
-                  <div className="row-inputs">
-                    <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>
-                    <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
-                      <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
-                    </select>
-                    <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>Apply</button>
-                  </div>
-                </div>
+                <EditStackPanel
+                  nodes={editNodes}
+                  selectedNodeId={selectedNodeId}
+                  staleNodeIds={staleNodeIds}
+                  disabled={!fileName || busy}
+                  onSelect={handleSelectNode}
+                  onToggle={handleToggleNode}
+                  onReorder={handleReorderNode}
+                  onDelete={handleDeleteNode}
+                  onAddTool={handleAddToolFromMenu}
+                  onKeepCachedAi={handleKeepCachedAi}
+                  onRerunAi={handleRerunAi}
+                />
 
-                <div className="insp-section">
-                  <div className="insp-title">Rotate & Flip</div>
-                  <div className="row-inputs">
-                    <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>↻ 90°</button>
-                    <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
-                    <button className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy}>↺ 270°</button>
-                    <button className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy}>Flip H</button>
-                    <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
-                  </div>
-                  <div className="row-inputs">
-                    <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
-                    <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
-                  </div>
-                </div>
-
-                <div className="insp-section">
-                  <div className="card-head">
-                    <div className="insp-title">Color & Tone</div>
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}>Reset</button>
-                      <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
+                <div className={`insp-section ${selectedNode?.kind === "text" ? "insp-section-selected" : ""}`}>
+                  <div
+                    className="card-head collapsible-head"
+                    onClick={() => setOpenEditSections(s => ({ ...s, text: !s.text }))}
+                  >
+                    <div className="insp-title">Text on Image</div>
+                    <div className="row-inputs" onClick={e => e.stopPropagation()}>
+                      {selectedNode?.kind === "text" && <span className="selected-badge">Selected</span>}
+                      {!textActive ? (
+                        <button
+                          className="primary small-btn"
+                          onClick={() => {
+                            setOpenEditSections(s => ({ ...s, text: true }));
+                            setTextActive(true);
+                          }}
+                          disabled={!fileName || busy || showResult}
+                        >
+                          + Type on image
+                        </button>
+                      ) : (
+                        <button
+                          className="subtle small-btn"
+                          onClick={() => {
+                            setTextActive(false);
+                            if (selectedNode?.kind === "text") handleSelectNode(null);
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <div className="row-inputs">
-                    <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
-                    <label className="check-pill"><input type="checkbox" checked={adjMaskOnly} onChange={e => setAdjMaskOnly(e.target.checked)} />Mask only</label>
-                  </div>
-                  <div className="adj-sliders">
-                    <label>Brightness <b>{adj.brightness}</b><input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} /></label>
-                    <label>Contrast <b>{adj.contrast}</b><input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} /></label>
-                    <label>Saturation <b>{adj.saturation}</b><input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} /></label>
-                    <label>Exposure <b>{adj.exposure}</b><input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} /></label>
-                    <label>Temp <b>{adj.temperature}</b><input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} /></label>
-                    <label>Tint <b>{adj.tint}</b><input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} /></label>
-                    <label>Vignette <b>{adj.vignette}%</b><input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} /></label>
-                    <label>Blur <b>{adj.blur}px</b><input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} /></label>
-                    <label>Pixelate <b>{adj.pixelate}px</b><input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} /></label>
-                  </div>
+                  {openEditSections.text && (
+                    <>
+                      <div className="row-inputs">
+                        <select value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
+                          {availableFonts.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
+                        </select>
+                        <button className="subtle small-btn" onClick={loadSystemFonts} title="Load all fonts installed on your computer">System fonts</button>
+                      </div>
+                      <div className="row-inputs">
+                        <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
+                        <label className="color-chip">
+                          <span>Fill</span>
+                          <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
+                          <code>{textColor.toUpperCase()}</code>
+                        </label>
+                        <label className="color-chip">
+                          <span>Outline</span>
+                          <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
+                          <code>{textStroke.toUpperCase()}</code>
+                        </label>
+                      </div>
+                      {textActive && (
+                        <button
+                          className="primary full-btn update-step-btn"
+                          onClick={applyText}
+                          disabled={!fileName || busy || !textInput.trim()}
+                        >
+                          {selectedNode?.kind === "text" ? "Update step" : "✓ Apply text step"}
+                        </button>
+                      )}
+                    </>
+                  )}
                 </div>
 
-                <div className="insp-section">
-                  <div className="card-head">
-                    <div className="insp-title">Text on Image</div>
-                    {!textActive ? (
-                      <button className="primary small-btn" onClick={() => setTextActive(true)} disabled={!fileName || busy || showResult}>+ Type on image</button>
-                    ) : (
+                <div className={`insp-section ${selectedNode?.kind === "adjustments" ? "insp-section-selected" : ""}`}>
+                  <div
+                    className="card-head collapsible-head"
+                    onClick={() => setOpenEditSections(s => ({ ...s, adjustments: !s.adjustments }))}
+                  >
+                    <div className="insp-title">Color & Tone</div>
+                    <div className="row-inputs" onClick={e => e.stopPropagation()}>
+                      {selectedNode?.kind === "adjustments" && <span className="selected-badge">Selected</span>}
+                      <button className="subtle small-btn" onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}>Reset</button>
+                      <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>
+                        {selectedNode?.kind === "adjustments" ? "Update step" : "Apply"}
+                      </button>
+                    </div>
+                  </div>
+                  {openEditSections.adjustments && (
+                    <>
                       <div className="row-inputs">
-                        <button className="subtle small-btn" onClick={() => setTextActive(false)}>Cancel</button>
-                        <button className="primary small-btn" onClick={applyText} disabled={!textInput.trim()}>✓ Done</button>
+                        <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
+                        <label className="check-pill"><input type="checkbox" checked={adjMaskOnly} onChange={e => setAdjMaskOnly(e.target.checked)} />Mask only</label>
                       </div>
+                      <div className="adj-sliders">
+                        <label>Brightness <b>{adj.brightness}</b><input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} /></label>
+                        <label>Contrast <b>{adj.contrast}</b><input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} /></label>
+                        <label>Saturation <b>{adj.saturation}</b><input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} /></label>
+                        <label>Exposure <b>{adj.exposure}</b><input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} /></label>
+                        <label>Temp <b>{adj.temperature}</b><input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} /></label>
+                        <label>Tint <b>{adj.tint}</b><input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} /></label>
+                        <label>Vignette <b>{adj.vignette}%</b><input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} /></label>
+                        <label>Blur <b>{adj.blur}px</b><input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} /></label>
+                        <label>Pixelate <b>{adj.pixelate}px</b><input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} /></label>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div className={`insp-section ${selectedNode?.kind === "frame" ? "insp-section-selected" : ""}`}>
+                  <div
+                    className="card-head collapsible-head"
+                    onClick={() => setOpenEditSections(s => ({ ...s, frame: !s.frame }))}
+                  >
+                    <div className="insp-title">Frame</div>
+                    <div className="row-inputs" onClick={e => e.stopPropagation()}>
+                      {selectedNode?.kind === "frame" && <span className="selected-badge">Selected</span>}
+                      <button className="primary small-btn" onClick={applyFrame} disabled={!fileName || busy}>
+                        {selectedNode?.kind === "frame" ? "Update step" : "Apply"}
+                      </button>
+                    </div>
+                  </div>
+                  {openEditSections.frame && (
+                    <div className="row-inputs">
+                      <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
+                      <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
+                      <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} title="Frame color" />
+                    </div>
+                  )}
+                </div>
+
+                <div className={`insp-section ${selectedNode?.kind === "resize" ? "insp-section-selected" : ""}`}>
+                  <div
+                    className="card-head collapsible-head"
+                    onClick={() => setOpenEditSections(s => ({ ...s, resize: !s.resize }))}
+                  >
+                    <div className="insp-title">Resize</div>
+                    <div className="row-inputs" onClick={e => e.stopPropagation()}>
+                      {selectedNode?.kind === "resize" && <span className="selected-badge">Selected</span>}
+                      <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>
+                        {selectedNode?.kind === "resize" ? "Update step" : "Apply"}
+                      </button>
+                    </div>
+                  </div>
+                  {openEditSections.resize && (
+                    <>
+                      <div className="row-inputs">
+                        <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
+                          const w = Number(e.target.value) || 1;
+                          setResizeW(w);
+                          if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
+                        }} />
+                        <span>×</span>
+                        <input type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
+                          const h = Number(e.target.value) || 1;
+                          setResizeH(h);
+                          if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
+                        }} />
+                      </div>
+                      <div className="row-inputs">
+                        <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>
+                        <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
+                          <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
+                        </select>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div className={`insp-section ${selectedNode?.kind === "rotate" || selectedNode?.kind === "flip" ? "insp-section-selected" : ""}`}>
+                  <div
+                    className="card-head collapsible-head"
+                    onClick={() => setOpenEditSections(s => ({ ...s, rotate: !s.rotate }))}
+                  >
+                    <div className="insp-title">Rotate & Flip</div>
+                    {(selectedNode?.kind === "rotate" || selectedNode?.kind === "flip") && (
+                      <span className="selected-badge">Selected</span>
                     )}
                   </div>
-                  <div className="row-inputs">
-                    <select value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
-                      {availableFonts.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
-                    </select>
-                    <button className="subtle small-btn" onClick={loadSystemFonts} title="Load all fonts installed on your computer">System fonts</button>
-                  </div>
-                  <div className="row-inputs">
-                    <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
-                    <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
-                    <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
-                  </div>
-                  <div className="insp-title" style={{ marginTop: 6 }}>Frame</div>
-                  <div className="row-inputs">
-                    <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
-                    <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
-                    <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
-                    <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
-                  </div>
+                  {openEditSections.rotate && (
+                    <>
+                      <div className="row-inputs">
+                        <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>↻ 90°</button>
+                        <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
+                        <button className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy}>↺ 270°</button>
+                        <button className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy}>Flip H</button>
+                        <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
+                      </div>
+                      <div className="row-inputs">
+                        <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
+                        <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>
+                          {selectedNode?.kind === "rotate" ? "Update °" : "Straighten°"}
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               </>
             )}

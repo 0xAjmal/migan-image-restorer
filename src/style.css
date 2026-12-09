@@ -85,3 +85,41 @@ footer{margin-top:20px;border-top:1px solid #252c38;padding-top:16px;color:#6572
 .oncanvas-text-wrap{position:absolute;transform:translate(-50%,-50%);z-index:20;display:flex;flex-direction:column;align-items:center;border:1px dashed #70dfb9;border-radius:6px;padding:4px 8px;background:#0b0f1555;cursor:move}
 .text-drag-bar{font:9px 'DM Mono';color:#70dfb9;letter-spacing:.5px;margin-bottom:2px;user-select:none}
 .oncanvas-textarea{background:transparent;border:0;outline:none;text-align:center;resize:none;min-width:140px;font-weight:700;line-height:1.15;overflow:hidden}
+
+.edit-stack-card{position:relative;gap:8px}
+.edit-stack-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.edit-stack-title-wrap{display:flex;align-items:center;gap:7px}
+.stack-count-badge{font:10px 'DM Mono';padding:2px 6px;border-radius:5px;background:#161d29;border:1px solid #263244;color:#8fa0b5}
+.stack-add-wrap{position:relative}
+.stack-add-btn{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px;border-radius:6px;background:#161d29;border:1px solid #29364a;color:#dce6f1;font-size:11px;font-weight:600}
+.stack-add-btn:hover:not(:disabled){background:#1f2939;border-color:#3b4d66}
+.stack-add-menu{position:absolute;right:0;top:28px;z-index:30;min-width:144px;background:#121923;border:1px solid #2c3a4e;border-radius:8px;padding:4px;box-shadow:0 12px 32px #000a;display:flex;flex-direction:column;gap:2px}
+.stack-add-menu-item{text-align:left;background:transparent;color:#d2dce8;padding:6px 8px;border-radius:6px;font-size:11px;font-weight:500}
+.stack-add-menu-item:hover{background:#1b2636;color:#70dfb9}
+.stack-empty{font-size:11px;color:#7e8da0;line-height:1.4;padding:4px 2px}
+.stack-list{display:flex;flex-direction:column;gap:5px;max-height:185px;overflow-y:auto}
+.stack-row{height:32px;padding:0 8px;border-radius:7px;background:#151d28;border:1px solid #253142;display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:pointer;transition:.14s}
+.stack-row:hover{border-color:#374860;background:#192331}
+.stack-row.selected{background:#132929;border-color:#38b2ac;color:#a7f3d0}
+.stack-row.hidden-step{opacity:.54}
+.stack-row.hidden-step .stack-row-label{text-decoration:line-through;color:#8a99ad}
+.stack-row.stale-step{border-color:#d97706}
+.stack-row-label{font-size:11px;font-weight:600;color:#dce6f1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.stack-row.selected .stack-row-label{color:#a7f3d0}
+.stack-row-actions{display:flex;align-items:center;gap:3px;flex-shrink:0}
+.stack-pin-icon{display:inline-flex;align-items:center;color:#70dfb9;margin-right:2px}
+.stack-icon-btn{width:22px;height:22px;padding:0;border-radius:5px;background:transparent;color:#93a4b8;display:inline-flex;align-items:center;justify-content:center}
+.stack-icon-btn:hover:not(:disabled){background:#243144;color:#e9edf5}
+.stack-row.selected .stack-icon-btn{color:#70dfb9}
+.stack-row.selected .stack-icon-btn:hover:not(:disabled){background:#1b3b3b;color:#ffffff}
+.stack-icon-btn.danger:hover:not(:disabled){color:#fb7185;background:#3a1d26}
+.stack-stale-banner{margin-top:4px;padding:8px;border-radius:7px;background:#2a1f10;border:1px solid #b45309;display:flex;flex-direction:column;gap:6px}
+.stack-stale-text{font-size:10px;line-height:1.4;color:#fde68a}
+.collapsible-head{cursor:pointer}
+.insp-section-selected{border-color:#2f857f}
+.selected-badge{font:10px 'DM Mono';color:#70dfb9}
+.color-chip{display:inline-flex;align-items:center;gap:5px;background:#151d28;border:1px solid #2c3847;border-radius:6px;padding:3px 6px;font-size:10px;color:#9aa8b8}
+.color-chip input[type=color]{width:18px;height:18px;padding:0;border-radius:4px}
+.color-chip code{font:9px 'DM Mono';color:#cbd5e1}
+.update-step-btn{padding:8px 12px;font-size:11px;background:#234e4d;color:#8ef5e4;border:1px solid #347371}
+.update-step-btn:hover:not(:disabled){background:#2b5e5d;color:#ffffff}
