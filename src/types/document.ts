@@ -17,28 +17,3 @@ export type EditOperation =
   | { id: string; kind: "crop"; label: string; crop: Rect }
   | { id: string; kind: "restore"; label: string; regions: number }
   | { id: string; kind: "enhance"; label: string; scale: number };
-
-export interface ImageDocument {
-  id: string;
-  original: {
-    fileName: string;
-    blob: Blob;
-    width: number;
-    height: number;
-    format: string;
-  };
-  working: {
-    width: number;
-    height: number;
-    crop?: Rect;
-  };
-  operations: EditOperation[];
-  mask: {
-    commands: MaskCommand[];
-  };
-  result?: {
-    blob: Blob;
-    width: number;
-    height: number;
-  };
-}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExportModal } from "./components/ExportModal";
-import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
+import type { EditOperation, MaskCommand, Point } from "./types/document";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
 import {
   applyCanvasAdjustments,
@@ -197,7 +197,6 @@ export default function App() {
   const docIdRef = useRef<number>(0);
   const previewUrlsRef = useRef<{ before: string; after: string }>({ before: "", after: "" });
 
-  const docRef = useRef<ImageDocument | null>(null);
   const docStatesRef = useRef<{ canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation }[]>([]);
   const docStateIdxRef = useRef<number>(-1);
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
@@ -399,7 +398,6 @@ export default function App() {
       }
       commandsRef.current = next;
       commandIdxRef.current = next.length;
-      if (docRef.current) docRef.current.mask.commands = next;
       syncHistoryFlags();
     },
     [syncHistoryFlags]
@@ -452,9 +450,6 @@ export default function App() {
       setResizeW(source.width);
       setResizeH(source.height);
       setDimensions(`${source.width.toLocaleString()} × ${source.height.toLocaleString()}`);
-      if (docRef.current) {
-        docRef.current.working = { width: source.width, height: source.height, crop };
-      }
       syncHistoryFlags();
     },
     [paintOverlay, recomputeBoundsFromMask, syncHistoryFlags]
@@ -472,9 +467,6 @@ export default function App() {
       if (next.length > 15) next.shift();
       docStatesRef.current = next;
       docStateIdxRef.current = next.length - 1;
-      if (docRef.current && op) {
-        docRef.current.operations = next.map(s => s.op).filter((x): x is EditOperation => Boolean(x));
-      }
       loadWorkingCanvas(snap, crop, customMask);
     },
     [loadWorkingCanvas]
@@ -615,20 +607,6 @@ export default function App() {
       docCanvas.width = img.naturalWidth;
       docCanvas.height = img.naturalHeight;
       docCanvas.getContext("2d")!.drawImage(img, 0, 0);
-
-      docRef.current = {
-        id: String(docIdRef.current),
-        original: {
-          fileName: file.name,
-          blob: file,
-          width: img.naturalWidth,
-          height: img.naturalHeight,
-          format: file.type
-        },
-        working: { width: img.naturalWidth, height: img.naturalHeight },
-        operations: [],
-        mask: { commands: [] }
-      };
 
       const sizeStr = file.size >= 1048576 ? `${(file.size / 1048576).toFixed(2)} MB` : `${Math.round(file.size / 1024)} KB`;
       setImgInfo(`${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`);
