@@ -19,6 +19,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,13 +28,23 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
-      - name: Fetch and verify pinned ONNX models for same-origin hosting
+      - name: Cache pinned ONNX models
+        id: onnx-models-cache
         if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: public/models
+          key: onnx-models-6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b-7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a-bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce
+      - name: Fetch pinned ONNX models for same-origin hosting
+        if: github.event_name != 'pull_request' && steps.onnx-models-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p public/models
-          curl -fSL -o public/models/migan_pipeline_v2.onnx "https://huggingface.co/edgetools/migan/resolve/9d6739f43236827151267aa44b71b930de5edf19/migan_pipeline_v2.onnx"
-          curl -fSL -o public/models/2x-spanx2-ch48.onnx "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/2x-spanx2-ch48.onnx"
-          curl -fSL -o public/models/4x-ClearRealityV1-fp32-opset17.onnx "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx"
+          curl -fSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 -o public/models/migan_pipeline_v2.onnx "https://huggingface.co/edgetools/migan/resolve/9d6739f43236827151267aa44b71b930de5edf19/migan_pipeline_v2.onnx"
+          curl -fSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 -o public/models/2x-spanx2-ch48.onnx "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/2x-spanx2-ch48.onnx"
+          curl -fSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 -o public/models/4x-ClearRealityV1-fp32-opset17.onnx "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx"
+      - name: Verify pinned ONNX model checksums
+        if: github.event_name != 'pull_request'
+        run: |
           echo "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b  public/models/migan_pipeline_v2.onnx" | sha256sum -c -
           echo "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a  public/models/2x-spanx2-ch48.onnx" | sha256sum -c -
           echo "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce  public/models/4x-ClearRealityV1-fp32-opset17.onnx" | sha256sum -c -
@@ -49,6 +60,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: build
     steps:
       - id: deployment
