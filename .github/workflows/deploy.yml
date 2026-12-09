@@ -29,14 +29,7 @@ jobs:
       - run: npm test
       - name: Fetch and verify pinned ONNX models for same-origin hosting
         if: github.event_name != 'pull_request'
-        run: |
-          mkdir -p public/models
-          curl -fSL -o public/models/migan_pipeline_v2.onnx "https://huggingface.co/edgetools/migan/resolve/9d6739f43236827151267aa44b71b930de5edf19/migan_pipeline_v2.onnx"
-          curl -fSL -o public/models/2x-spanx2-ch48.onnx "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/2x-spanx2-ch48.onnx"
-          curl -fSL -o public/models/4x-ClearRealityV1-fp32-opset17.onnx "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx"
-          echo "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b  public/models/migan_pipeline_v2.onnx" | sha256sum -c -
-          echo "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a  public/models/2x-spanx2-ch48.onnx" | sha256sum -c -
-          echo "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce  public/models/4x-ClearRealityV1-fp32-opset17.onnx" | sha256sum -c -
+        run: npm run fetch-models
       - run: npm run build
       - uses: actions/upload-pages-artifact@v3
         if: github.event_name != 'pull_request'
