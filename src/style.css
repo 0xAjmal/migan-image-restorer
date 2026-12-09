@@ -67,10 +67,22 @@ footer{margin-top:20px;border-top:1px solid #252c38;padding-top:16px;color:#6572
 .studio-body{display:grid;grid-template-columns:1fr 300px;gap:0;border-bottom:1px solid #222d39}
 .studio-main{min-width:0;padding:14px}
 .studio-main .canvas-frame{margin:0}
-.inspector{border-left:1px solid #222d39;background:#0e141c;padding:14px;display:flex;flex-direction:column;gap:12px;max-height:640px;overflow-y:auto}
-.insp-section{border:1px solid #202a36;border-radius:10px;padding:11px;background:#121923;display:flex;flex-direction:column;gap:9px}
+.inspector{border-left:1px solid #222d39;background:#0e141c;padding:12px;display:flex;flex-direction:column;gap:10px;max-height:700px;overflow-y:auto}
+.insp-section{border:1px solid #202a36;border-radius:10px;padding:10px;background:#121923;display:flex;flex-direction:column;gap:7px}
 .insp-title{font:700 11px Manrope;color:#dce6f1;letter-spacing:.3px}
 .tool-pills{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.tool-btn.span-all{grid-column:1/-1}
+.seg-toggle{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:3px;border:1px solid #202a36;border-radius:8px;background:#0e141c}
+.seg-toggle button{padding:6px 8px;border-radius:6px;background:transparent;color:#8fa0b5;font-size:11px;font-weight:600;border:1px solid transparent}
+.seg-toggle button:hover:not(:disabled){color:#dce6f1}
+.seg-toggle button.active{background:#70dfb922;color:#70dfb9;border-color:#70dfb955}
+.check-inline{display:inline-flex;align-items:center;gap:8px;font-size:11px;color:#dce6f1;cursor:pointer;user-select:none}
+.check-inline input{width:14px;height:14px;accent-color:#70dfb9;cursor:pointer}
+.mask-action-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.mask-action-grid button{padding:7px 4px;font-size:11px}
+.morph-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.morph-grid button{padding:7px 8px;font-size:11px}
+.insp-subtitle{font-size:11px;font-weight:500;color:#8fa0b5}
 .slider-field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:#9aa8b8}.slider-field span{display:flex;justify-content:space-between}.slider-field b{color:#70dfb9;font:11px 'DM Mono'}.slider-field input{width:100%;accent-color:#70dfb9}
 .insp-sub{display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:1px solid #1e2835}
 .link-btn{background:transparent;color:#70dfb9;padding:2px 0;font-size:11px;font-weight:500;text-align:left;border-radius:0}

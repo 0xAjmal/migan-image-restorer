@@ -5,10 +5,15 @@ export interface Point {
   y: number;
 }
 
+export type SelectionMode = "add" | "subtract";
+export type MorphOp = "grow" | "shrink" | "smooth" | "fillHoles";
+
 export type MaskCommand =
   | { kind: "stroke"; eraser: boolean; brush: number; hardness: number; opacity: number; points: Point[] }
   | { kind: "box"; rect: Rect }
   | { kind: "lasso"; points: Point[] }
+  | { kind: "patch"; rect: Rect; data: Uint8Array; mode: SelectionMode }
+  | { kind: "morph"; op: MorphOp; radius: number }
   | { kind: "invert" }
   | { kind: "selectAll" }
   | { kind: "clear" };
