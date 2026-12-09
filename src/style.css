@@ -57,9 +57,10 @@ button{border:0;border-radius:8px;padding:9px 14px;cursor:pointer;font-size:12px
 .status-line{margin:0 18px 18px;border:1px solid #273642;border-radius:8px;padding:11px 13px;color:#9eacbb;font-size:11px;line-height:1.5;background:#151e28}.status-dot{display:inline-block;width:7px;height:7px;background:#69d8ae;border-radius:50%;margin-right:8px;box-shadow:0 0 10px #69d8ae66}.status-line.error{border-color:#713c43;color:#ff9ba2}.status-line.error .status-dot{background:#ff6874;box-shadow:none}
 .progress-track{height:5px;border-radius:99px;background:#1e2936;margin-top:8px;overflow:hidden}.progress-fill{height:100%;background:#70dfb9;transition:width .15s}
 footer{margin-top:20px;border-top:1px solid #252c38;padding-top:16px;color:#657285;font-size:10px;text-align:center}
-.modal-backdrop{position:fixed;inset:0;background:#05070bcc;display:grid;place-items:center;z-index:50;padding:16px}
-.modal-card{width:min(580px,100%);background:#111720;border:1px solid #2c3847;border-radius:14px;padding:18px;box-shadow:0 24px 80px #000a}
-.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.modal-head strong{font:700 15px Manrope}
+dialog.modal-dialog{padding:0;border:0;background:transparent;color:inherit;width:min(580px,calc(100vw - 32px));max-width:none;max-height:calc(100vh - 32px);overflow:visible}
+dialog.modal-dialog::backdrop{background:#05070bcc}
+.modal-card{width:100%;max-height:calc(100vh - 32px);overflow-y:auto;background:#111720;border:1px solid #2c3847;border-radius:14px;padding:18px;box-shadow:0 24px 80px #000a}
+.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.modal-head h2,.modal-head strong{margin:0;font:700 15px Manrope}
 .modal-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:#9aa8b8}.field.full{grid-column:1/-1}.field input,.field select{background:#1b2531;border:1px solid #344152;color:#dce5ef;border-radius:7px;padding:8px;font:12px 'DM Mono'}
 .modal-foot{margin-top:16px;padding-top:14px;border-top:1px solid #252e3b;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}.est-meta{display:flex;flex-direction:column;gap:3px;font-size:11px;color:#9aa8b8}.est-meta b{color:#70dfb9}.est-meta small{font-size:10px;color:#718095}
 @media(max-width:760px){.app-shell{padding:0 12px 24px}.controls{align-items:stretch;flex-direction:column}.canvas-stage{height:380px}.modal-grid{grid-template-columns:1fr}}

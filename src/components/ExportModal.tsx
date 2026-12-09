@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { resizeCanvas, type ResizeMode } from "../utils/imageOps";
+import { ModalDialog } from "./ModalDialog";
 
 export type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
 
@@ -171,14 +172,13 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   }
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={e => e.stopPropagation()}>
-        <div className="modal-head">
-          <strong>Export Image</strong>
-          <button className="subtle small-btn" onClick={onClose}>✕</button>
-        </div>
-
-        <div className="modal-grid">
+    <ModalDialog
+      title="Export Image"
+      closeLabel="Close export dialog"
+      onClose={onClose}
+      disableClose={exporting}
+    >
+      <div className="modal-grid">
           <label className="field">Preset
             <select onChange={e => applyPreset(Number(e.target.value))}>
               {PRESETS.map((p, i) => <option key={p.label} value={i}>{p.label}</option>)}
@@ -258,7 +258,6 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
             {exporting ? "Exporting…" : "↓ Download file"}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalDialog>
   );
 }
