@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExportModal } from "./components/ExportModal";
 import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
-import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
+import { compositeMaskedRegion } from "./utils/compositing";
 import {
   applyCanvasAdjustments,
   applyFrameToCanvas,
@@ -1251,24 +1251,56 @@ export default function App() {
     if (!source || !fileName || busy) return;
 
     if (enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") {
+      const activeDocId = docIdRef.current;
+      const mode = enhanceMode;
+      setBusy(true);
+      setStatus("running");
+      setProgress(null);
+      setMessage(mode === "sharpen" ? "Applying sharpen filter…" : "Applying sharpen + grain filter…");
+
       const w = source.width;
       const h = source.height;
       const src = source.getContext("2d")!.getImageData(0, 0, w, h);
-      let maskData: Uint8ClampedArray | undefined;
+      const transfer: Transferable[] = [src.data.buffer];
+      let maskBuf: ArrayBuffer | undefined;
       if (enhanceMaskOnly && maskCanvas.current && maskCanvas.current.width === w && maskCanvas.current.height === h) {
-        maskData = maskCanvas.current.getContext("2d")!.getImageData(0, 0, w, h).data;
+        maskBuf = maskCanvas.current.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
+        transfer.push(maskBuf);
       }
-      const grain = enhanceMode === "sharpen_grain" ? grainAmount : 0;
-      const outData = applySharpenAndGrain(src.data, w, h, detailAmount, grain, maskData);
-      const outCanvas = document.createElement("canvas");
-      outCanvas.width = w;
-      outCanvas.height = h;
-      outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(outData), w, h), 0, 0);
-      await showComparison(
-        source,
-        outCanvas,
-        `${enhanceMode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`
-      );
+      const grain = mode === "sharpen_grain" ? grainAmount : 0;
+
+      try {
+        const res = await runWorkerTask(
+          {
+            type: "sharpen",
+            width: w,
+            height: h,
+            detailPct: detailAmount,
+            grainPct: grain,
+            imageRgba: src.data.buffer,
+            maskRgba: maskBuf
+          },
+          transfer
+        );
+        if (docIdRef.current !== activeDocId) return;
+        const outCanvas = document.createElement("canvas");
+        outCanvas.width = res.width;
+        outCanvas.height = res.height;
+        outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+        await showComparison(
+          source,
+          outCanvas,
+          `${mode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`
+        );
+      } catch (err) {
+        if (docIdRef.current !== activeDocId) return;
+        const detail = err instanceof Error ? err.message : String(err);
+        setStatus("error");
+        setProgress(null);
+        setMessage(`Enhancement failed: ${detail}`);
+      } finally {
+        setBusy(false);
+      }
       return;
     }
 

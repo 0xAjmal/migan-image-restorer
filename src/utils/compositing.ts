@@ -42,25 +42,279 @@ export function applySharpenAndGrain(
   grainPct: number,
   maskRgba?: Uint8ClampedArray
 ): Uint8ClampedArray {
+  if (detailPct === 0 && grainPct === 0) {
+    return new Uint8ClampedArray(srcRgba);
+  }
+
   const out = new Uint8ClampedArray(srcRgba.length);
   const amount = (detailPct / 100) * 1.6;
   const grainAmp = (grainPct / 100) * 28;
+  const hasGrain = grainAmp > 0;
+  const rowStride = w * 4;
 
   let seed = 1337;
-  const nextRand = () => {
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    return seed / 4294967296 - 0.5;
+
+  const processBorderPixelUnmasked = (x: number, y: number, currentSeed: number): number => {
+    const ym = y > 0 ? y - 1 : 0;
+    const yp = y < h - 1 ? y + 1 : h - 1;
+    const xm = x > 0 ? x - 1 : 0;
+    const xp = x < w - 1 ? x + 1 : w - 1;
+
+    const rTop = ym * rowStride;
+    const rMid = y * rowStride;
+    const rBot = yp * rowStride;
+    const cL = xm * 4;
+    const cM = x * 4;
+    const cR = xp * 4;
+
+    const tl = rTop + cL;
+    const t = rTop + cM;
+    const tr = rTop + cR;
+    const l = rMid + cL;
+    const idx = rMid + cM;
+    const r = rMid + cR;
+    const bl = rBot + cL;
+    const b = rBot + cM;
+    const br = rBot + cR;
+
+    const c0 = srcRgba[idx];
+    const c1 = srcRgba[idx + 1];
+    const c2 = srcRgba[idx + 2];
+
+    let grain = 0;
+    if (hasGrain) {
+      currentSeed = (currentSeed * 1664525 + 1013904223) >>> 0;
+      const lum = (0.299 * c0 + 0.587 * c1 + 0.114 * c2) / 255;
+      const midWeight = 4 * lum * (1 - lum);
+      grain = (currentSeed / 4294967296 - 0.5) * grainAmp * (0.35 + 0.65 * midWeight);
+    }
+
+    const blur0 =
+      (srcRgba[tl] + srcRgba[tr] + srcRgba[bl] + srcRgba[br] +
+       ((srcRgba[t] + srcRgba[l] + srcRgba[r] + srcRgba[b]) << 1) +
+       (c0 << 2)) * 0.0625;
+    const blur1 =
+      (srcRgba[tl + 1] + srcRgba[tr + 1] + srcRgba[bl + 1] + srcRgba[br + 1] +
+       ((srcRgba[t + 1] + srcRgba[l + 1] + srcRgba[r + 1] + srcRgba[b + 1]) << 1) +
+       (c1 << 2)) * 0.0625;
+    const blur2 =
+      (srcRgba[tl + 2] + srcRgba[tr + 2] + srcRgba[bl + 2] + srcRgba[br + 2] +
+       ((srcRgba[t + 2] + srcRgba[l + 2] + srcRgba[r + 2] + srcRgba[b + 2]) << 1) +
+       (c2 << 2)) * 0.0625;
+
+    out[idx] = Math.round(c0 + (c0 - blur0) * amount + grain);
+    out[idx + 1] = Math.round(c1 + (c1 - blur1) * amount + grain);
+    out[idx + 2] = Math.round(c2 + (c2 - blur2) * amount + grain);
+    out[idx + 3] = srcRgba[idx + 3];
+    return currentSeed;
   };
 
-  for (let y = 0; y < h; y++) {
-    const ym = Math.max(0, y - 1);
-    const yp = Math.min(h - 1, y + 1);
-    for (let x = 0; x < w; x++) {
-      const xm = Math.max(0, x - 1);
-      const xp = Math.min(w - 1, x + 1);
-      const idx = (y * w + x) * 4;
-      const maskAlpha = maskRgba ? 1 - maskRgba[idx] / 255 : 1;
+  const processBorderPixelMasked = (x: number, y: number, mask: Uint8ClampedArray, currentSeed: number): number => {
+    const rMid = y * rowStride;
+    const cM = x * 4;
+    const idx = rMid + cM;
+    const maskAlpha = 1 - mask[idx] / 255;
 
+    if (maskAlpha <= 0) {
+      out[idx] = srcRgba[idx];
+      out[idx + 1] = srcRgba[idx + 1];
+      out[idx + 2] = srcRgba[idx + 2];
+      out[idx + 3] = srcRgba[idx + 3];
+      return currentSeed;
+    }
+
+    const ym = y > 0 ? y - 1 : 0;
+    const yp = y < h - 1 ? y + 1 : h - 1;
+    const xm = x > 0 ? x - 1 : 0;
+    const xp = x < w - 1 ? x + 1 : w - 1;
+
+    const rTop = ym * rowStride;
+    const rBot = yp * rowStride;
+    const cL = xm * 4;
+    const cR = xp * 4;
+
+    const tl = rTop + cL;
+    const t = rTop + cM;
+    const tr = rTop + cR;
+    const l = rMid + cL;
+    const r = rMid + cR;
+    const bl = rBot + cL;
+    const b = rBot + cM;
+    const br = rBot + cR;
+
+    const c0 = srcRgba[idx];
+    const c1 = srcRgba[idx + 1];
+    const c2 = srcRgba[idx + 2];
+
+    let grain = 0;
+    if (hasGrain) {
+      currentSeed = (currentSeed * 1664525 + 1013904223) >>> 0;
+      const lum = (0.299 * c0 + 0.587 * c1 + 0.114 * c2) / 255;
+      const midWeight = 4 * lum * (1 - lum);
+      grain = (currentSeed / 4294967296 - 0.5) * grainAmp * (0.35 + 0.65 * midWeight);
+    }
+
+    const blur0 =
+      (srcRgba[tl] + srcRgba[tr] + srcRgba[bl] + srcRgba[br] +
+       ((srcRgba[t] + srcRgba[l] + srcRgba[r] + srcRgba[b]) << 1) +
+       (c0 << 2)) * 0.0625;
+    const blur1 =
+      (srcRgba[tl + 1] + srcRgba[tr + 1] + srcRgba[bl + 1] + srcRgba[br + 1] +
+       ((srcRgba[t + 1] + srcRgba[l + 1] + srcRgba[r + 1] + srcRgba[b + 1]) << 1) +
+       (c1 << 2)) * 0.0625;
+    const blur2 =
+      (srcRgba[tl + 2] + srcRgba[tr + 2] + srcRgba[bl + 2] + srcRgba[br + 2] +
+       ((srcRgba[t + 2] + srcRgba[l + 2] + srcRgba[r + 2] + srcRgba[b + 2]) << 1) +
+       (c2 << 2)) * 0.0625;
+
+    if (maskAlpha >= 1) {
+      out[idx] = Math.round(c0 + (c0 - blur0) * amount + grain);
+      out[idx + 1] = Math.round(c1 + (c1 - blur1) * amount + grain);
+      out[idx + 2] = Math.round(c2 + (c2 - blur2) * amount + grain);
+    } else {
+      const invAlpha = 1 - maskAlpha;
+      const r0 = Math.round(c0 + (c0 - blur0) * amount + grain);
+      const e0 = r0 < 0 ? 0 : r0 > 255 ? 255 : r0;
+      const r1 = Math.round(c1 + (c1 - blur1) * amount + grain);
+      const e1 = r1 < 0 ? 0 : r1 > 255 ? 255 : r1;
+      const r2 = Math.round(c2 + (c2 - blur2) * amount + grain);
+      const e2 = r2 < 0 ? 0 : r2 > 255 ? 255 : r2;
+      out[idx] = Math.round(c0 * invAlpha + e0 * maskAlpha);
+      out[idx + 1] = Math.round(c1 * invAlpha + e1 * maskAlpha);
+      out[idx + 2] = Math.round(c2 * invAlpha + e2 * maskAlpha);
+    }
+    out[idx + 3] = srcRgba[idx + 3];
+    return currentSeed;
+  };
+
+  if (!maskRgba) {
+    if (w <= 2 || h <= 2) {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          seed = processBorderPixelUnmasked(x, y, seed);
+        }
+      }
+      return out;
+    }
+
+    // Top border row
+    for (let x = 0; x < w; x++) {
+      seed = processBorderPixelUnmasked(x, 0, seed);
+    }
+
+    // Middle rows: left border, fast interior, right border (preserves raster PRNG order)
+    if (!hasGrain) {
+      for (let y = 1; y < h - 1; y++) {
+        seed = processBorderPixelUnmasked(0, y, seed);
+        const rowOffset = y * rowStride;
+        const rowEnd = rowOffset + rowStride - 4;
+        for (let idx = rowOffset + 4; idx < rowEnd; idx += 4) {
+          const t = idx - rowStride;
+          const b = idx + rowStride;
+          const tl = t - 4;
+          const tr = t + 4;
+          const l = idx - 4;
+          const r = idx + 4;
+          const bl = b - 4;
+          const br = b + 4;
+
+          const c0 = srcRgba[idx];
+          const c1 = srcRgba[idx + 1];
+          const c2 = srcRgba[idx + 2];
+
+          const blur0 =
+            (srcRgba[tl] + srcRgba[tr] + srcRgba[bl] + srcRgba[br] +
+             ((srcRgba[t] + srcRgba[l] + srcRgba[r] + srcRgba[b]) << 1) +
+             (c0 << 2)) * 0.0625;
+          const blur1 =
+            (srcRgba[tl + 1] + srcRgba[tr + 1] + srcRgba[bl + 1] + srcRgba[br + 1] +
+             ((srcRgba[t + 1] + srcRgba[l + 1] + srcRgba[r + 1] + srcRgba[b + 1]) << 1) +
+             (c1 << 2)) * 0.0625;
+          const blur2 =
+            (srcRgba[tl + 2] + srcRgba[tr + 2] + srcRgba[bl + 2] + srcRgba[br + 2] +
+             ((srcRgba[t + 2] + srcRgba[l + 2] + srcRgba[r + 2] + srcRgba[b + 2]) << 1) +
+             (c2 << 2)) * 0.0625;
+
+          out[idx] = Math.round(c0 + (c0 - blur0) * amount);
+          out[idx + 1] = Math.round(c1 + (c1 - blur1) * amount);
+          out[idx + 2] = Math.round(c2 + (c2 - blur2) * amount);
+          out[idx + 3] = srcRgba[idx + 3];
+        }
+        seed = processBorderPixelUnmasked(w - 1, y, seed);
+      }
+    } else {
+      for (let y = 1; y < h - 1; y++) {
+        seed = processBorderPixelUnmasked(0, y, seed);
+        const rowOffset = y * rowStride;
+        const rowEnd = rowOffset + rowStride - 4;
+        for (let idx = rowOffset + 4; idx < rowEnd; idx += 4) {
+          const t = idx - rowStride;
+          const b = idx + rowStride;
+          const tl = t - 4;
+          const tr = t + 4;
+          const l = idx - 4;
+          const r = idx + 4;
+          const bl = b - 4;
+          const br = b + 4;
+
+          const c0 = srcRgba[idx];
+          const c1 = srcRgba[idx + 1];
+          const c2 = srcRgba[idx + 2];
+
+          seed = (seed * 1664525 + 1013904223) >>> 0;
+          const lum = (0.299 * c0 + 0.587 * c1 + 0.114 * c2) / 255;
+          const midWeight = 4 * lum * (1 - lum);
+          const grain = (seed / 4294967296 - 0.5) * grainAmp * (0.35 + 0.65 * midWeight);
+
+          const blur0 =
+            (srcRgba[tl] + srcRgba[tr] + srcRgba[bl] + srcRgba[br] +
+             ((srcRgba[t] + srcRgba[l] + srcRgba[r] + srcRgba[b]) << 1) +
+             (c0 << 2)) * 0.0625;
+          const blur1 =
+            (srcRgba[tl + 1] + srcRgba[tr + 1] + srcRgba[bl + 1] + srcRgba[br + 1] +
+             ((srcRgba[t + 1] + srcRgba[l + 1] + srcRgba[r + 1] + srcRgba[b + 1]) << 1) +
+             (c1 << 2)) * 0.0625;
+          const blur2 =
+            (srcRgba[tl + 2] + srcRgba[tr + 2] + srcRgba[bl + 2] + srcRgba[br + 2] +
+             ((srcRgba[t + 2] + srcRgba[l + 2] + srcRgba[r + 2] + srcRgba[b + 2]) << 1) +
+             (c2 << 2)) * 0.0625;
+
+          out[idx] = Math.round(c0 + (c0 - blur0) * amount + grain);
+          out[idx + 1] = Math.round(c1 + (c1 - blur1) * amount + grain);
+          out[idx + 2] = Math.round(c2 + (c2 - blur2) * amount + grain);
+          out[idx + 3] = srcRgba[idx + 3];
+        }
+        seed = processBorderPixelUnmasked(w - 1, y, seed);
+      }
+    }
+
+    // Bottom border row
+    for (let x = 0; x < w; x++) {
+      seed = processBorderPixelUnmasked(x, h - 1, seed);
+    }
+    return out;
+  }
+
+  // Masked path
+  if (w <= 2 || h <= 2) {
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        seed = processBorderPixelMasked(x, y, maskRgba, seed);
+      }
+    }
+    return out;
+  }
+
+  for (let x = 0; x < w; x++) {
+    seed = processBorderPixelMasked(x, 0, maskRgba, seed);
+  }
+
+  for (let y = 1; y < h - 1; y++) {
+    seed = processBorderPixelMasked(0, y, maskRgba, seed);
+    const rowOffset = y * rowStride;
+    const rowEnd = rowOffset + rowStride - 4;
+    for (let idx = rowOffset + 4; idx < rowEnd; idx += 4) {
+      const maskAlpha = 1 - maskRgba[idx] / 255;
       if (maskAlpha <= 0) {
         out[idx] = srcRgba[idx];
         out[idx + 1] = srcRgba[idx + 1];
@@ -69,21 +323,63 @@ export function applySharpenAndGrain(
         continue;
       }
 
-      const lum = (0.299 * srcRgba[idx] + 0.587 * srcRgba[idx + 1] + 0.114 * srcRgba[idx + 2]) / 255;
-      const midWeight = 4 * lum * (1 - lum);
-      const grain = nextRand() * grainAmp * (0.35 + 0.65 * midWeight);
+      const t = idx - rowStride;
+      const b = idx + rowStride;
+      const tl = t - 4;
+      const tr = t + 4;
+      const l = idx - 4;
+      const r = idx + 4;
+      const bl = b - 4;
+      const br = b + 4;
 
-      for (let c = 0; c < 3; c++) {
-        const center = srcRgba[idx + c];
-        const blur =
-          (srcRgba[(ym * w + xm) * 4 + c] + srcRgba[(ym * w + x) * 4 + c] * 2 + srcRgba[(ym * w + xp) * 4 + c] +
-           srcRgba[(y * w + xm) * 4 + c] * 2 + center * 4 + srcRgba[(y * w + xp) * 4 + c] * 2 +
-           srcRgba[(yp * w + xm) * 4 + c] + srcRgba[(yp * w + x) * 4 + c] * 2 + srcRgba[(yp * w + xp) * 4 + c]) / 16;
-        const enhanced = Math.max(0, Math.min(255, Math.round(center + (center - blur) * amount + grain)));
-        out[idx + c] = maskAlpha >= 1 ? enhanced : Math.round(center * (1 - maskAlpha) + enhanced * maskAlpha);
+      const c0 = srcRgba[idx];
+      const c1 = srcRgba[idx + 1];
+      const c2 = srcRgba[idx + 2];
+
+      let grain = 0;
+      if (hasGrain) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        const lum = (0.299 * c0 + 0.587 * c1 + 0.114 * c2) / 255;
+        const midWeight = 4 * lum * (1 - lum);
+        grain = (seed / 4294967296 - 0.5) * grainAmp * (0.35 + 0.65 * midWeight);
+      }
+
+      const blur0 =
+        (srcRgba[tl] + srcRgba[tr] + srcRgba[bl] + srcRgba[br] +
+         ((srcRgba[t] + srcRgba[l] + srcRgba[r] + srcRgba[b]) << 1) +
+         (c0 << 2)) * 0.0625;
+      const blur1 =
+        (srcRgba[tl + 1] + srcRgba[tr + 1] + srcRgba[bl + 1] + srcRgba[br + 1] +
+         ((srcRgba[t + 1] + srcRgba[l + 1] + srcRgba[r + 1] + srcRgba[b + 1]) << 1) +
+         (c1 << 2)) * 0.0625;
+      const blur2 =
+        (srcRgba[tl + 2] + srcRgba[tr + 2] + srcRgba[bl + 2] + srcRgba[br + 2] +
+         ((srcRgba[t + 2] + srcRgba[l + 2] + srcRgba[r + 2] + srcRgba[b + 2]) << 1) +
+         (c2 << 2)) * 0.0625;
+
+      if (maskAlpha >= 1) {
+        out[idx] = Math.round(c0 + (c0 - blur0) * amount + grain);
+        out[idx + 1] = Math.round(c1 + (c1 - blur1) * amount + grain);
+        out[idx + 2] = Math.round(c2 + (c2 - blur2) * amount + grain);
+      } else {
+        const invAlpha = 1 - maskAlpha;
+        const r0 = Math.round(c0 + (c0 - blur0) * amount + grain);
+        const e0 = r0 < 0 ? 0 : r0 > 255 ? 255 : r0;
+        const r1 = Math.round(c1 + (c1 - blur1) * amount + grain);
+        const e1 = r1 < 0 ? 0 : r1 > 255 ? 255 : r1;
+        const r2 = Math.round(c2 + (c2 - blur2) * amount + grain);
+        const e2 = r2 < 0 ? 0 : r2 > 255 ? 255 : r2;
+        out[idx] = Math.round(c0 * invAlpha + e0 * maskAlpha);
+        out[idx + 1] = Math.round(c1 * invAlpha + e1 * maskAlpha);
+        out[idx + 2] = Math.round(c2 * invAlpha + e2 * maskAlpha);
       }
       out[idx + 3] = srcRgba[idx + 3];
     }
+    seed = processBorderPixelMasked(w - 1, y, maskRgba, seed);
+  }
+
+  for (let x = 0; x < w; x++) {
+    seed = processBorderPixelMasked(x, h - 1, maskRgba, seed);
   }
   return out;
 }

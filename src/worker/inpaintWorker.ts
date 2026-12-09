@@ -1,4 +1,5 @@
 import * as ort from "onnxruntime-web";
+import { applySharpenAndGrain } from "../utils/compositing";
 
 const MODEL_CACHE_NAME = "migan-model-v2";
 const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
@@ -72,12 +73,23 @@ interface EnhanceRequest {
   imageRgba: ArrayBuffer;
 }
 
+interface SharpenRequest {
+  type: "sharpen";
+  requestId: number;
+  width: number;
+  height: number;
+  detailPct: number;
+  grainPct: number;
+  imageRgba: ArrayBuffer;
+  maskRgba?: ArrayBuffer;
+}
+
 interface DisposeRequest {
   type: "dispose";
   requestId: number;
 }
 
-type WorkerRequest = InpaintRequest | EnhanceRequest | DisposeRequest;
+type WorkerRequest = InpaintRequest | EnhanceRequest | SharpenRequest | DisposeRequest;
 
 let configured = false;
 let cachedSession: ort.InferenceSession | null = null;
@@ -482,6 +494,17 @@ async function handleEnhance(msg: EnhanceRequest) {
   );
 }
 
+function handleSharpen(msg: SharpenRequest) {
+  const { requestId, width, height, detailPct, grainPct, imageRgba, maskRgba } = msg;
+  const srcRgba = new Uint8ClampedArray(imageRgba);
+  const mask = maskRgba ? new Uint8ClampedArray(maskRgba) : undefined;
+  const outRgba = applySharpenAndGrain(srcRgba, width, height, detailPct, grainPct, mask);
+  self.postMessage(
+    { type: "result", requestId, rgba: outRgba.buffer, width, height },
+    { transfer: [outRgba.buffer] }
+  );
+}
+
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   try {
@@ -492,6 +515,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       await handleInpaint(msg);
     } else if (msg.type === "enhance") {
       await handleEnhance(msg);
+    } else if (msg.type === "sharpen") {
+      handleSharpen(msg);
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
