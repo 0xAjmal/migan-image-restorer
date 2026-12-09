@@ -1,7 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { BatchWorkspace } from "./components/BatchWorkspace";
 import { ExportModal } from "./components/ExportModal";
 import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
+import {
+  BatchCancelledError,
+  BatchQueueRunner,
+  DEFAULT_BATCH_RECIPE,
+  decodeFileToCanvas,
+  inspectFileForQueue,
+  type BatchItemUpdate,
+  type BatchQueueItem,
+  type BatchRecipe
+} from "./utils/batchRunner";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
+import { formatBytes } from "./utils/exportImage";
 import {
   applyCanvasAdjustments,
   applyFrameToCanvas,
@@ -17,8 +29,9 @@ import {
   type ResizeMode
 } from "./utils/imageOps";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
+import { createZipBlob } from "./utils/zipPackager";
 
-type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
+type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "batch";
 type Engine = "webgpu" | "wasm";
 type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
@@ -191,10 +204,14 @@ export default function App() {
   const overlayCanvas = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const batchFileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
   const workerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
   const docIdRef = useRef<number>(0);
+  const batchIdRef = useRef<number>(0);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const batchItemsRef = useRef<BatchQueueItem[]>([]);
   const previewUrlsRef = useRef<{ before: string; after: string }>({ before: "", after: "" });
 
   const docRef = useRef<ImageDocument | null>(null);
@@ -210,6 +227,12 @@ export default function App() {
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
   const [showExport, setShowExport] = useState(false);
+
+  // Batch workspace state (isolated from single-image refs)
+  const [batchItems, setBatchItems] = useState<BatchQueueItem[]>([]);
+  const [batchRecipe, setBatchRecipe] = useState<BatchRecipe>(DEFAULT_BATCH_RECIPE);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchZipping, setBatchZipping] = useState(false);
 
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -527,9 +550,17 @@ export default function App() {
   }, [adj, adjMaskOnly, workspace, showResult, fileName]);
 
   useEffect(() => {
+    batchItemsRef.current = batchItems;
+  }, [batchItems]);
+
+  useEffect(() => {
     return () => {
+      batchAbortRef.current?.abort();
       workerRef.current?.terminate();
       revokePreviewUrls();
+      for (const item of batchItemsRef.current) {
+        if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+      }
     };
   }, [revokePreviewUrls]);
 
@@ -1084,14 +1115,44 @@ export default function App() {
     setMessage("Cancelled. Worker reset.");
   }
 
-  function runWorkerTask(payload: Record<string, unknown>, transfer: Transferable[]): Promise<{ rgba: ArrayBuffer; width: number; height: number }> {
+  function runWorkerTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[],
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (pct: number, label: string) => void;
+      onStatus?: (msg: string) => void;
+    }
+  ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> {
     return new Promise((resolve, reject) => {
+      if (options?.signal?.aborted) {
+        reject(new BatchCancelledError());
+        return;
+      }
+
       const requestId = ++reqIdRef.current;
       const worker = getWorker();
+      let settled = false;
+
+      const cleanupAbort = () => {
+        options?.signal?.removeEventListener("abort", onAbort);
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        reqIdRef.current += 1;
+        workerRef.current?.terminate();
+        workerRef.current = null;
+        reject(new BatchCancelledError());
+      };
+
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
 
       worker.onmessage = (event: MessageEvent) => {
         const msg = event.data;
-        if (msg.requestId !== reqIdRef.current) return;
+        if (msg.requestId !== requestId || settled) return;
 
         if (msg.type === "progress") {
           const mbLoaded = (msg.loaded / 1048576).toFixed(1);
@@ -1099,34 +1160,249 @@ export default function App() {
           if (msg.total > 0) {
             const pct = Math.min(100, Math.round((msg.loaded / msg.total) * 100));
             const mbTotal = (msg.total / 1048576).toFixed(1);
-            setProgress(pct);
-            setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
+            const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
+            if (options?.onProgress) {
+              options.onProgress(pct, `Downloading model · ${pct}%`);
+            } else {
+              setProgress(pct);
+            }
+            setMessage(text);
           } else {
-            setMessage(`Downloading ${label}… ${mbLoaded} MB`);
+            const text = `Downloading ${label}… ${mbLoaded} MB`;
+            options?.onStatus?.(text);
+            setMessage(text);
           }
         } else if (msg.type === "tileProgress") {
           const pct = Math.min(100, Math.round((msg.current / msg.total) * 100));
-          setProgress(pct);
+          if (options?.onProgress) {
+            const scaleLabel = payload.modelKey === "span4x" ? "4×" : "2×";
+            options.onProgress(pct, `Upscaling ${scaleLabel} · ${pct}%`);
+          } else {
+            setProgress(pct);
+          }
           setStatus("running");
           setMessage(msg.message);
         } else if (msg.type === "status") {
-          setProgress(null);
+          if (options?.onStatus) {
+            options.onStatus(msg.message);
+          } else {
+            setProgress(null);
+          }
           setStatus("running");
           setMessage(msg.message);
         } else if (msg.type === "result") {
+          settled = true;
+          cleanupAbort();
           resolve({ rgba: msg.rgba, width: msg.width, height: msg.height });
         } else if (msg.type === "error") {
+          settled = true;
+          cleanupAbort();
           reject(new Error(msg.message));
         }
       };
 
       worker.onerror = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
         workerRef.current?.terminate();
         workerRef.current = null;
         reject(new Error(err.message || "Worker execution failed."));
       };
       worker.postMessage({ ...payload, requestId }, transfer);
     });
+  }
+
+  async function addBatchFiles(fileList: FileList | File[]) {
+    const incoming = Array.from(fileList).filter(
+      f => f.type.startsWith("image/") || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)
+    );
+    if (incoming.length === 0) {
+      setStatus("error");
+      setMessage("Please choose supported image files (PNG, JPG, WebP, or BMP).");
+      return;
+    }
+
+    const newItems: BatchQueueItem[] = [];
+    for (const file of incoming) {
+      const id = `batch-${++batchIdRef.current}`;
+      try {
+        const meta = await inspectFileForQueue(file);
+        newItems.push({
+          id,
+          file,
+          name: file.name,
+          fileSize: file.size,
+          width: meta.width,
+          height: meta.height,
+          thumbnailUrl: meta.thumbnailUrl,
+          status: "queued",
+          progress: 0,
+          stageLabel: "Queued"
+        });
+      } catch (err) {
+        newItems.push({
+          id,
+          file,
+          name: file.name,
+          fileSize: file.size,
+          width: 0,
+          height: 0,
+          thumbnailUrl: "",
+          status: "error",
+          progress: 0,
+          stageLabel: "Failed",
+          error: err instanceof Error ? err.message : `Could not decode "${file.name}".`
+        });
+      }
+    }
+
+    setBatchItems(prev => [...prev, ...newItems]);
+    setStatus("ready");
+    setMessage(`Added ${newItems.length} ${newItems.length === 1 ? "image" : "images"} to batch queue.`);
+  }
+
+  function removeBatchItem(id: string) {
+    setBatchItems(prev => {
+      const target = prev.find(item => item.id === id);
+      if (target?.thumbnailUrl) URL.revokeObjectURL(target.thumbnailUrl);
+      return prev.filter(item => item.id !== id);
+    });
+  }
+
+  function clearBatchQueue() {
+    if (batchRunning) return;
+    setBatchItems(prev => {
+      for (const item of prev) {
+        if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+      }
+      return [];
+    });
+    setMessage("Batch queue cleared.");
+  }
+
+  const updateBatchItem = useCallback((itemId: string, patch: BatchItemUpdate) => {
+    setBatchItems(prev => prev.map(it => (it.id === itemId ? { ...it, ...patch } : it)));
+  }, []);
+
+  async function executeBatchRun(itemsToRun: BatchQueueItem[], fullQueueSnapshot: BatchQueueItem[]) {
+    if (batchRunning || busy || itemsToRun.length === 0) return;
+
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
+    setBatchRunning(true);
+    setStatus("running");
+    setProgress(null);
+    setMessage(`Running batch on ${itemsToRun.length} ${itemsToRun.length === 1 ? "image" : "images"}…`);
+
+    const ortPath = new URL("ort/", window.location.href).href;
+    const runner = new BatchQueueRunner({
+      decodeFile: decodeFileToCanvas,
+      runEnhanceWorker: ({ modelKey, width, height, imageRgba, signal, onProgress }) =>
+        runWorkerTask(
+          { type: "enhance", ortPath, engine, modelKey, width, height, imageRgba },
+          [imageRgba],
+          {
+            signal,
+            onProgress: (pct, label) => onProgress(pct, label),
+            onStatus: msg => setMessage(msg)
+          }
+        )
+    });
+
+    try {
+      const summary = await runner.run(
+        itemsToRun,
+        batchRecipe,
+        updateBatchItem,
+        controller.signal,
+        fullQueueSnapshot
+      );
+      if (summary.cancelled) {
+        setStatus("ready");
+        setMessage("Batch cancelled. Completed outputs remain ready to download.");
+      } else if (summary.failed > 0) {
+        setStatus("error");
+        setMessage(
+          `Batch finished with ${summary.completed} completed and ${summary.failed} failed. Review flagged items or download completed ZIP.`
+        );
+      } else {
+        setStatus("ready");
+        setMessage(`Batch complete: ${summary.completed} ${summary.completed === 1 ? "image" : "images"} ready for ZIP download.`);
+      }
+    } finally {
+      batchAbortRef.current = null;
+      setBatchRunning(false);
+      setProgress(null);
+    }
+  }
+
+  function runBatch() {
+    const current = batchItemsRef.current;
+    if (current.length === 0) return;
+    const pending = current.filter(i => i.status !== "done");
+    if (pending.length > 0) {
+      void executeBatchRun(pending, current);
+    } else {
+      const reset = current.map(i => ({
+        ...i,
+        status: "queued" as const,
+        progress: 0,
+        stageLabel: "Queued",
+        error: undefined
+      }));
+      setBatchItems(reset);
+      void executeBatchRun(reset, reset);
+    }
+  }
+
+  function retryBatchItem(id: string) {
+    const current = batchItemsRef.current;
+    const target = current.find(i => i.id === id);
+    if (!target || batchRunning) return;
+    const resetTarget: BatchQueueItem = {
+      ...target,
+      status: "queued",
+      progress: 0,
+      stageLabel: "Queued",
+      error: undefined
+    };
+    const nextQueue = current.map(i => (i.id === id ? resetTarget : i));
+    setBatchItems(nextQueue);
+    void executeBatchRun([resetTarget], nextQueue);
+  }
+
+  function cancelBatch() {
+    batchAbortRef.current?.abort();
+  }
+
+  async function downloadBatchZip() {
+    const ready = batchItemsRef.current.filter(
+      (i): i is BatchQueueItem & { outputBlob: Blob } => i.status === "done" && Boolean(i.outputBlob)
+    );
+    if (ready.length === 0 || batchZipping) return;
+    setBatchZipping(true);
+    try {
+      const zipBlob = await createZipBlob(
+        ready.map(item => ({
+          name: item.outputName || item.name,
+          blob: item.outputBlob
+        }))
+      );
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `kroma-batch-${ready.length}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setStatus("ready");
+      setMessage(`Downloaded ZIP archive with ${ready.length} ${ready.length === 1 ? "image" : "images"} (${formatBytes(zipBlob.size)}).`);
+    } catch (err) {
+      setStatus("error");
+      setMessage(`ZIP export failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBatchZipping(false);
+    }
   }
 
   async function showComparison(beforeCanvas: HTMLCanvasElement, afterCanvas: HTMLCanvasElement, doneMsg: string) {
@@ -1329,6 +1605,9 @@ export default function App() {
   }
 
   const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+  const anyBusy = busy || batchRunning;
+  const batchCompletedCount = batchItems.filter(i => i.status === "done" && i.outputBlob).length;
+  const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
 
   return (
     <main className="app-shell">
@@ -1337,21 +1616,31 @@ export default function App() {
           <img src="./logo.svg" alt="Kroma Studio" className="brand-logo" />
           <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
         </div>
-        <nav className="nav-tabs">
-          {(["restore", "edit", "expand", "enhance"] as WorkspaceTab[]).map(tab => (
+        <nav className="nav-tabs" aria-label="Workspace modes">
+          {(["restore", "edit", "expand", "enhance", "batch"] as WorkspaceTab[]).map(tab => (
             <button
               key={tab}
               className={`nav-tab ${workspace === tab ? "active" : ""}`}
               onClick={() => { setWorkspace(tab); if (tab !== "restore") setCropRect(null); }}
-              disabled={busy}
+              disabled={anyBusy}
             >
-              {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : "Enhance"}
+              {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : tab === "enhance" ? "Enhance" : "Batch"}
             </button>
           ))}
         </nav>
         <div className="topbar-right">
           <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
-          <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
+          {workspace === "batch" ? (
+            <button
+              className="primary small-btn"
+              onClick={downloadBatchZip}
+              disabled={batchCompletedCount === 0 || batchZipping}
+            >
+              ↓ Export
+            </button>
+          ) : (
+            <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
+          )}
         </div>
       </header>
 
@@ -1366,23 +1655,50 @@ export default function App() {
 
       <section className="workspace">
         <div className="toolbar">
-          <div className="file-control">
-            <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
-            <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden onChange={e => openImage(e.target.files?.[0])} />
-            <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
-          </div>
+          {workspace === "batch" ? (
+            <div className="file-control">
+              <button className="primary" onClick={() => batchFileRef.current?.click()} disabled={batchRunning}>＋ Add images</button>
+              <input
+                ref={batchFileRef}
+                type="file"
+                multiple
+                accept="image/png,image/jpeg,image/webp,image/bmp"
+                hidden
+                onChange={e => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    void addBatchFiles(e.target.files);
+                  }
+                  e.target.value = "";
+                }}
+              />
+              <div className="file-meta">
+                <strong>
+                  {batchItems.length > 0
+                    ? `${batchItems.length} ${batchItems.length === 1 ? "image" : "images"} queued · ${formatBytes(batchTotalBytes)}`
+                    : "No images queued"}
+                </strong>
+                <span>PNG · JPG · WEBP · BMP</span>
+              </div>
+            </div>
+          ) : (
+            <div className="file-control">
+              <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
+              <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden onChange={e => openImage(e.target.files?.[0])} />
+              <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
+            </div>
+          )}
           <div className="tool-actions">
-            <button className="subtle small-btn" onClick={undoEdit} disabled={!canUndoEdit || busy}>↶ Undo edit</button>
-            <button className="subtle small-btn" onClick={redoEdit} disabled={!canRedoEdit || busy}>↷ Redo edit</button>
+            <button className="subtle small-btn" onClick={undoEdit} disabled={!canUndoEdit || anyBusy || workspace === "batch"}>↶ Undo edit</button>
+            <button className="subtle small-btn" onClick={redoEdit} disabled={!canRedoEdit || anyBusy || workspace === "batch"}>↷ Redo edit</button>
             <label className="engine-select" title="Caps per-ROI inference dimensions">ROI budget
-              <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={busy}>
+              <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={anyBusy}>
                 <option value="2048">Max 2048px</option>
                 <option value="1024">Max 1024px</option>
                 <option value="4096">Max 4096px</option>
               </select>
             </label>
             <label className="engine-select">Engine
-              <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={busy}>
+              <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={anyBusy}>
                 <option value="webgpu" disabled={!webGpuSupported}>
                   {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
                 </option>
@@ -1392,8 +1708,27 @@ export default function App() {
           </div>
         </div>
 
-        {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) */}
-        <div className="studio-body">
+        {workspace === "batch" && (
+          <BatchWorkspace
+            items={batchItems}
+            recipe={batchRecipe}
+            engine={engine}
+            running={batchRunning}
+            zipping={batchZipping}
+            onAddFiles={files => { void addBatchFiles(files); }}
+            onRemoveItem={removeBatchItem}
+            onRetryItem={retryBatchItem}
+            onClearQueue={clearBatchQueue}
+            onRecipeChange={setBatchRecipe}
+            onRunBatch={runBatch}
+            onCancelBatch={cancelBatch}
+            onDownloadZip={() => { void downloadBatchZip(); }}
+            onOpenFilePicker={() => batchFileRef.current?.click()}
+          />
+        )}
+
+        {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) — kept mounted to preserve single-image refs */}
+        <div className="studio-body" style={{ display: workspace === "batch" ? "none" : undefined }}>
           <div className="studio-main">
             <div className="canvas-frame">
               <div className="canvas-head">

@@ -85,3 +85,62 @@ footer{margin-top:20px;border-top:1px solid #252c38;padding-top:16px;color:#6572
 .oncanvas-text-wrap{position:absolute;transform:translate(-50%,-50%);z-index:20;display:flex;flex-direction:column;align-items:center;border:1px dashed #70dfb9;border-radius:6px;padding:4px 8px;background:#0b0f1555;cursor:move}
 .text-drag-bar{font:9px 'DM Mono';color:#70dfb9;letter-spacing:.5px;margin-bottom:2px;user-select:none}
 .oncanvas-textarea{background:transparent;border:0;outline:none;text-align:center;resize:none;min-width:140px;font-weight:700;line-height:1.15;overflow:hidden}
+
+/* Batch Workspace */
+.batch-body{grid-template-columns:1fr 330px}
+.batch-stage{display:flex;flex-direction:column;min-width:0;min-height:580px;max-height:660px;background:#0b0f16;transition:box-shadow .18s}
+.batch-stage.drag-over{box-shadow:inset 0 0 0 2px #70dfb9}
+.batch-stage-head,.batch-stage-foot{padding:11px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;font:10px 'DM Mono';color:#718095}
+.batch-stage-head{border-bottom:1px solid #1c2432;letter-spacing:1.1px;text-transform:uppercase}
+.batch-stage-foot{border-top:1px solid #1c2432}
+.batch-text-btn{background:transparent;color:#8fa0b5;padding:3px 6px;font:11px 'DM Sans';font-weight:500;text-transform:none;letter-spacing:0}
+.batch-text-btn:hover:not(:disabled){color:#e9edf5}
+.batch-queue-list{flex:1;padding:16px 18px;display:flex;flex-direction:column;gap:10px;overflow-y:auto}
+.batch-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;border:1px dashed #2a3646;border-radius:12px;padding:40px 20px;color:#8390a2;font-size:12px;cursor:pointer;transition:.18s}
+.batch-empty:hover{border-color:#70dfb9;background:#111722}
+.batch-empty strong{color:#dce6f1;font-size:14px}
+.batch-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:11px 13px;border-radius:11px;background:#111722;border:1px solid #1e2736;transition:border-color .15s,background .15s}
+.batch-row:hover{border-color:#2b374a}
+.batch-row.active{background:#131d24;border-color:#70dfb966}
+.batch-row.error{border-color:#713c43;background:#1a1318}
+.batch-row-left{display:flex;align-items:center;gap:12px;min-width:0;flex:1}
+.batch-thumb{width:44px;height:44px;border-radius:8px;object-fit:cover;border:1px solid #263244;flex-shrink:0;background:#0d121a}
+.batch-thumb-placeholder{display:grid;place-items:center;font:10px 'DM Mono';color:#657285}
+.batch-row-meta{min-width:0;flex:1}
+.batch-row-name{font-size:13px;font-weight:600;color:#e6edf7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.batch-row-dims{font:11px 'DM Mono';color:#718095;margin-top:2px}
+.batch-row-error-msg{font-size:11px;color:#ff9ba2;margin-top:4px;line-height:1.35}
+.batch-row-right{display:flex;align-items:center;gap:10px;flex-shrink:0}
+.batch-status{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:600;white-space:nowrap}
+.batch-status.done{color:#70dfb9}
+.batch-status.processing{color:#70dfb9}
+.batch-status.queued,.batch-status.cancelled{color:#718095}
+.batch-status.error{color:#ff7e88}
+.batch-dot{width:6px;height:6px;border-radius:50%;display:inline-block}
+.batch-dot.done{background:#70dfb9}
+.batch-dot.error{background:#ff6874}
+.batch-progress-wrap{width:168px;display:flex;flex-direction:column;align-items:flex-end;gap:5px}
+.batch-progress-track{width:100%;height:5px;border-radius:99px;background:#1b2832;overflow:hidden}
+.batch-progress-fill{height:100%;background:#70dfb9;border-radius:99px;transition:width .15s}
+.batch-retry-btn{padding:4px 9px;font-size:11px}
+.batch-remove-btn{width:24px;height:24px;padding:0;border-radius:6px;background:transparent;color:#718095;display:grid;place-items:center;font-size:15px;line-height:1}
+.batch-remove-btn:hover:not(:disabled){color:#e9edf5;background:#1b2332}
+.batch-inspector{max-height:660px;display:flex;flex-direction:column;justify-content:space-between;gap:12px}
+.batch-recipe-scroll{display:flex;flex-direction:column;gap:11px;overflow-y:auto;padding-right:2px}
+.batch-recipe-heading{font:10px 'DM Mono';letter-spacing:1.2px;color:#718095;text-transform:uppercase;padding:0 2px}
+.batch-card{gap:8px}
+.batch-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.batch-card-summary{margin:0;font:11px 'DM Mono';color:#8fa0b5;line-height:1.45}
+.batch-switch{width:34px;height:19px;padding:2px;border-radius:99px;background:#243040;display:inline-flex;align-items:center;justify-content:flex-start;transition:background .15s}
+.batch-switch.on{background:#70dfb9;justify-content:flex-end}
+.batch-switch-knob{width:15px;height:15px;border-radius:50%;background:#dce6f1;display:block}
+.batch-switch.on .batch-switch-knob{background:#082018}
+.batch-kv-list{display:flex;flex-direction:column;gap:6px;font-size:11px}
+.batch-kv{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.batch-kv span{color:#718095}
+.batch-kv b{font:11px 'DM Mono';color:#dce6f1;font-weight:500}
+.batch-kv b.accent{color:#70dfb9}
+.batch-actions{padding-top:8px;border-top:1px solid #1e2736}
+.batch-cancel-btn{border-color:#713c43;color:#ff9ba2}
+@media(max-width:960px){.batch-body{grid-template-columns:1fr}.batch-stage{min-height:360px;max-height:none}.batch-inspector{max-height:none}}
+
