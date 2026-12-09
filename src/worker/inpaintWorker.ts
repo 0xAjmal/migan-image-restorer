@@ -1,4 +1,14 @@
 import * as ort from "onnxruntime-web";
+import type { ErrorCategory } from "../utils/errorClassification";
+
+class WorkerError extends Error {
+  category: ErrorCategory;
+  constructor(category: ErrorCategory, message: string) {
+    super(message);
+    this.name = "WorkerError";
+    this.category = category;
+  }
+}
 
 const MODEL_CACHE_NAME = "migan-model-v2";
 const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
@@ -97,19 +107,25 @@ async function verifyIntegrity(bytes: Uint8Array, expectedSha256: string, label:
   const actual = await sha256Hex(bytes);
   if (actual === null) return true; // SubtleCrypto unavailable in non-secure context
   if (actual !== expectedSha256) {
-    throw new Error(`Integrity check failed for ${label} (SHA-256 mismatch)`);
+    throw new WorkerError("integrity", `Integrity check failed for ${label} (SHA-256 mismatch)`);
   }
   return true;
 }
 
 async function streamDownload(requestId: number, url: string, label: string): Promise<Uint8Array> {
-  const res = await fetch(url);
+  let res: Response;
+  try {
+    res = await fetch(url);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new WorkerError("network", `Failed to fetch ${label}: ${detail}`);
+  }
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+    throw new WorkerError("network", `HTTP ${res.status}`);
   }
   const ctype = res.headers.get("content-type") || "";
   if (ctype.includes("text/html")) {
-    throw new Error("Received HTML instead of ONNX binary");
+    throw new WorkerError("network", "Received HTML instead of ONNX binary");
   }
 
   const total = Number(res.headers.get("content-length")) || 0;
@@ -357,7 +373,8 @@ async function handleEnhance(msg: EnhanceRequest) {
   const outH = h * scale;
   const outPixels = outW * outH;
   if (outPixels > MAX_OUTPUT_PIXELS) {
-    throw new Error(
+    throw new WorkerError(
+      "validation",
       `Upscaled output (${outW.toLocaleString()} × ${outH.toLocaleString()} = ${(outPixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard. Crop the image first or use 2×.`
     );
   }
@@ -495,6 +512,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    self.postMessage({ type: "error", requestId: msg.requestId, message: detail });
+    const category = err instanceof WorkerError ? err.category : undefined;
+    self.postMessage({ type: "error", requestId: msg.requestId, message: detail, category });
   }
 };
