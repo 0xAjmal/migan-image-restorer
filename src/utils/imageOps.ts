@@ -24,7 +24,7 @@ export const DEFAULT_ADJUSTMENTS: AdjustmentValues = {
   grayscale: false,
   vignette: 0,
   blur: 0,
-  pixelate: 1
+  pixelate: 1,
 };
 
 export interface TextOverlayOptions {
@@ -38,19 +38,30 @@ export interface TextOverlayOptions {
   align: CanvasTextAlign;
 }
 
+export function require2dContext(
+  canvas: HTMLCanvasElement,
+  options?: CanvasRenderingContext2DSettings,
+): CanvasRenderingContext2D {
+  const ctx = canvas.getContext("2d", options);
+  if (!ctx) {
+    throw new Error("Unable to acquire 2D canvas rendering context");
+  }
+  return ctx;
+}
+
 export function resizeCanvas(
   src: HTMLCanvasElement,
   targetW: number,
   targetH: number,
   mode: ResizeMode,
-  bgColor = "transparent"
+  bgColor = "transparent",
 ): HTMLCanvasElement {
   const w = Math.max(1, Math.round(targetW));
   const h = Math.max(1, Math.round(targetH));
   const out = document.createElement("canvas");
   out.width = w;
   out.height = h;
-  const ctx = out.getContext("2d")!;
+  const ctx = require2dContext(out);
 
   if (bgColor !== "transparent") {
     ctx.fillStyle = bgColor;
@@ -65,7 +76,10 @@ export function resizeCanvas(
     return out;
   }
 
-  const scale = mode === "fit" ? Math.min(w / src.width, h / src.height) : Math.max(w / src.width, h / src.height);
+  const scale =
+    mode === "fit"
+      ? Math.min(w / src.width, h / src.height)
+      : Math.max(w / src.width, h / src.height);
   const drawW = src.width * scale;
   const drawH = src.height * scale;
   const dx = (w - drawW) / 2;
@@ -74,7 +88,10 @@ export function resizeCanvas(
   return out;
 }
 
-export function rotateCanvas(src: HTMLCanvasElement, angleDeg: number): HTMLCanvasElement {
+export function rotateCanvas(
+  src: HTMLCanvasElement,
+  angleDeg: number,
+): HTMLCanvasElement {
   const rad = (angleDeg * Math.PI) / 180;
   const cos = Math.abs(Math.cos(rad));
   const sin = Math.abs(Math.sin(rad));
@@ -96,7 +113,7 @@ export function rotateCanvas(src: HTMLCanvasElement, angleDeg: number): HTMLCanv
   const out = document.createElement("canvas");
   out.width = w;
   out.height = h;
-  const ctx = out.getContext("2d")!;
+  const ctx = require2dContext(out);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
   ctx.translate(w / 2, h / 2);
@@ -105,11 +122,15 @@ export function rotateCanvas(src: HTMLCanvasElement, angleDeg: number): HTMLCanv
   return out;
 }
 
-export function flipCanvas(src: HTMLCanvasElement, horizontal: boolean, vertical: boolean): HTMLCanvasElement {
+export function flipCanvas(
+  src: HTMLCanvasElement,
+  horizontal: boolean,
+  vertical: boolean,
+): HTMLCanvasElement {
   const out = document.createElement("canvas");
   out.width = src.width;
   out.height = src.height;
-  const ctx = out.getContext("2d")!;
+  const ctx = require2dContext(out);
   ctx.translate(horizontal ? src.width : 0, vertical ? src.height : 0);
   ctx.scale(horizontal ? -1 : 1, vertical ? -1 : 1);
   ctx.drawImage(src, 0, 0);
@@ -121,12 +142,16 @@ export function applyPixelAdjustments(
   w: number,
   h: number,
   adj: AdjustmentValues,
-  maskRgba?: Uint8ClampedArray
+  maskRgba?: Uint8ClampedArray,
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(srcRgba.length);
   const bright = (adj.brightness / 100) * 255;
-  const expGain = Math.pow(2, adj.exposure / 50);
-  const contrastFactor = adj.contrast === 0 ? 1 : (259 * (adj.contrast * 2.55 + 255)) / (255 * (259 - adj.contrast * 2.55));
+  const expGain = 2 ** (adj.exposure / 50);
+  const contrastFactor =
+    adj.contrast === 0
+      ? 1
+      : (259 * (adj.contrast * 2.55 + 255)) /
+        (255 * (259 - adj.contrast * 2.55));
   const satFactor = 1 + adj.saturation / 100;
   const tempShift = adj.temperature * 0.7;
   const tintShift = adj.tint * 0.6;
@@ -137,9 +162,18 @@ export function applyPixelAdjustments(
   const maxDist = Math.hypot(cx, cy) || 1;
 
   for (let y = 0; y < h; y++) {
-    const sy = block > 1 ? Math.min(h - 1, Math.floor(y / block) * block + Math.floor(block / 2)) : y;
+    const sy =
+      block > 1
+        ? Math.min(h - 1, Math.floor(y / block) * block + Math.floor(block / 2))
+        : y;
     for (let x = 0; x < w; x++) {
-      const sx = block > 1 ? Math.min(w - 1, Math.floor(x / block) * block + Math.floor(block / 2)) : x;
+      const sx =
+        block > 1
+          ? Math.min(
+              w - 1,
+              Math.floor(x / block) * block + Math.floor(block / 2),
+            )
+          : x;
       const idx = (y * w + x) * 4;
       const sIdx = (sy * w + sx) * 4;
       const maskAlpha = maskRgba ? 1 - maskRgba[idx] / 255 : 1;
@@ -187,8 +221,12 @@ export function applyPixelAdjustments(
         out[idx + 2] = nb;
       } else {
         out[idx] = Math.round(srcRgba[idx] * (1 - maskAlpha) + nr * maskAlpha);
-        out[idx + 1] = Math.round(srcRgba[idx + 1] * (1 - maskAlpha) + ng * maskAlpha);
-        out[idx + 2] = Math.round(srcRgba[idx + 2] * (1 - maskAlpha) + nb * maskAlpha);
+        out[idx + 1] = Math.round(
+          srcRgba[idx + 1] * (1 - maskAlpha) + ng * maskAlpha,
+        );
+        out[idx + 2] = Math.round(
+          srcRgba[idx + 2] * (1 - maskAlpha) + nb * maskAlpha,
+        );
       }
       out[idx + 3] = srcRgba[idx + 3];
     }
@@ -199,26 +237,37 @@ export function applyPixelAdjustments(
 export function applyCanvasAdjustments(
   src: HTMLCanvasElement,
   adj: AdjustmentValues,
-  maskCanvas?: HTMLCanvasElement | null
+  maskCanvas?: HTMLCanvasElement | null,
 ): HTMLCanvasElement {
   const w = src.width;
   const h = src.height;
   const working = document.createElement("canvas");
   working.width = w;
   working.height = h;
-  const wctx = working.getContext("2d", { willReadFrequently: true })!;
+  const wctx = require2dContext(working, { willReadFrequently: true });
   if (adj.blur > 0) wctx.filter = `blur(${adj.blur}px)`;
   wctx.drawImage(src, 0, 0);
   wctx.filter = "none";
 
   const srcData = wctx.getImageData(0, 0, w, h);
-  const maskData = maskCanvas ? maskCanvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data : undefined;
+  const maskData = maskCanvas
+    ? require2dContext(maskCanvas, { willReadFrequently: true }).getImageData(
+        0,
+        0,
+        w,
+        h,
+      ).data
+    : undefined;
   const adjusted = applyPixelAdjustments(srcData.data, w, h, adj, maskData);
 
   const out = document.createElement("canvas");
   out.width = w;
   out.height = h;
-  out.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(adjusted), w, h), 0, 0);
+  require2dContext(out).putImageData(
+    new ImageData(new Uint8ClampedArray(adjusted), w, h),
+    0,
+    0,
+  );
   return out;
 }
 
@@ -232,8 +281,13 @@ export function expandCanvasForOutpaint(
   targetW: number,
   targetH: number,
   anchorX: 0 | 1 | 2,
-  anchorY: 0 | 1 | 2
-): { canvas: HTMLCanvasElement; mask: HTMLCanvasElement; offsetX: number; offsetY: number } {
+  anchorY: 0 | 1 | 2,
+): {
+  canvas: HTMLCanvasElement;
+  mask: HTMLCanvasElement;
+  offsetX: number;
+  offsetY: number;
+} {
   const w = Math.max(src.width, Math.round(targetW));
   const h = Math.max(src.height, Math.round(targetH));
   const offsetX = Math.round(((w - src.width) * anchorX) / 2);
@@ -242,18 +296,20 @@ export function expandCanvasForOutpaint(
   const canvas = document.createElement("canvas");
   canvas.width = w;
   canvas.height = h;
-  canvas.getContext("2d")!.drawImage(src, offsetX, offsetY);
+  require2dContext(canvas).drawImage(src, offsetX, offsetY);
 
   // Inset the preserved white mask by 6px on expanded edges so feathering blends strictly inside real pixels
   const insetL = offsetX > 0 ? Math.min(6, Math.floor(src.width / 4)) : 0;
-  const insetR = offsetX + src.width < w ? Math.min(6, Math.floor(src.width / 4)) : 0;
+  const insetR =
+    offsetX + src.width < w ? Math.min(6, Math.floor(src.width / 4)) : 0;
   const insetT = offsetY > 0 ? Math.min(6, Math.floor(src.height / 4)) : 0;
-  const insetB = offsetY + src.height < h ? Math.min(6, Math.floor(src.height / 4)) : 0;
+  const insetB =
+    offsetY + src.height < h ? Math.min(6, Math.floor(src.height / 4)) : 0;
 
   const mask = document.createElement("canvas");
   mask.width = w;
   mask.height = h;
-  const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+  const mctx = require2dContext(mask, { willReadFrequently: true });
   mctx.fillStyle = "black";
   mctx.fillRect(0, 0, w, h);
   mctx.fillStyle = "white";
@@ -261,7 +317,7 @@ export function expandCanvasForOutpaint(
     offsetX + insetL,
     offsetY + insetT,
     Math.max(1, src.width - insetL - insetR),
-    Math.max(1, src.height - insetT - insetB)
+    Math.max(1, src.height - insetT - insetB),
   );
 
   return { canvas, mask, offsetX, offsetY };
@@ -274,7 +330,7 @@ export function expandCanvasForOutpaint(
 export function fillTransparentForInpaint(
   imgData: ImageData,
   bgMode: ExpandBgMode,
-  solidColor = "#000000"
+  solidColor = "#000000",
 ): void {
   const { width: w, height: h, data } = imgData;
   if (bgMode === "solid") {
@@ -294,54 +350,80 @@ export function fillTransparentForInpaint(
 
   // Horizontal pass: clamp nearest opaque pixel left/right on each row
   for (let y = 0; y < h; y++) {
-    let lastR = -1, lastG = 0, lastB = 0;
+    let lastR = -1,
+      lastG = 0,
+      lastB = 0;
     const row = y * w * 4;
     for (let x = 0; x < w; x++) {
       const i = row + x * 4;
       if (data[i + 3] > 0) {
-        lastR = data[i]; lastG = data[i + 1]; lastB = data[i + 2];
+        lastR = data[i];
+        lastG = data[i + 1];
+        lastB = data[i + 2];
       } else if (lastR >= 0) {
-        data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB; data[i + 3] = 1;
+        data[i] = lastR;
+        data[i + 1] = lastG;
+        data[i + 2] = lastB;
+        data[i + 3] = 1;
       }
     }
     lastR = -1;
     for (let x = w - 1; x >= 0; x--) {
       const i = row + x * 4;
       if (data[i + 3] > 1) {
-        lastR = data[i]; lastG = data[i + 1]; lastB = data[i + 2];
+        lastR = data[i];
+        lastG = data[i + 1];
+        lastB = data[i + 2];
       } else if (data[i + 3] === 0 && lastR >= 0) {
-        data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB; data[i + 3] = 1;
+        data[i] = lastR;
+        data[i + 1] = lastG;
+        data[i + 2] = lastB;
+        data[i + 3] = 1;
       }
     }
   }
   // Vertical pass: fill any remaining empty rows (top/bottom corners)
   for (let x = 0; x < w; x++) {
-    let lastR = -1, lastG = 0, lastB = 0;
+    let lastR = -1,
+      lastG = 0,
+      lastB = 0;
     for (let y = 0; y < h; y++) {
       const i = (y * w + x) * 4;
       if (data[i + 3] > 0) {
-        lastR = data[i]; lastG = data[i + 1]; lastB = data[i + 2];
+        lastR = data[i];
+        lastG = data[i + 1];
+        lastB = data[i + 2];
       } else if (lastR >= 0) {
-        data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB; data[i + 3] = 1;
+        data[i] = lastR;
+        data[i + 1] = lastG;
+        data[i + 2] = lastB;
+        data[i + 3] = 1;
       }
     }
     lastR = -1;
     for (let y = h - 1; y >= 0; y--) {
       const i = (y * w + x) * 4;
       if (data[i + 3] > 0) {
-        lastR = data[i]; lastG = data[i + 1]; lastB = data[i + 2];
+        lastR = data[i];
+        lastG = data[i + 1];
+        lastB = data[i + 2];
       } else if (data[i + 3] === 0 && lastR >= 0) {
-        data[i] = lastR; data[i + 1] = lastG; data[i + 2] = lastB;
+        data[i] = lastR;
+        data[i + 1] = lastG;
+        data[i + 2] = lastB;
       }
     }
   }
 }
 
-export function drawTextOnCanvas(src: HTMLCanvasElement, opts: TextOverlayOptions): HTMLCanvasElement {
+export function drawTextOnCanvas(
+  src: HTMLCanvasElement,
+  opts: TextOverlayOptions,
+): HTMLCanvasElement {
   const out = document.createElement("canvas");
   out.width = src.width;
   out.height = src.height;
-  const ctx = out.getContext("2d")!;
+  const ctx = require2dContext(out);
   ctx.drawImage(src, 0, 0);
 
   if (!opts.text.trim()) return out;
@@ -361,14 +443,19 @@ export function drawTextOnCanvas(src: HTMLCanvasElement, opts: TextOverlayOption
   return out;
 }
 
-export function applyFrameToCanvas(src: HTMLCanvasElement, padding: number, radius: number, bgColor: string): HTMLCanvasElement {
+export function applyFrameToCanvas(
+  src: HTMLCanvasElement,
+  padding: number,
+  radius: number,
+  bgColor: string,
+): HTMLCanvasElement {
   const pad = Math.max(0, Math.round(padding));
   const w = src.width + pad * 2;
   const h = src.height + pad * 2;
   const out = document.createElement("canvas");
   out.width = w;
   out.height = h;
-  const ctx = out.getContext("2d")!;
+  const ctx = require2dContext(out);
   if (bgColor !== "transparent") {
     ctx.fillStyle = bgColor;
     ctx.fillRect(0, 0, w, h);

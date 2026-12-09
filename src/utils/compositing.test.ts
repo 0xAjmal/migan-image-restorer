@@ -4,7 +4,9 @@ import { applySharpenAndGrain, compositeMaskedRegion } from "./compositing";
 describe("compositeMaskedRegion", () => {
   it("preserves untouched alpha and makes repaired transparent pixels opaque", () => {
     const orig = new Uint8ClampedArray([10, 20, 30, 0, 40, 50, 60, 0]);
-    const repaired = new Uint8ClampedArray([200, 210, 220, 255, 100, 110, 120, 255]);
+    const repaired = new Uint8ClampedArray([
+      200, 210, 220, 255, 100, 110, 120, 255,
+    ]);
     const mask = new Uint8ClampedArray([255, 255, 255, 255, 0, 0, 0, 255]); // px0 preserve, px1 repair
 
     const out = compositeMaskedRegion(orig, repaired, mask);
@@ -26,13 +28,16 @@ describe("compositeMaskedRegion", () => {
 
 describe("applySharpenAndGrain", () => {
   it("only modifies masked pixels when maskRgba is provided", () => {
-    const src = new Uint8ClampedArray([
-      100, 100, 100, 255,
-      100, 100, 100, 180
-    ]);
+    const src = new Uint8ClampedArray([100, 100, 100, 255, 100, 100, 100, 180]);
     const mask = new Uint8ClampedArray([
-      255, 255, 255, 255, // preserved
-      0, 0, 0, 255 // enhanced
+      255,
+      255,
+      255,
+      255, // preserved
+      0,
+      0,
+      0,
+      255, // enhanced
     ]);
 
     const out = applySharpenAndGrain(src, 2, 1, 50, 50, mask);

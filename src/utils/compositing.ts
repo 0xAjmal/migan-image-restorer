@@ -5,7 +5,7 @@
 export function compositeMaskedRegion(
   originalRgba: Uint8ClampedArray,
   repairedRgba: Uint8ClampedArray,
-  maskRgba: Uint8ClampedArray
+  maskRgba: Uint8ClampedArray,
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(originalRgba.length);
   for (let p = 0; p < originalRgba.length; p += 4) {
@@ -21,9 +21,15 @@ export function compositeMaskedRegion(
       out[p + 2] = repairedRgba[p + 2];
       out[p + 3] = 255;
     } else {
-      out[p] = Math.round(originalRgba[p] * (1 - alpha) + repairedRgba[p] * alpha);
-      out[p + 1] = Math.round(originalRgba[p + 1] * (1 - alpha) + repairedRgba[p + 1] * alpha);
-      out[p + 2] = Math.round(originalRgba[p + 2] * (1 - alpha) + repairedRgba[p + 2] * alpha);
+      out[p] = Math.round(
+        originalRgba[p] * (1 - alpha) + repairedRgba[p] * alpha,
+      );
+      out[p + 1] = Math.round(
+        originalRgba[p + 1] * (1 - alpha) + repairedRgba[p + 1] * alpha,
+      );
+      out[p + 2] = Math.round(
+        originalRgba[p + 2] * (1 - alpha) + repairedRgba[p + 2] * alpha,
+      );
       out[p + 3] = Math.round(originalRgba[p + 3] * (1 - alpha) + 255 * alpha);
     }
   }
@@ -40,7 +46,7 @@ export function applySharpenAndGrain(
   h: number,
   detailPct: number,
   grainPct: number,
-  maskRgba?: Uint8ClampedArray
+  maskRgba?: Uint8ClampedArray,
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(srcRgba.length);
   const amount = (detailPct / 100) * 1.6;
@@ -69,18 +75,35 @@ export function applySharpenAndGrain(
         continue;
       }
 
-      const lum = (0.299 * srcRgba[idx] + 0.587 * srcRgba[idx + 1] + 0.114 * srcRgba[idx + 2]) / 255;
+      const lum =
+        (0.299 * srcRgba[idx] +
+          0.587 * srcRgba[idx + 1] +
+          0.114 * srcRgba[idx + 2]) /
+        255;
       const midWeight = 4 * lum * (1 - lum);
       const grain = nextRand() * grainAmp * (0.35 + 0.65 * midWeight);
 
       for (let c = 0; c < 3; c++) {
         const center = srcRgba[idx + c];
         const blur =
-          (srcRgba[(ym * w + xm) * 4 + c] + srcRgba[(ym * w + x) * 4 + c] * 2 + srcRgba[(ym * w + xp) * 4 + c] +
-           srcRgba[(y * w + xm) * 4 + c] * 2 + center * 4 + srcRgba[(y * w + xp) * 4 + c] * 2 +
-           srcRgba[(yp * w + xm) * 4 + c] + srcRgba[(yp * w + x) * 4 + c] * 2 + srcRgba[(yp * w + xp) * 4 + c]) / 16;
-        const enhanced = Math.max(0, Math.min(255, Math.round(center + (center - blur) * amount + grain)));
-        out[idx + c] = maskAlpha >= 1 ? enhanced : Math.round(center * (1 - maskAlpha) + enhanced * maskAlpha);
+          (srcRgba[(ym * w + xm) * 4 + c] +
+            srcRgba[(ym * w + x) * 4 + c] * 2 +
+            srcRgba[(ym * w + xp) * 4 + c] +
+            srcRgba[(y * w + xm) * 4 + c] * 2 +
+            center * 4 +
+            srcRgba[(y * w + xp) * 4 + c] * 2 +
+            srcRgba[(yp * w + xm) * 4 + c] +
+            srcRgba[(yp * w + x) * 4 + c] * 2 +
+            srcRgba[(yp * w + xp) * 4 + c]) /
+          16;
+        const enhanced = Math.max(
+          0,
+          Math.min(255, Math.round(center + (center - blur) * amount + grain)),
+        );
+        out[idx + c] =
+          maskAlpha >= 1
+            ? enhanced
+            : Math.round(center * (1 - maskAlpha) + enhanced * maskAlpha);
       }
       out[idx + 3] = srcRgba[idx + 3];
     }

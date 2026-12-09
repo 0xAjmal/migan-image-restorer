@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { extractRoiClusters } from "./maskRoi";
 
-function createMockMaskCanvas(w: number, h: number, paintedRects: { x: number; y: number; w: number; h: number }[]) {
+function createMockMaskCanvas(
+  w: number,
+  h: number,
+  paintedRects: { x: number; y: number; w: number; h: number }[],
+) {
   const data = new Uint8ClampedArray(w * h * 4).fill(255);
   for (const r of paintedRects) {
     for (let y = r.y; y < r.y + r.h; y++) {
@@ -30,8 +34,8 @@ function createMockMaskCanvas(w: number, h: number, paintedRects: { x: number; y
           }
         }
         return { data: sub };
-      }
-    })
+      },
+    }),
   } as unknown as HTMLCanvasElement;
 }
 
@@ -39,9 +43,13 @@ describe("extractRoiClusters", () => {
   it("separates distant painted regions into independent ROIs", () => {
     const canvas = createMockMaskCanvas(2000, 2000, [
       { x: 20, y: 20, w: 32, h: 32 },
-      { x: 1800, y: 1800, w: 32, h: 32 }
+      { x: 1800, y: 1800, w: 32, h: 32 },
     ]);
-    const clusters = extractRoiClusters(canvas, { x: 0, y: 0, w: 2000, h: 2000 }, 2048);
+    const clusters = extractRoiClusters(
+      canvas,
+      { x: 0, y: 0, w: 2000, h: 2000 },
+      2048,
+    );
     expect(clusters.length).toBe(2);
     expect(clusters[0].roi.w).toBeLessThan(600);
     expect(clusters[1].roi.w).toBeLessThan(600);
@@ -50,15 +58,25 @@ describe("extractRoiClusters", () => {
   it("merges overlapping padded regions", () => {
     const canvas = createMockMaskCanvas(1000, 1000, [
       { x: 100, y: 100, w: 32, h: 32 },
-      { x: 220, y: 100, w: 32, h: 32 }
+      { x: 220, y: 100, w: 32, h: 32 },
     ]);
-    const clusters = extractRoiClusters(canvas, { x: 0, y: 0, w: 1000, h: 1000 }, 2048);
+    const clusters = extractRoiClusters(
+      canvas,
+      { x: 0, y: 0, w: 1000, h: 1000 },
+      2048,
+    );
     expect(clusters.length).toBe(1);
   });
 
   it("enforces maxInferDim budget with downscale flag", () => {
-    const canvas = createMockMaskCanvas(3000, 3000, [{ x: 100, y: 100, w: 1500, h: 1500 }]);
-    const clusters = extractRoiClusters(canvas, { x: 0, y: 0, w: 3000, h: 3000 }, 1024);
+    const canvas = createMockMaskCanvas(3000, 3000, [
+      { x: 100, y: 100, w: 1500, h: 1500 },
+    ]);
+    const clusters = extractRoiClusters(
+      canvas,
+      { x: 0, y: 0, w: 3000, h: 3000 },
+      1024,
+    );
     expect(clusters.length).toBe(1);
     expect(clusters[0].downscaled).toBe(true);
     expect(Math.max(clusters[0].inferW, clusters[0].inferH)).toBe(1024);

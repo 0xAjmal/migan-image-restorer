@@ -16,10 +16,7 @@ const CELL = 8;
 
 function rectsOverlap(a: Rect, b: Rect): boolean {
   return (
-    a.x < b.x + b.w &&
-    a.x + a.w > b.x &&
-    a.y < b.y + b.h &&
-    a.y + a.h > b.y
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
   );
 }
 
@@ -38,7 +35,7 @@ function mergeRects(a: Rect, b: Rect): Rect {
 export function extractRoiClusters(
   maskCanvas: HTMLCanvasElement,
   searchBounds: Rect,
-  maxInferDim: number
+  maxInferDim: number,
 ): RoiCluster[] {
   const fullW = maskCanvas.width;
   const fullH = maskCanvas.height;
@@ -48,7 +45,9 @@ export function extractRoiClusters(
   const bh = Math.min(fullH - by, searchBounds.h);
   if (bw <= 0 || bh <= 0) return [];
 
-  const data = maskCanvas.getContext("2d", { willReadFrequently: true })!.getImageData(bx, by, bw, bh).data;
+  const ctx = maskCanvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return [];
+  const data = ctx.getImageData(bx, by, bw, bh).data;
   const gw = Math.ceil(bw / CELL);
   const gh = Math.ceil(bh / CELL);
   const occupied = new Uint8Array(gw * gh);
@@ -74,7 +73,10 @@ export function extractRoiClusters(
     queue[tail++] = idx;
     visited[idx] = 1;
 
-    let minGx = gw, minGy = gh, maxGx = -1, maxGy = -1;
+    let minGx = gw,
+      minGy = gh,
+      maxGx = -1,
+      maxGy = -1;
     while (head < tail) {
       const cur = queue[head++];
       const gx = cur % gw;
@@ -131,14 +133,14 @@ export function extractRoiClusters(
     }
   }
 
-  return paddedRects.map(roi => {
+  return paddedRects.map((roi) => {
     const maxDim = Math.max(roi.w, roi.h);
     const scale = maxDim > maxInferDim ? maxInferDim / maxDim : 1;
     return {
       roi,
       inferW: Math.max(1, Math.round(roi.w * scale)),
       inferH: Math.max(1, Math.round(roi.h * scale)),
-      downscaled: scale < 1
+      downscaled: scale < 1,
     };
   });
 }

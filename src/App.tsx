@@ -1,20 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExportModal } from "./components/ExportModal";
-import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
-import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
+import type {
+  EditOperation,
+  ImageDocument,
+  MaskCommand,
+  Point,
+} from "./types/document";
 import {
+  applySharpenAndGrain,
+  compositeMaskedRegion,
+} from "./utils/compositing";
+import {
+  type AdjustmentValues,
   applyCanvasAdjustments,
   applyFrameToCanvas,
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
+  type ExpandBgMode,
   expandCanvasForOutpaint,
   fillTransparentForInpaint,
   flipCanvas,
+  type ResizeMode,
+  require2dContext,
   resizeCanvas,
   rotateCanvas,
-  type AdjustmentValues,
-  type ExpandBgMode,
-  type ResizeMode
 } from "./utils/imageOps";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 
@@ -37,7 +46,7 @@ const BASE_FONTS = [
   "Times New Roman",
   "Trebuchet MS",
   "Verdana",
-  "Courier New"
+  "Courier New",
 ];
 
 const MAX_SOURCE_PIXELS = 64_000_000;
@@ -58,7 +67,7 @@ function isDefaultAdj(a: AdjustmentValues): boolean {
 }
 function canvasToObjectUrl(canvas: HTMLCanvasElement): Promise<string> {
   return new Promise((resolve, reject) => {
-    canvas.toBlob(blob => {
+    canvas.toBlob((blob) => {
       if (!blob) reject(new Error("Failed to encode preview blob."));
       else resolve(URL.createObjectURL(blob));
     }, "image/png");
@@ -90,7 +99,7 @@ function drawDab(
   radius: number,
   eraser: boolean,
   hardnessPct: number,
-  opacityPct: number
+  opacityPct: number,
 ) {
   const val = eraser ? 255 : 0;
   const alpha = opacityPct / 100;
@@ -117,7 +126,7 @@ function drawStrokePath(
   brush: number,
   eraser: boolean,
   hardness: number,
-  opacity: number
+  opacity: number,
 ) {
   if (points.length === 0) return;
   const radius = brush / 2;
@@ -135,7 +144,8 @@ function drawStrokePath(
       ctx.lineJoin = "round";
       ctx.beginPath();
       ctx.moveTo(points[0].x, points[0].y);
-      for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+      for (let i = 1; i < points.length; i++)
+        ctx.lineTo(points[i].x, points[i].y);
       ctx.stroke();
     }
     return;
@@ -150,12 +160,25 @@ function drawStrokePath(
     const steps = Math.max(1, Math.ceil(dist / step));
     for (let s = 1; s <= steps; s++) {
       const t = s / steps;
-      drawDab(ctx, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, radius, eraser, hardness, opacity);
+      drawDab(
+        ctx,
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        radius,
+        eraser,
+        hardness,
+        opacity,
+      );
     }
   }
 }
 
-function drawCommand(ctx: CanvasRenderingContext2D, cmd: MaskCommand, w: number, h: number) {
+function drawCommand(
+  ctx: CanvasRenderingContext2D,
+  cmd: MaskCommand,
+  w: number,
+  h: number,
+) {
   if (cmd.kind === "clear") {
     ctx.fillStyle = "white";
     ctx.fillRect(0, 0, w, h);
@@ -177,11 +200,19 @@ function drawCommand(ctx: CanvasRenderingContext2D, cmd: MaskCommand, w: number,
     ctx.fillStyle = "black";
     ctx.beginPath();
     ctx.moveTo(cmd.points[0].x, cmd.points[0].y);
-    for (let i = 1; i < cmd.points.length; i++) ctx.lineTo(cmd.points[i].x, cmd.points[i].y);
+    for (let i = 1; i < cmd.points.length; i++)
+      ctx.lineTo(cmd.points[i].x, cmd.points[i].y);
     ctx.closePath();
     ctx.fill();
   } else if (cmd.kind === "stroke") {
-    drawStrokePath(ctx, cmd.points, cmd.brush, cmd.eraser, cmd.hardness, cmd.opacity);
+    drawStrokePath(
+      ctx,
+      cmd.points,
+      cmd.brush,
+      cmd.eraser,
+      cmd.hardness,
+      cmd.opacity,
+    );
   }
 }
 
@@ -195,10 +226,15 @@ export default function App() {
   const workerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
   const docIdRef = useRef<number>(0);
-  const previewUrlsRef = useRef<{ before: string; after: string }>({ before: "", after: "" });
+  const previewUrlsRef = useRef<{ before: string; after: string }>({
+    before: "",
+    after: "",
+  });
 
   const docRef = useRef<ImageDocument | null>(null);
-  const docStatesRef = useRef<{ canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation }[]>([]);
+  const docStatesRef = useRef<
+    { canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation }[]
+  >([]);
   const docStateIdxRef = useRef<number>(-1);
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -247,7 +283,12 @@ export default function App() {
   const [textStroke, setTextStroke] = useState("#000000");
   const [textX, setTextX] = useState(50);
   const [textY, setTextY] = useState(50);
-  const textDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const textDragRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
   const [framePad, setFramePad] = useState(24);
   const [frameRadius, setFrameRadius] = useState(0);
   const [frameColor, setFrameColor] = useState("#10131a");
@@ -298,17 +339,25 @@ export default function App() {
     setCanUndo(commandIdxRef.current > 0);
     setCanRedo(commandIdxRef.current < commandsRef.current.length);
     setCanUndoEdit(docStateIdxRef.current > 0);
-    setCanRedoEdit(docStateIdxRef.current >= 0 && docStateIdxRef.current < docStatesRef.current.length - 1);
+    setCanRedoEdit(
+      docStateIdxRef.current >= 0 &&
+        docStateIdxRef.current < docStatesRef.current.length - 1,
+    );
   }, []);
 
   const revokePreviewUrls = useCallback(() => {
-    if (previewUrlsRef.current.before) URL.revokeObjectURL(previewUrlsRef.current.before);
-    if (previewUrlsRef.current.after) URL.revokeObjectURL(previewUrlsRef.current.after);
+    if (previewUrlsRef.current.before)
+      URL.revokeObjectURL(previewUrlsRef.current.before);
+    if (previewUrlsRef.current.after)
+      URL.revokeObjectURL(previewUrlsRef.current.after);
     previewUrlsRef.current = { before: "", after: "" };
   }, []);
 
   const paintOverlay = useCallback(
-    (dirty?: Rect | null, preview?: (ctx: CanvasRenderingContext2D, w: number, h: number) => void) => {
+    (
+      dirty?: Rect | null,
+      preview?: (ctx: CanvasRenderingContext2D, w: number, h: number) => void,
+    ) => {
       const mask = maskCanvas.current;
       const overlay = overlayCanvas.current;
       if (!mask || !overlay) return;
@@ -317,7 +366,9 @@ export default function App() {
       if (!ctx || !mctx) return;
 
       const { width, height } = mask;
-      const region = dirty ? clampRect(dirty, width, height) : { x: 0, y: 0, w: width, h: height };
+      const region = dirty
+        ? clampRect(dirty, width, height)
+        : { x: 0, y: 0, w: width, h: height };
       if (region) {
         const src = mctx.getImageData(region.x, region.y, region.w, region.h);
         const out = ctx.createImageData(region.w, region.h);
@@ -334,15 +385,20 @@ export default function App() {
       }
       if (preview) preview(ctx, width, height);
     },
-    []
+    [],
   );
 
   const recomputeBoundsFromMask = useCallback(() => {
     const mask = maskCanvas.current;
     if (!mask) return;
     const { width: w, height: h } = mask;
-    const data = mask.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data;
-    let minX = w, minY = h, maxX = -1, maxY = -1;
+    const data = require2dContext(mask, {
+      willReadFrequently: true,
+    }).getImageData(0, 0, w, h).data;
+    let minX = w,
+      minY = h,
+      maxX = -1,
+      maxY = -1;
     for (let y = 0; y < h; y++) {
       const row = y * w;
       for (let x = 0; x < w; x++) {
@@ -355,15 +411,21 @@ export default function App() {
       }
     }
     maskBoundsRef.current =
-      maxX >= minX && maxY >= minY ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 } : null;
+      maxX >= minX && maxY >= minY
+        ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 }
+        : null;
   }, []);
 
   const replayMask = useCallback(
     (count: number) => {
       const mask = maskCanvas.current;
       if (!mask) return;
-      const mctx = mask.getContext("2d")!;
-      if (checkpointMaskRef.current && checkpointMaskRef.current.width === mask.width && checkpointMaskRef.current.height === mask.height) {
+      const mctx = require2dContext(mask);
+      if (
+        checkpointMaskRef.current &&
+        checkpointMaskRef.current.width === mask.width &&
+        checkpointMaskRef.current.height === mask.height
+      ) {
         mctx.drawImage(checkpointMaskRef.current, 0, 0);
       } else {
         mctx.fillStyle = "white";
@@ -377,7 +439,7 @@ export default function App() {
       recomputeBoundsFromMask();
       paintOverlay(null);
     },
-    [paintOverlay, recomputeBoundsFromMask]
+    [paintOverlay, recomputeBoundsFromMask],
   );
 
   const pushCommand = useCallback(
@@ -385,24 +447,35 @@ export default function App() {
       const next = commandsRef.current.slice(0, commandIdxRef.current);
       next.push(cmd);
       if (next.length > MAX_COMMANDS && maskCanvas.current) {
-        const overflow = next.shift()!;
-        if (!checkpointMaskRef.current || checkpointMaskRef.current.width !== maskCanvas.current.width || checkpointMaskRef.current.height !== maskCanvas.current.height) {
-          const cp = document.createElement("canvas");
-          cp.width = maskCanvas.current.width;
-          cp.height = maskCanvas.current.height;
-          const cpCtx = cp.getContext("2d")!;
-          cpCtx.fillStyle = "white";
-          cpCtx.fillRect(0, 0, cp.width, cp.height);
-          checkpointMaskRef.current = cp;
+        const overflow = next.shift();
+        if (overflow) {
+          if (
+            !checkpointMaskRef.current ||
+            checkpointMaskRef.current.width !== maskCanvas.current.width ||
+            checkpointMaskRef.current.height !== maskCanvas.current.height
+          ) {
+            const cp = document.createElement("canvas");
+            cp.width = maskCanvas.current.width;
+            cp.height = maskCanvas.current.height;
+            const cpCtx = require2dContext(cp);
+            cpCtx.fillStyle = "white";
+            cpCtx.fillRect(0, 0, cp.width, cp.height);
+            checkpointMaskRef.current = cp;
+          }
+          drawCommand(
+            require2dContext(checkpointMaskRef.current),
+            overflow,
+            maskCanvas.current.width,
+            maskCanvas.current.height,
+          );
         }
-        drawCommand(checkpointMaskRef.current.getContext("2d")!, overflow, maskCanvas.current.width, maskCanvas.current.height);
       }
       commandsRef.current = next;
       commandIdxRef.current = next.length;
       if (docRef.current) docRef.current.mask.commands = next;
       syncHistoryFlags();
     },
-    [syncHistoryFlags]
+    [syncHistoryFlags],
   );
 
   const undo = useCallback(() => {
@@ -420,7 +493,11 @@ export default function App() {
   }, [busy, replayMask, syncHistoryFlags]);
 
   const loadWorkingCanvas = useCallback(
-    (source: HTMLCanvasElement, crop?: Rect, customMask?: HTMLCanvasElement) => {
+    (
+      source: HTMLCanvasElement,
+      crop?: Rect,
+      customMask?: HTMLCanvasElement,
+    ) => {
       const base = imageCanvas.current;
       const mask = maskCanvas.current;
       const overlay = overlayCanvas.current;
@@ -428,10 +505,18 @@ export default function App() {
 
       base.width = mask.width = overlay.width = source.width;
       base.height = mask.height = overlay.height = source.height;
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(source, 0, 0);
+      require2dContext(base, { willReadFrequently: true }).drawImage(
+        source,
+        0,
+        0,
+      );
 
-      const mctx = mask.getContext("2d", { willReadFrequently: true })!;
-      if (customMask && customMask.width === source.width && customMask.height === source.height) {
+      const mctx = require2dContext(mask, { willReadFrequently: true });
+      if (
+        customMask &&
+        customMask.width === source.width &&
+        customMask.height === source.height
+      ) {
         mctx.drawImage(customMask, 0, 0);
         recomputeBoundsFromMask();
       } else {
@@ -451,21 +536,32 @@ export default function App() {
       setHasCrop(Boolean(crop));
       setResizeW(source.width);
       setResizeH(source.height);
-      setDimensions(`${source.width.toLocaleString()} × ${source.height.toLocaleString()}`);
+      setDimensions(
+        `${source.width.toLocaleString()} × ${source.height.toLocaleString()}`,
+      );
       if (docRef.current) {
-        docRef.current.working = { width: source.width, height: source.height, crop };
+        docRef.current.working = {
+          width: source.width,
+          height: source.height,
+          crop,
+        };
       }
       syncHistoryFlags();
     },
-    [paintOverlay, recomputeBoundsFromMask, syncHistoryFlags]
+    [paintOverlay, recomputeBoundsFromMask, syncHistoryFlags],
   );
 
   const pushDocumentState = useCallback(
-    (source: HTMLCanvasElement, op?: EditOperation, crop?: Rect, customMask?: HTMLCanvasElement) => {
+    (
+      source: HTMLCanvasElement,
+      op?: EditOperation,
+      crop?: Rect,
+      customMask?: HTMLCanvasElement,
+    ) => {
       const snap = document.createElement("canvas");
       snap.width = source.width;
       snap.height = source.height;
-      snap.getContext("2d")!.drawImage(source, 0, 0);
+      require2dContext(snap).drawImage(source, 0, 0);
 
       const next = docStatesRef.current.slice(0, docStateIdxRef.current + 1);
       next.push({ canvas: snap, crop, op });
@@ -473,11 +569,13 @@ export default function App() {
       docStatesRef.current = next;
       docStateIdxRef.current = next.length - 1;
       if (docRef.current && op) {
-        docRef.current.operations = next.map(s => s.op).filter((x): x is EditOperation => Boolean(x));
+        docRef.current.operations = next
+          .map((s) => s.op)
+          .filter((x): x is EditOperation => Boolean(x));
       }
       loadWorkingCanvas(snap, crop, customMask);
     },
-    [loadWorkingCanvas]
+    [loadWorkingCanvas],
   );
 
   const undoEdit = useCallback(() => {
@@ -489,7 +587,8 @@ export default function App() {
   }, [busy, loadWorkingCanvas]);
 
   const redoEdit = useCallback(() => {
-    if (busy || docStateIdxRef.current >= docStatesRef.current.length - 1) return;
+    if (busy || docStateIdxRef.current >= docStatesRef.current.length - 1)
+      return;
     docStateIdxRef.current += 1;
     const state = docStatesRef.current[docStateIdxRef.current];
     loadWorkingCanvas(state.canvas, state.crop);
@@ -497,16 +596,23 @@ export default function App() {
   }, [busy, loadWorkingCanvas]);
 
   useEffect(() => {
-    const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
+    const gpu = (
+      navigator as Navigator & {
+        gpu?: { requestAdapter: () => Promise<unknown> };
+      }
+    ).gpu;
     if (!gpu) return;
-    gpu.requestAdapter()
-      .then(adapter => {
+    gpu
+      .requestAdapter()
+      .then((adapter) => {
         if (adapter) {
           setWebGpuSupported(true);
           setEngine("webgpu");
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        setWebGpuSupported(false);
+      });
   }, []);
 
   // Live preview of ALL Edit adjustments (including Temp, Tint, Vignette, Pixelate)
@@ -516,12 +622,24 @@ export default function App() {
     const base = imageCanvas.current;
     if (!state || !base) return;
     if (isDefaultAdj(adj)) {
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(state.canvas, 0, 0);
+      require2dContext(base, { willReadFrequently: true }).drawImage(
+        state.canvas,
+        0,
+        0,
+      );
       return;
     }
     const timer = setTimeout(() => {
-      const preview = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(preview, 0, 0);
+      const preview = applyCanvasAdjustments(
+        state.canvas,
+        adj,
+        adjMaskOnly ? maskCanvas.current : null,
+      );
+      require2dContext(base, { willReadFrequently: true }).drawImage(
+        preview,
+        0,
+        0,
+      );
     }, 35);
     return () => clearTimeout(timer);
   }, [adj, adjMaskOnly, workspace, showResult, fileName]);
@@ -543,12 +661,13 @@ export default function App() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        if (e.shiftKey) redo(); else undo();
+        if (e.shiftKey) redo();
+        else undo();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
         e.preventDefault();
         redo();
       } else if (e.key === "?") {
-        setShowShortcuts(s => !s);
+        setShowShortcuts((s) => !s);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -575,12 +694,15 @@ export default function App() {
       const cx = e.clientX - (rect.left + rect.width / 2);
       const cy = e.clientY - (rect.top + rect.height / 2);
       const factor = e.deltaY < 0 ? 1.12 : 0.89;
-      setZoom(prevZoom => {
-        const nextZoom = Math.min(6, Math.max(0.25, Number((prevZoom * factor).toFixed(3))));
+      setZoom((prevZoom) => {
+        const nextZoom = Math.min(
+          6,
+          Math.max(0.25, Number((prevZoom * factor).toFixed(3))),
+        );
         const ratio = nextZoom / prevZoom;
-        setPan(p => ({
+        setPan((p) => ({
           x: Math.round(cx - (cx - p.x) * ratio),
-          y: Math.round(cy - (cy - p.y) * ratio)
+          y: Math.round(cy - (cy - p.y) * ratio),
         }));
         return nextZoom;
       });
@@ -601,7 +723,9 @@ export default function App() {
       URL.revokeObjectURL(url);
       if (img.naturalWidth * img.naturalHeight > MAX_SOURCE_PIXELS) {
         setStatus("error");
-        setMessage(`Image (${img.naturalWidth.toLocaleString()} × ${img.naturalHeight.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser memory limit.`);
+        setMessage(
+          `Image (${img.naturalWidth.toLocaleString()} × ${img.naturalHeight.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser memory limit.`,
+        );
         return;
       }
       docIdRef.current += 1;
@@ -614,7 +738,7 @@ export default function App() {
       const docCanvas = document.createElement("canvas");
       docCanvas.width = img.naturalWidth;
       docCanvas.height = img.naturalHeight;
-      docCanvas.getContext("2d")!.drawImage(img, 0, 0);
+      require2dContext(docCanvas).drawImage(img, 0, 0);
 
       docRef.current = {
         id: String(docIdRef.current),
@@ -623,33 +747,55 @@ export default function App() {
           blob: file,
           width: img.naturalWidth,
           height: img.naturalHeight,
-          format: file.type
+          format: file.type,
         },
         working: { width: img.naturalWidth, height: img.naturalHeight },
         operations: [],
-        mask: { commands: [] }
+        mask: { commands: [] },
       };
 
-      const sizeStr = file.size >= 1048576 ? `${(file.size / 1048576).toFixed(2)} MB` : `${Math.round(file.size / 1024)} KB`;
-      setImgInfo(`${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`);
+      const sizeStr =
+        file.size >= 1048576
+          ? `${(file.size / 1048576).toFixed(2)} MB`
+          : `${Math.round(file.size / 1024)} KB`;
+      setImgInfo(
+        `${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`,
+      );
       setAdj(DEFAULT_ADJUSTMENTS);
       setStraightenDeg(0);
       docStatesRef.current = [];
       docStateIdxRef.current = -1;
       pushDocumentState(docCanvas);
       setFileName(file.name);
-      setMessage("Image loaded. Use Restore, Edit, Outpaint, or Enhance tabs above.");
+      setMessage(
+        "Image loaded. Use Restore, Edit, Outpaint, or Enhance tabs above.",
+      );
     };
-    img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode this image."); };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      setMessage("Could not decode this image.");
+    };
     img.src = url;
   }
 
   function pointerPosition(e: React.PointerEvent<HTMLCanvasElement>): Point {
-    const canvas = overlayCanvas.current!;
+    const canvas = overlayCanvas.current ?? e.currentTarget;
     const rect = canvas.getBoundingClientRect();
     return {
-      x: Math.max(0, Math.min(canvas.width, (e.clientX - rect.left) * (canvas.width / rect.width))),
-      y: Math.max(0, Math.min(canvas.height, (e.clientY - rect.top) * (canvas.height / rect.height)))
+      x: Math.max(
+        0,
+        Math.min(
+          canvas.width,
+          (e.clientX - rect.left) * (canvas.width / rect.width),
+        ),
+      ),
+      y: Math.max(
+        0,
+        Math.min(
+          canvas.height,
+          (e.clientY - rect.top) * (canvas.height / rect.height),
+        ),
+      ),
     };
   }
 
@@ -658,11 +804,16 @@ export default function App() {
       x: Math.round(Math.min(a.x, b.x)),
       y: Math.round(Math.min(a.y, b.y)),
       w: Math.round(Math.abs(b.x - a.x)),
-      h: Math.round(Math.abs(b.y - a.y))
+      h: Math.round(Math.abs(b.y - a.y)),
     };
   }
 
-  function drawCropPreview(ctx: CanvasRenderingContext2D, cw: number, ch: number, r: Rect) {
+  function drawCropPreview(
+    ctx: CanvasRenderingContext2D,
+    cw: number,
+    ch: number,
+    r: Rect,
+  ) {
     ctx.save();
     ctx.fillStyle = "rgba(8, 12, 18, 0.62)";
     ctx.fillRect(0, 0, cw, ch);
@@ -691,11 +842,12 @@ export default function App() {
     if (tool === "brush" || tool === "eraser") {
       lastPtRef.current = p;
       activeStrokeRef.current = [p];
-      const ctx = maskCanvas.current.getContext("2d")!;
+      const ctx = require2dContext(maskCanvas.current);
       drawDab(ctx, p.x, p.y, brush / 2, tool === "eraser", hardness, opacity);
       const r = Math.ceil(brush / 2) + 2;
       const dirty: Rect = { x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 };
-      if (tool === "brush") maskBoundsRef.current = mergeBounds(maskBoundsRef.current, dirty);
+      if (tool === "brush")
+        maskBoundsRef.current = mergeBounds(maskBoundsRef.current, dirty);
       paintOverlay(dirty);
     } else if (tool === "box" || tool === "crop") {
       shapeStartRef.current = p;
@@ -706,7 +858,10 @@ export default function App() {
 
   function movePointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (panningRef.current) {
-      setPan({ x: e.clientX - panStartRef.current.x, y: e.clientY - panStartRef.current.y });
+      setPan({
+        x: e.clientX - panStartRef.current.x,
+        y: e.clientY - panStartRef.current.y,
+      });
       return;
     }
     if (!drawingRef.current || !maskCanvas.current) return;
@@ -718,8 +873,15 @@ export default function App() {
       const dy = p.y - prev.y;
       if (dx * dx + dy * dy < 4) return;
 
-      const ctx = maskCanvas.current.getContext("2d")!;
-      drawStrokePath(ctx, [prev, p], brush, tool === "eraser", hardness, opacity);
+      const ctx = require2dContext(maskCanvas.current);
+      drawStrokePath(
+        ctx,
+        [prev, p],
+        brush,
+        tool === "eraser",
+        hardness,
+        opacity,
+      );
       lastPtRef.current = p;
       activeStrokeRef.current.push(p);
 
@@ -729,7 +891,8 @@ export default function App() {
       const maxX = Math.max(prev.x, p.x) + pad;
       const maxY = Math.max(prev.y, p.y) + pad;
       const dirty: Rect = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
-      if (tool === "brush") maskBoundsRef.current = mergeBounds(maskBoundsRef.current, dirty);
+      if (tool === "brush")
+        maskBoundsRef.current = mergeBounds(maskBoundsRef.current, dirty);
       paintOverlay(dirty);
     } else if (tool === "box" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
@@ -775,14 +938,21 @@ export default function App() {
     if (!drawingRef.current || !maskCanvas.current) return;
     drawingRef.current = false;
     const p = pointerPosition(e);
-    const mctx = maskCanvas.current.getContext("2d")!;
+    const mctx = require2dContext(maskCanvas.current);
 
     if (tool === "brush" || tool === "eraser") {
       lastPtRef.current = null;
       const pts = activeStrokeRef.current;
       activeStrokeRef.current = [];
       if (pts.length > 0) {
-        pushCommand({ kind: "stroke", eraser: tool === "eraser", brush, hardness, opacity, points: pts });
+        pushCommand({
+          kind: "stroke",
+          eraser: tool === "eraser",
+          brush,
+          hardness,
+          opacity,
+          points: pts,
+        });
         if (tool === "eraser") recomputeBoundsFromMask();
       }
     } else if (tool === "box" && shapeStartRef.current) {
@@ -804,7 +974,10 @@ export default function App() {
         mctx.fillStyle = "black";
         mctx.beginPath();
         mctx.moveTo(pts[0].x, pts[0].y);
-        let minX = pts[0].x, minY = pts[0].y, maxX = pts[0].x, maxY = pts[0].y;
+        let minX = pts[0].x,
+          minY = pts[0].y,
+          maxX = pts[0].x,
+          maxY = pts[0].y;
         for (let i = 1; i < pts.length; i++) {
           mctx.lineTo(pts[i].x, pts[i].y);
           if (pts[i].x < minX) minX = pts[i].x;
@@ -814,7 +987,12 @@ export default function App() {
         }
         mctx.closePath();
         mctx.fill();
-        const bounds = { x: Math.floor(minX), y: Math.floor(minY), w: Math.ceil(maxX - minX) + 1, h: Math.ceil(maxY - minY) + 1 };
+        const bounds = {
+          x: Math.floor(minX),
+          y: Math.floor(minY),
+          w: Math.ceil(maxX - minX) + 1,
+          h: Math.ceil(maxY - minY) + 1,
+        };
         maskBoundsRef.current = mergeBounds(maskBoundsRef.current, bounds);
         pushCommand({ kind: "lasso", points: pts });
         paintOverlay(bounds);
@@ -827,7 +1005,9 @@ export default function App() {
       if (r.w >= 16 && r.h >= 16) {
         setCropRect(r);
         paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
-        setMessage(`Crop region: ${r.w} × ${r.h} px. Click Apply crop or Cancel.`);
+        setMessage(
+          `Crop region: ${r.w} × ${r.h} px. Click Apply crop or Cancel.`,
+        );
       } else {
         setCropRect(null);
         paintOverlay(null);
@@ -841,10 +1021,31 @@ export default function App() {
     const cropped = document.createElement("canvas");
     cropped.width = cropRect.w;
     cropped.height = cropRect.h;
-    cropped.getContext("2d")!.drawImage(base, cropRect.x, cropRect.y, cropRect.w, cropRect.h, 0, 0, cropRect.w, cropRect.h);
-    pushDocumentState(cropped, { id: String(Date.now()), kind: "crop", label: `Crop (${cropRect.w}×${cropRect.h})`, crop: cropRect }, cropRect);
+    require2dContext(cropped).drawImage(
+      base,
+      cropRect.x,
+      cropRect.y,
+      cropRect.w,
+      cropRect.h,
+      0,
+      0,
+      cropRect.w,
+      cropRect.h,
+    );
+    pushDocumentState(
+      cropped,
+      {
+        id: String(Date.now()),
+        kind: "crop",
+        label: `Crop (${cropRect.w}×${cropRect.h})`,
+        crop: cropRect,
+      },
+      cropRect,
+    );
     setTool("brush");
-    setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
+    setMessage(
+      `Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`,
+    );
   }
 
   function resetCrop() {
@@ -865,7 +1066,7 @@ export default function App() {
   function clearMask() {
     const mask = maskCanvas.current;
     if (!mask) return;
-    const ctx = mask.getContext("2d")!;
+    const ctx = require2dContext(mask);
     ctx.fillStyle = "white";
     ctx.fillRect(0, 0, mask.width, mask.height);
     maskBoundsRef.current = null;
@@ -877,7 +1078,12 @@ export default function App() {
   function invertMask() {
     const mask = maskCanvas.current;
     if (!mask) return;
-    drawCommand(mask.getContext("2d")!, { kind: "invert" }, mask.width, mask.height);
+    drawCommand(
+      require2dContext(mask),
+      { kind: "invert" },
+      mask.width,
+      mask.height,
+    );
     recomputeBoundsFromMask();
     pushCommand({ kind: "invert" });
     paintOverlay(null);
@@ -887,7 +1093,12 @@ export default function App() {
   function selectAllMask() {
     const mask = maskCanvas.current;
     if (!mask) return;
-    drawCommand(mask.getContext("2d")!, { kind: "selectAll" }, mask.width, mask.height);
+    drawCommand(
+      require2dContext(mask),
+      { kind: "selectAll" },
+      mask.width,
+      mask.height,
+    );
     maskBoundsRef.current = { x: 0, y: 0, w: mask.width, h: mask.height };
     pushCommand({ kind: "selectAll" });
     paintOverlay(null);
@@ -897,7 +1108,7 @@ export default function App() {
   function saveMaskPng() {
     const mask = maskCanvas.current;
     if (!mask) return;
-    mask.toBlob(blob => {
+    mask.toBlob((blob) => {
       if (!blob) return;
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -914,13 +1125,17 @@ export default function App() {
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(url);
-      const mask = maskCanvas.current!;
-      mask.getContext("2d")!.drawImage(img, 0, 0, mask.width, mask.height);
+      const mask = maskCanvas.current;
+      if (!mask) return;
+      require2dContext(mask).drawImage(img, 0, 0, mask.width, mask.height);
       recomputeBoundsFromMask();
       paintOverlay(null);
       setMessage("Loaded mask image.");
     };
-    img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode mask file."); };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      setMessage("Could not decode mask file.");
+    };
     img.src = url;
   }
 
@@ -929,15 +1144,27 @@ export default function App() {
     const base = imageCanvas.current;
     if (!base || resizeW < 1 || resizeH < 1) return;
     const resized = resizeCanvas(base, resizeW, resizeH, resizeMode);
-    pushDocumentState(resized, { id: String(Date.now()), kind: "enhance", label: `Resize (${resized.width}×${resized.height})`, scale: 1 });
-    setMessage(`Resized working image to ${resized.width} × ${resized.height} px.`);
+    pushDocumentState(resized, {
+      id: String(Date.now()),
+      kind: "enhance",
+      label: `Resize (${resized.width}×${resized.height})`,
+      scale: 1,
+    });
+    setMessage(
+      `Resized working image to ${resized.width} × ${resized.height} px.`,
+    );
   }
 
   function applyRotate(deg: number) {
     const base = imageCanvas.current;
     if (!base) return;
     const rotated = rotateCanvas(base, deg);
-    pushDocumentState(rotated, { id: String(Date.now()), kind: "crop", label: `Rotate ${deg}°`, crop: { x: 0, y: 0, w: rotated.width, h: rotated.height } });
+    pushDocumentState(rotated, {
+      id: String(Date.now()),
+      kind: "crop",
+      label: `Rotate ${deg}°`,
+      crop: { x: 0, y: 0, w: rotated.width, h: rotated.height },
+    });
     setStraightenDeg(0);
     setMessage(`Rotated image by ${deg}°.`);
   }
@@ -946,15 +1173,29 @@ export default function App() {
     const base = imageCanvas.current;
     if (!base) return;
     const flipped = flipCanvas(base, h, v);
-    pushDocumentState(flipped, { id: String(Date.now()), kind: "crop", label: h ? "Flip horizontal" : "Flip vertical", crop: { x: 0, y: 0, w: flipped.width, h: flipped.height } });
+    pushDocumentState(flipped, {
+      id: String(Date.now()),
+      kind: "crop",
+      label: h ? "Flip horizontal" : "Flip vertical",
+      crop: { x: 0, y: 0, w: flipped.width, h: flipped.height },
+    });
     setMessage(`Flipped image ${h ? "horizontally" : "vertically"}.`);
   }
 
   function applyAdjustments() {
     const base = imageCanvas.current;
     if (!base) return;
-    const out = applyCanvasAdjustments(base, adj, adjMaskOnly ? maskCanvas.current : null);
-    pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
+    const out = applyCanvasAdjustments(
+      base,
+      adj,
+      adjMaskOnly ? maskCanvas.current : null,
+    );
+    pushDocumentState(out, {
+      id: String(Date.now()),
+      kind: "enhance",
+      label: "Color/Tone adjustments",
+      scale: 1,
+    });
     setAdj(DEFAULT_ADJUSTMENTS);
     setMessage("Adjustments applied to working image.");
   }
@@ -973,22 +1214,33 @@ export default function App() {
       fontFamily: textFont,
       color: textColor,
       strokeColor: textStroke,
-      align: "center"
+      align: "center",
     });
-    pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: `Text "${textInput.slice(0, 12)}"`, scale: 1 });
+    pushDocumentState(out, {
+      id: String(Date.now()),
+      kind: "enhance",
+      label: `Text "${textInput.slice(0, 12)}"`,
+      scale: 1,
+    });
     setTextActive(false);
     setMessage("Text committed to image.");
   }
 
   async function loadSystemFonts() {
-    const w = window as Window & { queryLocalFonts?: () => Promise<{ family: string }[]> };
+    const w = window as Window & {
+      queryLocalFonts?: () => Promise<{ family: string }[]>;
+    };
     if (!w.queryLocalFonts) {
-      setMessage("Local Font Access API is not supported in this browser; using built-in font list.");
+      setMessage(
+        "Local Font Access API is not supported in this browser; using built-in font list.",
+      );
       return;
     }
     try {
       const fonts = await w.queryLocalFonts();
-      const unique = Array.from(new Set([...BASE_FONTS, ...fonts.map(f => f.family)])).sort((a, b) => a.localeCompare(b));
+      const unique = Array.from(
+        new Set([...BASE_FONTS, ...fonts.map((f) => f.family)]),
+      ).sort((a, b) => a.localeCompare(b));
       setAvailableFonts(unique);
       setMessage(`Loaded ${unique.length} system & web fonts.`);
     } catch {
@@ -1000,13 +1252,25 @@ export default function App() {
     const base = imageCanvas.current;
     if (!base) return;
     const out = applyFrameToCanvas(base, framePad, frameRadius, frameColor);
-    pushDocumentState(out, { id: String(Date.now()), kind: "crop", label: `Frame (+${framePad}px)`, crop: { x: 0, y: 0, w: out.width, h: out.height } });
+    pushDocumentState(out, {
+      id: String(Date.now()),
+      kind: "crop",
+      label: `Frame (+${framePad}px)`,
+      crop: { x: 0, y: 0, w: out.width, h: out.height },
+    });
     setMessage(`Frame applied (${out.width} × ${out.height} px).`);
   }
 
   // Expand / Outpaint workspace (automatic transparent-border preview from committed state)
   const previewOutpaint = useCallback(
-    (l: number, r: number, t: number, b: number, ax: 0 | 1 | 2, ay: 0 | 1 | 2) => {
+    (
+      l: number,
+      r: number,
+      t: number,
+      b: number,
+      ax: 0 | 1 | 2,
+      ay: 0 | 1 | 2,
+    ) => {
       const state = docStatesRef.current[docStateIdxRef.current];
       if (!state) return;
       const src = state.canvas;
@@ -1018,7 +1282,9 @@ export default function App() {
       const targetH = src.height + t + b;
       if (targetW * targetH > MAX_SOURCE_PIXELS) {
         setStatus("error");
-        setMessage(`Expanded canvas (${targetW} × ${targetH}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`);
+        setMessage(
+          `Expanded canvas (${targetW} × ${targetH}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`,
+        );
         return;
       }
       const { canvas, mask } = expandCanvasForOutpaint(
@@ -1026,13 +1292,15 @@ export default function App() {
         targetW,
         targetH,
         l + r > 0 ? (l === 0 ? 0 : r === 0 ? 2 : ax) : 1,
-        t + b > 0 ? (t === 0 ? 0 : b === 0 ? 2 : ay) : 1
+        t + b > 0 ? (t === 0 ? 0 : b === 0 ? 2 : ay) : 1,
       );
       loadWorkingCanvas(canvas, state.crop, mask);
       setStatus("ready");
-      setMessage(`Outpaint preview: ${targetW.toLocaleString()} × ${targetH.toLocaleString()} px. Click Generate Outpaint to fill.`);
+      setMessage(
+        `Outpaint preview: ${targetW.toLocaleString()} × ${targetH.toLocaleString()} px. Click Generate Outpaint to fill.`,
+      );
     },
-    [loadWorkingCanvas]
+    [loadWorkingCanvas],
   );
 
   function applyOutpaintRatio(targetRatio: number, label: string) {
@@ -1056,7 +1324,9 @@ export default function App() {
     setExpandTop(t);
     setExpandBottom(b);
     previewOutpaint(l, r, t, b, anchorX, anchorY);
-    setMessage(`Preset ${label}: ${src.width + addW} × ${src.height + addH} px ready.`);
+    setMessage(
+      `Preset ${label}: ${src.width + addW} × ${src.height + addH} px ready.`,
+    );
   }
 
   function applyUniformExpand(px: number) {
@@ -1069,7 +1339,10 @@ export default function App() {
 
   function getWorker(): Worker {
     if (!workerRef.current) {
-      workerRef.current = new Worker(new URL("./worker/inpaintWorker.ts", import.meta.url), { type: "module" });
+      workerRef.current = new Worker(
+        new URL("./worker/inpaintWorker.ts", import.meta.url),
+        { type: "module" },
+      );
     }
     return workerRef.current;
   }
@@ -1084,7 +1357,10 @@ export default function App() {
     setMessage("Cancelled. Worker reset.");
   }
 
-  function runWorkerTask(payload: Record<string, unknown>, transfer: Transferable[]): Promise<{ rgba: ArrayBuffer; width: number; height: number }> {
+  function runWorkerTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[],
+  ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> {
     return new Promise((resolve, reject) => {
       const requestId = ++reqIdRef.current;
       const worker = getWorker();
@@ -1097,15 +1373,23 @@ export default function App() {
           const mbLoaded = (msg.loaded / 1048576).toFixed(1);
           const label = msg.label || "model";
           if (msg.total > 0) {
-            const pct = Math.min(100, Math.round((msg.loaded / msg.total) * 100));
+            const pct = Math.min(
+              100,
+              Math.round((msg.loaded / msg.total) * 100),
+            );
             const mbTotal = (msg.total / 1048576).toFixed(1);
             setProgress(pct);
-            setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
+            setMessage(
+              `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`,
+            );
           } else {
             setMessage(`Downloading ${label}… ${mbLoaded} MB`);
           }
         } else if (msg.type === "tileProgress") {
-          const pct = Math.min(100, Math.round((msg.current / msg.total) * 100));
+          const pct = Math.min(
+            100,
+            Math.round((msg.current / msg.total) * 100),
+          );
           setProgress(pct);
           setStatus("running");
           setMessage(msg.message);
@@ -1129,14 +1413,23 @@ export default function App() {
     });
   }
 
-  async function showComparison(beforeCanvas: HTMLCanvasElement, afterCanvas: HTMLCanvasElement, doneMsg: string) {
-    const [bUrl, aUrl] = await Promise.all([canvasToObjectUrl(beforeCanvas), canvasToObjectUrl(afterCanvas)]);
+  async function showComparison(
+    beforeCanvas: HTMLCanvasElement,
+    afterCanvas: HTMLCanvasElement,
+    doneMsg: string,
+  ) {
+    const [bUrl, aUrl] = await Promise.all([
+      canvasToObjectUrl(beforeCanvas),
+      canvasToObjectUrl(afterCanvas),
+    ]);
     revokePreviewUrls();
     previewUrlsRef.current = { before: bUrl, after: aUrl };
     resultCanvasRef.current = afterCanvas;
     setBeforeUrl(bUrl);
     setAfterUrl(aUrl);
-    setDimensions(`${afterCanvas.width.toLocaleString()} × ${afterCanvas.height.toLocaleString()}`);
+    setDimensions(
+      `${afterCanvas.width.toLocaleString()} × ${afterCanvas.height.toLocaleString()}`,
+    );
     setSplit(50);
     setShowResult(true);
     setStatus("ready");
@@ -1149,11 +1442,17 @@ export default function App() {
     const mask = maskCanvas.current;
     if (!image || !mask || !fileName || busy) return;
 
-    const bounds = maskBoundsRef.current ? clampRect(maskBoundsRef.current, mask.width, mask.height) : null;
-    const clusters = bounds ? extractRoiClusters(mask, bounds, Number(procRes)) : [];
+    const bounds = maskBoundsRef.current
+      ? clampRect(maskBoundsRef.current, mask.width, mask.height)
+      : null;
+    const clusters = bounds
+      ? extractRoiClusters(mask, bounds, Number(procRes))
+      : [];
     if (clusters.length === 0) {
       setStatus("error");
-      setMessage("Paint a repair mask over the area you want to restore first.");
+      setMessage(
+        "Paint a repair mask over the area you want to restore first.",
+      );
       return;
     }
 
@@ -1165,7 +1464,7 @@ export default function App() {
     const outCanvas = document.createElement("canvas");
     outCanvas.width = image.width;
     outCanvas.height = image.height;
-    const outCtx = outCanvas.getContext("2d", { willReadFrequently: true })!;
+    const outCtx = require2dContext(outCanvas, { willReadFrequently: true });
     outCtx.drawImage(image, 0, 0);
 
     const ortPath = new URL("ort/", window.location.href).href;
@@ -1175,14 +1474,26 @@ export default function App() {
         if (docIdRef.current !== activeDocId) return;
         const { roi, inferW, inferH, downscaled } = clusters[i];
         setMessage(
-          `Restoring region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`
+          `Restoring region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`,
         );
 
         const roiImgCanvas = document.createElement("canvas");
         roiImgCanvas.width = inferW;
         roiImgCanvas.height = inferH;
-        const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
-        roiImgCtx.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+        const roiImgCtx = require2dContext(roiImgCanvas, {
+          willReadFrequently: true,
+        });
+        roiImgCtx.drawImage(
+          image,
+          roi.x,
+          roi.y,
+          roi.w,
+          roi.h,
+          0,
+          0,
+          inferW,
+          inferH,
+        );
 
         const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
         fillTransparentForInpaint(roiImgData, expandBg, expandSolid);
@@ -1190,84 +1501,156 @@ export default function App() {
         const roiMaskCanvas = document.createElement("canvas");
         roiMaskCanvas.width = inferW;
         roiMaskCanvas.height = inferH;
-        const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+        const rmCtx = require2dContext(roiMaskCanvas, {
+          willReadFrequently: true,
+        });
         rmCtx.imageSmoothingEnabled = false;
         rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
 
         const imgBuf = roiImgData.data.buffer.slice(0);
-        const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer.slice(0);
+        const maskBuf = rmCtx
+          .getImageData(0, 0, inferW, inferH)
+          .data.buffer.slice(0);
 
         const res = await runWorkerTask(
-          { type: "run", ortPath, engine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
-          [imgBuf, maskBuf]
+          {
+            type: "run",
+            ortPath,
+            engine,
+            width: inferW,
+            height: inferH,
+            imageRgba: imgBuf,
+            maskRgba: maskBuf,
+          },
+          [imgBuf, maskBuf],
         );
         if (docIdRef.current !== activeDocId) return;
 
         const rawRoi = document.createElement("canvas");
         rawRoi.width = res.width;
         rawRoi.height = res.height;
-        rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+        require2dContext(rawRoi, { willReadFrequently: true }).putImageData(
+          new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+          0,
+          0,
+        );
 
         const roiScaled = document.createElement("canvas");
         roiScaled.width = roi.w;
         roiScaled.height = roi.h;
-        roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
+        require2dContext(roiScaled, { willReadFrequently: true }).drawImage(
+          rawRoi,
+          0,
+          0,
+          roi.w,
+          roi.h,
+        );
 
         const featherMaskCanvas = document.createElement("canvas");
         featherMaskCanvas.width = roi.w;
         featherMaskCanvas.height = roi.h;
-        const fmCtx = featherMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+        const fmCtx = require2dContext(featherMaskCanvas, {
+          willReadFrequently: true,
+        });
         if (featherPx > 0) fmCtx.filter = `blur(${featherPx}px)`;
         fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
         fmCtx.filter = "none";
 
         const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
-        const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
-        const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
+        const repRoi = require2dContext(roiScaled).getImageData(
+          0,
+          0,
+          roi.w,
+          roi.h,
+        );
+        const rawMaskRoi = require2dContext(mask).getImageData(
+          roi.x,
+          roi.y,
+          roi.w,
+          roi.h,
+        );
         const maskRoi = fmCtx.getImageData(0, 0, roi.w, roi.h);
         // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
         for (let p = 0; p < maskRoi.data.length; p += 4) {
           if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
         }
-        const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
-        outCtx.putImageData(new ImageData(new Uint8ClampedArray(blended), roi.w, roi.h), roi.x, roi.y);
+        const blended = compositeMaskedRegion(
+          origRoi.data,
+          repRoi.data,
+          maskRoi.data,
+        );
+        outCtx.putImageData(
+          new ImageData(new Uint8ClampedArray(blended), roi.w, roi.h),
+          roi.x,
+          roi.y,
+        );
       }
 
       if (docIdRef.current !== activeDocId) return;
-      await showComparison(image, outCanvas, `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`);
+      await showComparison(
+        image,
+        outCanvas,
+        `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`,
+      );
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
       setStatus("error");
       setProgress(null);
-      setMessage(`Inference failed: ${detail}. Try WASM if WebGPU ran out of memory, or lower ROI budget.`);
+      setMessage(
+        `Inference failed: ${detail}. Try WASM if WebGPU ran out of memory, or lower ROI budget.`,
+      );
     } finally {
       setBusy(false);
     }
   }
 
   async function enhance() {
-    const source = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+    const source =
+      showResult && resultCanvasRef.current
+        ? resultCanvasRef.current
+        : imageCanvas.current;
     if (!source || !fileName || busy) return;
 
     if (enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") {
       const w = source.width;
       const h = source.height;
-      const src = source.getContext("2d")!.getImageData(0, 0, w, h);
+      const src = require2dContext(source).getImageData(0, 0, w, h);
       let maskData: Uint8ClampedArray | undefined;
-      if (enhanceMaskOnly && maskCanvas.current && maskCanvas.current.width === w && maskCanvas.current.height === h) {
-        maskData = maskCanvas.current.getContext("2d")!.getImageData(0, 0, w, h).data;
+      if (
+        enhanceMaskOnly &&
+        maskCanvas.current &&
+        maskCanvas.current.width === w &&
+        maskCanvas.current.height === h
+      ) {
+        maskData = require2dContext(maskCanvas.current).getImageData(
+          0,
+          0,
+          w,
+          h,
+        ).data;
       }
       const grain = enhanceMode === "sharpen_grain" ? grainAmount : 0;
-      const outData = applySharpenAndGrain(src.data, w, h, detailAmount, grain, maskData);
+      const outData = applySharpenAndGrain(
+        src.data,
+        w,
+        h,
+        detailAmount,
+        grain,
+        maskData,
+      );
       const outCanvas = document.createElement("canvas");
       outCanvas.width = w;
       outCanvas.height = h;
-      outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(outData), w, h), 0, 0);
+      require2dContext(outCanvas).putImageData(
+        new ImageData(new Uint8ClampedArray(outData), w, h),
+        0,
+        0,
+      );
       await showComparison(
         source,
         outCanvas,
-        `${enhanceMode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`
+        `${enhanceMode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`,
       );
       return;
     }
@@ -1280,20 +1663,38 @@ export default function App() {
 
     const w = source.width;
     const h = source.height;
-    const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer.slice(0);
+    const imgBuf = require2dContext(source)
+      .getImageData(0, 0, w, h)
+      .data.buffer.slice(0);
     const ortPath = new URL("ort/", window.location.href).href;
 
     try {
       const res = await runWorkerTask(
-        { type: "enhance", ortPath, engine, modelKey: enhanceMode, width: w, height: h, imageRgba: imgBuf },
-        [imgBuf]
+        {
+          type: "enhance",
+          ortPath,
+          engine,
+          modelKey: enhanceMode,
+          width: w,
+          height: h,
+          imageRgba: imgBuf,
+        },
+        [imgBuf],
       );
       if (docIdRef.current !== activeDocId) return;
       const outCanvas = document.createElement("canvas");
       outCanvas.width = res.width;
       outCanvas.height = res.height;
-      outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-      await showComparison(source, outCanvas, "AI upscale complete. Compare or export.");
+      require2dContext(outCanvas).putImageData(
+        new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+        0,
+        0,
+      );
+      await showComparison(
+        source,
+        outCanvas,
+        "AI upscale complete. Compare or export.",
+      );
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
@@ -1305,10 +1706,15 @@ export default function App() {
     }
   }
 
-  function useResultAsInput() {
+  function applyResultAsInput() {
     const res = resultCanvasRef.current;
     if (!res) return;
-    pushDocumentState(res, { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 });
+    pushDocumentState(res, {
+      id: String(Date.now()),
+      kind: "restore",
+      label: "Applied AI result",
+      regions: 1,
+    });
     setMessage("Result committed to document history.");
   }
 
@@ -1324,65 +1730,150 @@ export default function App() {
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0) return;
     const currentScale = rect.width / canvas.width;
-    setZoom(z => Math.min(6, Math.max(0.25, Number((z / currentScale).toFixed(3)))));
+    setZoom((z) =>
+      Math.min(6, Math.max(0.25, Number((z / currentScale).toFixed(3)))),
+    );
     setPan({ x: 0, y: 0 });
   }
 
-  const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+  const exportSource =
+    showResult && resultCanvasRef.current
+      ? resultCanvasRef.current
+      : imageCanvas.current;
 
   return (
     <main className="app-shell">
       <header className="topbar">
         <div className="brand">
           <img src="./logo.svg" alt="Kroma Studio" className="brand-logo" />
-          <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
+          <div>
+            <strong>KROMA STUDIO</strong>
+            <span>LOCAL EDITOR · AI RESTORATION</span>
+          </div>
         </div>
         <nav className="nav-tabs">
-          {(["restore", "edit", "expand", "enhance"] as WorkspaceTab[]).map(tab => (
-            <button
-              key={tab}
-              className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => { setWorkspace(tab); if (tab !== "restore") setCropRect(null); }}
-              disabled={busy}
-            >
-              {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : "Enhance"}
-            </button>
-          ))}
+          {(["restore", "edit", "expand", "enhance"] as WorkspaceTab[]).map(
+            (tab) => (
+              <button
+                type="button"
+                key={tab}
+                className={`nav-tab ${workspace === tab ? "active" : ""}`}
+                onClick={() => {
+                  setWorkspace(tab);
+                  if (tab !== "restore") setCropRect(null);
+                }}
+                disabled={busy}
+              >
+                {tab === "restore"
+                  ? "Restore"
+                  : tab === "edit"
+                    ? "Edit"
+                    : tab === "expand"
+                      ? "Outpaint"
+                      : "Enhance"}
+              </button>
+            ),
+          )}
         </nav>
         <div className="topbar-right">
-          <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
-          <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
+          <button
+            type="button"
+            className="subtle small-btn"
+            onClick={() => setShowShortcuts((s) => !s)}
+            title="Keyboard shortcuts (?)"
+          >
+            ?
+          </button>
+          <button
+            type="button"
+            className="primary small-btn"
+            onClick={() => setShowExport(true)}
+            disabled={!fileName || busy}
+          >
+            ↓ Export
+          </button>
         </div>
       </header>
 
       {showShortcuts && (
         <div className="shortcuts-bar">
-          <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
-          <span><b>Scroll</b> Zoom toward cursor</span>
-          <span><b>Space + Drag</b> Pan canvas</span>
-          <span><b>?</b> Toggle shortcuts</span>
+          <span>
+            <b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask
+          </span>
+          <span>
+            <b>Scroll</b> Zoom toward cursor
+          </span>
+          <span>
+            <b>Space + Drag</b> Pan canvas
+          </span>
+          <span>
+            <b>?</b> Toggle shortcuts
+          </span>
         </div>
       )}
 
       <section className="workspace">
         <div className="toolbar">
           <div className="file-control">
-            <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
-            <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden onChange={e => openImage(e.target.files?.[0])} />
-            <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => fileRef.current?.click()}
+              disabled={busy}
+            >
+              ＋ Open image
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/bmp"
+              hidden
+              onChange={(e) => openImage(e.target.files?.[0])}
+            />
+            <div className="file-meta">
+              <strong>{fileName || "No image selected"}</strong>
+              <span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span>
+            </div>
           </div>
           <div className="tool-actions">
-            <button className="subtle small-btn" onClick={undoEdit} disabled={!canUndoEdit || busy}>↶ Undo edit</button>
-            <button className="subtle small-btn" onClick={redoEdit} disabled={!canRedoEdit || busy}>↷ Redo edit</button>
-            <label className="engine-select" title="Caps per-ROI inference dimensions">ROI budget
-              <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={busy}>
+            <button
+              type="button"
+              className="subtle small-btn"
+              onClick={undoEdit}
+              disabled={!canUndoEdit || busy}
+            >
+              ↶ Undo edit
+            </button>
+            <button
+              type="button"
+              className="subtle small-btn"
+              onClick={redoEdit}
+              disabled={!canRedoEdit || busy}
+            >
+              ↷ Redo edit
+            </button>
+            <label
+              className="engine-select"
+              title="Caps per-ROI inference dimensions"
+            >
+              ROI budget
+              <select
+                value={procRes}
+                onChange={(e) => setProcRes(e.target.value as ProcRes)}
+                disabled={busy}
+              >
                 <option value="2048">Max 2048px</option>
                 <option value="1024">Max 1024px</option>
                 <option value="4096">Max 4096px</option>
               </select>
             </label>
-            <label className="engine-select">Engine
-              <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={busy}>
+            <label className="engine-select">
+              Engine
+              <select
+                value={engine}
+                onChange={(e) => setEngine(e.target.value as Engine)}
+                disabled={busy}
+              >
                 <option value="webgpu" disabled={!webGpuSupported}>
                   {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
                 </option>
@@ -1405,16 +1896,67 @@ export default function App() {
                 <div className="head-right">
                   {showResult && (
                     <div className="zoom-pill">
-                      <button className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
-                      <button className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
+                      <button
+                        type="button"
+                        className={
+                          compareLayout === "slider" ? "active-mini" : ""
+                        }
+                        onClick={() => setCompareLayout("slider")}
+                      >
+                        Slider
+                      </button>
+                      <button
+                        type="button"
+                        className={
+                          compareLayout === "side" ? "active-mini" : ""
+                        }
+                        onClick={() => setCompareLayout("side")}
+                      >
+                        Side-by-side
+                      </button>
                     </div>
                   )}
                   <div className="zoom-pill">
-                    <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setZoom((z) =>
+                          Math.max(0.25, Number((z / 1.2).toFixed(2))),
+                        )
+                      }
+                      disabled={!fileName}
+                    >
+                      −
+                    </button>
                     <span>{Math.round(zoom * 100)}%</span>
-                    <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
-                    <button onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
-                    <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setZoom((z) =>
+                          Math.min(6, Number((z * 1.2).toFixed(2))),
+                        )
+                      }
+                      disabled={!fileName}
+                    >
+                      +
+                    </button>
+                    <button
+                      type="button"
+                      onClick={zoomToActualPixels}
+                      disabled={!fileName || showResult}
+                    >
+                      1:1
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setZoom(1);
+                        setPan({ x: 0, y: 0 });
+                      }}
+                      disabled={!fileName}
+                    >
+                      Fit
+                    </button>
                   </div>
                   <span>{dimensions}</span>
                 </div>
@@ -1422,24 +1964,36 @@ export default function App() {
 
               <div
                 ref={stageRef}
+                role="application"
+                aria-label="Image editing canvas"
                 className="canvas-stage"
-                onDragOver={e => e.preventDefault()}
-                onDrop={e => { e.preventDefault(); openImage(e.dataTransfer.files?.[0]); }}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  openImage(e.dataTransfer.files?.[0]);
+                }}
               >
                 <div
                   className="canvas-viewport"
-                  style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+                  style={{
+                    transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                  }}
                 >
                   <canvas ref={maskCanvas} hidden />
                   <canvas
                     ref={imageCanvas}
                     className="base-canvas"
-                    style={{ display: fileName && !showResult ? "block" : "none" }}
+                    style={{
+                      display: fileName && !showResult ? "block" : "none",
+                    }}
                   />
                   <canvas
                     ref={overlayCanvas}
                     className={`overlay-canvas ${spaceDown || !canPaint ? "panning" : ""}`}
-                    style={{ display: fileName && !showResult ? "block" : "none", opacity: showMask ? 1 : 0 }}
+                    style={{
+                      display: fileName && !showResult ? "block" : "none",
+                      opacity: showMask ? 1 : 0,
+                    }}
                     onPointerDown={startPointer}
                     onPointerMove={movePointer}
                     onPointerUp={endPointer}
@@ -1450,74 +2004,154 @@ export default function App() {
                     <div
                       className="oncanvas-text-wrap"
                       style={{ left: `${textX}%`, top: `${textY}%` }}
-                      onPointerDown={e => {
-                        if ((e.target as HTMLElement).tagName === "TEXTAREA") return;
+                      onPointerDown={(e) => {
+                        if ((e.target as HTMLElement).tagName === "TEXTAREA")
+                          return;
                         e.stopPropagation();
-                        textDragRef.current = { startX: e.clientX, startY: e.clientY, origX: textX, origY: textY };
+                        textDragRef.current = {
+                          startX: e.clientX,
+                          startY: e.clientY,
+                          origX: textX,
+                          origY: textY,
+                        };
                         e.currentTarget.setPointerCapture(e.pointerId);
                       }}
-                      onPointerMove={e => {
-                        if (!textDragRef.current || !imageCanvas.current) return;
-                        const rect = imageCanvas.current.getBoundingClientRect();
+                      onPointerMove={(e) => {
+                        if (!textDragRef.current || !imageCanvas.current)
+                          return;
+                        const rect =
+                          imageCanvas.current.getBoundingClientRect();
                         if (rect.width <= 0 || rect.height <= 0) return;
-                        const dxPct = ((e.clientX - textDragRef.current.startX) / rect.width) * 100;
-                        const dyPct = ((e.clientY - textDragRef.current.startY) / rect.height) * 100;
-                        setTextX(Math.max(2, Math.min(98, textDragRef.current.origX + dxPct)));
-                        setTextY(Math.max(2, Math.min(98, textDragRef.current.origY + dyPct)));
+                        const dxPct =
+                          ((e.clientX - textDragRef.current.startX) /
+                            rect.width) *
+                          100;
+                        const dyPct =
+                          ((e.clientY - textDragRef.current.startY) /
+                            rect.height) *
+                          100;
+                        setTextX(
+                          Math.max(
+                            2,
+                            Math.min(98, textDragRef.current.origX + dxPct),
+                          ),
+                        );
+                        setTextY(
+                          Math.max(
+                            2,
+                            Math.min(98, textDragRef.current.origY + dyPct),
+                          ),
+                        );
                       }}
-                      onPointerUp={() => { textDragRef.current = null; }}
+                      onPointerUp={() => {
+                        textDragRef.current = null;
+                      }}
                     >
                       <div className="text-drag-bar">⠿ Drag to move</div>
                       <textarea
                         className="oncanvas-textarea"
                         rows={1}
                         value={textInput}
-                        onChange={e => setTextInput(e.target.value)}
+                        onChange={(e) => setTextInput(e.target.value)}
                         style={{
                           fontFamily: `"${textFont}", sans-serif`,
                           fontSize: `${Math.max(12, Math.round((textSize * (imageCanvas.current?.getBoundingClientRect().width || 400)) / (imageCanvas.current?.width || 400)))}px`,
                           color: textColor,
-                          textShadow: textStroke !== "none" ? `0 0 3px ${textStroke}, 0 0 6px ${textStroke}` : "none"
+                          textShadow:
+                            textStroke !== "none"
+                              ? `0 0 3px ${textStroke}, 0 0 6px ${textStroke}`
+                              : "none",
                         }}
                       />
                     </div>
                   )}
-                  {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
-                    <div
-                      className="compare-box"
-                      onPointerDown={e => { slidingRef.current = true; e.currentTarget.setPointerCapture(e.pointerId); updateSplit(e.clientX, e.currentTarget); }}
-                      onPointerMove={e => { if (slidingRef.current) updateSplit(e.clientX, e.currentTarget); }}
-                      onPointerUp={() => { slidingRef.current = false; }}
-                      onPointerCancel={() => { slidingRef.current = false; }}
-                    >
-                      <img className="result-image" src={beforeUrl} alt="Original" draggable={false} />
-                      <img
-                        className="result-image compare-after"
-                        src={afterUrl}
-                        alt="Processed"
-                        draggable={false}
-                        style={{ clipPath: `inset(0 0 0 ${split}%)` }}
-                      />
-                      <div className="compare-divider" style={{ left: `${split}%` }}>
-                        <div className="compare-handle">⇄</div>
+                  {showResult &&
+                    beforeUrl &&
+                    afterUrl &&
+                    compareLayout === "slider" && (
+                      <div
+                        className="compare-box"
+                        onPointerDown={(e) => {
+                          slidingRef.current = true;
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                          updateSplit(e.clientX, e.currentTarget);
+                        }}
+                        onPointerMove={(e) => {
+                          if (slidingRef.current)
+                            updateSplit(e.clientX, e.currentTarget);
+                        }}
+                        onPointerUp={() => {
+                          slidingRef.current = false;
+                        }}
+                        onPointerCancel={() => {
+                          slidingRef.current = false;
+                        }}
+                      >
+                        <img
+                          className="result-image"
+                          src={beforeUrl}
+                          alt="Original"
+                          draggable={false}
+                        />
+                        <img
+                          className="result-image compare-after"
+                          src={afterUrl}
+                          alt="Processed"
+                          draggable={false}
+                          style={{ clipPath: `inset(0 0 0 ${split}%)` }}
+                        />
+                        <div
+                          className="compare-divider"
+                          style={{ left: `${split}%` }}
+                        >
+                          <div className="compare-handle">⇄</div>
+                        </div>
+                        <span className="compare-tag left">BEFORE</span>
+                        <span className="compare-tag right">AFTER</span>
                       </div>
-                      <span className="compare-tag left">BEFORE</span>
-                      <span className="compare-tag right">AFTER</span>
-                    </div>
-                  )}
-                  {showResult && beforeUrl && afterUrl && compareLayout === "side" && (
-                    <div className="side-by-side">
-                      <div><img className="result-image" src={beforeUrl} alt="Before" draggable={false} /><span>BEFORE</span></div>
-                      <div><img className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
-                    </div>
-                  )}
+                    )}
+                  {showResult &&
+                    beforeUrl &&
+                    afterUrl &&
+                    compareLayout === "side" && (
+                      <div className="side-by-side">
+                        <div>
+                          <img
+                            className="result-image"
+                            src={beforeUrl}
+                            alt="Before"
+                            draggable={false}
+                          />
+                          <span>BEFORE</span>
+                        </div>
+                        <div>
+                          <img
+                            className="result-image"
+                            src={afterUrl}
+                            alt="After"
+                            draggable={false}
+                          />
+                          <span>AFTER</span>
+                        </div>
+                      </div>
+                    )}
                 </div>
-                {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image here</strong><span>or click Open image above</span></div>}
+                {!fileName && (
+                  <div className="empty-state">
+                    <div className="upload-icon">↥</div>
+                    <strong>Drop an image here</strong>
+                    <span>or click Open image above</span>
+                  </div>
+                )}
               </div>
 
               <div className="canvas-foot">
                 <span>Scroll to zoom toward cursor · Space + drag to pan</span>
-                <span>{showResult ? "Drag divider to compare" : "Working dimensions preserved"}</span>
+                <span>
+                  {showResult
+                    ? "Drag divider to compare"
+                    : "Working dimensions preserved"}
+                </span>
               </div>
             </div>
           </div>
@@ -1529,41 +2163,125 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
                   <div className="tool-pills">
-                    {(["brush", "eraser", "box", "lasso", "crop"] as Tool[]).map(t => (
+                    {(
+                      ["brush", "eraser", "box", "lasso", "crop"] as Tool[]
+                    ).map((t) => (
                       <button
+                        type="button"
                         key={t}
                         className={`tool-btn ${tool === t ? "active" : ""}`}
-                        onClick={() => { setTool(t); if (t !== "crop") { setCropRect(null); paintOverlay(null); } }}
+                        onClick={() => {
+                          setTool(t);
+                          if (t !== "crop") {
+                            setCropRect(null);
+                            paintOverlay(null);
+                          }
+                        }}
                         disabled={!fileName || busy || showResult}
                       >
-                        {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : t === "lasso" ? "Lasso" : "Crop"}
+                        {t === "brush"
+                          ? "Brush"
+                          : t === "eraser"
+                            ? "Eraser"
+                            : t === "box"
+                              ? "Box"
+                              : t === "lasso"
+                                ? "Lasso"
+                                : "Crop"}
                       </button>
                     ))}
                   </div>
                   {cropRect && tool === "crop" && (
                     <div className="row-inputs">
-                      <button className="primary small-btn" onClick={applyCrop}>Apply crop</button>
-                      <button className="subtle small-btn" onClick={cancelCrop}>Cancel</button>
+                      <button
+                        type="button"
+                        className="primary small-btn"
+                        onClick={applyCrop}
+                      >
+                        Apply crop
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={cancelCrop}
+                      >
+                        Cancel
+                      </button>
                     </div>
                   )}
                   {hasCrop && !showResult && (
-                    <button className="subtle small-btn" onClick={resetCrop} disabled={busy}>Reset crop</button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={resetCrop}
+                      disabled={busy}
+                    >
+                      Reset crop
+                    </button>
                   )}
                 </div>
 
                 <div className="insp-section">
                   <label className="slider-field">
-                    <span>Brush size <b>{brush}px</b></span>
-                    <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
+                    <span>
+                      Brush size <b>{brush}px</b>
+                    </span>
+                    <input
+                      type="range"
+                      min="4"
+                      max="160"
+                      value={brush}
+                      onChange={(e) => setBrush(Number(e.target.value))}
+                    />
                   </label>
-                  <button className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>
-                    {showAdvancedBrush ? "▾ Hide brush & edge options" : "▸ Brush & edge options"}
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => setShowAdvancedBrush((v) => !v)}
+                  >
+                    {showAdvancedBrush
+                      ? "▾ Hide brush & edge options"
+                      : "▸ Brush & edge options"}
                   </button>
                   {showAdvancedBrush && (
                     <div className="insp-sub">
-                      <label className="slider-field"><span>Hardness <b>{hardness}%</b></span><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} /></label>
-                      <label className="slider-field"><span>Opacity <b>{opacity}%</b></span><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} /></label>
-                      <label className="slider-field"><span>Edge feather <b>{featherPx}px</b></span><input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} /></label>
+                      <label className="slider-field">
+                        <span>
+                          Hardness <b>{hardness}%</b>
+                        </span>
+                        <input
+                          type="range"
+                          min="10"
+                          max="100"
+                          value={hardness}
+                          onChange={(e) => setHardness(Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="slider-field">
+                        <span>
+                          Opacity <b>{opacity}%</b>
+                        </span>
+                        <input
+                          type="range"
+                          min="10"
+                          max="100"
+                          value={opacity}
+                          onChange={(e) => setOpacity(Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="slider-field">
+                        <span>
+                          Edge feather <b>{featherPx}px</b>
+                        </span>
+                        <input
+                          type="range"
+                          min="0"
+                          max="16"
+                          value={featherPx}
+                          onChange={(e) => setFeatherPx(Number(e.target.value))}
+                          disabled={busy}
+                        />
+                      </label>
                     </div>
                   )}
                 </div>
@@ -1571,21 +2289,91 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Mask History & Actions</div>
                   <div className="row-inputs">
-                    <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
-                    <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
-                    <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || busy || showResult}>Clear</button>
-                    <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide" : "Show"}</button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={undo}
+                      disabled={!canUndo || busy || showResult}
+                      title="Ctrl+Z"
+                    >
+                      Undo
+                    </button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={redo}
+                      disabled={!canRedo || busy || showResult}
+                      title="Ctrl+Y"
+                    >
+                      Redo
+                    </button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={clearMask}
+                      disabled={!fileName || busy || showResult}
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={() => setShowMask((v) => !v)}
+                      disabled={!fileName || showResult}
+                    >
+                      {showMask ? "Hide" : "Show"}
+                    </button>
                   </div>
-                  <button className="link-btn" onClick={() => setShowMaskMore(v => !v)}>
-                    {showMaskMore ? "▾ Hide extra mask tools" : "▸ Invert, Select All, Save/Load mask"}
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => setShowMaskMore((v) => !v)}
+                  >
+                    {showMaskMore
+                      ? "▾ Hide extra mask tools"
+                      : "▸ Invert, Select All, Save/Load mask"}
                   </button>
                   {showMaskMore && (
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={invertMask} disabled={!fileName || busy || showResult}>Invert</button>
-                      <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>Select all</button>
-                      <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || busy}>Save PNG</button>
-                      <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load PNG</button>
-                      <input ref={maskFileRef} type="file" accept="image/png,image/webp" hidden onChange={e => loadMaskPng(e.target.files?.[0])} />
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={invertMask}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Invert
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={selectAllMask}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Select all
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={saveMaskPng}
+                        disabled={!fileName || busy}
+                      >
+                        Save PNG
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={() => maskFileRef.current?.click()}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Load PNG
+                      </button>
+                      <input
+                        ref={maskFileRef}
+                        type="file"
+                        accept="image/png,image/webp"
+                        hidden
+                        onChange={(e) => loadMaskPng(e.target.files?.[0])}
+                      />
                     </div>
                   )}
                 </div>
@@ -1593,14 +2381,41 @@ export default function App() {
                 <div className="insp-actions">
                   {showResult && (
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={() => setShowResult(false)}
+                        disabled={busy}
+                      >
+                        Back to editor
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={applyResultAsInput}
+                        disabled={busy}
+                      >
+                        Commit result
+                      </button>
                     </div>
                   )}
                   {busy ? (
-                    <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                    <button
+                      type="button"
+                      className="subtle full-btn"
+                      onClick={cancelInference}
+                    >
+                      ✕ Cancel
+                    </button>
                   ) : (
-                    <button className="primary full-btn" onClick={restore} disabled={!fileName}>✦ Restore selection</button>
+                    <button
+                      type="button"
+                      className="primary full-btn"
+                      onClick={restore}
+                      disabled={!fileName}
+                    >
+                      ✦ Restore selection
+                    </button>
                   )}
                 </div>
               </>
@@ -1611,39 +2426,141 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Resize</div>
                   <div className="row-inputs">
-                    <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
-                      const w = Number(e.target.value) || 1;
-                      setResizeW(w);
-                      if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
-                    }} />
+                    <input
+                      type="number"
+                      min={1}
+                      max={8192}
+                      value={resizeW}
+                      disabled={!fileName}
+                      onChange={(e) => {
+                        const w = Number(e.target.value) || 1;
+                        setResizeW(w);
+                        if (resizeLock && imageCanvas.current)
+                          setResizeH(
+                            Math.max(
+                              1,
+                              Math.round(
+                                (w * imageCanvas.current.height) /
+                                  imageCanvas.current.width,
+                              ),
+                            ),
+                          );
+                      }}
+                    />
                     <span>×</span>
-                    <input type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
-                      const h = Number(e.target.value) || 1;
-                      setResizeH(h);
-                      if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
-                    }} />
+                    <input
+                      type="number"
+                      min={1}
+                      max={8192}
+                      value={resizeH}
+                      disabled={!fileName}
+                      onChange={(e) => {
+                        const h = Number(e.target.value) || 1;
+                        setResizeH(h);
+                        if (resizeLock && imageCanvas.current)
+                          setResizeW(
+                            Math.max(
+                              1,
+                              Math.round(
+                                (h * imageCanvas.current.width) /
+                                  imageCanvas.current.height,
+                              ),
+                            ),
+                          );
+                      }}
+                    />
                   </div>
                   <div className="row-inputs">
-                    <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>
-                    <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
-                      <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
+                    <label className="check-pill">
+                      <input
+                        type="checkbox"
+                        checked={resizeLock}
+                        onChange={(e) => setResizeLock(e.target.checked)}
+                      />
+                      Lock
+                    </label>
+                    <select
+                      value={resizeMode}
+                      onChange={(e) =>
+                        setResizeMode(e.target.value as ResizeMode)
+                      }
+                    >
+                      <option value="fit">Fit</option>
+                      <option value="fill">Fill</option>
+                      <option value="stretch">Stretch</option>
                     </select>
-                    <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>Apply</button>
+                    <button
+                      type="button"
+                      className="primary small-btn"
+                      onClick={applyResize}
+                      disabled={!fileName || busy}
+                    >
+                      Apply
+                    </button>
                   </div>
                 </div>
 
                 <div className="insp-section">
                   <div className="insp-title">Rotate & Flip</div>
                   <div className="row-inputs">
-                    <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>↻ 90°</button>
-                    <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
-                    <button className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy}>↺ 270°</button>
-                    <button className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy}>Flip H</button>
-                    <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={() => applyRotate(90)}
+                      disabled={!fileName || busy}
+                    >
+                      ↻ 90°
+                    </button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={() => applyRotate(180)}
+                      disabled={!fileName || busy}
+                    >
+                      180°
+                    </button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={() => applyRotate(270)}
+                      disabled={!fileName || busy}
+                    >
+                      ↺ 270°
+                    </button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={() => applyFlip(true, false)}
+                      disabled={!fileName || busy}
+                    >
+                      Flip H
+                    </button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={() => applyFlip(false, true)}
+                      disabled={!fileName || busy}
+                    >
+                      Flip V
+                    </button>
                   </div>
                   <div className="row-inputs">
-                    <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
-                    <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
+                    <input
+                      type="number"
+                      min={-45}
+                      max={45}
+                      value={straightenDeg}
+                      onChange={(e) => setStraightenDeg(Number(e.target.value))}
+                      style={{ width: 64 }}
+                    />
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={() => applyRotate(straightenDeg)}
+                      disabled={!fileName || busy || straightenDeg === 0}
+                    >
+                      Straighten°
+                    </button>
                   </div>
                 </div>
 
@@ -1651,24 +2568,179 @@ export default function App() {
                   <div className="card-head">
                     <div className="insp-title">Color & Tone</div>
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}>Reset</button>
-                      <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        className="primary small-btn"
+                        onClick={applyAdjustments}
+                        disabled={!fileName || busy}
+                      >
+                        Apply
+                      </button>
                     </div>
                   </div>
                   <div className="row-inputs">
-                    <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
-                    <label className="check-pill"><input type="checkbox" checked={adjMaskOnly} onChange={e => setAdjMaskOnly(e.target.checked)} />Mask only</label>
+                    <label className="check-pill">
+                      <input
+                        type="checkbox"
+                        checked={adj.grayscale}
+                        onChange={(e) =>
+                          setAdj((a) => ({ ...a, grayscale: e.target.checked }))
+                        }
+                      />
+                      Grayscale
+                    </label>
+                    <label className="check-pill">
+                      <input
+                        type="checkbox"
+                        checked={adjMaskOnly}
+                        onChange={(e) => setAdjMaskOnly(e.target.checked)}
+                      />
+                      Mask only
+                    </label>
                   </div>
                   <div className="adj-sliders">
-                    <label>Brightness <b>{adj.brightness}</b><input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} /></label>
-                    <label>Contrast <b>{adj.contrast}</b><input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} /></label>
-                    <label>Saturation <b>{adj.saturation}</b><input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} /></label>
-                    <label>Exposure <b>{adj.exposure}</b><input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} /></label>
-                    <label>Temp <b>{adj.temperature}</b><input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} /></label>
-                    <label>Tint <b>{adj.tint}</b><input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} /></label>
-                    <label>Vignette <b>{adj.vignette}%</b><input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} /></label>
-                    <label>Blur <b>{adj.blur}px</b><input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} /></label>
-                    <label>Pixelate <b>{adj.pixelate}px</b><input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} /></label>
+                    <label>
+                      Brightness <b>{adj.brightness}</b>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        value={adj.brightness}
+                        onChange={(e) =>
+                          setAdj((a) => ({
+                            ...a,
+                            brightness: Number(e.target.value),
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Contrast <b>{adj.contrast}</b>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        value={adj.contrast}
+                        onChange={(e) =>
+                          setAdj((a) => ({
+                            ...a,
+                            contrast: Number(e.target.value),
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Saturation <b>{adj.saturation}</b>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        value={adj.saturation}
+                        onChange={(e) =>
+                          setAdj((a) => ({
+                            ...a,
+                            saturation: Number(e.target.value),
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Exposure <b>{adj.exposure}</b>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        value={adj.exposure}
+                        onChange={(e) =>
+                          setAdj((a) => ({
+                            ...a,
+                            exposure: Number(e.target.value),
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Temp <b>{adj.temperature}</b>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        value={adj.temperature}
+                        onChange={(e) =>
+                          setAdj((a) => ({
+                            ...a,
+                            temperature: Number(e.target.value),
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Tint <b>{adj.tint}</b>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        value={adj.tint}
+                        onChange={(e) =>
+                          setAdj((a) => ({
+                            ...a,
+                            tint: Number(e.target.value),
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Vignette <b>{adj.vignette}%</b>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={adj.vignette}
+                        onChange={(e) =>
+                          setAdj((a) => ({
+                            ...a,
+                            vignette: Number(e.target.value),
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Blur <b>{adj.blur}px</b>
+                      <input
+                        type="range"
+                        min={0}
+                        max={20}
+                        value={adj.blur}
+                        onChange={(e) =>
+                          setAdj((a) => ({
+                            ...a,
+                            blur: Number(e.target.value),
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Pixelate <b>{adj.pixelate}px</b>
+                      <input
+                        type="range"
+                        min={1}
+                        max={40}
+                        value={adj.pixelate}
+                        onChange={(e) =>
+                          setAdj((a) => ({
+                            ...a,
+                            pixelate: Number(e.target.value),
+                          }))
+                        }
+                      />
+                    </label>
                   </div>
                 </div>
 
@@ -1676,31 +2748,119 @@ export default function App() {
                   <div className="card-head">
                     <div className="insp-title">Text on Image</div>
                     {!textActive ? (
-                      <button className="primary small-btn" onClick={() => setTextActive(true)} disabled={!fileName || busy || showResult}>+ Type on image</button>
+                      <button
+                        type="button"
+                        className="primary small-btn"
+                        onClick={() => setTextActive(true)}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        + Type on image
+                      </button>
                     ) : (
                       <div className="row-inputs">
-                        <button className="subtle small-btn" onClick={() => setTextActive(false)}>Cancel</button>
-                        <button className="primary small-btn" onClick={applyText} disabled={!textInput.trim()}>✓ Done</button>
+                        <button
+                          type="button"
+                          className="subtle small-btn"
+                          onClick={() => setTextActive(false)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="primary small-btn"
+                          onClick={applyText}
+                          disabled={!textInput.trim()}
+                        >
+                          ✓ Done
+                        </button>
                       </div>
                     )}
                   </div>
                   <div className="row-inputs">
-                    <select value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
-                      {availableFonts.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
+                    <select
+                      value={textFont}
+                      onChange={(e) => setTextFont(e.target.value)}
+                      style={{ fontFamily: textFont }}
+                    >
+                      {availableFonts.map((f) => (
+                        <option key={f} value={f} style={{ fontFamily: f }}>
+                          {f}
+                        </option>
+                      ))}
                     </select>
-                    <button className="subtle small-btn" onClick={loadSystemFonts} title="Load all fonts installed on your computer">System fonts</button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={loadSystemFonts}
+                      title="Load all fonts installed on your computer"
+                    >
+                      System fonts
+                    </button>
                   </div>
                   <div className="row-inputs">
-                    <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
-                    <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
-                    <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
+                    <label className="engine-select">
+                      Size
+                      <input
+                        type="number"
+                        min={12}
+                        max={240}
+                        value={textSize}
+                        onChange={(e) => setTextSize(Number(e.target.value))}
+                        style={{ width: 58 }}
+                      />
+                    </label>
+                    <input
+                      type="color"
+                      value={textColor}
+                      onChange={(e) => setTextColor(e.target.value)}
+                      title="Fill color"
+                    />
+                    <input
+                      type="color"
+                      value={textStroke}
+                      onChange={(e) => setTextStroke(e.target.value)}
+                      title="Outline color"
+                    />
                   </div>
-                  <div className="insp-title" style={{ marginTop: 6 }}>Frame</div>
+                  <div className="insp-title" style={{ marginTop: 6 }}>
+                    Frame
+                  </div>
                   <div className="row-inputs">
-                    <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
-                    <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
-                    <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
-                    <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
+                    <label className="engine-select">
+                      Pad
+                      <input
+                        type="number"
+                        min={0}
+                        max={300}
+                        value={framePad}
+                        onChange={(e) => setFramePad(Number(e.target.value))}
+                        style={{ width: 52 }}
+                      />
+                    </label>
+                    <label className="engine-select">
+                      Rad
+                      <input
+                        type="number"
+                        min={0}
+                        max={200}
+                        value={frameRadius}
+                        onChange={(e) => setFrameRadius(Number(e.target.value))}
+                        style={{ width: 52 }}
+                      />
+                    </label>
+                    <input
+                      type="color"
+                      value={frameColor}
+                      onChange={(e) => setFrameColor(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={applyFrame}
+                      disabled={!fileName || busy}
+                    >
+                      Frame
+                    </button>
                   </div>
                 </div>
               </>
@@ -1711,25 +2871,172 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Aspect Ratio & Quick Presets</div>
                   <div className="tool-pills">
-                    <button className="tool-btn" onClick={() => applyOutpaintRatio(16 / 9, "16:9")} disabled={!fileName || busy}>16:9</button>
-                    <button className="tool-btn" onClick={() => applyOutpaintRatio(9 / 16, "9:16")} disabled={!fileName || busy}>9:16</button>
-                    <button className="tool-btn" onClick={() => applyOutpaintRatio(4 / 5, "4:5")} disabled={!fileName || busy}>4:5</button>
-                    <button className="tool-btn" onClick={() => applyOutpaintRatio(1, "1:1")} disabled={!fileName || busy}>1:1</button>
-                    <button className="tool-btn" onClick={() => applyOutpaintRatio(3 / 2, "3:2")} disabled={!fileName || busy}>3:2</button>
-                    <button className="tool-btn" onClick={() => applyOutpaintRatio(4 / 3, "4:3")} disabled={!fileName || busy}>4:3</button>
-                    <button className="tool-btn" onClick={() => applyUniformExpand(64)} disabled={!fileName || busy}>+64px</button>
-                    <button className="tool-btn" onClick={() => applyUniformExpand(128)} disabled={!fileName || busy}>+128px</button>
-                    <button className="tool-btn" onClick={() => applyUniformExpand(0)} disabled={!fileName || busy}>Reset</button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => applyOutpaintRatio(16 / 9, "16:9")}
+                      disabled={!fileName || busy}
+                    >
+                      16:9
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => applyOutpaintRatio(9 / 16, "9:16")}
+                      disabled={!fileName || busy}
+                    >
+                      9:16
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => applyOutpaintRatio(4 / 5, "4:5")}
+                      disabled={!fileName || busy}
+                    >
+                      4:5
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => applyOutpaintRatio(1, "1:1")}
+                      disabled={!fileName || busy}
+                    >
+                      1:1
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => applyOutpaintRatio(3 / 2, "3:2")}
+                      disabled={!fileName || busy}
+                    >
+                      3:2
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => applyOutpaintRatio(4 / 3, "4:3")}
+                      disabled={!fileName || busy}
+                    >
+                      4:3
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => applyUniformExpand(64)}
+                      disabled={!fileName || busy}
+                    >
+                      +64px
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => applyUniformExpand(128)}
+                      disabled={!fileName || busy}
+                    >
+                      +128px
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => applyUniformExpand(0)}
+                      disabled={!fileName || busy}
+                    >
+                      Reset
+                    </button>
                   </div>
                 </div>
 
                 <div className="insp-section">
                   <div className="insp-title">Custom Borders (px)</div>
                   <div className="adj-sliders">
-                    <label>Left<input type="number" min={0} max={2048} value={expandLeft} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandLeft(v); previewOutpaint(v, expandRight, expandTop, expandBottom, anchorX, anchorY); }} /></label>
-                    <label>Right<input type="number" min={0} max={2048} value={expandRight} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandRight(v); previewOutpaint(expandLeft, v, expandTop, expandBottom, anchorX, anchorY); }} /></label>
-                    <label>Top<input type="number" min={0} max={2048} value={expandTop} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandTop(v); previewOutpaint(expandLeft, expandRight, v, expandBottom, anchorX, anchorY); }} /></label>
-                    <label>Bottom<input type="number" min={0} max={2048} value={expandBottom} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandBottom(v); previewOutpaint(expandLeft, expandRight, expandTop, v, anchorX, anchorY); }} /></label>
+                    <label>
+                      Left
+                      <input
+                        type="number"
+                        min={0}
+                        max={2048}
+                        value={expandLeft}
+                        disabled={!fileName || busy}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          setExpandLeft(v);
+                          previewOutpaint(
+                            v,
+                            expandRight,
+                            expandTop,
+                            expandBottom,
+                            anchorX,
+                            anchorY,
+                          );
+                        }}
+                      />
+                    </label>
+                    <label>
+                      Right
+                      <input
+                        type="number"
+                        min={0}
+                        max={2048}
+                        value={expandRight}
+                        disabled={!fileName || busy}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          setExpandRight(v);
+                          previewOutpaint(
+                            expandLeft,
+                            v,
+                            expandTop,
+                            expandBottom,
+                            anchorX,
+                            anchorY,
+                          );
+                        }}
+                      />
+                    </label>
+                    <label>
+                      Top
+                      <input
+                        type="number"
+                        min={0}
+                        max={2048}
+                        value={expandTop}
+                        disabled={!fileName || busy}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          setExpandTop(v);
+                          previewOutpaint(
+                            expandLeft,
+                            expandRight,
+                            v,
+                            expandBottom,
+                            anchorX,
+                            anchorY,
+                          );
+                        }}
+                      />
+                    </label>
+                    <label>
+                      Bottom
+                      <input
+                        type="number"
+                        min={0}
+                        max={2048}
+                        value={expandBottom}
+                        disabled={!fileName || busy}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          setExpandBottom(v);
+                          previewOutpaint(
+                            expandLeft,
+                            expandRight,
+                            expandTop,
+                            v,
+                            anchorX,
+                            anchorY,
+                          );
+                        }}
+                      />
+                    </label>
                   </div>
                 </div>
 
@@ -1737,48 +3044,109 @@ export default function App() {
                   <div className="insp-title">Anchor & Context Fill</div>
                   <div className="row-inputs">
                     <div className="anchor-grid">
-                      {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
-                        <button
-                          key={`${ax}-${ay}`}
-                          className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
-                          onClick={() => {
-                            const nx = ax as 0 | 1 | 2;
-                            const ny = ay as 0 | 1 | 2;
-                            setAnchorX(nx);
-                            setAnchorY(ny);
-                            const addW = expandLeft + expandRight;
-                            const addH = expandTop + expandBottom;
-                            const l = nx === 0 ? 0 : nx === 2 ? addW : Math.floor(addW / 2);
-                            const r = addW - l;
-                            const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
-                            const b = addH - t;
-                            setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
-                            previewOutpaint(l, r, t, b, nx, ny);
-                          }}
-                          title={`Anchor (${ax},${ay})`}
-                        />
-                      )))}
+                      {[0, 1, 2].map((ay) =>
+                        [0, 1, 2].map((ax) => (
+                          <button
+                            type="button"
+                            key={`${ax}-${ay}`}
+                            className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
+                            onClick={() => {
+                              const nx = ax as 0 | 1 | 2;
+                              const ny = ay as 0 | 1 | 2;
+                              setAnchorX(nx);
+                              setAnchorY(ny);
+                              const addW = expandLeft + expandRight;
+                              const addH = expandTop + expandBottom;
+                              const l =
+                                nx === 0
+                                  ? 0
+                                  : nx === 2
+                                    ? addW
+                                    : Math.floor(addW / 2);
+                              const r = addW - l;
+                              const t =
+                                ny === 0
+                                  ? 0
+                                  : ny === 2
+                                    ? addH
+                                    : Math.floor(addH / 2);
+                              const b = addH - t;
+                              setExpandLeft(l);
+                              setExpandRight(r);
+                              setExpandTop(t);
+                              setExpandBottom(b);
+                              previewOutpaint(l, r, t, b, nx, ny);
+                            }}
+                            title={`Anchor (${ax},${ay})`}
+                          />
+                        )),
+                      )}
                     </div>
-                    <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
+                    <select
+                      value={expandBg}
+                      onChange={(e) =>
+                        setExpandBg(e.target.value as ExpandBgMode)
+                      }
+                    >
                       <option value="edge">Edge Extend</option>
                       <option value="solid">Solid Color</option>
                     </select>
-                    {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
+                    {expandBg === "solid" && (
+                      <input
+                        type="color"
+                        value={expandSolid}
+                        onChange={(e) => setExpandSolid(e.target.value)}
+                      />
+                    )}
                   </div>
-                  <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
+                  <small className="hint-text">
+                    Preview stays clean transparent; context fill is applied
+                    during MI-GAN generation.
+                  </small>
                 </div>
 
                 <div className="insp-actions">
                   {showResult && (
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={() => setShowResult(false)}
+                        disabled={busy}
+                      >
+                        Back to editor
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={applyResultAsInput}
+                        disabled={busy}
+                      >
+                        Commit result
+                      </button>
                     </div>
                   )}
                   {busy ? (
-                    <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                    <button
+                      type="button"
+                      className="subtle full-btn"
+                      onClick={cancelInference}
+                    >
+                      ✕ Cancel
+                    </button>
                   ) : (
-                    <button className="primary full-btn" onClick={restore} disabled={!fileName || (expandLeft + expandRight + expandTop + expandBottom === 0)}>✦ Generate Outpaint</button>
+                    <button
+                      type="button"
+                      className="primary full-btn"
+                      onClick={restore}
+                      disabled={
+                        !fileName ||
+                        expandLeft + expandRight + expandTop + expandBottom ===
+                          0
+                      }
+                    >
+                      ✦ Generate Outpaint
+                    </button>
                   )}
                 </div>
               </>
@@ -1788,19 +3156,62 @@ export default function App() {
               <>
                 <div className="insp-section">
                   <div className="insp-title">Enhancement Mode</div>
-                  <select className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
+                  <select
+                    className="full-select"
+                    value={enhanceMode}
+                    onChange={(e) =>
+                      setEnhanceMode(e.target.value as EnhanceMode)
+                    }
+                    disabled={busy}
+                  >
                     <option value="sharpen">Sharpen (CPU, No Grain)</option>
-                    <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
+                    <option value="sharpen_grain">
+                      Sharpen + Grain (CPU, Non-AI)
+                    </option>
                     <option value="span2x">2× AI Upscale (SPAN)</option>
                     <option value="span4x">4× AI Upscale (ClearReality)</option>
                   </select>
-                  {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") && (
+                  {(enhanceMode === "sharpen" ||
+                    enhanceMode === "sharpen_grain") && (
                     <div className="insp-sub">
-                      <label className="slider-field"><span>Strength <b>{detailAmount}%</b></span><input type="range" min={0} max={100} value={detailAmount} onChange={e => setDetailAmount(Number(e.target.value))} /></label>
+                      <label className="slider-field">
+                        <span>
+                          Strength <b>{detailAmount}%</b>
+                        </span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          value={detailAmount}
+                          onChange={(e) =>
+                            setDetailAmount(Number(e.target.value))
+                          }
+                        />
+                      </label>
                       {enhanceMode === "sharpen_grain" && (
-                        <label className="slider-field"><span>Grain <b>{grainAmount}%</b></span><input type="range" min={0} max={100} value={grainAmount} onChange={e => setGrainAmount(Number(e.target.value))} /></label>
+                        <label className="slider-field">
+                          <span>
+                            Grain <b>{grainAmount}%</b>
+                          </span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={grainAmount}
+                            onChange={(e) =>
+                              setGrainAmount(Number(e.target.value))
+                            }
+                          />
+                        </label>
                       )}
-                      <label className="check-pill"><input type="checkbox" checked={enhanceMaskOnly} onChange={e => setEnhanceMaskOnly(e.target.checked)} />Apply to mask only</label>
+                      <label className="check-pill">
+                        <input
+                          type="checkbox"
+                          checked={enhanceMaskOnly}
+                          onChange={(e) => setEnhanceMaskOnly(e.target.checked)}
+                        />
+                        Apply to mask only
+                      </label>
                     </div>
                   )}
                 </div>
@@ -1808,14 +3219,41 @@ export default function App() {
                 <div className="insp-actions">
                   {showResult && (
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={() => setShowResult(false)}
+                        disabled={busy}
+                      >
+                        Back to editor
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={applyResultAsInput}
+                        disabled={busy}
+                      >
+                        Commit result
+                      </button>
                     </div>
                   )}
                   {busy ? (
-                    <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                    <button
+                      type="button"
+                      className="subtle full-btn"
+                      onClick={cancelInference}
+                    >
+                      ✕ Cancel
+                    </button>
                   ) : (
-                    <button className="primary full-btn" onClick={enhance} disabled={!fileName}>✨ Run Enhance</button>
+                    <button
+                      type="button"
+                      className="primary full-btn"
+                      onClick={enhance}
+                      disabled={!fileName}
+                    >
+                      ✨ Run Enhance
+                    </button>
                   )}
                 </div>
               </>
@@ -1824,14 +3262,25 @@ export default function App() {
         </div>
 
         <div className={`status-line ${status === "error" ? "error" : ""}`}>
-          <div className="status-text"><span className="status-dot" />{message}</div>
+          <div className="status-text">
+            <span className="status-dot" />
+            {message}
+          </div>
           {progress !== null && (
-            <div className="progress-track"><div className="progress-fill" style={{ width: `${progress}%` }} /></div>
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{ width: `${progress}%` }}
+              />
+            </div>
           )}
         </div>
       </section>
 
-      <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
+      <footer>
+        MI-GAN Studio · Local browser processing. Models download once and cache
+        on disk. Canvas export strips EXIF/ICC metadata.
+      </footer>
 
       {showExport && exportSource && (
         <ExportModal

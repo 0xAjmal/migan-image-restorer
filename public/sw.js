@@ -3,15 +3,25 @@ const SHELL_ASSETS = ["./", "./index.html", "./manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting())
+    caches
+      .open(SHELL_CACHE)
+      .then((cache) => cache.addAll(SHELL_ASSETS))
+      .then(() => self.skipWaiting()),
   );
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k.startsWith("migan-shell-") && k !== SHELL_CACHE).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((k) => k.startsWith("migan-shell-") && k !== SHELL_CACHE)
+            .map((k) => caches.delete(k)),
+        ),
+      )
+      .then(() => self.clients.claim()),
   );
 });
 
@@ -28,16 +38,28 @@ self.addEventListener("fetch", (event) => {
       return fetch(request)
         .then((res) => {
           const ctype = res.headers.get("content-type") || "";
-          const isAssetOrOrt = url.pathname.includes("/assets/") || url.pathname.includes("/ort/");
+          const isAssetOrOrt =
+            url.pathname.includes("/assets/") || url.pathname.includes("/ort/");
           const validAsset = isAssetOrOrt && !ctype.includes("text/html");
-          const validHtml = (url.pathname.endsWith(".html") || url.pathname.endsWith("/")) && ctype.includes("text/html");
+          const validHtml =
+            (url.pathname.endsWith(".html") || url.pathname.endsWith("/")) &&
+            ctype.includes("text/html");
           if (res.ok && (validAsset || validHtml)) {
             const clone = res.clone();
-            caches.open(SHELL_CACHE).then((cache) => cache.put(request, clone)).catch(() => {});
+            caches
+              .open(SHELL_CACHE)
+              .then((cache) => cache.put(request, clone))
+              .catch(() => {});
           }
           return res;
         })
-        .catch(() => new Response("Offline and not cached", { status: 503, statusText: "Service Unavailable" }));
-    })
+        .catch(
+          () =>
+            new Response("Offline and not cached", {
+              status: 503,
+              statusText: "Service Unavailable",
+            }),
+        );
+    }),
   );
 });

@@ -6,7 +6,14 @@ export interface Point {
 }
 
 export type MaskCommand =
-  | { kind: "stroke"; eraser: boolean; brush: number; hardness: number; opacity: number; points: Point[] }
+  | {
+      kind: "stroke";
+      eraser: boolean;
+      brush: number;
+      hardness: number;
+      opacity: number;
+      points: Point[];
+    }
   | { kind: "box"; rect: Rect }
   | { kind: "lasso"; points: Point[] }
   | { kind: "invert" }

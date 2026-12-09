@@ -3,6 +3,7 @@
 A local-first browser image editor and AI restoration studio powered by MI-GAN, SPAN, and ONNX Runtime Web.
 
 ## Workspaces
+
 1. **Restore**: Brush (size, hardness, opacity), Eraser, Box, Lasso, Crop, Invert/All/Clear/Show-Hide, Save/Load mask PNG, dirty-rect redraw, 100-step checkpointed mask history, connected-ROI clustering, edge feathering (`0–16px`), and WebGPU/WASM worker inference.
 2. **Edit**: Resize (exact px, aspect lock, fit/fill/stretch), Rotate (`90° / 180° / 270°` + custom straighten angle), Flip H/V, Color & Tone adjustments (Brightness, Contrast, Saturation, Exposure, Temperature, Tint, Grayscale, Vignette, Blur, Pixelate, with optional mask-only mode), Text overlay, Frame/Border, and unified **Undo/Redo edit** history.
 3. **Outpaint**: Expand canvas borders independently (`Left / Right / Top / Bottom`), `3×3` anchor grid, fill modes (`Edge Extend`, `Solid Color`, `Transparent`), automatic border masking, and MI-GAN border fill.
@@ -21,6 +22,7 @@ npm run preview
 ```
 
 ## Privacy & Limitations
+
 - All image editing and AI inference run locally in your browser; no images are uploaded to any server.
 - Pinned, SHA-256-verified `.onnx` models are downloaded once and cached in the browser Cache API.
 - Browser canvas export does not preserve EXIF orientation tags, camera metadata, or ICC profiles.
