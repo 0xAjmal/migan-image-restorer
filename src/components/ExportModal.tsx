@@ -172,9 +172,9 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={e => e.stopPropagation()}>
+      <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="export-modal-title" onClick={e => e.stopPropagation()}>
         <div className="modal-head">
-          <strong>Export Image</strong>
+          <h2 id="export-modal-title">Export Image</h2>
           <button className="subtle small-btn" onClick={onClose}>✕</button>
         </div>
 

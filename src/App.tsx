@@ -1331,13 +1331,13 @@ export default function App() {
   const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
 
   return (
-    <main className="app-shell">
+    <div className="app-shell">
       <header className="topbar">
         <div className="brand">
           <img src="./logo.svg" alt="Kroma Studio" className="brand-logo" />
-          <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
+          <div><h1>KROMA STUDIO</h1><span>LOCAL EDITOR · AI RESTORATION</span></div>
         </div>
-        <nav className="nav-tabs">
+        <nav className="nav-tabs" aria-label="Workspace">
           {(["restore", "edit", "expand", "enhance"] as WorkspaceTab[]).map(tab => (
             <button
               key={tab}
@@ -1364,7 +1364,7 @@ export default function App() {
         </div>
       )}
 
-      <section className="workspace">
+      <main className="workspace">
         <div className="toolbar">
           <div className="file-control">
             <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
@@ -1523,11 +1523,11 @@ export default function App() {
           </div>
 
           {/* Right Inspector Sidebar */}
-          <aside className="inspector">
+          <section className="inspector" aria-label="Tool inspector">
             {workspace === "restore" && (
               <>
                 <div className="insp-section">
-                  <div className="insp-title">Selection Tool</div>
+                  <h2 className="insp-title">Selection Tool</h2>
                   <div className="tool-pills">
                     {(["brush", "eraser", "box", "lasso", "crop"] as Tool[]).map(t => (
                       <button
@@ -1569,7 +1569,7 @@ export default function App() {
                 </div>
 
                 <div className="insp-section">
-                  <div className="insp-title">Mask History & Actions</div>
+                  <h2 className="insp-title">Mask History & Actions</h2>
                   <div className="row-inputs">
                     <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
                     <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
@@ -1609,7 +1609,7 @@ export default function App() {
             {workspace === "edit" && (
               <>
                 <div className="insp-section">
-                  <div className="insp-title">Resize</div>
+                  <h2 className="insp-title">Resize</h2>
                   <div className="row-inputs">
                     <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
                       const w = Number(e.target.value) || 1;
@@ -1633,7 +1633,7 @@ export default function App() {
                 </div>
 
                 <div className="insp-section">
-                  <div className="insp-title">Rotate & Flip</div>
+                  <h2 className="insp-title">Rotate & Flip</h2>
                   <div className="row-inputs">
                     <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>↻ 90°</button>
                     <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
@@ -1649,7 +1649,7 @@ export default function App() {
 
                 <div className="insp-section">
                   <div className="card-head">
-                    <div className="insp-title">Color & Tone</div>
+                    <h2 className="insp-title">Color & Tone</h2>
                     <div className="row-inputs">
                       <button className="subtle small-btn" onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}>Reset</button>
                       <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
@@ -1674,7 +1674,7 @@ export default function App() {
 
                 <div className="insp-section">
                   <div className="card-head">
-                    <div className="insp-title">Text on Image</div>
+                    <h2 className="insp-title">Text on Image</h2>
                     {!textActive ? (
                       <button className="primary small-btn" onClick={() => setTextActive(true)} disabled={!fileName || busy || showResult}>+ Type on image</button>
                     ) : (
@@ -1695,7 +1695,7 @@ export default function App() {
                     <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
                     <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
                   </div>
-                  <div className="insp-title" style={{ marginTop: 6 }}>Frame</div>
+                  <h2 className="insp-title" style={{ marginTop: 6 }}>Frame</h2>
                   <div className="row-inputs">
                     <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
                     <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
@@ -1709,7 +1709,7 @@ export default function App() {
             {workspace === "expand" && (
               <>
                 <div className="insp-section">
-                  <div className="insp-title">Aspect Ratio & Quick Presets</div>
+                  <h2 className="insp-title">Aspect Ratio & Quick Presets</h2>
                   <div className="tool-pills">
                     <button className="tool-btn" onClick={() => applyOutpaintRatio(16 / 9, "16:9")} disabled={!fileName || busy}>16:9</button>
                     <button className="tool-btn" onClick={() => applyOutpaintRatio(9 / 16, "9:16")} disabled={!fileName || busy}>9:16</button>
@@ -1724,7 +1724,7 @@ export default function App() {
                 </div>
 
                 <div className="insp-section">
-                  <div className="insp-title">Custom Borders (px)</div>
+                  <h2 className="insp-title">Custom Borders (px)</h2>
                   <div className="adj-sliders">
                     <label>Left<input type="number" min={0} max={2048} value={expandLeft} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandLeft(v); previewOutpaint(v, expandRight, expandTop, expandBottom, anchorX, anchorY); }} /></label>
                     <label>Right<input type="number" min={0} max={2048} value={expandRight} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandRight(v); previewOutpaint(expandLeft, v, expandTop, expandBottom, anchorX, anchorY); }} /></label>
@@ -1734,7 +1734,7 @@ export default function App() {
                 </div>
 
                 <div className="insp-section">
-                  <div className="insp-title">Anchor & Context Fill</div>
+                  <h2 className="insp-title">Anchor & Context Fill</h2>
                   <div className="row-inputs">
                     <div className="anchor-grid">
                       {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
@@ -1787,7 +1787,7 @@ export default function App() {
             {workspace === "enhance" && (
               <>
                 <div className="insp-section">
-                  <div className="insp-title">Enhancement Mode</div>
+                  <h2 className="insp-title">Enhancement Mode</h2>
                   <select className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
                     <option value="sharpen">Sharpen (CPU, No Grain)</option>
                     <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
@@ -1820,7 +1820,7 @@ export default function App() {
                 </div>
               </>
             )}
-          </aside>
+          </section>
         </div>
 
         <div className={`status-line ${status === "error" ? "error" : ""}`}>
@@ -1829,7 +1829,7 @@ export default function App() {
             <div className="progress-track"><div className="progress-fill" style={{ width: `${progress}%` }} /></div>
           )}
         </div>
-      </section>
+      </main>
 
       <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
 
@@ -1840,6 +1840,6 @@ export default function App() {
           onClose={() => setShowExport(false)}
         />
       )}
-    </main>
+    </div>
   );
 }
