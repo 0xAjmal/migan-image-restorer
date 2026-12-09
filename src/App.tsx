@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExportModal } from "./components/ExportModal";
+import { Disclosure } from "./components/a11y/Disclosure";
+import { ProgressBar } from "./components/a11y/ProgressBar";
+import { StatusRegion, useThrottledStatusAnnouncement } from "./components/a11y/StatusRegion";
+import { Tab, TabList, TabPanel } from "./components/a11y/Tabs";
+import { ToggleButton } from "./components/a11y/ToggleButton";
 import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
 import {
@@ -41,6 +46,12 @@ const BASE_FONTS = [
 ];
 
 const MAX_SOURCE_PIXELS = 64_000_000;
+
+const ANCHOR_LABELS: readonly (readonly string[])[] = [
+  ["Top left anchor", "Top center anchor", "Top right anchor"],
+  ["Middle left anchor", "Center anchor", "Middle right anchor"],
+  ["Bottom left anchor", "Bottom center anchor", "Bottom right anchor"]
+];
 
 function isDefaultAdj(a: AdjustmentValues): boolean {
   return (
@@ -1329,6 +1340,11 @@ export default function App() {
   }
 
   const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+  const { politeMessage, assertiveMessage } = useThrottledStatusAnnouncement(
+    status === "error",
+    message,
+    progress
+  );
 
   return (
     <main className="app-shell">
@@ -1337,32 +1353,42 @@ export default function App() {
           <img src="./logo.svg" alt="Kroma Studio" className="brand-logo" />
           <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
         </div>
-        <nav className="nav-tabs">
+        <TabList label="Workspaces" className="nav-tabs">
           {(["restore", "edit", "expand", "enhance"] as WorkspaceTab[]).map(tab => (
-            <button
+            <Tab
               key={tab}
+              id={`workspace-tab-${tab}`}
+              controls={`workspace-panel-${tab}`}
+              selected={workspace === tab}
               className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => { setWorkspace(tab); if (tab !== "restore") setCropRect(null); }}
+              onSelect={() => { setWorkspace(tab); if (tab !== "restore") setCropRect(null); }}
               disabled={busy}
             >
               {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : "Enhance"}
-            </button>
+            </Tab>
           ))}
-        </nav>
+        </TabList>
         <div className="topbar-right">
-          <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
+          <Disclosure
+            expanded={showShortcuts}
+            controls="shortcuts-panel"
+            label="Keyboard shortcuts"
+            className="subtle small-btn"
+            onToggle={() => setShowShortcuts(s => !s)}
+            title="Keyboard shortcuts (?)"
+          >
+            ?
+          </Disclosure>
           <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
         </div>
       </header>
 
-      {showShortcuts && (
-        <div className="shortcuts-bar">
-          <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
-          <span><b>Scroll</b> Zoom toward cursor</span>
-          <span><b>Space + Drag</b> Pan canvas</span>
-          <span><b>?</b> Toggle shortcuts</span>
-        </div>
-      )}
+      <div id="shortcuts-panel" className="shortcuts-bar" hidden={!showShortcuts}>
+        <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
+        <span><b>Scroll</b> Zoom toward cursor</span>
+        <span><b>Space + Drag</b> Pan canvas</span>
+        <span><b>?</b> Toggle shortcuts</span>
+      </div>
 
       <section className="workspace">
         <div className="toolbar">
@@ -1404,9 +1430,21 @@ export default function App() {
                 </span>
                 <div className="head-right">
                   {showResult && (
-                    <div className="zoom-pill">
-                      <button className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
-                      <button className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
+                    <div className="zoom-pill" role="group" aria-label="Comparison layout">
+                      <ToggleButton
+                        pressed={compareLayout === "slider"}
+                        className={compareLayout === "slider" ? "active-mini" : ""}
+                        onClick={() => setCompareLayout("slider")}
+                      >
+                        Slider
+                      </ToggleButton>
+                      <ToggleButton
+                        pressed={compareLayout === "side"}
+                        className={compareLayout === "side" ? "active-mini" : ""}
+                        onClick={() => setCompareLayout("side")}
+                      >
+                        Side-by-side
+                      </ToggleButton>
                     </div>
                   )}
                   <div className="zoom-pill">
@@ -1524,20 +1562,25 @@ export default function App() {
 
           {/* Right Inspector Sidebar */}
           <aside className="inspector">
-            {workspace === "restore" && (
-              <>
+            <TabPanel
+              id="workspace-panel-restore"
+              labelledBy="workspace-tab-restore"
+              active={workspace === "restore"}
+              className="inspector-panel"
+            >
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
-                  <div className="tool-pills">
+                  <div className="tool-pills" role="group" aria-label="Selection tools">
                     {(["brush", "eraser", "box", "lasso", "crop"] as Tool[]).map(t => (
-                      <button
+                      <ToggleButton
                         key={t}
+                        pressed={tool === t}
                         className={`tool-btn ${tool === t ? "active" : ""}`}
                         onClick={() => { setTool(t); if (t !== "crop") { setCropRect(null); paintOverlay(null); } }}
                         disabled={!fileName || busy || showResult}
                       >
                         {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : t === "lasso" ? "Lasso" : "Crop"}
-                      </button>
+                      </ToggleButton>
                     ))}
                   </div>
                   {cropRect && tool === "crop" && (
@@ -1556,16 +1599,19 @@ export default function App() {
                     <span>Brush size <b>{brush}px</b></span>
                     <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
                   </label>
-                  <button className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>
+                  <Disclosure
+                    expanded={showAdvancedBrush}
+                    controls="brush-options-panel"
+                    className="link-btn"
+                    onToggle={() => setShowAdvancedBrush(v => !v)}
+                  >
                     {showAdvancedBrush ? "▾ Hide brush & edge options" : "▸ Brush & edge options"}
-                  </button>
-                  {showAdvancedBrush && (
-                    <div className="insp-sub">
-                      <label className="slider-field"><span>Hardness <b>{hardness}%</b></span><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} /></label>
-                      <label className="slider-field"><span>Opacity <b>{opacity}%</b></span><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} /></label>
-                      <label className="slider-field"><span>Edge feather <b>{featherPx}px</b></span><input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} /></label>
-                    </div>
-                  )}
+                  </Disclosure>
+                  <div id="brush-options-panel" className="insp-sub" hidden={!showAdvancedBrush}>
+                    <label className="slider-field"><span>Hardness <b>{hardness}%</b></span><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} /></label>
+                    <label className="slider-field"><span>Opacity <b>{opacity}%</b></span><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} /></label>
+                    <label className="slider-field"><span>Edge feather <b>{featherPx}px</b></span><input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} /></label>
+                  </div>
                 </div>
 
                 <div className="insp-section">
@@ -1574,20 +1620,31 @@ export default function App() {
                     <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
                     <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
                     <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || busy || showResult}>Clear</button>
-                    <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide" : "Show"}</button>
+                    <ToggleButton
+                      pressed={showMask}
+                      label="Show mask"
+                      className="subtle small-btn"
+                      onClick={() => setShowMask(v => !v)}
+                      disabled={!fileName || showResult}
+                    >
+                      {showMask ? "Hide" : "Show"}
+                    </ToggleButton>
                   </div>
-                  <button className="link-btn" onClick={() => setShowMaskMore(v => !v)}>
+                  <Disclosure
+                    expanded={showMaskMore}
+                    controls="mask-more-panel"
+                    className="link-btn"
+                    onToggle={() => setShowMaskMore(v => !v)}
+                  >
                     {showMaskMore ? "▾ Hide extra mask tools" : "▸ Invert, Select All, Save/Load mask"}
-                  </button>
-                  {showMaskMore && (
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={invertMask} disabled={!fileName || busy || showResult}>Invert</button>
-                      <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>Select all</button>
-                      <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || busy}>Save PNG</button>
-                      <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load PNG</button>
-                      <input ref={maskFileRef} type="file" accept="image/png,image/webp" hidden onChange={e => loadMaskPng(e.target.files?.[0])} />
-                    </div>
-                  )}
+                  </Disclosure>
+                  <div id="mask-more-panel" className="row-inputs" hidden={!showMaskMore}>
+                    <button className="subtle small-btn" onClick={invertMask} disabled={!fileName || busy || showResult}>Invert</button>
+                    <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>Select all</button>
+                    <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || busy}>Save PNG</button>
+                    <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load PNG</button>
+                    <input ref={maskFileRef} type="file" accept="image/png,image/webp" hidden onChange={e => loadMaskPng(e.target.files?.[0])} />
+                  </div>
                 </div>
 
                 <div className="insp-actions">
@@ -1603,11 +1660,14 @@ export default function App() {
                     <button className="primary full-btn" onClick={restore} disabled={!fileName}>✦ Restore selection</button>
                   )}
                 </div>
-              </>
-            )}
+            </TabPanel>
 
-            {workspace === "edit" && (
-              <>
+            <TabPanel
+              id="workspace-panel-edit"
+              labelledBy="workspace-tab-edit"
+              active={workspace === "edit"}
+              className="inspector-panel"
+            >
                 <div className="insp-section">
                   <div className="insp-title">Resize</div>
                   <div className="row-inputs">
@@ -1703,11 +1763,14 @@ export default function App() {
                     <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
                   </div>
                 </div>
-              </>
-            )}
+            </TabPanel>
 
-            {workspace === "expand" && (
-              <>
+            <TabPanel
+              id="workspace-panel-expand"
+              labelledBy="workspace-tab-expand"
+              active={workspace === "expand"}
+              className="inspector-panel"
+            >
                 <div className="insp-section">
                   <div className="insp-title">Aspect Ratio & Quick Presets</div>
                   <div className="tool-pills">
@@ -1736,28 +1799,34 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Anchor & Context Fill</div>
                   <div className="row-inputs">
-                    <div className="anchor-grid">
-                      {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
-                        <button
-                          key={`${ax}-${ay}`}
-                          className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
-                          onClick={() => {
-                            const nx = ax as 0 | 1 | 2;
-                            const ny = ay as 0 | 1 | 2;
-                            setAnchorX(nx);
-                            setAnchorY(ny);
-                            const addW = expandLeft + expandRight;
-                            const addH = expandTop + expandBottom;
-                            const l = nx === 0 ? 0 : nx === 2 ? addW : Math.floor(addW / 2);
-                            const r = addW - l;
-                            const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
-                            const b = addH - t;
-                            setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
-                            previewOutpaint(l, r, t, b, nx, ny);
-                          }}
-                          title={`Anchor (${ax},${ay})`}
-                        />
-                      )))}
+                    <div className="anchor-grid" role="group" aria-label="Outpaint anchor position">
+                      {[0, 1, 2].map(ay => [0, 1, 2].map(ax => {
+                        const anchorLabel = ANCHOR_LABELS[ay][ax];
+                        const isActive = anchorX === ax && anchorY === ay;
+                        return (
+                          <ToggleButton
+                            key={`${ax}-${ay}`}
+                            pressed={isActive}
+                            label={anchorLabel}
+                            className={`anchor-cell ${isActive ? "active" : ""}`}
+                            onClick={() => {
+                              const nx = ax as 0 | 1 | 2;
+                              const ny = ay as 0 | 1 | 2;
+                              setAnchorX(nx);
+                              setAnchorY(ny);
+                              const addW = expandLeft + expandRight;
+                              const addH = expandTop + expandBottom;
+                              const l = nx === 0 ? 0 : nx === 2 ? addW : Math.floor(addW / 2);
+                              const r = addW - l;
+                              const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
+                              const b = addH - t;
+                              setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
+                              previewOutpaint(l, r, t, b, nx, ny);
+                            }}
+                            title={anchorLabel}
+                          />
+                        );
+                      }))}
                     </div>
                     <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
                       <option value="edge">Edge Extend</option>
@@ -1781,11 +1850,14 @@ export default function App() {
                     <button className="primary full-btn" onClick={restore} disabled={!fileName || (expandLeft + expandRight + expandTop + expandBottom === 0)}>✦ Generate Outpaint</button>
                   )}
                 </div>
-              </>
-            )}
+            </TabPanel>
 
-            {workspace === "enhance" && (
-              <>
+            <TabPanel
+              id="workspace-panel-enhance"
+              labelledBy="workspace-tab-enhance"
+              active={workspace === "enhance"}
+              className="inspector-panel"
+            >
                 <div className="insp-section">
                   <div className="insp-title">Enhancement Mode</div>
                   <select className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
@@ -1818,15 +1890,19 @@ export default function App() {
                     <button className="primary full-btn" onClick={enhance} disabled={!fileName}>✨ Run Enhance</button>
                   )}
                 </div>
-              </>
-            )}
+            </TabPanel>
           </aside>
         </div>
 
         <div className={`status-line ${status === "error" ? "error" : ""}`}>
-          <div className="status-text"><span className="status-dot" />{message}</div>
+          <div className="status-text"><span className="status-dot" aria-hidden="true" />{message}</div>
+          <StatusRegion
+            politeMessage={politeMessage}
+            assertiveMessage={assertiveMessage}
+            visuallyHidden
+          />
           {progress !== null && (
-            <div className="progress-track"><div className="progress-fill" style={{ width: `${progress}%` }} /></div>
+            <ProgressBar value={progress} label="Processing progress" />
           )}
         </div>
       </section>

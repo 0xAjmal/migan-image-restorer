@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { resizeCanvas, type ResizeMode } from "../utils/imageOps";
+import { StatusRegion } from "./a11y/StatusRegion";
 
 export type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
 
@@ -250,10 +251,10 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
         </div>
 
         <div className="modal-foot">
-          <div className="est-meta">
+          <StatusRegion politeness="polite" className="est-meta">
             <span>Output: <b>{width} × {height} px</b> · Est. size: <b>{estimate}</b></span>
             <small>Canvas export strips EXIF/ICC metadata.{note ? ` ${note}` : ""}</small>
-          </div>
+          </StatusRegion>
           <button className="primary" onClick={handleExport} disabled={exporting}>
             {exporting ? "Exporting…" : "↓ Download file"}
           </button>

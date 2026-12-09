@@ -85,3 +85,7 @@ footer{margin-top:20px;border-top:1px solid #252c38;padding-top:16px;color:#6572
 .oncanvas-text-wrap{position:absolute;transform:translate(-50%,-50%);z-index:20;display:flex;flex-direction:column;align-items:center;border:1px dashed #70dfb9;border-radius:6px;padding:4px 8px;background:#0b0f1555;cursor:move}
 .text-drag-bar{font:9px 'DM Mono';color:#70dfb9;letter-spacing:.5px;margin-bottom:2px;user-select:none}
 .oncanvas-textarea{background:transparent;border:0;outline:none;text-align:center;resize:none;min-width:140px;font-weight:700;line-height:1.15;overflow:hidden}
+[hidden]{display:none!important}
+.inspector-panel{display:flex;flex-direction:column;gap:12px;flex:1}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #70dfb9;outline-offset:2px}
