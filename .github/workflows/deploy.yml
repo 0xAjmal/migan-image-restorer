@@ -9,8 +9,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
@@ -19,6 +17,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      manifest_digest: ${{ steps.manifest.outputs.manifest_digest }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -38,10 +38,38 @@ jobs:
           echo "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a  public/models/2x-spanx2-ch48.onnx" | sha256sum -c -
           echo "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce  public/models/4x-ClearRealityV1-fp32-opset17.onnx" | sha256sum -c -
       - run: npm run build
+      - name: Generate SHA-256 checksum manifest
+        id: manifest
+        if: github.event_name != 'pull_request'
+        run: |
+          (
+            cd dist
+            find . -type f ! -name 'SHA256SUMS.txt' -printf '%P\0' \
+              | LC_ALL=C sort -z \
+              | xargs -0 -r sha256sum > SHA256SUMS.txt
+          )
+          test -s dist/SHA256SUMS.txt
+          MANIFEST_DIGEST=$(sha256sum dist/SHA256SUMS.txt | awk '{print $1}')
+          echo "manifest_digest=${MANIFEST_DIGEST}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-pages-artifact@v3
         if: github.event_name != 'pull_request'
         with:
           path: dist
+
+  attest:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: SHA256SUMS.txt
+          subject-digest: sha256:${{ needs.build.outputs.manifest_digest }}
 
   deploy:
     if: github.event_name != 'pull_request'
@@ -49,7 +77,10 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, attest]
+    permissions:
+      pages: write
+      id-token: write
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
