@@ -187,6 +187,7 @@ function drawCommand(ctx: CanvasRenderingContext2D, cmd: MaskCommand, w: number,
 
 export default function App() {
   const imageCanvas = useRef<HTMLCanvasElement>(null);
+  const previewCanvas = useRef<HTMLCanvasElement>(null);
   const maskCanvas = useRef<HTMLCanvasElement>(null);
   const overlayCanvas = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -202,6 +203,7 @@ export default function App() {
   const docStateIdxRef = useRef<number>(-1);
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const resultSourceRef = useRef<"restore" | "expand" | "enhance" | null>(null);
   const maskBoundsRef = useRef<Rect | null>(null);
 
   const commandsRef = useRef<MaskCommand[]>([]);
@@ -210,6 +212,8 @@ export default function App() {
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
   const [showExport, setShowExport] = useState(false);
+  const [docVersion, setDocVersion] = useState(0);
+  const [comparingPreview, setComparingPreview] = useState(false);
 
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -337,10 +341,23 @@ export default function App() {
     []
   );
 
-  const recomputeBoundsFromMask = useCallback(() => {
-    const mask = maskCanvas.current;
-    if (!mask) return;
+  const getCommittedCanvas = useCallback((): HTMLCanvasElement | null => {
+    const idx = docStateIdxRef.current;
+    return idx >= 0 ? docStatesRef.current[idx]?.canvas ?? null : null;
+  }, []);
+
+  const clearPreviewCanvas = useCallback(() => {
+    const pv = previewCanvas.current;
+    if (!pv) return;
+    if (pv.width !== 0 || pv.height !== 0) {
+      pv.width = 0;
+      pv.height = 0;
+    }
+  }, []);
+
+  const computeMaskBounds = useCallback((mask: HTMLCanvasElement): Rect | null => {
     const { width: w, height: h } = mask;
+    if (w <= 0 || h <= 0) return null;
     const data = mask.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data;
     let minX = w, minY = h, maxX = -1, maxY = -1;
     for (let y = 0; y < h; y++) {
@@ -354,9 +371,14 @@ export default function App() {
         }
       }
     }
-    maskBoundsRef.current =
-      maxX >= minX && maxY >= minY ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 } : null;
+    return maxX >= minX && maxY >= minY ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 } : null;
   }, []);
+
+  const recomputeBoundsFromMask = useCallback(() => {
+    const mask = maskCanvas.current;
+    if (!mask) return;
+    maskBoundsRef.current = computeMaskBounds(mask);
+  }, [computeMaskBounds]);
 
   const replayMask = useCallback(
     (count: number) => {
@@ -476,6 +498,7 @@ export default function App() {
         docRef.current.operations = next.map(s => s.op).filter((x): x is EditOperation => Boolean(x));
       }
       loadWorkingCanvas(snap, crop, customMask);
+      setDocVersion(v => v + 1);
     },
     [loadWorkingCanvas]
   );
@@ -485,6 +508,7 @@ export default function App() {
     docStateIdxRef.current -= 1;
     const state = docStatesRef.current[docStateIdxRef.current];
     loadWorkingCanvas(state.canvas, state.crop);
+    setDocVersion(v => v + 1);
     setMessage(`Reverted to ${state.op?.label ?? "original image"}.`);
   }, [busy, loadWorkingCanvas]);
 
@@ -493,6 +517,7 @@ export default function App() {
     docStateIdxRef.current += 1;
     const state = docStatesRef.current[docStateIdxRef.current];
     loadWorkingCanvas(state.canvas, state.crop);
+    setDocVersion(v => v + 1);
     setMessage(`Reapplied ${state.op?.label ?? "edit"}.`);
   }, [busy, loadWorkingCanvas]);
 
@@ -509,22 +534,94 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Live preview of ALL Edit adjustments (including Temp, Tint, Vignette, Pixelate)
+  const committedCanvas = docStateIdxRef.current >= 0 ? docStatesRef.current[docStateIdxRef.current]?.canvas ?? null : null;
+  const hasEditPreview = workspace === "edit" && Boolean(fileName) && !showResult && !isDefaultAdj(adj);
+  const expandHasBorders = expandLeft > 0 || expandRight > 0 || expandTop > 0 || expandBottom > 0;
+  const outpaintTargetW = committedCanvas ? committedCanvas.width + expandLeft + expandRight : 0;
+  const outpaintTargetH = committedCanvas ? committedCanvas.height + expandTop + expandBottom : 0;
+  const outpaintExceedsLimit = expandHasBorders && outpaintTargetW * outpaintTargetH > MAX_SOURCE_PIXELS;
+  const hasOutpaintPreview =
+    workspace === "expand" && Boolean(fileName) && !showResult && expandHasBorders && !outpaintExceedsLimit;
+  const hasActivePreview = hasEditPreview || hasOutpaintPreview;
+  const showPreviewLayer = hasActivePreview && !comparingPreview;
+
   useEffect(() => {
-    if (workspace !== "edit" || showResult || !fileName) return;
-    const state = docStatesRef.current[docStateIdxRef.current];
-    const base = imageCanvas.current;
-    if (!state || !base) return;
-    if (isDefaultAdj(adj)) {
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(state.canvas, 0, 0);
+    if (!hasActivePreview) setComparingPreview(false);
+  }, [hasActivePreview]);
+
+  // Isolated live preview layer for Edit adjustments and Outpaint borders
+  useEffect(() => {
+    if (!fileName || showResult) {
+      clearPreviewCanvas();
       return;
     }
-    const timer = setTimeout(() => {
-      const preview = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(preview, 0, 0);
-    }, 35);
-    return () => clearTimeout(timer);
-  }, [adj, adjMaskOnly, workspace, showResult, fileName]);
+    const src = getCommittedCanvas();
+    const pv = previewCanvas.current;
+    if (!src || !pv) {
+      clearPreviewCanvas();
+      return;
+    }
+
+    if (workspace === "edit") {
+      if (isDefaultAdj(adj)) {
+        clearPreviewCanvas();
+        return;
+      }
+      const timer = setTimeout(() => {
+        const preview = applyCanvasAdjustments(src, adj, adjMaskOnly ? maskCanvas.current : null);
+        pv.width = preview.width;
+        pv.height = preview.height;
+        pv.getContext("2d", { willReadFrequently: true })!.drawImage(preview, 0, 0);
+        preview.width = 0;
+        preview.height = 0;
+      }, 35);
+      return () => clearTimeout(timer);
+    }
+
+    if (workspace === "expand") {
+      if (expandLeft === 0 && expandRight === 0 && expandTop === 0 && expandBottom === 0) {
+        clearPreviewCanvas();
+        return;
+      }
+      const targetW = src.width + expandLeft + expandRight;
+      const targetH = src.height + expandTop + expandBottom;
+      if (targetW * targetH > MAX_SOURCE_PIXELS) {
+        clearPreviewCanvas();
+        setStatus("error");
+        setMessage(`Expanded canvas (${targetW} × ${targetH}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`);
+        return;
+      }
+      const ax: 0 | 1 | 2 = expandLeft + expandRight > 0 ? (expandLeft === 0 ? 0 : expandRight === 0 ? 2 : anchorX) : 1;
+      const ay: 0 | 1 | 2 = expandTop + expandBottom > 0 ? (expandTop === 0 ? 0 : expandBottom === 0 ? 2 : anchorY) : 1;
+      const { canvas, mask } = expandCanvasForOutpaint(src, targetW, targetH, ax, ay);
+      pv.width = canvas.width;
+      pv.height = canvas.height;
+      pv.getContext("2d", { willReadFrequently: true })!.drawImage(canvas, 0, 0);
+      canvas.width = 0;
+      canvas.height = 0;
+      mask.width = 0;
+      mask.height = 0;
+      setStatus("ready");
+      return;
+    }
+
+    clearPreviewCanvas();
+  }, [
+    adj,
+    adjMaskOnly,
+    workspace,
+    showResult,
+    fileName,
+    docVersion,
+    expandLeft,
+    expandRight,
+    expandTop,
+    expandBottom,
+    anchorX,
+    anchorY,
+    getCommittedCanvas,
+    clearPreviewCanvas
+  ]);
 
   useEffect(() => {
     return () => {
@@ -634,6 +731,13 @@ export default function App() {
       setImgInfo(`${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`);
       setAdj(DEFAULT_ADJUSTMENTS);
       setStraightenDeg(0);
+      setExpandLeft(0);
+      setExpandRight(0);
+      setExpandTop(0);
+      setExpandBottom(0);
+      setTextActive(false);
+      setComparingPreview(false);
+      clearPreviewCanvas();
       docStatesRef.current = [];
       docStateIdxRef.current = -1;
       pushDocumentState(docCanvas);
@@ -836,7 +940,7 @@ export default function App() {
   }
 
   function applyCrop() {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base || !cropRect || cropRect.w < 16 || cropRect.h < 16) return;
     const cropped = document.createElement("canvas");
     cropped.width = cropRect.w;
@@ -852,6 +956,7 @@ export default function App() {
     docStateIdxRef.current = 0;
     const orig = docStatesRef.current[0];
     loadWorkingCanvas(orig.canvas, orig.crop);
+    setDocVersion(v => v + 1);
     setTool("brush");
     setMessage("Reset to original working document.");
   }
@@ -926,7 +1031,7 @@ export default function App() {
 
   // Edit workspace operations
   function applyResize() {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base || resizeW < 1 || resizeH < 1) return;
     const resized = resizeCanvas(base, resizeW, resizeH, resizeMode);
     pushDocumentState(resized, { id: String(Date.now()), kind: "enhance", label: `Resize (${resized.width}×${resized.height})`, scale: 1 });
@@ -934,7 +1039,7 @@ export default function App() {
   }
 
   function applyRotate(deg: number) {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base) return;
     const rotated = rotateCanvas(base, deg);
     pushDocumentState(rotated, { id: String(Date.now()), kind: "crop", label: `Rotate ${deg}°`, crop: { x: 0, y: 0, w: rotated.width, h: rotated.height } });
@@ -943,7 +1048,7 @@ export default function App() {
   }
 
   function applyFlip(h: boolean, v: boolean) {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base) return;
     const flipped = flipCanvas(base, h, v);
     pushDocumentState(flipped, { id: String(Date.now()), kind: "crop", label: h ? "Flip horizontal" : "Flip vertical", crop: { x: 0, y: 0, w: flipped.width, h: flipped.height } });
@@ -951,16 +1056,18 @@ export default function App() {
   }
 
   function applyAdjustments() {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base) return;
     const out = applyCanvasAdjustments(base, adj, adjMaskOnly ? maskCanvas.current : null);
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
     setAdj(DEFAULT_ADJUSTMENTS);
+    setComparingPreview(false);
+    clearPreviewCanvas();
     setMessage("Adjustments applied to working image.");
   }
 
   function applyText() {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base || !textInput.trim()) {
       setTextActive(false);
       return;
@@ -997,48 +1104,25 @@ export default function App() {
   }
 
   function applyFrame() {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base) return;
     const out = applyFrameToCanvas(base, framePad, frameRadius, frameColor);
     pushDocumentState(out, { id: String(Date.now()), kind: "crop", label: `Frame (+${framePad}px)`, crop: { x: 0, y: 0, w: out.width, h: out.height } });
     setMessage(`Frame applied (${out.width} × ${out.height} px).`);
   }
 
-  // Expand / Outpaint workspace (automatic transparent-border preview from committed state)
-  const previewOutpaint = useCallback(
-    (l: number, r: number, t: number, b: number, ax: 0 | 1 | 2, ay: 0 | 1 | 2) => {
-      const state = docStatesRef.current[docStateIdxRef.current];
-      if (!state) return;
-      const src = state.canvas;
-      if (l === 0 && r === 0 && t === 0 && b === 0) {
-        loadWorkingCanvas(src, state.crop);
-        return;
-      }
-      const targetW = src.width + l + r;
-      const targetH = src.height + t + b;
-      if (targetW * targetH > MAX_SOURCE_PIXELS) {
-        setStatus("error");
-        setMessage(`Expanded canvas (${targetW} × ${targetH}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`);
-        return;
-      }
-      const { canvas, mask } = expandCanvasForOutpaint(
-        src,
-        targetW,
-        targetH,
-        l + r > 0 ? (l === 0 ? 0 : r === 0 ? 2 : ax) : 1,
-        t + b > 0 ? (t === 0 ? 0 : b === 0 ? 2 : ay) : 1
-      );
-      loadWorkingCanvas(canvas, state.crop, mask);
-      setStatus("ready");
-      setMessage(`Outpaint preview: ${targetW.toLocaleString()} × ${targetH.toLocaleString()} px. Click Generate Outpaint to fill.`);
-    },
-    [loadWorkingCanvas]
-  );
+  function resetOutpaintBorders() {
+    setExpandLeft(0);
+    setExpandRight(0);
+    setExpandTop(0);
+    setExpandBottom(0);
+    setComparingPreview(false);
+    clearPreviewCanvas();
+  }
 
   function applyOutpaintRatio(targetRatio: number, label: string) {
-    const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
-    const src = state.canvas;
+    const src = getCommittedCanvas();
+    if (!src) return;
     const curRatio = src.width / Math.max(1, src.height);
     let addW = 0;
     let addH = 0;
@@ -1055,8 +1139,7 @@ export default function App() {
     setExpandRight(r);
     setExpandTop(t);
     setExpandBottom(b);
-    previewOutpaint(l, r, t, b, anchorX, anchorY);
-    setMessage(`Preset ${label}: ${src.width + addW} × ${src.height + addH} px ready.`);
+    setMessage(`Preset ${label}: ${src.width + addW} × ${src.height + addH} px ready. Click Generate Outpaint to fill.`);
   }
 
   function applyUniformExpand(px: number) {
@@ -1064,7 +1147,16 @@ export default function App() {
     setExpandRight(px);
     setExpandTop(px);
     setExpandBottom(px);
-    previewOutpaint(px, px, px, px, 1, 1);
+    if (px === 0) {
+      setComparingPreview(false);
+      clearPreviewCanvas();
+      setMessage("Outpaint borders reset.");
+    } else {
+      const src = getCommittedCanvas();
+      if (src) {
+        setMessage(`Outpaint preview: ${(src.width + px * 2).toLocaleString()} × ${(src.height + px * 2).toLocaleString()} px. Click Generate Outpaint to fill.`);
+      }
+    }
   }
 
   function getWorker(): Worker {
@@ -1144,16 +1236,24 @@ export default function App() {
     setMessage(doneMsg);
   }
 
-  async function restore() {
-    const image = imageCanvas.current;
-    const mask = maskCanvas.current;
-    if (!image || !mask || !fileName || busy) return;
+  async function runInpaint(
+    sourceCanvas: HTMLCanvasElement,
+    sourceMask: HTMLCanvasElement,
+    boundsOverride?: Rect | null,
+    sourceTag: "restore" | "expand" = "restore"
+  ) {
+    if (!fileName || busy) return;
 
-    const bounds = maskBoundsRef.current ? clampRect(maskBoundsRef.current, mask.width, mask.height) : null;
-    const clusters = bounds ? extractRoiClusters(mask, bounds, Number(procRes)) : [];
+    const rawBounds = boundsOverride ?? computeMaskBounds(sourceMask);
+    const bounds = rawBounds ? clampRect(rawBounds, sourceMask.width, sourceMask.height) : null;
+    const clusters = bounds ? extractRoiClusters(sourceMask, bounds, Number(procRes)) : [];
     if (clusters.length === 0) {
       setStatus("error");
-      setMessage("Paint a repair mask over the area you want to restore first.");
+      setMessage(
+        sourceTag === "expand"
+          ? "Set at least one border greater than 0 px to generate an outpaint."
+          : "Paint a repair mask over the area you want to restore first."
+      );
       return;
     }
 
@@ -1163,10 +1263,10 @@ export default function App() {
     setProgress(null);
 
     const outCanvas = document.createElement("canvas");
-    outCanvas.width = image.width;
-    outCanvas.height = image.height;
+    outCanvas.width = sourceCanvas.width;
+    outCanvas.height = sourceCanvas.height;
     const outCtx = outCanvas.getContext("2d", { willReadFrequently: true })!;
-    outCtx.drawImage(image, 0, 0);
+    outCtx.drawImage(sourceCanvas, 0, 0);
 
     const ortPath = new URL("ort/", window.location.href).href;
 
@@ -1182,7 +1282,7 @@ export default function App() {
         roiImgCanvas.width = inferW;
         roiImgCanvas.height = inferH;
         const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
-        roiImgCtx.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+        roiImgCtx.drawImage(sourceCanvas, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
 
         const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
         fillTransparentForInpaint(roiImgData, expandBg, expandSolid);
@@ -1192,7 +1292,7 @@ export default function App() {
         roiMaskCanvas.height = inferH;
         const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
         rmCtx.imageSmoothingEnabled = false;
-        rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+        rmCtx.drawImage(sourceMask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
 
         const imgBuf = roiImgData.data.buffer.slice(0);
         const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer.slice(0);
@@ -1218,12 +1318,12 @@ export default function App() {
         featherMaskCanvas.height = roi.h;
         const fmCtx = featherMaskCanvas.getContext("2d", { willReadFrequently: true })!;
         if (featherPx > 0) fmCtx.filter = `blur(${featherPx}px)`;
-        fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
+        fmCtx.drawImage(sourceMask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
         fmCtx.filter = "none";
 
         const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
         const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
-        const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
+        const rawMaskRoi = sourceMask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
         const maskRoi = fmCtx.getImageData(0, 0, roi.w, roi.h);
         // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
         for (let p = 0; p < maskRoi.data.length; p += 4) {
@@ -1234,7 +1334,8 @@ export default function App() {
       }
 
       if (docIdRef.current !== activeDocId) return;
-      await showComparison(image, outCanvas, `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`);
+      resultSourceRef.current = sourceTag;
+      await showComparison(sourceCanvas, outCanvas, `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`);
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
@@ -1246,8 +1347,39 @@ export default function App() {
     }
   }
 
+  async function restore() {
+    const src = getCommittedCanvas();
+    const mask = maskCanvas.current;
+    if (!src || !mask || !fileName || busy) return;
+    await runInpaint(src, mask, maskBoundsRef.current, "restore");
+  }
+
+  async function generateOutpaint() {
+    const src = getCommittedCanvas();
+    if (!src || !fileName || busy) return;
+    if (expandLeft === 0 && expandRight === 0 && expandTop === 0 && expandBottom === 0) return;
+    const targetW = src.width + expandLeft + expandRight;
+    const targetH = src.height + expandTop + expandBottom;
+    if (targetW * targetH > MAX_SOURCE_PIXELS) {
+      setStatus("error");
+      setMessage(`Expanded canvas (${targetW} × ${targetH}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`);
+      return;
+    }
+    const ax: 0 | 1 | 2 = expandLeft + expandRight > 0 ? (expandLeft === 0 ? 0 : expandRight === 0 ? 2 : anchorX) : 1;
+    const ay: 0 | 1 | 2 = expandTop + expandBottom > 0 ? (expandTop === 0 ? 0 : expandBottom === 0 ? 2 : anchorY) : 1;
+    const { canvas, mask } = expandCanvasForOutpaint(src, targetW, targetH, ax, ay);
+    try {
+      await runInpaint(canvas, mask, null, "expand");
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+      mask.width = 0;
+      mask.height = 0;
+    }
+  }
+
   async function enhance() {
-    const source = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+    const source = showResult && resultCanvasRef.current ? resultCanvasRef.current : getCommittedCanvas();
     if (!source || !fileName || busy) return;
 
     if (enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") {
@@ -1264,6 +1396,7 @@ export default function App() {
       outCanvas.width = w;
       outCanvas.height = h;
       outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(outData), w, h), 0, 0);
+      resultSourceRef.current = "enhance";
       await showComparison(
         source,
         outCanvas,
@@ -1293,6 +1426,7 @@ export default function App() {
       outCanvas.width = res.width;
       outCanvas.height = res.height;
       outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+      resultSourceRef.current = "enhance";
       await showComparison(source, outCanvas, "AI upscale complete. Compare or export.");
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
@@ -1309,6 +1443,10 @@ export default function App() {
     const res = resultCanvasRef.current;
     if (!res) return;
     pushDocumentState(res, { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 });
+    if (resultSourceRef.current === "expand" || workspace === "expand") {
+      resetOutpaintBorders();
+    }
+    resultSourceRef.current = null;
     setMessage("Result committed to document history.");
   }
 
@@ -1319,7 +1457,7 @@ export default function App() {
   }
 
   function zoomToActualPixels() {
-    const canvas = imageCanvas.current;
+    const canvas = showPreviewLayer && hasOutpaintPreview ? previewCanvas.current : imageCanvas.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0) return;
@@ -1328,7 +1466,11 @@ export default function App() {
     setPan({ x: 0, y: 0 });
   }
 
-  const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+  const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : committedCanvas;
+  const headerDimensions =
+    showPreviewLayer && hasOutpaintPreview
+      ? `${outpaintTargetW.toLocaleString()} × ${outpaintTargetH.toLocaleString()}`
+      : dimensions;
 
   return (
     <main className="app-shell">
@@ -1397,11 +1539,68 @@ export default function App() {
           <div className="studio-main">
             <div className="canvas-frame">
               <div className="canvas-head">
-                <span>
+                <span className="head-mode-label">
                   {showResult
                     ? "COMPARISON"
                     : `${workspace.toUpperCase()} · ${canPaint ? tool.toUpperCase() : "PREVIEW"}`}
                 </span>
+                {hasActivePreview && (
+                  <div className="preview-pill" role="status" aria-live="polite">
+                    <span className="preview-pill-label">Unsaved preview</span>
+                    <div className="preview-pill-actions">
+                      <button
+                        type="button"
+                        className={`preview-pill-btn ${comparingPreview ? "active" : ""}`}
+                        onPointerDown={e => {
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                          setComparingPreview(true);
+                        }}
+                        onPointerUp={() => setComparingPreview(false)}
+                        onPointerCancel={() => setComparingPreview(false)}
+                        onLostPointerCapture={() => setComparingPreview(false)}
+                        onKeyDown={e => {
+                          if (e.key === " " || e.key === "Enter") {
+                            e.preventDefault();
+                            setComparingPreview(true);
+                          }
+                        }}
+                        onKeyUp={e => {
+                          if (e.key === " " || e.key === "Enter") setComparingPreview(false);
+                        }}
+                        onBlur={() => setComparingPreview(false)}
+                        disabled={busy}
+                      >
+                        Hold to compare
+                      </button>
+                      <button
+                        type="button"
+                        className="preview-pill-btn"
+                        onClick={() => {
+                          if (hasEditPreview) {
+                            setAdj(DEFAULT_ADJUSTMENTS);
+                            setComparingPreview(false);
+                          } else {
+                            resetOutpaintBorders();
+                            setMessage("Outpaint borders reset.");
+                          }
+                        }}
+                        disabled={busy}
+                      >
+                        Reset
+                      </button>
+                      {hasEditPreview && (
+                        <button
+                          type="button"
+                          className="preview-pill-apply"
+                          onClick={applyAdjustments}
+                          disabled={busy}
+                        >
+                          Apply
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
                 <div className="head-right">
                   {showResult && (
                     <div className="zoom-pill">
@@ -1416,7 +1615,7 @@ export default function App() {
                     <button onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
                     <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
                   </div>
-                  <span>{dimensions}</span>
+                  <span>{headerDimensions}</span>
                 </div>
               </div>
 
@@ -1434,19 +1633,29 @@ export default function App() {
                   <canvas
                     ref={imageCanvas}
                     className="base-canvas"
-                    style={{ display: fileName && !showResult ? "block" : "none" }}
+                    style={{
+                      display: fileName && !showResult && !(showPreviewLayer && hasOutpaintPreview) ? "block" : "none"
+                    }}
+                  />
+                  <canvas
+                    ref={previewCanvas}
+                    className={`preview-canvas ${hasOutpaintPreview ? "flow-mode" : "overlay-mode"}`}
+                    style={{ display: showPreviewLayer ? "block" : "none" }}
                   />
                   <canvas
                     ref={overlayCanvas}
                     className={`overlay-canvas ${spaceDown || !canPaint ? "panning" : ""}`}
-                    style={{ display: fileName && !showResult ? "block" : "none", opacity: showMask ? 1 : 0 }}
+                    style={{
+                      display: fileName && !showResult ? "block" : "none",
+                      opacity: showMask && !(showPreviewLayer && hasOutpaintPreview) ? 1 : 0
+                    }}
                     onPointerDown={startPointer}
                     onPointerMove={movePointer}
                     onPointerUp={endPointer}
                     onPointerCancel={endPointer}
                     onLostPointerCapture={endPointer}
                   />
-                  {textActive && fileName && !showResult && (
+                  {workspace === "edit" && textActive && fileName && !showResult && (
                     <div
                       className="oncanvas-text-wrap"
                       style={{ left: `${textX}%`, top: `${textY}%` }}
@@ -1614,13 +1823,15 @@ export default function App() {
                     <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
                       const w = Number(e.target.value) || 1;
                       setResizeW(w);
-                      if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
+                      const src = getCommittedCanvas();
+                      if (resizeLock && src) setResizeH(Math.max(1, Math.round((w * src.height) / src.width)));
                     }} />
                     <span>×</span>
                     <input type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
                       const h = Number(e.target.value) || 1;
                       setResizeH(h);
-                      if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
+                      const src = getCommittedCanvas();
+                      if (resizeLock && src) setResizeW(Math.max(1, Math.round((h * src.width) / src.height)));
                     }} />
                   </div>
                   <div className="row-inputs">
@@ -1726,10 +1937,10 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Custom Borders (px)</div>
                   <div className="adj-sliders">
-                    <label>Left<input type="number" min={0} max={2048} value={expandLeft} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandLeft(v); previewOutpaint(v, expandRight, expandTop, expandBottom, anchorX, anchorY); }} /></label>
-                    <label>Right<input type="number" min={0} max={2048} value={expandRight} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandRight(v); previewOutpaint(expandLeft, v, expandTop, expandBottom, anchorX, anchorY); }} /></label>
-                    <label>Top<input type="number" min={0} max={2048} value={expandTop} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandTop(v); previewOutpaint(expandLeft, expandRight, v, expandBottom, anchorX, anchorY); }} /></label>
-                    <label>Bottom<input type="number" min={0} max={2048} value={expandBottom} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandBottom(v); previewOutpaint(expandLeft, expandRight, expandTop, v, anchorX, anchorY); }} /></label>
+                    <label>Left<input type="number" min={0} max={2048} value={expandLeft} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandLeft(v); }} /></label>
+                    <label>Right<input type="number" min={0} max={2048} value={expandRight} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandRight(v); }} /></label>
+                    <label>Top<input type="number" min={0} max={2048} value={expandTop} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandTop(v); }} /></label>
+                    <label>Bottom<input type="number" min={0} max={2048} value={expandBottom} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandBottom(v); }} /></label>
                   </div>
                 </div>
 
@@ -1753,7 +1964,6 @@ export default function App() {
                             const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
                             const b = addH - t;
                             setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
-                            previewOutpaint(l, r, t, b, nx, ny);
                           }}
                           title={`Anchor (${ax},${ay})`}
                         />
@@ -1778,7 +1988,7 @@ export default function App() {
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
-                    <button className="primary full-btn" onClick={restore} disabled={!fileName || (expandLeft + expandRight + expandTop + expandBottom === 0)}>✦ Generate Outpaint</button>
+                    <button className="primary full-btn" onClick={generateOutpaint} disabled={!fileName || (expandLeft + expandRight + expandTop + expandBottom === 0)}>✦ Generate Outpaint</button>
                   )}
                 </div>
               </>

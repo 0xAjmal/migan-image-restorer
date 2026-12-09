@@ -34,4 +34,10 @@ describe("applyPixelAdjustments", () => {
     expect(out[0]).toBe(200);
     expect(out[4]).toBe(200);
   });
+
+  it("applies +40 brightness accurately without blowing out", () => {
+    const src = new Uint8ClampedArray([140, 110, 80, 255]);
+    const out = applyPixelAdjustments(src, 1, 1, { ...DEFAULT_ADJUSTMENTS, brightness: 40 });
+    expect(Array.from(out)).toEqual([242, 212, 182, 255]);
+  });
 });
