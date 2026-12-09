@@ -229,6 +229,7 @@ export default function App() {
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showAdvancedBrush, setShowAdvancedBrush] = useState(false);
   const [showMaskMore, setShowMaskMore] = useState(false);
+  const [showProcessingOptions, setShowProcessingOptions] = useState(false);
 
   // Edit workspace states
   const [resizeW, setResizeW] = useState(0);
@@ -1240,7 +1241,7 @@ export default function App() {
       const detail = err instanceof Error ? err.message : String(err);
       setStatus("error");
       setProgress(null);
-      setMessage(`Inference failed: ${detail}. Try WASM if WebGPU ran out of memory, or lower ROI budget.`);
+      setMessage(`Inference failed: ${detail}. Open Processing options to switch Acceleration to CPU (Compatible) or lower Repair detail limit.`);
     } finally {
       setBusy(false);
     }
@@ -1267,7 +1268,7 @@ export default function App() {
       await showComparison(
         source,
         outCanvas,
-        `${enhanceMode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`
+        `${enhanceMode === "sharpen" ? "Crisp Sharpen" : "Sharpen + Film Grain"} applied. Compare or commit result.`
       );
       return;
     }
@@ -1329,6 +1330,56 @@ export default function App() {
   }
 
   const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+  const isAiEnhance = enhanceMode === "span2x" || enhanceMode === "span4x";
+
+  const renderProcessingOptions = (includeDetailLimit: boolean) => (
+    <>
+      <button
+        type="button"
+        className="link-btn"
+        aria-expanded={showProcessingOptions}
+        onClick={() => setShowProcessingOptions(v => !v)}
+      >
+        {showProcessingOptions ? "▾ Hide processing options" : "▸ Processing options"}
+      </button>
+      {showProcessingOptions && (
+        <div className="insp-sub">
+          {includeDetailLimit && (
+            <label className="field">
+              <span>Repair detail limit</span>
+              <select
+                className="full-select"
+                value={procRes}
+                onChange={e => setProcRes(e.target.value as ProcRes)}
+                disabled={busy}
+              >
+                <option value="1024">Faster (1024px)</option>
+                <option value="2048">Balanced (2048px)</option>
+                <option value="4096">High detail (4096px)</option>
+              </select>
+            </label>
+          )}
+          <label className="field">
+            <span>Acceleration</span>
+            <select
+              className="full-select"
+              value={engine}
+              onChange={e => setEngine(e.target.value as Engine)}
+              disabled={busy}
+            >
+              <option value="webgpu" disabled={!webGpuSupported}>
+                {webGpuSupported ? "GPU (Fast)" : "GPU (Unavailable)"}
+              </option>
+              <option value="wasm">CPU (Compatible)</option>
+            </select>
+          </label>
+          {!webGpuSupported && (
+            <small className="hint-text">GPU unavailable in this browser.</small>
+          )}
+        </div>
+      )}
+    </>
+  );
 
   return (
     <main className="app-shell">
@@ -1342,7 +1393,7 @@ export default function App() {
             <button
               key={tab}
               className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => { setWorkspace(tab); if (tab !== "restore") setCropRect(null); }}
+              onClick={() => { setWorkspace(tab); setShowProcessingOptions(false); if (tab !== "restore") setCropRect(null); }}
               disabled={busy}
             >
               {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : "Enhance"}
@@ -1374,21 +1425,6 @@ export default function App() {
           <div className="tool-actions">
             <button className="subtle small-btn" onClick={undoEdit} disabled={!canUndoEdit || busy}>↶ Undo edit</button>
             <button className="subtle small-btn" onClick={redoEdit} disabled={!canRedoEdit || busy}>↷ Redo edit</button>
-            <label className="engine-select" title="Caps per-ROI inference dimensions">ROI budget
-              <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={busy}>
-                <option value="2048">Max 2048px</option>
-                <option value="1024">Max 1024px</option>
-                <option value="4096">Max 4096px</option>
-              </select>
-            </label>
-            <label className="engine-select">Engine
-              <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={busy}>
-                <option value="webgpu" disabled={!webGpuSupported}>
-                  {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
-                </option>
-                <option value="wasm">WASM (CPU)</option>
-              </select>
-            </label>
           </div>
         </div>
 
@@ -1590,6 +1626,10 @@ export default function App() {
                   )}
                 </div>
 
+                <div className="insp-section">
+                  {renderProcessingOptions(true)}
+                </div>
+
                 <div className="insp-actions">
                   {showResult && (
                     <div className="row-inputs">
@@ -1765,7 +1805,11 @@ export default function App() {
                     </select>
                     {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
                   </div>
-                  <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
+                  <small className="hint-text">Preview stays transparent; context fill is applied during AI outpainting.</small>
+                </div>
+
+                <div className="insp-section">
+                  {renderProcessingOptions(true)}
                 </div>
 
                 <div className="insp-actions">
@@ -1788,11 +1832,20 @@ export default function App() {
               <>
                 <div className="insp-section">
                   <div className="insp-title">Enhancement Mode</div>
-                  <select className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
-                    <option value="sharpen">Sharpen (CPU, No Grain)</option>
-                    <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
-                    <option value="span2x">2× AI Upscale (SPAN)</option>
-                    <option value="span4x">4× AI Upscale (ClearReality)</option>
+                  <select
+                    className="full-select"
+                    value={enhanceMode}
+                    onChange={e => {
+                      const next = e.target.value as EnhanceMode;
+                      setEnhanceMode(next);
+                      if (next === "sharpen" || next === "sharpen_grain") setShowProcessingOptions(false);
+                    }}
+                    disabled={busy}
+                  >
+                    <option value="sharpen">Crisp Sharpen</option>
+                    <option value="sharpen_grain">Sharpen + Film Grain</option>
+                    <option value="span2x">2× AI Upscale</option>
+                    <option value="span4x">4× AI Upscale (High Detail)</option>
                   </select>
                   {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") && (
                     <div className="insp-sub">
@@ -1802,6 +1855,16 @@ export default function App() {
                       )}
                       <label className="check-pill"><input type="checkbox" checked={enhanceMaskOnly} onChange={e => setEnhanceMaskOnly(e.target.checked)} />Apply to mask only</label>
                     </div>
+                  )}
+                  {isAiEnhance && (
+                    <>
+                      <small className="hint-text">
+                        {enhanceMode === "span2x"
+                          ? "Doubles image resolution locally using on-device AI."
+                          : "Quadruples image resolution locally using on-device AI."}
+                      </small>
+                      {renderProcessingOptions(false)}
+                    </>
                   )}
                 </div>
 
