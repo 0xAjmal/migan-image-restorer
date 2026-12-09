@@ -16,6 +16,7 @@ import {
   type ExpandBgMode,
   type ResizeMode
 } from "./utils/imageOps";
+import { isEditableTarget, isInteractiveSpaceTarget } from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 
 type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
@@ -534,12 +535,18 @@ export default function App() {
   }, [revokePreviewUrls]);
 
   useEffect(() => {
+    const resetSpacePan = () => {
+      setSpaceDown(false);
+      panningRef.current = false;
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = document.activeElement?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.code === "Space" && !e.repeat) {
+      const activeEl = document.activeElement;
+      if (isEditableTarget(activeEl)) return;
+      if (e.code === "Space" && Boolean(fileName) && !showExport && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
-        setSpaceDown(true);
+        if (!e.repeat) {
+          setSpaceDown(true);
+        }
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
@@ -553,17 +560,18 @@ export default function App() {
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === "Space") {
-        setSpaceDown(false);
-        panningRef.current = false;
+        resetSpacePan();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", resetSpacePan);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", resetSpacePan);
     };
-  }, [undo, redo]);
+  }, [undo, redo, fileName, showExport]);
 
   useEffect(() => {
     const stage = stageRef.current;
