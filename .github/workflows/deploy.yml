@@ -27,6 +27,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - run: npm run check:contrast
       - name: Fetch and verify pinned ONNX models for same-origin hosting
         if: github.event_name != 'pull_request'
         run: |
