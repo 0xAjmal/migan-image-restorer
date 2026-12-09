@@ -1,6 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExportModal } from "./components/ExportModal";
-import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
+import { RecoveryBanner } from "./components/RecoveryBanner";
+import {
+  SESSION_SCHEMA_VERSION,
+  type EditOperation,
+  type ImageDocument,
+  type MaskCommand,
+  type PersistedEditState,
+  type PersistedSession,
+  type Point,
+  type SessionSaveStatus,
+  type WorkspaceTab
+} from "./types/document";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
 import {
   applyCanvasAdjustments,
@@ -17,8 +28,17 @@ import {
   type ResizeMode
 } from "./utils/imageOps";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
+import {
+  ACTIVE_SESSION_KEY,
+  blobToCanvas,
+  canvasToBlob,
+  clearSessionRecord,
+  createThumbnailBlob,
+  extractSessionSummary,
+  loadSessionRecord,
+  saveSessionRecord
+} from "./utils/sessionStorage";
 
-type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
 type Engine = "webgpu" | "wasm";
 type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
@@ -198,7 +218,7 @@ export default function App() {
   const previewUrlsRef = useRef<{ before: string; after: string }>({ before: "", after: "" });
 
   const docRef = useRef<ImageDocument | null>(null);
-  const docStatesRef = useRef<{ canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation }[]>([]);
+  const docStatesRef = useRef<{ canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation; blob?: Blob; thumbBlob?: Blob }[]>([]);
   const docStateIdxRef = useRef<number>(-1);
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -208,8 +228,19 @@ export default function App() {
   const commandIdxRef = useRef<number>(0);
   const activeStrokeRef = useRef<Point[]>([]);
 
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autosaveSeqRef = useRef<number>(0);
+  const pendingAutosaveRef = useRef<boolean>(false);
+  const workspaceRef = useRef<WorkspaceTab>("restore");
+  const showResultRef = useRef<boolean>(false);
+  const imgInfoRef = useRef<string>("");
+  const busyRef = useRef<boolean>(false);
+
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
   const [showExport, setShowExport] = useState(false);
+  const [recoverableSession, setRecoverableSession] = useState<PersistedSession | null>(null);
+  const [restoringSession, setRestoringSession] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<SessionSaveStatus>("idle");
 
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -307,6 +338,132 @@ export default function App() {
     previewUrlsRef.current = { before: "", after: "" };
   }, []);
 
+  const persistActiveSession = useCallback(async (seq: number) => {
+    if (seq !== autosaveSeqRef.current) return;
+    if (drawingRef.current) {
+      autosaveTimerRef.current = setTimeout(() => {
+        autosaveTimerRef.current = null;
+        void persistActiveSession(seq);
+      }, 400);
+      return;
+    }
+
+    const doc = docRef.current;
+    const states = docStatesRef.current;
+    const stateIdx = docStateIdxRef.current;
+    if (!doc || states.length === 0 || stateIdx < 0 || stateIdx >= states.length) {
+      pendingAutosaveRef.current = false;
+      return;
+    }
+
+    try {
+      const persistedStates: PersistedEditState[] = [];
+      for (const entry of states) {
+        if (seq !== autosaveSeqRef.current) return;
+        if (!entry.blob) {
+          entry.blob = await canvasToBlob(entry.canvas, "image/png");
+        }
+        persistedStates.push({
+          imageBlob: entry.blob,
+          width: entry.canvas.width,
+          height: entry.canvas.height,
+          crop: entry.crop,
+          op: entry.op
+        });
+      }
+
+      const activeEntry = states[stateIdx];
+      if (!activeEntry.thumbBlob) {
+        activeEntry.thumbBlob = await createThumbnailBlob(activeEntry.canvas, 96);
+      }
+
+      const checkpointBlob = checkpointMaskRef.current
+        ? await canvasToBlob(checkpointMaskRef.current, "image/png")
+        : undefined;
+
+      const resultBlob = resultCanvasRef.current
+        ? await canvasToBlob(resultCanvasRef.current, "image/png")
+        : undefined;
+
+      if (seq !== autosaveSeqRef.current) return;
+
+      const record: PersistedSession = {
+        schemaVersion: SESSION_SCHEMA_VERSION,
+        id: ACTIVE_SESSION_KEY,
+        savedAt: Date.now(),
+        workspace: workspaceRef.current,
+        document: {
+          id: doc.id,
+          original: {
+            fileName: doc.original.fileName,
+            width: doc.original.width,
+            height: doc.original.height,
+            format: doc.original.format
+          },
+          working: { ...doc.working },
+          operations: [...doc.operations],
+          mask: {
+            commands: [...commandsRef.current],
+            commandIdx: commandIdxRef.current,
+            checkpointBlob
+          }
+        },
+        editStates: persistedStates,
+        editStateIdx: stateIdx,
+        result:
+          resultBlob && resultCanvasRef.current
+            ? {
+                blob: resultBlob,
+                width: resultCanvasRef.current.width,
+                height: resultCanvasRef.current.height,
+                showResult: showResultRef.current
+              }
+            : undefined,
+        thumbnailBlob: activeEntry.thumbBlob,
+        imgInfo: imgInfoRef.current
+      };
+
+      const res = await saveSessionRecord(record);
+      if (seq !== autosaveSeqRef.current) return;
+      pendingAutosaveRef.current = false;
+
+      if (res.ok) {
+        setSaveStatus("saved");
+        if (res.trimmedHistoryCount > 0) {
+          setMessage(
+            `Saved locally (trimmed ${res.trimmedHistoryCount} older edit snapshot${res.trimmedHistoryCount > 1 ? "s" : ""} to stay within browser storage budget).`
+          );
+        }
+      } else {
+        setSaveStatus(res.reason === "quota" ? "quota" : "unavailable");
+        setMessage(res.message);
+      }
+    } catch {
+      if (seq !== autosaveSeqRef.current) return;
+      pendingAutosaveRef.current = false;
+      setSaveStatus("unavailable");
+      setMessage("Local autosave unavailable; continuing in memory only.");
+    }
+  }, []);
+
+  const scheduleAutosave = useCallback(
+    (debounceMs: number = 600) => {
+      if (!docRef.current || docStatesRef.current.length === 0) return;
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      const seq = ++autosaveSeqRef.current;
+      pendingAutosaveRef.current = true;
+      setSaveStatus("saving");
+      autosaveTimerRef.current = setTimeout(() => {
+        autosaveTimerRef.current = null;
+        void persistActiveSession(seq);
+      }, debounceMs);
+    },
+    [persistActiveSession]
+  );
+
   const paintOverlay = useCallback(
     (dirty?: Rect | null, preview?: (ctx: CanvasRenderingContext2D, w: number, h: number) => void) => {
       const mask = maskCanvas.current;
@@ -401,8 +558,9 @@ export default function App() {
       commandIdxRef.current = next.length;
       if (docRef.current) docRef.current.mask.commands = next;
       syncHistoryFlags();
+      scheduleAutosave(650);
     },
-    [syncHistoryFlags]
+    [scheduleAutosave, syncHistoryFlags]
   );
 
   const undo = useCallback(() => {
@@ -410,14 +568,16 @@ export default function App() {
     commandIdxRef.current -= 1;
     replayMask(commandIdxRef.current);
     syncHistoryFlags();
-  }, [busy, replayMask, syncHistoryFlags]);
+    scheduleAutosave(400);
+  }, [busy, replayMask, scheduleAutosave, syncHistoryFlags]);
 
   const redo = useCallback(() => {
     if (busy || commandIdxRef.current >= commandsRef.current.length) return;
     commandIdxRef.current += 1;
     replayMask(commandIdxRef.current);
     syncHistoryFlags();
-  }, [busy, replayMask, syncHistoryFlags]);
+    scheduleAutosave(400);
+  }, [busy, replayMask, scheduleAutosave, syncHistoryFlags]);
 
   const loadWorkingCanvas = useCallback(
     (source: HTMLCanvasElement, crop?: Rect, customMask?: HTMLCanvasElement) => {
@@ -444,6 +604,7 @@ export default function App() {
       commandsRef.current = [];
       commandIdxRef.current = 0;
       paintOverlay(null);
+      showResultRef.current = false;
       setShowResult(false);
       setCropRect(null);
       setZoom(1);
@@ -476,8 +637,9 @@ export default function App() {
         docRef.current.operations = next.map(s => s.op).filter((x): x is EditOperation => Boolean(x));
       }
       loadWorkingCanvas(snap, crop, customMask);
+      scheduleAutosave(250);
     },
-    [loadWorkingCanvas]
+    [loadWorkingCanvas, scheduleAutosave]
   );
 
   const undoEdit = useCallback(() => {
@@ -485,16 +647,18 @@ export default function App() {
     docStateIdxRef.current -= 1;
     const state = docStatesRef.current[docStateIdxRef.current];
     loadWorkingCanvas(state.canvas, state.crop);
+    scheduleAutosave(250);
     setMessage(`Reverted to ${state.op?.label ?? "original image"}.`);
-  }, [busy, loadWorkingCanvas]);
+  }, [busy, loadWorkingCanvas, scheduleAutosave]);
 
   const redoEdit = useCallback(() => {
     if (busy || docStateIdxRef.current >= docStatesRef.current.length - 1) return;
     docStateIdxRef.current += 1;
     const state = docStatesRef.current[docStateIdxRef.current];
     loadWorkingCanvas(state.canvas, state.crop);
+    scheduleAutosave(250);
     setMessage(`Reapplied ${state.op?.label ?? "edit"}.`);
-  }, [busy, loadWorkingCanvas]);
+  }, [busy, loadWorkingCanvas, scheduleAutosave]);
 
   useEffect(() => {
     const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
@@ -527,7 +691,48 @@ export default function App() {
   }, [adj, adjMaskOnly, workspace, showResult, fileName]);
 
   useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadSessionRecord()
+      .then(session => {
+        if (!cancelled && session && !docRef.current) {
+          setRecoverableSession(session);
+        }
+      })
+      .catch(() => {});
     return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const hasActiveEdits =
+        Boolean(docRef.current) &&
+        (docStateIdxRef.current > 0 ||
+          docStatesRef.current.length > 1 ||
+          commandIdxRef.current > 0 ||
+          commandsRef.current.length > 0 ||
+          checkpointMaskRef.current !== null ||
+          resultCanvasRef.current !== null);
+      if (busyRef.current || pendingAutosaveRef.current || hasActiveEdits) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
       workerRef.current?.terminate();
       revokePreviewUrls();
     };
@@ -631,7 +836,10 @@ export default function App() {
       };
 
       const sizeStr = file.size >= 1048576 ? `${(file.size / 1048576).toFixed(2)} MB` : `${Math.round(file.size / 1024)} KB`;
-      setImgInfo(`${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`);
+      const infoStr = `${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`;
+      imgInfoRef.current = infoStr;
+      setImgInfo(infoStr);
+      setRecoverableSession(null);
       setAdj(DEFAULT_ADJUSTMENTS);
       setStraightenDeg(0);
       docStatesRef.current = [];
@@ -642,6 +850,116 @@ export default function App() {
     };
     img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode this image."); };
     img.src = url;
+  }
+
+  async function resumeSession() {
+    if (!recoverableSession || restoringSession) return;
+    setRestoringSession(true);
+    try {
+      const session = recoverableSession;
+      const decodedCanvases = await Promise.all(
+        session.editStates.map(s => blobToCanvas(s.imageBlob))
+      );
+      const decodedCheckpoint = session.document.mask.checkpointBlob
+        ? await blobToCanvas(session.document.mask.checkpointBlob)
+        : null;
+      const decodedResult = session.result
+        ? await blobToCanvas(session.result.blob)
+        : null;
+
+      docIdRef.current += 1;
+      reqIdRef.current += 1;
+      revokePreviewUrls();
+      setBeforeUrl("");
+      setAfterUrl("");
+      resultCanvasRef.current = null;
+
+      const restoredStates = session.editStates.map((s, idx) => ({
+        canvas: decodedCanvases[idx],
+        crop: s.crop,
+        op: s.op,
+        blob: s.imageBlob
+      }));
+      const clampedStateIdx = Math.max(0, Math.min(session.editStateIdx, restoredStates.length - 1));
+      const activeState = restoredStates[clampedStateIdx];
+
+      docStatesRef.current = restoredStates;
+      docStateIdxRef.current = clampedStateIdx;
+      docRef.current = {
+        id: session.document.id,
+        original: {
+          fileName: session.document.original.fileName,
+          blob: session.editStates[0].imageBlob,
+          width: session.document.original.width,
+          height: session.document.original.height,
+          format: session.document.original.format
+        },
+        working: { ...session.document.working },
+        operations: [...session.document.operations],
+        mask: { commands: [...session.document.mask.commands] }
+      };
+
+      loadWorkingCanvas(activeState.canvas, activeState.crop);
+
+      checkpointMaskRef.current = decodedCheckpoint;
+      commandsRef.current = [...session.document.mask.commands];
+      commandIdxRef.current = Math.max(
+        0,
+        Math.min(session.document.mask.commandIdx, commandsRef.current.length)
+      );
+      docRef.current.mask.commands = commandsRef.current;
+      replayMask(commandIdxRef.current);
+      syncHistoryFlags();
+
+      imgInfoRef.current = session.imgInfo;
+      setImgInfo(session.imgInfo);
+      setFileName(session.document.original.fileName);
+      workspaceRef.current = session.workspace;
+      setWorkspace(session.workspace);
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setStraightenDeg(0);
+
+      if (decodedResult && session.result) {
+        resultCanvasRef.current = decodedResult;
+        if (session.result.showResult && imageCanvas.current) {
+          const [bUrl, aUrl] = await Promise.all([
+            canvasToObjectUrl(imageCanvas.current),
+            canvasToObjectUrl(decodedResult)
+          ]);
+          revokePreviewUrls();
+          previewUrlsRef.current = { before: bUrl, after: aUrl };
+          setBeforeUrl(bUrl);
+          setAfterUrl(aUrl);
+          setDimensions(`${decodedResult.width.toLocaleString()} × ${decodedResult.height.toLocaleString()}`);
+          setSplit(50);
+          showResultRef.current = true;
+          setShowResult(true);
+        }
+      }
+
+      setRecoverableSession(null);
+      setSaveStatus("saved");
+      setStatus("ready");
+      setMessage(`Resumed session for ${session.document.original.fileName}.`);
+    } catch {
+      await clearSessionRecord();
+      setRecoverableSession(null);
+      setMessage("Could not restore saved session; cleared corrupted recovery data.");
+    } finally {
+      setRestoringSession(false);
+    }
+  }
+
+  async function discardSession() {
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    autosaveSeqRef.current += 1;
+    pendingAutosaveRef.current = false;
+    setRecoverableSession(null);
+    await clearSessionRecord();
+    setMessage("Previous saved session discarded.");
   }
 
   function pointerPosition(e: React.PointerEvent<HTMLCanvasElement>): Point {
@@ -852,6 +1170,7 @@ export default function App() {
     docStateIdxRef.current = 0;
     const orig = docStatesRef.current[0];
     loadWorkingCanvas(orig.canvas, orig.crop);
+    scheduleAutosave(250);
     setTool("brush");
     setMessage("Reset to original working document.");
   }
@@ -916,8 +1235,18 @@ export default function App() {
       URL.revokeObjectURL(url);
       const mask = maskCanvas.current!;
       mask.getContext("2d")!.drawImage(img, 0, 0, mask.width, mask.height);
+      const cp = document.createElement("canvas");
+      cp.width = mask.width;
+      cp.height = mask.height;
+      cp.getContext("2d")!.drawImage(mask, 0, 0);
+      checkpointMaskRef.current = cp;
+      commandsRef.current = [];
+      commandIdxRef.current = 0;
+      if (docRef.current) docRef.current.mask.commands = [];
       recomputeBoundsFromMask();
       paintOverlay(null);
+      syncHistoryFlags();
+      scheduleAutosave(250);
       setMessage("Loaded mask image.");
     };
     img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode mask file."); };
@@ -1138,10 +1467,12 @@ export default function App() {
     setAfterUrl(aUrl);
     setDimensions(`${afterCanvas.width.toLocaleString()} × ${afterCanvas.height.toLocaleString()}`);
     setSplit(50);
+    showResultRef.current = true;
     setShowResult(true);
     setStatus("ready");
     setProgress(null);
     setMessage(doneMsg);
+    scheduleAutosave(250);
   }
 
   async function restore() {
@@ -1308,6 +1639,7 @@ export default function App() {
   function useResultAsInput() {
     const res = resultCanvasRef.current;
     if (!res) return;
+    resultCanvasRef.current = null;
     pushDocumentState(res, { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 });
     setMessage("Result committed to document history.");
   }
@@ -1330,6 +1662,28 @@ export default function App() {
 
   const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
 
+  const recoverySummary = useMemo(
+    () => (recoverableSession ? extractSessionSummary(recoverableSession) : null),
+    [recoverableSession]
+  );
+
+  const saveStatusLabel =
+    saveStatus === "saving"
+      ? "Saving…"
+      : saveStatus === "saved"
+      ? "Saved locally"
+      : saveStatus === "quota"
+      ? "Storage full"
+      : saveStatus === "unavailable"
+      ? "Local save off"
+      : "";
+
+  const handleBackToEditor = () => {
+    showResultRef.current = false;
+    setShowResult(false);
+    scheduleAutosave(400);
+  };
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -1342,7 +1696,12 @@ export default function App() {
             <button
               key={tab}
               className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => { setWorkspace(tab); if (tab !== "restore") setCropRect(null); }}
+              onClick={() => {
+                workspaceRef.current = tab;
+                setWorkspace(tab);
+                if (tab !== "restore") setCropRect(null);
+                if (docRef.current) scheduleAutosave(400);
+              }}
               disabled={busy}
             >
               {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : "Enhance"}
@@ -1370,6 +1729,17 @@ export default function App() {
             <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
             <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden onChange={e => openImage(e.target.files?.[0])} />
             <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
+            {saveStatusLabel && (fileName || saveStatus === "quota" || saveStatus === "unavailable") && (
+              <span
+                className={`save-status-badge ${
+                  saveStatus === "saving" ? "saving" : saveStatus === "saved" ? "saved" : "warning"
+                }`}
+                aria-live="polite"
+              >
+                <span className="save-dot" aria-hidden="true" />
+                {saveStatusLabel}
+              </span>
+            )}
           </div>
           <div className="tool-actions">
             <button className="subtle small-btn" onClick={undoEdit} disabled={!canUndoEdit || busy}>↶ Undo edit</button>
@@ -1391,6 +1761,15 @@ export default function App() {
             </label>
           </div>
         </div>
+
+        {recoverySummary && !fileName && (
+          <RecoveryBanner
+            summary={recoverySummary}
+            restoring={restoringSession}
+            onResume={resumeSession}
+            onDiscard={discardSession}
+          />
+        )}
 
         {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) */}
         <div className="studio-body">
@@ -1593,7 +1972,7 @@ export default function App() {
                 <div className="insp-actions">
                   {showResult && (
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
+                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
                       <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
                     </div>
                   )}
@@ -1771,7 +2150,7 @@ export default function App() {
                 <div className="insp-actions">
                   {showResult && (
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
+                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
                       <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
                     </div>
                   )}
@@ -1808,7 +2187,7 @@ export default function App() {
                 <div className="insp-actions">
                   {showResult && (
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
+                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
                       <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
                     </div>
                   )}

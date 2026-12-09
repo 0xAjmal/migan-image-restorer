@@ -1,0 +1,501 @@
+import {
+  SESSION_SCHEMA_VERSION,
+  type PersistedSession,
+  type SessionSummary
+} from "../types/document";
+
+export const SESSION_DB_NAME = "kroma-studio-sessions";
+export const SESSION_STORE_NAME = "sessions";
+export const ACTIVE_SESSION_KEY = "active-session";
+export const DEFAULT_STORAGE_BUDGET_BYTES = 50 * 1024 * 1024; // 50 MB default local budget
+const MIN_STORAGE_BUDGET_BYTES = 4 * 1024 * 1024; // 4 MB floor when quota estimate is tight
+
+export type SaveSessionResult =
+  | { ok: true; trimmedHistoryCount: number; estimatedBytes: number }
+  | { ok: false; reason: "quota" | "unavailable" | "error"; message: string };
+
+export interface SaveSessionOptions {
+  budgetBytes?: number;
+  indexedDBFactory?: IDBFactory | null;
+}
+
+function isQuotaError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; code?: number; message?: string };
+  if (e.name === "QuotaExceededError" || e.name === "NS_ERROR_DOM_QUOTA_REACHED") return true;
+  if (e.code === 22 || e.code === 1014) return true;
+  if (typeof e.message === "string" && /quota/i.test(e.message)) return true;
+  return false;
+}
+
+function isUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string };
+  return (
+    e.name === "SecurityError" ||
+    e.name === "InvalidStateError" ||
+    e.name === "VersionError" ||
+    e.name === "NotSupportedError"
+  );
+}
+
+function getIdbFactory(override?: IDBFactory | null): IDBFactory | null {
+  if (override !== undefined) return override;
+  if (typeof globalThis === "undefined" || !("indexedDB" in globalThis)) return null;
+  try {
+    return globalThis.indexedDB ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function openSessionDb(overrideFactory?: IDBFactory | null): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const idb = getIdbFactory(overrideFactory);
+    if (!idb) {
+      const err = new Error("IndexedDB is not available in this browser context.");
+      err.name = "NotSupportedError";
+      reject(err);
+      return;
+    }
+
+    let req: IDBOpenDBRequest;
+    try {
+      req = idb.open(SESSION_DB_NAME, SESSION_SCHEMA_VERSION);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(SESSION_STORE_NAME)) {
+        db.createObjectStore(SESSION_STORE_NAME, { keyPath: "id" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error("Failed to open IndexedDB."));
+    req.onblocked = () => reject(new Error("IndexedDB upgrade blocked by another tab."));
+  });
+}
+
+export function estimateSessionBytes(session: PersistedSession): number {
+  let bytes = 0;
+  for (const state of session.editStates) {
+    bytes += state.imageBlob.size;
+  }
+  if (session.document.mask.checkpointBlob) {
+    bytes += session.document.mask.checkpointBlob.size;
+  }
+  if (session.result) {
+    bytes += session.result.blob.size;
+  }
+  if (session.thumbnailBlob) {
+    bytes += session.thumbnailBlob.size;
+  }
+  // Rough JSON overhead for mask commands and metadata
+  bytes += Math.max(1024, JSON.stringify(session.document.mask.commands).length * 2);
+  return bytes;
+}
+
+/**
+ * Trims older edit history snapshots first (and then farthest redo snapshots if still over budget)
+ * while always preserving the currently active working image (`editStates[editStateIdx]`) and mask state.
+ */
+export function trimSessionToBudget(
+  session: PersistedSession,
+  maxBytes: number
+): { session: PersistedSession; trimmedHistoryCount: number } {
+  const states = [...session.editStates];
+  let idx = Math.max(0, Math.min(session.editStateIdx, states.length - 1));
+  let trimmed = 0;
+
+  let candidate: PersistedSession = {
+    ...session,
+    editStates: states,
+    editStateIdx: idx
+  };
+
+  // First trim oldest undo history snapshots (before current idx)
+  while (idx > 0 && estimateSessionBytes(candidate) > maxBytes) {
+    states.shift();
+    idx -= 1;
+    trimmed += 1;
+    candidate = {
+      ...candidate,
+      editStates: [...states],
+      editStateIdx: idx
+    };
+  }
+
+  // Next trim farthest redo snapshots (after current idx) if still over budget
+  while (states.length - 1 > idx && estimateSessionBytes(candidate) > maxBytes) {
+    states.pop();
+    trimmed += 1;
+    candidate = {
+      ...candidate,
+      editStates: [...states],
+      editStateIdx: idx
+    };
+  }
+
+  if (trimmed > 0) {
+    const remainingOps = states
+      .map(s => s.op)
+      .filter((op): op is NonNullable<typeof op> => Boolean(op));
+    candidate = {
+      ...candidate,
+      document: {
+        ...candidate.document,
+        operations: remainingOps
+      }
+    };
+  }
+
+  return { session: candidate, trimmedHistoryCount: trimmed };
+}
+
+async function resolveStorageBudget(overrideBytes?: number): Promise<number> {
+  if (typeof overrideBytes === "number" && overrideBytes > 0) {
+    return overrideBytes;
+  }
+  try {
+    if (typeof navigator !== "undefined" && navigator.storage && typeof navigator.storage.estimate === "function") {
+      const est = await navigator.storage.estimate();
+      if (typeof est.quota === "number" && typeof est.usage === "number") {
+        const available = Math.max(0, est.quota - est.usage);
+        if (available > 0) {
+          return Math.min(
+            DEFAULT_STORAGE_BUDGET_BYTES,
+            Math.max(MIN_STORAGE_BUDGET_BYTES, Math.floor(available * 0.5))
+          );
+        }
+      }
+    }
+  } catch {
+    // Ignore storage estimate errors and fall back to default budget
+  }
+  return DEFAULT_STORAGE_BUDGET_BYTES;
+}
+
+function putRecord(db: IDBDatabase, record: PersistedSession): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let tx: IDBTransaction;
+    try {
+      tx = db.transaction(SESSION_STORE_NAME, "readwrite");
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    tx.oncomplete = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    tx.onerror = () => fail(tx.error ?? new Error("IndexedDB transaction failed."));
+    tx.onabort = () => fail(tx.error ?? new Error("IndexedDB transaction aborted."));
+
+    try {
+      const store = tx.objectStore(SESSION_STORE_NAME);
+      const req = store.put(record);
+      req.onerror = () => fail(req.error ?? new Error("IndexedDB put failed."));
+    } catch (err) {
+      try {
+        tx.abort();
+      } catch {
+        // Ignore abort errors if transaction already ended
+      }
+      fail(err);
+    }
+  });
+}
+
+export async function saveSessionRecord(
+  session: PersistedSession,
+  options?: SaveSessionOptions
+): Promise<SaveSessionResult> {
+  let db: IDBDatabase;
+  try {
+    db = await openSessionDb(options?.indexedDBFactory);
+  } catch (err) {
+    if (isUnavailableError(err)) {
+      return {
+        ok: false,
+        reason: "unavailable",
+        message: "Browser local storage (IndexedDB) is unavailable; continuing in memory only."
+      };
+    }
+    return {
+      ok: false,
+      reason: "error",
+      message: "Could not open local autosave storage; continuing in memory only."
+    };
+  }
+
+  try {
+    const budget = await resolveStorageBudget(options?.budgetBytes);
+    const { session: budgeted, trimmedHistoryCount } = trimSessionToBudget(session, budget);
+
+    try {
+      await putRecord(db, budgeted);
+      return {
+        ok: true,
+        trimmedHistoryCount,
+        estimatedBytes: estimateSessionBytes(budgeted)
+      };
+    } catch (err) {
+      if (!isQuotaError(err)) {
+        return {
+          ok: false,
+          reason: isUnavailableError(err) ? "unavailable" : "error",
+          message: "Local autosave failed; continuing in memory only."
+        };
+      }
+
+      // Quota exceeded: retry keeping only the active working image + mask
+      const activeState = budgeted.editStates[budgeted.editStateIdx];
+      if (activeState) {
+        const trimmedAll = Math.max(trimmedHistoryCount, session.editStates.length - 1);
+        const minimalWithResult: PersistedSession = {
+          ...budgeted,
+          editStates: [activeState],
+          editStateIdx: 0,
+          document: {
+            ...budgeted.document,
+            operations: activeState.op ? [activeState.op] : []
+          }
+        };
+
+        if (budgeted.editStates.length > 1) {
+          try {
+            await putRecord(db, minimalWithResult);
+            return {
+              ok: true,
+              trimmedHistoryCount: trimmedAll,
+              estimatedBytes: estimateSessionBytes(minimalWithResult)
+            };
+          } catch (retryErr) {
+            if (!isQuotaError(retryErr)) {
+              return {
+                ok: false,
+                reason: "error",
+                message: "Local autosave failed; continuing in memory only."
+              };
+            }
+          }
+        }
+
+        // Still over quota: drop optional result/thumbnail and keep working image + mask only
+        if (minimalWithResult.result || minimalWithResult.thumbnailBlob) {
+          const bareMinimum: PersistedSession = {
+            ...minimalWithResult,
+            result: undefined,
+            thumbnailBlob: undefined
+          };
+          try {
+            await putRecord(db, bareMinimum);
+            return {
+              ok: true,
+              trimmedHistoryCount: trimmedAll,
+              estimatedBytes: estimateSessionBytes(bareMinimum)
+            };
+          } catch (finalErr) {
+            if (!isQuotaError(finalErr)) {
+              return {
+                ok: false,
+                reason: "error",
+                message: "Local autosave failed; continuing in memory only."
+              };
+            }
+          }
+        }
+      }
+
+      return {
+        ok: false,
+        reason: "quota",
+        message: "Browser storage quota reached; autosave paused while editing continues in memory."
+      };
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadSessionRecord(
+  overrideFactory?: IDBFactory | null
+): Promise<PersistedSession | null> {
+  let db: IDBDatabase;
+  try {
+    db = await openSessionDb(overrideFactory);
+  } catch {
+    return null;
+  }
+
+  try {
+    const record = await new Promise<unknown>((resolve, reject) => {
+      try {
+        const tx = db.transaction(SESSION_STORE_NAME, "readonly");
+        const req = tx.objectStore(SESSION_STORE_NAME).get(ACTIVE_SESSION_KEY);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => reject(req.error ?? new Error("Failed to read session."));
+      } catch (err) {
+        reject(err);
+      }
+    });
+
+    if (!record || typeof record !== "object") return null;
+    const parsed = record as Partial<PersistedSession>;
+    if (
+      parsed.schemaVersion !== SESSION_SCHEMA_VERSION ||
+      !parsed.document ||
+      !Array.isArray(parsed.editStates) ||
+      parsed.editStates.length === 0
+    ) {
+      return null;
+    }
+    return parsed as PersistedSession;
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+export async function clearSessionRecord(overrideFactory?: IDBFactory | null): Promise<boolean> {
+  let db: IDBDatabase;
+  try {
+    db = await openSessionDb(overrideFactory);
+  } catch {
+    return false;
+  }
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      try {
+        const tx = db.transaction(SESSION_STORE_NAME, "readwrite");
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error("Failed to clear session."));
+        tx.onabort = () => reject(tx.error ?? new Error("Clear session aborted."));
+        tx.objectStore(SESSION_STORE_NAME).delete(ACTIVE_SESSION_KEY);
+      } catch (err) {
+        reject(err);
+      }
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+export function extractSessionSummary(session: PersistedSession): SessionSummary {
+  const activeState = session.editStates[Math.max(0, Math.min(session.editStateIdx, session.editStates.length - 1))];
+  const maskActions = Math.max(0, session.document.mask.commandIdx);
+  return {
+    fileName: session.document.original.fileName,
+    width: activeState?.width ?? session.document.working.width,
+    height: activeState?.height ?? session.document.working.height,
+    maskActionCount: maskActions > 0 ? maskActions : session.document.mask.checkpointBlob ? 1 : 0,
+    editCount: session.document.operations.length,
+    savedAt: session.savedAt,
+    workspace: session.workspace,
+    thumbnailBlob: session.thumbnailBlob
+  };
+}
+
+export function formatRelativeTime(timestamp: number, now: number = Date.now()): string {
+  const diffSec = Math.max(0, Math.floor((now - timestamp) / 1000));
+  if (diffSec < 45) return "just now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  return `${diffDays}d ago`;
+}
+
+export function canvasToBlob(
+  canvas: HTMLCanvasElement,
+  type: string = "image/png",
+  quality?: number
+): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      blob => {
+        if (!blob) reject(new Error("Failed to encode canvas blob."));
+        else resolve(blob);
+      },
+      type,
+      quality
+    );
+  });
+}
+
+export async function createThumbnailBlob(
+  canvas: HTMLCanvasElement,
+  maxDim: number = 96
+): Promise<Blob | undefined> {
+  if (canvas.width <= 0 || canvas.height <= 0) return undefined;
+  const scale = Math.min(1, maxDim / Math.max(canvas.width, canvas.height));
+  const w = Math.max(1, Math.round(canvas.width * scale));
+  const h = Math.max(1, Math.round(canvas.height * scale));
+  const thumb = document.createElement("canvas");
+  thumb.width = w;
+  thumb.height = h;
+  const ctx = thumb.getContext("2d");
+  if (!ctx) return undefined;
+  ctx.drawImage(canvas, 0, 0, w, h);
+  try {
+    return await canvasToBlob(thumb, "image/jpeg", 0.82);
+  } catch {
+    return undefined;
+  }
+}
+
+export async function blobToCanvas(blob: Blob): Promise<HTMLCanvasElement> {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bmp = await createImageBitmap(blob);
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        canvas.getContext("2d")!.drawImage(bmp, 0, 0);
+        return canvas;
+      } finally {
+        bmp.close();
+      }
+    } catch {
+      // Fall back to HTMLImageElement below
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const canvas = document.createElement("canvas");
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      canvas.getContext("2d")!.drawImage(img, 0, 0);
+      resolve(canvas);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Failed to decode persisted image blob."));
+    };
+    img.src = url;
+  });
+}

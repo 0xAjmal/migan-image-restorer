@@ -85,3 +85,20 @@ footer{margin-top:20px;border-top:1px solid #252c38;padding-top:16px;color:#6572
 .oncanvas-text-wrap{position:absolute;transform:translate(-50%,-50%);z-index:20;display:flex;flex-direction:column;align-items:center;border:1px dashed #70dfb9;border-radius:6px;padding:4px 8px;background:#0b0f1555;cursor:move}
 .text-drag-bar{font:9px 'DM Mono';color:#70dfb9;letter-spacing:.5px;margin-bottom:2px;user-select:none}
 .oncanvas-textarea{background:transparent;border:0;outline:none;text-align:center;resize:none;min-width:140px;font-weight:700;line-height:1.15;overflow:hidden}
+.save-status-badge{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;font:10px 'DM Mono';letter-spacing:.2px;border:1px solid #263442;background:#141d27;color:#93a4b8;white-space:nowrap}
+.save-status-badge .save-dot{width:6px;height:6px;border-radius:50%;background:#70dfb9;flex-shrink:0}
+.save-status-badge.saving{border-color:#2e485c;color:#9ad0f5}
+.save-status-badge.saving .save-dot{background:#73b9f5}
+.save-status-badge.saved{border-color:#23463c;color:#8ee4c6}
+.save-status-badge.saved .save-dot{background:#70dfb9}
+.save-status-badge.warning{border-color:#68452e;background:#221914;color:#f5bd87}
+.save-status-badge.warning .save-dot{background:#f5a65b}
+.recovery-banner{margin:12px 14px 0;padding:10px 14px;border:1px solid rgba(112,223,185,.34);border-radius:11px;background:#111820;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.recovery-info{display:flex;align-items:center;gap:12px;min-width:0}
+.recovery-thumb{width:40px;height:40px;border-radius:8px;object-fit:cover;border:1px solid #2c3847;background:#0b0f15;flex-shrink:0}
+.recovery-thumb-fallback{display:grid;place-items:center;color:#70dfb9;font-size:16px}
+.recovery-meta{display:flex;flex-direction:column;gap:2px;min-width:0}
+.recovery-title{font:700 12px Manrope;color:#eef3f9;line-height:1.3}
+.recovery-details{font:11px 'DM Mono';color:#8f9fb3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.recovery-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+@media(max-width:760px){.recovery-details{white-space:normal}}
