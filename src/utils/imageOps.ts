@@ -232,12 +232,17 @@ export function expandCanvasForOutpaint(
   targetW: number,
   targetH: number,
   anchorX: 0 | 1 | 2,
-  anchorY: 0 | 1 | 2
+  anchorY: 0 | 1 | 2,
+  explicitOffset?: { left: number; top: number }
 ): { canvas: HTMLCanvasElement; mask: HTMLCanvasElement; offsetX: number; offsetY: number } {
   const w = Math.max(src.width, Math.round(targetW));
   const h = Math.max(src.height, Math.round(targetH));
-  const offsetX = Math.round(((w - src.width) * anchorX) / 2);
-  const offsetY = Math.round(((h - src.height) * anchorY) / 2);
+  const offsetX = explicitOffset
+    ? Math.max(0, Math.min(w - src.width, Math.round(explicitOffset.left)))
+    : Math.round(((w - src.width) * anchorX) / 2);
+  const offsetY = explicitOffset
+    ? Math.max(0, Math.min(h - src.height, Math.round(explicitOffset.top)))
+    : Math.round(((h - src.height) * anchorY) / 2);
 
   const canvas = document.createElement("canvas");
   canvas.width = w;

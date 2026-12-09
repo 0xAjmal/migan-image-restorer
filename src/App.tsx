@@ -1,6 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CanvasInteractionOverlay } from "./components/CanvasInteractionOverlay";
 import { ExportModal } from "./components/ExportModal";
+import { ShortcutsPopover } from "./components/ShortcutsPopover";
+import { useStudioShortcuts } from "./hooks/useStudioShortcuts";
 import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
+import {
+  ASPECT_PRESETS,
+  createCropRectFromDrag,
+  fitCropRectToAspect,
+  getAspectRatio,
+  stepBrushSize,
+  type AspectPreset,
+  type OutpaintBorders
+} from "./utils/canvasInteraction";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
 import {
   applyCanvasAdjustments,
@@ -190,6 +202,7 @@ export default function App() {
   const maskCanvas = useRef<HTMLCanvasElement>(null);
   const overlayCanvas = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const shortcutsBtnRef = useRef<HTMLButtonElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
   const workerRef = useRef<Worker | null>(null);
@@ -285,6 +298,8 @@ export default function App() {
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
   const [spaceDown, setSpaceDown] = useState(false);
   const [cropRect, setCropRect] = useState<Rect | null>(null);
+  const [cropAspect, setCropAspect] = useState<AspectPreset>("free");
+  const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
 
   const drawingRef = useRef(false);
   const panningRef = useRef(false);
@@ -420,7 +435,7 @@ export default function App() {
   }, [busy, replayMask, syncHistoryFlags]);
 
   const loadWorkingCanvas = useCallback(
-    (source: HTMLCanvasElement, crop?: Rect, customMask?: HTMLCanvasElement) => {
+    (source: HTMLCanvasElement, crop?: Rect, customMask?: HTMLCanvasElement, preserveView?: boolean) => {
       const base = imageCanvas.current;
       const mask = maskCanvas.current;
       const overlay = overlayCanvas.current;
@@ -446,9 +461,12 @@ export default function App() {
       paintOverlay(null);
       setShowResult(false);
       setCropRect(null);
-      setZoom(1);
-      setPan({ x: 0, y: 0 });
+      if (!preserveView) {
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+      }
       setHasCrop(Boolean(crop));
+      setCanvasSize({ width: source.width, height: source.height });
       setResizeW(source.width);
       setResizeH(source.height);
       setDimensions(`${source.width.toLocaleString()} × ${source.height.toLocaleString()}`);
@@ -533,37 +551,70 @@ export default function App() {
     };
   }, [revokePreviewUrls]);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = document.activeElement?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.code === "Space" && !e.repeat) {
-        e.preventDefault();
-        setSpaceDown(true);
+  const selectTool = useCallback(
+    (nextTool: Tool) => {
+      setTool(nextTool);
+      if (nextTool !== "crop") {
+        setCropRect(null);
+        paintOverlay(null);
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        if (e.shiftKey) redo(); else undo();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
-        e.preventDefault();
-        redo();
-      } else if (e.key === "?") {
-        setShowShortcuts(s => !s);
-      }
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === "Space") {
-        setSpaceDown(false);
-        panningRef.current = false;
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
-    };
-  }, [undo, redo]);
+    },
+    [paintOverlay]
+  );
+
+  const applyCrop = useCallback(() => {
+    const base = imageCanvas.current;
+    if (!base || !cropRect || cropRect.w < 16 || cropRect.h < 16) return;
+    const cropped = document.createElement("canvas");
+    cropped.width = cropRect.w;
+    cropped.height = cropRect.h;
+    cropped.getContext("2d")!.drawImage(base, cropRect.x, cropRect.y, cropRect.w, cropRect.h, 0, 0, cropRect.w, cropRect.h);
+    pushDocumentState(cropped, { id: String(Date.now()), kind: "crop", label: `Crop (${cropRect.w}×${cropRect.h})`, crop: cropRect }, cropRect);
+    setTool("brush");
+    setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
+  }, [cropRect, pushDocumentState]);
+
+  const cancelCrop = useCallback(() => {
+    setCropRect(null);
+    setTool("brush");
+    paintOverlay(null);
+  }, [paintOverlay]);
+
+  useStudioShortcuts({
+    workspace,
+    tool,
+    hasImage: Boolean(fileName),
+    busy,
+    showResult,
+    showExport,
+    showShortcuts,
+    hasCropRect: Boolean(cropRect && cropRect.w >= 16 && cropRect.h >= 16),
+    canUndoMask: canUndo,
+    canRedoMask: canRedo,
+    onSpaceDownChange: setSpaceDown,
+    onEndPan: useCallback(() => {
+      panningRef.current = false;
+    }, []),
+    onUndoMask: undo,
+    onRedoMask: redo,
+    onUndoEdit: undoEdit,
+    onRedoEdit: redoEdit,
+    onSelectTool: selectTool,
+    onStepBrush: useCallback((dir: -1 | 1) => {
+      setBrush(prev => stepBrushSize(prev, dir));
+    }, []),
+    onToggleMask: useCallback(() => {
+      setShowMask(v => !v);
+    }, []),
+    onApplyCrop: applyCrop,
+    onCancelCrop: cancelCrop,
+    onToggleShortcuts: useCallback(() => {
+      setShowShortcuts(s => !s);
+    }, []),
+    onCloseShortcuts: useCallback(() => {
+      setShowShortcuts(false);
+    }, [])
+  });
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -662,17 +713,6 @@ export default function App() {
     };
   }
 
-  function drawCropPreview(ctx: CanvasRenderingContext2D, cw: number, ch: number, r: Rect) {
-    ctx.save();
-    ctx.fillStyle = "rgba(8, 12, 18, 0.62)";
-    ctx.fillRect(0, 0, cw, ch);
-    ctx.clearRect(r.x, r.y, r.w, r.h);
-    ctx.strokeStyle = "#70dfb9";
-    ctx.lineWidth = Math.max(2, cw / 450);
-    ctx.strokeRect(r.x, r.y, r.w, r.h);
-    ctx.restore();
-  }
-
   const canPaint = workspace === "restore";
 
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
@@ -743,9 +783,13 @@ export default function App() {
         ctx.restore();
       });
     } else if (tool === "crop" && shapeStartRef.current) {
-      const r = normalizeRect(shapeStartRef.current, p);
+      const r = createCropRectFromDrag(
+        shapeStartRef.current,
+        p,
+        { width: maskCanvas.current.width, height: maskCanvas.current.height },
+        getAspectRatio(cropAspect)
+      );
       setCropRect(r);
-      paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
     } else if (tool === "lasso") {
       const pts = lassoPtsRef.current;
       const last = pts[pts.length - 1];
@@ -822,29 +866,20 @@ export default function App() {
         paintOverlay(null);
       }
     } else if (tool === "crop" && shapeStartRef.current) {
-      const r = normalizeRect(shapeStartRef.current, p);
+      const r = createCropRectFromDrag(
+        shapeStartRef.current,
+        p,
+        { width: maskCanvas.current.width, height: maskCanvas.current.height },
+        getAspectRatio(cropAspect)
+      );
       shapeStartRef.current = null;
       if (r.w >= 16 && r.h >= 16) {
         setCropRect(r);
-        paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
-        setMessage(`Crop region: ${r.w} × ${r.h} px. Click Apply crop or Cancel.`);
+        setMessage(`Crop region: ${r.w} × ${r.h} px. Drag handles to adjust, or press Enter to apply.`);
       } else {
         setCropRect(null);
-        paintOverlay(null);
       }
     }
-  }
-
-  function applyCrop() {
-    const base = imageCanvas.current;
-    if (!base || !cropRect || cropRect.w < 16 || cropRect.h < 16) return;
-    const cropped = document.createElement("canvas");
-    cropped.width = cropRect.w;
-    cropped.height = cropRect.h;
-    cropped.getContext("2d")!.drawImage(base, cropRect.x, cropRect.y, cropRect.w, cropRect.h, 0, 0, cropRect.w, cropRect.h);
-    pushDocumentState(cropped, { id: String(Date.now()), kind: "crop", label: `Crop (${cropRect.w}×${cropRect.h})`, crop: cropRect }, cropRect);
-    setTool("brush");
-    setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
   }
 
   function resetCrop() {
@@ -854,12 +889,6 @@ export default function App() {
     loadWorkingCanvas(orig.canvas, orig.crop);
     setTool("brush");
     setMessage("Reset to original working document.");
-  }
-
-  function cancelCrop() {
-    setCropRect(null);
-    setTool("brush");
-    paintOverlay(null);
   }
 
   function clearMask() {
@@ -1006,12 +1035,12 @@ export default function App() {
 
   // Expand / Outpaint workspace (automatic transparent-border preview from committed state)
   const previewOutpaint = useCallback(
-    (l: number, r: number, t: number, b: number, ax: 0 | 1 | 2, ay: 0 | 1 | 2) => {
+    (l: number, r: number, t: number, b: number, ax: 0 | 1 | 2, ay: 0 | 1 | 2, preserveView?: boolean) => {
       const state = docStatesRef.current[docStateIdxRef.current];
       if (!state) return;
       const src = state.canvas;
       if (l === 0 && r === 0 && t === 0 && b === 0) {
-        loadWorkingCanvas(src, state.crop);
+        loadWorkingCanvas(src, state.crop, undefined, preserveView);
         return;
       }
       const targetW = src.width + l + r;
@@ -1026,13 +1055,25 @@ export default function App() {
         targetW,
         targetH,
         l + r > 0 ? (l === 0 ? 0 : r === 0 ? 2 : ax) : 1,
-        t + b > 0 ? (t === 0 ? 0 : b === 0 ? 2 : ay) : 1
+        t + b > 0 ? (t === 0 ? 0 : b === 0 ? 2 : ay) : 1,
+        { left: l, top: t }
       );
-      loadWorkingCanvas(canvas, state.crop, mask);
+      loadWorkingCanvas(canvas, state.crop, mask, preserveView);
       setStatus("ready");
       setMessage(`Outpaint preview: ${targetW.toLocaleString()} × ${targetH.toLocaleString()} px. Click Generate Outpaint to fill.`);
     },
     [loadWorkingCanvas]
+  );
+
+  const handleOutpaintDragBorders = useCallback(
+    (borders: OutpaintBorders) => {
+      setExpandLeft(borders.left);
+      setExpandRight(borders.right);
+      setExpandTop(borders.top);
+      setExpandBottom(borders.bottom);
+      previewOutpaint(borders.left, borders.right, borders.top, borders.bottom, anchorX, anchorY, true);
+    },
+    [anchorX, anchorY, previewOutpaint]
   );
 
   function applyOutpaintRatio(targetRatio: number, label: string) {
@@ -1350,19 +1391,25 @@ export default function App() {
           ))}
         </nav>
         <div className="topbar-right">
-          <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
+          <button
+            ref={shortcutsBtnRef}
+            className={`subtle small-btn shortcuts-trigger ${showShortcuts ? "active" : ""}`}
+            aria-expanded={showShortcuts}
+            aria-label="Keyboard Shortcuts"
+            onClick={() => setShowShortcuts(s => !s)}
+            title="Keyboard shortcuts (?)"
+          >
+            ?
+          </button>
           <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
+          {showShortcuts && (
+            <ShortcutsPopover
+              onClose={() => setShowShortcuts(false)}
+              anchorRef={shortcutsBtnRef}
+            />
+          )}
         </div>
       </header>
-
-      {showShortcuts && (
-        <div className="shortcuts-bar">
-          <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
-          <span><b>Scroll</b> Zoom toward cursor</span>
-          <span><b>Space + Drag</b> Pan canvas</span>
-          <span><b>?</b> Toggle shortcuts</span>
-        </div>
-      )}
 
       <section className="workspace">
         <div className="toolbar">
@@ -1438,7 +1485,13 @@ export default function App() {
                   />
                   <canvas
                     ref={overlayCanvas}
-                    className={`overlay-canvas ${spaceDown || !canPaint ? "panning" : ""}`}
+                    className={`overlay-canvas ${
+                      spaceDown || !canPaint
+                        ? "panning"
+                        : tool === "brush" || tool === "eraser"
+                          ? "cursor-brush"
+                          : ""
+                    }`}
                     style={{ display: fileName && !showResult ? "block" : "none", opacity: showMask ? 1 : 0 }}
                     onPointerDown={startPointer}
                     onPointerMove={movePointer}
@@ -1446,6 +1499,36 @@ export default function App() {
                     onPointerCancel={endPointer}
                     onLostPointerCapture={endPointer}
                   />
+                  {fileName && !showResult && (
+                    <CanvasInteractionOverlay
+                      overlayCanvasRef={overlayCanvas}
+                      workspace={workspace}
+                      tool={tool}
+                      brush={brush}
+                      hardness={hardness}
+                      zoom={zoom}
+                      spaceDown={spaceDown}
+                      busy={busy}
+                      canvasWidth={canvasSize.width}
+                      canvasHeight={canvasSize.height}
+                      cropRect={cropRect}
+                      cropAspect={cropAspect}
+                      onCropChange={next => {
+                        setCropRect(next);
+                        setMessage(`Crop region: ${next.w} × ${next.h} px. Press Enter to apply or Escape to cancel.`);
+                      }}
+                      outpaintBorders={{
+                        left: expandLeft,
+                        right: expandRight,
+                        top: expandTop,
+                        bottom: expandBottom
+                      }}
+                      sourceWidth={docStatesRef.current[docStateIdxRef.current]?.canvas.width ?? canvasSize.width}
+                      sourceHeight={docStatesRef.current[docStateIdxRef.current]?.canvas.height ?? canvasSize.height}
+                      maxSourcePixels={MAX_SOURCE_PIXELS}
+                      onOutpaintChange={handleOutpaintDragBorders}
+                    />
+                  )}
                   {textActive && fileName && !showResult && (
                     <div
                       className="oncanvas-text-wrap"
@@ -1533,15 +1616,40 @@ export default function App() {
                       <button
                         key={t}
                         className={`tool-btn ${tool === t ? "active" : ""}`}
-                        onClick={() => { setTool(t); if (t !== "crop") { setCropRect(null); paintOverlay(null); } }}
+                        onClick={() => selectTool(t)}
                         disabled={!fileName || busy || showResult}
                       >
                         {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : t === "lasso" ? "Lasso" : "Crop"}
                       </button>
                     ))}
                   </div>
+                  {tool === "crop" && (
+                    <div className="aspect-preset-wrap">
+                      <span className="aspect-preset-label">Aspect Ratio</span>
+                      <div className="aspect-preset-chips">
+                        {ASPECT_PRESETS.map(preset => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`aspect-chip ${cropAspect === preset.id ? "active" : ""}`}
+                            disabled={!fileName || busy || showResult}
+                            onClick={() => {
+                              setCropAspect(preset.id);
+                              if (cropRect && preset.ratio && canvasSize.width > 0 && canvasSize.height > 0) {
+                                const fitted = fitCropRectToAspect(cropRect, preset.ratio, canvasSize);
+                                setCropRect(fitted);
+                                setMessage(`Crop region: ${fitted.w} × ${fitted.h} px (${preset.label}).`);
+                              }
+                            }}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {cropRect && tool === "crop" && (
-                    <div className="row-inputs">
+                    <div className="crop-action-row">
                       <button className="primary small-btn" onClick={applyCrop}>Apply crop</button>
                       <button className="subtle small-btn" onClick={cancelCrop}>Cancel</button>
                     </div>
