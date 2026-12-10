@@ -96,17 +96,3 @@ export class LruSessionCache<T extends ReleasableSession> {
     }
   }
 }
-
-export async function sha256Hex(bytes: Uint8Array): Promise<string | null> {
-  if (typeof crypto === "undefined" || !crypto.subtle) return null;
-  const input: BufferSource =
-    bytes.buffer instanceof ArrayBuffer &&
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength
-      ? bytes.buffer
-      : bytes.slice().buffer;
-  const digest = await crypto.subtle.digest("SHA-256", input);
-  return Array.from(new Uint8Array(digest))
-    .map(b => b.toString(16).padStart(2, "0"))
-    .join("");
-}

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache, sha256Hex, type ReleasableSession } from "./sessionCache";
+import { sha256Hex } from "../utils/sha256";
+import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache, type ReleasableSession } from "./sessionCache";
 
 function hexToBytes(hex: string): Uint8Array {
   const bytes = new Uint8Array(hex.length / 2);
@@ -418,24 +419,5 @@ describe("inpaintWorker LRU session cache integration", () => {
     );
     expect(fallbackStatus).toBeDefined();
     expect(createdSessions[1].id).toContain("wasm:span2x");
-  });
-
-  it("releases every cached session and empties the cache on dispose", async () => {
-    await loadWorker({ webgpuAvailable: true });
-
-    await dispatch(makeInpaintMsg(1, "webgpu"));
-    await dispatch(makeEnhanceMsg(2, "span2x", "webgpu"));
-    const [gpuMigan, gpuSpan2x] = createdSessions;
-
-    await dispatch({ type: "dispose", requestId: 3 });
-
-    expect(gpuMigan.release).toHaveBeenCalledTimes(1);
-    expect(gpuSpan2x.release).toHaveBeenCalledTimes(1);
-    expect(postedMessages).toContainEqual({ type: "disposed", requestId: 3 });
-
-    // Next Restore call must recreate the session since cache was emptied.
-    createMock.mockClear();
-    await dispatch(makeInpaintMsg(4, "webgpu"));
-    expect(createMock).toHaveBeenCalledTimes(1);
   });
 });

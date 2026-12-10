@@ -1,5 +1,6 @@
 import * as ort from "onnxruntime-web";
-import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache, sha256Hex } from "./sessionCache";
+import { verifyIntegrity } from "../utils/sha256";
+import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache";
 
 const MODEL_CACHE_NAME = "migan-model-v2";
 const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
@@ -73,24 +74,10 @@ interface EnhanceRequest {
   imageRgba: ArrayBuffer;
 }
 
-interface DisposeRequest {
-  type: "dispose";
-  requestId: number;
-}
-
-type WorkerRequest = InpaintRequest | EnhanceRequest | DisposeRequest;
+type WorkerRequest = InpaintRequest | EnhanceRequest;
 
 let configured = false;
 const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_CACHE_CAPACITY);
-
-async function verifyIntegrity(bytes: Uint8Array, expectedSha256: string, label: string): Promise<boolean> {
-  const actual = await sha256Hex(bytes);
-  if (actual === null) return true; // SubtleCrypto unavailable in non-secure context
-  if (actual !== expectedSha256) {
-    throw new Error(`Integrity check failed for ${label} (SHA-256 mismatch)`);
-  }
-  return true;
-}
 
 async function streamDownload(requestId: number, url: string, label: string): Promise<Uint8Array> {
   const res = await fetch(url);
@@ -178,10 +165,6 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
   }
 
   return merged;
-}
-
-async function releaseSession() {
-  await sessionCache.clear();
 }
 
 interface GpuAdapterLike {
@@ -484,10 +467,7 @@ async function handleEnhance(msg: EnhanceRequest) {
 async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
   const msg = event.data;
   try {
-    if (msg.type === "dispose") {
-      await releaseSession();
-      self.postMessage({ type: "disposed", requestId: msg.requestId });
-    } else if (msg.type === "run") {
+    if (msg.type === "run") {
       await handleInpaint(msg);
     } else if (msg.type === "enhance") {
       await handleEnhance(msg);

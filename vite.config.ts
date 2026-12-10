@@ -17,6 +17,9 @@ function skipDuplicateOrtWasm(): Plugin {
 export default defineConfig({
   base: "./",
   plugins: [react(), skipDuplicateOrtWasm()],
+  build: {
+    assetsInlineLimit: 0
+  },
   worker: { format: "es" },
   optimizeDeps: {
     exclude: ["onnxruntime-web"]
