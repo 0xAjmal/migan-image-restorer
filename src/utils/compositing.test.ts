@@ -38,6 +38,75 @@ describe("compositeMaskedRegion", () => {
   });
 });
 
+function referenceSharpenAndGrain(
+  srcRgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  detailPct: number,
+  grainPct: number,
+  maskRgba?: Uint8ClampedArray
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(srcRgba.length);
+  const amount = (detailPct / 100) * 1.6;
+  const grainAmp = (grainPct / 100) * 28;
+
+  let seed = 1337;
+  const nextRand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296 - 0.5;
+  };
+
+  for (let y = 0; y < h; y++) {
+    const ym = Math.max(0, y - 1);
+    const yp = Math.min(h - 1, y + 1);
+    for (let x = 0; x < w; x++) {
+      const xm = Math.max(0, x - 1);
+      const xp = Math.min(w - 1, x + 1);
+      const idx = (y * w + x) * 4;
+      const maskAlpha = maskRgba ? 1 - maskRgba[idx] / 255 : 1;
+
+      if (maskAlpha <= 0) {
+        out[idx] = srcRgba[idx];
+        out[idx + 1] = srcRgba[idx + 1];
+        out[idx + 2] = srcRgba[idx + 2];
+        out[idx + 3] = srcRgba[idx + 3];
+        continue;
+      }
+
+      const lum = (0.299 * srcRgba[idx] + 0.587 * srcRgba[idx + 1] + 0.114 * srcRgba[idx + 2]) / 255;
+      const midWeight = 4 * lum * (1 - lum);
+      const grain = nextRand() * grainAmp * (0.35 + 0.65 * midWeight);
+
+      for (let c = 0; c < 3; c++) {
+        const center = srcRgba[idx + c];
+        const blur =
+          (srcRgba[(ym * w + xm) * 4 + c] + srcRgba[(ym * w + x) * 4 + c] * 2 + srcRgba[(ym * w + xp) * 4 + c] +
+           srcRgba[(y * w + xm) * 4 + c] * 2 + center * 4 + srcRgba[(y * w + xp) * 4 + c] * 2 +
+           srcRgba[(yp * w + xm) * 4 + c] + srcRgba[(yp * w + x) * 4 + c] * 2 + srcRgba[(yp * w + xp) * 4 + c]) / 16;
+        const enhanced = Math.max(0, Math.min(255, Math.round(center + (center - blur) * amount + grain)));
+        out[idx + c] = maskAlpha >= 1 ? enhanced : Math.round(center * (1 - maskAlpha) + enhanced * maskAlpha);
+      }
+      out[idx + 3] = srcRgba[idx + 3];
+    }
+  }
+  return out;
+}
+
+function makeTestBuffer(w: number, h: number, seedInit = 42): Uint8ClampedArray {
+  const buf = new Uint8ClampedArray(w * h * 4);
+  let s = seedInit;
+  for (let i = 0; i < buf.length; i += 4) {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    // Include extreme 0/255 values periodically to stress clamping
+    const bucket = i % 28;
+    buf[i] = bucket === 0 ? 0 : bucket === 4 ? 255 : (s >>> 24) & 255;
+    buf[i + 1] = bucket === 8 ? 0 : bucket === 12 ? 255 : (s >>> 16) & 255;
+    buf[i + 2] = bucket === 16 ? 0 : bucket === 20 ? 255 : (s >>> 8) & 255;
+    buf[i + 3] = s & 255;
+  }
+  return buf;
+}
+
 describe("applySharpenAndGrain", () => {
   it("only modifies masked pixels when maskRgba is provided", () => {
     const src = new Uint8ClampedArray([
@@ -52,6 +121,116 @@ describe("applySharpenAndGrain", () => {
     const out = applySharpenAndGrain(src, 2, 1, 50, 50, mask);
     expect(Array.from(out.slice(0, 4))).toEqual([100, 100, 100, 255]);
     expect(out[7]).toBe(180); // alpha preserved
+  });
+
+  it("matches reference bit-for-bit on unmasked buffers across detail and grain settings", () => {
+    const w = 13;
+    const h = 11;
+    const src = makeTestBuffer(w, h, 101);
+
+    for (const [detail, grain] of [
+      [0, 0],
+      [60, 0],
+      [0, 35],
+      [50, 14],
+      [100, 100]
+    ]) {
+      const actual = applySharpenAndGrain(src, w, h, detail, grain);
+      const expected = referenceSharpenAndGrain(src, w, h, detail, grain);
+      expect(actual).toEqual(expected);
+      expect(actual).not.toBe(src);
+    }
+  });
+
+  it("matches reference bit-for-bit on binary-masked buffers with grain=0 and grain>0", () => {
+    const w = 12;
+    const h = 10;
+    const src = makeTestBuffer(w, h, 202);
+    const mask = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const val = (x + y) % 3 === 0 ? 0 : 255;
+        mask[idx] = val;
+        mask[idx + 1] = val;
+        mask[idx + 2] = val;
+        mask[idx + 3] = 255;
+      }
+    }
+
+    for (const [detail, grain] of [
+      [0, 0],
+      [75, 0],
+      [0, 40],
+      [80, 25]
+    ]) {
+      const actual = applySharpenAndGrain(src, w, h, detail, grain, mask);
+      const expected = referenceSharpenAndGrain(src, w, h, detail, grain, mask);
+      expect(actual).toEqual(expected);
+    }
+  });
+
+  it("matches reference bit-for-bit on feathered-masked buffers with partial mask alphas", () => {
+    const w = 11;
+    const h = 9;
+    const src = makeTestBuffer(w, h, 303);
+    const mask = new Uint8ClampedArray(w * h * 4);
+    const maskLevels = [0, 1, 64, 127, 128, 192, 254, 255];
+    for (let i = 0; i < w * h; i++) {
+      const val = maskLevels[i % maskLevels.length];
+      mask[i * 4] = val;
+      mask[i * 4 + 1] = val;
+      mask[i * 4 + 2] = val;
+      mask[i * 4 + 3] = 255;
+    }
+
+    for (const [detail, grain] of [
+      [0, 0],
+      [90, 0],
+      [0, 50],
+      [100, 60]
+    ]) {
+      const actual = applySharpenAndGrain(src, w, h, detail, grain, mask);
+      const expected = referenceSharpenAndGrain(src, w, h, detail, grain, mask);
+      expect(actual).toEqual(expected);
+    }
+  });
+
+  it("matches reference bit-for-bit on small and degenerate dimensions", () => {
+    const dims: Array<[number, number]> = [
+      [1, 1],
+      [2, 1],
+      [1, 2],
+      [2, 2],
+      [3, 3],
+      [2, 5],
+      [5, 2]
+    ];
+
+    for (const [w, h] of dims) {
+      const src = makeTestBuffer(w, h, w * 31 + h * 17);
+      const mask = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        const val = i % 3 === 0 ? 0 : i % 3 === 1 ? 128 : 255;
+        mask[i * 4] = val;
+        mask[i * 4 + 1] = val;
+        mask[i * 4 + 2] = val;
+        mask[i * 4 + 3] = 255;
+      }
+
+      for (const [detail, grain] of [
+        [0, 0],
+        [50, 0],
+        [50, 20]
+      ]) {
+        expect(applySharpenAndGrain(src, w, h, detail, grain)).toEqual(
+          referenceSharpenAndGrain(src, w, h, detail, grain)
+        );
+        expect(applySharpenAndGrain(src, w, h, detail, grain, mask)).toEqual(
+          referenceSharpenAndGrain(src, w, h, detail, grain, mask)
+        );
+      }
+    }
   });
 
   it("returns an exclusively owned ArrayBuffer-backed array with byteOffset 0", () => {

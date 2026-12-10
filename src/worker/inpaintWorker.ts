@@ -1,5 +1,6 @@
 import * as ort from "onnxruntime-web";
 import modelManifest from "../models/manifest.json";
+import { applySharpenAndGrain } from "../utils/compositing";
 import { verifyIntegrity } from "../utils/sha256";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache";
 
@@ -74,7 +75,18 @@ interface EnhanceRequest {
   imageRgba: ArrayBuffer;
 }
 
-type WorkerRequest = InpaintRequest | EnhanceRequest;
+interface SharpenRequest {
+  type: "sharpen";
+  requestId: number;
+  width: number;
+  height: number;
+  detailPct: number;
+  grainPct: number;
+  imageRgba: ArrayBuffer;
+  maskRgba?: ArrayBuffer;
+}
+
+type WorkerRequest = InpaintRequest | EnhanceRequest | SharpenRequest;
 
 let configured = false;
 const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_CACHE_CAPACITY);
@@ -517,6 +529,17 @@ async function handleEnhance(msg: EnhanceRequest) {
   );
 }
 
+function handleSharpen(msg: SharpenRequest) {
+  const { requestId, width, height, detailPct, grainPct, imageRgba, maskRgba } = msg;
+  const srcRgba = new Uint8ClampedArray(imageRgba);
+  const mask = maskRgba ? new Uint8ClampedArray(maskRgba) : undefined;
+  const outRgba = applySharpenAndGrain(srcRgba, width, height, detailPct, grainPct, mask);
+  self.postMessage(
+    { type: "result", requestId, rgba: outRgba.buffer, width, height },
+    { transfer: [outRgba.buffer] }
+  );
+}
+
 async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
   const msg = event.data;
   try {
@@ -524,6 +547,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleInpaint(msg);
     } else if (msg.type === "enhance") {
       await handleEnhance(msg);
+    } else if (msg.type === "sharpen") {
+      handleSharpen(msg);
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
