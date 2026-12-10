@@ -73,9 +73,13 @@ describe("shouldShowBrushCursor", () => {
     pointerType: "mouse"
   };
 
-  it("returns true for Restore workspace with brush or eraser and non-touch pointer", () => {
+  it("returns true for Restore workspace with brush, eraser, clone, or heal and non-touch pointer", () => {
     expect(shouldShowBrushCursor(baseState)).toBe(true);
     expect(shouldShowBrushCursor({ ...baseState, tool: "eraser" })).toBe(true);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "clone" })).toBe(true);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "heal" })).toBe(true);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "clone", pickingSource: true })).toBe(false);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "heal", altDown: true })).toBe(false);
     expect(shouldShowBrushCursor({ ...baseState, pointerType: "pen" })).toBe(true);
     expect(shouldShowBrushCursor({ ...baseState, pointerType: undefined })).toBe(true);
   });
@@ -99,5 +103,38 @@ describe("shouldShowBrushCursor", () => {
     expect(shouldShowBrushCursor({ ...baseState, spaceDown: true })).toBe(false);
     expect(shouldShowBrushCursor({ ...baseState, isPanning: true })).toBe(false);
     expect(shouldShowBrushCursor({ ...baseState, pointerType: "touch" })).toBe(false);
+  });
+
+  it("returns true for Cutout workspace when cutoutActive is true regardless of Restore tool", () => {
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "cutout", tool: "wand", cutoutActive: true })
+    ).toBe(true);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "cutout", tool: "box", cutoutActive: true, pointerType: "pen" })
+    ).toBe(true);
+  });
+
+  it("returns false for Cutout workspace when cutoutActive is false or blocked by interaction state", () => {
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "cutout", cutoutActive: false })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "cutout", cutoutActive: true, hasImage: false })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "cutout", cutoutActive: true, busy: true })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "cutout", cutoutActive: true, showResult: true })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "cutout", cutoutActive: true, spaceDown: true })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "cutout", cutoutActive: true, isPanning: true })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "cutout", cutoutActive: true, pointerType: "touch" })
+    ).toBe(false);
   });
 });

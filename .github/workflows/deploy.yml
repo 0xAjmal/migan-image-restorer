@@ -26,6 +26,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm run audit
       - run: npm test
       - run: npm run check:contrast
       - name: Fetch and verify pinned ONNX models for same-origin hosting

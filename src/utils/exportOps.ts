@@ -1,7 +1,13 @@
 import { resizeCanvas, type ResizeMode } from "./imageOps";
-import { encodeCanvas, type ExportCache, type ExportFormat } from "./exportCache";
+import type { ExportCache } from "./exportCache";
+import {
+  encodeCanvas,
+  fitCanvasToTargetSize,
+  formatBytes,
+  type ExportFormat
+} from "./exportImage";
 
-export { encodeCanvas, type ExportFormat };
+export { encodeCanvas, formatBytes, type ExportFormat };
 
 export interface PrepareExportOptions {
   sourceCanvas: HTMLCanvasElement;
@@ -12,6 +18,7 @@ export interface PrepareExportOptions {
   format: ExportFormat;
   quality: number;
   targetKb?: number;
+  signal?: AbortSignal;
 }
 
 export interface PrepareExportResult {
@@ -28,11 +35,20 @@ export interface PrepareExportDeps {
   cache?: ExportCache;
 }
 
-export function formatBytes(bytes: number): string {
-  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(2)} MB`;
-  return `${Math.round(bytes / 1024)} KB`;
+function createAbortError(): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+}
 export async function prepareExportBlob(
   options: PrepareExportOptions,
   deps: PrepareExportDeps = {}
@@ -45,8 +61,11 @@ export async function prepareExportBlob(
     bgColor,
     format,
     quality,
-    targetKb = 0
+    targetKb = 0,
+    signal
   } = options;
+  throwIfAborted(signal);
+
   const resize = deps.resize ?? resizeCanvas;
   const encode = deps.encode ?? encodeCanvas;
   const cache = deps.cache;
@@ -78,61 +97,61 @@ export async function prepareExportBlob(
       effectiveQuality === null ? undefined : effectiveQuality / 100
     );
   }
+  throwIfAborted(signal);
+
+  let outWidth = outCanvas.width;
+  let outHeight = outCanvas.height;
   let note = "";
 
   if (targetBytes > 0 && blob.size > targetBytes) {
     if (format === "image/png") {
       note = `PNG is ${formatBytes(blob.size)} (lossless PNG cannot target file size; switch to JPEG or WebP for automatic size fitting).`;
     } else {
-      // Binary search quality first
-      let lo = 10;
-      let hi = clampedQuality;
-      let bestBlob: Blob | null = null;
-      let bestQuality: number | null = null;
-
-      while (lo <= hi) {
-        const mid = Math.floor((lo + hi) / 2);
-        const attempt = await encode(outCanvas, format, mid / 100);
-        if (attempt.size <= targetBytes) {
-          bestBlob = attempt;
-          bestQuality = mid;
-          lo = mid + 1;
+      const fit = await fitCanvasToTargetSize({
+        sourceCanvas,
+        initialCanvas: outCanvas,
+        initialBlob: blob,
+        format,
+        maxQualityPct: clampedQuality,
+        targetBytes,
+        baseWidth: width,
+        baseHeight: height,
+        resizeMode,
+        effectiveBg: bgColor,
+        encode: async (c, f, q) => {
+          throwIfAborted(signal);
+          const encoded = await encode(c, f, q);
+          throwIfAborted(signal);
+          return encoded;
+        },
+        resize: (src, w, h, m, bg) => {
+          throwIfAborted(signal);
+          return resize(src, w, h, m, bg);
+        }
+      });
+      try {
+        if (fit.fitted && fit.effectiveQuality !== null) {
+          blob = fit.blob;
+          outWidth = fit.width;
+          outHeight = fit.height;
+          effectiveQuality = fit.effectiveQuality;
+          note = `Fitted to ${formatBytes(blob.size)} (${outWidth} × ${outHeight}) at ${effectiveQuality}% quality.`;
         } else {
-          hi = mid - 1;
+          note = `Smallest possible output (${formatBytes(blob.size)}) still exceeds ${targetKb} KB.`;
         }
-      }
-
-      // If even quality 10% exceeds targetBytes, progressively downscale dimensions
-      if (!bestBlob) {
-        let scale = 0.85;
-        const downscaleQuality = 55;
-        while (scale >= 0.25) {
-          const scaled = resize(sourceCanvas, width * scale, height * scale, resizeMode, bgColor);
-          const attempt = await encode(scaled, format, downscaleQuality / 100);
-          if (attempt.size <= targetBytes) {
-            outCanvas = scaled;
-            bestBlob = attempt;
-            bestQuality = downscaleQuality;
-            break;
-          }
-          scale *= 0.8;
+      } finally {
+        if (fit.allocatedCanvas) {
+          fit.allocatedCanvas.width = 0;
+          fit.allocatedCanvas.height = 0;
         }
-      }
-
-      if (bestBlob && bestQuality !== null) {
-        blob = bestBlob;
-        effectiveQuality = bestQuality;
-        note = `Fitted to ${formatBytes(blob.size)} (${outCanvas.width} × ${outCanvas.height}) at ${effectiveQuality}% quality.`;
-      } else {
-        note = `Smallest possible output (${formatBytes(blob.size)}) still exceeds ${targetKb} KB.`;
       }
     }
   }
 
   return {
     blob,
-    width: outCanvas.width,
-    height: outCanvas.height,
+    width: outWidth,
+    height: outHeight,
     effectiveQuality,
     note
   };

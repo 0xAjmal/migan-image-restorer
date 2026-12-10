@@ -1,0 +1,217 @@
+import { describe, expect, it } from "vitest";
+import type { MaskCommand } from "../types/document";
+import type { Rect } from "./maskRoi";
+import {
+  drawCommand,
+  replayMaskCommands,
+  scanMaskBoundsFromCanvas,
+  stepMaskCommand
+} from "./maskReplay";
+import { computeMaskBoundsFromRgba, computeMorphDirtyRect } from "./maskSelection";
+
+interface RecordedCanvas {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+  getImageDataCalls: Rect[];
+  ctx: CanvasRenderingContext2D;
+}
+
+function createMockMaskCanvas(width: number, height: number): RecordedCanvas {
+  const data = new Uint8ClampedArray(width * height * 4);
+  data.fill(255);
+  const getImageDataCalls: Rect[] = [];
+
+  const fillColor = (style: string): number => (style === "black" || style.startsWith("rgba(0,0,0") ? 0 : 255);
+
+  let currentFillStyle = "white";
+
+  const ctx = {
+    get fillStyle() {
+      return currentFillStyle;
+    },
+    set fillStyle(val: string) {
+      currentFillStyle = val;
+    },
+    fillRect(x: number, y: number, w: number, h: number) {
+      const val = fillColor(currentFillStyle);
+      const x0 = Math.max(0, Math.floor(x));
+      const y0 = Math.max(0, Math.floor(y));
+      const x1 = Math.min(width, Math.ceil(x + w));
+      const y1 = Math.min(height, Math.ceil(y + h));
+      for (let py = y0; py < y1; py++) {
+        for (let px = x0; px < x1; px++) {
+          const off = (py * width + px) * 4;
+          data[off] = val;
+          data[off + 1] = val;
+          data[off + 2] = val;
+          data[off + 3] = 255;
+        }
+      }
+    },
+    drawImage(src: { data?: Uint8ClampedArray }, dx: number, dy: number) {
+      if (src.data && dx === 0 && dy === 0) {
+        data.set(src.data);
+      }
+    },
+    getImageData(x: number, y: number, w: number, h: number) {
+      getImageDataCalls.push({ x, y, w, h });
+      const out = new Uint8ClampedArray(w * h * 4);
+      const rowBytes = w * 4;
+      for (let py = 0; py < h; py++) {
+        const start = ((y + py) * width + x) * 4;
+        out.set(data.subarray(start, start + rowBytes), py * rowBytes);
+      }
+      return { data: out, width: w, height: h };
+    },
+    putImageData(
+      img: { data: Uint8ClampedArray; width: number; height: number },
+      dx: number,
+      dy: number,
+      dirtyX?: number,
+      dirtyY?: number,
+      dirtyW?: number,
+      dirtyH?: number
+    ) {
+      const sx = dirtyX ?? 0;
+      const sy = dirtyY ?? 0;
+      const sw = dirtyW ?? img.width;
+      const sh = dirtyH ?? img.height;
+      const rowBytes = sw * 4;
+      for (let py = 0; py < sh; py++) {
+        const srcStart = ((sy + py) * img.width + sx) * 4;
+        const dstStart = ((dy + sy + py) * width + (dx + sx)) * 4;
+        data.set(img.data.subarray(srcStart, srcStart + rowBytes), dstStart);
+      }
+    }
+  } as unknown as CanvasRenderingContext2D;
+
+  return { width, height, data, getImageDataCalls, ctx };
+}
+
+describe("replayMaskCommands and drawCommand bounds tracking", () => {
+  it("passes tracked knownBounds into morph commands and avoids full-canvas scans", () => {
+    const width = 1024;
+    const height = 768;
+    const canvas = createMockMaskCanvas(width, height);
+    const boxRect: Rect = { x: 300, y: 200, w: 60, h: 50 };
+
+    const commands: MaskCommand[] = [
+      { kind: "box", rect: boxRect },
+      { kind: "morph", op: "grow", radius: 4 }
+    ];
+
+    const replayedBounds = replayMaskCommands(canvas.ctx, width, height, commands);
+    const fullScanBounds = computeMaskBoundsFromRgba(canvas.data, width, height);
+
+    expect(replayedBounds).toEqual(fullScanBounds);
+    expect(replayedBounds).toEqual({ x: 296, y: 196, w: 68, h: 58 });
+
+    const expectedDirty = computeMorphDirtyRect(boxRect, width, height, "grow", 4)!;
+    // Only the morph dirtyRect should have been read — zero full-canvas getImageData calls
+    expect(canvas.getImageDataCalls).toEqual([expectedDirty]);
+  });
+
+  it("chains multiple morph commands using updated tight nextBounds without full-canvas scans", () => {
+    const width = 800;
+    const height = 600;
+    const canvas = createMockMaskCanvas(width, height);
+    const boxRect: Rect = { x: 100, y: 100, w: 40, h: 40 };
+
+    const commands: MaskCommand[] = [
+      { kind: "box", rect: boxRect },
+      { kind: "morph", op: "grow", radius: 5 },
+      { kind: "morph", op: "shrink", radius: 2 }
+    ];
+
+    const replayedBounds = replayMaskCommands(canvas.ctx, width, height, commands);
+    const fullScanBounds = computeMaskBoundsFromRgba(canvas.data, width, height);
+
+    expect(replayedBounds).toEqual(fullScanBounds);
+    expect(canvas.getImageDataCalls).toHaveLength(2);
+    for (const call of canvas.getImageDataCalls) {
+      expect(call.w).toBeLessThan(width);
+      expect(call.h).toBeLessThan(height);
+    }
+  });
+
+  it("bounds the final scan after destructive subtract patch commands instead of scanning full canvas", () => {
+    const width = 1000;
+    const height = 800;
+    const canvas = createMockMaskCanvas(width, height);
+    const boxRect: Rect = { x: 200, y: 150, w: 80, h: 60 };
+    const subRect: Rect = { x: 200, y: 150, w: 30, h: 60 };
+    const subData = new Uint8Array(subRect.w * subRect.h).fill(1);
+
+    const commands: MaskCommand[] = [
+      { kind: "box", rect: boxRect },
+      { kind: "patch", rect: subRect, data: subData, mode: "subtract" }
+    ];
+
+    const replayedBounds = replayMaskCommands(canvas.ctx, width, height, commands);
+    const fullScanBounds = computeMaskBoundsFromRgba(canvas.data, width, height);
+
+    expect(replayedBounds).toEqual(fullScanBounds);
+    expect(replayedBounds).toEqual({ x: 230, y: 150, w: 50, h: 60 });
+    // First getImageData is from applyMaskPatchToCanvas(subRect); second is bounded final scan(boxRect)
+    expect(canvas.getImageDataCalls).toEqual([subRect, boxRect]);
+  });
+
+  it("uses checkpointBounds when replaying commands on top of a checkpoint mask", () => {
+    const width = 640;
+    const height = 480;
+    const checkpoint = createMockMaskCanvas(width, height);
+    const cpBox: Rect = { x: 120, y: 90, w: 32, h: 32 };
+    const cpState = stepMaskCommand(
+      checkpoint.ctx,
+      { kind: "box", rect: cpBox },
+      width,
+      height,
+      { bounds: null, known: true, needsRescan: false }
+    );
+    expect(cpState.bounds).toEqual(cpBox);
+
+    const mask = createMockMaskCanvas(width, height);
+    const replayedBounds = replayMaskCommands(
+      mask.ctx,
+      width,
+      height,
+      [{ kind: "morph", op: "grow", radius: 3 }],
+      {
+        checkpointMask: checkpoint as unknown as HTMLCanvasElement,
+        checkpointBounds: cpState.bounds
+      }
+    );
+
+    const fullScanBounds = computeMaskBoundsFromRgba(mask.data, width, height);
+    expect(replayedBounds).toEqual(fullScanBounds);
+    expect(mask.getImageDataCalls).toEqual([computeMorphDirtyRect(cpBox, width, height, "grow", 3)!]);
+  });
+
+  it("drawCommand passes knownBounds to morph and returns nextBounds", () => {
+    const width = 400;
+    const height = 300;
+    const canvas = createMockMaskCanvas(width, height);
+    const boxRect: Rect = { x: 50, y: 60, w: 20, h: 20 };
+    drawCommand(canvas.ctx, { kind: "box", rect: boxRect }, width, height);
+
+    const morphRes = drawCommand(canvas.ctx, { kind: "morph", op: "shrink", radius: 2 }, width, height, boxRect);
+    expect(morphRes.nextBounds).toEqual(computeMaskBoundsFromRgba(canvas.data, width, height));
+    expect(morphRes.nextBounds).toEqual({ x: 52, y: 62, w: 16, h: 16 });
+    expect(canvas.getImageDataCalls).toEqual([computeMorphDirtyRect(boxRect, width, height, "shrink", 2)!]);
+  });
+
+  it("scanMaskBoundsFromCanvas skips readback when searchRect is null and clamps when searchRect is provided", () => {
+    const width = 500;
+    const height = 400;
+    const canvas = createMockMaskCanvas(width, height);
+    drawCommand(canvas.ctx, { kind: "box", rect: { x: 40, y: 50, w: 20, h: 10 } }, width, height);
+
+    expect(scanMaskBoundsFromCanvas(canvas.ctx, width, height, null)).toBeNull();
+    expect(canvas.getImageDataCalls).toHaveLength(0);
+
+    const bounded = scanMaskBoundsFromCanvas(canvas.ctx, width, height, { x: 30, y: 40, w: 50, h: 40 });
+    expect(bounded).toEqual({ x: 40, y: 50, w: 20, h: 10 });
+    expect(canvas.getImageDataCalls).toEqual([{ x: 30, y: 40, w: 50, h: 40 }]);
+  });
+});

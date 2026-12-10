@@ -486,6 +486,168 @@ function fillInteriorHolesBinary(src: Uint8Array, w: number, h: number): Uint8Ar
 }
 
 /**
+ * Computes the padded dirty rectangle (clamped to canvas dimensions) affected by a morphological operation.
+ */
+export function computeMorphDirtyRect(
+  bounds: Rect | null | undefined,
+  width: number,
+  height: number,
+  op: MorphOp,
+  radius: number
+): Rect | null {
+  if (!bounds || width <= 0 || height <= 0 || bounds.w <= 0 || bounds.h <= 0) {
+    return null;
+  }
+
+  const r = Math.max(1, Math.min(12, Math.round(radius)));
+  const pad = op === "grow" ? r + 1 : op === "smooth" ? r * 2 + 1 : 1;
+
+  const rx = Math.max(0, Math.floor(bounds.x) - pad);
+  const ry = Math.max(0, Math.floor(bounds.y) - pad);
+  const rx2 = Math.min(width, Math.ceil(bounds.x + bounds.w) + pad);
+  const ry2 = Math.min(height, Math.ceil(bounds.y + bounds.h) + pad);
+  const rw = rx2 - rx;
+  const rh = ry2 - ry;
+  if (rw <= 0 || rh <= 0) {
+    return null;
+  }
+  return { x: rx, y: ry, w: rw, h: rh };
+}
+
+/**
+ * Applies a morphological operation (grow, shrink, smooth, fillHoles) directly to a cropped
+ * rw x rh grayscale mask RGBA buffer (0 = selected, 255 = unmasked).
+ * Returns the morphed rw x rh RGBA buffer and tight localBounds of selected pixels in a single pass.
+ */
+export function applyMorphToRoiRgba(
+  roiRgba: Uint8ClampedArray,
+  rw: number,
+  rh: number,
+  op: MorphOp,
+  radius: number
+): { rgba: Uint8ClampedArray; localBounds: Rect | null } {
+  if (rw <= 0 || rh <= 0) {
+    return { rgba: new Uint8ClampedArray(0), localBounds: null };
+  }
+
+  const r = Math.max(1, Math.min(12, Math.round(radius)));
+  const total = rw * rh;
+  const out = new Uint8ClampedArray(total * 4);
+
+  let minX = rw;
+  let minY = rh;
+  let maxX = -1;
+  let maxY = -1;
+
+  if (op === "grow") {
+    const bin = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      if (roiRgba[i * 4] < 128) bin[i] = 1;
+    }
+    const dilated = dilateBinaryDisk(bin, rw, rh, r);
+    for (let y = 0; y < rh; y++) {
+      const row = y * rw;
+      for (let x = 0; x < rw; x++) {
+        const selected = dilated[row + x] !== 0;
+        const val = selected ? 0 : 255;
+        const off = (row + x) * 4;
+        out[off] = val;
+        out[off + 1] = val;
+        out[off + 2] = val;
+        out[off + 3] = 255;
+        if (selected) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  } else if (op === "shrink") {
+    // Erode selected region by dilating the background (unselected pixels >= 128)
+    const bgBin = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      if (roiRgba[i * 4] >= 128) bgBin[i] = 1;
+    }
+    const dilatedBg = dilateBinaryDisk(bgBin, rw, rh, r);
+    for (let y = 0; y < rh; y++) {
+      const row = y * rw;
+      for (let x = 0; x < rw; x++) {
+        const selected = !dilatedBg[row + x];
+        const val = selected ? 0 : 255;
+        const off = (row + x) * 4;
+        out[off] = val;
+        out[off + 1] = val;
+        out[off + 2] = val;
+        out[off + 3] = 255;
+        if (selected) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  } else if (op === "smooth") {
+    const gray = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      gray[i] = roiRgba[i * 4];
+    }
+    // Two-pass separable box blur approximates Gaussian smoothing in O(N), then threshold at 128
+    const blurred = boxBlurGray(boxBlurGray(gray, rw, rh, r), rw, rh, r);
+    for (let y = 0; y < rh; y++) {
+      const row = y * rw;
+      for (let x = 0; x < rw; x++) {
+        const selected = blurred[row + x] < 128;
+        const val = selected ? 0 : 255;
+        const off = (row + x) * 4;
+        out[off] = val;
+        out[off + 1] = val;
+        out[off + 2] = val;
+        out[off + 3] = 255;
+        if (selected) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  } else if (op === "fillHoles") {
+    const bin = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      if (roiRgba[i * 4] < 128) bin[i] = 1;
+    }
+    const filled = fillInteriorHolesBinary(bin, rw, rh);
+    for (let y = 0; y < rh; y++) {
+      const row = y * rw;
+      for (let x = 0; x < rw; x++) {
+        const selected = filled[row + x] !== 0;
+        const val = selected ? 0 : 255;
+        const off = (row + x) * 4;
+        out[off] = val;
+        out[off + 1] = val;
+        out[off + 2] = val;
+        out[off + 3] = 255;
+        if (selected) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  }
+
+  const localBounds =
+    maxX >= minX && maxY >= minY
+      ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 }
+      : null;
+
+  return { rgba: out, localBounds };
+}
+
+/**
  * Applies a morphological operation (grow, shrink, smooth, fillHoles) to a grayscale mask RGBA buffer.
  * Preserves grayscale mask convention (0 = selected, 255 = unmasked).
  * Restricts computation to the affected bounding box for fast performance on large images.
@@ -500,122 +662,31 @@ export function applyMorphToMaskRgba(
 ): { rgba: Uint8ClampedArray; dirtyRect: Rect | null } {
   const out = new Uint8ClampedArray(maskRgba);
   const bounds = knownBounds ?? computeMaskBoundsFromRgba(maskRgba, width, height);
-  if (!bounds || width <= 0 || height <= 0) {
+  const dirtyRect = computeMorphDirtyRect(bounds, width, height, op, radius);
+  if (!dirtyRect) {
     return { rgba: out, dirtyRect: null };
   }
 
-  const r = Math.max(1, Math.min(12, Math.round(radius)));
-  const pad = op === "grow" ? r + 1 : op === "smooth" ? r * 2 + 1 : 1;
-
-  const rx = Math.max(0, bounds.x - pad);
-  const ry = Math.max(0, bounds.y - pad);
-  const rx2 = Math.min(width, bounds.x + bounds.w + pad);
-  const ry2 = Math.min(height, bounds.y + bounds.h + pad);
-  const rw = rx2 - rx;
-  const rh = ry2 - ry;
-  if (rw <= 0 || rh <= 0) {
-    return { rgba: out, dirtyRect: null };
+  const { x: rx, y: ry, w: rw, h: rh } = dirtyRect;
+  const roi = new Uint8ClampedArray(rw * rh * 4);
+  const rowBytes = rw * 4;
+  for (let y = 0; y < rh; y++) {
+    const srcStart = ((ry + y) * width + rx) * 4;
+    roi.set(maskRgba.subarray(srcStart, srcStart + rowBytes), y * rowBytes);
   }
 
-  const total = rw * rh;
-
-  if (op === "grow") {
-    const bin = new Uint8Array(total);
-    for (let y = 0; y < rh; y++) {
-      const srcRow = (ry + y) * width + rx;
-      const dstRow = y * rw;
-      for (let x = 0; x < rw; x++) {
-        if (maskRgba[(srcRow + x) * 4] < 128) bin[dstRow + x] = 1;
-      }
-    }
-    const dilated = dilateBinaryDisk(bin, rw, rh, r);
-    for (let y = 0; y < rh; y++) {
-      const dstRow = (ry + y) * width + rx;
-      const srcRow = y * rw;
-      for (let x = 0; x < rw; x++) {
-        const val = dilated[srcRow + x] ? 0 : 255;
-        const off = (dstRow + x) * 4;
-        out[off] = val;
-        out[off + 1] = val;
-        out[off + 2] = val;
-        out[off + 3] = 255;
-      }
-    }
-  } else if (op === "shrink") {
-    // Erode selected region by dilating the background (unselected pixels >= 128)
-    const bgBin = new Uint8Array(total);
-    for (let y = 0; y < rh; y++) {
-      const srcRow = (ry + y) * width + rx;
-      const dstRow = y * rw;
-      for (let x = 0; x < rw; x++) {
-        if (maskRgba[(srcRow + x) * 4] >= 128) bgBin[dstRow + x] = 1;
-      }
-    }
-    const dilatedBg = dilateBinaryDisk(bgBin, rw, rh, r);
-    for (let y = 0; y < rh; y++) {
-      const dstRow = (ry + y) * width + rx;
-      const srcRow = y * rw;
-      for (let x = 0; x < rw; x++) {
-        const val = dilatedBg[srcRow + x] ? 255 : 0;
-        const off = (dstRow + x) * 4;
-        out[off] = val;
-        out[off + 1] = val;
-        out[off + 2] = val;
-        out[off + 3] = 255;
-      }
-    }
-  } else if (op === "smooth") {
-    const gray = new Uint8Array(total);
-    for (let y = 0; y < rh; y++) {
-      const srcRow = (ry + y) * width + rx;
-      const dstRow = y * rw;
-      for (let x = 0; x < rw; x++) {
-        gray[dstRow + x] = maskRgba[(srcRow + x) * 4];
-      }
-    }
-    // Two-pass separable box blur approximates Gaussian smoothing in O(N), then threshold at 128
-    const blurred = boxBlurGray(boxBlurGray(gray, rw, rh, r), rw, rh, r);
-    for (let y = 0; y < rh; y++) {
-      const dstRow = (ry + y) * width + rx;
-      const srcRow = y * rw;
-      for (let x = 0; x < rw; x++) {
-        const val = blurred[srcRow + x] < 128 ? 0 : 255;
-        const off = (dstRow + x) * 4;
-        out[off] = val;
-        out[off + 1] = val;
-        out[off + 2] = val;
-        out[off + 3] = 255;
-      }
-    }
-  } else if (op === "fillHoles") {
-    const bin = new Uint8Array(total);
-    for (let y = 0; y < rh; y++) {
-      const srcRow = (ry + y) * width + rx;
-      const dstRow = y * rw;
-      for (let x = 0; x < rw; x++) {
-        if (maskRgba[(srcRow + x) * 4] < 128) bin[dstRow + x] = 1;
-      }
-    }
-    const filled = fillInteriorHolesBinary(bin, rw, rh);
-    for (let y = 0; y < rh; y++) {
-      const dstRow = (ry + y) * width + rx;
-      const srcRow = y * rw;
-      for (let x = 0; x < rw; x++) {
-        const val = filled[srcRow + x] ? 0 : 255;
-        const off = (dstRow + x) * 4;
-        out[off] = val;
-        out[off + 1] = val;
-        out[off + 2] = val;
-        out[off + 3] = 255;
-      }
-    }
+  const { rgba: morphedRoi } = applyMorphToRoiRgba(roi, rw, rh, op, radius);
+  for (let y = 0; y < rh; y++) {
+    const dstStart = ((ry + y) * width + rx) * 4;
+    out.set(morphedRoi.subarray(y * rowBytes, (y + 1) * rowBytes), dstStart);
   }
 
-  return { rgba: out, dirtyRect: { x: rx, y: ry, w: rw, h: rh } };
+  return { rgba: out, dirtyRect };
 }
 
 /**
  * Convenience helper to apply a morphological operation directly onto a mask CanvasRenderingContext2D.
+ * When `knownBounds` is provided, only reads and writes the cropped dirtyRect.
  */
 export function applyMorphToCanvas(
   ctx: CanvasRenderingContext2D,
@@ -624,10 +695,45 @@ export function applyMorphToCanvas(
   op: MorphOp,
   radius: number,
   knownBounds?: Rect | null
-): Rect | null {
-  const img = ctx.getImageData(0, 0, width, height);
-  const { rgba, dirtyRect } = applyMorphToMaskRgba(img.data, width, height, op, radius, knownBounds);
-  if (!dirtyRect) return null;
-  ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0, dirtyRect.x, dirtyRect.y, dirtyRect.w, dirtyRect.h);
-  return dirtyRect;
+): { dirtyRect: Rect | null; nextBounds: Rect | null } {
+  if (knownBounds) {
+    const dirtyRect = computeMorphDirtyRect(knownBounds, width, height, op, radius);
+    if (!dirtyRect) {
+      return { dirtyRect: null, nextBounds: null };
+    }
+    const roiImg = ctx.getImageData(dirtyRect.x, dirtyRect.y, dirtyRect.w, dirtyRect.h);
+    const { rgba, localBounds } = applyMorphToRoiRgba(roiImg.data, dirtyRect.w, dirtyRect.h, op, radius);
+    roiImg.data.set(rgba);
+    ctx.putImageData(roiImg, dirtyRect.x, dirtyRect.y);
+    const nextBounds = localBounds
+      ? { x: dirtyRect.x + localBounds.x, y: dirtyRect.y + localBounds.y, w: localBounds.w, h: localBounds.h }
+      : null;
+    return { dirtyRect, nextBounds };
+  }
+
+  const fullImg = ctx.getImageData(0, 0, width, height);
+  const bounds = computeMaskBoundsFromRgba(fullImg.data, width, height);
+  const dirtyRect = computeMorphDirtyRect(bounds, width, height, op, radius);
+  if (!dirtyRect) {
+    return { dirtyRect: null, nextBounds: null };
+  }
+
+  const { x: rx, y: ry, w: rw, h: rh } = dirtyRect;
+  const roi = new Uint8ClampedArray(rw * rh * 4);
+  const rowBytes = rw * 4;
+  for (let y = 0; y < rh; y++) {
+    const srcStart = ((ry + y) * width + rx) * 4;
+    roi.set(fullImg.data.subarray(srcStart, srcStart + rowBytes), y * rowBytes);
+  }
+
+  const { rgba, localBounds } = applyMorphToRoiRgba(roi, rw, rh, op, radius);
+  for (let y = 0; y < rh; y++) {
+    const dstStart = ((ry + y) * width + rx) * 4;
+    fullImg.data.set(rgba.subarray(y * rowBytes, (y + 1) * rowBytes), dstStart);
+  }
+  ctx.putImageData(fullImg, 0, 0, rx, ry, rw, rh);
+  const nextBounds = localBounds
+    ? { x: rx + localBounds.x, y: ry + localBounds.y, w: localBounds.w, h: localBounds.h }
+    : null;
+  return { dirtyRect, nextBounds };
 }

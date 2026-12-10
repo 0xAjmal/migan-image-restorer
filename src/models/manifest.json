@@ -33,5 +33,15 @@
     "localFile": "CodeFormerFP16.onnx",
     "url": "https://huggingface.co/Oil3/faster_codeformer_onnx/resolve/bdc482f87050fd09e5ce80f3c12dab6d4057b846/CodeFormerFP16.onnx",
     "sha256": "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f"
+  },
+  "samEncoder": {
+    "localFile": "slimsam_77_vision_encoder_quantized.onnx",
+    "url": "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/5850ab45f587c112167512ffef949107115e26a0/onnx/vision_encoder_quantized.onnx",
+    "sha256": "cce23c7b2e5d4f330932738fb67ba518e04b0d99ccdd1cccd22a7da4e01f2971"
+  },
+  "samDecoder": {
+    "localFile": "slimsam_77_prompt_decoder_quantized.onnx",
+    "url": "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/5850ab45f587c112167512ffef949107115e26a0/onnx/prompt_encoder_mask_decoder_quantized.onnx",
+    "sha256": "cb90b279f549d2cab7fd6e20c38522438c65d84bdcca3d2a764cff7d857fdce2"
   }
 }

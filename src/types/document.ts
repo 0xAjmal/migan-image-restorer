@@ -21,6 +21,7 @@ export type MaskCommand =
 export type EditOperation =
   | { id: string; kind: "crop"; label: string; crop: Rect }
   | { id: string; kind: "restore"; label: string; regions: number }
+  | { id: string; kind: "retouch"; label: string; tool: "clone" | "heal" }
   | { id: string; kind: "enhance"; label: string; scale: number }
   | { id: string; kind: "cutout"; label: string };
 
@@ -108,4 +109,4 @@ export interface SessionSummary {
   thumbnailBlob?: Blob;
 }
 
-export type SessionSaveStatus = "idle" | "saving" | "saved" | "quota" | "unavailable";
+export type SessionSaveStatus = "idle" | "saving" | "saved" | "paused" | "quota" | "unavailable";

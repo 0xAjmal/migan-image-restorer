@@ -1,5 +1,16 @@
 import type { KeyboardEvent, MouseEvent } from "react";
 import type { SampleImage } from "../data/sampleImages";
+import type { WorkspaceTab } from "../types/document";
+import { formatPrimaryShortcut } from "../utils/platform";
+
+const WORKSPACE_BADGE_LABELS: Record<WorkspaceTab, string> = {
+  restore: "Restore",
+  edit: "Edit",
+  expand: "Outpaint",
+  enhance: "Enhance",
+  cutout: "Cutout",
+  batch: "Batch"
+};
 
 export interface EmptyCanvasDropzoneProps {
   samples: readonly SampleImage[];
@@ -18,6 +29,8 @@ export function EmptyCanvasDropzone({
   onBrowse,
   onSelectSample
 }: EmptyCanvasDropzoneProps) {
+  const pasteShortcut = formatPrimaryShortcut("V");
+
   function handleDropzoneClick() {
     if (disabled) return;
     onBrowse();
@@ -44,7 +57,6 @@ export function EmptyCanvasDropzone({
           className={`empty-dropzone-card${dragOver ? " drag-over" : ""}${disabled ? " disabled" : ""}`}
           role="button"
           tabIndex={disabled ? -1 : 0}
-          aria-label="Drop an image here or click to browse"
           aria-disabled={disabled || undefined}
           onClick={handleDropzoneClick}
           onKeyDown={handleDropzoneKeyDown}
@@ -56,8 +68,10 @@ export function EmptyCanvasDropzone({
               <path d="m8 8 4-4 4 4" />
             </svg>
           </div>
-          <strong>Drop an image here or click to browse</strong>
-          <span>Paste with Ctrl+V · PNG, JPG, WEBP, BMP</span>
+          <strong>Drop an image or .kroma project here, or click to browse</strong>
+          <span>
+            Paste with <kbd className="dropzone-kbd">{pasteShortcut}</kbd> · PNG, JPG, WEBP, BMP, .kroma · Drop multiple images for Batch
+          </span>
         </div>
 
         {samples.length > 0 && (
@@ -66,6 +80,7 @@ export function EmptyCanvasDropzone({
             <div className="sample-grid">
               {samples.map(sample => {
                 const isLoading = loadingSampleId === sample.id;
+                const badgeLabel = WORKSPACE_BADGE_LABELS[sample.workspace];
                 return (
                   <button
                     key={sample.id}
@@ -83,6 +98,11 @@ export function EmptyCanvasDropzone({
                         loading="eager"
                         draggable={false}
                       />
+                      <span
+                        className={`sample-workspace-badge sample-workspace-badge--${sample.workspace}`}
+                      >
+                        {badgeLabel}
+                      </span>
                       {isLoading && (
                         <span className="sample-loading-overlay" aria-hidden="true">
                           <span className="sample-spinner" />

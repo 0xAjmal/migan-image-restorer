@@ -2,7 +2,16 @@ import modelManifest from "../models/manifest.json";
 
 export const MODEL_CACHE_NAME = "migan-model-v2";
 
-export type ModelKey = "migan" | "span2x" | "span4x" | "cutout";
+export type ModelKey =
+  | "migan"
+  | "span2x"
+  | "span4x"
+  | "cutout"
+  | "denoise"
+  | "faceDetect"
+  | "faceRestore"
+  | "samEncoder"
+  | "samDecoder";
 
 export interface ModelCatalogEntry {
   key: ModelKey;
@@ -47,6 +56,46 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     label: "ORMBG Cutout (~42 MB)",
     ...modelManifest.cutout,
     maxBytes: 44_315_205
+  },
+  denoise: {
+    key: "denoise",
+    name: "1× AI Denoise RealPLKSR",
+    approxSize: "~28.5 MB",
+    label: "1× AI Denoise RealPLKSR (~28.5 MB)",
+    ...modelManifest.denoise,
+    maxBytes: 29_874_321
+  },
+  faceDetect: {
+    key: "faceDetect",
+    name: "YuNet Face Detector",
+    approxSize: "~0.2 MB",
+    label: "YuNet Face Detector (~0.2 MB)",
+    ...modelManifest.faceDetect,
+    maxBytes: 232_589
+  },
+  faceRestore: {
+    key: "faceRestore",
+    name: "CodeFormer Face Restorer",
+    approxSize: "~180 MB",
+    label: "CodeFormer Face Restorer (~180 MB)",
+    ...modelManifest.faceRestore,
+    maxBytes: 188_577_164
+  },
+  samEncoder: {
+    key: "samEncoder",
+    name: "SlimSAM Encoder",
+    approxSize: "~8.5 MB",
+    label: "SlimSAM Encoder (~8.5 MB)",
+    ...modelManifest.samEncoder,
+    maxBytes: 8_882_165
+  },
+  samDecoder: {
+    key: "samDecoder",
+    name: "SlimSAM Decoder",
+    approxSize: "~4.7 MB",
+    label: "SlimSAM Decoder (~4.7 MB)",
+    ...modelManifest.samDecoder,
+    maxBytes: 4_903_810
   }
 };
 
@@ -54,7 +103,12 @@ export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.migan,
   MODEL_CATALOG.span2x,
   MODEL_CATALOG.span4x,
-  MODEL_CATALOG.cutout
+  MODEL_CATALOG.cutout,
+  MODEL_CATALOG.denoise,
+  MODEL_CATALOG.faceDetect,
+  MODEL_CATALOG.faceRestore,
+  MODEL_CATALOG.samEncoder,
+  MODEL_CATALOG.samDecoder
 ];
 
 export interface ModelCacheEntryStatus {

@@ -1,5 +1,6 @@
-const SHELL_CACHE = "migan-shell-v3";
-const SHELL_ASSETS = ["./", "./index.html", "./manifest.webmanifest"];
+const BUILD_HASH = "__BUILD_HASH__";
+const SHELL_CACHE = `migan-shell-${BUILD_HASH}`;
+const SHELL_ASSETS = /* __PRECACHE_MANIFEST__ */ ["./", "./index.html", "./manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -31,6 +32,7 @@ self.addEventListener("fetch", (event) => {
           const isAssetOrOrt =
             url.pathname.includes("/assets/") ||
             url.pathname.includes("/ort/") ||
+            url.pathname.includes("/icons/") ||
             url.pathname.includes("/samples/");
           const validAsset = isAssetOrOrt && !ctype.includes("text/html");
           const validHtml = (url.pathname.endsWith(".html") || url.pathname.endsWith("/")) && ctype.includes("text/html");
@@ -40,7 +42,14 @@ self.addEventListener("fetch", (event) => {
           }
           return res;
         })
-        .catch(() => new Response("Offline and not cached", { status: 503, statusText: "Service Unavailable" }));
+        .catch(() => {
+          if (request.mode === "navigate") {
+            return caches.match("./index.html").then(
+              (fallback) => fallback || new Response("Offline and not cached", { status: 503, statusText: "Service Unavailable" })
+            );
+          }
+          return new Response("Offline and not cached", { status: 503, statusText: "Service Unavailable" });
+        });
     })
   );
 });

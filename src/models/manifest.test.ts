@@ -8,7 +8,9 @@ const REQUIRED_MODELS = [
   "cutout",
   "denoise",
   "faceDetect",
-  "faceRestore"
+  "faceRestore",
+  "samEncoder",
+  "samDecoder"
 ] as const;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 

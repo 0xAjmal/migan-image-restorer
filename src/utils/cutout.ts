@@ -587,7 +587,9 @@ export interface CutoutPreviewContext {
   render(
     featherPx: number,
     thresholdPct: number,
-    touchupCanvas?: HTMLCanvasElement | null
+    touchupCanvas?: HTMLCanvasElement | null,
+    compositeOptions?: CutoutCompositeOptions,
+    backgroundCanvas?: HTMLCanvasElement | null
   ): HTMLCanvasElement | null;
   dispose(): void;
 }
@@ -609,17 +611,35 @@ export function createCutoutPreviewContext(
   let outputCtx: CanvasRenderingContext2D | null = null;
   let touchupProxyCanvas: HTMLCanvasElement | null = null;
   let touchupProxyCtx: CanvasRenderingContext2D | null = null;
+  let bgProxyCanvas: HTMLCanvasElement | null = null;
+  let bgProxyCtx: CanvasRenderingContext2D | null = null;
 
   let baseSrcData: ImageData | null = null;
   let proxyRawAlpha: Uint8ClampedArray | null = null;
   let matte: Uint8ClampedArray | null = null;
   let blurTmp: Uint8ClampedArray | null = null;
   let blurDst: Uint8ClampedArray | null = null;
+  let shadowAlpha: Uint8ClampedArray | null = null;
   let outputImageData: ImageData | null = null;
 
   let touchupRgba: Uint8ClampedArray | null = null;
   let touchupValid = false;
   let lastTouchupCanvas: HTMLCanvasElement | null = null;
+  let touchupVersion = 0;
+
+  let matteValid = false;
+  let lastFeatherPx = Number.NaN;
+  let lastThresholdPct = Number.NaN;
+  let lastMatteTouchupCanvas: HTMLCanvasElement | null = null;
+  let lastMatteTouchupVersion = -1;
+
+  let blurredSourceRgba: Uint8ClampedArray | null = null;
+  let lastBlurRadius = -1;
+
+  let bgRgba: Uint8ClampedArray | null = null;
+  let lastBgCanvas: HTMLCanvasElement | null = null;
+  let lastBgCanvasW = 0;
+  let lastBgCanvasH = 0;
 
   function ensureBuffers(nextW: number, nextH: number) {
     if (
@@ -632,7 +652,8 @@ export function createCutoutPreviewContext(
       outputImageData &&
       matte &&
       blurTmp &&
-      blurDst
+      blurDst &&
+      shadowAlpha
     ) {
       return;
     }
@@ -655,6 +676,7 @@ export function createCutoutPreviewContext(
     matte = new Uint8ClampedArray(total);
     blurTmp = new Uint8ClampedArray(total);
     blurDst = new Uint8ClampedArray(total);
+    shadowAlpha = new Uint8ClampedArray(total);
 
     if (touchupProxyCanvas) {
       touchupProxyCanvas.width = nextW;
@@ -662,9 +684,24 @@ export function createCutoutPreviewContext(
       touchupProxyCtx = touchupProxyCanvas.getContext("2d", { willReadFrequently: true })!;
     }
 
+    if (bgProxyCanvas) {
+      bgProxyCanvas.width = nextW;
+      bgProxyCanvas.height = nextH;
+      bgProxyCtx = bgProxyCanvas.getContext("2d", { willReadFrequently: true })!;
+    }
+
     touchupRgba = null;
     touchupValid = false;
     lastTouchupCanvas = null;
+
+    matteValid = false;
+    blurredSourceRgba = null;
+    lastBlurRadius = -1;
+
+    bgRgba = null;
+    lastBgCanvas = null;
+    lastBgCanvasW = 0;
+    lastBgCanvasH = 0;
   }
 
   function syncSource(
@@ -704,6 +741,10 @@ export function createCutoutPreviewContext(
       nextW === srcCanvas.width && nextH === srcCanvas.height
         ? rawAlpha
         : resizeAlphaUint8(rawAlpha, srcCanvas.width, srcCanvas.height, nextW, nextH);
+
+    matteValid = false;
+    blurredSourceRgba = null;
+    lastBlurRadius = -1;
   }
 
   function ensureTouchup(touchupCanvas: HTMLCanvasElement): Uint8ClampedArray {
@@ -743,14 +784,69 @@ export function createCutoutPreviewContext(
     return touchupRgba;
   }
 
+  function ensureBlurredSource(scaledRadius: number): Uint8ClampedArray {
+    if (scaledRadius <= 0) {
+      return baseSrcData!.data;
+    }
+    if (blurredSourceRgba && lastBlurRadius === scaledRadius) {
+      return blurredSourceRgba;
+    }
+    blurredSourceRgba = blurRgba(baseSrcData!.data, width, height, scaledRadius);
+    lastBlurRadius = scaledRadius;
+    return blurredSourceRgba;
+  }
+
+  function ensureBackgroundImage(bgCanvas: HTMLCanvasElement): Uint8ClampedArray {
+    if (
+      bgRgba &&
+      lastBgCanvas === bgCanvas &&
+      lastBgCanvasW === bgCanvas.width &&
+      lastBgCanvasH === bgCanvas.height
+    ) {
+      return bgRgba;
+    }
+
+    if (!bgProxyCanvas) {
+      bgProxyCanvas = makeCanvas();
+    }
+    if (bgProxyCanvas.width !== width || bgProxyCanvas.height !== height) {
+      bgProxyCanvas.width = width;
+      bgProxyCanvas.height = height;
+    }
+    if (!bgProxyCtx) {
+      bgProxyCtx = bgProxyCanvas.getContext("2d", { willReadFrequently: true })!;
+    }
+
+    const bgScale = Math.max(width / Math.max(1, bgCanvas.width), height / Math.max(1, bgCanvas.height));
+    const drawW = bgCanvas.width * bgScale;
+    const drawH = bgCanvas.height * bgScale;
+    const dx = (width - drawW) / 2;
+    const dy = (height - drawH) / 2;
+
+    bgProxyCtx.clearRect(0, 0, width, height);
+    bgProxyCtx.imageSmoothingEnabled = true;
+    bgProxyCtx.imageSmoothingQuality = "high";
+    bgProxyCtx.drawImage(bgCanvas, dx, dy, drawW, drawH);
+
+    bgRgba = bgProxyCtx.getImageData(0, 0, width, height).data;
+    lastBgCanvas = bgCanvas;
+    lastBgCanvasW = bgCanvas.width;
+    lastBgCanvasH = bgCanvas.height;
+    return bgRgba;
+  }
+
   function invalidateTouchup() {
     touchupValid = false;
+    touchupVersion += 1;
+    matteValid = false;
   }
 
   function render(
     featherPx: number,
     thresholdPct: number,
-    touchupCanvas?: HTMLCanvasElement | null
+    touchupCanvas?: HTMLCanvasElement | null,
+    compositeOptions?: CutoutCompositeOptions,
+    backgroundCanvas?: HTMLCanvasElement | null
   ): HTMLCanvasElement | null {
     if (
       !baseSrcData ||
@@ -760,18 +856,86 @@ export function createCutoutPreviewContext(
       !outputImageData ||
       !matte ||
       !blurTmp ||
-      !blurDst
+      !blurDst ||
+      !shadowAlpha
     ) {
       return null;
     }
 
-    const scaledFeather = scaleFeatherForProxy(featherPx, scale);
-    const activeTouchup = touchupCanvas ? ensureTouchup(touchupCanvas) : undefined;
-    refineAlphaMatteInto(proxyRawAlpha, matte, width, height, thresholdPct, scaledFeather, activeTouchup, {
-      blurTmp,
-      blurDst
-    });
-    applyAlphaMatteToRgbaInto(baseSrcData.data, matte, outputImageData.data, width * height);
+    const nextTouchupCanvas = touchupCanvas ?? null;
+    const needsMatteRefine =
+      !matteValid ||
+      lastFeatherPx !== featherPx ||
+      lastThresholdPct !== thresholdPct ||
+      lastMatteTouchupCanvas !== nextTouchupCanvas ||
+      lastMatteTouchupVersion !== touchupVersion;
+
+    if (needsMatteRefine) {
+      const scaledFeather = scaleFeatherForProxy(featherPx, scale);
+      const activeTouchup = nextTouchupCanvas ? ensureTouchup(nextTouchupCanvas) : undefined;
+      refineAlphaMatteInto(proxyRawAlpha, matte, width, height, thresholdPct, scaledFeather, activeTouchup, {
+        blurTmp,
+        blurDst
+      });
+      matteValid = true;
+      lastFeatherPx = featherPx;
+      lastThresholdPct = thresholdPct;
+      lastMatteTouchupCanvas = nextTouchupCanvas;
+      lastMatteTouchupVersion = touchupVersion;
+    }
+
+    if (!compositeOptions) {
+      applyAlphaMatteToRgbaInto(baseSrcData.data, matte, outputImageData.data, width * height);
+    } else {
+      const safeScale = Number.isFinite(scale) && scale > 0 ? Math.min(1, scale) : 1;
+      const backdrop = compositeOptions.backdrop;
+      let resolvedBgRgba: Uint8ClampedArray | undefined = backdrop.backgroundRgba;
+      let scaledBlurRadius = backdrop.blurRadius;
+
+      if (backdrop.mode === "blur") {
+        const rawBlur = backdrop.blurRadius ?? 14;
+        scaledBlurRadius = scaleFeatherForProxy(rawBlur, safeScale);
+        resolvedBgRgba = ensureBlurredSource(scaledBlurRadius);
+      } else if (backdrop.mode === "image") {
+        if (backgroundCanvas) {
+          resolvedBgRgba = ensureBackgroundImage(backgroundCanvas);
+        }
+      }
+
+      const rawShadow = compositeOptions.shadow;
+      const scaledShadow: CutoutDropShadowOptions | undefined = rawShadow
+        ? {
+            enabled: rawShadow.enabled,
+            opacity: rawShadow.opacity,
+            blur: scaleFeatherForProxy(rawShadow.blur, safeScale),
+            offsetX: rawShadow.offsetX * safeScale,
+            offsetY: rawShadow.offsetY * safeScale,
+            color: rawShadow.color
+          }
+        : undefined;
+
+      compositeCutoutRgbaInto(
+        baseSrcData.data,
+        matte,
+        outputImageData.data,
+        width,
+        height,
+        {
+          backdrop: {
+            ...backdrop,
+            blurRadius: scaledBlurRadius,
+            backgroundRgba: resolvedBgRgba
+          },
+          shadow: scaledShadow
+        },
+        {
+          shadowAlpha,
+          blurTmp,
+          blurDst
+        }
+      );
+    }
+
     outputCtx.putImageData(outputImageData, 0, 0);
     return outputCanvas;
   }
@@ -786,21 +950,37 @@ export function createCutoutPreviewContext(
     releaseCanvas(proxyCanvas);
     releaseCanvas(outputCanvas);
     releaseCanvas(touchupProxyCanvas);
+    releaseCanvas(bgProxyCanvas);
     proxyCanvas = null;
     proxyCtx = null;
     outputCanvas = null;
     outputCtx = null;
     touchupProxyCanvas = null;
     touchupProxyCtx = null;
+    bgProxyCanvas = null;
+    bgProxyCtx = null;
     baseSrcData = null;
     proxyRawAlpha = null;
     matte = null;
     blurTmp = null;
     blurDst = null;
+    shadowAlpha = null;
     outputImageData = null;
     touchupRgba = null;
     touchupValid = false;
     lastTouchupCanvas = null;
+    touchupVersion = 0;
+    matteValid = false;
+    lastFeatherPx = Number.NaN;
+    lastThresholdPct = Number.NaN;
+    lastMatteTouchupCanvas = null;
+    lastMatteTouchupVersion = -1;
+    blurredSourceRgba = null;
+    lastBlurRadius = -1;
+    bgRgba = null;
+    lastBgCanvas = null;
+    lastBgCanvasW = 0;
+    lastBgCanvasH = 0;
     lastSourceCanvas = null;
     lastRawAlpha = null;
     width = 0;
@@ -835,23 +1015,26 @@ export function createCutoutPreviewContext(
 }
 
 /**
- * Generates an offset, blurred single-channel [0..255] drop shadow alpha buffer from a refined subject matte.
+ * Generates an offset, blurred single-channel [0..255] drop shadow alpha buffer into caller-supplied `outAlpha`
+ * without per-frame allocations when `scratch.blurTmp` and `scratch.blurDst` are provided.
  */
-export function createDropShadowAlpha(
+export function createDropShadowAlphaInto(
   matte: Uint8ClampedArray,
+  outAlpha: Uint8ClampedArray,
   w: number,
   h: number,
-  shadow: CutoutDropShadowOptions
+  shadow: CutoutDropShadowOptions,
+  scratch?: RefineAlphaScratch
 ): Uint8ClampedArray {
   const total = w * h;
+  outAlpha.fill(0, 0, total);
   const opacityScale = Math.max(0, Math.min(100, shadow.opacity)) / 100;
   if (!shadow.enabled || opacityScale <= 0 || total <= 0) {
-    return new Uint8ClampedArray(total);
+    return outAlpha;
   }
 
   const ox = Math.round(shadow.offsetX);
   const oy = Math.round(shadow.offsetY);
-  let alpha = new Uint8ClampedArray(total);
 
   for (let y = 0; y < h; y++) {
     const sy = y - oy;
@@ -861,26 +1044,214 @@ export function createDropShadowAlpha(
     for (let x = 0; x < w; x++) {
       const sx = x - ox;
       if (sx < 0 || sx >= w) continue;
-      alpha[dstRow + x] = matte[srcRow + sx];
+      outAlpha[dstRow + x] = matte[srcRow + sx];
     }
   }
 
   const blurPx = Math.max(0, shadow.blur);
   if (blurPx > 0) {
     const passRadius = Math.max(1, Math.round(blurPx * 0.65));
-    const tmp = new Uint8ClampedArray(total);
-    const pass1 = new Uint8ClampedArray(total);
-    boxBlurAlphaInto(alpha, tmp, pass1, w, h, passRadius);
-    boxBlurAlphaInto(pass1, tmp, alpha, w, h, passRadius);
+    const tmp =
+      scratch?.blurTmp && scratch.blurTmp.length >= total ? scratch.blurTmp : new Uint8ClampedArray(total);
+    const pass1 =
+      scratch?.blurDst && scratch.blurDst.length >= total ? scratch.blurDst : new Uint8ClampedArray(total);
+    boxBlurAlphaInto(outAlpha, tmp, pass1, w, h, passRadius);
+    boxBlurAlphaInto(pass1, tmp, outAlpha, w, h, passRadius);
   }
 
   if (opacityScale < 1) {
     for (let i = 0; i < total; i++) {
-      alpha[i] = Math.round(alpha[i] * opacityScale);
+      outAlpha[i] = Math.round(outAlpha[i] * opacityScale);
     }
   }
 
-  return alpha;
+  return outAlpha;
+}
+
+/**
+ * Generates an offset, blurred single-channel [0..255] drop shadow alpha buffer from a refined subject matte.
+ */
+export function createDropShadowAlpha(
+  matte: Uint8ClampedArray,
+  w: number,
+  h: number,
+  shadow: CutoutDropShadowOptions
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(w * h);
+  return createDropShadowAlphaInto(matte, out, w, h, shadow);
+}
+
+export interface CompositeCutoutScratch {
+  shadowAlpha?: Uint8ClampedArray;
+  blurTmp?: Uint8ClampedArray;
+  blurDst?: Uint8ClampedArray;
+}
+
+/**
+ * Buffer-reusing compositor that writes subject RGBA + refined matte over the configured backdrop and
+ * optional drop shadow directly into `out` using exact Porter-Duff Source-Over math.
+ */
+export function compositeCutoutRgbaInto<T extends Uint8ClampedArray>(
+  srcRgba: Uint8ClampedArray,
+  matte: Uint8ClampedArray,
+  out: T,
+  w: number,
+  h: number,
+  options: CutoutCompositeOptions,
+  scratch?: CompositeCutoutScratch
+): T {
+  const { backdrop, shadow } = options;
+  const shadowActive = Boolean(shadow && shadow.enabled && shadow.opacity > 0);
+  const total = w * h;
+
+  if (backdrop.mode === "transparent" && !shadowActive) {
+    return applyAlphaMatteToRgbaInto(srcRgba, matte, out, total);
+  }
+
+  let solidRgb: [number, number, number] | null = null;
+  let backdropRgba: Uint8ClampedArray | null = null;
+  const isGradient = backdrop.mode === "gradient";
+
+  let gradIsRadial = false;
+  let gradSr = 253;
+  let gradSg = 243;
+  let gradSb = 231;
+  let gradDr = -29;
+  let gradDg = -98;
+  let gradDb = -122;
+  let gradCx = 0;
+  let gradCy = 0;
+  let gradMaxDist = 1;
+  let gradDirX = 0;
+  let gradDirY = 0;
+  let gradHalfExtent = 1;
+  let gradInvW = 0;
+  let gradInvH = 0;
+
+  if (backdrop.mode === "solid") {
+    solidRgb = parseHexColor(backdrop.solidColor ?? "#ffffff", [255, 255, 255]);
+  } else if (isGradient) {
+    const [sr, sg, sb] = parseHexColor(backdrop.gradientStart ?? "#fdf3e7", [253, 243, 231]);
+    const [er, eg, eb] = parseHexColor(backdrop.gradientEnd ?? "#e0916d", [224, 145, 109]);
+    gradSr = sr;
+    gradSg = sg;
+    gradSb = sb;
+    gradDr = er - sr;
+    gradDg = eg - sg;
+    gradDb = eb - sb;
+    gradIsRadial = (backdrop.gradientType ?? "linear") === "radial";
+    if (gradIsRadial) {
+      gradCx = (w - 1) / 2;
+      gradCy = (h - 1) / 2;
+      gradMaxDist = Math.max(1e-6, Math.hypot(gradCx, gradCy));
+    } else {
+      const rad = ((backdrop.gradientAngle ?? 135) * Math.PI) / 180;
+      gradDirX = Math.sin(rad);
+      gradDirY = -Math.cos(rad);
+      gradHalfExtent = Math.max(1e-6, 0.5 * (Math.abs(gradDirX) + Math.abs(gradDirY)));
+      gradInvW = w > 1 ? 1 / (w - 1) : 0;
+      gradInvH = h > 1 ? 1 / (h - 1) : 0;
+    }
+  } else if (backdrop.mode === "blur") {
+    backdropRgba =
+      backdrop.backgroundRgba && backdrop.backgroundRgba.length >= total * 4
+        ? backdrop.backgroundRgba
+        : blurRgba(srcRgba, w, h, backdrop.blurRadius ?? 14);
+  } else if (backdrop.mode === "image") {
+    if (backdrop.backgroundRgba && backdrop.backgroundRgba.length >= total * 4) {
+      backdropRgba = backdrop.backgroundRgba;
+    }
+  }
+
+  let shadowAlpha: Uint8ClampedArray | null = null;
+  if (shadowActive && shadow) {
+    const shadowBuf =
+      scratch?.shadowAlpha && scratch.shadowAlpha.length >= total
+        ? scratch.shadowAlpha
+        : new Uint8ClampedArray(total);
+    shadowAlpha = createDropShadowAlphaInto(matte, shadowBuf, w, h, shadow, scratch);
+  }
+  const [shR, shG, shB] = shadowActive && shadow ? parseHexColor(shadow.color ?? "#000000", [0, 0, 0]) : [0, 0, 0];
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    const gradDy = y - gradCy;
+    const gradNy = h > 1 ? y * gradInvH - 0.5 : 0;
+
+    for (let x = 0; x < w; x++) {
+      const p = row + x;
+      const idx = p * 4;
+
+      // 1. Resolve backdrop pixel (straight alpha)
+      let dr = 0;
+      let dg = 0;
+      let db = 0;
+      let da = 0;
+
+      if (solidRgb) {
+        dr = solidRgb[0];
+        dg = solidRgb[1];
+        db = solidRgb[2];
+        da = 1;
+      } else if (isGradient) {
+        let t: number;
+        if (gradIsRadial) {
+          t = Math.min(1, Math.hypot(x - gradCx, gradDy) / gradMaxDist);
+        } else {
+          const nx = w > 1 ? x * gradInvW - 0.5 : 0;
+          const proj = nx * gradDirX + gradNy * gradDirY;
+          t = Math.max(0, Math.min(1, (proj + gradHalfExtent) / (2 * gradHalfExtent)));
+        }
+        dr = Math.round(gradSr + gradDr * t);
+        dg = Math.round(gradSg + gradDg * t);
+        db = Math.round(gradSb + gradDb * t);
+        da = 1;
+      } else if (backdropRgba) {
+        dr = backdropRgba[idx];
+        dg = backdropRgba[idx + 1];
+        db = backdropRgba[idx + 2];
+        da = backdropRgba[idx + 3] / 255;
+      }
+
+      // 2. Composite drop shadow over backdrop (Porter-Duff Source-Over)
+      if (shadowAlpha) {
+        const sa = shadowAlpha[p] / 255;
+        if (sa > 0) {
+          const invSa = 1 - sa;
+          const nextA = sa + da * invSa;
+          if (nextA > 0) {
+            dr = (shR * sa + dr * da * invSa) / nextA;
+            dg = (shG * sa + dg * da * invSa) / nextA;
+            db = (shB * sa + db * da * invSa) / nextA;
+            da = nextA;
+          }
+        }
+      }
+
+      // 3. Composite foreground subject over backdrop+shadow (Porter-Duff Source-Over)
+      const fa = Math.round((srcRgba[idx + 3] * matte[p]) / 255) / 255;
+      if (fa <= 0) {
+        out[idx] = Math.round(dr);
+        out[idx + 1] = Math.round(dg);
+        out[idx + 2] = Math.round(db);
+        out[idx + 3] = Math.round(da * 255);
+      } else if (fa >= 1 || da <= 0) {
+        out[idx] = srcRgba[idx];
+        out[idx + 1] = srcRgba[idx + 1];
+        out[idx + 2] = srcRgba[idx + 2];
+        out[idx + 3] = Math.round(fa * 255);
+      } else {
+        const invFa = 1 - fa;
+        const finalA = fa + da * invFa;
+        out[idx] = Math.round((srcRgba[idx] * fa + dr * da * invFa) / finalA);
+        out[idx + 1] = Math.round((srcRgba[idx + 1] * fa + dg * da * invFa) / finalA);
+        out[idx + 2] = Math.round((srcRgba[idx + 2] * fa + db * da * invFa) / finalA);
+        out[idx + 3] = Math.round(finalA * 255);
+      }
+    }
+  }
+
+  return out;
 }
 
 /**
@@ -901,96 +1272,8 @@ export function compositeCutoutRgba(
     return applyAlphaMatteToRgba(srcRgba, matte);
   }
 
-  const total = w * h;
-  const out = new Uint8ClampedArray(total * 4);
-
-  let solidRgb: [number, number, number] | null = null;
-  let backdropRgba: Uint8ClampedArray | null = null;
-
-  if (backdrop.mode === "solid") {
-    solidRgb = parseHexColor(backdrop.solidColor ?? "#ffffff", [255, 255, 255]);
-  } else if (backdrop.mode === "gradient") {
-    backdropRgba = generateGradientBackdrop(
-      w,
-      h,
-      backdrop.gradientStart ?? "#fdf3e7",
-      backdrop.gradientEnd ?? "#e0916d",
-      backdrop.gradientType ?? "linear",
-      backdrop.gradientAngle ?? 135
-    );
-  } else if (backdrop.mode === "blur") {
-    backdropRgba =
-      backdrop.backgroundRgba && backdrop.backgroundRgba.length >= total * 4
-        ? backdrop.backgroundRgba
-        : blurRgba(srcRgba, w, h, backdrop.blurRadius ?? 14);
-  } else if (backdrop.mode === "image") {
-    if (backdrop.backgroundRgba && backdrop.backgroundRgba.length >= total * 4) {
-      backdropRgba = backdrop.backgroundRgba;
-    }
-  }
-
-  const shadowAlpha = shadowActive && shadow ? createDropShadowAlpha(matte, w, h, shadow) : null;
-  const [shR, shG, shB] = shadowActive && shadow ? parseHexColor(shadow.color ?? "#000000", [0, 0, 0]) : [0, 0, 0];
-
-  for (let p = 0; p < total; p++) {
-    const idx = p * 4;
-
-    // 1. Resolve backdrop pixel (straight alpha)
-    let dr = 0;
-    let dg = 0;
-    let db = 0;
-    let da = 0;
-
-    if (solidRgb) {
-      dr = solidRgb[0];
-      dg = solidRgb[1];
-      db = solidRgb[2];
-      da = 1;
-    } else if (backdropRgba) {
-      dr = backdropRgba[idx];
-      dg = backdropRgba[idx + 1];
-      db = backdropRgba[idx + 2];
-      da = backdropRgba[idx + 3] / 255;
-    }
-
-    // 2. Composite drop shadow over backdrop (Porter-Duff Source-Over)
-    if (shadowAlpha) {
-      const sa = shadowAlpha[p] / 255;
-      if (sa > 0) {
-        const invSa = 1 - sa;
-        const nextA = sa + da * invSa;
-        if (nextA > 0) {
-          dr = (shR * sa + dr * da * invSa) / nextA;
-          dg = (shG * sa + dg * da * invSa) / nextA;
-          db = (shB * sa + db * da * invSa) / nextA;
-          da = nextA;
-        }
-      }
-    }
-
-    // 3. Composite foreground subject over backdrop+shadow (Porter-Duff Source-Over)
-    const fa = Math.round((srcRgba[idx + 3] * matte[p]) / 255) / 255;
-    if (fa <= 0) {
-      out[idx] = Math.round(dr);
-      out[idx + 1] = Math.round(dg);
-      out[idx + 2] = Math.round(db);
-      out[idx + 3] = Math.round(da * 255);
-    } else if (fa >= 1 || da <= 0) {
-      out[idx] = srcRgba[idx];
-      out[idx + 1] = srcRgba[idx + 1];
-      out[idx + 2] = srcRgba[idx + 2];
-      out[idx + 3] = Math.round(fa * 255);
-    } else {
-      const invFa = 1 - fa;
-      const finalA = fa + da * invFa;
-      out[idx] = Math.round((srcRgba[idx] * fa + dr * da * invFa) / finalA);
-      out[idx + 1] = Math.round((srcRgba[idx + 1] * fa + dg * da * invFa) / finalA);
-      out[idx + 2] = Math.round((srcRgba[idx + 2] * fa + db * da * invFa) / finalA);
-      out[idx + 3] = Math.round(finalA * 255);
-    }
-  }
-
-  return out;
+  const out = new Uint8ClampedArray(w * h * 4);
+  return compositeCutoutRgbaInto(srcRgba, matte, out, w, h, options);
 }
 
 /**

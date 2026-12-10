@@ -36,6 +36,7 @@ export interface StagePanContext {
   showResult: boolean;
   canPaint: boolean;
   canCrop: boolean;
+  isHandPan?: boolean;
   isTextOverlayTarget: boolean;
 }
 
@@ -43,7 +44,12 @@ export function shouldStartStagePan(ctx: StagePanContext): boolean {
   if (!ctx.hasImage || ctx.busy) return false;
   if (ctx.button === 1) return true;
   if (ctx.spaceDown && ctx.button === 0) return true;
-  if (!ctx.showResult && ctx.button === 0 && !ctx.canPaint && !ctx.canCrop && !ctx.isTextOverlayTarget) {
+  if (
+    !ctx.showResult &&
+    ctx.button === 0 &&
+    !ctx.isTextOverlayTarget &&
+    (ctx.isHandPan || (!ctx.canPaint && !ctx.canCrop))
+  ) {
     return true;
   }
   return false;

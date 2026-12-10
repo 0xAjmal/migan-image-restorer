@@ -1,4 +1,24 @@
-import { DEFAULT_ADJUSTMENTS, type AdjustmentValues } from "./imageOps";
+import {
+  DEFAULT_ADJUSTMENTS,
+  DEFAULT_CHANNEL_LEVELS,
+  DEFAULT_HSL_BAND,
+  HSL_BAND_KEYS,
+  createDefaultCurvePoints,
+  createDefaultCurves,
+  createDefaultHsl,
+  createDefaultLevels,
+  isDefaultCurves,
+  isDefaultHsl,
+  isDefaultLevels,
+  normalizeCurvePoints,
+  type AdjustmentValues,
+  type ChannelKey,
+  type ChannelLevels,
+  type CurvePoint,
+  type CurvesAdjustment,
+  type HslAdjustment,
+  type LevelsAdjustment
+} from "./imageOps";
 
 export const COLOR_PRESETS_STORAGE_KEY = "kroma_color_presets_v1";
 
@@ -106,12 +126,92 @@ function clampNum(val: unknown, fallback: number, min: number, max: number): num
   return Math.max(min, Math.min(max, Math.round(val)));
 }
 
+function clampFloat(val: unknown, fallback: number, min: number, max: number, precision = 2): number {
+  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+  const clamped = Math.max(min, Math.min(max, val));
+  const factor = Math.pow(10, precision);
+  return Math.round(clamped * factor) / factor;
+}
+
+const CHANNEL_KEYS: readonly ChannelKey[] = ["rgb", "r", "g", "b"];
+
+function sanitizeChannelLevels(raw: unknown): ChannelLevels {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_CHANNEL_LEVELS };
+  }
+  const obj = raw as Record<string, unknown>;
+  const inBlack = clampNum(obj.inBlack, DEFAULT_CHANNEL_LEVELS.inBlack, 0, 253);
+  const inWhite = clampNum(obj.inWhite, DEFAULT_CHANNEL_LEVELS.inWhite, Math.min(255, inBlack + 2), 255);
+  const gamma = clampFloat(obj.gamma, DEFAULT_CHANNEL_LEVELS.gamma, 0.1, 9.99, 2);
+  const outBlack = clampNum(obj.outBlack, DEFAULT_CHANNEL_LEVELS.outBlack, 0, 255);
+  const outWhite = clampNum(obj.outWhite, DEFAULT_CHANNEL_LEVELS.outWhite, 0, 255);
+  return { inBlack, gamma, inWhite, outBlack, outWhite };
+}
+
+export function sanitizeLevels(raw: unknown): LevelsAdjustment | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const levels: LevelsAdjustment = {
+    rgb: sanitizeChannelLevels(obj.rgb),
+    r: sanitizeChannelLevels(obj.r),
+    g: sanitizeChannelLevels(obj.g),
+    b: sanitizeChannelLevels(obj.b)
+  };
+  return isDefaultLevels(levels) ? undefined : levels;
+}
+
+function sanitizeChannelCurve(raw: unknown): CurvePoint[] {
+  if (!Array.isArray(raw)) return createDefaultCurvePoints();
+  const parsed: CurvePoint[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const pt = entry as Record<string, unknown>;
+    if (typeof pt.x !== "number" || !Number.isFinite(pt.x)) continue;
+    if (typeof pt.y !== "number" || !Number.isFinite(pt.y)) continue;
+    parsed.push({
+      x: Math.max(0, Math.min(255, Math.round(pt.x))),
+      y: Math.max(0, Math.min(255, Math.round(pt.y)))
+    });
+  }
+  return normalizeCurvePoints(parsed);
+}
+
+export function sanitizeCurves(raw: unknown): CurvesAdjustment | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const curves: CurvesAdjustment = {
+    rgb: sanitizeChannelCurve(obj.rgb),
+    r: sanitizeChannelCurve(obj.r),
+    g: sanitizeChannelCurve(obj.g),
+    b: sanitizeChannelCurve(obj.b)
+  };
+  return isDefaultCurves(curves) ? undefined : curves;
+}
+
+export function sanitizeHsl(raw: unknown): HslAdjustment | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const hsl = createDefaultHsl();
+  for (const key of HSL_BAND_KEYS) {
+    const entry = obj[key];
+    if (entry && typeof entry === "object") {
+      const b = entry as Record<string, unknown>;
+      hsl[key] = {
+        h: clampNum(b.h, DEFAULT_HSL_BAND.h, -100, 100),
+        s: clampNum(b.s, DEFAULT_HSL_BAND.s, -100, 100),
+        l: clampNum(b.l, DEFAULT_HSL_BAND.l, -100, 100)
+      };
+    }
+  }
+  return isDefaultHsl(hsl) ? undefined : hsl;
+}
+
 export function sanitizeAdjustments(raw: unknown): AdjustmentValues {
   if (!raw || typeof raw !== "object") {
     return { ...DEFAULT_ADJUSTMENTS };
   }
   const obj = raw as Record<string, unknown>;
-  return {
+  const base: AdjustmentValues = {
     shadows: clampNum(obj.shadows, DEFAULT_ADJUSTMENTS.shadows, -100, 100),
     highlights: clampNum(obj.highlights, DEFAULT_ADJUSTMENTS.highlights, -100, 100),
     whites: clampNum(obj.whites, DEFAULT_ADJUSTMENTS.whites, -100, 100),
@@ -128,6 +228,13 @@ export function sanitizeAdjustments(raw: unknown): AdjustmentValues {
     blur: clampNum(obj.blur, DEFAULT_ADJUSTMENTS.blur, 0, 20),
     pixelate: clampNum(obj.pixelate, DEFAULT_ADJUSTMENTS.pixelate, 1, 40)
   };
+  const levels = sanitizeLevels(obj.levels);
+  if (levels) base.levels = levels;
+  const curves = sanitizeCurves(obj.curves);
+  if (curves) base.curves = curves;
+  const hsl = sanitizeHsl(obj.hsl);
+  if (hsl) base.hsl = hsl;
+  return base;
 }
 
 function resolveStorage(storage?: StorageLike | null): StorageLike | null {
@@ -218,6 +325,62 @@ export function getAllPresets(customPresets: ColorPreset[]): ColorPreset[] {
   return [...BUILT_IN_PRESETS, ...customPresets];
 }
 
+function levelsEqual(a?: LevelsAdjustment, b?: LevelsAdjustment): boolean {
+  const aDef = isDefaultLevels(a);
+  const bDef = isDefaultLevels(b);
+  if (aDef && bDef) return true;
+  if (aDef !== bDef) return false;
+  const la = a ?? createDefaultLevels();
+  const lb = b ?? createDefaultLevels();
+  for (const ch of CHANNEL_KEYS) {
+    const ca = la[ch];
+    const cb = lb[ch];
+    if (
+      ca.inBlack !== cb.inBlack ||
+      Math.abs(ca.gamma - cb.gamma) > 1e-4 ||
+      ca.inWhite !== cb.inWhite ||
+      ca.outBlack !== cb.outBlack ||
+      ca.outWhite !== cb.outWhite
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function curvesEqual(a?: CurvesAdjustment, b?: CurvesAdjustment): boolean {
+  const aDef = isDefaultCurves(a);
+  const bDef = isDefaultCurves(b);
+  if (aDef && bDef) return true;
+  if (aDef !== bDef) return false;
+  const ca = a ?? createDefaultCurves();
+  const cb = b ?? createDefaultCurves();
+  for (const ch of CHANNEL_KEYS) {
+    const pa = normalizeCurvePoints(ca[ch]);
+    const pb = normalizeCurvePoints(cb[ch]);
+    if (pa.length !== pb.length) return false;
+    for (let i = 0; i < pa.length; i++) {
+      if (pa[i].x !== pb[i].x || pa[i].y !== pb[i].y) return false;
+    }
+  }
+  return true;
+}
+
+function hslEqual(a?: HslAdjustment, b?: HslAdjustment): boolean {
+  const aDef = isDefaultHsl(a);
+  const bDef = isDefaultHsl(b);
+  if (aDef && bDef) return true;
+  if (aDef !== bDef) return false;
+  const ha = a ?? createDefaultHsl();
+  const hb = b ?? createDefaultHsl();
+  for (const key of HSL_BAND_KEYS) {
+    const ba = ha[key] ?? DEFAULT_HSL_BAND;
+    const bb = hb[key] ?? DEFAULT_HSL_BAND;
+    if (ba.h !== bb.h || ba.s !== bb.s || ba.l !== bb.l) return false;
+  }
+  return true;
+}
+
 export function adjustmentsEqual(a: AdjustmentValues, b: AdjustmentValues): boolean {
   return (
     a.shadows === b.shadows &&
@@ -234,7 +397,10 @@ export function adjustmentsEqual(a: AdjustmentValues, b: AdjustmentValues): bool
     a.grayscale === b.grayscale &&
     a.vignette === b.vignette &&
     a.blur === b.blur &&
-    a.pixelate === b.pixelate
+    a.pixelate === b.pixelate &&
+    levelsEqual(a.levels, b.levels) &&
+    curvesEqual(a.curves, b.curves) &&
+    hslEqual(a.hsl, b.hsl)
   );
 }
 

@@ -5,12 +5,15 @@ export const MIN_BRUSH_CURSOR_DIAMETER = 6;
 export interface BrushCursorVisibilityInput {
   workspace: WorkspaceTab;
   tool: string;
+  cutoutActive?: boolean;
   hasImage: boolean;
   busy: boolean;
   showResult: boolean;
   spaceDown: boolean;
   isPanning: boolean;
   pointerType?: string | null;
+  pickingSource?: boolean;
+  altDown?: boolean;
 }
 
 /**
@@ -70,8 +73,13 @@ export function isBrushCursorClamped(
  * current workspace, tool, interaction, and pointer state.
  */
 export function shouldShowBrushCursor(input: BrushCursorVisibilityInput): boolean {
-  if (input.workspace !== "restore") return false;
-  if (input.tool !== "brush" && input.tool !== "eraser") return false;
+  const isRetouchTool = input.tool === "clone" || input.tool === "heal";
+  const isRestoreBrush =
+    input.workspace === "restore" &&
+    (input.tool === "brush" || input.tool === "eraser" || isRetouchTool);
+  const isCutoutBrush = input.workspace === "cutout" && Boolean(input.cutoutActive);
+  if (!isRestoreBrush && !isCutoutBrush) return false;
+  if (isRestoreBrush && isRetouchTool && (input.pickingSource || input.altDown)) return false;
   if (!input.hasImage) return false;
   if (input.busy || input.showResult) return false;
   if (input.spaceDown || input.isPanning) return false;

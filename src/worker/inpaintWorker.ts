@@ -1,7 +1,7 @@
 import * as ort from "onnxruntime-web";
 import type { InferenceErrorCode, InferenceOperation } from "../types/inference";
-import modelManifest from "../models/manifest.json";
 import { applySharpenAndGrainChunked } from "../utils/compositing";
+import { HealCancelledError, poissonHealRoi, type HealBlendMode } from "../utils/healing";
 import {
   hasTransparency,
   resizeAlphaFloat32ToUint8,
@@ -28,6 +28,14 @@ import {
   type YuNetRawOutputs
 } from "../utils/faceRestore";
 import { verifyIntegrity } from "../utils/sha256";
+import {
+  decodeSamLogitsToMaskPatch,
+  preprocessRgbaForSam,
+  SAM_IMAGE_SIZE,
+  scalePromptPointsForSam,
+  selectBestMaskIndex,
+  type SegmentPromptPoint
+} from "../utils/segmentMask";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache";
 
 const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
@@ -106,13 +114,15 @@ interface EnhanceModelSpec extends ModelAsset {
 
 export const ENHANCE_MODELS: Record<"denoise" | "span2x" | "span4x", EnhanceModelSpec> = {
   denoise: {
-    ...modelManifest.denoise,
-    maxBytes: 29_874_321,
+    localFile: MODEL_CATALOG.denoise.localFile,
+    url: MODEL_CATALOG.denoise.url,
+    sha256: MODEL_CATALOG.denoise.sha256,
+    maxBytes: MODEL_CATALOG.denoise.maxBytes,
     scale: 1,
     tile: 384,
     overlap: 16,
     padMultiple: 8,
-    label: "1× AI Denoise RealPLKSR (~28.5 MB)"
+    label: MODEL_CATALOG.denoise.label
   },
   span2x: {
     localFile: MODEL_CATALOG.span2x.localFile,
@@ -139,15 +149,19 @@ export const ENHANCE_MODELS: Record<"denoise" | "span2x" | "span4x", EnhanceMode
 };
 
 export const FACE_DETECT_MODEL: ModelAsset = {
-  ...modelManifest.faceDetect,
-  maxBytes: 232_589,
-  label: "YuNet Face Detector (~0.2 MB)"
+  localFile: MODEL_CATALOG.faceDetect.localFile,
+  url: MODEL_CATALOG.faceDetect.url,
+  sha256: MODEL_CATALOG.faceDetect.sha256,
+  maxBytes: MODEL_CATALOG.faceDetect.maxBytes,
+  label: MODEL_CATALOG.faceDetect.label
 };
 
 export const FACE_RESTORE_MODEL: ModelAsset = {
-  ...modelManifest.faceRestore,
-  maxBytes: 188_577_164,
-  label: "CodeFormer Face Restorer (~180 MB)"
+  localFile: MODEL_CATALOG.faceRestore.localFile,
+  url: MODEL_CATALOG.faceRestore.url,
+  sha256: MODEL_CATALOG.faceRestore.sha256,
+  maxBytes: MODEL_CATALOG.faceRestore.maxBytes,
+  label: MODEL_CATALOG.faceRestore.label
 };
 
 const CUTOUT_INPUT_SIZE = 1024;
@@ -158,6 +172,22 @@ export const CUTOUT_MODEL: ModelAsset = {
   sha256: MODEL_CATALOG.cutout.sha256,
   maxBytes: MODEL_CATALOG.cutout.maxBytes,
   label: MODEL_CATALOG.cutout.label
+};
+
+export const SAM_ENCODER_MODEL: ModelAsset = {
+  localFile: MODEL_CATALOG.samEncoder.localFile,
+  url: MODEL_CATALOG.samEncoder.url,
+  sha256: MODEL_CATALOG.samEncoder.sha256,
+  maxBytes: MODEL_CATALOG.samEncoder.maxBytes,
+  label: MODEL_CATALOG.samEncoder.label
+};
+
+export const SAM_DECODER_MODEL: ModelAsset = {
+  localFile: MODEL_CATALOG.samDecoder.localFile,
+  url: MODEL_CATALOG.samDecoder.url,
+  sha256: MODEL_CATALOG.samDecoder.sha256,
+  maxBytes: MODEL_CATALOG.samDecoder.maxBytes,
+  label: MODEL_CATALOG.samDecoder.label
 };
 
 type Engine = "webgpu" | "wasm";
@@ -202,6 +232,8 @@ interface FaceRestoreRequest {
   blendPct: number;
   imageRgba: ArrayBuffer;
   maskRgba?: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
 }
 
 interface SharpenRequest {
@@ -216,6 +248,18 @@ interface SharpenRequest {
   rowsPerChunk?: number;
 }
 
+interface HealRequest {
+  type: "heal";
+  requestId: number;
+  width: number;
+  height: number;
+  blendMode: HealBlendMode;
+  targetRgba: ArrayBuffer;
+  sourceRgba: ArrayBuffer;
+  maskAlpha: ArrayBuffer;
+  maxIterations?: number;
+}
+
 interface CutoutRequest {
   type: "cutout";
   requestId: number;
@@ -228,10 +272,46 @@ interface CutoutRequest {
   inferenceTimeoutMs?: number;
 }
 
+interface SegmentEncodeRequest {
+  type: "segmentEncode";
+  requestId: number;
+  ortPath: string;
+  engine: Engine;
+  imageVersion: number;
+  width: number;
+  height: number;
+  imageRgba: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
+}
+
+interface SegmentDecodeRequest {
+  type: "segmentDecode";
+  requestId: number;
+  ortPath: string;
+  engine: Engine;
+  imageVersion: number;
+  points: SegmentPromptPoint[];
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
+}
+
+interface ClearSegmentEmbeddingRequest {
+  type: "clearSegmentEmbedding";
+  requestId: number;
+}
+
 interface ClearCacheRequest {
   type: "clearCache";
   requestId: number;
   modelKey?: ModelKey;
+}
+
+interface PrefetchModelRequest {
+  type: "prefetchModel";
+  requestId: number;
+  ortPath: string;
+  modelKey: ModelKey;
 }
 
 interface CancelRequest {
@@ -244,8 +324,13 @@ type WorkerRequest =
   | EnhanceRequest
   | FaceRestoreRequest
   | SharpenRequest
+  | HealRequest
   | CutoutRequest
+  | SegmentEncodeRequest
+  | SegmentDecodeRequest
+  | ClearSegmentEmbeddingRequest
   | ClearCacheRequest
+  | PrefetchModelRequest
   | CancelRequest;
 
 export function classifyWorkerError(err: unknown, engine: Engine): InferenceErrorCode {
@@ -276,6 +361,33 @@ const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_C
 const inFlightRequestIds = new Set<number>();
 const cancelledRequestIds = new Set<number>();
 const activeDownloadControllers = new Map<number, AbortController>();
+
+interface CachedSegmentEmbedding {
+  imageVersion: number;
+  width: number;
+  height: number;
+  resizedW: number;
+  resizedH: number;
+  imageEmbeddings: ort.Tensor;
+  imagePositionalEmbeddings: ort.Tensor;
+}
+
+let cachedSegmentEmbedding: CachedSegmentEmbedding | null = null;
+
+function disposeSegmentEmbedding(): void {
+  if (!cachedSegmentEmbedding) return;
+  try {
+    cachedSegmentEmbedding.imageEmbeddings.dispose();
+  } catch {
+    // Ignore already-disposed tensors.
+  }
+  try {
+    cachedSegmentEmbedding.imagePositionalEmbeddings.dispose();
+  } catch {
+    // Ignore already-disposed tensors.
+  }
+  cachedSegmentEmbedding = null;
+}
 
 function isCancelled(requestId: number): boolean {
   return cancelledRequestIds.has(requestId);
@@ -434,6 +546,8 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
     await verifyIntegrity(merged, asset.sha256, asset.label);
   }
 
+  throwIfCancelled(requestId);
+
   if (typeof caches !== "undefined") {
     try {
       const cache = await caches.open(MODEL_CACHE_NAME);
@@ -573,6 +687,36 @@ async function getSession(
       return { session: fallback, effectiveEngine: "wasm", gpuLabel: "" };
     }
     throw err;
+  }
+}
+
+async function runWithWasmFallback<T>(
+  options: {
+    requestId: number;
+    ortPath: string;
+    asset: ModelAsset;
+    session: ort.InferenceSession;
+    effectiveEngine: Engine;
+    failureLabel: string;
+    sessionCreateTimeoutMs?: number;
+    onEngineResolved?: (engine: Engine) => void;
+    skipOnCancelOrTimeout?: boolean;
+  },
+  run: (activeSession: ort.InferenceSession, activeEngine: Engine) => Promise<T>
+): Promise<{ output: T; session: ort.InferenceSession; effectiveEngine: Engine }> {
+  let { session, effectiveEngine } = options;
+  try {
+    return { output: await run(session, effectiveEngine), session, effectiveEngine };
+  } catch (err) {
+    if (options.skipOnCancelOrTimeout && (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(options.requestId))) {
+      throw err;
+    }
+    if (effectiveEngine !== "webgpu") throw err;
+    const reason = err instanceof Error ? err.message : String(err);
+    self.postMessage({ type: "status", requestId: options.requestId, message: `${options.failureLabel} (${reason}); falling back to WASM…` });
+    ({ session, effectiveEngine } = await getSession(options.requestId, options.ortPath, "wasm", options.asset, options.sessionCreateTimeoutMs));
+    options.onEngineResolved?.(effectiveEngine);
+    return { output: await run(session, effectiveEngine), session, effectiveEngine };
   }
 }
 
@@ -741,35 +885,14 @@ async function handleEnhance(msg: EnhanceRequest, onEngineResolved?: (engine: En
       try {
         throwIfCancelled(requestId);
         let outMap: Record<string, ort.Tensor>;
-        try {
-          outMap = await runWithTimeout(
-            session.run({ [inputName]: inTensor }),
-            inferenceTimeoutMs,
-            `${spec.label} tile ${tileIdx}/${totalTiles}`
-          );
-        } catch (err) {
-          if (effectiveEngine === "webgpu") {
-            const reason = err instanceof Error ? err.message : String(err);
-            self.postMessage({
-              type: "status",
-              requestId,
-              message: `WebGPU execution failed (${reason}); falling back to WASM…`
-            });
-            const fallback = await getSession(requestId, msg.ortPath, "wasm", spec, sessionCreateTimeoutMs);
-            session = fallback.session;
-            effectiveEngine = fallback.effectiveEngine;
-            onEngineResolved?.(effectiveEngine);
-            inputName = session.inputNames[0];
-            outputName = session.outputNames[0];
-            outMap = await runWithTimeout(
-              session.run({ [inputName]: inTensor }),
-              inferenceTimeoutMs,
-              `${spec.label} tile ${tileIdx}/${totalTiles}`
-            );
-          } else {
-            throw err;
+        ({ output: outMap, session, effectiveEngine } = await runWithWasmFallback(
+          { requestId, ortPath: msg.ortPath, asset: spec, session, effectiveEngine, failureLabel: "WebGPU execution failed", sessionCreateTimeoutMs, onEngineResolved },
+          activeSession => {
+            inputName = activeSession.inputNames[0];
+            outputName = activeSession.outputNames[0];
+            return runWithTimeout(activeSession.run({ [inputName]: inTensor }), inferenceTimeoutMs, `${spec.label} tile ${tileIdx}/${totalTiles}`);
           }
-        }
+        ));
         throwIfCancelled(requestId);
         outTensor = outMap[outputName];
         const expectedH = th * scale;
@@ -842,8 +965,14 @@ async function handleEnhance(msg: EnhanceRequest, onEngineResolved?: (engine: En
   );
 }
 
-async function handleFaceRestore(msg: FaceRestoreRequest) {
+async function handleFaceRestore(
+  msg: FaceRestoreRequest,
+  onEngineResolved?: (engine: Engine) => void,
+  onModelKeyChange?: (key: ModelKey) => void
+) {
   const { width: w, height: h, requestId, fidelityPct, blendPct } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
   const pixels = w * h;
   if (pixels > MAX_OUTPUT_PIXELS) {
     throw new Error(
@@ -851,16 +980,21 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
     );
   }
 
+  throwIfCancelled(requestId);
   const srcRgba = new Uint8ClampedArray(msg.imageRgba);
   const maskRgba = msg.maskRgba ? new Uint8ClampedArray(msg.maskRgba) : undefined;
 
   // Stage 1: Local ONNX face detection (YuNet)
+  onModelKeyChange?.("faceDetect");
   let { session: detectSession, effectiveEngine: detectEngine } = await getSession(
     requestId,
     msg.ortPath,
     msg.engine,
-    FACE_DETECT_MODEL
+    FACE_DETECT_MODEL,
+    sessionCreateTimeoutMs
   );
+  onEngineResolved?.(detectEngine);
+  throwIfCancelled(requestId);
 
   self.postMessage({
     type: "status",
@@ -874,14 +1008,22 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
   let faces: ReturnType<typeof decodeYuNetDetections> = [];
 
   try {
-    const runDetect = async (activeSession: ort.InferenceSession) => {
+    const runDetect = async (activeSession: ort.InferenceSession, eng: Engine) => {
+      throwIfCancelled(requestId);
       const inName = activeSession.inputNames[0];
-      return activeSession.run({ [inName]: detectInTensor });
+      return runWithTimeout(
+        activeSession.run({ [inName]: detectInTensor }),
+        inferenceTimeoutMs,
+        `Face detection inference (${eng.toUpperCase()})`
+      );
     };
 
     try {
-      detectOutputs = await runDetect(detectSession);
+      detectOutputs = await runDetect(detectSession, detectEngine);
     } catch (err) {
+      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
+        throw err;
+      }
       if (detectEngine === "webgpu") {
         const reason = err instanceof Error ? err.message : String(err);
         self.postMessage({
@@ -889,14 +1031,24 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
           requestId,
           message: `WebGPU face detection failed (${reason}); falling back to WASM…`
         });
-        const fallback = await getSession(requestId, msg.ortPath, "wasm", FACE_DETECT_MODEL);
+        const fallback = await getSession(
+          requestId,
+          msg.ortPath,
+          "wasm",
+          FACE_DETECT_MODEL,
+          sessionCreateTimeoutMs
+        );
         detectSession = fallback.session;
         detectEngine = fallback.effectiveEngine;
-        detectOutputs = await runDetect(detectSession);
+        onEngineResolved?.(detectEngine);
+        throwIfCancelled(requestId);
+        detectOutputs = await runDetect(detectSession, detectEngine);
       } else {
         throw err;
       }
     }
+
+    throwIfCancelled(requestId);
 
     const requiredHeads = [
       "cls_8", "cls_16", "cls_32",
@@ -924,6 +1076,7 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
     }
   }
 
+  throwIfCancelled(requestId);
   if (faces.length === 0) {
     const unchanged = new Uint8ClampedArray(srcRgba);
     self.postMessage(
@@ -934,17 +1087,22 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
   }
 
   // Stage 2: Local ONNX 512x512 face restoration (CodeFormer)
+  onModelKeyChange?.("faceRestore");
   let { session: restoreSession, effectiveEngine: restoreEngine } = await getSession(
     requestId,
     msg.ortPath,
     detectEngine,
-    FACE_RESTORE_MODEL
+    FACE_RESTORE_MODEL,
+    sessionCreateTimeoutMs
   );
+  onEngineResolved?.(restoreEngine);
+  throwIfCancelled(requestId);
 
   const outRgba = new Uint8ClampedArray(srcRgba);
   const clampedFidelity = Math.max(0, Math.min(1, fidelityPct / 100));
 
   for (let i = 0; i < faces.length; i++) {
+    throwIfCancelled(requestId);
     const face = faces[i];
     self.postMessage({
       type: "tileProgress",
@@ -962,6 +1120,7 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
     let restoreOutputs: Record<string, ort.Tensor> | undefined;
 
     try {
+      throwIfCancelled(requestId);
       const buildFeeds = (activeSession: ort.InferenceSession) => {
         const xName = activeSession.inputNames.includes("x") ? "x" : activeSession.inputNames[0];
         const feeds: Record<string, ort.Tensor> = { [xName]: xTensor };
@@ -974,9 +1133,21 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
         return feeds;
       };
 
+      const runRestore = async (activeSession: ort.InferenceSession, eng: Engine) => {
+        throwIfCancelled(requestId);
+        return runWithTimeout(
+          activeSession.run(buildFeeds(activeSession)),
+          inferenceTimeoutMs,
+          `Face restoration inference ${i + 1}/${faces.length} (${eng.toUpperCase()})`
+        );
+      };
+
       try {
-        restoreOutputs = await restoreSession.run(buildFeeds(restoreSession));
+        restoreOutputs = await runRestore(restoreSession, restoreEngine);
       } catch (err) {
+        if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
+          throw err;
+        }
         if (restoreEngine === "webgpu") {
           const reason = err instanceof Error ? err.message : String(err);
           self.postMessage({
@@ -984,14 +1155,24 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
             requestId,
             message: `WebGPU face restoration failed (${reason}); falling back to WASM…`
           });
-          const fallback = await getSession(requestId, msg.ortPath, "wasm", FACE_RESTORE_MODEL);
+          const fallback = await getSession(
+            requestId,
+            msg.ortPath,
+            "wasm",
+            FACE_RESTORE_MODEL,
+            sessionCreateTimeoutMs
+          );
           restoreSession = fallback.session;
           restoreEngine = fallback.effectiveEngine;
-          restoreOutputs = await restoreSession.run(buildFeeds(restoreSession));
+          onEngineResolved?.(restoreEngine);
+          throwIfCancelled(requestId);
+          restoreOutputs = await runRestore(restoreSession, restoreEngine);
         } else {
           throw err;
         }
       }
+
+      throwIfCancelled(requestId);
 
       const outName = restoreSession.outputNames.includes("y") ? "y" : restoreSession.outputNames[0];
       const yTensor = restoreOutputs[outName];
@@ -1029,6 +1210,7 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
     }
   }
 
+  throwIfCancelled(requestId);
   self.postMessage(
     { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h, facesDetected: faces.length },
     { transfer: [outRgba.buffer] }
@@ -1066,6 +1248,45 @@ async function handleSharpen(msg: SharpenRequest) {
     );
   } catch (err) {
     if (isCancelled(requestId) || (err instanceof Error && err.name === "AbortError")) {
+      throw new WorkerCancelledError(requestId);
+    }
+    throw err;
+  }
+}
+
+async function handleHeal(msg: HealRequest) {
+  const { requestId, width, height, blendMode, targetRgba, sourceRgba, maskAlpha, maxIterations } = msg;
+  throwIfCancelled(requestId);
+
+  try {
+    const outRgba = poissonHealRoi({
+      targetRgba: new Uint8ClampedArray(targetRgba),
+      sourceRgba: new Uint8ClampedArray(sourceRgba),
+      maskAlpha: new Uint8Array(maskAlpha),
+      width,
+      height,
+      blendMode,
+      maxIterations,
+      shouldCancel: () => isCancelled(requestId),
+      onProgress: (completed, total) => {
+        if (isCancelled(requestId)) return;
+        const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 100;
+        self.postMessage({
+          type: "tileProgress",
+          requestId,
+          current: completed,
+          total: Math.max(1, total),
+          message: `Blending healing brush… ${pct}%`
+        });
+      }
+    });
+    throwIfCancelled(requestId);
+    self.postMessage(
+      { type: "result", requestId, rgba: outRgba.buffer, width, height },
+      { transfer: [outRgba.buffer] }
+    );
+  } catch (err) {
+    if (isCancelled(requestId) || err instanceof HealCancelledError) {
       throw new WorkerCancelledError(requestId);
     }
     throw err;
@@ -1127,28 +1348,10 @@ async function handleCutout(msg: CutoutRequest, onEngineResolved?: (engine: Engi
       return outMap[outputName];
     };
 
-    try {
-      outTensor = await runInference(session, effectiveEngine);
-    } catch (err) {
-      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
-        throw err;
-      }
-      if (effectiveEngine === "webgpu") {
-        const reason = err instanceof Error ? err.message : String(err);
-        self.postMessage({
-          type: "status",
-          requestId,
-          message: `WebGPU execution failed (${reason}); falling back to WASM…`
-        });
-        const fallback = await getSession(requestId, msg.ortPath, "wasm", CUTOUT_MODEL, sessionCreateTimeoutMs);
-        session = fallback.session;
-        effectiveEngine = fallback.effectiveEngine;
-        onEngineResolved?.(effectiveEngine);
-        outTensor = await runInference(session, effectiveEngine);
-      } else {
-        throw err;
-      }
-    }
+    ({ output: outTensor, session, effectiveEngine } = await runWithWasmFallback(
+      { requestId, ortPath: msg.ortPath, asset: CUTOUT_MODEL, session, effectiveEngine, failureLabel: "WebGPU execution failed", sessionCreateTimeoutMs, onEngineResolved, skipOnCancelOrTimeout: true },
+      runInference
+    ));
 
     if (
       !outTensor ||
@@ -1184,6 +1387,332 @@ async function handleCutout(msg: CutoutRequest, onEngineResolved?: (engine: Engi
   }
 }
 
+async function handleSegmentEncode(
+  msg: SegmentEncodeRequest,
+  onEngineResolved?: (engine: Engine) => void
+) {
+  const { width: w, height: h, requestId, imageVersion } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
+
+  throwIfCancelled(requestId);
+  if (
+    cachedSegmentEmbedding &&
+    cachedSegmentEmbedding.imageVersion === imageVersion &&
+    cachedSegmentEmbedding.width === w &&
+    cachedSegmentEmbedding.height === h
+  ) {
+    self.postMessage({
+      type: "segmentEncoded",
+      requestId,
+      imageVersion,
+      width: w,
+      height: h,
+      engine: msg.engine,
+      cached: true
+    });
+    return;
+  }
+
+  let { session, effectiveEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    SAM_ENCODER_MODEL,
+    sessionCreateTimeoutMs
+  );
+  onEngineResolved?.(effectiveEngine);
+  throwIfCancelled(requestId);
+
+  if (session.inputNames.length < 1 || session.outputNames.length < 2) {
+    throw new Error(`Invalid ONNX model I/O contract for ${SAM_ENCODER_MODEL.label}`);
+  }
+
+  self.postMessage({
+    type: "status",
+    requestId,
+    message: `Preparing ${w.toLocaleString()} × ${h.toLocaleString()} image for object selection…`
+  });
+
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+  const { pixelValues, resizedW, resizedH } = preprocessRgbaForSam(srcRgba, w, h, SAM_IMAGE_SIZE);
+  const inTensor = new ort.Tensor("float32", pixelValues, [1, 3, SAM_IMAGE_SIZE, SAM_IMAGE_SIZE]);
+  let outMap: Record<string, ort.Tensor> | undefined;
+  let stored = false;
+
+  try {
+    const runEncode = async (activeSession: ort.InferenceSession, eng: Engine) => {
+      throwIfCancelled(requestId);
+      const inputName = activeSession.inputNames[0];
+      self.postMessage({
+        type: "status",
+        requestId,
+        message: `Encoding image embedding (${eng.toUpperCase()})…`
+      });
+      const result = await runWithTimeout(
+        activeSession.run({ [inputName]: inTensor }),
+        inferenceTimeoutMs,
+        `SlimSAM image encoding (${eng.toUpperCase()})`
+      );
+      return result;
+    };
+
+    try {
+      outMap = await runEncode(session, effectiveEngine);
+    } catch (err) {
+      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
+        throw err;
+      }
+      if (effectiveEngine === "webgpu") {
+        const reason = err instanceof Error ? err.message : String(err);
+        self.postMessage({
+          type: "status",
+          requestId,
+          message: `WebGPU execution failed (${reason}); falling back to WASM…`
+        });
+        const fallback = await getSession(
+          requestId,
+          msg.ortPath,
+          "wasm",
+          SAM_ENCODER_MODEL,
+          sessionCreateTimeoutMs
+        );
+        session = fallback.session;
+        effectiveEngine = fallback.effectiveEngine;
+        onEngineResolved?.(effectiveEngine);
+        outMap = await runEncode(session, effectiveEngine);
+      } else {
+        throw err;
+      }
+    }
+
+    throwIfCancelled(requestId);
+
+    const embName = session.outputNames.includes("image_embeddings")
+      ? "image_embeddings"
+      : session.outputNames[0];
+    const posName = session.outputNames.includes("image_positional_embeddings")
+      ? "image_positional_embeddings"
+      : session.outputNames[1];
+    const imageEmbeddings = outMap[embName];
+    const imagePositionalEmbeddings = outMap[posName];
+
+    if (!imageEmbeddings || !imagePositionalEmbeddings) {
+      throw new Error(`SlimSAM encoder returned incomplete embeddings (${Object.keys(outMap).join(", ")})`);
+    }
+
+    for (const [k, tensor] of Object.entries(outMap)) {
+      if (k !== embName && k !== posName) {
+        tensor?.dispose();
+      }
+    }
+
+    disposeSegmentEmbedding();
+    cachedSegmentEmbedding = {
+      imageVersion,
+      width: w,
+      height: h,
+      resizedW,
+      resizedH,
+      imageEmbeddings,
+      imagePositionalEmbeddings
+    };
+    stored = true;
+
+    self.postMessage({
+      type: "segmentEncoded",
+      requestId,
+      imageVersion,
+      width: w,
+      height: h,
+      engine: effectiveEngine,
+      cached: false
+    });
+  } finally {
+    inTensor.dispose();
+    if (!stored && outMap) {
+      for (const tensor of Object.values(outMap)) {
+        try {
+          tensor?.dispose();
+        } catch {
+          // Ignore disposal errors.
+        }
+      }
+    }
+  }
+}
+
+async function handleSegmentDecode(
+  msg: SegmentDecodeRequest,
+  onEngineResolved?: (engine: Engine) => void
+) {
+  const { requestId, imageVersion, points } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+
+  throwIfCancelled(requestId);
+  const cached = cachedSegmentEmbedding;
+  if (!cached || cached.imageVersion !== imageVersion) {
+    throw new Error("Cached SAM image embedding is missing or stale for this image.");
+  }
+
+  if (!points || points.length === 0) {
+    self.postMessage({
+      type: "segmentDecoded",
+      requestId,
+      imageVersion,
+      patch: null,
+      iouScore: 0,
+      engine: msg.engine
+    });
+    return;
+  }
+
+  let { session, effectiveEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    SAM_DECODER_MODEL,
+    sessionCreateTimeoutMs
+  );
+  onEngineResolved?.(effectiveEngine);
+  throwIfCancelled(requestId);
+
+  const { coords, labels } = scalePromptPointsForSam(
+    points,
+    cached.width,
+    cached.height,
+    cached.resizedW,
+    cached.resizedH
+  );
+  const n = points.length;
+  const pointsTensor = new ort.Tensor("float32", coords, [1, 1, n, 2]);
+  const labelsTensor = new ort.Tensor("int64", labels, [1, 1, n]);
+  let outMap: Record<string, ort.Tensor> | undefined;
+
+  try {
+    const runDecode = async (activeSession: ort.InferenceSession, eng: Engine) => {
+      throwIfCancelled(requestId);
+      const feeds: Record<string, ort.Tensor> = {
+        input_points: pointsTensor,
+        input_labels: labelsTensor,
+        image_embeddings: cached.imageEmbeddings,
+        image_positional_embeddings: cached.imagePositionalEmbeddings
+      };
+      const result = await runWithTimeout(
+        activeSession.run(feeds),
+        inferenceTimeoutMs,
+        `SlimSAM mask decode (${eng.toUpperCase()})`
+      );
+      throwIfCancelled(requestId);
+      return result;
+    };
+
+    try {
+      outMap = await runDecode(session, effectiveEngine);
+    } catch (err) {
+      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
+        throw err;
+      }
+      if (effectiveEngine === "webgpu") {
+        const reason = err instanceof Error ? err.message : String(err);
+        self.postMessage({
+          type: "status",
+          requestId,
+          message: `WebGPU execution failed (${reason}); falling back to WASM…`
+        });
+        const fallback = await getSession(
+          requestId,
+          msg.ortPath,
+          "wasm",
+          SAM_DECODER_MODEL,
+          sessionCreateTimeoutMs
+        );
+        session = fallback.session;
+        effectiveEngine = fallback.effectiveEngine;
+        onEngineResolved?.(effectiveEngine);
+        outMap = await runDecode(session, effectiveEngine);
+      } else {
+        throw err;
+      }
+    }
+
+    const iouName = session.outputNames.includes("iou_scores") ? "iou_scores" : session.outputNames[0];
+    const maskName = session.outputNames.includes("pred_masks") ? "pred_masks" : session.outputNames[1];
+    const iouTensor = outMap[iouName];
+    const maskTensor = outMap[maskName];
+
+    if (!iouTensor || !maskTensor || maskTensor.dims.length < 4) {
+      throw new Error(
+        `Unexpected SlimSAM decoder output shape: ${maskTensor?.type ?? "none"} [${maskTensor?.dims?.join(", ") ?? "none"}]`
+      );
+    }
+
+    const iouScores = iouTensor.data as Float32Array;
+    const bestIdx = selectBestMaskIndex(iouScores);
+    const iouScore = Number(iouScores[bestIdx] ?? 0);
+    const dims = maskTensor.dims;
+    const maskH = Number(dims[dims.length - 2]);
+    const maskW = Number(dims[dims.length - 1]);
+    const predMasks = maskTensor.data as Float32Array;
+
+    const patch = decodeSamLogitsToMaskPatch(
+      predMasks,
+      bestIdx,
+      maskW,
+      maskH,
+      cached.resizedW,
+      cached.resizedH,
+      cached.width,
+      cached.height,
+      0,
+      SAM_IMAGE_SIZE
+    );
+
+    throwIfCancelled(requestId);
+    if (patch) {
+      self.postMessage(
+        {
+          type: "segmentDecoded",
+          requestId,
+          imageVersion,
+          patch: { rect: patch.rect, data: patch.data.buffer },
+          iouScore,
+          engine: effectiveEngine
+        },
+        { transfer: [patch.data.buffer] }
+      );
+    } else {
+      self.postMessage({
+        type: "segmentDecoded",
+        requestId,
+        imageVersion,
+        patch: null,
+        iouScore,
+        engine: effectiveEngine
+      });
+    }
+  } finally {
+    pointsTensor.dispose();
+    labelsTensor.dispose();
+    if (outMap) {
+      for (const tensor of Object.values(outMap)) {
+        try {
+          tensor?.dispose();
+        } catch {
+          // Ignore disposal errors.
+        }
+      }
+    }
+  }
+}
+
 async function handleClearCache(msg: ClearCacheRequest) {
   if (msg.modelKey) {
     const entry = MODEL_CATALOG[msg.modelKey];
@@ -1191,7 +1720,11 @@ async function handleClearCache(msg: ClearCacheRequest) {
       await sessionCache.deleteByPredicate(key => key.endsWith(`:${entry.url}`));
       await deleteCachedModel(msg.modelKey);
     }
+    if (msg.modelKey === "samEncoder" || msg.modelKey === "samDecoder") {
+      disposeSegmentEmbedding();
+    }
   } else {
+    disposeSegmentEmbedding();
     await sessionCache.clear();
     await clearAllCachedModels();
   }
@@ -1199,6 +1732,28 @@ async function handleClearCache(msg: ClearCacheRequest) {
     type: "cacheCleared",
     requestId: msg.requestId,
     modelKey: msg.modelKey
+  });
+}
+
+async function handlePrefetchModel(msg: PrefetchModelRequest) {
+  const entry = MODEL_CATALOG[msg.modelKey];
+  if (!entry) {
+    throw new Error(`Unknown model key: ${String(msg.modelKey)}`);
+  }
+  throwIfCancelled(msg.requestId);
+  const bytes = await fetchModelWithProgress(msg.requestId, msg.ortPath, {
+    localFile: entry.localFile,
+    url: entry.url,
+    sha256: entry.sha256,
+    maxBytes: entry.maxBytes,
+    label: entry.label
+  });
+  throwIfCancelled(msg.requestId);
+  self.postMessage({
+    type: "modelPrefetched",
+    requestId: msg.requestId,
+    modelKey: msg.modelKey,
+    sizeBytes: bytes.byteLength
   });
 }
 
@@ -1214,8 +1769,16 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     return;
   }
 
+  if (msg.type === "clearSegmentEmbedding") {
+    disposeSegmentEmbedding();
+    if (msg.requestId > 0) {
+      self.postMessage({ type: "segmentEmbeddingCleared", requestId: msg.requestId });
+    }
+    return;
+  }
+
   let operation: InferenceOperation | undefined;
-  let modelKey: string | undefined;
+  let modelKey: ModelKey | undefined;
   let activeEngine: Engine = "wasm";
 
   if (msg.type === "run") {
@@ -1228,19 +1791,35 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     activeEngine = msg.engine;
   } else if (msg.type === "faceRestore") {
     operation = "enhance";
-    modelKey = "faceRestore";
+    modelKey = "faceDetect";
     activeEngine = msg.engine;
   } else if (msg.type === "sharpen") {
     operation = "enhance";
+    activeEngine = "wasm";
+  } else if (msg.type === "heal") {
+    operation = "restore";
     activeEngine = "wasm";
   } else if (msg.type === "cutout") {
     operation = "cutout";
     modelKey = "cutout";
     activeEngine = msg.engine;
+  } else if (msg.type === "prefetchModel") {
+    modelKey = msg.modelKey;
+  } else if (msg.type === "segmentEncode") {
+    operation = "segment";
+    modelKey = "samEncoder";
+    activeEngine = msg.engine;
+  } else if (msg.type === "segmentDecode") {
+    operation = "segment";
+    modelKey = "samDecoder";
+    activeEngine = msg.engine;
   }
 
   const onEngineResolved = (resolved: Engine) => {
     activeEngine = resolved;
+  };
+  const onModelKeyChange = (nextKey: ModelKey) => {
+    modelKey = nextKey;
   };
 
   inFlightRequestIds.add(msg.requestId);
@@ -1250,13 +1829,21 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     } else if (msg.type === "enhance") {
       await handleEnhance(msg, onEngineResolved);
     } else if (msg.type === "faceRestore") {
-      await handleFaceRestore(msg);
+      await handleFaceRestore(msg, onEngineResolved, onModelKeyChange);
     } else if (msg.type === "sharpen") {
       await handleSharpen(msg);
+    } else if (msg.type === "heal") {
+      await handleHeal(msg);
     } else if (msg.type === "cutout") {
       await handleCutout(msg, onEngineResolved);
+    } else if (msg.type === "segmentEncode") {
+      await handleSegmentEncode(msg, onEngineResolved);
+    } else if (msg.type === "segmentDecode") {
+      await handleSegmentDecode(msg, onEngineResolved);
     } else if (msg.type === "clearCache") {
       await handleClearCache(msg);
+    } else if (msg.type === "prefetchModel") {
+      await handlePrefetchModel(msg);
     }
   } catch (err) {
     if (err instanceof WorkerCancelledError || isCancelled(msg.requestId)) {

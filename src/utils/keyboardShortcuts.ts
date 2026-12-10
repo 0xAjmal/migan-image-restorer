@@ -1,6 +1,6 @@
 import type { WorkspaceTab } from "../types/document";
 
-export type EditorTool = "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange";
+export type EditorTool = "object" | "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange" | "hand" | "clone" | "heal";
 export type ZoomShortcutAction = "in" | "out" | "fit" | "actual";
 
 export interface KeyEventLike {
@@ -12,24 +12,33 @@ export interface KeyEventLike {
 
 export const BRUSH_MIN_SIZE = 4;
 export const BRUSH_MAX_SIZE = 160;
+export const CUTOUT_BRUSH_MAX_SIZE = 128;
 export const BRUSH_SIZE_STEP = 4;
 
 export const TOOL_SHORTCUT_KEYS: Record<EditorTool, string> = {
+  object: "O",
   wand: "W",
   brush: "B",
   eraser: "E",
   box: "M",
   lasso: "L",
-  colorRange: "C"
+  colorRange: "C",
+  hand: "H",
+  clone: "S",
+  heal: "J"
 };
 
 const KEY_TO_TOOL: Record<string, EditorTool> = {
+  o: "object",
   w: "wand",
   b: "brush",
   e: "eraser",
   m: "box",
   l: "lasso",
-  c: "colorRange"
+  c: "colorRange",
+  h: "hand",
+  s: "clone",
+  j: "heal"
 };
 
 const EDITABLE_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
@@ -48,7 +57,14 @@ export const INTERACTIVE_SPACE_SELECTOR = [
 ].join(", ");
 
 export type UndoRedoDirection = "undo" | "redo";
-export type UndoRedoAction = "undo-mask" | "redo-mask" | "undo-edit" | "redo-edit" | "none";
+export type UndoRedoAction =
+  | "undo-mask"
+  | "redo-mask"
+  | "undo-cutout"
+  | "redo-cutout"
+  | "undo-edit"
+  | "redo-edit"
+  | "none";
 
 export interface UndoRedoRoutingContext {
   workspace: WorkspaceTab;
@@ -57,8 +73,12 @@ export interface UndoRedoRoutingContext {
   showResult: boolean;
   commandIdx: number;
   commandCount: number;
+  cutoutActive?: boolean;
+  cutoutCommandIdx?: number;
+  cutoutCommandCount?: number;
   docStateIdx: number;
   docStateCount: number;
+  altKey?: boolean;
 }
 
 export function isEditableTarget(el: Element | null | undefined): boolean {
@@ -92,9 +112,11 @@ export function resolveBrushShortcut(e: KeyEventLike): -1 | 1 | null {
 export function adjustBrushSize(
   currentSize: number,
   direction: -1 | 1,
-  step: number = BRUSH_SIZE_STEP
+  step: number = BRUSH_SIZE_STEP,
+  minSize: number = BRUSH_MIN_SIZE,
+  maxSize: number = BRUSH_MAX_SIZE
 ): number {
-  return Math.min(BRUSH_MAX_SIZE, Math.max(BRUSH_MIN_SIZE, currentSize + direction * step));
+  return Math.min(maxSize, Math.max(minSize, currentSize + direction * step));
 }
 
 export function resolveZoomShortcut(e: KeyEventLike): ZoomShortcutAction | null {
@@ -113,30 +135,49 @@ export function resolveUndoRedoAction(
   if (ctx.workspace === "batch" || ctx.busy || ctx.showExport || ctx.showResult) {
     return "none";
   }
-  if (direction === "undo") {
-    if (ctx.workspace === "restore" && ctx.commandIdx > 0) {
-      return "undo-mask";
+  if (ctx.workspace === "cutout" && ctx.cutoutActive) {
+    const cutoutIdx = ctx.cutoutCommandIdx ?? 0;
+    const cutoutCount = ctx.cutoutCommandCount ?? 0;
+    if (direction === "undo") {
+      return cutoutIdx > 0 ? "undo-cutout" : "none";
     }
-    if (ctx.docStateIdx > 0) {
-      return "undo-edit";
+    return cutoutIdx < cutoutCount ? "redo-cutout" : "none";
+  }
+  if (ctx.workspace === "restore") {
+    if (ctx.altKey) {
+      if (direction === "undo") {
+        return ctx.docStateIdx > 0 ? "undo-edit" : "none";
+      }
+      return ctx.docStateIdx >= 0 && ctx.docStateIdx < ctx.docStateCount - 1 ? "redo-edit" : "none";
     }
+    if (direction === "undo") {
+      return ctx.commandIdx > 0 ? "undo-mask" : "none";
+    }
+    return ctx.commandIdx < ctx.commandCount ? "redo-mask" : "none";
+  }
+  if (ctx.altKey) {
     return "none";
   }
-  if (ctx.workspace === "restore" && ctx.commandIdx < ctx.commandCount) {
-    return "redo-mask";
+  if (direction === "undo") {
+    return ctx.docStateIdx > 0 ? "undo-edit" : "none";
   }
-  if (ctx.docStateIdx >= 0 && ctx.docStateIdx < ctx.docStateCount - 1) {
-    return "redo-edit";
-  }
-  return "none";
+  return ctx.docStateIdx >= 0 && ctx.docStateIdx < ctx.docStateCount - 1 ? "redo-edit" : "none";
 }
 
 export function formatEditHistoryTooltip(
   direction: UndoRedoDirection,
-  targetLabel?: string | null
+  targetLabel?: string | null,
+  workspace?: WorkspaceTab
 ): string {
   const action = direction === "undo" ? "Undo edit" : "Redo edit";
-  const shortcut = direction === "undo" ? "Ctrl+Z" : "Ctrl+Y";
+  const shortcut =
+    workspace === "restore"
+      ? direction === "undo"
+        ? "Ctrl+Alt+Z"
+        : "Ctrl+Alt+Y"
+      : direction === "undo"
+      ? "Ctrl+Z"
+      : "Ctrl+Y";
   const trimmed = targetLabel?.trim();
   return trimmed ? `${action}: ${trimmed} (${shortcut})` : `${action} (${shortcut})`;
 }

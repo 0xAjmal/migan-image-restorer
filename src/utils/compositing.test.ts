@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { applySharpenAndGrain, applySharpenAndGrainChunked, compositeMaskedRegion } from "./compositing";
+import {
+  applyCloneDab,
+  applyCloneStrokeSegment,
+  applySharpenAndGrain,
+  applySharpenAndGrainChunked,
+  compositeMaskedRegion
+} from "./compositing";
 
 describe("compositeMaskedRegion", () => {
   it("preserves untouched alpha and makes repaired transparent pixels opaque", () => {
@@ -334,5 +340,85 @@ describe("applySharpenAndGrainChunked", () => {
       })
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(chunksProcessed).toBe(2);
+  });
+});
+
+describe("applyCloneDab", () => {
+  it("copies source pixels to destination with hardness and opacity while preserving alpha", () => {
+    const w = 16;
+    const h = 16;
+    const src = new Uint8ClampedArray(w * h * 4);
+    const dst = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      src[i * 4] = 200;
+      src[i * 4 + 1] = 100;
+      src[i * 4 + 2] = 50;
+      src[i * 4 + 3] = 255;
+
+      dst[i * 4] = 20;
+      dst[i * 4 + 1] = 40;
+      dst[i * 4 + 2] = 60;
+      dst[i * 4 + 3] = 255;
+    }
+
+    // Hard 100% opacity dab at (10, 10) sampling from (4, 4)
+    const dirty = applyCloneDab(src, dst, {
+      width: w,
+      height: h,
+      dstX: 10,
+      dstY: 10,
+      srcX: 4,
+      srcY: 4,
+      radius: 3,
+      hardness: 100,
+      opacity: 100
+    });
+    expect(dirty).not.toBeNull();
+    const center = (10 * w + 10) * 4;
+    expect(dst[center]).toBe(200);
+    expect(dst[center + 1]).toBe(100);
+    expect(dst[center + 2]).toBe(50);
+    expect(dst[center + 3]).toBe(255);
+    // Unrelated corner pixel remains untouched
+    expect(dst[0]).toBe(20);
+  });
+
+  it("preserves transparent target pixels and caps opacity across overlapping dabs when baseRgba is provided", () => {
+    const w = 16;
+    const h = 16;
+    const base = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      base[i * 4] = i % w < 8 ? 200 : 0;
+      base[i * 4 + 1] = 0;
+      base[i * 4 + 2] = 0;
+      base[i * 4 + 3] = 255;
+    }
+    // Make (12, 8) transparent
+    const transOff = (8 * w + 12) * 4;
+    base[transOff + 3] = 0;
+
+    const working = new Uint8ClampedArray(base);
+    const maskAlpha = new Uint8Array(w * h);
+
+    // Paint overlapping segment at 50% opacity from left half (200,0,0) onto right half (0,0,0)
+    const dirty = applyCloneStrokeSegment(base, working, w, h, 10, 8, 12, 8, -8, 0, 6, 100, 50, maskAlpha, base);
+    expect(dirty).not.toBeNull();
+    // Overlapping interior pixel (11, 8) should stay capped at ~50% (100), not compound toward 200
+    const midOff = (8 * w + 11) * 4;
+    expect(working[midOff]).toBeGreaterThanOrEqual(98);
+    expect(working[midOff]).toBeLessThanOrEqual(102);
+    // Transparent pixel (12, 8) must remain transparent and untouched
+    expect(working[transOff + 3]).toBe(0);
+    expect(working[transOff]).toBe(0);
+  });
+
+  it("returns null for zero opacity or out-of-bounds source", () => {
+    const buf = new Uint8ClampedArray(4 * 4 * 4).fill(255);
+    expect(
+      applyCloneDab(buf, buf, { width: 4, height: 4, dstX: 2, dstY: 2, srcX: 2, srcY: 2, radius: 2, hardness: 100, opacity: 0 })
+    ).toBeNull();
+    expect(
+      applyCloneDab(buf, buf, { width: 4, height: 4, dstX: 2, dstY: 2, srcX: 50, srcY: 50, radius: 2, hardness: 100, opacity: 100 })
+    ).toBeNull();
   });
 });

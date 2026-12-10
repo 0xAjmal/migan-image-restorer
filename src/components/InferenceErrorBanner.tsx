@@ -22,6 +22,7 @@ function getModelDisplayName(error: InferenceErrorState): string {
 function getOperationLabel(operation: InferenceErrorState["operation"]): string {
   if (operation === "enhance") return "Enhance";
   if (operation === "cutout") return "Cutout";
+  if (operation === "segment") return "Object selection";
   return "Restore";
 }
 
@@ -32,27 +33,31 @@ function getErrorCopy(error: InferenceErrorState): { title: string; detail: stri
     error.operation === "restore" && error.procRes
       ? ` on the ${error.procRes}px region`
       : "";
+  const batchSuffix = error.batchItemName ? ` on ${error.batchItemName}` : "";
+  const preservedCopy = error.batchItemName
+    ? "Completed outputs are preserved."
+    : "Your image and mask are preserved.";
 
   switch (error.code) {
     case "webgpu_oom":
       return {
         title: "WebGPU inference failed — out of memory",
-        detail: `${modelLabel} ran out of GPU memory${roiSuffix}. Your image and mask are preserved.`
+        detail: `${modelLabel} ran out of GPU memory${batchSuffix || roiSuffix}. ${preservedCopy}`
       };
     case "download_timeout":
       return {
         title: "Model download timed out",
-        detail: `${modelLabel} took too long to download. Retry or clear the cached entry and try again.`
+        detail: `${modelLabel} took too long to download${batchSuffix}. Retry or clear the cached entry and try again.`
       };
     case "network_error":
       return {
         title: "Model download failed",
-        detail: `Could not download ${modelLabel} (${error.rawMessage}). Check your connection and retry or clear the cache.`
+        detail: `Could not download ${modelLabel}${batchSuffix} (${error.rawMessage}). Check your connection and retry or clear the cache.`
       };
     case "integrity_mismatch":
       return {
         title: "Model cache verification failed",
-        detail: `${modelLabel} failed SHA-256 verification. Clear the cached file and retry the download.`
+        detail: `${modelLabel} failed SHA-256 verification${batchSuffix}. Clear the cached file and retry the download.`
       };
     case "memory_guard":
       return {
@@ -63,7 +68,7 @@ function getErrorCopy(error: InferenceErrorState): { title: string; detail: stri
     default:
       return {
         title: `${opLabel} inference failed`,
-        detail: `${error.rawMessage}. Your image and mask are preserved.`
+        detail: `${error.rawMessage}${batchSuffix}. ${preservedCopy}`
       };
   }
 }

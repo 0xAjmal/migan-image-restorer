@@ -1,7 +1,7 @@
 import type { MorphOp } from "../types/document";
 import type { Rect } from "../utils/maskRoi";
 import {
-  applyMorphToMaskRgba,
+  applyMorphToRoiRgba,
   computeColorRangeMask,
   computeFloodFillMask
 } from "../utils/maskSelection";
@@ -36,12 +36,10 @@ export type MaskWorkerRequest =
   | {
       type: "morph";
       requestId: number;
-      maskRgba: ArrayBuffer;
-      width: number;
-      height: number;
+      roiRgba: ArrayBuffer;
+      dirtyRect: Rect;
       op: MorphOp;
       radius: number;
-      bounds?: Rect | null;
     };
 
 export type MaskWorkerResponse =
@@ -55,7 +53,8 @@ export type MaskWorkerResponse =
       type: "morphResult";
       requestId: number;
       rgba: ArrayBuffer;
-      dirtyRect: Rect | null;
+      dirtyRect: Rect;
+      nextBounds: Rect | null;
     }
   | {
       type: "error";
@@ -134,17 +133,30 @@ export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
           postMessage({ type: "patchResult", requestId: msg.requestId, rect: null, data: null });
         }
       } else if (msg.type === "morph") {
-        const maskRgba = new Uint8ClampedArray(msg.maskRgba);
-        const { rgba, dirtyRect } = applyMorphToMaskRgba(
-          maskRgba,
-          msg.width,
-          msg.height,
+        const roiRgba = new Uint8ClampedArray(msg.roiRgba);
+        const { rgba, localBounds } = applyMorphToRoiRgba(
+          roiRgba,
+          msg.dirtyRect.w,
+          msg.dirtyRect.h,
           msg.op,
-          msg.radius,
-          msg.bounds
+          msg.radius
         );
+        const nextBounds = localBounds
+          ? {
+              x: msg.dirtyRect.x + localBounds.x,
+              y: msg.dirtyRect.y + localBounds.y,
+              w: localBounds.w,
+              h: localBounds.h
+            }
+          : null;
         postMessage(
-          { type: "morphResult", requestId: msg.requestId, rgba: rgba.buffer, dirtyRect },
+          {
+            type: "morphResult",
+            requestId: msg.requestId,
+            rgba: rgba.buffer,
+            dirtyRect: msg.dirtyRect,
+            nextBounds
+          },
           [rgba.buffer]
         );
       }

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
+import { DraftSwitchModal } from "./components/DraftSwitchModal";
+import { CurvesEditor } from "./components/CurvesEditor";
 import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
 import { ExportModal } from "./components/ExportModal";
 import { HistogramView } from "./components/HistogramView";
+import { HslPanel } from "./components/HslPanel";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
-import { ModelCachePopover } from "./components/ModelCachePopover";
+import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
 import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
@@ -35,14 +38,17 @@ import {
 import {
   BatchCancelledError,
   BatchQueueRunner,
+  computeBatchEtaMs,
+  computeBatchProgressPct,
   computeRecipeHash,
-  DEFAULT_BATCH_RECIPE,
   decodeFileToCanvas,
+  formatBatchEta,
   inspectFileForQueue,
   isBatchItemOutdated,
   type BatchItemUpdate,
   type BatchQueueItem,
-  type BatchRecipe
+  type BatchRecipe,
+  type BatchRunSummary
 } from "./utils/batchRunner";
 import {
   computeBrushCursorDiameter,
@@ -55,7 +61,13 @@ import {
   readImageFromClipboard,
   writeCanvasToClipboard
 } from "./utils/clipboard";
-import { compositeMaskedRegion } from "./utils/compositing";
+import { applyCloneDab, applyCloneStrokeSegment, compositeMaskedRegion } from "./utils/compositing";
+import {
+  computeHealRoi,
+  extractHealRoiBuffers,
+  HEAL_BOUNDARY_RING_PX,
+  type HealBlendMode
+} from "./utils/healing";
 import {
   CROP_PRESETS,
   MIN_CROP_SIZE,
@@ -75,7 +87,6 @@ import {
   type CropHandle
 } from "./utils/cropGeometry";
 import {
-  applyAlphaMatteToRgba,
   blurRgba,
   compositeCutoutRgba,
   createCutoutPreviewContext,
@@ -88,13 +99,36 @@ import {
   type MaskHandoffSelection
 } from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
+import {
+  getWorkspaceReadyMessage,
+  getWorkspaceTabLabel,
+  inspectWorkspaceDraft,
+  type ActiveWorkspaceDraft
+} from "./utils/workspaceDrafts";
+import {
+  computeHasUnsavedChanges,
+  findPreCropStateIndex,
+  formatClearProjectsLabel,
+  formatDraftList,
+  getActiveDraftKinds,
+  hasCommittableDrafts
+} from "./utils/workspaceGuards";
 import { computeAspectLockedDimensions, parseDimensionDraft } from "./utils/exportValidation";
+import {
+  isSupportedImageFile,
+  resolveImageFormatLabel,
+  resolveImageMimeType,
+  routeDroppedFiles
+} from "./utils/fileImport";
+import { getPrimaryModifierLabel } from "./utils/platform";
 import {
   applyCanvasAdjustments,
   applyFrameToCanvas,
+  computeAutoTone,
   computeHistogram,
   computePreviewProxyDimensions,
   computeWhiteBalanceFromSample,
+  countModifiedAdjustments,
   createPreviewAdjustmentContext,
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
@@ -106,6 +140,7 @@ import {
   rgbToHex,
   rotateCanvas,
   type AdjustmentValues,
+  type ChannelKey,
   type ExpandBgMode,
   type HistogramData,
   type PreviewAdjustmentContext,
@@ -118,11 +153,15 @@ import {
   getAllPresets,
   loadCustomPresets,
   renameCustomPreset,
+  sanitizeAdjustments,
   saveCustomPresets,
   type ColorPreset
 } from "./utils/colorPresets";
 import {
   adjustBrushSize,
+  BRUSH_MIN_SIZE,
+  BRUSH_SIZE_STEP,
+  CUTOUT_BRUSH_MAX_SIZE,
   formatEditHistoryTooltip,
   isEditableTarget,
   isInteractiveSpaceTarget,
@@ -141,17 +180,29 @@ import {
   MODEL_CATALOG,
   type ModelKey
 } from "./utils/modelCache";
+import type { SegmentPromptPoint } from "./utils/segmentMask";
 import {
   applyMaskPatchToCanvas,
   applyMorphToCanvas,
   computeColorRangeMask,
   computeFloodFillMask,
+  computeMorphDirtyRect,
   mergeBounds,
   type MaskPatch
 } from "./utils/maskSelection";
 import {
+  clampRect,
+  drawCommand,
+  drawDab,
+  drawStrokePath,
+  replayMaskCommands,
+  scanMaskBoundsFromCanvas,
+  stepMaskCommand
+} from "./utils/maskReplay";
+import {
   blobToCanvas,
   canvasToBlob,
+  clearAllSessions,
   createThumbnailBlob,
   DEFAULT_STORAGE_BUDGET_BYTES,
   deleteSessionById,
@@ -176,6 +227,10 @@ import {
   shouldStartStagePan,
   shouldUpdateCompareSplit
 } from "./utils/viewport";
+import {
+  resolveInferenceError,
+  type ResolveInferenceErrorOptions
+} from "./utils/inferenceError";
 import { isAbortError, WorkerRequestController } from "./worker/requestController";
 import {
   computePinchTransform,
@@ -188,7 +243,19 @@ type EnhanceMode = "sharpen" | "sharpen_grain" | "denoise" | "face_restore" | "s
 type CutoutBrushMode = "keep" | "remove";
 type CutoutMaskTarget = "edit" | "restore" | "enhance";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
-type Tool = EditorTool | "hand";
+type Tool = EditorTool;
+type RetouchTool = "clone" | "heal";
+interface RetouchToolSettings {
+  brush: number;
+  hardness: number;
+  opacity: number;
+  aligned: boolean;
+  blendMode: HealBlendMode;
+}
+const DEFAULT_RETOUCH_SETTINGS: Record<RetouchTool, RetouchToolSettings> = {
+  clone: { brush: 24, hardness: 75, opacity: 100, aligned: true, blendMode: "normal" },
+  heal: { brush: 24, hardness: 65, opacity: 100, aligned: true, blendMode: "normal" }
+};
 type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "frame";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
@@ -215,6 +282,7 @@ function formatSignedValue(v: number): string {
 }
 
 const MAX_COMMANDS = 100;
+const MAX_CUTOUT_COMMANDS = 40;
 const SELECTION_WORKER_PIXELS = 250_000;
 const LARGE_IMAGE_PIXELS = 4_000_000;
 const BASE_FONTS = [
@@ -247,118 +315,92 @@ function canvasToObjectUrl(canvas: HTMLCanvasElement): Promise<string> {
   });
 }
 
-function clampRect(r: Rect, maxW: number, maxH: number): Rect | null {
-  const x = Math.max(0, Math.floor(r.x));
-  const y = Math.max(0, Math.floor(r.y));
-  const x2 = Math.min(maxW, Math.ceil(r.x + r.w));
-  const y2 = Math.min(maxH, Math.ceil(r.y + r.h));
-  if (x2 <= x || y2 <= y) return null;
-  return { x, y, w: x2 - x, h: y2 - y };
-}
-
-function drawDab(
+function drawRetouchOverlay(
   ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  radius: number,
-  eraser: boolean,
-  hardnessPct: number,
-  opacityPct: number
+  w: number,
+  h: number,
+  sourcePt: Point,
+  targetPt: Point | null,
+  brushDiameter: number
 ) {
-  const val = eraser ? 255 : 0;
-  const alpha = opacityPct / 100;
-  if (hardnessPct >= 98) {
-    ctx.fillStyle = `rgba(${val},${val},${val},${alpha})`;
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
-    ctx.fill();
-    return;
-  }
-  const innerR = radius * (hardnessPct / 100);
-  const grad = ctx.createRadialGradient(x, y, innerR, x, y, radius);
-  grad.addColorStop(0, `rgba(${val},${val},${val},${alpha})`);
-  grad.addColorStop(1, `rgba(${val},${val},${val},0)`);
-  ctx.fillStyle = grad;
-  ctx.beginPath();
-  ctx.arc(x, y, radius, 0, Math.PI * 2);
-  ctx.fill();
-}
+  ctx.save();
+  const scale = Math.max(1, Math.min(w, h) / 700);
+  const crossRadius = Math.max(7, Math.min(18, 9 * scale));
+  const arm = crossRadius + Math.max(4, 5 * scale);
+  const lineW = Math.max(1.25, 1.5 * scale);
 
-function drawStrokePath(
-  ctx: CanvasRenderingContext2D,
-  points: Point[],
-  brush: number,
-  eraser: boolean,
-  hardness: number,
-  opacity: number
-) {
-  if (points.length === 0) return;
-  const radius = brush / 2;
-  if (hardness >= 98 && opacity >= 99) {
-    const color = eraser ? "white" : "black";
-    if (points.length === 1) {
-      ctx.fillStyle = color;
+  if (targetPt) {
+    const dist = Math.hypot(targetPt.x - sourcePt.x, targetPt.y - sourcePt.y);
+    if (dist > crossRadius + 4) {
       ctx.beginPath();
-      ctx.arc(points[0].x, points[0].y, radius, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      ctx.strokeStyle = color;
-      ctx.lineWidth = brush;
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
-      ctx.beginPath();
-      ctx.moveTo(points[0].x, points[0].y);
-      for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+      ctx.setLineDash([Math.max(4, 5 * scale), Math.max(3, 4 * scale)]);
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+      ctx.lineWidth = lineW + 1;
+      ctx.moveTo(sourcePt.x, sourcePt.y);
+      ctx.lineTo(targetPt.x, targetPt.y);
       ctx.stroke();
+
+      ctx.beginPath();
+      ctx.strokeStyle = "rgba(94, 234, 212, 0.85)";
+      ctx.lineWidth = lineW;
+      ctx.moveTo(sourcePt.x, sourcePt.y);
+      ctx.lineTo(targetPt.x, targetPt.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
-    return;
   }
 
-  const step = Math.max(1, radius * 0.35);
-  drawDab(ctx, points[0].x, points[0].y, radius, eraser, hardness, opacity);
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1];
-    const b = points[i];
-    const dist = Math.hypot(b.x - a.x, b.y - a.y);
-    const steps = Math.max(1, Math.ceil(dist / step));
-    for (let s = 1; s <= steps; s++) {
-      const t = s / steps;
-      drawDab(ctx, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, radius, eraser, hardness, opacity);
-    }
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
+  ctx.lineWidth = lineW + 1.5;
+  ctx.beginPath();
+  ctx.arc(sourcePt.x, sourcePt.y, crossRadius, 0, Math.PI * 2);
+  ctx.moveTo(sourcePt.x - arm, sourcePt.y);
+  ctx.lineTo(sourcePt.x + arm, sourcePt.y);
+  ctx.moveTo(sourcePt.x, sourcePt.y - arm);
+  ctx.lineTo(sourcePt.x, sourcePt.y + arm);
+  ctx.stroke();
+
+  ctx.strokeStyle = "#5eead4";
+  ctx.lineWidth = lineW;
+  ctx.beginPath();
+  ctx.arc(sourcePt.x, sourcePt.y, crossRadius, 0, Math.PI * 2);
+  ctx.moveTo(sourcePt.x - arm, sourcePt.y);
+  ctx.lineTo(sourcePt.x + arm, sourcePt.y);
+  ctx.moveTo(sourcePt.x, sourcePt.y - arm);
+  ctx.lineTo(sourcePt.x, sourcePt.y + arm);
+  ctx.stroke();
+
+  if (targetPt && brushDiameter > 0) {
+    const r = Math.max(2, brushDiameter / 2);
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+    ctx.lineWidth = lineW + 1;
+    ctx.beginPath();
+    ctx.arc(targetPt.x, targetPt.y, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+    ctx.lineWidth = lineW;
+    ctx.beginPath();
+    ctx.arc(targetPt.x, targetPt.y, r, 0, Math.PI * 2);
+    ctx.stroke();
   }
+  ctx.restore();
 }
 
-function drawCommand(ctx: CanvasRenderingContext2D, cmd: MaskCommand, w: number, h: number) {
+type CutoutTouchupCommand =
+  | { kind: "stroke"; mode: CutoutBrushMode; size: number; points: Point[] }
+  | { kind: "clear" };
+
+function drawCutoutCommand(
+  ctx: CanvasRenderingContext2D,
+  cmd: CutoutTouchupCommand,
+  w: number,
+  h: number
+) {
   if (cmd.kind === "clear") {
-    ctx.fillStyle = "white";
-    ctx.fillRect(0, 0, w, h);
-  } else if (cmd.kind === "selectAll") {
-    ctx.fillStyle = "black";
-    ctx.fillRect(0, 0, w, h);
-  } else if (cmd.kind === "invert") {
-    const img = ctx.getImageData(0, 0, w, h);
-    for (let i = 0; i < img.data.length; i += 4) {
-      const v = 255 - img.data[i];
-      img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
-      img.data[i + 3] = 255;
-    }
-    ctx.putImageData(img, 0, 0);
-  } else if (cmd.kind === "box") {
-    ctx.fillStyle = "black";
-    ctx.fillRect(cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h);
-  } else if (cmd.kind === "lasso" && cmd.points.length >= 3) {
-    ctx.fillStyle = "black";
-    ctx.beginPath();
-    ctx.moveTo(cmd.points[0].x, cmd.points[0].y);
-    for (let i = 1; i < cmd.points.length; i++) ctx.lineTo(cmd.points[i].x, cmd.points[i].y);
-    ctx.closePath();
-    ctx.fill();
+    ctx.clearRect(0, 0, w, h);
   } else if (cmd.kind === "stroke") {
-    drawStrokePath(ctx, cmd.points, cmd.brush, cmd.eraser, cmd.hardness, cmd.opacity);
-  } else if (cmd.kind === "patch") {
-    applyMaskPatchToCanvas(ctx, w, h, { rect: cmd.rect, data: cmd.data }, cmd.mode);
-  } else if (cmd.kind === "morph") {
-    applyMorphToCanvas(ctx, w, h, cmd.op, cmd.radius);
+    drawStrokePath(ctx, cmd.points, cmd.size, cmd.mode === "keep", 75, 100);
   }
 }
 
@@ -401,9 +443,23 @@ export default function App() {
   const previewUrlsRef = useRef<{ before: string; after: string }>({ before: "", after: "" });
 
   const docRef = useRef<ImageDocument | null>(null);
-  const docStatesRef = useRef<{ canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation; blob?: Blob; thumbBlob?: Blob }[]>([]);
+  const docStatesRef = useRef<
+    {
+      canvas: HTMLCanvasElement;
+      crop?: Rect;
+      op?: EditOperation;
+      blob?: Blob;
+      thumbBlob?: Blob;
+      maskHistory?: {
+        commands: MaskCommand[];
+        commandIdx: number;
+        checkpointMask: HTMLCanvasElement | null;
+      };
+    }[]
+  >([]);
   const docStateIdxRef = useRef<number>(-1);
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
+  const checkpointBoundsRef = useRef<Rect | null | undefined>(null);
   const preSeedMaskRef = useRef<HTMLCanvasElement | null>(null);
   const lastSeedRef = useRef<{
     x: number;
@@ -430,10 +486,34 @@ export default function App() {
   const cutoutBlurCacheRef = useRef<{ source: Uint8ClampedArray; radius: number; rgba: Uint8ClampedArray } | null>(null);
   const cutoutLastPtRef = useRef<Point | null>(null);
   const cutoutRafRef = useRef<number | null>(null);
+  const cutoutCommandsRef = useRef<CutoutTouchupCommand[]>([]);
+  const cutoutCommandIdxRef = useRef<number>(0);
+  const cutoutCheckpointCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cutoutCheckpointHasTouchupRef = useRef<boolean>(false);
+  const cutoutActiveStrokeRef = useRef<Point[]>([]);
 
   const commandsRef = useRef<MaskCommand[]>([]);
   const commandIdxRef = useRef<number>(0);
   const activeStrokeRef = useRef<Point[]>([]);
+  const retouchSourceRef = useRef<Point | null>(null);
+  const retouchAlignedOffsetRef = useRef<Point | null>(null);
+  const retouchHoverPtRef = useRef<Point | null>(null);
+  const retouchActiveRef = useRef<{
+    tool: RetouchTool;
+    width: number;
+    height: number;
+    offsetX: number;
+    offsetY: number;
+    preStrokeRgba: Uint8ClampedArray;
+    workingRgba: Uint8ClampedArray;
+    maskAlpha: Uint8Array;
+    strokeBounds: Rect | null;
+    lastPt: Point;
+    docId: number;
+  } | null>(null);
+  const segmentPointsRef = useRef<SegmentPromptPoint[]>([]);
+  const segmentPreviewPatchRef = useRef<MaskPatch | null>(null);
+  const segmentEmbeddingVersionRef = useRef<number | null>(null);
   const previewCtxRef = useRef<PreviewAdjustmentContext | null>(null);
   const previewRafRef = useRef<number | null>(null);
 
@@ -441,10 +521,15 @@ export default function App() {
   const autosaveSeqRef = useRef<number>(0);
   const pendingAutosaveRef = useRef<boolean>(false);
   const deletedActiveProjectRef = useRef<boolean>(false);
+  const deleteUndoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasUnsavedChangesRef = useRef<boolean>(false);
   const workspaceRef = useRef<WorkspaceTab>("restore");
   const showResultRef = useRef<boolean>(false);
   const imgInfoRef = useRef<string>("");
   const busyRef = useRef<boolean>(false);
+  const batchRunningRef = useRef<boolean>(false);
+  const handleDroppedFilesRef = useRef<(files: FileList | readonly File[] | null | undefined) => void>(() => {});
+  const primaryMod = useMemo(() => getPrimaryModifierLabel(), []);
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
   const [stageDragOver, setStageDragOver] = useState(false);
@@ -453,12 +538,33 @@ export default function App() {
   const [docVersion, setDocVersion] = useState(0);
   const [maskVersion, setMaskVersion] = useState(0);
   const [clearingSession, setClearingSession] = useState(false);
+  const [confirmClearAllStorage, setConfirmClearAllStorage] = useState(false);
+  const [deletedProjectUndo, setDeletedProjectUndo] = useState<{
+    record: PersistedSession;
+    wasActive: boolean;
+    token: number;
+  } | null>(null);
+  const [pendingOpenGuard, setPendingOpenGuard] = useState<
+    | { kind: "openImage"; file: File; label: string }
+    | { kind: "openProject"; projectId: string; label: string }
+    | null
+  >(null);
   const [projectSummaries, setProjectSummaries] = useState<SessionSummary[]>([]);
   const [storageUsage, setStorageUsage] = useState<{ totalBytes: number; budgetBytes: number }>({
     totalBytes: 0,
     budgetBytes: DEFAULT_STORAGE_BUDGET_BYTES
   });
   const [showProjectsDrawer, setShowProjectsDrawer] = useState(false);
+  const projectsToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const closeProjectsDrawer = useCallback(() => {
+    setShowProjectsDrawer(false);
+    requestAnimationFrame(() => {
+      projectsToggleBtnRef.current?.focus();
+    });
+  }, []);
+  const [mobileToolbarMenuOpen, setMobileToolbarMenuOpen] = useState(false);
+  const mobileToolbarMenuRef = useRef<HTMLDivElement>(null);
+  const mobileToolbarTriggerRef = useRef<HTMLButtonElement>(null);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projectBusyId, setProjectBusyId] = useState<string | null>(null);
   const [importingArchive, setImportingArchive] = useState(false);
@@ -471,6 +577,10 @@ export default function App() {
   const [activeBatchPresetId, setActiveBatchPresetId] = useState<string>("");
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchZipping, setBatchZipping] = useState(false);
+  const [batchTelemetry, setBatchTelemetry] = useState<{
+    progressPct: number;
+    etaMs: number | null;
+  } | null>(null);
   const allBatchPresets = useMemo(
     () => [...BUILTIN_BATCH_PRESETS, ...userBatchPresets],
     [userBatchPresets]
@@ -496,6 +606,10 @@ export default function App() {
   const [dimensions, setDimensions] = useState("");
   const [imgInfo, setImgInfo] = useState("");
   const [tool, setTool] = useState<Tool>("brush");
+  const [retouchSettings, setRetouchSettings] = useState<Record<RetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
+  const [retouchSource, setRetouchSource] = useState<Point | null>(null);
+  const [pickingRetouchSource, setPickingRetouchSource] = useState(false);
+  const [altDown, setAltDown] = useState(false);
   const [brush, setBrush] = useState(32);
   const [hardness, setHardness] = useState(90);
   const [opacity, setOpacity] = useState(100);
@@ -504,6 +618,10 @@ export default function App() {
   const [selectionMode, setSelectionMode] = useState<SelectionMode>("add");
   const [contiguous, setContiguous] = useState(true);
   const [morphRadius, setMorphRadius] = useState(2);
+  const [segmentPromptMode, setSegmentPromptMode] = useState<"include" | "exclude">("include");
+  const [segmentPoints, setSegmentPoints] = useState<SegmentPromptPoint[]>([]);
+  const [segmentPreviewPatch, setSegmentPreviewPatch] = useState<MaskPatch | null>(null);
+  const [segmentEmbeddingCached, setSegmentEmbeddingCached] = useState(false);
   const [showMask, setShowMask] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showAdvancedBrush, setShowAdvancedBrush] = useState(false);
@@ -521,8 +639,14 @@ export default function App() {
   const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
   const [straightenDeg, setStraightenDeg] = useState(0);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
+  const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl">("basic");
+  const [colorChannel, setColorChannel] = useState<ChannelKey>("rgb");
   const [adjMaskOnly, setAdjMaskOnly] = useState(false);
+  const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
+  const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
+  const hasUncommittedAdj = changedAdjCount > 0;
+  const showEditColorChrome = activeEditSection === "color" || hasUncommittedAdj;
   const [editShowBefore, setEditShowBefore] = useState(false);
   const [eyedropperTarget, setEyedropperTarget] = useState<EyedropperTarget>(null);
   const [customPresets, setCustomPresets] = useState<ColorPreset[]>(() => loadCustomPresets());
@@ -593,6 +717,8 @@ export default function App() {
   const [cutoutBrushSize, setCutoutBrushSize] = useState(24);
   const [cutoutActive, setCutoutActive] = useState(false);
   const [cutoutHasTouchup, setCutoutHasTouchup] = useState(false);
+  const [canUndoCutout, setCanUndoCutout] = useState(false);
+  const [canRedoCutout, setCanRedoCutout] = useState(false);
 
   const cutoutOptionsRef = useRef<CutoutCompositeOptions>({
     backdrop: { mode: "transparent" },
@@ -626,9 +752,14 @@ export default function App() {
   const [progress, setProgress] = useState<number | null>(null);
   const [inferenceError, setInferenceError] = useState<InferenceErrorState | null>(null);
   const [modelCacheRefreshToken, setModelCacheRefreshToken] = useState(0);
+  const [prefetchingModel, setPrefetchingModel] = useState(false);
 
   const [showResult, setShowResult] = useState(false);
   const [comparisonSource, setComparisonSource] = useState<ComparisonSource>(null);
+  const [pendingSwitch, setPendingSwitch] = useState<{
+    targetTab: WorkspaceTab;
+    draft: ActiveWorkspaceDraft;
+  } | null>(null);
   const [compareLayout, setCompareLayout] = useState<CompareLayout>("slider");
   const [holdingOriginal, setHoldingOriginal] = useState(false);
   const [beforeUrl, setBeforeUrl] = useState("");
@@ -689,6 +820,8 @@ export default function App() {
   const syncHistoryFlags = useCallback(() => {
     setCanUndo(commandIdxRef.current > 0);
     setCanRedo(commandIdxRef.current < commandsRef.current.length);
+    setCanUndoCutout(cutoutCommandIdxRef.current > 0);
+    setCanRedoCutout(cutoutCommandIdxRef.current < cutoutCommandsRef.current.length);
     const canUndoDoc = docStateIdxRef.current > 0;
     const canRedoDoc = docStateIdxRef.current >= 0 && docStateIdxRef.current < docStatesRef.current.length - 1;
     setCanUndoEdit(canUndoDoc);
@@ -696,6 +829,15 @@ export default function App() {
     setUndoEditLabel(canUndoDoc ? (docStatesRef.current[docStateIdxRef.current]?.op?.label ?? null) : null);
     setRedoEditLabel(canRedoDoc ? (docStatesRef.current[docStateIdxRef.current + 1]?.op?.label ?? null) : null);
   }, []);
+
+  const resetCutoutHistory = useCallback(() => {
+    cutoutCommandsRef.current = [];
+    cutoutCommandIdxRef.current = 0;
+    cutoutCheckpointCanvasRef.current = null;
+    cutoutCheckpointHasTouchupRef.current = false;
+    cutoutActiveStrokeRef.current = [];
+    syncHistoryFlags();
+  }, [syncHistoryFlags]);
 
   const revokePreviewUrls = useCallback(() => {
     if (previewUrlsRef.current.before) URL.revokeObjectURL(previewUrlsRef.current.before);
@@ -761,22 +903,17 @@ export default function App() {
   const invalidateSourceImageCache = useCallback(() => {
     sourceImageVersionRef.current += 1;
     workerImageVersionRef.current = -1;
+    segmentEmbeddingVersionRef.current = null;
+    segmentPointsRef.current = [];
+    segmentPreviewPatchRef.current = null;
+    setSegmentEmbeddingCached(false);
+    setSegmentPoints([]);
+    setSegmentPreviewPatch(null);
+    requestControllerRef.current?.postNotification({ type: "clearSegmentEmbedding" });
     if (maskWorkerRef.current) {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
     }
   }, []);
-
-  const restoreCommittedCanvas = useCallback(() => {
-    const state = docStatesRef.current[docStateIdxRef.current];
-    const base = imageCanvas.current;
-    if (!state || !base) return;
-    if (base.width !== state.canvas.width || base.height !== state.canvas.height) return;
-    const baseCtx = base.getContext("2d", { willReadFrequently: true });
-    if (!baseCtx) return;
-    baseCtx.clearRect(0, 0, base.width, base.height);
-    baseCtx.drawImage(state.canvas, 0, 0);
-    invalidateSourceImageCache();
-  }, [invalidateSourceImageCache]);
 
   const persistActiveSession = useCallback(async (seq: number) => {
     if (seq !== autosaveSeqRef.current) return;
@@ -868,6 +1005,7 @@ export default function App() {
       pendingAutosaveRef.current = false;
 
       if (res.ok) {
+        setActiveProjectId(doc.id);
         setSaveStatus("saved");
         await refreshProjectLibrary();
         if (res.trimmedHistoryCount > 0) {
@@ -940,7 +1078,7 @@ export default function App() {
       const { width, height } = mask;
       const region = dirty ? clampRect(dirty, width, height) : { x: 0, y: 0, w: width, h: height };
       if (region) {
-        if (!showMaskRef.current) {
+        if (!showMaskRef.current || !maskBoundsRef.current) {
           ctx.clearRect(region.x, region.y, region.w, region.h);
         } else {
           const src = mctx.getImageData(region.x, region.y, region.w, region.h);
@@ -962,49 +1100,30 @@ export default function App() {
     []
   );
 
-  const recomputeBoundsFromMask = useCallback(() => {
+  const recomputeBoundsFromMask = useCallback((searchRect?: Rect | null): Rect | null => {
     const mask = maskCanvas.current;
-    if (!mask) return;
-    const { width: w, height: h } = mask;
-    const data = mask.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data;
-    let minX = w, minY = h, maxX = -1, maxY = -1;
-    for (let y = 0; y < h; y++) {
-      const row = y * w;
-      for (let x = 0; x < w; x++) {
-        if (data[(row + x) * 4] < 250) {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-        }
-      }
-    }
-    setMaskBounds(
-      maxX >= minX && maxY >= minY ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 } : null
-    );
+    if (!mask) return null;
+    const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+    const next = scanMaskBoundsFromCanvas(mctx, mask.width, mask.height, searchRect);
+    setMaskBounds(next);
+    return next;
   }, [setMaskBounds]);
 
   const replayMask = useCallback(
     (count: number) => {
       const mask = maskCanvas.current;
       if (!mask) return;
-      const mctx = mask.getContext("2d")!;
-      if (checkpointMaskRef.current && checkpointMaskRef.current.width === mask.width && checkpointMaskRef.current.height === mask.height) {
-        mctx.drawImage(checkpointMaskRef.current, 0, 0);
-      } else {
-        mctx.fillStyle = "white";
-        mctx.fillRect(0, 0, mask.width, mask.height);
-      }
-
+      const mctx = mask.getContext("2d", { willReadFrequently: true })!;
       const cmds = commandsRef.current.slice(0, count);
-      for (const cmd of cmds) {
-        drawCommand(mctx, cmd, mask.width, mask.height);
-      }
-      recomputeBoundsFromMask();
+      const nextBounds = replayMaskCommands(mctx, mask.width, mask.height, cmds, {
+        checkpointMask: checkpointMaskRef.current,
+        checkpointBounds: checkpointBoundsRef.current
+      });
+      setMaskBounds(nextBounds);
       invalidateMaskProxy();
       paintOverlay(null);
     },
-    [invalidateMaskProxy, paintOverlay, recomputeBoundsFromMask]
+    [invalidateMaskProxy, paintOverlay, setMaskBounds]
   );
 
   const pushCommand = useCallback(
@@ -1013,16 +1132,31 @@ export default function App() {
       next.push(cmd);
       if (next.length > MAX_COMMANDS && maskCanvas.current) {
         const overflow = next.shift()!;
-        if (!checkpointMaskRef.current || checkpointMaskRef.current.width !== maskCanvas.current.width || checkpointMaskRef.current.height !== maskCanvas.current.height) {
+        const w = maskCanvas.current.width;
+        const h = maskCanvas.current.height;
+        if (!checkpointMaskRef.current || checkpointMaskRef.current.width !== w || checkpointMaskRef.current.height !== h) {
           const cp = document.createElement("canvas");
-          cp.width = maskCanvas.current.width;
-          cp.height = maskCanvas.current.height;
-          const cpCtx = cp.getContext("2d")!;
+          cp.width = w;
+          cp.height = h;
+          const cpCtx = cp.getContext("2d", { willReadFrequently: true })!;
           cpCtx.fillStyle = "white";
           cpCtx.fillRect(0, 0, cp.width, cp.height);
           checkpointMaskRef.current = cp;
+          checkpointBoundsRef.current = null;
         }
-        drawCommand(checkpointMaskRef.current.getContext("2d")!, overflow, maskCanvas.current.width, maskCanvas.current.height);
+        const cpCtx = checkpointMaskRef.current.getContext("2d", { willReadFrequently: true })!;
+        const prevState =
+          checkpointBoundsRef.current !== undefined
+            ? { bounds: checkpointBoundsRef.current, known: true, needsRescan: false }
+            : { bounds: null, known: false, needsRescan: true };
+        const nextState = stepMaskCommand(cpCtx, overflow, w, h, prevState);
+        if (!nextState.known) {
+          checkpointBoundsRef.current = scanMaskBoundsFromCanvas(cpCtx, w, h);
+        } else if (nextState.needsRescan) {
+          checkpointBoundsRef.current = scanMaskBoundsFromCanvas(cpCtx, w, h, nextState.bounds);
+        } else {
+          checkpointBoundsRef.current = nextState.bounds;
+        }
       }
       commandsRef.current = next;
       commandIdxRef.current = next.length;
@@ -1047,6 +1181,14 @@ export default function App() {
     }
   }, []);
 
+  const clearSegmentDraft = useCallback(() => {
+    segmentPointsRef.current = [];
+    segmentPreviewPatchRef.current = null;
+    setSegmentPoints([]);
+    setSegmentPreviewPatch(null);
+    paintOverlay(null);
+  }, [paintOverlay]);
+
   const undo = useCallback(() => {
     if (busy || commandIdxRef.current <= 0) return;
     clearActiveSeed();
@@ -1067,12 +1209,30 @@ export default function App() {
     setMessage("Redid mask step.");
   }, [busy, clearActiveSeed, replayMask, scheduleAutosave, syncHistoryFlags]);
 
+  const saveActiveMaskHistory = useCallback(() => {
+    const current = docStatesRef.current[docStateIdxRef.current];
+    if (!current) return;
+    current.maskHistory = {
+      commands: [...commandsRef.current],
+      commandIdx: Math.max(0, Math.min(commandIdxRef.current, commandsRef.current.length)),
+      checkpointMask: checkpointMaskRef.current
+    };
+  }, []);
+
   const loadWorkingCanvas = useCallback(
     (
       source: HTMLCanvasElement,
       crop?: Rect,
       customMask?: HTMLCanvasElement,
-      options?: { preserveComparison?: boolean; preserveViewport?: boolean }
+      options?: {
+        preserveComparison?: boolean;
+        preserveViewport?: boolean;
+        maskHistory?: {
+          commands: MaskCommand[];
+          commandIdx: number;
+          checkpointMask: HTMLCanvasElement | null;
+        };
+      }
     ) => {
       const base = imageCanvas.current;
       const preview = previewCanvas.current;
@@ -1088,8 +1248,17 @@ export default function App() {
         source.height
       );
 
+      const prevBaseW = base.width;
+      const prevBaseH = base.height;
       base.width = mask.width = overlay.width = source.width;
       base.height = mask.height = overlay.height = source.height;
+      if (prevBaseW !== source.width || prevBaseH !== source.height) {
+        retouchSourceRef.current = null;
+        retouchAlignedOffsetRef.current = null;
+        retouchHoverPtRef.current = null;
+        setRetouchSource(null);
+        setPickingRetouchSource(false);
+      }
       if (preview) {
         preview.width = source.width;
         preview.height = source.height;
@@ -1099,21 +1268,56 @@ export default function App() {
       invalidateSourceImageCache();
 
       const mctx = mask.getContext("2d", { willReadFrequently: true })!;
-      if (customMask && customMask.width === source.width && customMask.height === source.height) {
-        mctx.drawImage(customMask, 0, 0);
+      const savedMaskHistory = options?.maskHistory;
+      if (savedMaskHistory) {
+        const validCheckpoint =
+          savedMaskHistory.checkpointMask &&
+          savedMaskHistory.checkpointMask.width === source.width &&
+          savedMaskHistory.checkpointMask.height === source.height
+            ? savedMaskHistory.checkpointMask
+            : null;
+        checkpointMaskRef.current = validCheckpoint;
+        clearActiveSeed();
+        commandsRef.current = [...savedMaskHistory.commands];
+        commandIdxRef.current = Math.max(
+          0,
+          Math.min(savedMaskHistory.commandIdx, commandsRef.current.length)
+        );
+        if (docRef.current) {
+          docRef.current.mask.commands = commandsRef.current;
+        }
+        if (validCheckpoint) {
+          mctx.drawImage(validCheckpoint, 0, 0);
+        } else {
+          mctx.fillStyle = "white";
+          mctx.fillRect(0, 0, source.width, source.height);
+        }
+        const cmds = commandsRef.current.slice(0, commandIdxRef.current);
+        for (const cmd of cmds) {
+          drawCommand(mctx, cmd, source.width, source.height);
+        }
         recomputeBoundsFromMask();
       } else {
-        mctx.fillStyle = "white";
-        mctx.fillRect(0, 0, source.width, source.height);
-        setMaskBounds(null);
-      }
+        if (customMask && customMask.width === source.width && customMask.height === source.height) {
+          mctx.drawImage(customMask, 0, 0);
+          recomputeBoundsFromMask();
+        } else {
+          mctx.fillStyle = "white";
+          mctx.fillRect(0, 0, source.width, source.height);
+          setMaskBounds(null);
+        }
 
-      checkpointMaskRef.current = null;
-      clearActiveSeed();
-      commandsRef.current = [];
-      commandIdxRef.current = 0;
+        checkpointMaskRef.current = null;
+        checkpointBoundsRef.current = null;
+        clearActiveSeed();
+        commandsRef.current = [];
+        commandIdxRef.current = 0;
+        if (docRef.current) {
+          docRef.current.mask.commands = [];
+        }
+      }
       cancelPreviewFrame();
-      previewCtxRef.current?.invalidateMask();
+      invalidateMaskProxy();
       setDocVersion(v => v + 1);
       disposeCutoutPreviewContext();
       cutoutSourceCanvasRef.current = null;
@@ -1124,6 +1328,7 @@ export default function App() {
       cutoutHasTouchupRef.current = false;
       cutoutFullResDirtyRef.current = false;
       cutoutBlurCacheRef.current = null;
+      resetCutoutHistory();
       setCutoutActive(false);
       setCutoutHasTouchup(false);
       paintOverlay(null);
@@ -1142,7 +1347,7 @@ export default function App() {
       setCropCursor("crosshair");
       setCropWInput("");
       setCropHInput("");
-      if (!options?.preserveViewport) {
+      if (!preserveViewport) {
         setZoom(1);
         setPan({ x: 0, y: 0 });
       }
@@ -1158,7 +1363,7 @@ export default function App() {
       }
       syncHistoryFlags();
     },
-    [cancelPreviewFrame, clearActiveSeed, disposeCutoutPreviewContext, invalidateSourceImageCache, paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
+    [cancelPreviewFrame, clearActiveSeed, disposeCutoutPreviewContext, invalidateMaskProxy, invalidateSourceImageCache, paintOverlay, recomputeBoundsFromMask, resetCutoutHistory, setMaskBounds, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
@@ -1169,6 +1374,7 @@ export default function App() {
       customMask?: HTMLCanvasElement,
       options?: { preserveViewport?: boolean }
     ) => {
+      saveActiveMaskHistory();
       const snap = document.createElement("canvas");
       snap.width = source.width;
       snap.height = source.height;
@@ -1185,26 +1391,34 @@ export default function App() {
       loadWorkingCanvas(snap, crop, customMask, options);
       scheduleAutosave(250);
     },
-    [loadWorkingCanvas, scheduleAutosave]
+    [loadWorkingCanvas, saveActiveMaskHistory, scheduleAutosave]
   );
 
   const undoEdit = useCallback(() => {
     if (busy || docStateIdxRef.current <= 0) return;
+    saveActiveMaskHistory();
     docStateIdxRef.current -= 1;
     const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop, undefined, { preserveViewport: true });
+    loadWorkingCanvas(state.canvas, state.crop, undefined, {
+      preserveViewport: true,
+      maskHistory: state.maskHistory
+    });
     scheduleAutosave(250);
     setMessage(`Reverted to ${state.op?.label ?? "original image"}.`);
-  }, [busy, loadWorkingCanvas, scheduleAutosave]);
+  }, [busy, loadWorkingCanvas, saveActiveMaskHistory, scheduleAutosave]);
 
   const redoEdit = useCallback(() => {
     if (busy || docStateIdxRef.current >= docStatesRef.current.length - 1) return;
+    saveActiveMaskHistory();
     docStateIdxRef.current += 1;
     const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop, undefined, { preserveViewport: true });
+    loadWorkingCanvas(state.canvas, state.crop, undefined, {
+      preserveViewport: true,
+      maskHistory: state.maskHistory
+    });
     scheduleAutosave(250);
     setMessage(`Reapplied ${state.op?.label ?? "edit"}.`);
-  }, [busy, loadWorkingCanvas, scheduleAutosave]);
+  }, [busy, loadWorkingCanvas, saveActiveMaskHistory, scheduleAutosave]);
 
   useEffect(() => {
     const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
@@ -1347,6 +1561,7 @@ export default function App() {
       cutoutFullResDirtyRef.current = false;
       cutoutBlurCacheRef.current = null;
       cutoutLastPtRef.current = null;
+      resetCutoutHistory();
       setCutoutActive(false);
       setCutoutHasTouchup(false);
       if (restoreBase) {
@@ -1365,7 +1580,7 @@ export default function App() {
         }
       }
     },
-    [disposeCutoutPreviewContext, invalidateSourceImageCache]
+    [disposeCutoutPreviewContext, invalidateSourceImageCache, resetCutoutHistory]
   );
 
   const renderCutoutPreview = useCallback((featherVal: number, thresholdVal: number) => {
@@ -1392,7 +1607,9 @@ export default function App() {
     const preview = cutoutPreviewCtxRef.current.render(
       featherVal,
       thresholdVal,
-      cutoutHasTouchupRef.current ? cutoutTouchupCanvasRef.current : null
+      cutoutHasTouchupRef.current ? cutoutTouchupCanvasRef.current : null,
+      cutoutOptionsRef.current,
+      cutoutBgSourceRef.current
     );
     if (!preview) return;
 
@@ -1412,6 +1629,88 @@ export default function App() {
       base.height
     );
   }, []);
+
+  const replayCutoutTouchup = useCallback(
+    (count: number) => {
+      const tCanvas = cutoutTouchupCanvasRef.current;
+      if (!tCanvas) return;
+      const ctx = tCanvas.getContext("2d", { willReadFrequently: true })!;
+      ctx.clearRect(0, 0, tCanvas.width, tCanvas.height);
+
+      let hasTouchup = false;
+      const cp = cutoutCheckpointCanvasRef.current;
+      if (cp && cp.width === tCanvas.width && cp.height === tCanvas.height) {
+        ctx.drawImage(cp, 0, 0);
+        hasTouchup = cutoutCheckpointHasTouchupRef.current;
+      }
+
+      const cmds = cutoutCommandsRef.current.slice(0, count);
+      for (const cmd of cmds) {
+        drawCutoutCommand(ctx, cmd, tCanvas.width, tCanvas.height);
+        hasTouchup = cmd.kind === "stroke";
+      }
+
+      cutoutHasTouchupRef.current = hasTouchup;
+      cutoutFullResDirtyRef.current = true;
+      cutoutPreviewCtxRef.current?.invalidateTouchup();
+      setCutoutHasTouchup(hasTouchup);
+      if (cutoutRafRef.current !== null) {
+        cancelAnimationFrame(cutoutRafRef.current);
+        cutoutRafRef.current = null;
+      }
+      renderCutoutPreview(cutoutFeather, cutoutThreshold);
+    },
+    [cutoutFeather, cutoutThreshold, renderCutoutPreview]
+  );
+
+  const pushCutoutCommand = useCallback(
+    (cmd: CutoutTouchupCommand) => {
+      const next = cutoutCommandsRef.current.slice(0, cutoutCommandIdxRef.current);
+      next.push(cmd);
+      const tCanvas = cutoutTouchupCanvasRef.current;
+      if (next.length > MAX_CUTOUT_COMMANDS && tCanvas) {
+        const overflow = next.shift()!;
+        if (
+          !cutoutCheckpointCanvasRef.current ||
+          cutoutCheckpointCanvasRef.current.width !== tCanvas.width ||
+          cutoutCheckpointCanvasRef.current.height !== tCanvas.height
+        ) {
+          const cp = document.createElement("canvas");
+          cp.width = tCanvas.width;
+          cp.height = tCanvas.height;
+          cutoutCheckpointCanvasRef.current = cp;
+          cutoutCheckpointHasTouchupRef.current = false;
+        }
+        drawCutoutCommand(
+          cutoutCheckpointCanvasRef.current.getContext("2d", { willReadFrequently: true })!,
+          overflow,
+          tCanvas.width,
+          tCanvas.height
+        );
+        cutoutCheckpointHasTouchupRef.current = overflow.kind === "stroke";
+      }
+      cutoutCommandsRef.current = next;
+      cutoutCommandIdxRef.current = next.length;
+      syncHistoryFlags();
+    },
+    [syncHistoryFlags]
+  );
+
+  const undoCutoutTouchup = useCallback(() => {
+    if (busy || !cutoutActive || cutoutCommandIdxRef.current <= 0) return;
+    cutoutCommandIdxRef.current -= 1;
+    replayCutoutTouchup(cutoutCommandIdxRef.current);
+    syncHistoryFlags();
+    setMessage("Undid cutout touch-up stroke.");
+  }, [busy, cutoutActive, replayCutoutTouchup, syncHistoryFlags]);
+
+  const redoCutoutTouchup = useCallback(() => {
+    if (busy || !cutoutActive || cutoutCommandIdxRef.current >= cutoutCommandsRef.current.length) return;
+    cutoutCommandIdxRef.current += 1;
+    replayCutoutTouchup(cutoutCommandIdxRef.current);
+    syncHistoryFlags();
+    setMessage("Redid cutout touch-up stroke.");
+  }, [busy, cutoutActive, replayCutoutTouchup, syncHistoryFlags]);
 
   const materializeFullResCutout = useCallback((featherVal: number, thresholdVal: number): HTMLCanvasElement | null => {
     if (!cutoutFullResDirtyRef.current && cutoutPreviewCanvasRef.current) {
@@ -1545,8 +1844,38 @@ export default function App() {
 
   useEffect(() => {
     busyRef.current = busy;
+    batchRunningRef.current = batchRunning;
     batchItemsRef.current = batchItems;
-  }, [busy, batchItems]);
+  }, [busy, batchRunning, batchItems]);
+
+  useEffect(() => {
+    const hasDraggedFiles = (dt: DataTransfer | null): boolean => {
+      if (!dt) return false;
+      if (dt.files && dt.files.length > 0) return true;
+      return Array.from(dt.types || []).includes("Files");
+    };
+
+    const onWindowDragOver = (e: DragEvent) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+    };
+
+    const onWindowDrop = (e: DragEvent) => {
+      if (e.defaultPrevented) return;
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      stageDragDepthRef.current = 0;
+      setStageDragOver(false);
+      handleDroppedFilesRef.current(e.dataTransfer?.files);
+    };
+
+    window.addEventListener("dragover", onWindowDragOver);
+    window.addEventListener("drop", onWindowDrop);
+    return () => {
+      window.removeEventListener("dragover", onWindowDragOver);
+      window.removeEventListener("drop", onWindowDrop);
+    };
+  }, []);
 
   useEffect(() => {
     if (!fileName) return;
@@ -1578,16 +1907,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (saveStatus !== "quota" && saveStatus !== "unavailable") {
+      setConfirmClearAllStorage(false);
+    }
+  }, [saveStatus]);
+
+  useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      const hasActiveEdits =
-        Boolean(docRef.current) &&
-        (docStateIdxRef.current > 0 ||
-          docStatesRef.current.length > 1 ||
-          commandIdxRef.current > 0 ||
-          commandsRef.current.length > 0 ||
-          checkpointMaskRef.current !== null ||
-          resultCanvasRef.current !== null);
-      if (busyRef.current || pendingAutosaveRef.current || hasActiveEdits) {
+      if (busyRef.current || pendingAutosaveRef.current || hasUnsavedChangesRef.current) {
         e.preventDefault();
         e.returnValue = "";
       }
@@ -1613,6 +1940,10 @@ export default function App() {
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
       }
+      if (deleteUndoTimerRef.current) {
+        clearTimeout(deleteUndoTimerRef.current);
+        deleteUndoTimerRef.current = null;
+      }
       batchAbortRef.current?.abort();
       requestControllerRef.current?.dispose();
       requestControllerRef.current = null;
@@ -1626,10 +1957,10 @@ export default function App() {
   }, [disposeCutoutPreviewContext, disposePreviewContext, revokePreviewUrls]);
 
   useEffect(() => {
-    if (!showResult || showExport) {
+    if (!showResult || showExport || Boolean(pendingSwitch)) {
       setHoldingOriginal(false);
     }
-  }, [showResult, showExport]);
+  }, [showResult, showExport, pendingSwitch]);
 
   useEffect(() => {
     const resetSpacePan = () => {
@@ -1641,17 +1972,32 @@ export default function App() {
       resetSpacePan();
       slidingRef.current = false;
       setHoldingOriginal(false);
+      setAltDown(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (pendingSwitch) return;
+      if (e.key === "Alt") {
+        setAltDown(true);
+      }
       const activeEl = document.activeElement;
       if (e.key === "Escape") {
-        if (showExport) return;
+        if (showExport || showProjectsDrawer) return;
+        if (pendingWorkspaceTab) {
+          e.preventDefault();
+          setPendingWorkspaceTab(null);
+          return;
+        }
         if (textActive) {
           e.preventDefault();
           setTextActive(false);
           return;
         }
         if (isEditableTarget(activeEl)) return;
+        if (pickingRetouchSource) {
+          e.preventDefault();
+          setPickingRetouchSource(false);
+          return;
+        }
         if (showShortcuts) {
           e.preventDefault();
           setShowShortcuts(false);
@@ -1660,6 +2006,17 @@ export default function App() {
         if (cropMode || cropRect) {
           e.preventDefault();
           cancelCropRef.current();
+          return;
+        }
+        if (eyedropperTarget) {
+          e.preventDefault();
+          setEyedropperTarget(null);
+          setMessage("Eyedropper cancelled.");
+          return;
+        }
+        if (presetEditorMode) {
+          e.preventDefault();
+          setPresetEditorMode(null);
           return;
         }
         return;
@@ -1696,6 +2053,7 @@ export default function App() {
         }
       }
       if (
+        !showProjectsDrawer &&
         shouldInterceptTabOriginal({
           key: e.key,
           showResult,
@@ -1711,31 +2069,58 @@ export default function App() {
         }
         return;
       }
-      if (e.code === "Space" && Boolean(fileName) && !showExport && !isInteractiveSpaceTarget(activeEl)) {
+      if (e.code === "Space" && Boolean(fileName) && !showExport && !showProjectsDrawer && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
         if (!e.repeat) {
           setSpaceDown(true);
         }
       }
       const key = e.key.toLowerCase();
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && (key === "z" || (key === "y" && !e.shiftKey))) {
-        const direction: UndoRedoDirection = key === "y" || e.shiftKey ? "redo" : "undo";
+      const undoRedoKey =
+        key === "z" || key === "y"
+          ? key
+          : e.altKey && e.code === "KeyZ"
+          ? "z"
+          : e.altKey && e.code === "KeyY"
+          ? "y"
+          : "";
+      if ((e.ctrlKey || e.metaKey) && (undoRedoKey === "z" || (undoRedoKey === "y" && !e.shiftKey))) {
+        const direction: UndoRedoDirection = undoRedoKey === "y" || e.shiftKey ? "redo" : "undo";
+        const resultOpen = showResult || showResultRef.current;
         const action = resolveUndoRedoAction(direction, {
           workspace,
           busy: busy || batchRunning,
           showExport,
-          showResult: showResult || showResultRef.current,
+          showResult: resultOpen,
           commandIdx: commandIdxRef.current,
           commandCount: commandsRef.current.length,
+          cutoutActive,
+          cutoutCommandIdx: cutoutCommandIdxRef.current,
+          cutoutCommandCount: cutoutCommandsRef.current.length,
           docStateIdx: docStateIdxRef.current,
-          docStateCount: docStatesRef.current.length
+          docStateCount: docStatesRef.current.length,
+          altKey: e.altKey
         });
         if (action !== "none") {
           e.preventDefault();
           if (action === "undo-mask") undo();
           else if (action === "redo-mask") redo();
+          else if (action === "undo-cutout") undoCutoutTouchup();
+          else if (action === "redo-cutout") redoCutoutTouchup();
           else if (action === "undo-edit") undoEdit();
           else if (action === "redo-edit") redoEdit();
+        } else if (
+          workspace === "restore" &&
+          !e.altKey &&
+          direction === "undo" &&
+          !(busy || batchRunning) &&
+          !showExport &&
+          !resultOpen &&
+          commandIdxRef.current === 0 &&
+          docStateIdxRef.current > 0
+        ) {
+          e.preventDefault();
+          setMessage("No more mask steps to undo. Use Undo edit (Ctrl+Alt+Z) to revert image edits.");
         }
       } else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === "c") {
         if (busy || !fileName || textActive || showExport || hasActiveTextSelection()) return;
@@ -1746,19 +2131,43 @@ export default function App() {
       } else if (e.key === "Escape") {
         setEyedropperTarget(null);
         setPresetEditorMode(null);
-      } else if (!showExport && workspace !== "batch" && !textActive) {
+      } else if (!showExport && !showProjectsDrawer && workspace !== "batch" && !textActive) {
         if (workspace === "restore" && Boolean(fileName) && !busy && !showResult) {
           const nextTool = resolveToolShortcut(e);
           if (nextTool) {
             e.preventDefault();
+            if (nextTool !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+              clearSegmentDraft();
+            }
             setTool(nextTool);
+            setPickingRetouchSource(false);
             clearActiveSeed();
             return;
           }
           const brushDir = resolveBrushShortcut(e);
           if (brushDir !== null) {
             e.preventDefault();
-            setBrush(b => adjustBrushSize(b, brushDir));
+            if (tool === "clone" || tool === "heal") {
+              const activeRetouch = tool;
+              setRetouchSettings(prev => ({
+                ...prev,
+                [activeRetouch]: {
+                  ...prev[activeRetouch],
+                  brush: adjustBrushSize(prev[activeRetouch].brush, brushDir)
+                }
+              }));
+            } else {
+              setBrush(b => adjustBrushSize(b, brushDir));
+            }
+            return;
+          }
+        } else if (workspace === "cutout" && cutoutActive && Boolean(fileName) && !busy && !showResult) {
+          const brushDir = resolveBrushShortcut(e);
+          if (brushDir !== null) {
+            e.preventDefault();
+            setCutoutBrushSize(b =>
+              adjustBrushSize(b, brushDir, BRUSH_SIZE_STEP, BRUSH_MIN_SIZE, CUTOUT_BRUSH_MAX_SIZE)
+            );
             return;
           }
         }
@@ -1774,7 +2183,7 @@ export default function App() {
             e.preventDefault();
             setZoom(1);
             setPan({ x: 0, y: 0 });
-          } else if (zoomAction === "actual" && !showResult) {
+          } else if (zoomAction === "actual") {
             e.preventDefault();
             zoomToActualPixels();
           }
@@ -1786,6 +2195,8 @@ export default function App() {
         resetSpacePan();
       } else if (e.key === "Tab") {
         setHoldingOriginal(false);
+      } else if (e.key === "Alt") {
+        setAltDown(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1799,6 +2210,8 @@ export default function App() {
   }, [
     undo,
     redo,
+    undoCutoutTouchup,
+    redoCutoutTouchup,
     undoEdit,
     redoEdit,
     busy,
@@ -1806,11 +2219,20 @@ export default function App() {
     fileName,
     textActive,
     showExport,
+    pendingWorkspaceTab,
+    pendingSwitch,
+    showProjectsDrawer,
     showShortcuts,
     cropMode,
     cropRect,
     workspace,
+    cutoutActive,
     showResult,
+    eyedropperTarget,
+    presetEditorMode,
+    compareLayout,
+    tool,
+    pickingRetouchSource,
     clearActiveSeed
   ]);
 
@@ -1979,17 +2401,25 @@ export default function App() {
     };
   }, [fileName]);
 
-  function openImage(file?: File) {
+  function openImage(file?: File, bypassDraftGuard = false) {
     if (!file) return;
     if (isKromaArchiveFile(file)) {
       void importKromaArchive(file);
       return;
     }
-    if (!file.type.startsWith("image/")) {
+    if (!isSupportedImageFile(file)) {
       setStatus("error");
       setMessage("Please choose a supported image file or .kroma project archive.");
       return;
     }
+    const resolvedMime = resolveImageMimeType(file);
+    const formatLabel = resolveImageFormatLabel(file);
+    if (!bypassDraftGuard && activeDrafts.length > 0) {
+      setShowProjectsDrawer(false);
+      setPendingOpenGuard({ kind: "openImage", file, label: file.name });
+      return;
+    }
+    setPendingOpenGuard(null);
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = async () => {
@@ -2028,7 +2458,7 @@ export default function App() {
           blob: file,
           width: img.naturalWidth,
           height: img.naturalHeight,
-          format: file.type
+          format: resolvedMime
         },
         working: { width: img.naturalWidth, height: img.naturalHeight },
         operations: [],
@@ -2037,7 +2467,7 @@ export default function App() {
       setActiveProjectId(projectId);
 
       const sizeStr = file.size >= 1048576 ? `${(file.size / 1048576).toFixed(2)} MB` : `${Math.round(file.size / 1024)} KB`;
-      const infoStr = `${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`;
+      const infoStr = `${formatLabel} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`;
       imgInfoRef.current = infoStr;
       setImgInfo(infoStr);
       setExpandLeft(0);
@@ -2075,6 +2505,7 @@ export default function App() {
       const file = await fetchSampleAsFile(sample);
       if (docIdRef.current !== startDocId) return;
       openImage(file);
+      switchWorkspace(sample.workspace);
     } catch (err) {
       if (docIdRef.current !== startDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
@@ -2136,6 +2567,13 @@ export default function App() {
     loadWorkingCanvas(activeState.canvas, activeState.crop);
 
     checkpointMaskRef.current = decoded.checkpoint;
+    checkpointBoundsRef.current = decoded.checkpoint
+      ? scanMaskBoundsFromCanvas(
+          decoded.checkpoint.getContext("2d", { willReadFrequently: true })!,
+          decoded.checkpoint.width,
+          decoded.checkpoint.height
+        )
+      : null;
     commandsRef.current = [...session.document.mask.commands];
     commandIdxRef.current = Math.max(
       0,
@@ -2190,12 +2628,23 @@ export default function App() {
     setMessage(successMessage);
   }
 
-  async function openSavedProject(id: string) {
+  async function openSavedProject(id: string, bypassDraftGuard = false) {
     if (busy || projectBusyId || importingArchive) return;
     if (id === docRef.current?.id) {
       setShowProjectsDrawer(false);
       return;
     }
+    if (!bypassDraftGuard && activeDrafts.length > 0) {
+      const target = projectSummaries.find(p => p.id === id);
+      setShowProjectsDrawer(false);
+      setPendingOpenGuard({
+        kind: "openProject",
+        projectId: id,
+        label: target?.fileName ?? "saved project"
+      });
+      return;
+    }
+    setPendingOpenGuard(null);
     setProjectBusyId(id);
     try {
       await flushActiveSession();
@@ -2227,11 +2676,93 @@ export default function App() {
     }
   }
 
+  function discardActiveDrafts() {
+    if (!isDefaultAdj(adj)) {
+      cancelPreviewFrame();
+      clearEditPreviewCanvas();
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setEditShowBefore(false);
+      setEyedropperTarget(null);
+    }
+    if (cropMode || cropRect) {
+      cancelCrop();
+    }
+    if (textActive) {
+      setTextActive(false);
+    }
+    if (expandLeft + expandRight + expandTop + expandBottom > 0) {
+      setExpandLeft(0);
+      setExpandRight(0);
+      setExpandTop(0);
+      setExpandBottom(0);
+      const committed = docStatesRef.current[docStateIdxRef.current];
+      if (committed) {
+        loadWorkingCanvas(committed.canvas, committed.crop);
+      }
+    }
+    if (cutoutActive) {
+      clearCutoutState(true);
+    }
+  }
+
+  function commitActiveDrafts() {
+    if (cutoutActive) {
+      useResultAsInput();
+    }
+    if (!isDefaultAdj(adj)) {
+      const state = docStatesRef.current[docStateIdxRef.current];
+      if (state) {
+        cancelPreviewFrame();
+        clearEditPreviewCanvas();
+        const mask = adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null;
+        const out = applyCanvasAdjustments(state.canvas, adj, mask);
+        pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
+        setAdj(DEFAULT_ADJUSTMENTS);
+        setEditShowBefore(false);
+        setEyedropperTarget(null);
+      }
+    }
+    if (cropMode && cropRect && cropRect.w >= MIN_CROP_SIZE && cropRect.h >= MIN_CROP_SIZE) {
+      applyCrop();
+    } else if (cropMode || cropRect) {
+      cancelCrop();
+    }
+    if (textActive && textInput.trim().length > 0) {
+      applyText();
+    } else if (textActive) {
+      setTextActive(false);
+    }
+    if (expandLeft + expandRight + expandTop + expandBottom > 0) {
+      setExpandLeft(0);
+      setExpandRight(0);
+      setExpandTop(0);
+      setExpandBottom(0);
+    }
+  }
+
+  function handleConfirmPendingOpenGuard(mode: "commit" | "discard") {
+    const target = pendingOpenGuard;
+    if (!target) return;
+    setPendingOpenGuard(null);
+    if (mode === "commit") {
+      commitActiveDrafts();
+    } else {
+      discardActiveDrafts();
+    }
+    if (target.kind === "openImage") {
+      openImage(target.file, true);
+    } else {
+      void openSavedProject(target.projectId, true);
+    }
+  }
+
   async function deleteSavedProject(id: string) {
     if (busy || projectBusyId) return;
     setProjectBusyId(id);
     try {
-      if (id === docRef.current?.id) {
+      const existingRecord = await loadSessionById(id);
+      const wasActive = id === docRef.current?.id;
+      if (wasActive) {
         if (autosaveTimerRef.current) {
           clearTimeout(autosaveTimerRef.current);
           autosaveTimerRef.current = null;
@@ -2240,14 +2771,56 @@ export default function App() {
         pendingAutosaveRef.current = false;
         deletedActiveProjectRef.current = true;
         setActiveProjectId(null);
-        setSaveStatus("idle");
+        setSaveStatus("paused");
       }
-      await deleteSessionById(id);
+      const deleted = await deleteSessionById(id);
       await refreshProjectLibrary();
+      if (deleted && existingRecord) {
+        if (deleteUndoTimerRef.current) {
+          clearTimeout(deleteUndoTimerRef.current);
+          deleteUndoTimerRef.current = null;
+        }
+        const token = Date.now();
+        setDeletedProjectUndo({ record: existingRecord, wasActive, token });
+        deleteUndoTimerRef.current = setTimeout(() => {
+          deleteUndoTimerRef.current = null;
+          setDeletedProjectUndo(curr => (curr?.token === token ? null : curr));
+        }, 10_000);
+      }
       setStatus("ready");
-      setMessage("Deleted saved project from local storage.");
+      setMessage(
+        wasActive
+          ? "Deleted active project from local storage. Open document stays in memory; autosave is paused until your next edit."
+          : existingRecord
+            ? `Deleted ${existingRecord.document.original.fileName} from local storage.`
+            : "Deleted saved project from local storage."
+      );
     } finally {
       setProjectBusyId(null);
+    }
+  }
+
+  async function handleUndoDeleteProject() {
+    const pending = deletedProjectUndo;
+    if (!pending) return;
+    if (deleteUndoTimerRef.current) {
+      clearTimeout(deleteUndoTimerRef.current);
+      deleteUndoTimerRef.current = null;
+    }
+    setDeletedProjectUndo(null);
+    const res = await saveSessionRecord(pending.record);
+    if (res.ok) {
+      if (pending.wasActive && docRef.current?.id === pending.record.id) {
+        deletedActiveProjectRef.current = false;
+        setActiveProjectId(pending.record.id);
+        setSaveStatus("saved");
+      }
+      await refreshProjectLibrary();
+      setStatus("ready");
+      setMessage(`Restored ${pending.record.document.original.fileName} to Recent Projects.`);
+    } else {
+      setStatus("error");
+      setMessage(res.message || "Could not restore deleted project.");
     }
   }
 
@@ -2357,9 +2930,7 @@ export default function App() {
       }
       autosaveSeqRef.current += 1;
       pendingAutosaveRef.current = false;
-      const lib = await listSessionSummaries();
-      const results = await Promise.all(lib.summaries.map(s => deleteSessionById(s.id)));
-      const cleared = results.every(Boolean);
+      const cleared = await clearAllSessions();
       await refreshProjectLibrary();
       if (cleared) {
         setSaveStatus("idle");
@@ -2381,7 +2952,7 @@ export default function App() {
       openImage(file);
     } catch (error) {
       setStatus("error");
-      setMessage(getClipboardErrorMessage(error, "Could not paste image. Press Ctrl+V to paste."));
+      setMessage(getClipboardErrorMessage(error, `Could not paste image. Press ${primaryMod}+V to paste.`));
     }
   }
 
@@ -2390,8 +2961,19 @@ export default function App() {
     let targetCanvas: HTMLCanvasElement | null = null;
     if (workspace === "cutout" && cutoutActive) {
       targetCanvas = materializeFullResCutout(cutoutFeather, cutoutThreshold);
+    } else if (showResult && resultCanvasRef.current) {
+      targetCanvas = resultCanvasRef.current;
+    } else if (hasEditPreview) {
+      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+      if (base) {
+        targetCanvas = applyCanvasAdjustments(
+          base,
+          adj,
+          adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
+        );
+      }
     } else {
-      targetCanvas = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+      targetCanvas = imageCanvas.current;
     }
     if (!targetCanvas) return;
     try {
@@ -2498,6 +3080,94 @@ export default function App() {
     }
     ctx.restore();
   }
+
+  function drawSegmentPreview(
+    ctx: CanvasRenderingContext2D,
+    cw: number,
+    ch: number,
+    patch: MaskPatch | null,
+    points: readonly SegmentPromptPoint[],
+    renderedScale: number = getOverlayRenderedScale()
+  ) {
+    if (patch && patch.rect.w > 0 && patch.rect.h > 0) {
+      const { rect, data } = patch;
+      const off = document.createElement("canvas");
+      off.width = rect.w;
+      off.height = rect.h;
+      const octx = off.getContext("2d");
+      if (octx) {
+        const img = octx.createImageData(rect.w, rect.h);
+        const w = rect.w;
+        const h = rect.h;
+        for (let y = 0; y < h; y++) {
+          const row = y * w;
+          for (let x = 0; x < w; x++) {
+            const idx = row + x;
+            if (data[idx] === 0) continue;
+            const isEdge =
+              x === 0 ||
+              y === 0 ||
+              x === w - 1 ||
+              y === h - 1 ||
+              data[idx - 1] === 0 ||
+              data[idx + 1] === 0 ||
+              data[idx - w] === 0 ||
+              data[idx + w] === 0;
+            const off4 = idx * 4;
+            img.data[off4] = 112;
+            img.data[off4 + 1] = 223;
+            img.data[off4 + 2] = 185;
+            img.data[off4 + 3] = isEdge ? 235 : 102;
+          }
+        }
+        octx.putImageData(img, 0, 0);
+        ctx.drawImage(off, rect.x, rect.y);
+      }
+    }
+
+    if (points.length === 0) return;
+    const invScale = 1 / Math.max(0.01, renderedScale);
+    const radius = Math.max(4, Math.min(Math.max(cw, ch) * 0.04, 10 * invScale));
+    const ringW = Math.max(1.2, 2 * invScale);
+    const plusHalf = radius * 0.48;
+
+    ctx.save();
+    for (const pt of points) {
+      const isInclude = pt.label === 1;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = isInclude ? "#22c55e" : "#f43f5e";
+      ctx.fill();
+      ctx.lineWidth = ringW;
+      ctx.strokeStyle = "#0b0f15";
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = Math.max(1.2, 2 * invScale);
+      ctx.lineCap = "round";
+      ctx.moveTo(pt.x - plusHalf, pt.y);
+      ctx.lineTo(pt.x + plusHalf, pt.y);
+      if (isInclude) {
+        ctx.moveTo(pt.x, pt.y - plusHalf);
+        ctx.lineTo(pt.x, pt.y + plusHalf);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  useEffect(() => {
+    if (workspace !== "restore" || showResult || !fileName) return;
+    if (tool !== "object") return;
+    if (segmentPoints.length === 0 && !segmentPreviewPatch) {
+      paintOverlay(null);
+      return;
+    }
+    paintOverlay(null, (ctx, cw, ch) => {
+      drawSegmentPreview(ctx, cw, ch, segmentPreviewPatch, segmentPoints);
+    });
+  }, [workspace, showResult, fileName, tool, segmentPoints, segmentPreviewPatch, zoom, showMask, paintOverlay]);
 
   function renderCropOverlay(r: Rect | null) {
     const overlay = overlayCanvas.current;
@@ -2635,6 +3305,7 @@ export default function App() {
     shapeStartRef.current = null;
     lassoPtsRef.current = [];
     cutoutLastPtRef.current = null;
+    cutoutActiveStrokeRef.current = [];
 
     if (canCrop) {
       const prevCrop = strokeStartCropRectRef.current;
@@ -2644,22 +3315,80 @@ export default function App() {
       } else {
         paintOverlay(null);
       }
+    } else if (canPaintCutout) {
+      replayCutoutTouchup(cutoutCommandIdxRef.current);
     } else if (!canPaintCutout && (tool === "brush" || tool === "eraser")) {
       replayMask(commandIdxRef.current);
       paintOverlay(null);
     } else if (!canPaintCutout && (tool === "box" || tool === "lasso")) {
       paintOverlay(null);
+    } else if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+      const active = retouchActiveRef.current;
+      retouchActiveRef.current = null;
+      if (active && imageCanvas.current) {
+        const bctx = imageCanvas.current.getContext("2d");
+        if (bctx) {
+          const imgData = new ImageData(new Uint8ClampedArray(active.preStrokeRgba), active.width, active.height);
+          bctx.putImageData(imgData, 0, 0);
+        }
+      }
+      renderRetouchOverlay();
     }
   };
+
+  const isRetouchTool = workspace === "restore" && (tool === "clone" || tool === "heal");
+  const activeRetouchSettings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+  const activeBrushSize = tool === "clone" || tool === "heal" ? activeRetouchSettings.brush : brush;
+
+  const renderRetouchOverlay = useCallback(
+    (targetPt?: Point | null) => {
+      if (workspace !== "restore" || showResult || (tool !== "clone" && tool !== "heal")) {
+        return;
+      }
+      const anchor = retouchSourceRef.current;
+      if (!anchor) {
+        paintOverlay(null);
+        return;
+      }
+      const active = retouchActiveRef.current;
+      const settings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+      const pt = targetPt !== undefined ? targetPt : retouchHoverPtRef.current;
+      let displaySource: Point = anchor;
+      if (active && pt) {
+        displaySource = { x: pt.x + active.offsetX, y: pt.y + active.offsetY };
+      } else if (settings.aligned && retouchAlignedOffsetRef.current && pt) {
+        displaySource = {
+          x: pt.x + retouchAlignedOffsetRef.current.x,
+          y: pt.y + retouchAlignedOffsetRef.current.y
+        };
+      }
+      paintOverlay(null, (ctx, cw, ch) => {
+        drawRetouchOverlay(ctx, cw, ch, displaySource, pt, active ? settings.brush : 0);
+      });
+    },
+    [paintOverlay, retouchSettings, showResult, tool, workspace]
+  );
+
+  useEffect(() => {
+    if (workspace === "restore" && !showResult && (tool === "clone" || tool === "heal")) {
+      renderRetouchOverlay();
+    } else if (workspace === "restore" && !showResult) {
+      setPickingRetouchSource(false);
+      paintOverlay(null);
+    }
+  }, [docVersion, paintOverlay, renderRetouchOverlay, showResult, tool, workspace, retouchSource]);
 
   const brushCursorEnabled = shouldShowBrushCursor({
     workspace,
     tool,
+    cutoutActive,
     hasImage: Boolean(fileName),
     busy,
     showResult,
     spaceDown,
-    isPanning: false
+    isPanning: false,
+    pickingSource: pickingRetouchSource,
+    altDown
   });
 
   const hideBrushCursor = useCallback(() => {
@@ -2680,20 +3409,24 @@ export default function App() {
     const visible = shouldShowBrushCursor({
       workspace,
       tool,
+      cutoutActive,
       hasImage: Boolean(fileName),
       busy,
       showResult,
       spaceDown,
       isPanning: panningRef.current,
-      pointerType: hover.pointerType
+      pointerType: hover.pointerType,
+      pickingSource: pickingRetouchSource,
+      altDown
     });
     if (!visible) {
       ring.style.display = "none";
       return;
     }
 
+    const activeBrushSize = workspace === "cutout" ? cutoutBrushSize : brush;
     const canvasRect = canvas.getBoundingClientRect();
-    const diameter = computeBrushCursorDiameter(brush, canvas.width, canvasRect.width);
+    const diameter = computeBrushCursorDiameter(activeBrushSize, canvas.width, canvasRect.width);
     if (diameter <= 0) {
       ring.style.display = "none";
       return;
@@ -2702,12 +3435,12 @@ export default function App() {
     const stageRect = stage.getBoundingClientRect();
     const x = hover.clientX - stageRect.left;
     const y = hover.clientY - stageRect.top;
-    ring.classList.toggle("is-clamped", isBrushCursorClamped(brush, canvas.width, canvasRect.width));
+    ring.classList.toggle("is-clamped", isBrushCursorClamped(activeBrushSize, canvas.width, canvasRect.width));
     ring.style.width = `${diameter}px`;
     ring.style.height = `${diameter}px`;
     ring.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
     ring.style.display = "block";
-  }, [brush, busy, fileName, showResult, spaceDown, tool, workspace]);
+  }, [activeBrushSize, altDown, brush, busy, cutoutActive, cutoutBrushSize, fileName, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
 
   syncBrushCursorRef.current = syncBrushCursor;
 
@@ -2896,7 +3629,7 @@ export default function App() {
     if (mode === "add") {
       setMaskBounds(mergeBounds(preSeedBounds, appliedRect));
     } else {
-      recomputeBoundsFromMask();
+      recomputeBoundsFromMask(preSeedBounds);
     }
     paintOverlay(appliedRect);
     const label = activeTool === "wand" ? "Wand" : "Color Range";
@@ -2973,7 +3706,7 @@ export default function App() {
       if (seed.mode === "add") {
         setMaskBounds(appliedRect ? mergeBounds(seed.preSeedBounds, appliedRect) : seed.preSeedBounds);
       } else {
-        recomputeBoundsFromMask();
+        recomputeBoundsFromMask(seed.preSeedBounds);
       }
       paintOverlay(dirtyRect);
     } catch {
@@ -3028,7 +3761,8 @@ export default function App() {
   async function runMorphOp(op: MorphOp) {
     const mask = maskCanvas.current;
     if (!mask || !fileName || busy || showResult) return;
-    if (!maskBoundsRef.current) {
+    const currentBounds = maskBoundsRef.current;
+    if (!currentBounds) {
       setMessage("Select a mask region first before refining.");
       return;
     }
@@ -3038,22 +3772,30 @@ export default function App() {
     const activeDocId = docIdRef.current;
     const mctx = mask.getContext("2d", { willReadFrequently: true })!;
     const r = morphRadius;
-    let dirtyRect: Rect | null = null;
+    const dirtyRect = computeMorphDirtyRect(currentBounds, mask.width, mask.height, op, r);
+    if (!dirtyRect) return;
+
+    let nextBounds: Rect | null = null;
 
     if (mask.width * mask.height <= LARGE_IMAGE_PIXELS) {
-      dirtyRect = applyMorphToCanvas(mctx, mask.width, mask.height, op, r, maskBoundsRef.current);
+      const res = applyMorphToCanvas(mctx, mask.width, mask.height, op, r, currentBounds);
+      if (!res.dirtyRect) return;
+      nextBounds = res.nextBounds;
     } else {
-      const imgData = mctx.getImageData(0, 0, mask.width, mask.height);
-      const copyBuf = imgData.data.buffer.slice(0);
-      const res = await new Promise<{ rgba: ArrayBuffer; dirtyRect: Rect | null }>((resolve, reject) => {
+      const roiImg = mctx.getImageData(dirtyRect.x, dirtyRect.y, dirtyRect.w, dirtyRect.h);
+      const roiBuf = roiImg.data.buffer;
+      const res = await new Promise<{ rgba: ArrayBuffer; dirtyRect: Rect; nextBounds: Rect | null }>((resolve, reject) => {
         const worker = getMaskWorker();
         const onMessage = (event: MessageEvent) => {
           const msg = event.data;
           if (msg.requestId !== requestId) return;
           worker.removeEventListener("message", onMessage);
           worker.removeEventListener("error", onError);
-          if (msg.type === "morphResult") resolve({ rgba: msg.rgba, dirtyRect: msg.dirtyRect });
-          else if (msg.type === "error") reject(new Error(msg.message));
+          if (msg.type === "morphResult") {
+            resolve({ rgba: msg.rgba, dirtyRect: msg.dirtyRect, nextBounds: msg.nextBounds });
+          } else if (msg.type === "error") {
+            reject(new Error(msg.message));
+          }
         };
         const onError = (err: ErrorEvent) => {
           worker.removeEventListener("message", onMessage);
@@ -3066,33 +3808,24 @@ export default function App() {
           {
             type: "morph",
             requestId,
-            maskRgba: copyBuf,
-            width: mask.width,
-            height: mask.height,
+            roiRgba: roiBuf,
+            dirtyRect,
             op,
-            radius: r,
-            bounds: maskBoundsRef.current
+            radius: r
           },
-          [copyBuf]
+          [roiBuf]
         );
       });
       if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current) return;
-      dirtyRect = res.dirtyRect;
-      if (dirtyRect) {
-        mctx.putImageData(
-          new ImageData(new Uint8ClampedArray(res.rgba), mask.width, mask.height),
-          0,
-          0,
-          dirtyRect.x,
-          dirtyRect.y,
-          dirtyRect.w,
-          dirtyRect.h
-        );
-      }
+      mctx.putImageData(
+        new ImageData(new Uint8ClampedArray(res.rgba), res.dirtyRect.w, res.dirtyRect.h),
+        res.dirtyRect.x,
+        res.dirtyRect.y
+      );
+      nextBounds = res.nextBounds;
     }
 
-    if (!dirtyRect) return;
-    recomputeBoundsFromMask();
+    setMaskBounds(nextBounds);
     pushCommand({ kind: "morph", op, radius: r });
     paintOverlay(dirtyRect);
     const opLabel =
@@ -3118,6 +3851,7 @@ export default function App() {
         showResult,
         canPaint,
         canCrop,
+        isHandPan,
         isTextOverlayTarget
       })
     ) {
@@ -3143,17 +3877,16 @@ export default function App() {
 
   function toggleEyedropper(target: NonNullable<EyedropperTarget>) {
     if (!fileName || busy || showResult) return;
-    setEyedropperTarget(prev => {
-      const next = prev === target ? null : target;
-      if (next === "wb") {
-        setMessage("White balance eyedropper active: click a neutral gray or white area on the canvas (Esc to cancel).");
-      } else if (next) {
-        setMessage("Color eyedropper active: click any pixel on the canvas to sample its color (Esc to cancel).");
-      } else {
-        setMessage("Eyedropper cancelled.");
-      }
-      return next;
-    });
+    const next = eyedropperTarget === target ? null : target;
+    setEyedropperTarget(next);
+    if (next === "wb") {
+      setActiveEditSection("color");
+      setMessage("White balance eyedropper active: click a neutral gray or white area on the canvas (Esc to cancel).");
+    } else if (next) {
+      setMessage("Color eyedropper active: click any pixel on the canvas to sample its color (Esc to cancel).");
+    } else {
+      setMessage("Eyedropper cancelled.");
+    }
   }
 
   function handleEyedropperSample(p: Point, target: NonNullable<EyedropperTarget>) {
@@ -3199,6 +3932,7 @@ export default function App() {
           sumG / count,
           sumB / count
         );
+        setActiveEditSection("color");
         setAdj(a => ({ ...a, temperature, tint }));
         setEditShowBefore(false);
         setMessage(
@@ -3288,6 +4022,7 @@ export default function App() {
       return;
     }
     if (eyedropperTarget && !spaceDown && e.button === 0) {
+      e.stopPropagation();
       const p = pointerPosition(e);
       handleEyedropperSample(p, eyedropperTarget);
       return;
@@ -3298,9 +4033,113 @@ export default function App() {
 
     const p = pointerPosition(e);
 
+    if (!canPaintCutout && canPaint && tool === "object") {
+      if (e.button !== 0 && e.button !== 2) return;
+      e.preventDefault();
+      const label: 0 | 1 =
+        e.button === 2 || e.altKey ? 0 : segmentPromptMode === "include" ? 1 : 0;
+      const nextPoints: SegmentPromptPoint[] = [...segmentPointsRef.current, { x: p.x, y: p.y, label }];
+      void runSegmentForPoints(nextPoints);
+      return;
+    }
+
     if (!canPaintCutout && canPaint && (tool === "wand" || tool === "colorRange")) {
       const effectiveMode: SelectionMode = e.altKey ? "subtract" : selectionMode;
       void runSelectionAtPoint(p, tool, effectiveMode, tolerance, contiguous);
+      return;
+    }
+
+    if (!canPaintCutout && canPaint && (tool === "clone" || tool === "heal")) {
+      if (e.altKey || pickingRetouchSource) {
+        const clampedPt: Point = {
+          x: Math.max(0, Math.min(maskCanvas.current.width - 1, Math.round(p.x))),
+          y: Math.max(0, Math.min(maskCanvas.current.height - 1, Math.round(p.y)))
+        };
+        retouchSourceRef.current = clampedPt;
+        retouchAlignedOffsetRef.current = null;
+        retouchHoverPtRef.current = clampedPt;
+        setRetouchSource(clampedPt);
+        setPickingRetouchSource(false);
+        setMessage(`Retouch source set at (${clampedPt.x}, ${clampedPt.y}). Drag on the canvas to ${tool === "clone" ? "clone" : "heal"}.`);
+        renderRetouchOverlay(clampedPt);
+        return;
+      }
+
+      if (!retouchSourceRef.current) {
+        setMessage("Set a source point first: Alt+click on the canvas or click Pick source.");
+        return;
+      }
+
+      const base = imageCanvas.current;
+      if (!base) return;
+      const bctx = base.getContext("2d", { willReadFrequently: true });
+      if (!bctx) return;
+
+      clearActiveSeed();
+      drawingRef.current = true;
+      strokeStartTimeRef.current = performance.now();
+      activeDrawingPointerIdRef.current = e.pointerId;
+      e.currentTarget.setPointerCapture(e.pointerId);
+
+      const settings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+      const anchor = retouchSourceRef.current;
+      let offsetX: number;
+      let offsetY: number;
+      if (settings.aligned && retouchAlignedOffsetRef.current) {
+        offsetX = retouchAlignedOffsetRef.current.x;
+        offsetY = retouchAlignedOffsetRef.current.y;
+      } else {
+        offsetX = anchor.x - p.x;
+        offsetY = anchor.y - p.y;
+        if (settings.aligned) {
+          retouchAlignedOffsetRef.current = { x: offsetX, y: offsetY };
+        }
+      }
+
+      const w = base.width;
+      const h = base.height;
+      const preStrokeRgba = new Uint8ClampedArray(bctx.getImageData(0, 0, w, h).data);
+      const workingRgba = new Uint8ClampedArray(preStrokeRgba);
+      const maskAlpha = new Uint8Array(w * h);
+
+      const dirty = applyCloneDab(preStrokeRgba, workingRgba, {
+        width: w,
+        height: h,
+        dstX: p.x,
+        dstY: p.y,
+        srcX: p.x + offsetX,
+        srcY: p.y + offsetY,
+        radius: Math.max(0.5, settings.brush / 2),
+        hardness: settings.hardness,
+        opacity: settings.opacity,
+        maskAlpha,
+        baseRgba: preStrokeRgba
+      });
+
+      if (dirty) {
+        const patch = new ImageData(dirty.w, dirty.h);
+        for (let row = 0; row < dirty.h; row++) {
+          const srcStart = ((dirty.y + row) * w + dirty.x) * 4;
+          patch.data.set(workingRgba.subarray(srcStart, srcStart + dirty.w * 4), row * dirty.w * 4);
+        }
+        bctx.putImageData(patch, dirty.x, dirty.y);
+      }
+
+      retouchActiveRef.current = {
+        tool,
+        width: w,
+        height: h,
+        offsetX,
+        offsetY,
+        preStrokeRgba,
+        workingRgba,
+        maskAlpha,
+        strokeBounds: dirty,
+        lastPt: p,
+        docId: docIdRef.current
+      };
+      retouchHoverPtRef.current = p;
+      renderRetouchOverlay(p);
       return;
     }
 
@@ -3313,6 +4152,7 @@ export default function App() {
 
     if (canPaintCutout) {
       cutoutLastPtRef.current = p;
+      cutoutActiveStrokeRef.current = [p];
       drawCutoutTouchupStroke([p]);
       return;
     }
@@ -3368,10 +4208,59 @@ export default function App() {
         const target = hitTestCrop(p, cropRectRef.current, getOverlayRenderedScale());
         const nextCursor = cursorForCropTarget(target, false);
         setCropCursor(prev => (prev === nextCursor ? prev : nextCursor));
+      } else if (!canPaintCutout && canPaint && (tool === "clone" || tool === "heal") && retouchSourceRef.current && maskCanvas.current) {
+        const p = pointerPosition(e);
+        retouchHoverPtRef.current = p;
+        renderRetouchOverlay(p);
       }
       return;
     }
     const p = pointerPosition(e);
+
+    if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+      const active = retouchActiveRef.current;
+      const base = imageCanvas.current;
+      if (!active || !base) return;
+      const prev = active.lastPt;
+      const dx = p.x - prev.x;
+      const dy = p.y - prev.y;
+      if (dx * dx + dy * dy < 2) return;
+
+      const settings = active.tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+      const dirty = applyCloneStrokeSegment(
+        active.preStrokeRgba,
+        active.workingRgba,
+        active.width,
+        active.height,
+        prev.x,
+        prev.y,
+        p.x,
+        p.y,
+        active.offsetX,
+        active.offsetY,
+        settings.brush,
+        settings.hardness,
+        settings.opacity,
+        active.maskAlpha,
+        active.preStrokeRgba
+      );
+      active.lastPt = p;
+      retouchHoverPtRef.current = p;
+      if (dirty) {
+        active.strokeBounds = mergeBounds(active.strokeBounds, dirty);
+        const bctx = base.getContext("2d");
+        if (bctx) {
+          const patch = new ImageData(dirty.w, dirty.h);
+          for (let row = 0; row < dirty.h; row++) {
+            const srcStart = ((dirty.y + row) * active.width + dirty.x) * 4;
+            patch.data.set(active.workingRgba.subarray(srcStart, srcStart + dirty.w * 4), row * dirty.w * 4);
+          }
+          bctx.putImageData(patch, dirty.x, dirty.y);
+        }
+      }
+      renderRetouchOverlay(p);
+      return;
+    }
 
     if (canPaintCutout) {
       const prev = cutoutLastPtRef.current || p;
@@ -3379,6 +4268,7 @@ export default function App() {
       const dy = p.y - prev.y;
       if (dx * dx + dy * dy < 4) return;
       cutoutLastPtRef.current = p;
+      cutoutActiveStrokeRef.current.push(p);
       drawCutoutTouchupStroke([prev, p]);
       return;
     }
@@ -3466,6 +4356,11 @@ export default function App() {
 
     if (canPaintCutout) {
       cutoutLastPtRef.current = null;
+      const pts = cutoutActiveStrokeRef.current;
+      cutoutActiveStrokeRef.current = [];
+      if (pts.length > 0) {
+        pushCutoutCommand({ kind: "stroke", mode: cutoutBrushMode, size: cutoutBrushSize, points: pts });
+      }
       if (cutoutRafRef.current !== null) {
         cancelAnimationFrame(cutoutRafRef.current);
         cutoutRafRef.current = null;
@@ -3504,13 +4399,134 @@ export default function App() {
       return;
     }
 
+    if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+      const active = retouchActiveRef.current;
+      retouchActiveRef.current = null;
+      if (!active || !active.strokeBounds) {
+        renderRetouchOverlay(p);
+        return;
+      }
+
+      const currentState = docStatesRef.current[docStateIdxRef.current];
+      const currentCrop = currentState?.crop;
+      let existingMaskCopy: HTMLCanvasElement | undefined;
+      if (maskBoundsRef.current && maskCanvas.current) {
+        existingMaskCopy = document.createElement("canvas");
+        existingMaskCopy.width = maskCanvas.current.width;
+        existingMaskCopy.height = maskCanvas.current.height;
+        existingMaskCopy.getContext("2d")!.drawImage(maskCanvas.current, 0, 0);
+      }
+
+      if (active.tool === "clone") {
+        const scratch = document.createElement("canvas");
+        scratch.width = active.width;
+        scratch.height = active.height;
+        const sctx = scratch.getContext("2d")!;
+        sctx.putImageData(new ImageData(new Uint8ClampedArray(active.workingRgba), active.width, active.height), 0, 0);
+        pushDocumentState(
+          scratch,
+          { id: String(Date.now()), kind: "retouch", label: "Clone Stamp", tool: "clone" },
+          currentCrop,
+          existingMaskCopy,
+          { preserveViewport: true }
+        );
+        setMessage("Committed Clone Stamp stroke to Edit History.");
+        renderRetouchOverlay(p);
+        return;
+      }
+
+      const roi = computeHealRoi(active.strokeBounds, active.width, active.height, HEAL_BOUNDARY_RING_PX);
+      if (!roi) {
+        renderRetouchOverlay(p);
+        return;
+      }
+      const { targetRgba, sourceRgba, maskAlpha } = extractHealRoiBuffers(
+        active.preStrokeRgba,
+        active.width,
+        active.height,
+        active.maskAlpha,
+        roi,
+        active.offsetX,
+        active.offsetY
+      );
+      const blendMode = retouchSettings.heal.blendMode;
+      const runEpoch = cancelEpochRef.current;
+
+      setBusy(true);
+      setStatus("running");
+      setProgress(null);
+      setMessage("Blending Healing Brush stroke…");
+
+      void (async () => {
+        try {
+          const res = await runWorkerTask(
+            {
+              type: "heal",
+              width: roi.w,
+              height: roi.h,
+              blendMode,
+              targetRgba: targetRgba.buffer,
+              sourceRgba: sourceRgba.buffer,
+              maskAlpha: maskAlpha.buffer
+            },
+            [targetRgba.buffer, sourceRgba.buffer, maskAlpha.buffer]
+          );
+
+          if (runEpoch !== cancelEpochRef.current || active.docId !== docIdRef.current) {
+            return;
+          }
+
+          const scratch = document.createElement("canvas");
+          scratch.width = active.width;
+          scratch.height = active.height;
+          const sctx = scratch.getContext("2d")!;
+          sctx.putImageData(new ImageData(new Uint8ClampedArray(active.preStrokeRgba), active.width, active.height), 0, 0);
+          sctx.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), roi.x, roi.y);
+
+          pushDocumentState(
+            scratch,
+            { id: String(Date.now()), kind: "retouch", label: "Healing Brush", tool: "heal" },
+            currentCrop,
+            existingMaskCopy,
+            { preserveViewport: true }
+          );
+          setStatus("ready");
+          setProgress(null);
+          setMessage("Committed Healing Brush stroke to Edit History.");
+        } catch (err) {
+          if (active.docId === docIdRef.current && imageCanvas.current) {
+            const bctx = imageCanvas.current.getContext("2d");
+            if (bctx) {
+              bctx.putImageData(
+                new ImageData(new Uint8ClampedArray(active.preStrokeRgba), active.width, active.height),
+                0,
+                0
+              );
+            }
+          }
+          if (isAbortError(err) || runEpoch !== cancelEpochRef.current) {
+            setStatus("ready");
+            setProgress(null);
+            setMessage("Healing cancelled.");
+          } else {
+            setStatus("error");
+            setProgress(null);
+            setMessage(err instanceof Error ? err.message : "Healing Brush failed.");
+          }
+        } finally {
+          setBusy(false);
+        }
+      })();
+      return;
+    }
+
     if (tool === "brush" || tool === "eraser") {
       lastPtRef.current = null;
       const pts = activeStrokeRef.current;
       activeStrokeRef.current = [];
       if (pts.length > 0) {
         pushCommand({ kind: "stroke", eraser: tool === "eraser", brush, hardness, opacity, points: pts });
-        if (tool === "eraser") recomputeBoundsFromMask();
+        if (tool === "eraser") recomputeBoundsFromMask(maskBoundsRef.current);
       }
     } else if (tool === "box" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
@@ -3566,13 +4582,18 @@ export default function App() {
 
   function resetCrop() {
     if (docStatesRef.current.length === 0) return;
-    docStateIdxRef.current = 0;
-    const orig = docStatesRef.current[0];
-    loadWorkingCanvas(orig.canvas, orig.crop);
+    saveActiveMaskHistory();
+    const preCropIdx = findPreCropStateIndex(docStatesRef.current, docStateIdxRef.current);
+    if (preCropIdx < 0) return;
+    const preCropState = docStatesRef.current[preCropIdx];
+    pushDocumentState(
+      preCropState.canvas,
+      { id: String(Date.now()), kind: "restore", label: "Reset crop", regions: 0 },
+      preCropState.crop
+    );
     setCropMode(false);
     setCropPanMode(false);
-    scheduleAutosave(250);
-    setMessage("Reset to original working document.");
+    setMessage("Reverted crop and preserved earlier edits.");
   }
 
   function cancelCrop() {
@@ -3592,33 +4613,113 @@ export default function App() {
   cancelCropRef.current = cancelCrop;
   nudgeCropRef.current = nudgeCrop;
 
-  function switchWorkspace(nextTab: WorkspaceTab) {
+  function getActiveWorkspaceDraft(): ActiveWorkspaceDraft | null {
+    const committed = docStatesRef.current[docStateIdxRef.current];
+    const base = imageCanvas.current;
+    const outpaintCanvasModified = Boolean(
+      workspace === "expand" &&
+        committed &&
+        base &&
+        (base.width !== committed.canvas.width || base.height !== committed.canvas.height)
+    );
+    return inspectWorkspaceDraft({
+      workspace,
+      hasImage: Boolean(fileName),
+      showResult: showResult || showResultRef.current,
+      comparisonSource,
+      expandLeft,
+      expandRight,
+      expandTop,
+      expandBottom,
+      outpaintCanvasModified,
+      cutoutActive,
+      hasCropSelection: cropRect !== null,
+      textActive
+    });
+  }
+
+  function requestWorkspaceSwitch(nextTab: WorkspaceTab) {
     if (nextTab === workspace) return;
+    const activeDraft = getActiveWorkspaceDraft();
+    if (activeDraft) {
+      setPendingSwitch({ targetTab: nextTab, draft: activeDraft });
+      return;
+    }
+    switchWorkspace(nextTab);
+  }
+
+  function handleStayOnWorkspace() {
+    setPendingSwitch(null);
+  }
+
+  function handleDiscardAndSwitch() {
+    if (!pendingSwitch) return;
+    const { targetTab } = pendingSwitch;
+    setPendingSwitch(null);
+    switchWorkspace(targetTab);
+  }
+
+  function handleApplyAndSwitch() {
+    if (!pendingSwitch) return;
+    const { targetTab, draft } = pendingSwitch;
+    setPendingSwitch(null);
+    if (draft.kind === "comparison" || draft.kind === "cutout") {
+      useResultAsInput();
+    } else if (draft.kind === "crop") {
+      applyCrop();
+    } else if (draft.kind === "text") {
+      applyText();
+    }
+    switchWorkspace(targetTab, { skipDraftCleanup: true });
+  }
+
+  function performWorkspaceSwitch(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
+    if (nextTab === workspace) return;
+
+    setEyedropperTarget(null);
+    setPresetEditorMode(null);
+    if (nextTab !== "edit") setEditShowBefore(false);
 
     cancelPreviewFrame();
     clearEditPreviewCanvas();
 
-    if (workspace === "expand" && nextTab !== "expand") {
-      const committed = docStatesRef.current[docStateIdxRef.current];
-      const base = imageCanvas.current;
-      const hasOutpaintDraft =
-        expandLeft + expandRight + expandTop + expandBottom > 0 ||
-        Boolean(committed && base && (base.width !== committed.canvas.width || base.height !== committed.canvas.height));
-      if (hasOutpaintDraft) {
-        setExpandLeft(0);
-        setExpandRight(0);
-        setExpandTop(0);
-        setExpandBottom(0);
-        if (committed) {
-          loadWorkingCanvas(committed.canvas, committed.crop, undefined, {
-            preserveComparison: showResultRef.current
-          });
+    if (!options?.skipDraftCleanup) {
+      if (workspace === "expand" && nextTab !== "expand") {
+        const committed = docStatesRef.current[docStateIdxRef.current];
+        const base = imageCanvas.current;
+        const hasOutpaintDraft =
+          expandLeft + expandRight + expandTop + expandBottom > 0 ||
+          Boolean(committed && base && (base.width !== committed.canvas.width || base.height !== committed.canvas.height));
+        if (hasOutpaintDraft) {
+          setExpandLeft(0);
+          setExpandRight(0);
+          setExpandTop(0);
+          setExpandBottom(0);
+          if (committed) {
+            loadWorkingCanvas(committed.canvas, committed.crop);
+          }
         }
+      }
+
+      if (workspace === "cutout" && nextTab !== "cutout" && cutoutActive) {
+        clearCutoutState(true);
       }
     }
 
-    if (workspace === "cutout" && nextTab !== "cutout" && cutoutActive) {
-      clearCutoutState(true, showResultRef.current);
+    if (showResultRef.current || showResult) {
+      showResultRef.current = false;
+      setShowResult(false);
+      setComparisonSource(null);
+      setHoldingOriginal(false);
+      resultCanvasRef.current = null;
+      const base = imageCanvas.current;
+      if (base && base.width > 0 && base.height > 0) {
+        setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
+      }
+    }
+
+    if (workspace === "restore" && nextTab !== "restore" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+      clearSegmentDraft();
     }
 
     setTextActive(false);
@@ -3635,7 +4736,24 @@ export default function App() {
 
     workspaceRef.current = nextTab;
     setWorkspace(nextTab);
+    if (status === "error") {
+      setStatus("idle");
+    }
+    setMessage(
+      getWorkspaceReadyMessage(nextTab, Boolean(fileName), Boolean(fileName) && !isDefaultAdj(adj))
+    );
     if (docRef.current) scheduleAutosave(400);
+  }
+
+  function switchWorkspace(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
+    if (nextTab === workspace) return;
+
+    if (workspace === "edit" && nextTab !== "edit" && fileName && !isDefaultAdj(adj)) {
+      setPendingWorkspaceTab(nextTab);
+      return;
+    }
+
+    performWorkspaceSwitch(nextTab, options);
   }
 
   function goToPaintMask() {
@@ -3716,7 +4834,7 @@ export default function App() {
       commandsRef.current = [];
       commandIdxRef.current = 0;
       if (docRef.current) docRef.current.mask.commands = [];
-      recomputeBoundsFromMask();
+      checkpointBoundsRef.current = recomputeBoundsFromMask();
       invalidateMaskProxy();
       paintOverlay(null);
       syncHistoryFlags();
@@ -3787,13 +4905,43 @@ export default function App() {
     setMessage(`Flipped image ${h ? "horizontally" : "vertically"}.`);
   }
 
-  function applyAdjustments() {
+  function handleAutoTone() {
     const state = docStatesRef.current[docStateIdxRef.current];
     if (!state) return;
+    const stage = stageRef.current;
+    const { width, height } = computePreviewProxyDimensions(
+      state.canvas.width,
+      state.canvas.height,
+      stage?.clientWidth,
+      stage?.clientHeight,
+      window.devicePixelRatio || 1
+    );
+    if (!previewCtxRef.current) {
+      previewCtxRef.current = createPreviewAdjustmentContext();
+    }
+    previewCtxRef.current.syncSource(state.canvas, width, height);
+    const baseBuf = previewCtxRef.current.baseBuffer;
+    if (!baseBuf) return;
+    const baseHist = computeHistogram(baseBuf);
+    const auto = computeAutoTone(baseHist);
+    setAdj(a => ({
+      ...a,
+      levels: auto.levels,
+      temperature: auto.temperature,
+      tint: auto.tint
+    }));
+    setEditShowBefore(false);
+    setEyedropperTarget(null);
+    setMessage("Auto tone & white balance applied. Refine in Levels or Basic, then click Apply.");
+  }
+
+  function applyAdjustments(): boolean {
+    const state = docStatesRef.current[docStateIdxRef.current];
+    if (!state) return false;
     if (adjMaskOnly && !maskBoundsRef.current) {
       setStatus("error");
       setMessage("Paint a mask in Restore before applying mask-only adjustments.");
-      return;
+      return false;
     }
     cancelPreviewFrame();
     clearEditPreviewCanvas();
@@ -3803,6 +4951,7 @@ export default function App() {
     setEditShowBefore(false);
     setEyedropperTarget(null);
     setMessage("Adjustments applied to working image.");
+    return true;
   }
 
   function applyText() {
@@ -3922,6 +5071,84 @@ export default function App() {
     return requestControllerRef.current;
   }
 
+  function runInferenceTask<TResult>(
+    payload: Record<string, unknown>,
+    transfer: Transferable[],
+    options:
+      | {
+          signal?: AbortSignal;
+          onProgress?: (pct: number, label: string) => void;
+          onStatus?: (msg: string) => void;
+        }
+      | undefined,
+    config: {
+      downloadLabelPrefix: string;
+      handleTileProgress?: boolean;
+      extractResult: (msg: Record<string, unknown>) => TResult | undefined;
+    }
+  ): Promise<TResult> {
+    return getRequestController().run<TResult>(
+      payload,
+      transfer,
+      {
+        signal: options?.signal,
+        createAbortError: options?.signal ? () => new BatchCancelledError() : undefined,
+        onMessage: (msg) => {
+          if (msg.type === "progress") {
+            const loaded = Number(msg.loaded) || 0;
+            const total = Number(msg.total) || 0;
+            const mbLoaded = (loaded / 1048576).toFixed(1);
+            const label = typeof msg.label === "string" && msg.label ? msg.label : "model";
+            if (total > 0) {
+              const pct = Math.min(100, Math.round((loaded / total) * 100));
+              const mbTotal = (total / 1048576).toFixed(1);
+              const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
+              if (options?.onProgress) {
+                options.onProgress(pct, `${config.downloadLabelPrefix} · ${pct}%`);
+              } else {
+                setProgress(pct);
+              }
+              setMessage(text);
+            } else {
+              const text = `Downloading ${label}… ${mbLoaded} MB`;
+              options?.onStatus?.(text);
+              setMessage(text);
+            }
+          } else if (config.handleTileProgress && msg.type === "tileProgress") {
+            const current = Number(msg.current) || 0;
+            const total = Math.max(1, Number(msg.total) || 1);
+            const pct = Math.min(100, Math.round((current / total) * 100));
+            if (options?.onProgress) {
+              const actionLabel =
+                payload.type === "faceRestore"
+                  ? `Restoring faces · ${pct}%`
+                  : payload.modelKey === "denoise"
+                  ? `Denoising 1× · ${pct}%`
+                  : `Upscaling ${payload.modelKey === "span4x" ? "4×" : "2×"} · ${pct}%`;
+              options.onProgress(pct, actionLabel);
+            } else {
+              setProgress(pct);
+            }
+            setStatus("running");
+            if (typeof msg.message === "string") setMessage(msg.message);
+          } else if (msg.type === "status") {
+            const text = typeof msg.message === "string" ? msg.message : "";
+            if (options?.onStatus) {
+              options.onStatus(text);
+            } else {
+              setProgress(null);
+            }
+            setStatus("running");
+            if (typeof msg.message === "string") setMessage(msg.message);
+          } else {
+            return config.extractResult(msg);
+          }
+          return undefined;
+        }
+      }
+    );
+  }
+
   function cancelInference() {
     cancelEpochRef.current += 1;
     const cancelled = requestControllerRef.current?.cancel("Cancelled by user.") ?? false;
@@ -3952,11 +5179,60 @@ export default function App() {
         .catch(() => {});
     }
 
+    if (!modelKey || modelKey === "samEncoder" || modelKey === "samDecoder") {
+      segmentEmbeddingVersionRef.current = null;
+      setSegmentEmbeddingCached(false);
+    }
+
     setModelCacheRefreshToken(t => t + 1);
     if (announce) {
       const label = modelKey ? MODEL_CATALOG[modelKey]?.name ?? modelKey : "All cached AI models";
       setMessage(modelKey ? `Cleared ${label} from local model cache.` : `${label} cleared from local cache.`);
     }
+  }
+
+  async function downloadModel(
+    modelKey: ModelKey,
+    onProgress?: (info: ModelDownloadProgress) => void
+  ): Promise<void> {
+    const ortPath = new URL("ort/", window.location.href).href;
+    setPrefetchingModel(true);
+    try {
+      await getRequestController().run<boolean>(
+        { type: "prefetchModel", ortPath, modelKey },
+        [],
+        {
+          onMessage: msg => {
+            if (msg.type === "progress") {
+              onProgress?.({
+                loaded: Number(msg.loaded) || 0,
+                total: Number(msg.total) || 0
+              });
+              return undefined;
+            }
+            if (msg.type === "status" && typeof msg.message === "string") {
+              onProgress?.({
+                loaded: -1,
+                total: -1,
+                statusText: msg.message
+              });
+              return undefined;
+            }
+            if (msg.type === "modelPrefetched") {
+              return true;
+            }
+            return undefined;
+          }
+        }
+      );
+      setModelCacheRefreshToken(t => t + 1);
+    } finally {
+      setPrefetchingModel(false);
+    }
+  }
+
+  function cancelModelDownload(): void {
+    requestControllerRef.current?.cancel("Model download cancelled.");
   }
 
   function runWorkerTask(
@@ -3968,71 +5244,19 @@ export default function App() {
       onStatus?: (msg: string) => void;
     }
   ): Promise<{ rgba: ArrayBuffer; width: number; height: number; facesDetected?: number }> {
-    return getRequestController().run<{ rgba: ArrayBuffer; width: number; height: number; facesDetected?: number }>(
-      payload,
-      transfer,
-      {
-        signal: options?.signal,
-        createAbortError: options?.signal ? () => new BatchCancelledError() : undefined,
-        onMessage: (msg) => {
-          if (msg.type === "progress") {
-            const loaded = Number(msg.loaded) || 0;
-            const total = Number(msg.total) || 0;
-            const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "model";
-            if (total > 0) {
-              const pct = Math.min(100, Math.round((loaded / total) * 100));
-              const mbTotal = (total / 1048576).toFixed(1);
-              const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
-              if (options?.onProgress) {
-                options.onProgress(pct, `Downloading model · ${pct}%`);
-              } else {
-                setProgress(pct);
-              }
-              setMessage(text);
-            } else {
-              const text = `Downloading ${label}… ${mbLoaded} MB`;
-              options?.onStatus?.(text);
-              setMessage(text);
-            }
-          } else if (msg.type === "tileProgress") {
-            const current = Number(msg.current) || 0;
-            const total = Math.max(1, Number(msg.total) || 1);
-            const pct = Math.min(100, Math.round((current / total) * 100));
-            if (options?.onProgress) {
-              const actionLabel =
-                payload.type === "faceRestore"
-                  ? `Restoring faces · ${pct}%`
-                  : payload.modelKey === "denoise"
-                  ? `Denoising 1× · ${pct}%`
-                  : `Upscaling ${payload.modelKey === "span4x" ? "4×" : "2×"} · ${pct}%`;
-              options.onProgress(pct, actionLabel);
-            } else {
-              setProgress(pct);
-            }
-            setStatus("running");
-            if (typeof msg.message === "string") setMessage(msg.message);
-          } else if (msg.type === "status") {
-            const text = typeof msg.message === "string" ? msg.message : "";
-            if (options?.onStatus) {
-              options.onStatus(text);
-            } else {
-              setProgress(null);
-            }
-            setStatus("running");
-            setMessage(text);
-          } else if (msg.type === "result") {
-            return {
-              rgba: msg.rgba as ArrayBuffer,
-              width: Number(msg.width),
-              height: Number(msg.height),
-              facesDetected: typeof msg.facesDetected === "number" ? msg.facesDetected : undefined
-            };
-          }
-          return undefined;
-        }
+    return runInferenceTask(payload, transfer, options, {
+      downloadLabelPrefix: "Downloading model",
+      handleTileProgress: true,
+      extractResult: (msg) => {
+        if (msg.type !== "result") return undefined;
+        return {
+          rgba: msg.rgba as ArrayBuffer,
+          width: Number(msg.width),
+          height: Number(msg.height),
+          facesDetected: typeof msg.facesDetected === "number" ? msg.facesDetected : undefined
+        };
       }
-    );
+    });
   }
 
   function runCutoutTask(
@@ -4044,46 +5268,94 @@ export default function App() {
       onStatus?: (msg: string) => void;
     }
   ): Promise<{ alpha: ArrayBuffer; width: number; height: number; engine: Engine }> {
-    return getRequestController().run<{ alpha: ArrayBuffer; width: number; height: number; engine: Engine }>(
+    return runInferenceTask(payload, transfer, options, {
+      downloadLabelPrefix: "Downloading cutout model",
+      handleTileProgress: false,
+      extractResult: (msg) => {
+        if (msg.type !== "cutoutResult") return undefined;
+        return {
+          alpha: msg.alpha as ArrayBuffer,
+          width: Number(msg.width),
+          height: Number(msg.height),
+          engine: msg.engine as Engine
+        };
+      }
+    });
+  }
+
+  function runSegmentEncodeTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[]
+  ): Promise<{ imageVersion: number; engine: Engine; cached: boolean }> {
+    return getRequestController().run<{ imageVersion: number; engine: Engine; cached: boolean }>(
       payload,
       transfer,
       {
-        signal: options?.signal,
-        createAbortError: options?.signal ? () => new BatchCancelledError() : undefined,
         onMessage: (msg) => {
           if (msg.type === "progress") {
             const loaded = Number(msg.loaded) || 0;
             const total = Number(msg.total) || 0;
             const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "model";
+            const label = typeof msg.label === "string" && msg.label ? msg.label : "SlimSAM model";
             if (total > 0) {
               const pct = Math.min(100, Math.round((loaded / total) * 100));
               const mbTotal = (total / 1048576).toFixed(1);
-              const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
-              if (options?.onProgress) {
-                options.onProgress(pct, `Downloading cutout model · ${pct}%`);
-              } else {
-                setProgress(pct);
-              }
-              setMessage(text);
+              setProgress(pct);
+              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
             } else {
-              const text = `Downloading ${label}… ${mbLoaded} MB`;
-              options?.onStatus?.(text);
-              setMessage(text);
+              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
             }
           } else if (msg.type === "status") {
-            if (options?.onStatus) {
-              options.onStatus(String(msg.message ?? ""));
-            } else {
-              setProgress(null);
-            }
+            setProgress(null);
             setStatus("running");
             if (typeof msg.message === "string") setMessage(msg.message);
-          } else if (msg.type === "cutoutResult") {
+          } else if (msg.type === "segmentEncoded") {
             return {
-              alpha: msg.alpha as ArrayBuffer,
-              width: Number(msg.width),
-              height: Number(msg.height),
+              imageVersion: Number(msg.imageVersion),
+              engine: msg.engine as Engine,
+              cached: Boolean(msg.cached)
+            };
+          }
+          return undefined;
+        }
+      }
+    );
+  }
+
+  function runSegmentDecodeTask(
+    payload: Record<string, unknown>
+  ): Promise<{ imageVersion: number; patch: MaskPatch | null; iouScore: number; engine: Engine }> {
+    return getRequestController().run<{ imageVersion: number; patch: MaskPatch | null; iouScore: number; engine: Engine }>(
+      payload,
+      [],
+      {
+        onMessage: (msg) => {
+          if (msg.type === "progress") {
+            const loaded = Number(msg.loaded) || 0;
+            const total = Number(msg.total) || 0;
+            const mbLoaded = (loaded / 1048576).toFixed(1);
+            const label = typeof msg.label === "string" && msg.label ? msg.label : "SlimSAM Decoder";
+            if (total > 0) {
+              const pct = Math.min(100, Math.round((loaded / total) * 100));
+              const mbTotal = (total / 1048576).toFixed(1);
+              setProgress(pct);
+              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
+            } else {
+              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
+            }
+          } else if (msg.type === "status") {
+            setProgress(null);
+            setStatus("running");
+            if (typeof msg.message === "string") setMessage(msg.message);
+          } else if (msg.type === "segmentDecoded") {
+            const rawPatch = msg.patch as { rect: Rect; data: ArrayBuffer } | null;
+            const patch: MaskPatch | null = rawPatch
+              ? { rect: rawPatch.rect, data: new Uint8Array(rawPatch.data) }
+              : null;
+            return {
+              imageVersion: Number(msg.imageVersion),
+              patch,
+              iouScore: Number(msg.iouScore) || 0,
               engine: msg.engine as Engine
             };
           }
@@ -4093,10 +5365,167 @@ export default function App() {
     );
   }
 
-  async function addBatchFiles(fileList: FileList | File[]) {
-    const incoming = Array.from(fileList).filter(
-      f => f.type.startsWith("image/") || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)
+  async function runSegmentForPoints(
+    nextPoints: SegmentPromptPoint[],
+    overrides?: { engine?: Engine }
+  ) {
+    const base = imageCanvas.current;
+    if (!base || base.width <= 0 || base.height <= 0 || busyRef.current) return;
+
+    const prevPoints = segmentPointsRef.current;
+    const prevPatch = segmentPreviewPatchRef.current;
+    const activeEngine = overrides?.engine ?? engine;
+    const imageVersion = sourceImageVersionRef.current;
+    const runEpoch = cancelEpochRef.current;
+
+    segmentPointsRef.current = nextPoints;
+    setSegmentPoints(nextPoints);
+
+    if (nextPoints.length === 0) {
+      segmentPreviewPatchRef.current = null;
+      setSegmentPreviewPatch(null);
+      setStatus("ready");
+      setMessage("Object selection cleared · Click on an object to segment.");
+      return;
+    }
+
+    setBusy(true);
+    setInferenceError(null);
+    setProgress(null);
+    setStatus("running");
+
+    const ortPath = new URL("ort/", window.location.href).href;
+    let activeModelKey: ModelKey = "samEncoder";
+
+    try {
+      if (segmentEmbeddingVersionRef.current !== imageVersion) {
+        activeModelKey = "samEncoder";
+        setMessage("Encoding local SAM image embedding…");
+        const bctx = base.getContext("2d", { willReadFrequently: true })!;
+        const imgData = bctx.getImageData(0, 0, base.width, base.height);
+        const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
+        await runSegmentEncodeTask(
+          {
+            type: "segmentEncode",
+            ortPath,
+            engine: activeEngine,
+            imageVersion,
+            width: base.width,
+            height: base.height,
+            imageRgba: rgbaCopy
+          },
+          [rgbaCopy]
+        );
+        if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
+        segmentEmbeddingVersionRef.current = imageVersion;
+        setSegmentEmbeddingCached(true);
+        setModelCacheRefreshToken(t => t + 1);
+      }
+
+      activeModelKey = "samDecoder";
+      const decoded = await runSegmentDecodeTask({
+        type: "segmentDecode",
+        ortPath,
+        engine: activeEngine,
+        imageVersion,
+        points: nextPoints
+      });
+      if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
+
+      segmentPreviewPatchRef.current = decoded.patch;
+      setSegmentPreviewPatch(decoded.patch);
+      setModelCacheRefreshToken(t => t + 1);
+      setStatus("ready");
+      if (decoded.patch) {
+        const ptLabel = nextPoints.length === 1 ? "1 point" : `${nextPoints.length} points`;
+        setMessage(`Object mask ready (${ptLabel}) · Click to refine or press Apply mask.`);
+      } else {
+        setMessage("No object detected at those points · Click inside the object or press Reset.");
+      }
+    } catch (err) {
+      if (isAbortError(err) || cancelEpochRef.current !== runEpoch) {
+        segmentPointsRef.current = prevPoints;
+        setSegmentPoints(prevPoints);
+        segmentPreviewPatchRef.current = prevPatch;
+        setSegmentPreviewPatch(prevPatch);
+        setStatus("ready");
+        return;
+      }
+      segmentPointsRef.current = prevPoints;
+      setSegmentPoints(prevPoints);
+      segmentPreviewPatchRef.current = prevPatch;
+      setSegmentPreviewPatch(prevPatch);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
+      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
+      const errModelKey = err instanceof WorkerInferenceError && err.modelKey ? err.modelKey : activeModelKey;
+      setStatus("error");
+      setMessage(rawMessage);
+      setInferenceError({
+        code: errCode,
+        operation: "segment",
+        modelKey: errModelKey,
+        engine: errEngine,
+        rawMessage
+      });
+    } finally {
+      setBusy(false);
+      setProgress(null);
+    }
+  }
+
+  function undoSegmentPoint() {
+    if (busy || segmentPointsRef.current.length === 0) return;
+    const nextPoints = segmentPointsRef.current.slice(0, -1);
+    if (nextPoints.length === 0) {
+      clearSegmentDraft();
+      setStatus("ready");
+      setMessage("Object prompt cleared · Click on an object to segment.");
+      return;
+    }
+    void runSegmentForPoints(nextPoints);
+  }
+
+  function resetSegmentDraft() {
+    if (busy) return;
+    clearSegmentDraft();
+    setStatus("ready");
+    setMessage(
+      segmentEmbeddingCached
+        ? "Object selection reset · Cached embedding ready for next click."
+        : "Object selection reset."
     );
+  }
+
+  function applySegmentMask() {
+    const patch = segmentPreviewPatchRef.current;
+    const mask = maskCanvas.current;
+    if (!patch || !mask || busy) return;
+    const mctx = mask.getContext("2d", { willReadFrequently: true });
+    if (!mctx) return;
+    const applied = applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, selectionMode);
+    if (applied) {
+      if (selectionMode === "add") {
+        setMaskBounds(mergeBounds(maskBoundsRef.current, applied));
+      } else {
+        recomputeBoundsFromMask();
+      }
+      pushCommand({ kind: "patch", rect: patch.rect, data: patch.data, mode: selectionMode });
+    }
+    clearSegmentDraft();
+    paintOverlay(null);
+    setStatus("ready");
+    setMessage(
+      selectionMode === "add"
+        ? "Applied object mask to selection · Ready for Restore or refinement."
+        : "Subtracted object mask from selection."
+    );
+  }
+
+  async function addBatchFiles(fileList: FileList | File[], extraSkippedCount = 0) {
+    const rawFiles = Array.from(fileList);
+    const incoming = rawFiles.filter(isSupportedImageFile);
+    const skippedCount = rawFiles.length - incoming.length + extraSkippedCount;
     if (incoming.length === 0) {
       setStatus("error");
       setMessage("Please choose supported image files (PNG, JPG, WebP, or BMP).");
@@ -4139,8 +5568,36 @@ export default function App() {
 
     setBatchItems(prev => [...prev, ...newItems]);
     setStatus("ready");
-    setMessage(`Added ${newItems.length} ${newItems.length === 1 ? "image" : "images"} to batch queue.`);
+    const skippedNote =
+      skippedCount > 0
+        ? ` (skipped ${skippedCount} unsupported ${skippedCount === 1 ? "file" : "files"})`
+        : "";
+    setMessage(`Added ${newItems.length} ${newItems.length === 1 ? "image" : "images"} to batch queue${skippedNote}.`);
   }
+
+  function handleDroppedFiles(fileList: FileList | readonly File[] | null | undefined) {
+    const route = routeDroppedFiles(fileList, {
+      busy: busyRef.current || busy,
+      batchRunning: batchRunningRef.current || batchRunning
+    });
+    if (route.action === "ignore") return;
+    if (route.action === "blocked") {
+      setMessage(route.message);
+      return;
+    }
+    if (route.action === "unsupported") {
+      setStatus("error");
+      setMessage(route.message);
+      return;
+    }
+    if (route.action === "open-single") {
+      openImage(route.file);
+      return;
+    }
+    switchWorkspace("batch");
+    void addBatchFiles(route.files, route.skippedCount);
+  }
+  handleDroppedFilesRef.current = handleDroppedFiles;
 
   function handleBatchRecipeChange(nextRecipe: BatchRecipe) {
     setBatchRecipe(nextRecipe);
@@ -4197,6 +5654,7 @@ export default function App() {
       }
       return [];
     });
+    setInferenceError(prev => (prev?.batchItemName ? null : prev));
     setMessage("Batch queue cleared.");
   }
 
@@ -4214,22 +5672,82 @@ export default function App() {
     );
   }, []);
 
-  async function executeBatchRun(itemsToRun: BatchQueueItem[], fullQueueSnapshot: BatchQueueItem[]) {
-    if (batchRunning || busy || itemsToRun.length === 0) return;
+  async function executeBatchRun(
+    itemsToRun: BatchQueueItem[],
+    fullQueueSnapshot: BatchQueueItem[],
+    overrides?: { engine?: Engine }
+  ): Promise<BatchRunSummary | null> {
+    if (batchRunning || busy || itemsToRun.length === 0) return null;
 
+    const activeEngine = overrides?.engine ?? engine;
     const controller = new AbortController();
     batchAbortRef.current = controller;
+    setInferenceError(null);
     setBatchRunning(true);
     setStatus("running");
-    setProgress(null);
+    setProgress(0);
+    setBatchTelemetry({ progressPct: 0, etaMs: null });
     setMessage(`Running batch on ${itemsToRun.length} ${itemsToRun.length === 1 ? "image" : "images"}…`);
+
+    const totalToRun = itemsToRun.length;
+    const itemNameById = new Map(itemsToRun.map(it => [it.id, it.name]));
+    let finishedCount = 0;
+    let activeItemId: string | null = null;
+    let activeItemStartMs = 0;
+    let activeItemProgress = 0;
+    const recentDurationsMs: number[] = [];
+
+    const handleBatchItemUpdate = (itemId: string, patch: BatchItemUpdate) => {
+      updateBatchItem(itemId, patch);
+
+      if (patch.status === "processing") {
+        if (activeItemId !== itemId) {
+          activeItemId = itemId;
+          activeItemStartMs = performance.now();
+        }
+        activeItemProgress = patch.progress ?? 0;
+      } else if (patch.status === "done" || patch.status === "error") {
+        finishedCount += 1;
+        if (patch.status === "done" && activeItemId === itemId && activeItemStartMs > 0) {
+          const elapsed = Math.max(1, performance.now() - activeItemStartMs);
+          recentDurationsMs.push(elapsed);
+          if (recentDurationsMs.length > 5) recentDurationsMs.shift();
+        }
+        activeItemId = null;
+        activeItemStartMs = 0;
+        activeItemProgress = 0;
+      } else if (patch.status === "cancelled") {
+        activeItemId = null;
+        activeItemStartMs = 0;
+        activeItemProgress = 0;
+      } else if (typeof patch.progress === "number" && itemId === activeItemId) {
+        activeItemProgress = patch.progress;
+      }
+
+      if (patch.inferenceError) {
+        const errPayload = patch.inferenceError;
+        setInferenceError({
+          code: errPayload.code,
+          operation: errPayload.operation ?? (batchRecipe.cutout.enabled ? "cutout" : "enhance"),
+          modelKey: errPayload.modelKey,
+          engine: errPayload.engine ?? activeEngine,
+          rawMessage: errPayload.message,
+          batchItemName: itemNameById.get(itemId)
+        });
+      }
+
+      const aggregatePct = computeBatchProgressPct(finishedCount, activeItemProgress, totalToRun);
+      const etaMs = computeBatchEtaMs(recentDurationsMs, finishedCount, activeItemProgress, totalToRun);
+      setProgress(aggregatePct);
+      setBatchTelemetry({ progressPct: aggregatePct, etaMs });
+    };
 
     const ortPath = new URL("ort/", window.location.href).href;
     const runner = new BatchQueueRunner({
       decodeFile: decodeFileToCanvas,
       runCutoutWorker: ({ width, height, imageRgba, signal, onProgress }) =>
         runCutoutTask(
-          { type: "cutout", ortPath, engine, width, height, imageRgba },
+          { type: "cutout", ortPath, engine: activeEngine, width, height, imageRgba },
           [imageRgba],
           {
             signal,
@@ -4243,7 +5761,7 @@ export default function App() {
             ? {
                 type: "faceRestore",
                 ortPath,
-                engine,
+                engine: activeEngine,
                 width,
                 height,
                 fidelityPct: fidelityPct ?? 70,
@@ -4253,7 +5771,7 @@ export default function App() {
             : {
                 type: "enhance",
                 ortPath,
-                engine,
+                engine: activeEngine,
                 modelKey,
                 width,
                 height,
@@ -4279,10 +5797,21 @@ export default function App() {
       const summary = await runner.run(
         itemsToRun,
         batchRecipe,
-        updateBatchItem,
+        handleBatchItemUpdate,
         controller.signal,
         fullQueueSnapshot
       );
+      if (summary.lastInferenceError) {
+        const last = summary.lastInferenceError;
+        setInferenceError({
+          code: last.error.code,
+          operation: last.error.operation ?? (batchRecipe.cutout.enabled ? "cutout" : "enhance"),
+          modelKey: last.error.modelKey,
+          engine: last.error.engine ?? activeEngine,
+          rawMessage: last.error.message,
+          batchItemName: last.itemName
+        });
+      }
       if (summary.cancelled) {
         setStatus("ready");
         setMessage("Batch cancelled. Completed outputs remain ready to download.");
@@ -4295,9 +5824,11 @@ export default function App() {
         setStatus("ready");
         setMessage(`Batch complete: ${summary.completed} ${summary.completed === 1 ? "image" : "images"} processed locally.`);
       }
+      return summary;
     } finally {
       batchAbortRef.current = null;
       setBatchRunning(false);
+      setBatchTelemetry(null);
       setProgress(null);
     }
   }
@@ -4328,6 +5859,43 @@ export default function App() {
       setBatchItems(reset);
       void executeBatchRun(reset, reset);
     }
+  }
+
+  async function previewBatchItem(id: string): Promise<boolean> {
+    const current = batchItemsRef.current;
+    const target = current.find(i => i.id === id);
+    if (!target || batchRunning || busy) return false;
+    const currentHash = computeRecipeHash(batchRecipe);
+    if (target.status === "done" && target.outputBlob && !isBatchItemOutdated(target, currentHash)) {
+      return true;
+    }
+    const summary = await executeBatchRun([target], current);
+    return Boolean(summary && summary.completed === 1 && !summary.cancelled && summary.failed === 0);
+  }
+
+  function retryFailedBatchItems(overrides?: { engine?: Engine }) {
+    const current = batchItemsRef.current;
+    if (batchRunning || busy) return;
+    const failedItems = current.filter(i => i.status === "error");
+    if (failedItems.length === 0) return;
+    const failedIds = new Set(failedItems.map(i => i.id));
+    const nextQueue = current.map(i => {
+      if (!failedIds.has(i.id)) return i;
+      if (i.outputThumbnailUrl) URL.revokeObjectURL(i.outputThumbnailUrl);
+      return {
+        ...i,
+        status: "queued" as const,
+        progress: 0,
+        stageLabel: "Queued",
+        error: undefined,
+        appliedRecipeHash: undefined,
+        outputBlob: undefined,
+        outputThumbnailUrl: undefined
+      };
+    });
+    const toRun = nextQueue.filter(i => failedIds.has(i.id));
+    setBatchItems(nextQueue);
+    void executeBatchRun(toRun, nextQueue, overrides);
   }
 
   function retryBatchItem(id: string) {
@@ -4426,6 +5994,27 @@ export default function App() {
     scheduleAutosave(250);
   }
 
+  async function runSingleImageInference(
+    activeDocId: number,
+    options: ResolveInferenceErrorOptions,
+    task: () => Promise<void>
+  ): Promise<void> {
+    try {
+      await task();
+    } catch (err) {
+      if (docIdRef.current !== activeDocId) return;
+      const resolved = resolveInferenceError(err, options);
+      if (resolved.inferenceError) {
+        setInferenceError(resolved.inferenceError);
+      }
+      setStatus(resolved.status);
+      setProgress(resolved.progress);
+      setMessage(resolved.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function restore(overrides?: { engine?: Engine; procRes?: ProcRes }) {
     const image = imageCanvas.current;
     const mask = maskCanvas.current;
@@ -4457,103 +6046,91 @@ export default function App() {
 
     const ortPath = new URL("ort/", window.location.href).href;
 
-    try {
-      for (let i = 0; i < clusters.length; i++) {
-        if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
-        const { roi, inferW, inferH, downscaled } = clusters[i];
-        setMessage(
-          `Restoring region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`
-        );
-
-        const roiImgCanvas = document.createElement("canvas");
-        roiImgCanvas.width = inferW;
-        roiImgCanvas.height = inferH;
-        const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
-        roiImgCtx.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
-
-        const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
-        fillTransparentForInpaint(roiImgData, expandBg, expandSolid);
-
-        const roiMaskCanvas = document.createElement("canvas");
-        roiMaskCanvas.width = inferW;
-        roiMaskCanvas.height = inferH;
-        const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
-        rmCtx.imageSmoothingEnabled = false;
-        rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
-
-        const imgBuf = roiImgData.data.buffer;
-        const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
-
-        const res = await runWorkerTask(
-          { type: "run", ortPath, engine: activeEngine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
-          [imgBuf, maskBuf]
-        );
-        if (docIdRef.current !== activeDocId) return;
-
-        const rawRoi = document.createElement("canvas");
-        rawRoi.width = res.width;
-        rawRoi.height = res.height;
-        rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-
-        const roiScaled = document.createElement("canvas");
-        roiScaled.width = roi.w;
-        roiScaled.height = roi.h;
-        roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
-
-        const featherMaskCanvas = document.createElement("canvas");
-        featherMaskCanvas.width = roi.w;
-        featherMaskCanvas.height = roi.h;
-        const fmCtx = featherMaskCanvas.getContext("2d", { willReadFrequently: true })!;
-        if (featherPx > 0) fmCtx.filter = `blur(${featherPx}px)`;
-        fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
-        fmCtx.filter = "none";
-
-        const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
-        const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
-        const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
-        const maskRoi = fmCtx.getImageData(0, 0, roi.w, roi.h);
-        // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
-        for (let p = 0; p < maskRoi.data.length; p += 4) {
-          if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
-        }
-        const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
-        outCtx.putImageData(new ImageData(blended, roi.w, roi.h), roi.x, roi.y);
-      }
-
-      if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
-      setInferenceError(null);
-      setModelCacheRefreshToken(t => t + 1);
-      const cmpSrc: ComparisonSource = workspaceRef.current === "expand" ? "expand" : "restore";
-      await showComparison(
-        image,
-        outCanvas,
-        `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`,
-        cmpSrc
-      );
-    } catch (err) {
-      if (docIdRef.current !== activeDocId) return;
-      if (isAbortError(err)) {
-        setStatus("ready");
-        setProgress(null);
-        setMessage("Cancelled.");
-        return;
-      }
-      const detail = err instanceof Error ? err.message : String(err);
-      const workerErr = err instanceof WorkerInferenceError ? err : null;
-      setInferenceError({
-        code: workerErr?.code ?? "inference_error",
+    await runSingleImageInference(
+      activeDocId,
+      {
         operation: "restore",
-        modelKey: workerErr?.modelKey ?? "migan",
-        engine: workerErr?.engine ?? activeEngine,
+        defaultEngine: activeEngine,
+        defaultModelKey: "migan",
         procRes: activeProcRes,
-        rawMessage: detail
-      });
-      setStatus("error");
-      setProgress(null);
-      setMessage(`Inference failed: ${detail}. Try WASM if WebGPU ran out of memory, or lower ROI budget.`);
-    } finally {
-      setBusy(false);
-    }
+        formatFailureMessage: detail =>
+          `Inference failed: ${detail}. Try WASM if WebGPU ran out of memory, or lower ROI budget.`
+      },
+      async () => {
+        for (let i = 0; i < clusters.length; i++) {
+          if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
+          const { roi, inferW, inferH, downscaled } = clusters[i];
+          setMessage(
+            `Restoring region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`
+          );
+
+          const roiImgCanvas = document.createElement("canvas");
+          roiImgCanvas.width = inferW;
+          roiImgCanvas.height = inferH;
+          const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
+          roiImgCtx.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+
+          const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
+          fillTransparentForInpaint(roiImgData, expandBg, expandSolid);
+
+          const roiMaskCanvas = document.createElement("canvas");
+          roiMaskCanvas.width = inferW;
+          roiMaskCanvas.height = inferH;
+          const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+          rmCtx.imageSmoothingEnabled = false;
+          rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+
+          const imgBuf = roiImgData.data.buffer;
+          const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
+
+          const res = await runWorkerTask(
+            { type: "run", ortPath, engine: activeEngine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
+            [imgBuf, maskBuf]
+          );
+          if (docIdRef.current !== activeDocId) return;
+
+          const rawRoi = document.createElement("canvas");
+          rawRoi.width = res.width;
+          rawRoi.height = res.height;
+          rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+
+          const roiScaled = document.createElement("canvas");
+          roiScaled.width = roi.w;
+          roiScaled.height = roi.h;
+          roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
+
+          const featherMaskCanvas = document.createElement("canvas");
+          featherMaskCanvas.width = roi.w;
+          featherMaskCanvas.height = roi.h;
+          const fmCtx = featherMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+          if (featherPx > 0) fmCtx.filter = `blur(${featherPx}px)`;
+          fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
+          fmCtx.filter = "none";
+
+          const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
+          const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
+          const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
+          const maskRoi = fmCtx.getImageData(0, 0, roi.w, roi.h);
+          // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
+          for (let p = 0; p < maskRoi.data.length; p += 4) {
+            if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
+          }
+          const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
+          outCtx.putImageData(new ImageData(blended, roi.w, roi.h), roi.x, roi.y);
+        }
+
+        if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
+        setInferenceError(null);
+        setModelCacheRefreshToken(t => t + 1);
+        const cmpSrc: ComparisonSource = workspaceRef.current === "expand" ? "expand" : "restore";
+        await showComparison(
+          image,
+          outCanvas,
+          `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`,
+          cmpSrc
+        );
+      }
+    );
   }
 
   async function enhance(overrides?: { engine?: Engine }) {
@@ -4587,52 +6164,41 @@ export default function App() {
       }
       const grain = mode === "sharpen_grain" ? grainAmount : 0;
 
-      try {
-        const res = await runWorkerTask(
-          {
-            type: "sharpen",
-            width: w,
-            height: h,
-            detailPct: detailAmount,
-            grainPct: grain,
-            imageRgba: src.data.buffer,
-            maskRgba: maskBuf
-          },
-          transfer
-        );
-        if (docIdRef.current !== activeDocId) return;
-        const outCanvas = document.createElement("canvas");
-        outCanvas.width = res.width;
-        outCanvas.height = res.height;
-        outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-        setInferenceError(null);
-        await showComparison(
-          source,
-          outCanvas,
-          `${mode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`,
-          "enhance"
-        );
-      } catch (err) {
-        if (docIdRef.current !== activeDocId) return;
-        if (isAbortError(err)) {
-          setStatus("ready");
-          setProgress(null);
-          setMessage("Cancelled.");
-          return;
-        }
-        const detail = err instanceof Error ? err.message : String(err);
-        setInferenceError({
-          code: "inference_error",
+      await runSingleImageInference(
+        activeDocId,
+        {
           operation: "enhance",
-          engine: "wasm",
-          rawMessage: detail
-        });
-        setStatus("error");
-        setProgress(null);
-        setMessage(`Enhancement failed: ${detail}`);
-      } finally {
-        setBusy(false);
-      }
+          defaultEngine: "wasm",
+          unwrapWorkerError: false,
+          formatFailureMessage: detail => `Enhancement failed: ${detail}`
+        },
+        async () => {
+          const res = await runWorkerTask(
+            {
+              type: "sharpen",
+              width: w,
+              height: h,
+              detailPct: detailAmount,
+              grainPct: grain,
+              imageRgba: src.data.buffer,
+              maskRgba: maskBuf
+            },
+            transfer
+          );
+          if (docIdRef.current !== activeDocId) return;
+          const outCanvas = document.createElement("canvas");
+          outCanvas.width = res.width;
+          outCanvas.height = res.height;
+          outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+          setInferenceError(null);
+          await showComparison(
+            source,
+            outCanvas,
+            `${mode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`,
+            "enhance"
+          );
+        }
+      );
       return;
     }
 
@@ -4644,6 +6210,7 @@ export default function App() {
       }
       const activeDocId = docIdRef.current;
       const mode = enhanceMode;
+      setInferenceError(null);
       setBusy(true);
       setStatus("loading");
       setProgress(null);
@@ -4660,60 +6227,65 @@ export default function App() {
       }
       const ortPath = new URL("ort/", window.location.href).href;
 
-      try {
-        const res = await runWorkerTask(
-          mode === "denoise"
-            ? {
-                type: "enhance",
-                ortPath,
-                engine,
-                modelKey: "denoise",
-                width: w,
-                height: h,
-                blendPct: denoiseBlend,
-                imageRgba: imgBuf,
-                maskRgba: maskBuf
-              }
-            : {
-                type: "faceRestore",
-                ortPath,
-                engine,
-                width: w,
-                height: h,
-                fidelityPct: faceRestoreFidelity,
-                blendPct: faceRestoreBlend,
-                imageRgba: imgBuf,
-                maskRgba: maskBuf
-              },
-          transfer
-        );
-        if (docIdRef.current !== activeDocId) return;
+      await runSingleImageInference(
+        activeDocId,
+        {
+          operation: "enhance",
+          defaultEngine: activeEngine,
+          handleAbort: true,
+          reportBannerError: true,
+          formatFailureMessage: detail => `Enhancement failed: ${detail}`
+        },
+        async () => {
+          const res = await runWorkerTask(
+            mode === "denoise"
+              ? {
+                  type: "enhance",
+                  ortPath,
+                  engine: activeEngine,
+                  modelKey: "denoise",
+                  width: w,
+                  height: h,
+                  blendPct: denoiseBlend,
+                  imageRgba: imgBuf,
+                  maskRgba: maskBuf
+                }
+              : {
+                  type: "faceRestore",
+                  ortPath,
+                  engine: activeEngine,
+                  width: w,
+                  height: h,
+                  fidelityPct: faceRestoreFidelity,
+                  blendPct: faceRestoreBlend,
+                  imageRgba: imgBuf,
+                  maskRgba: maskBuf
+                },
+            transfer
+          );
+          if (docIdRef.current !== activeDocId) return;
 
-        if (mode === "face_restore" && res.facesDetected === 0) {
-          setStatus("ready");
-          setProgress(null);
-          setMessage("No faces detected in this image. Image was left unchanged.");
-          return;
+          setInferenceError(null);
+          setModelCacheRefreshToken(t => t + 1);
+
+          if (mode === "face_restore" && res.facesDetected === 0) {
+            setStatus("ready");
+            setProgress(null);
+            setMessage("No faces detected in this image. Image was left unchanged.");
+            return;
+          }
+
+          const outCanvas = document.createElement("canvas");
+          outCanvas.width = res.width;
+          outCanvas.height = res.height;
+          outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+          const doneMsg =
+            mode === "denoise"
+              ? "AI Denoise (1x) complete. Compare or commit result."
+              : `Restored ${res.facesDetected ?? 1} ${(res.facesDetected ?? 1) === 1 ? "face" : "faces"} (1x). Compare or commit result.`;
+          await showComparison(source, outCanvas, doneMsg, "enhance");
         }
-
-        const outCanvas = document.createElement("canvas");
-        outCanvas.width = res.width;
-        outCanvas.height = res.height;
-        outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-        const doneMsg =
-          mode === "denoise"
-            ? "AI Denoise (1x) complete. Compare or commit result."
-            : `Restored ${res.facesDetected ?? 1} ${(res.facesDetected ?? 1) === 1 ? "face" : "faces"} (1x). Compare or commit result.`;
-        await showComparison(source, outCanvas, doneMsg);
-      } catch (err) {
-        if (docIdRef.current !== activeDocId) return;
-        const detail = err instanceof Error ? err.message : String(err);
-        setStatus("error");
-        setProgress(null);
-        setMessage(`Enhancement failed: ${detail}`);
-      } finally {
-        setBusy(false);
-      }
+      );
       return;
     }
 
@@ -4729,42 +6301,29 @@ export default function App() {
     const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
     const ortPath = new URL("ort/", window.location.href).href;
 
-    try {
-      const res = await runWorkerTask(
-        { type: "enhance", ortPath, engine: activeEngine, modelKey: enhanceMode, width: w, height: h, imageRgba: imgBuf },
-        [imgBuf]
-      );
-      if (docIdRef.current !== activeDocId) return;
-      const outCanvas = document.createElement("canvas");
-      outCanvas.width = res.width;
-      outCanvas.height = res.height;
-      outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-      setInferenceError(null);
-      setModelCacheRefreshToken(t => t + 1);
-      await showComparison(source, outCanvas, "AI upscale complete. Compare or export.", "enhance");
-    } catch (err) {
-      if (docIdRef.current !== activeDocId) return;
-      if (isAbortError(err)) {
-        setStatus("ready");
-        setProgress(null);
-        setMessage("Cancelled.");
-        return;
-      }
-      const detail = err instanceof Error ? err.message : String(err);
-      const workerErr = err instanceof WorkerInferenceError ? err : null;
-      setInferenceError({
-        code: workerErr?.code ?? "inference_error",
+    await runSingleImageInference(
+      activeDocId,
+      {
         operation: "enhance",
-        modelKey: workerErr?.modelKey ?? enhanceMode,
-        engine: workerErr?.engine ?? activeEngine,
-        rawMessage: detail
-      });
-      setStatus("error");
-      setProgress(null);
-      setMessage(`Enhancement failed: ${detail}`);
-    } finally {
-      setBusy(false);
-    }
+        defaultEngine: activeEngine,
+        defaultModelKey: enhanceMode,
+        formatFailureMessage: detail => `Enhancement failed: ${detail}`
+      },
+      async () => {
+        const res = await runWorkerTask(
+          { type: "enhance", ortPath, engine: activeEngine, modelKey: enhanceMode, width: w, height: h, imageRgba: imgBuf },
+          [imgBuf]
+        );
+        if (docIdRef.current !== activeDocId) return;
+        const outCanvas = document.createElement("canvas");
+        outCanvas.width = res.width;
+        outCanvas.height = res.height;
+        outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+        setInferenceError(null);
+        setModelCacheRefreshToken(t => t + 1);
+        await showComparison(source, outCanvas, "AI upscale complete. Compare or export.", "enhance");
+      }
+    );
   }
 
   async function runCutout(overrides?: { engine?: Engine }) {
@@ -4796,70 +6355,64 @@ export default function App() {
     const imgBuf = srcImageData.data.buffer.slice(0);
     const ortPath = new URL("ort/", window.location.href).href;
 
-    try {
-      const res = await runCutoutTask(
-        { type: "cutout", ortPath, engine: activeEngine, width: w, height: h, imageRgba: imgBuf },
-        [imgBuf]
-      );
-      if (docIdRef.current !== activeDocId) return;
+    await runSingleImageInference(
+      activeDocId,
+      {
+        operation: "cutout",
+        defaultEngine: activeEngine,
+        defaultModelKey: "cutout",
+        formatFailureMessage: detail => `Cutout failed: ${detail}`
+      },
+      async () => {
+        const res = await runCutoutTask(
+          { type: "cutout", ortPath, engine: activeEngine, width: w, height: h, imageRgba: imgBuf },
+          [imgBuf]
+        );
+        if (docIdRef.current !== activeDocId) return;
 
-      cutoutSourceCanvasRef.current = srcSnapshot;
-      cutoutSourceRgbaRef.current = new Uint8ClampedArray(srcImageData.data);
-      cutoutRawAlphaRef.current = new Uint8ClampedArray(res.alpha);
+        cutoutSourceCanvasRef.current = srcSnapshot;
+        cutoutSourceRgbaRef.current = new Uint8ClampedArray(srcImageData.data);
+        cutoutRawAlphaRef.current = new Uint8ClampedArray(res.alpha);
 
-      const touchup = document.createElement("canvas");
-      touchup.width = w;
-      touchup.height = h;
-      cutoutTouchupCanvasRef.current = touchup;
-      cutoutPreviewCanvasRef.current = null;
-      cutoutHasTouchupRef.current = false;
-      cutoutFullResDirtyRef.current = true;
-      cutoutPreviewCtxRef.current?.invalidateTouchup();
+        const touchup = document.createElement("canvas");
+        touchup.width = w;
+        touchup.height = h;
+        cutoutTouchupCanvasRef.current = touchup;
+        cutoutPreviewCanvasRef.current = null;
+        cutoutHasTouchupRef.current = false;
+        cutoutFullResDirtyRef.current = true;
+        cutoutPreviewCtxRef.current?.invalidateTouchup();
+        resetCutoutHistory();
 
-      setCutoutHasTouchup(false);
-      setShowResult(false);
-      setCutoutActive(true);
-      renderCutoutPreview(cutoutFeather, cutoutThreshold);
-      setInferenceError(null);
-      setModelCacheRefreshToken(t => t + 1);
-      setStatus("ready");
-      setProgress(null);
-      setMessage(
-        `Background removed (${res.engine === "webgpu" ? "WebGPU" : "WASM"}). Inspect edges or commit result.`
-      );
-    } catch (err) {
-      if (docIdRef.current !== activeDocId) return;
-      if (isAbortError(err)) {
+        setCutoutHasTouchup(false);
+        setShowResult(false);
+        setCutoutActive(true);
+        renderCutoutPreview(cutoutFeather, cutoutThreshold);
+        setInferenceError(null);
+        setModelCacheRefreshToken(t => t + 1);
         setStatus("ready");
         setProgress(null);
-        setMessage("Cancelled.");
-        return;
+        setMessage(
+          `Background removed (${res.engine === "webgpu" ? "WebGPU" : "WASM"}). Inspect edges or commit result.`
+        );
       }
-      const detail = err instanceof Error ? err.message : String(err);
-      const workerErr = err instanceof WorkerInferenceError ? err : null;
-      setInferenceError({
-        code: workerErr?.code ?? "inference_error",
-        operation: "cutout",
-        modelKey: workerErr?.modelKey ?? "cutout",
-        engine: workerErr?.engine ?? activeEngine,
-        rawMessage: detail
-      });
-      setStatus("error");
-      setProgress(null);
-      setMessage(`Cutout failed: ${detail}`);
-    } finally {
-      setBusy(false);
-    }
+    );
   }
 
   function retryFailedInference(overrides?: { engine?: Engine; procRes?: ProcRes }) {
-    if (!inferenceError || busy) return;
+    if (!inferenceError || anyBusy) return;
+    if (workspace === "batch") {
+      retryFailedBatchItems({ engine: overrides?.engine });
+      return;
+    }
     if (inferenceError.operation === "restore") {
       void restore(overrides);
     } else if (inferenceError.operation === "enhance") {
       void enhance({ engine: overrides?.engine });
     } else if (inferenceError.operation === "cutout") {
       void runCutout({ engine: overrides?.engine });
+    } else if (inferenceError.operation === "segment" && segmentPointsRef.current.length > 0) {
+      void runSegmentForPoints(segmentPointsRef.current, { engine: overrides?.engine });
     }
   }
 
@@ -4874,15 +6427,21 @@ export default function App() {
   }
 
   async function handleClearCacheAndRetry() {
-    if (!inferenceError || busy) return;
+    if (!inferenceError || anyBusy) return;
     const failedError = inferenceError;
     await clearModelCache(failedError.modelKey, false);
+    if (workspace === "batch") {
+      retryFailedBatchItems();
+      return;
+    }
     if (failedError.operation === "restore") {
       void restore();
     } else if (failedError.operation === "enhance") {
       void enhance();
     } else if (failedError.operation === "cutout") {
       void runCutout();
+    } else if (failedError.operation === "segment" && segmentPointsRef.current.length > 0) {
+      void runSegmentForPoints(segmentPointsRef.current);
     }
   }
 
@@ -4900,13 +6459,19 @@ export default function App() {
 
   function clearCutoutTouchups() {
     const tCanvas = cutoutTouchupCanvasRef.current;
-    if (!tCanvas) return;
+    if (!tCanvas || !cutoutHasTouchupRef.current) return;
+    if (cutoutRafRef.current !== null) {
+      cancelAnimationFrame(cutoutRafRef.current);
+      cutoutRafRef.current = null;
+    }
     tCanvas.getContext("2d")!.clearRect(0, 0, tCanvas.width, tCanvas.height);
+    pushCutoutCommand({ kind: "clear" });
     cutoutHasTouchupRef.current = false;
     cutoutFullResDirtyRef.current = true;
     cutoutPreviewCtxRef.current?.invalidateTouchup();
     setCutoutHasTouchup(false);
     renderCutoutPreview(cutoutFeather, cutoutThreshold);
+    setMessage("Reset cutout touch-up strokes.");
   }
 
   function handleUploadCutoutBg(file?: File) {
@@ -4998,7 +6563,7 @@ export default function App() {
     commandIdxRef.current = 0;
     if (docRef.current) docRef.current.mask.commands = [];
 
-    recomputeBoundsFromMask();
+    checkpointBoundsRef.current = recomputeBoundsFromMask();
     invalidateMaskProxy();
     showMaskRef.current = true;
     setShowMask(true);
@@ -5079,12 +6644,76 @@ export default function App() {
     setPan({ x: 0, y: 0 });
   }
 
-  const exportSource =
-    workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current
-      ? cutoutPreviewCanvasRef.current
-      : showResult && resultCanvasRef.current
-      ? resultCanvasRef.current
-      : imageCanvas.current;
+  const activeDrafts = useMemo(
+    () =>
+      getActiveDraftKinds({
+        hasDocument: Boolean(fileName),
+        hasEditAdjustments: !isDefaultAdj(adj),
+        hasCropDraft: cropMode && Boolean(cropRect),
+        hasTextDraft: textActive && textInput.trim().length > 0,
+        hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
+        hasCutoutDraft: cutoutActive
+      }),
+    [fileName, adj, cropMode, cropRect, textActive, textInput, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
+  );
+
+  const hasUnsavedChanges = useMemo(
+    () =>
+      computeHasUnsavedChanges({
+        hasDocument: Boolean(fileName),
+        hasEditAdjustments: !isDefaultAdj(adj),
+        hasCropDraft: cropMode && Boolean(cropRect),
+        hasTextDraft: textActive && textInput.trim().length > 0,
+        hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
+        hasCutoutDraft: cutoutActive,
+        busy,
+        batchRunning,
+        importingArchive,
+        pendingAutosave: pendingAutosaveRef.current,
+        saveStatus
+      }),
+    [
+      fileName,
+      adj,
+      cropMode,
+      cropRect,
+      textActive,
+      textInput,
+      expandLeft,
+      expandRight,
+      expandTop,
+      expandBottom,
+      cutoutActive,
+      busy,
+      batchRunning,
+      importingArchive,
+      saveStatus
+    ]
+  );
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
+
+  const hasPendingEditAdjustments = Boolean(fileName) && !isDefaultAdj(adj);
+  const hasEditPreview = workspace === "edit" && !showResult && hasPendingEditAdjustments;
+
+  const exportSource = useMemo(() => {
+    if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
+      return cutoutPreviewCanvasRef.current;
+    }
+    if (showResult && resultCanvasRef.current) {
+      return resultCanvasRef.current;
+    }
+    if (showExport && hasEditPreview) {
+      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+      if (base) {
+        return applyCanvasAdjustments(
+          base,
+          adj,
+          adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
+        );
+      }
+    }
+    return imageCanvas.current;
+  }, [workspace, cutoutActive, showResult, showExport, hasEditPreview, adj, adjMaskOnly, docVersion, maskVersion]);
 
   const cutoutIsTransparent =
     cutoutBackdrop === "transparent" ||
@@ -5093,7 +6722,9 @@ export default function App() {
   const exportSourceHasTransparency =
     workspace === "cutout" && cutoutActive ? cutoutIsTransparent : true;
 
-  const anyBusy = busy || batchRunning;
+  const cutoutControlsDisabled = !fileName || !cutoutActive || busy;
+
+  const anyBusy = busy || batchRunning || prefetchingModel;
   const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
 
   const saveStatusLabel =
@@ -5101,13 +6732,13 @@ export default function App() {
       ? "Saving…"
       : saveStatus === "saved"
       ? "Saved locally"
+      : saveStatus === "paused"
+      ? "Autosave paused"
       : saveStatus === "quota"
       ? "Storage full"
       : saveStatus === "unavailable"
       ? "Local save off"
       : "Autosave ready";
-
-  const hasEditPreview = workspace === "edit" && !showResult && Boolean(fileName) && !isDefaultAdj(adj);
 
   const comparisonLabel =
     comparisonSource === "enhance"
@@ -5135,8 +6766,30 @@ export default function App() {
   };
 
   const showUndoRedoActions = workspace !== "batch" && Boolean(fileName);
-  const showRoiBudget = workspace === "restore" || workspace === "expand";
-  const showEngineSelect = workspace !== "edit";
+  const showStatusLine = anyBusy || progress !== null || status === "error";
+  const compactSaveStatusLabel = saveStatus === "saved" ? "Saved" : saveStatusLabel;
+
+  useEffect(() => {
+    if (!mobileToolbarMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (mobileToolbarMenuRef.current && !mobileToolbarMenuRef.current.contains(event.target as Node)) {
+        setMobileToolbarMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMobileToolbarMenuOpen(false);
+        mobileToolbarTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mobileToolbarMenuOpen]);
 
   return (
     <main className="app-shell">
@@ -5146,37 +6799,32 @@ export default function App() {
           <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
         </div>
         <nav className="nav-tabs" aria-label="Workspace modes">
-          {(["restore", "edit", "expand", "enhance", "cutout", "batch"] as WorkspaceTab[]).map(tab => (
-            <button
-              key={tab}
-              className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => {
-                setEyedropperTarget(null);
-                setPresetEditorMode(null);
-                if (tab !== "edit") setEditShowBefore(false);
-                switchWorkspace(tab);
-              }}
-              disabled={anyBusy}
-            >
-              {tab === "restore"
-                ? "Restore"
-                : tab === "edit"
-                ? "Edit"
-                : tab === "expand"
-                ? "Outpaint"
-                : tab === "enhance"
-                ? "Enhance"
-                : tab === "cutout"
-                ? "Cutout"
-                : "Batch"}
-            </button>
-          ))}
+          {(["restore", "edit", "expand", "enhance", "cutout", "batch"] as WorkspaceTab[]).map(tab => {
+            const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;
+            return (
+              <button
+                key={tab}
+                className={`nav-tab ${workspace === tab ? "active" : ""}`}
+                onClick={() => requestWorkspaceSwitch(tab)}
+                disabled={anyBusy}
+                title={showEditPendingDot ? "Edit (unapplied Color & Tone adjustments)" : undefined}
+              >
+                {getWorkspaceTabLabel(tab)}
+                {showEditPendingDot && (
+                  <>
+                    <span className="nav-tab-dot" aria-hidden="true" />
+                    <span className="sr-only"> (unapplied adjustments)</span>
+                  </>
+                )}
+              </button>
+            );
+          })}
         </nav>
         <div className="topbar-right">
           <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
           {workspace !== "batch" && (
             <>
-              <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title="Copy image as PNG (Ctrl+C)">Copy</button>
+              <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title={`Copy image as PNG (${primaryMod}+C)`}>Copy</button>
               <button
                 className="primary small-btn"
                 onClick={() => {
@@ -5197,18 +6845,19 @@ export default function App() {
       {showShortcuts && (
         <div className="shortcuts-bar" role="region" aria-label="Keyboard shortcuts">
           <div className="shortcuts-row">
-            <span><b>W / B / E / M / L / C</b> Switch tools</span>
-            <span><b>[ / ]</b> Brush size</span>
+            <span><b>O / W / B / E / M / L / C / H / S / J</b> Switch tools</span>
+            <span><b>[ / ]</b> Brush size (Restore / Cutout)</span>
             <span><b>+ / -</b> Zoom</span>
             <span><b>1 / 0</b> Actual / Fit</span>
             <span><b>Space + Drag</b> Pan canvas</span>
             <span><b>Scroll</b> Zoom toward cursor</span>
           </div>
           <div className="shortcuts-row">
-            <span><b>Ctrl+V</b> Paste image</span>
-            <span><b>Ctrl+C</b> Copy image as PNG</span>
-            <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo (mask or edit)</span>
-            <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
+            <span><b>{primaryMod}+V</b> Paste image</span>
+            <span><b>{primaryMod}+C</b> Copy image as PNG</span>
+            <span><b>{primaryMod}+Z / {primaryMod}+Y</b> Undo / Redo (mask, cutout, or edit)</span>
+            <span><b>{primaryMod}+Alt+Z / {primaryMod}+Alt+Y</b> Undo / Redo image edit (Restore)</span>
+            <span><b>Alt + Click</b> Subtract Wand / Color Range · Sample Clone / Heal source</span>
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
             <span><b>Hold Tab</b> Preview original (Compare)</span>
@@ -5246,12 +6895,15 @@ export default function App() {
             </div>
           ) : (
             <div className="file-control">
-              <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
-              <button className="subtle" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
+              <button className="primary toolbar-open-btn" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
+              <button className="subtle toolbar-desktop-only" onClick={() => void handlePasteImage()} disabled={busy} title={`Paste image from clipboard (${primaryMod}+V)`}>Paste</button>
               <button
+                ref={projectsToggleBtnRef}
                 type="button"
-                className={`projects-toggle-btn${showProjectsDrawer ? " active" : ""}`}
-                aria-pressed={showProjectsDrawer}
+                className={`projects-toggle-btn toolbar-desktop-only${showProjectsDrawer ? " active" : ""}`}
+                aria-expanded={showProjectsDrawer}
+                aria-haspopup="dialog"
+                aria-controls="projects-drawer"
                 onClick={() => {
                   if (!showProjectsDrawer) {
                     void refreshProjectLibrary();
@@ -5298,7 +6950,10 @@ export default function App() {
                   e.target.value = "";
                 }}
               />
-              <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span></div>
+              <div className="file-meta">
+                <strong title={fileName || undefined}>{fileName || "No image selected"}</strong>
+                <span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span>
+              </div>
               {saveStatusLabel && (fileName || saveStatus === "quota" || saveStatus === "unavailable") && (
                 <span
                   className={`save-status-badge ${
@@ -5306,6 +6961,8 @@ export default function App() {
                       ? "saving"
                       : saveStatus === "saved"
                       ? "saved"
+                      : saveStatus === "paused"
+                      ? "paused"
                       : saveStatus === "quota" || saveStatus === "unavailable"
                       ? "warning"
                       : "idle"
@@ -5313,9 +6970,10 @@ export default function App() {
                   role="status"
                   aria-live="polite"
                   aria-atomic="true"
+                  title={saveStatusLabel}
                 >
                   <span className="save-dot" aria-hidden="true" />
-                  {saveStatusLabel}
+                  {compactSaveStatusLabel}
                 </span>
               )}
             </div>
@@ -5324,52 +6982,123 @@ export default function App() {
             {showUndoRedoActions && (
               <>
                 <button
-                  className="subtle small-btn"
+                  className="subtle small-btn toolbar-desktop-only"
                   onClick={undoEdit}
                   disabled={!canUndoEdit || anyBusy}
-                  title={formatEditHistoryTooltip("undo", undoEditLabel)}
+                  title={formatEditHistoryTooltip("undo", undoEditLabel, workspace)}
+                  aria-label={formatEditHistoryTooltip("undo", undoEditLabel, workspace)}
                 >
-                  ↶ Undo edit
+                  ↶ Undo
                 </button>
                 <button
-                  className="subtle small-btn"
+                  className="subtle small-btn toolbar-desktop-only"
                   onClick={redoEdit}
                   disabled={!canRedoEdit || anyBusy}
-                  title={formatEditHistoryTooltip("redo", redoEditLabel)}
+                  title={formatEditHistoryTooltip("redo", redoEditLabel, workspace)}
+                  aria-label={formatEditHistoryTooltip("redo", redoEditLabel, workspace)}
                 >
-                  ↷ Redo edit
+                  ↷ Redo
                 </button>
               </>
             )}
-            {showRoiBudget && (
-              <label className="engine-select" title="Caps per-ROI inference dimensions">ROI budget
-                <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={anyBusy}>
-                  <option value="2048">Max 2048px</option>
-                  <option value="1024">Max 1024px</option>
-                  <option value="4096">Max 4096px</option>
-                </select>
-              </label>
-            )}
-            {showEngineSelect && (
-              <label className="engine-select">Engine
-                <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={anyBusy}>
-                  <option value="webgpu" disabled={!webGpuSupported}>
-                    {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
-                  </option>
-                  <option value="wasm">WASM (CPU)</option>
-                </select>
-              </label>
-            )}
             <ModelCachePopover
-              busy={anyBusy}
+              busy={busy || batchRunning}
               refreshToken={modelCacheRefreshToken}
+              engine={engine}
+              webGpuSupported={webGpuSupported}
+              onEngineChange={setEngine}
+              procRes={procRes}
+              onProcResChange={setProcRes}
               onClearModel={key => clearModelCache(key, true)}
               onClearAll={() => clearModelCache(undefined, true)}
+              onDownloadModel={downloadModel}
+              onCancelDownload={cancelModelDownload}
             />
+            {workspace !== "batch" && (
+              <div className="toolbar-overflow-wrap" ref={mobileToolbarMenuRef}>
+                <button
+                  ref={mobileToolbarTriggerRef}
+                  type="button"
+                  className={`subtle small-btn toolbar-overflow-btn ${mobileToolbarMenuOpen ? "active" : ""}`}
+                  aria-haspopup="menu"
+                  aria-expanded={mobileToolbarMenuOpen}
+                  aria-controls="mobile-toolbar-overflow-menu"
+                  aria-label="More toolbar actions"
+                  title="More toolbar actions"
+                  onClick={() => setMobileToolbarMenuOpen(open => !open)}
+                >
+                  ⋯
+                </button>
+                {mobileToolbarMenuOpen && (
+                  <div
+                    id="mobile-toolbar-overflow-menu"
+                    className="toolbar-overflow-menu"
+                    role="menu"
+                    aria-label="More toolbar actions"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="toolbar-overflow-item"
+                      disabled={busy}
+                      onClick={() => {
+                        setMobileToolbarMenuOpen(false);
+                        void handlePasteImage();
+                      }}
+                    >
+                      Paste image
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="toolbar-overflow-item"
+                      onClick={() => {
+                        setMobileToolbarMenuOpen(false);
+                        if (!showProjectsDrawer) {
+                          void refreshProjectLibrary();
+                        }
+                        setShowProjectsDrawer(open => !open);
+                      }}
+                    >
+                      {projectSummaries.length > 0 ? `Projects (${projectSummaries.length})` : "Projects"}
+                    </button>
+                    {showUndoRedoActions && (
+                      <>
+                        <div className="toolbar-overflow-sep" role="separator" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={!canUndoEdit || anyBusy}
+                          onClick={() => {
+                            setMobileToolbarMenuOpen(false);
+                            undoEdit();
+                          }}
+                        >
+                          ↶ Undo edit
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={!canRedoEdit || anyBusy}
+                          onClick={() => {
+                            setMobileToolbarMenuOpen(false);
+                            redoEdit();
+                          }}
+                        >
+                          ↷ Redo edit
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
-        <div className={`status-line ${status === "error" ? "error" : ""}`}>
+        <div className={showStatusLine ? `status-line ${status === "error" ? "error" : ""}` : "sr-only"}>
           <div className="status-text">
             <span className="status-dot" aria-hidden="true" />
             <span
@@ -5390,15 +7119,23 @@ export default function App() {
             </span>
           </div>
           {progress !== null && (
-            <div
-              className="progress-track"
-              role="progressbar"
-              aria-label="Processing progress"
-              aria-valuenow={Math.round(progress)}
-              aria-valuemin={0}
-              aria-valuemax={100}
-            >
-              <div className="progress-fill" style={{ width: `${progress}%` }} />
+            <div className="progress-row">
+              <div
+                className="progress-track"
+                role="progressbar"
+                aria-label="Processing progress"
+                aria-valuenow={Math.round(progress)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div className="progress-fill" style={{ width: `${progress}%` }} />
+              </div>
+              {workspace === "batch" && batchTelemetry && (
+                <span className="progress-meta">
+                  {batchTelemetry.progressPct}%
+                  {formatBatchEta(batchTelemetry.etaMs) ? ` · ${formatBatchEta(batchTelemetry.etaMs)}` : ""}
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -5417,7 +7154,7 @@ export default function App() {
                 </strong>
                 <span className="recovery-details">
                   {saveStatus === "quota"
-                    ? "Autosave is paused while your edits stay in memory. Clear saved session data to free space or export your image."
+                    ? "Autosave is paused. Free space or export your image."
                     : "Browser storage is blocked or unavailable. Your edits stay in memory — export your image to keep a copy."}
                 </span>
               </div>
@@ -5426,18 +7163,108 @@ export default function App() {
               <button
                 type="button"
                 className="subtle small-btn"
-                onClick={() => void handleClearSavedSession()}
-                disabled={clearingSession || busy}
+                onClick={() => {
+                  void refreshProjectLibrary();
+                  setShowProjectsDrawer(true);
+                }}
+                disabled={busy}
               >
-                {clearingSession ? "Clearing…" : "Clear saved session"}
+                Manage storage
               </button>
+              {confirmClearAllStorage ? (
+                <div className="batch-confirm-group">
+                  <button
+                    type="button"
+                    className="confirm-danger-btn"
+                    onClick={() => {
+                      setConfirmClearAllStorage(false);
+                      void handleClearSavedSession();
+                    }}
+                    disabled={clearingSession || busy || projectSummaries.length === 0}
+                  >
+                    {clearingSession ? "Clearing…" : `Confirm ${formatClearProjectsLabel(projectSummaries.length).toLowerCase()}`}
+                  </button>
+                  <button
+                    type="button"
+                    className="batch-text-btn"
+                    onClick={() => setConfirmClearAllStorage(false)}
+                    disabled={clearingSession}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="confirm-danger-btn"
+                  onClick={() => setConfirmClearAllStorage(true)}
+                  disabled={clearingSession || busy || projectSummaries.length === 0}
+                >
+                  {clearingSession ? "Clearing…" : formatClearProjectsLabel(projectSummaries.length)}
+                </button>
+              )}
               <button
                 type="button"
                 className="primary small-btn"
-                onClick={() => setShowExport(true)}
+                onClick={() => {
+                  if (workspace === "cutout" && cutoutActive) {
+                    materializeFullResCutout(cutoutFeather, cutoutThreshold);
+                  }
+                  setShowExport(true);
+                }}
                 disabled={!fileName || busy}
               >
                 Export image
+              </button>
+            </div>
+          </section>
+        )}
+
+        {pendingOpenGuard && workspace !== "batch" && (
+          <section
+            className="recovery-banner draft-switch-banner"
+            aria-label="Uncommitted drafts confirmation"
+            role="region"
+          >
+            <div className="recovery-info">
+              <span className="storage-warning-dot" aria-hidden="true" />
+              <div className="recovery-meta">
+                <strong className="recovery-title">
+                  Uncommitted {formatDraftList(activeDrafts)} {activeDrafts.length === 1 ? "draft" : "drafts"}
+                </strong>
+                <span className="recovery-details">
+                  Switch to {pendingOpenGuard.label}?{" "}
+                  {hasCommittableDrafts(activeDrafts)
+                    ? "Commit your active edits before switching, or discard them."
+                    : "Outpaint preview has not been generated yet — discard it to switch."}
+                </span>
+              </div>
+            </div>
+            <div className="recovery-actions">
+              {hasCommittableDrafts(activeDrafts) && (
+                <button
+                  type="button"
+                  className="primary small-btn"
+                  onClick={() => handleConfirmPendingOpenGuard("commit")}
+                  disabled={busy}
+                >
+                  Commit and switch
+                </button>
+              )}
+              <button
+                type="button"
+                className="confirm-danger-btn"
+                onClick={() => handleConfirmPendingOpenGuard("discard")}
+                disabled={busy}
+              >
+                Discard drafts
+              </button>
+              <button
+                type="button"
+                className="subtle small-btn"
+                onClick={() => setPendingOpenGuard(null)}
+              >
+                Cancel
               </button>
             </div>
           </section>
@@ -5454,10 +7281,10 @@ export default function App() {
           />
         )}
 
-        {inferenceError && workspace !== "batch" && (
+        {inferenceError && (
           <InferenceErrorBanner
             error={inferenceError}
-            busy={busy}
+            busy={anyBusy}
             onRetry={() => retryFailedInference()}
             onSwitchToWasmAndRetry={handleSwitchToWasmAndRetry}
             onLowerRoiAndRetry={handleLowerRoiAndRetry}
@@ -5476,9 +7303,12 @@ export default function App() {
             engine={engine}
             running={batchRunning}
             zipping={batchZipping}
+            progressPct={batchTelemetry?.progressPct ?? null}
+            etaLabel={formatBatchEta(batchTelemetry?.etaMs ?? null)}
             onAddFiles={files => { void addBatchFiles(files); }}
             onRemoveItem={removeBatchItem}
             onRetryItem={retryBatchItem}
+            onPreviewItem={previewBatchItem}
             onClearQueue={clearBatchQueue}
             onRecipeChange={handleBatchRecipeChange}
             onSelectPreset={handleSelectBatchPreset}
@@ -5497,7 +7327,7 @@ export default function App() {
           className={`studio-body${!fileName ? " studio-body--empty" : ""}`}
           style={{ display: workspace === "batch" ? "none" : undefined }}
         >
-          <div className="studio-main">
+          <div className="studio-main" inert={showProjectsDrawer}>
             <div className="canvas-frame">
               <div className="canvas-head">
                 <span>
@@ -5515,32 +7345,19 @@ export default function App() {
                 </span>
                 <div className="head-right">
                   {workspace === "edit" && fileName && !showResult && (
-                    <>
-                      <button
-                        type="button"
-                        className={`subtle small-btn header-toggle-btn ${editShowBefore ? "active" : ""}`}
-                        aria-pressed={editShowBefore}
-                        onClick={() => setEditShowBefore(v => !v)}
-                        disabled={busy}
-                        title="Toggle between original committed image and live preview"
-                      >
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                          <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
-                        </svg>
-                        Before / After
-                      </button>
-                      <button
-                        type="button"
-                        className={`subtle small-btn icon-only-btn ${eyedropperTarget === "wb" ? "active" : ""}`}
-                        aria-label="White balance eyedropper"
-                        aria-pressed={eyedropperTarget === "wb"}
-                        onClick={() => toggleEyedropper("wb")}
-                        disabled={busy}
-                        title="Sample neutral gray on canvas for White Balance"
-                      >
-                        <EyedropperIcon />
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      className={`subtle small-btn header-toggle-btn ${editShowBefore ? "active" : ""}`}
+                      aria-pressed={editShowBefore}
+                      onClick={() => setEditShowBefore(v => !v)}
+                      disabled={busy}
+                      title="Toggle between original committed image and live preview"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
+                      </svg>
+                      Before / After
+                    </button>
                   )}
                   {workspace === "cutout" && cutoutActive && !showResult && (
                     <button className="subtle small-btn" onClick={compareCutout} disabled={busy}>Compare</button>
@@ -5614,7 +7431,7 @@ export default function App() {
 
               <div
                 ref={stageRef}
-                className={`canvas-stage${fileName ? " has-image" : ""}${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || (!showResult && !canPaint && !canCrop)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
+                className={`canvas-stage${fileName ? " has-image" : ""}${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || isHandPan || (!showResult && !canPaint && !canCrop)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
                 onMouseDown={e => { if (e.button === 1 && fileName) e.preventDefault(); }}
                 onPointerDown={startStagePointer}
                 onPointerMove={moveStagePointer}
@@ -5639,11 +7456,7 @@ export default function App() {
                   e.preventDefault();
                   stageDragDepthRef.current = 0;
                   setStageDragOver(false);
-                  if (busyRef.current || busy) {
-                    setMessage("An operation is currently running. Click Cancel before dropping a new image.");
-                    return;
-                  }
-                  openImage(e.dataTransfer.files?.[0]);
+                  handleDroppedFiles(e.dataTransfer.files);
                 }}
               >
                 <div
@@ -5668,7 +7481,7 @@ export default function App() {
                   <canvas
                     ref={overlayCanvas}
                     className={`overlay-canvas ${
-                      eyedropperTarget && !spaceDown
+                      (eyedropperTarget || (isRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
                         : spaceDown || isHandPan || (!canPaint && !canCrop)
                           ? "panning"
@@ -5678,8 +7491,23 @@ export default function App() {
                     }`}
                     style={{
                       display: fileName && !showResult ? "block" : "none",
-                      opacity: workspace === "cutout" ? 0 : showMask || Boolean(cropRect) ? 1 : 0,
-                      cursor: spaceDown || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
+                      opacity:
+                        workspace === "cutout"
+                          ? 0
+                          : showMask ||
+                              Boolean(cropRect) ||
+                              isRetouchTool ||
+                              (workspace === "restore" &&
+                                tool === "object" &&
+                                (segmentPoints.length > 0 || Boolean(segmentPreviewPatch)))
+                            ? 1
+                            : 0,
+                      cursor: spaceDown || isHandPan || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
+                    }}
+                    onContextMenu={e => {
+                      if (workspace === "restore" && !showResult && tool === "object") {
+                        e.preventDefault();
+                      }
                     }}
                     onPointerEnter={handleOverlayPointerEnter}
                     onPointerDown={startPointer}
@@ -5690,6 +7518,10 @@ export default function App() {
                     onPointerLeave={() => {
                       handleOverlayPointerLeave();
                       if (canCrop && !drawingRef.current) setCropCursor("crosshair");
+                      if (isRetouchTool && !drawingRef.current) {
+                        retouchHoverPtRef.current = null;
+                        renderRetouchOverlay(null);
+                      }
                     }}
                   />
                   {workspace === "edit" && textActive && fileName && !showResult && (() => {
@@ -5800,10 +7632,66 @@ export default function App() {
                 </div>
                 <div
                   ref={brushCursorRef}
-                  className={`brush-cursor-ring ${tool === "eraser" ? "eraser" : "brush"}`}
+                  className={`brush-cursor-ring ${
+                    (workspace === "cutout" ? cutoutBrushMode === "remove" : tool === "eraser")
+                      ? "eraser"
+                      : "brush"
+                  }`}
                   aria-hidden="true"
                   style={{ display: "none" }}
                 />
+                {workspace === "restore" && fileName && !showResult && tool === "object" && (
+                  <div
+                    className="segment-floating-bar"
+                    role="toolbar"
+                    aria-label="Object selection prompt controls"
+                    onPointerDown={e => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      className={`segment-pill-btn ${segmentPromptMode === "include" ? "active-include" : ""}`}
+                      aria-pressed={segmentPromptMode === "include"}
+                      onClick={() => setSegmentPromptMode("include")}
+                      disabled={busy}
+                    >
+                      Include
+                    </button>
+                    <button
+                      type="button"
+                      className={`segment-pill-btn ${segmentPromptMode === "exclude" ? "active-exclude" : ""}`}
+                      aria-pressed={segmentPromptMode === "exclude"}
+                      onClick={() => setSegmentPromptMode("exclude")}
+                      disabled={busy}
+                    >
+                      Exclude
+                    </button>
+                    <span className="segment-pill-sep" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="segment-pill-btn"
+                      onClick={undoSegmentPoint}
+                      disabled={busy || segmentPoints.length === 0}
+                    >
+                      Undo point
+                    </button>
+                    <button
+                      type="button"
+                      className="segment-pill-btn"
+                      onClick={resetSegmentDraft}
+                      disabled={busy || (segmentPoints.length === 0 && !segmentPreviewPatch)}
+                    >
+                      Reset
+                    </button>
+                    <button
+                      type="button"
+                      className="primary small-btn segment-apply-btn"
+                      onClick={applySegmentMask}
+                      disabled={busy || !segmentPreviewPatch}
+                    >
+                      Apply mask
+                    </button>
+                  </div>
+                )}
                 {!fileName && (
                   <EmptyCanvasDropzone
                     samples={SAMPLE_IMAGES}
@@ -5841,14 +7729,18 @@ export default function App() {
                     ? "Pinch to zoom · Two-finger drag or Hand tool to pan"
                     : showResult
                       ? "Scroll to zoom toward cursor · Space + drag to pan · Hold Tab for original"
-                      : "Scroll to zoom toward cursor · Space + drag to pan"}
+                      : canPaintCutout
+                        ? "Touch-up ready · [ / ] brush size · Ctrl+Z undo stroke · Space + drag to pan"
+                        : "Scroll to zoom toward cursor · Space + drag to pan"}
                 </span>
-                <span>
+                <span className="canvas-foot-status">
                   {showResult
                     ? compareLayout === "slider"
                       ? "Drag divider to compare · Viewport preserved on commit"
                       : "Space + drag to pan both views · Viewport preserved on commit"
-                    : "Working dimensions preserved"}
+                    : fileName && saveStatusLabel
+                      ? `${saveStatusLabel} · Working dimensions preserved`
+                      : "Working dimensions preserved"}
                 </span>
               </div>
             </div>
@@ -5856,35 +7748,41 @@ export default function App() {
 
           {/* Right Inspector Sidebar */}
           {fileName && (
-          <aside className="inspector">
+          <aside className="inspector" inert={showProjectsDrawer}>
             {workspace === "restore" && (
               <>
                 <div className="insp-scroll">
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
                   <div className="tool-pills">
-                    {(["wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as Tool[]).map(t => {
+                    {(["object", "wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as Tool[]).map(t => {
                       const label =
-                        t === "wand"
-                          ? "Wand"
-                          : t === "brush"
-                            ? "Brush"
-                            : t === "eraser"
-                              ? "Eraser"
-                              : t === "box"
-                                ? "Box"
-                                : t === "lasso"
-                                  ? "Lasso"
-                                  : t === "hand"
-                                    ? "Hand"
-                                    : "Color Range";
-                      const keyHint = t === "hand" ? undefined : TOOL_SHORTCUT_KEYS[t];
+                        t === "object"
+                          ? "Object"
+                          : t === "wand"
+                            ? "Wand"
+                            : t === "brush"
+                              ? "Brush"
+                              : t === "eraser"
+                                ? "Eraser"
+                                : t === "box"
+                                  ? "Box"
+                                  : t === "lasso"
+                                    ? "Lasso"
+                                    : t === "hand"
+                                      ? "Hand"
+                                      : "Color Range";
+                      const keyHint = TOOL_SHORTCUT_KEYS[t];
                       return (
                         <button
                           key={t}
-                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${tool === t ? "active" : ""}${t === "hand" ? " span-all" : ""}`}
+                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${tool === t ? "active" : ""}${t === "hand" || t === "colorRange" ? " span-all" : ""}`}
                           onClick={() => {
+                            if (t !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+                              clearSegmentDraft();
+                            }
                             setTool(t);
+                            setPickingRetouchSource(false);
                             clearActiveSeed();
                           }}
                           disabled={!fileName || busy || showResult}
@@ -5898,7 +7796,214 @@ export default function App() {
                   </div>
                 </div>
 
-                {tool === "hand" ? (
+                <div className="insp-section">
+                  <div className="insp-title">Retouch Tool</div>
+                  <div className="tool-pills tool-pills-2">
+                    {(["clone", "heal"] as RetouchTool[]).map(t => {
+                      const label = t === "clone" ? "Clone" : "Heal";
+                      const keyHint = TOOL_SHORTCUT_KEYS[t];
+                      return (
+                        <button
+                          key={t}
+                          className={`tool-btn tool-btn-shortcut ${tool === t ? "active" : ""}`}
+                          onClick={() => {
+                            setTool(t);
+                            setPickingRetouchSource(false);
+                            clearActiveSeed();
+                          }}
+                          disabled={!fileName || busy || showResult}
+                          title={`${label} (${keyHint})`}
+                        >
+                          <span className="tool-btn-label">{label}</span>
+                          <kbd className="tool-key-hint" aria-hidden="true">{keyHint}</kbd>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {tool === "clone" || tool === "heal" ? (
+                  <div className="insp-section">
+                    <div className="insp-title">{tool === "clone" ? "Clone Stamp Options" : "Healing Brush Options"}</div>
+                    <div className="retouch-source-row">
+                      <span className="retouch-source-coords">
+                        Source{" "}
+                        <b>{retouchSource ? `${retouchSource.x}, ${retouchSource.y}` : "Not set"}</b>
+                      </span>
+                      <button
+                        type="button"
+                        className={`subtle small-btn retouch-pick-btn ${pickingRetouchSource ? "active" : ""}`}
+                        onClick={() => setPickingRetouchSource(v => !v)}
+                        disabled={!fileName || busy || showResult}
+                        aria-pressed={pickingRetouchSource}
+                        title="Pick source (Alt+Click on canvas)"
+                      >
+                        {pickingRetouchSource ? "Click canvas…" : "Pick source"}
+                      </button>
+                    </div>
+                    <label className="slider-field" title="Brush size ([ / ])">
+                      <span>
+                        <span className="slider-label-text">
+                          Brush size <kbd className="slider-key-hint" aria-hidden="true">[ / ]</kbd>
+                        </span>
+                        <b>{activeRetouchSettings.brush}px</b>
+                      </span>
+                      <input
+                        aria-label="Retouch Brush size"
+                        type="range"
+                        min={4}
+                        max={160}
+                        value={activeRetouchSettings.brush}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setRetouchSettings(prev => ({ ...prev, [tool]: { ...prev[tool], brush: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <label className="slider-field">
+                      <span>Hardness <b>{activeRetouchSettings.hardness}%</b></span>
+                      <input
+                        aria-label="Retouch Hardness"
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={activeRetouchSettings.hardness}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setRetouchSettings(prev => ({ ...prev, [tool]: { ...prev[tool], hardness: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <label className="slider-field">
+                      <span>Opacity <b>{activeRetouchSettings.opacity}%</b></span>
+                      <input
+                        aria-label="Retouch Opacity"
+                        type="range"
+                        min={1}
+                        max={100}
+                        value={activeRetouchSettings.opacity}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setRetouchSettings(prev => ({ ...prev, [tool]: { ...prev[tool], opacity: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <label className="check-inline">
+                      <input
+                        type="checkbox"
+                        checked={activeRetouchSettings.aligned}
+                        onChange={e => {
+                          const checked = e.target.checked;
+                          if (!checked) retouchAlignedOffsetRef.current = null;
+                          setRetouchSettings(prev => ({ ...prev, [tool]: { ...prev[tool], aligned: checked } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                      <span>Aligned</span>
+                    </label>
+                    {tool === "heal" && (
+                      <div className="insp-sub">
+                        <div className="insp-subtitle">Blend mode</div>
+                        <div className="seg-toggle" role="group" aria-label="Healing blend mode">
+                          <button
+                            type="button"
+                            className={activeRetouchSettings.blendMode === "normal" ? "active" : ""}
+                            onClick={() =>
+                              setRetouchSettings(prev => ({ ...prev, heal: { ...prev.heal, blendMode: "normal" } }))
+                            }
+                            disabled={!fileName || busy || showResult}
+                          >
+                            Normal
+                          </button>
+                          <button
+                            type="button"
+                            className={activeRetouchSettings.blendMode === "luminance" ? "active" : ""}
+                            onClick={() =>
+                              setRetouchSettings(prev => ({ ...prev, heal: { ...prev.heal, blendMode: "luminance" } }))
+                            }
+                            disabled={!fileName || busy || showResult}
+                          >
+                            Luminance
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : tool === "object" ? (
+                  <div className="insp-section">
+                    <div className="insp-title">Object Options</div>
+                    <div className="seg-toggle" role="group" aria-label="Object prompt mode">
+                      <button
+                        type="button"
+                        className={segmentPromptMode === "include" ? "active" : ""}
+                        onClick={() => setSegmentPromptMode("include")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Include
+                      </button>
+                      <button
+                        type="button"
+                        className={segmentPromptMode === "exclude" ? "active" : ""}
+                        onClick={() => setSegmentPromptMode("exclude")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Exclude
+                      </button>
+                    </div>
+                    <div className="seg-toggle" role="group" aria-label="Mask action">
+                      <button
+                        type="button"
+                        className={selectionMode === "add" ? "active" : ""}
+                        onClick={() => setSelectionMode("add")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Add to mask
+                      </button>
+                      <button
+                        type="button"
+                        className={selectionMode === "subtract" ? "active" : ""}
+                        onClick={() => setSelectionMode("subtract")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Subtract
+                      </button>
+                    </div>
+                    <div className="segment-insp-actions">
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={undoSegmentPoint}
+                        disabled={!fileName || busy || showResult || segmentPoints.length === 0}
+                      >
+                        Undo point
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={resetSegmentDraft}
+                        disabled={!fileName || busy || showResult || (segmentPoints.length === 0 && !segmentPreviewPatch)}
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        className="primary small-btn span-all"
+                        onClick={applySegmentMask}
+                        disabled={!fileName || busy || showResult || !segmentPreviewPatch}
+                      >
+                        Apply mask
+                      </button>
+                    </div>
+                    <p className="hint-text" style={{ margin: 0 }}>
+                      {segmentEmbeddingCached
+                        ? "Local SAM embedding cached · Left-click include, right-click exclude."
+                        : "Click an object to encode locally · Left-click include, right-click exclude."}
+                    </p>
+                  </div>
+                ) : tool === "hand" ? (
                   <div className="insp-section">
                     <div className="insp-title">Hand Tool</div>
                     <div className="hint-text">
@@ -5982,6 +8087,8 @@ export default function App() {
                   </div>
                 )}
 
+                {tool !== "clone" && tool !== "heal" && (
+                <>
                 <div className="insp-section">
                   <label className="slider-field">
                     <span>Edge feather <b>{featherPx}px</b></span>
@@ -5992,8 +8099,8 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Mask History & Actions</div>
                   <div className="mask-action-grid">
-                    <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
-                    <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
+                    <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title={`Undo mask (${primaryMod}+Z)`}>Undo mask</button>
+                    <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title={`Redo mask (${primaryMod}+Y)`}>Redo mask</button>
                     <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || !hasMask || busy || showResult}>Clear</button>
                     <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || !hasMask || showResult}>{showMask ? "Hide" : "Show"}</button>
                   </div>
@@ -6040,11 +8147,15 @@ export default function App() {
                     </div>
                   )}
                 </div>
+                </>
+                )}
                 </div>
 
                 <div className="insp-actions">
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                  ) : tool === "clone" || tool === "heal" ? (
+                    <div className="retouch-footer-note">Strokes commit directly to Edit History</div>
                   ) : (
                     <>
                       {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
@@ -6062,7 +8173,13 @@ export default function App() {
             )}
 
             {workspace === "edit" && (
-              <div className="insp-scroll">
+              <>
+                {showEditColorChrome && (
+                  <div className="insp-pinned-head">
+                    <HistogramView data={histogram} />
+                  </div>
+                )}
+                <div className="insp-scroll">
                 <div className="insp-section accordion-card">
                   <button
                     type="button"
@@ -6299,22 +8416,6 @@ export default function App() {
                   </button>
                   {activeEditSection === "color" && (
                     <div className="accordion-body">
-                      <div className="row-inputs">
-                        <button
-                          type="button"
-                          className="subtle small-btn"
-                          onClick={() => {
-                            setAdj(DEFAULT_ADJUSTMENTS);
-                            setEditShowBefore(false);
-                          }}
-                        >
-                          Reset
-                        </button>
-                        <button type="button" className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
-                      </div>
-
-                      <HistogramView data={histogram} />
-
                       <div className="preset-row">
                         <select
                           aria-label="Color preset"
@@ -6328,7 +8429,7 @@ export default function App() {
                             }
                             const found = allPresets.find(p => p.id === id);
                             if (found) {
-                              setAdj({ ...found.adjustments });
+                              setAdj(sanitizeAdjustments(found.adjustments));
                               setEditShowBefore(false);
                             }
                           }}
@@ -6363,7 +8464,7 @@ export default function App() {
                         <button
                           type="button"
                           className={`subtle small-btn wb-btn ${eyedropperTarget === "wb" ? "active" : ""}`}
-                          aria-label="White balance eyedropper"
+                          aria-label="WB: White balance eyedropper"
                           aria-pressed={eyedropperTarget === "wb"}
                           onClick={() => toggleEyedropper("wb")}
                           disabled={!fileName || busy || showResult}
@@ -6371,6 +8472,15 @@ export default function App() {
                         >
                           <EyedropperIcon />
                           WB
+                        </button>
+                        <button
+                          type="button"
+                          className="subtle small-btn auto-btn"
+                          onClick={handleAutoTone}
+                          disabled={!fileName || busy || showResult}
+                          title="Auto-compute tonal levels and white balance from histogram"
+                        >
+                          Auto
                         </button>
                       </div>
 
@@ -6435,98 +8545,163 @@ export default function App() {
                         </div>
                       )}
 
-                      <div className="row-inputs check-grid-2">
-                        <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
-                        <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>
-                          <input type="checkbox" checked={adjMaskOnly} disabled={!hasMask} onChange={e => setAdjMaskOnly(e.target.checked)} />
-                          Mask only
-                        </label>
-                        {hasMask && (
+                      <div className="color-tab-bar" role="tablist" aria-label="Color & Tone sub-tools">
+                        {(
+                          [
+                            { id: "basic", label: "Basic" },
+                            { id: "levels", label: "Levels" },
+                            { id: "curves", label: "Curves" },
+                            { id: "hsl", label: "HSL" }
+                          ] as const
+                        ).map(tab => (
                           <button
+                            key={tab.id}
                             type="button"
-                            className="subtle small-btn"
-                            onClick={() => setShowMask(v => !v)}
-                            disabled={!fileName || showResult}
+                            role="tab"
+                            aria-selected={colorTab === tab.id}
+                            className={`color-tab-btn ${colorTab === tab.id ? "active" : ""}`}
+                            onClick={() => setColorTab(tab.id)}
                           >
-                            {showMask ? "Hide mask" : "Show mask"}
+                            {tab.label}
                           </button>
-                        )}
+                        ))}
                       </div>
-                      {!hasMask && (
-                        <div className="mask-hint-row">
-                          <span className="hint-text">No mask</span>
-                          <button type="button" className="link-btn" onClick={goToPaintMask} disabled={busy}>
-                            Paint in Restore →
-                          </button>
-                        </div>
+
+                      {colorTab === "basic" && (
+                        <>
+                          <HistogramView data={histogram} />
+
+                          <div className="row-inputs check-grid-2">
+                            <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
+                            <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>
+                              <input type="checkbox" checked={adjMaskOnly} disabled={!hasMask} onChange={e => setAdjMaskOnly(e.target.checked)} />
+                              Mask only
+                            </label>
+                            {hasMask && (
+                              <button
+                                type="button"
+                                className="subtle small-btn"
+                                onClick={() => setShowMask(v => !v)}
+                                disabled={!fileName || showResult}
+                              >
+                                {showMask ? "Hide mask" : "Show mask"}
+                              </button>
+                            )}
+                          </div>
+                          {!hasMask && (
+                            <div className="mask-hint-row">
+                              <span className="hint-text">No mask</span>
+                              <button type="button" className="link-btn" onClick={goToPaintMask} disabled={busy}>
+                                Paint in Restore →
+                              </button>
+                            </div>
+                          )}
+
+                          <div className="tone-group">
+                            <div className="tone-group-label">Tone Recovery</div>
+                            <div className="adj-sliders-col">
+                              <label className="slider-field">
+                                <span>Shadows <b className={adj.shadows !== 0 ? "changed" : ""}>{formatSignedValue(adj.shadows)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.shadows} onChange={e => setAdj(a => ({ ...a, shadows: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Highlights <b className={adj.highlights !== 0 ? "changed" : ""}>{formatSignedValue(adj.highlights)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.highlights} onChange={e => setAdj(a => ({ ...a, highlights: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Whites <b className={adj.whites !== 0 ? "changed" : ""}>{formatSignedValue(adj.whites)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.whites} onChange={e => setAdj(a => ({ ...a, whites: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Blacks <b className={adj.blacks !== 0 ? "changed" : ""}>{formatSignedValue(adj.blacks)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.blacks} onChange={e => setAdj(a => ({ ...a, blacks: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Vibrance <b className={adj.vibrance !== 0 ? "changed" : ""}>{formatSignedValue(adj.vibrance)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.vibrance} onChange={e => setAdj(a => ({ ...a, vibrance: Number(e.target.value) }))} />
+                              </label>
+                            </div>
+                          </div>
+
+                          <div className="tone-group">
+                            <div className="adj-sliders-col">
+                              <label className="slider-field">
+                                <span>Brightness <b className={adj.brightness !== 0 ? "changed" : ""}>{formatSignedValue(adj.brightness)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Contrast <b className={adj.contrast !== 0 ? "changed" : ""}>{formatSignedValue(adj.contrast)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Saturation <b className={adj.saturation !== 0 ? "changed" : ""}>{formatSignedValue(adj.saturation)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Exposure <b className={adj.exposure !== 0 ? "changed" : ""}>{formatSignedValue(adj.exposure)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Temp <b className={adj.temperature !== 0 ? "changed" : ""}>{formatSignedValue(adj.temperature)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Tint <b className={adj.tint !== 0 ? "changed" : ""}>{formatSignedValue(adj.tint)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Vignette <b className={adj.vignette !== 0 ? "changed" : ""}>{adj.vignette}%</b></span>
+                                <input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Blur <b className={adj.blur !== 0 ? "changed" : ""}>{adj.blur}px</b></span>
+                                <input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} />
+                              </label>
+                              <label className="slider-field">
+                                <span>Pixelate <b className={adj.pixelate > 1 ? "changed" : ""}>{adj.pixelate}px</b></span>
+                                <input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} />
+                              </label>
+                            </div>
+                          </div>
+                        </>
                       )}
 
-                      <div className="tone-group">
-                        <div className="tone-group-label">Tone Recovery</div>
-                        <div className="adj-sliders-col">
-                          <label className="slider-field">
-                            <span>Shadows <b className={adj.shadows !== 0 ? "changed" : ""}>{formatSignedValue(adj.shadows)}</b></span>
-                            <input type="range" min={-100} max={100} value={adj.shadows} onChange={e => setAdj(a => ({ ...a, shadows: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Highlights <b className={adj.highlights !== 0 ? "changed" : ""}>{formatSignedValue(adj.highlights)}</b></span>
-                            <input type="range" min={-100} max={100} value={adj.highlights} onChange={e => setAdj(a => ({ ...a, highlights: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Whites <b className={adj.whites !== 0 ? "changed" : ""}>{formatSignedValue(adj.whites)}</b></span>
-                            <input type="range" min={-100} max={100} value={adj.whites} onChange={e => setAdj(a => ({ ...a, whites: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Blacks <b className={adj.blacks !== 0 ? "changed" : ""}>{formatSignedValue(adj.blacks)}</b></span>
-                            <input type="range" min={-100} max={100} value={adj.blacks} onChange={e => setAdj(a => ({ ...a, blacks: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Vibrance <b className={adj.vibrance !== 0 ? "changed" : ""}>{formatSignedValue(adj.vibrance)}</b></span>
-                            <input type="range" min={-100} max={100} value={adj.vibrance} onChange={e => setAdj(a => ({ ...a, vibrance: Number(e.target.value) }))} />
-                          </label>
-                        </div>
-                      </div>
+                      {colorTab === "levels" && (
+                        <HistogramView
+                          data={histogram}
+                          mode="levels"
+                          levels={adj.levels}
+                          activeChannel={colorChannel}
+                          onChannelChange={setColorChannel}
+                          onLevelsChange={levels => {
+                            setAdj(a => ({ ...a, levels }));
+                            setEditShowBefore(false);
+                          }}
+                        />
+                      )}
 
-                      <div className="tone-group">
-                        <div className="adj-sliders-col">
-                          <label className="slider-field">
-                            <span>Brightness <b className={adj.brightness !== 0 ? "changed" : ""}>{formatSignedValue(adj.brightness)}</b></span>
-                            <input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Contrast <b className={adj.contrast !== 0 ? "changed" : ""}>{formatSignedValue(adj.contrast)}</b></span>
-                            <input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Saturation <b className={adj.saturation !== 0 ? "changed" : ""}>{formatSignedValue(adj.saturation)}</b></span>
-                            <input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Exposure <b className={adj.exposure !== 0 ? "changed" : ""}>{formatSignedValue(adj.exposure)}</b></span>
-                            <input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Temp <b className={adj.temperature !== 0 ? "changed" : ""}>{formatSignedValue(adj.temperature)}</b></span>
-                            <input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Tint <b className={adj.tint !== 0 ? "changed" : ""}>{formatSignedValue(adj.tint)}</b></span>
-                            <input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Vignette <b className={adj.vignette !== 0 ? "changed" : ""}>{adj.vignette}%</b></span>
-                            <input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Blur <b className={adj.blur !== 0 ? "changed" : ""}>{adj.blur}px</b></span>
-                            <input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} />
-                          </label>
-                          <label className="slider-field">
-                            <span>Pixelate <b className={adj.pixelate > 1 ? "changed" : ""}>{adj.pixelate}px</b></span>
-                            <input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} />
-                          </label>
-                        </div>
-                      </div>
+                      {colorTab === "curves" && (
+                        <CurvesEditor
+                          data={histogram}
+                          curves={adj.curves}
+                          activeChannel={colorChannel}
+                          onChannelChange={setColorChannel}
+                          onCurvesChange={curves => {
+                            setAdj(a => ({ ...a, curves }));
+                            setEditShowBefore(false);
+                          }}
+                        />
+                      )}
+
+                      {colorTab === "hsl" && (
+                        <HslPanel
+                          hsl={adj.hsl}
+                          onHslChange={hsl => {
+                            setAdj(a => ({ ...a, hsl }));
+                            setEditShowBefore(false);
+                          }}
+                        />
+                      )}
                     </div>
                   )}
                 </div>
@@ -6595,7 +8770,39 @@ export default function App() {
                     </div>
                   )}
                 </div>
-              </div>
+                </div>
+                {showEditColorChrome && (
+                  <div className="insp-actions edit-insp-actions">
+                    {hasUncommittedAdj && (
+                      <div className="edit-unsaved-status" role="status" aria-live="polite">
+                        <span className="edit-unsaved-dot" aria-hidden="true" />
+                        <span>{changedAdjCount === 1 ? "1 unsaved edit" : `${changedAdjCount} unsaved edits`}</span>
+                      </div>
+                    )}
+                    <div className="edit-actions-row">
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={() => {
+                          setAdj(DEFAULT_ADJUSTMENTS);
+                          setEditShowBefore(false);
+                        }}
+                        disabled={busy || !hasUncommittedAdj}
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        className="primary small-btn"
+                        onClick={() => { applyAdjustments(); }}
+                        disabled={!fileName || busy || !hasUncommittedAdj}
+                      >
+                        Apply
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
 
             {workspace === "expand" && (
@@ -6785,16 +8992,24 @@ export default function App() {
             {workspace === "cutout" && (
               <>
                 <div className="insp-scroll">
-                <div className="insp-section">
+                {!cutoutActive && (
+                  <div className="cutout-prerun-notice">
+                    Run Remove background to unlock backdrop, shadow, edge, touch-up, and mask controls.
+                  </div>
+                )}
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
                   <div className="insp-title">Backdrop</div>
                   <div className="cutout-backdrop-grid">
                     {(["transparent", "solid", "gradient", "image", "blur"] as CutoutBackdropMode[]).map(mode => (
                       <button
                         key={mode}
                         type="button"
-                        className={`tool-btn ${cutoutBackdrop === mode ? "active" : ""}`}
+                        className={`tool-btn ${cutoutActive && cutoutBackdrop === mode ? "active" : ""}`}
                         onClick={() => setCutoutBackdrop(mode)}
-                        disabled={!fileName || busy}
+                        disabled={cutoutControlsDisabled}
                         title={mode === "blur" ? "Blur Original (Bokeh)" : undefined}
                       >
                         {mode === "transparent"
@@ -6814,17 +9029,17 @@ export default function App() {
                       <div className="cutout-solid-presets">
                         <button
                           type="button"
-                          className={`tool-btn ${cutoutSolidColor.toLowerCase() === "#ffffff" ? "active" : ""}`}
+                          className={`tool-btn ${cutoutActive && cutoutSolidColor.toLowerCase() === "#ffffff" ? "active" : ""}`}
                           onClick={() => setCutoutSolidColor("#ffffff")}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         >
                           White
                         </button>
                         <button
                           type="button"
-                          className={`tool-btn ${cutoutSolidColor.toLowerCase() === "#000000" ? "active" : ""}`}
+                          className={`tool-btn ${cutoutActive && cutoutSolidColor.toLowerCase() === "#000000" ? "active" : ""}`}
                           onClick={() => setCutoutSolidColor("#000000")}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         >
                           Black
                         </button>
@@ -6837,7 +9052,7 @@ export default function App() {
                               aria-label="Custom solid backdrop color"
                               value={cutoutSolidColor}
                               onChange={e => setCutoutSolidColor(e.target.value)}
-                              disabled={!fileName || busy}
+                              disabled={cutoutControlsDisabled}
                             />
                           </span>
                         </label>
@@ -6857,7 +9072,7 @@ export default function App() {
                               aria-label="Gradient start color"
                               value={cutoutGradientStart}
                               onChange={e => setCutoutGradientStart(e.target.value)}
-                              disabled={!fileName || busy}
+                              disabled={cutoutControlsDisabled}
                             />
                           </span>
                         </label>
@@ -6870,7 +9085,7 @@ export default function App() {
                               aria-label="Gradient end color"
                               value={cutoutGradientEnd}
                               onChange={e => setCutoutGradientEnd(e.target.value)}
-                              disabled={!fileName || busy}
+                              disabled={cutoutControlsDisabled}
                             />
                           </span>
                         </label>
@@ -6878,17 +9093,17 @@ export default function App() {
                       <div className="cutout-brush-grid">
                         <button
                           type="button"
-                          className={`tool-btn ${cutoutGradientType === "linear" ? "active" : ""}`}
+                          className={`tool-btn ${cutoutActive && cutoutGradientType === "linear" ? "active" : ""}`}
                           onClick={() => setCutoutGradientType("linear")}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         >
                           Linear
                         </button>
                         <button
                           type="button"
-                          className={`tool-btn ${cutoutGradientType === "radial" ? "active" : ""}`}
+                          className={`tool-btn ${cutoutActive && cutoutGradientType === "radial" ? "active" : ""}`}
                           onClick={() => setCutoutGradientType("radial")}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         >
                           Radial
                         </button>
@@ -6903,7 +9118,7 @@ export default function App() {
                             max={360}
                             value={cutoutGradientAngle}
                             onChange={e => setCutoutGradientAngle(Number(e.target.value))}
-                            disabled={!fileName || busy}
+                            disabled={cutoutControlsDisabled}
                           />
                         </label>
                       )}
@@ -6917,6 +9132,7 @@ export default function App() {
                         type="file"
                         accept="image/*"
                         hidden
+                        disabled={cutoutControlsDisabled}
                         onChange={e => {
                           handleUploadCutoutBg(e.target.files?.[0]);
                           e.target.value = "";
@@ -6927,7 +9143,7 @@ export default function App() {
                           type="button"
                           className="subtle small-btn"
                           onClick={() => cutoutBgFileRef.current?.click()}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         >
                           {cutoutBgName ? "Replace image" : "Upload background"}
                         </button>
@@ -6936,7 +9152,7 @@ export default function App() {
                             type="button"
                             className="link-btn"
                             onClick={clearCutoutBgImage}
-                            disabled={busy}
+                            disabled={cutoutControlsDisabled}
                           >
                             Clear
                           </button>
@@ -6959,14 +9175,17 @@ export default function App() {
                           max={40}
                           value={cutoutBlurRadius}
                           onChange={e => setCutoutBlurRadius(Number(e.target.value))}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         />
                       </label>
                     </div>
                   )}
                 </div>
 
-                <div className="insp-section">
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
                   <div className="cutout-card-head">
                     <div className="insp-title">Drop Shadow</div>
                     <button
@@ -6976,7 +9195,7 @@ export default function App() {
                       aria-label="Toggle Drop Shadow"
                       className={`batch-switch ${cutoutShadowEnabled ? "on" : ""}`}
                       onClick={() => setCutoutShadowEnabled(v => !v)}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       <span className="batch-switch-knob" />
                     </button>
@@ -6992,7 +9211,7 @@ export default function App() {
                           max={48}
                           value={cutoutShadowBlur}
                           onChange={e => setCutoutShadowBlur(Number(e.target.value))}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         />
                       </label>
                       <label className="slider-field">
@@ -7004,7 +9223,7 @@ export default function App() {
                           max={100}
                           value={cutoutShadowOpacity}
                           onChange={e => setCutoutShadowOpacity(Number(e.target.value))}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         />
                       </label>
                       <div className="cutout-offset-grid">
@@ -7017,7 +9236,7 @@ export default function App() {
                             max={48}
                             value={cutoutShadowOffsetX}
                             onChange={e => setCutoutShadowOffsetX(Number(e.target.value))}
-                            disabled={!fileName || busy}
+                            disabled={cutoutControlsDisabled}
                           />
                         </label>
                         <label className="slider-field">
@@ -7029,7 +9248,7 @@ export default function App() {
                             max={48}
                             value={cutoutShadowOffsetY}
                             onChange={e => setCutoutShadowOffsetY(Number(e.target.value))}
-                            disabled={!fileName || busy}
+                            disabled={cutoutControlsDisabled}
                           />
                         </label>
                       </div>
@@ -7037,7 +9256,10 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section">
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
                   <div className="insp-title">Edge Refinement</div>
                   <label className="slider-field">
                     <span>Edge feather <b>{cutoutFeather}px</b></span>
@@ -7048,7 +9270,7 @@ export default function App() {
                       max={20}
                       value={cutoutFeather}
                       onChange={e => setCutoutFeather(Number(e.target.value))}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     />
                   </label>
                   <label className="slider-field">
@@ -7060,27 +9282,30 @@ export default function App() {
                       max={100}
                       value={cutoutThreshold}
                       onChange={e => setCutoutThreshold(Number(e.target.value))}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     />
                   </label>
                 </div>
 
-                <div className="insp-section">
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
                   <div className="insp-title">Touch-up Brush</div>
                   <div className="cutout-brush-grid">
                     <button
                       type="button"
-                      className={`tool-btn ${cutoutBrushMode === "keep" ? "active" : ""}`}
+                      className={`tool-btn ${cutoutActive && cutoutBrushMode === "keep" ? "active" : ""}`}
                       onClick={() => setCutoutBrushMode("keep")}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       Keep
                     </button>
                     <button
                       type="button"
-                      className={`tool-btn ${cutoutBrushMode === "remove" ? "active" : ""}`}
+                      className={`tool-btn ${cutoutActive && cutoutBrushMode === "remove" ? "active" : ""}`}
                       onClick={() => setCutoutBrushMode("remove")}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       Remove
                     </button>
@@ -7094,18 +9319,44 @@ export default function App() {
                       max={128}
                       value={cutoutBrushSize}
                       onChange={e => setCutoutBrushSize(Number(e.target.value))}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     />
                   </label>
-                  {cutoutHasTouchup && (
-                    <button type="button" className="link-btn" onClick={clearCutoutTouchups} disabled={busy}>
-                      Reset touch-up strokes
+                  <div className="cutout-touchup-actions">
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={undoCutoutTouchup}
+                      disabled={!canUndoCutout || cutoutControlsDisabled}
+                      title="Undo touch-up stroke (Ctrl+Z)"
+                    >
+                      Undo
                     </button>
-                  )}
-                </div>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={redoCutoutTouchup}
+                      disabled={!canRedoCutout || cutoutControlsDisabled}
+                      title="Redo touch-up stroke (Ctrl+Y)"
+                    >
+                      Redo
+                    </button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={clearCutoutTouchups}
+                      disabled={!cutoutHasTouchup || cutoutControlsDisabled}
+                      title="Reset all touch-up strokes"
+                    >
+                      Reset
+                    </button>
+                  </div>
                 </div>
 
-                <div className="insp-section">
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
                   <div className="cutout-card-head">
                     <div className="insp-title">Use as Mask</div>
                     <select
@@ -7113,7 +9364,7 @@ export default function App() {
                       aria-label="Mask handoff destination workspace"
                       value={cutoutMaskTarget}
                       onChange={e => setCutoutMaskTarget(e.target.value as CutoutMaskTarget)}
-                      disabled={busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       <option value="edit">Send to Edit</option>
                       <option value="restore">Send to Restore</option>
@@ -7125,7 +9376,7 @@ export default function App() {
                       type="button"
                       className="subtle small-btn"
                       onClick={() => handoffCutoutMask("subject")}
-                      disabled={!cutoutActive || busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       Subject mask
                     </button>
@@ -7133,14 +9384,12 @@ export default function App() {
                       type="button"
                       className="subtle small-btn"
                       onClick={() => handoffCutoutMask("background")}
-                      disabled={!cutoutActive || busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       Background mask
                     </button>
                   </div>
-                  {!cutoutActive && (
-                    <small className="hint-text">Run Remove background first to send the matte as a mask.</small>
-                  )}
+                </div>
                 </div>
 
                 <div className="insp-actions">
@@ -7182,25 +9431,145 @@ export default function App() {
             )}
           </aside>
           )}
-          <ProjectsDrawer
-            open={showProjectsDrawer}
-            projects={projectSummaries}
-            activeProjectId={activeProjectId}
-            totalBytes={storageUsage.totalBytes}
-            budgetBytes={storageUsage.budgetBytes}
-            busyProjectId={projectBusyId}
-            importing={importingArchive}
-            disabled={busy}
-            onClose={() => setShowProjectsDrawer(false)}
-            onOpenProject={id => { void openSavedProject(id); }}
-            onExportProject={id => { void exportProjectArchiveById(id); }}
-            onDeleteProject={id => { void deleteSavedProject(id); }}
-            onImportClick={() => kromaFileRef.current?.click()}
-          />
         </div>
       </section>
 
       <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
+
+      {pendingWorkspaceTab && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setPendingWorkspaceTab(null)}
+        >
+          <div
+            className="modal-card confirm-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="uncommitted-edit-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <strong id="uncommitted-edit-title">Uncommitted Color & Tone edits</strong>
+              <button
+                type="button"
+                className="subtle small-btn"
+                onClick={() => setPendingWorkspaceTab(null)}
+                aria-label="Close dialog"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="confirm-modal-body">
+              <p>
+                You have {changedAdjCount === 1 ? "1 uncommitted color adjustment" : `${changedAdjCount} uncommitted color adjustments`}. Apply or discard before switching to{" "}
+                {pendingWorkspaceTab === "restore"
+                  ? "Restore"
+                  : pendingWorkspaceTab === "expand"
+                  ? "Outpaint"
+                  : pendingWorkspaceTab === "enhance"
+                  ? "Enhance"
+                  : pendingWorkspaceTab === "cutout"
+                  ? "Cutout"
+                  : "Batch"}
+                ?
+              </p>
+            </div>
+            <div className="modal-foot">
+              <div className="confirm-modal-actions">
+                <button
+                  type="button"
+                  className="subtle small-btn"
+                  onClick={() => setPendingWorkspaceTab(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="subtle small-btn danger-link"
+                  onClick={() => {
+                    const target = pendingWorkspaceTab;
+                    setAdj(DEFAULT_ADJUSTMENTS);
+                    setEditShowBefore(false);
+                    setPendingWorkspaceTab(null);
+                    performWorkspaceSwitch(target);
+                  }}
+                >
+                  Discard
+                </button>
+                <button
+                  type="button"
+                  className="primary small-btn"
+                  onClick={() => {
+                    const target = pendingWorkspaceTab;
+                    const applied = applyAdjustments();
+                    setPendingWorkspaceTab(null);
+                    if (applied) {
+                      performWorkspaceSwitch(target);
+                    }
+                  }}
+                >
+                  Apply & switch
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      <ProjectsDrawer
+        open={showProjectsDrawer}
+        returnFocusRef={projectsToggleBtnRef}
+        projects={projectSummaries}
+        activeProjectId={activeProjectId}
+        totalBytes={storageUsage.totalBytes}
+        budgetBytes={storageUsage.budgetBytes}
+        busyProjectId={projectBusyId}
+        importing={importingArchive}
+        disabled={busy}
+        onClose={closeProjectsDrawer}
+        onOpenProject={id => { void openSavedProject(id); }}
+        onExportProject={id => { void exportProjectArchiveById(id); }}
+        onDeleteProject={id => { void deleteSavedProject(id); }}
+        onImportClick={() => kromaFileRef.current?.click()}
+      />
+      {deletedProjectUndo && (
+        <div
+          className="undo-toast"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          <div className="undo-toast-body">
+            <div className="undo-toast-msg">
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+              </svg>
+              <span className="undo-toast-name">
+                Deleted <strong>{deletedProjectUndo.record.document.original.fileName}</strong>
+              </span>
+            </div>
+            <button
+              type="button"
+              className="undo-toast-btn"
+              onClick={() => void handleUndoDeleteProject()}
+            >
+              Undo
+            </button>
+          </div>
+          <div className="undo-toast-progress" aria-hidden="true">
+            <div key={deletedProjectUndo.token} className="undo-toast-progress-bar" />
+          </div>
+        </div>
+      )}
 
       {showExport && exportSource && (
         <ExportModal
@@ -7209,6 +9578,17 @@ export default function App() {
           sourceHasTransparency={exportSourceHasTransparency}
           onClose={() => setShowExport(false)}
           onSaveProjectArchive={exportCurrentProjectArchive}
+        />
+      )}
+
+      {pendingSwitch && (
+        <DraftSwitchModal
+          draft={pendingSwitch.draft}
+          currentTab={workspace}
+          targetTab={pendingSwitch.targetTab}
+          onStay={handleStayOnWorkspace}
+          onDiscardAndSwitch={handleDiscardAndSwitch}
+          onApplyAndSwitch={handleApplyAndSwitch}
         />
       )}
     </main>
