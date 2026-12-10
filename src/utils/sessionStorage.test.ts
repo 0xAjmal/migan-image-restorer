@@ -1,0 +1,252 @@
+import { describe, expect, it } from "vitest";
+import { SESSION_SCHEMA_VERSION, type PersistedSession } from "../types/document";
+import {
+  ACTIVE_SESSION_KEY,
+  clearSessionRecord,
+  estimateSessionBytes,
+  extractSessionSummary,
+  formatRelativeTime,
+  loadSessionRecord,
+  saveSessionRecord,
+  trimSessionToBudget
+} from "./sessionStorage";
+
+function makeBlob(size: number, type = "image/png"): Blob {
+  return new Blob([new Uint8Array(size)], { type });
+}
+
+function makeSession(stateSizes: number[], editStateIdx = stateSizes.length - 1): PersistedSession {
+  return {
+    schemaVersion: SESSION_SCHEMA_VERSION,
+    id: ACTIVE_SESSION_KEY,
+    savedAt: 1_700_000_000_000,
+    workspace: "restore",
+    document: {
+      id: "1",
+      original: {
+        fileName: "vintage-portrait.png",
+        width: 800,
+        height: 600,
+        format: "image/png"
+      },
+      working: { width: 800, height: 600 },
+      operations: stateSizes.slice(1).map((_, i) => ({
+        id: `op-${i + 1}`,
+        kind: "enhance" as const,
+        label: `Edit ${i + 1}`,
+        scale: 1
+      })),
+      mask: {
+        commands: [
+          {
+            kind: "stroke",
+            eraser: false,
+            brush: 24,
+            hardness: 90,
+            opacity: 100,
+            points: [
+              { x: 10, y: 10 },
+              { x: 40, y: 40 }
+            ]
+          },
+          { kind: "box", rect: { x: 50, y: 50, w: 30, h: 30 } }
+        ],
+        commandIdx: 2
+      }
+    },
+    editStates: stateSizes.map((size, i) => ({
+      imageBlob: makeBlob(size),
+      width: 800,
+      height: 600,
+      op:
+        i === 0
+          ? undefined
+          : { id: `op-${i}`, kind: "enhance" as const, label: `Edit ${i}`, scale: 1 }
+    })),
+    editStateIdx,
+    thumbnailBlob: makeBlob(512, "image/jpeg"),
+    imgInfo: "PNG · 120 KB · 800×600"
+  };
+}
+
+/**
+ * Minimal in-memory IDBFactory mock for testing IndexedDB persistence, quota failures, and schema checks.
+ */
+function createMockIndexedDB(options?: { maxPutBytes?: number; alwaysQuota?: boolean }) {
+  const storeData = new Map<string, unknown>();
+  let putAttempts = 0;
+
+  const factory = {
+    open(_name: string, _version?: number) {
+      const req: Record<string, unknown> = {};
+      queueMicrotask(() => {
+        const db = {
+          objectStoreNames: { contains: () => true },
+          createObjectStore: () => ({}),
+          close: () => {},
+          transaction(_storeName: string, _mode: string) {
+            const tx: Record<string, unknown> = {
+              error: null,
+              objectStore() {
+                return {
+                  put(record: PersistedSession) {
+                    putAttempts += 1;
+                    const putReq: Record<string, unknown> = {};
+                    const size = estimateSessionBytes(record);
+                    const overQuota =
+                      options?.alwaysQuota ||
+                      (typeof options?.maxPutBytes === "number" && size > options.maxPutBytes);
+                    queueMicrotask(() => {
+                      if (overQuota) {
+                        const err = new Error("Quota exceeded");
+                        err.name = "QuotaExceededError";
+                        putReq.error = err;
+                        tx.error = err;
+                        if (typeof putReq.onerror === "function") (putReq.onerror as () => void)();
+                        if (typeof tx.onerror === "function") (tx.onerror as () => void)();
+                      } else {
+                        storeData.set(record.id, record);
+                        if (typeof putReq.onsuccess === "function") (putReq.onsuccess as () => void)();
+                        if (typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
+                      }
+                    });
+                    return putReq;
+                  },
+                  get(key: string) {
+                    const getReq: Record<string, unknown> = {};
+                    queueMicrotask(() => {
+                      getReq.result = storeData.get(key);
+                      if (typeof getReq.onsuccess === "function") (getReq.onsuccess as () => void)();
+                    });
+                    return getReq;
+                  },
+                  delete(key: string) {
+                    const delReq: Record<string, unknown> = {};
+                    queueMicrotask(() => {
+                      storeData.delete(key);
+                      if (typeof delReq.onsuccess === "function") (delReq.onsuccess as () => void)();
+                      if (typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
+                    });
+                    return delReq;
+                  }
+                };
+              }
+            };
+            return tx;
+          }
+        };
+        req.result = db;
+        if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+      });
+      return req;
+    }
+  } as unknown as IDBFactory;
+
+  return {
+    factory,
+    storeData,
+    getPutAttempts: () => putAttempts
+  };
+}
+
+describe("sessionStorage", () => {
+  it("trims oldest edit history snapshots first while preserving active working image and mask", () => {
+    const session = makeSession([10_000, 10_000, 10_000, 10_000], 3);
+    const { session: trimmed, trimmedHistoryCount } = trimSessionToBudget(session, 25_000);
+
+    expect(trimmedHistoryCount).toBe(2);
+    expect(trimmed.editStates.length).toBe(2);
+    expect(trimmed.editStateIdx).toBe(1);
+    expect(trimmed.editStates[trimmed.editStateIdx].op?.label).toBe("Edit 3");
+    expect(trimmed.document.mask.commands.length).toBe(2);
+    expect(trimmed.document.mask.commandIdx).toBe(2);
+  });
+
+  it("trims redo snapshots if still over budget after removing older undo history", () => {
+    const session = makeSession([10_000, 10_000, 10_000, 10_000], 1);
+    const { session: trimmed, trimmedHistoryCount } = trimSessionToBudget(session, 15_000);
+
+    expect(trimmedHistoryCount).toBe(3);
+    expect(trimmed.editStates.length).toBe(1);
+    expect(trimmed.editStateIdx).toBe(0);
+    expect(trimmed.editStates[0].op?.label).toBe("Edit 1");
+  });
+
+  it("round-trips save, load, and clear against IndexedDB", async () => {
+    const { factory } = createMockIndexedDB();
+    const session = makeSession([4_000, 5_000], 1);
+
+    const saveRes = await saveSessionRecord(session, { indexedDBFactory: factory });
+    expect(saveRes.ok).toBe(true);
+
+    const loaded = await loadSessionRecord(factory);
+    expect(loaded).not.toBeNull();
+    expect(loaded?.schemaVersion).toBe(SESSION_SCHEMA_VERSION);
+    expect(loaded?.document.original.fileName).toBe("vintage-portrait.png");
+    expect(loaded?.editStates.length).toBe(2);
+    expect(loaded?.editStateIdx).toBe(1);
+
+    const cleared = await clearSessionRecord(factory);
+    expect(cleared).toBe(true);
+    expect(await loadSessionRecord(factory)).toBeNull();
+  });
+
+  it("retries with trimmed history when IndexedDB throws QuotaExceededError", async () => {
+    const { factory, getPutAttempts } = createMockIndexedDB({ maxPutBytes: 16_000 });
+    const session = makeSession([8_000, 8_000, 8_000], 2);
+
+    // Pass a large budget so initial trim does not drop states, forcing IDB QuotaExceededError retry
+    const res = await saveSessionRecord(session, {
+      indexedDBFactory: factory,
+      budgetBytes: 100_000
+    });
+
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.trimmedHistoryCount).toBe(2);
+    }
+    expect(getPutAttempts()).toBe(2);
+
+    const loaded = await loadSessionRecord(factory);
+    expect(loaded?.editStates.length).toBe(1);
+    expect(loaded?.editStateIdx).toBe(0);
+    expect(loaded?.editStates[0].op?.label).toBe("Edit 2");
+  });
+
+  it("returns non-fatal quota error when storage is completely full", async () => {
+    const { factory } = createMockIndexedDB({ alwaysQuota: true });
+    const session = makeSession([8_000, 8_000], 1);
+
+    const res = await saveSessionRecord(session, { indexedDBFactory: factory });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.reason).toBe("quota");
+      expect(res.message.toLowerCase()).toContain("quota");
+    }
+  });
+
+  it("returns non-fatal unavailable result when IndexedDB is missing", async () => {
+    const session = makeSession([4_000], 0);
+    const res = await saveSessionRecord(session, { indexedDBFactory: null });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.reason).toBe("unavailable");
+    }
+    expect(await loadSessionRecord(null)).toBeNull();
+  });
+
+  it("extracts accurate summary metadata and formats relative timestamps", () => {
+    const session = makeSession([4_000, 4_000], 1);
+    const summary = extractSessionSummary(session);
+    expect(summary.fileName).toBe("vintage-portrait.png");
+    expect(summary.width).toBe(800);
+    expect(summary.height).toBe(600);
+    expect(summary.maskActionCount).toBe(2);
+    expect(summary.editCount).toBe(1);
+
+    const now = 1_700_000_120_000; // 2 minutes later
+    expect(formatRelativeTime(1_700_000_000_000, now)).toBe("2m ago");
+    expect(formatRelativeTime(now - 10_000, now)).toBe("just now");
+    expect(formatRelativeTime(now - 3_600_000 * 3, now)).toBe("3h ago");
+  });
+});

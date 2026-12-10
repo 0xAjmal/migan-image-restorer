@@ -186,14 +186,14 @@ export function scaleAdjustmentsForProxy(adj: AdjustmentValues, scale: number): 
   };
 }
 
-function applyPixelAdjustmentsInto(
+function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
   srcRgba: Uint8ClampedArray,
-  out: Uint8ClampedArray,
+  out: T,
   w: number,
   h: number,
   adj: AdjustmentValues,
   maskRgba?: Uint8ClampedArray
-): Uint8ClampedArray {
+): T {
   const bright = (adj.brightness / 100) * 255;
   const expGain = Math.pow(2, adj.exposure / 50);
   const contrastFactor = adj.contrast === 0 ? 1 : (259 * (adj.contrast * 2.55 + 255)) / (255 * (259 - adj.contrast * 2.55));
@@ -272,7 +272,7 @@ export function applyPixelAdjustments(
   h: number,
   adj: AdjustmentValues,
   maskRgba?: Uint8ClampedArray
-): Uint8ClampedArray {
+): Uint8ClampedArray<ArrayBuffer> {
   const out = new Uint8ClampedArray(srcRgba.length);
   return applyPixelAdjustmentsInto(srcRgba, out, w, h, adj, maskRgba);
 }
@@ -510,7 +510,7 @@ export function applyCanvasAdjustments(
   const out = document.createElement("canvas");
   out.width = w;
   out.height = h;
-  out.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(adjusted), w, h), 0, 0);
+  out.getContext("2d")!.putImageData(new ImageData(adjusted, w, h), 0, 0);
   return out;
 }
 
