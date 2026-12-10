@@ -10,6 +10,7 @@ import {
   streamDownload
 } from "./inpaintWorker";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache, type ReleasableSession } from "./sessionCache";
+import { RequestCancelledError, WorkerRequestController, type WorkerLike } from "./requestController";
 
 function hexToBytes(hex: string): Uint8Array {
   const bytes = new Uint8Array(hex.length / 2);
@@ -46,7 +47,23 @@ function makeMockSession(id: string) {
       const obj32 = makeHead(20 * 20);
       const bbox32 = makeHead(20 * 20 * 4);
       const kps32 = makeHead(20 * 20 * 10);
-      if (id.includes("withFace")) {
+      if (id.includes("withFaces:")) {
+        const count = Number(id.split("withFaces:")[1]?.split("#")[0] ?? 1);
+        const slots: Array<[number, number]> = [
+          [4, 4],
+          [15, 4],
+          [4, 15],
+          [15, 15]
+        ];
+        for (let f = 0; f < Math.min(count, slots.length); f++) {
+          const [gx, gy] = slots[f];
+          const idx = gy * 20 + gx;
+          cls32.data[idx] = 0.9;
+          obj32.data[idx] = 0.9;
+          bbox32.data[idx * 4 + 2] = Math.log(6);
+          bbox32.data[idx * 4 + 3] = Math.log(6);
+        }
+      } else if (id.includes("withFace")) {
         const idx = 10 * 20 + 10;
         cls32.data[idx] = 0.9;
         obj32.data[idx] = 0.9;
@@ -243,6 +260,7 @@ describe("inpaintWorker LRU session cache integration", () => {
   ) => Promise<ReturnType<typeof makeMockSession>>;
 
   let createdSessions: ReturnType<typeof makeMockSession>[];
+  let createdTensors: Array<{ type: string; dims: number[]; dispose: ReturnType<typeof vi.fn> }>;
   let createMock: ReturnType<typeof vi.fn<CreateSessionFn>>;
   let cacheMatchMock: ReturnType<typeof vi.fn>;
   let digestSpy: ReturnType<typeof vi.spyOn>;
@@ -253,9 +271,10 @@ describe("inpaintWorker LRU session cache integration", () => {
     onmessage: ((event: MessageEvent) => Promise<void>) | null;
   };
 
-  async function loadWorker(options?: { webgpuAvailable?: boolean; detectFace?: boolean }) {
+  async function loadWorker(options?: { webgpuAvailable?: boolean; detectFace?: boolean; detectFaces?: number }) {
     vi.resetModules();
     createdSessions = [];
+    createdTensors = [];
     postedMessages = [];
 
     createMock = vi.fn(async (bytes: Uint8Array, sessionOpts?: { executionProviders?: string[] }) => {
@@ -270,7 +289,9 @@ describe("inpaintWorker LRU session cache integration", () => {
           : tag === 4
           ? "denoise"
           : tag === 5
-          ? options?.detectFace
+          ? options?.detectFaces && options.detectFaces > 1
+            ? `faceDetect:withFaces:${options.detectFaces}`
+            : options?.detectFace || options?.detectFaces === 1
             ? "faceDetect:withFace"
             : "faceDetect:noFace"
           : "faceRestore";
@@ -292,6 +313,7 @@ describe("inpaintWorker LRU session cache integration", () => {
           this.type = type;
           this.data = data;
           this.dims = dims;
+          createdTensors.push(this);
         }
       }
     }));
@@ -387,7 +409,12 @@ describe("inpaintWorker LRU session cache integration", () => {
   function makeFaceRestoreMsg(
     requestId: number,
     engine: "webgpu" | "wasm" = "webgpu",
-    extras?: { fidelityPct?: number; blendPct?: number }
+    extras?: {
+      fidelityPct?: number;
+      blendPct?: number;
+      sessionCreateTimeoutMs?: number;
+      inferenceTimeoutMs?: number;
+    }
   ) {
     const w = 64;
     const h = 64;
@@ -407,7 +434,9 @@ describe("inpaintWorker LRU session cache integration", () => {
       height: h,
       fidelityPct: extras?.fidelityPct ?? 70,
       blendPct: extras?.blendPct ?? 85,
-      imageRgba: rgba.buffer
+      imageRgba: rgba.buffer,
+      sessionCreateTimeoutMs: extras?.sessionCreateTimeoutMs,
+      inferenceTimeoutMs: extras?.inferenceTimeoutMs
     };
   }
 
@@ -841,6 +870,318 @@ describe("inpaintWorker LRU session cache integration", () => {
     const out = new Uint8ClampedArray(result!.rgba as ArrayBuffer);
     const center = (32 * 64 + 32) * 4;
     expect(out[center]).toBeGreaterThan(40);
+  });
+
+  it("cancels handleFaceRestore cooperatively during YuNet face detection, disposes tensors, and keeps YuNet warm", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFace: true });
+
+    // Warm up YuNet by running a no-op? Better: intercept the first faceDetect session on creation.
+    let resolveDetectStarted!: () => void;
+    const detectStarted = new Promise<void>(resolve => {
+      resolveDetectStarted = resolve;
+    });
+    let releaseDetect!: () => void;
+    const gateDetect = new Promise<void>(resolve => {
+      releaseDetect = resolve;
+    });
+
+    const baseCreate = createMock.getMockImplementation()!;
+    let returnedOutputs: Record<string, { dispose: ReturnType<typeof vi.fn> }> | undefined;
+    createMock.mockImplementation(async (bytes, opts) => {
+      const session = await baseCreate(bytes, opts);
+      if (session.id.includes("faceDetect")) {
+        const defaultRun = session.run.getMockImplementation()!;
+        session.run.mockImplementation(async feeds => {
+          resolveDetectStarted();
+          await gateDetect;
+          const out = await defaultRun(feeds);
+          returnedOutputs = out as unknown as Record<string, { dispose: ReturnType<typeof vi.fn> }>;
+          return out;
+        });
+      }
+      return session;
+    });
+
+    const reqPromise = workerSelf.onmessage!({ data: makeFaceRestoreMsg(101, "webgpu") } as MessageEvent);
+    await detectStarted;
+
+    // Cancel while YuNet detection is in flight.
+    await workerSelf.onmessage!({ data: { type: "cancel", requestId: 101 } } as MessageEvent);
+    releaseDetect();
+    await reqPromise;
+
+    expect(postedMessages.some(m => m.requestId === 101 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 101 && m.type === "result")).toBe(false);
+    expect(postedMessages.some(m => m.requestId === 101 && m.type === "error")).toBe(false);
+
+    // CodeFormer must never have been created, and no WASM fallback session was created.
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("webgpu:faceDetect");
+
+    // Input and output tensors from YuNet must all be disposed.
+    expect(createdTensors.length).toBeGreaterThanOrEqual(1);
+    for (const tensor of createdTensors) {
+      expect(tensor.dispose).toHaveBeenCalledTimes(1);
+    }
+    expect(returnedOutputs).toBeDefined();
+    for (const tensor of Object.values(returnedOutputs!)) {
+      expect(tensor.dispose).toHaveBeenCalledTimes(1);
+    }
+
+    // Warm YuNet session should be reused on the next request (only CodeFormer is newly created).
+    createMock.mockImplementation(baseCreate);
+    const [detectSession] = createdSessions;
+    detectSession.run.mockImplementation(
+      makeMockSession(detectSession.id).run.getMockImplementation()!
+    );
+    createMock.mockClear();
+
+    await dispatch(makeFaceRestoreMsg(102, "webgpu"));
+    expect(createMock).toHaveBeenCalledTimes(1);
+    expect(createdSessions[1].id).toContain("webgpu:faceRestore");
+    expect(detectSession.release).not.toHaveBeenCalled();
+  });
+
+  it("stops multi-face handleFaceRestore cooperatively between faces, disposes tensors, and preserves warm sessions", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFaces: 4 });
+
+    // Warm up both YuNet and CodeFormer sessions.
+    await dispatch(makeFaceRestoreMsg(110, "webgpu"));
+    const warmResult = postedMessages.find(m => m.requestId === 110 && m.type === "result");
+    expect(warmResult?.facesDetected).toBe(4);
+    expect(createdSessions).toHaveLength(2);
+    const [detectSession, restoreSession] = createdSessions;
+
+    cacheMatchMock.mockClear();
+    digestSpy.mockClear();
+    createMock.mockClear();
+    createdTensors = [];
+
+    let resolveFace1Started!: () => void;
+    const face1Started = new Promise<void>(resolve => {
+      resolveFace1Started = resolve;
+    });
+    let releaseFace1!: () => void;
+    const gateFace1 = new Promise<void>(resolve => {
+      releaseFace1 = resolve;
+    });
+
+    const defaultRestoreRun = restoreSession.run.getMockImplementation()!;
+    let restoreCalls = 0;
+    let face1Outputs: Record<string, { dispose: ReturnType<typeof vi.fn> }> | undefined;
+    restoreSession.run.mockImplementation(async feeds => {
+      restoreCalls += 1;
+      if (restoreCalls === 1) {
+        resolveFace1Started();
+        await gateFace1;
+      }
+      const out = await defaultRestoreRun(feeds);
+      face1Outputs = out as unknown as Record<string, { dispose: ReturnType<typeof vi.fn> }>;
+      return out;
+    });
+
+    const reqPromise = workerSelf.onmessage!({ data: makeFaceRestoreMsg(111, "webgpu") } as MessageEvent);
+    await face1Started;
+
+    // Cancel while face 1 of 4 is running.
+    await workerSelf.onmessage!({ data: { type: "cancel", requestId: 111 } } as MessageEvent);
+    releaseFace1();
+    await reqPromise;
+
+    // Stopped after face 1 without running faces 2..4.
+    expect(restoreCalls).toBe(1);
+    expect(postedMessages.some(m => m.requestId === 111 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 111 && m.type === "result")).toBe(false);
+    expect(postedMessages.some(m => m.requestId === 111 && m.type === "error")).toBe(false);
+
+    // All input tensors (detectInTensor, xTensor, wTensor) and face 1 output tensors must be disposed.
+    expect(createdTensors.length).toBeGreaterThanOrEqual(3);
+    for (const tensor of createdTensors) {
+      expect(tensor.dispose).toHaveBeenCalledTimes(1);
+    }
+    expect(face1Outputs).toBeDefined();
+    for (const tensor of Object.values(face1Outputs!)) {
+      expect(tensor.dispose).toHaveBeenCalledTimes(1);
+    }
+
+    // Both cached sessions remain warm for the next request.
+    restoreSession.run.mockImplementation(defaultRestoreRun);
+    await dispatch(makeFaceRestoreMsg(112, "webgpu"));
+    const nextResult = postedMessages.find(m => m.requestId === 112 && m.type === "result");
+    expect(nextResult?.facesDetected).toBe(4);
+    expect(cacheMatchMock).not.toHaveBeenCalled();
+    expect(digestSpy).not.toHaveBeenCalled();
+    expect(createMock).not.toHaveBeenCalled();
+    expect(detectSession.release).not.toHaveBeenCalled();
+    expect(restoreSession.release).not.toHaveBeenCalled();
+  });
+
+  it("does not fall back to WASM when WebGPU face detection or restoration is cancelled or times out", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFace: true });
+
+    // Warm up both WebGPU sessions.
+    await dispatch(makeFaceRestoreMsg(120, "webgpu"));
+    const [detectSession, restoreSession] = createdSessions;
+    const defaultDetectRun = detectSession.run.getMockImplementation()!;
+    const defaultRestoreRun = restoreSession.run.getMockImplementation()!;
+    createMock.mockClear();
+
+    // 1. WebGPU face detection times out -> error, zero WASM fallback.
+    detectSession.run.mockImplementation(() => new Promise(() => {}));
+    await workerSelf.onmessage!({
+      data: makeFaceRestoreMsg(121, "webgpu", { inferenceTimeoutMs: 25 })
+    } as MessageEvent);
+
+    const detectTimeoutErr = postedMessages.find(m => m.requestId === 121 && m.type === "error");
+    expect(detectTimeoutErr).toBeDefined();
+    expect(detectTimeoutErr?.code).toBe("download_timeout");
+    expect(String(detectTimeoutErr?.message)).toMatch(/timed out/i);
+    expect(createMock).not.toHaveBeenCalled();
+
+    // 2. WebGPU face detection rejects after cancellation -> cancelled, zero WASM fallback.
+    detectSession.run.mockImplementation(async () => {
+      await workerSelf.onmessage!({ data: { type: "cancel", requestId: 122 } } as MessageEvent);
+      throw new Error("WebGPU device lost");
+    });
+    await workerSelf.onmessage!({ data: makeFaceRestoreMsg(122, "webgpu") } as MessageEvent);
+    expect(postedMessages.some(m => m.requestId === 122 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 122 && m.type === "error")).toBe(false);
+    expect(createMock).not.toHaveBeenCalled();
+
+    // 3. WebGPU face restoration times out -> error, zero WASM fallback.
+    detectSession.run.mockImplementation(defaultDetectRun);
+    restoreSession.run.mockImplementation(() => new Promise(() => {}));
+    await workerSelf.onmessage!({
+      data: makeFaceRestoreMsg(123, "webgpu", { inferenceTimeoutMs: 25 })
+    } as MessageEvent);
+
+    const restoreTimeoutErr = postedMessages.find(m => m.requestId === 123 && m.type === "error");
+    expect(restoreTimeoutErr).toBeDefined();
+    expect(restoreTimeoutErr?.code).toBe("download_timeout");
+    expect(String(restoreTimeoutErr?.message)).toMatch(/timed out/i);
+    expect(createMock).not.toHaveBeenCalled();
+
+    // 4. WebGPU face restoration rejects after cancellation -> cancelled, zero WASM fallback.
+    restoreSession.run.mockImplementation(async () => {
+      await workerSelf.onmessage!({ data: { type: "cancel", requestId: 124 } } as MessageEvent);
+      throw new Error("WebGPU device lost");
+    });
+    await workerSelf.onmessage!({ data: makeFaceRestoreMsg(124, "webgpu") } as MessageEvent);
+    expect(postedMessages.some(m => m.requestId === 124 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 124 && m.type === "error")).toBe(false);
+    expect(createMock).not.toHaveBeenCalled();
+
+    restoreSession.run.mockImplementation(defaultRestoreRun);
+  });
+
+  it("reports a timeout error code when handleFaceRestore session creation hangs past sessionCreateTimeoutMs", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFace: true });
+
+    createMock.mockImplementation(() => new Promise(() => {}));
+
+    await workerSelf.onmessage!({
+      data: makeFaceRestoreMsg(130, "webgpu", { sessionCreateTimeoutMs: 30 })
+    } as MessageEvent);
+
+    const errMsg = postedMessages.find(m => m.requestId === 130 && m.type === "error");
+    expect(errMsg).toBeDefined();
+    expect(errMsg?.code).toBe("download_timeout");
+    expect(String(errMsg?.message)).toMatch(/timed out/i);
+  });
+
+  it("acknowledges WorkerRequestController cancel on multi-face handleFaceRestore under 1500 ms with zero worker terminations and 2 warm sessions", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFaces: 4 });
+
+    const terminateSpy = vi.fn();
+    let cancelAckResolve: (() => void) | null = null;
+    const workerAdapter: WorkerLike = {
+      onmessage: null,
+      onerror: null,
+      onmessageerror: null,
+      postMessage(message: unknown) {
+        queueMicrotask(() => {
+          void workerSelf.onmessage!({ data: message } as MessageEvent);
+        });
+      },
+      terminate: terminateSpy
+    };
+
+    workerSelf.postMessage.mockImplementation((msg: Record<string, unknown>) => {
+      postedMessages.push(msg);
+      if (msg.type === "cancelled" && cancelAckResolve) {
+        const resolve = cancelAckResolve;
+        cancelAckResolve = null;
+        resolve();
+      }
+      workerAdapter.onmessage?.({ data: msg } as MessageEvent);
+    });
+
+    const controller = new WorkerRequestController({
+      createWorker: () => workerAdapter
+    });
+
+    const runFaceRestore = () => {
+      const base = makeFaceRestoreMsg(0, "webgpu");
+      const { requestId: _ignored, ...payload } = base;
+      return controller.run<{ facesDetected: number }>(payload, [base.imageRgba], {
+        onMessage: msg =>
+          msg.type === "result"
+            ? { facesDetected: Number(msg.facesDetected ?? 0) }
+            : undefined
+      });
+    };
+
+    // Warm up both YuNet and CodeFormer sessions (2 warm sessions).
+    const warm = await runFaceRestore();
+    expect(warm.facesDetected).toBe(4);
+    expect(createdSessions).toHaveLength(2);
+    const [detectSession, restoreSession] = createdSessions;
+    const defaultRestoreRun = restoreSession.run.getMockImplementation()!;
+    createMock.mockClear();
+
+    // Gate face 1 so we can cancel mid-flight via WorkerRequestController.
+    let resolveFace1!: () => void;
+    const face1Started = new Promise<void>(resolve => {
+      resolveFace1 = resolve;
+    });
+    let releaseFace1!: () => void;
+    const gateFace1 = new Promise<void>(resolve => {
+      releaseFace1 = resolve;
+    });
+    let restoreCalls = 0;
+    restoreSession.run.mockImplementation(async feeds => {
+      restoreCalls += 1;
+      if (restoreCalls === 1) {
+        resolveFace1();
+        await gateFace1;
+      }
+      return defaultRestoreRun(feeds);
+    });
+
+    const cancelAcked = new Promise<void>(resolve => {
+      cancelAckResolve = resolve;
+    });
+    const inFlight = runFaceRestore();
+    await face1Started;
+
+    const t0 = performance.now();
+    expect(controller.cancel("User cancelled")).toBe(true);
+    await expect(inFlight).rejects.toBeInstanceOf(RequestCancelledError);
+    releaseFace1();
+    await cancelAcked;
+    const cancelAckMs = performance.now() - t0;
+
+    expect(cancelAckMs).toBeLessThan(1500);
+    expect(terminateSpy).not.toHaveBeenCalled();
+    expect(restoreCalls).toBe(1);
+
+    // Follow-up request reuses both warm sessions with zero new session creations.
+    restoreSession.run.mockImplementation(defaultRestoreRun);
+    const followUp = await runFaceRestore();
+    expect(followUp.facesDetected).toBe(4);
+    expect(createMock).not.toHaveBeenCalled();
+    expect(detectSession.release).not.toHaveBeenCalled();
+    expect(restoreSession.release).not.toHaveBeenCalled();
   });
 });
 
