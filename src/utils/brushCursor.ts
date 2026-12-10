@@ -11,6 +11,8 @@ export interface BrushCursorVisibilityInput {
   spaceDown: boolean;
   isPanning: boolean;
   pointerType?: string | null;
+  pickingSource?: boolean;
+  altDown?: boolean;
 }
 
 /**
@@ -71,7 +73,9 @@ export function isBrushCursorClamped(
  */
 export function shouldShowBrushCursor(input: BrushCursorVisibilityInput): boolean {
   if (input.workspace !== "restore") return false;
-  if (input.tool !== "brush" && input.tool !== "eraser") return false;
+  const isRetouchTool = input.tool === "clone" || input.tool === "heal";
+  if (input.tool !== "brush" && input.tool !== "eraser" && !isRetouchTool) return false;
+  if (isRetouchTool && (input.pickingSource || input.altDown)) return false;
   if (!input.hasImage) return false;
   if (input.busy || input.showResult) return false;
   if (input.spaceDown || input.isPanning) return false;

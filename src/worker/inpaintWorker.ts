@@ -2,6 +2,7 @@ import * as ort from "onnxruntime-web";
 import type { InferenceErrorCode, InferenceOperation } from "../types/inference";
 import modelManifest from "../models/manifest.json";
 import { applySharpenAndGrainChunked } from "../utils/compositing";
+import { HealCancelledError, poissonHealRoi, type HealBlendMode } from "../utils/healing";
 import {
   hasTransparency,
   resizeAlphaFloat32ToUint8,
@@ -216,6 +217,18 @@ interface SharpenRequest {
   rowsPerChunk?: number;
 }
 
+interface HealRequest {
+  type: "heal";
+  requestId: number;
+  width: number;
+  height: number;
+  blendMode: HealBlendMode;
+  targetRgba: ArrayBuffer;
+  sourceRgba: ArrayBuffer;
+  maskAlpha: ArrayBuffer;
+  maxIterations?: number;
+}
+
 interface CutoutRequest {
   type: "cutout";
   requestId: number;
@@ -244,6 +257,7 @@ type WorkerRequest =
   | EnhanceRequest
   | FaceRestoreRequest
   | SharpenRequest
+  | HealRequest
   | CutoutRequest
   | ClearCacheRequest
   | CancelRequest;
@@ -1072,6 +1086,45 @@ async function handleSharpen(msg: SharpenRequest) {
   }
 }
 
+async function handleHeal(msg: HealRequest) {
+  const { requestId, width, height, blendMode, targetRgba, sourceRgba, maskAlpha, maxIterations } = msg;
+  throwIfCancelled(requestId);
+
+  try {
+    const outRgba = poissonHealRoi({
+      targetRgba: new Uint8ClampedArray(targetRgba),
+      sourceRgba: new Uint8ClampedArray(sourceRgba),
+      maskAlpha: new Uint8Array(maskAlpha),
+      width,
+      height,
+      blendMode,
+      maxIterations,
+      shouldCancel: () => isCancelled(requestId),
+      onProgress: (completed, total) => {
+        if (isCancelled(requestId)) return;
+        const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 100;
+        self.postMessage({
+          type: "tileProgress",
+          requestId,
+          current: completed,
+          total: Math.max(1, total),
+          message: `Blending healing brush… ${pct}%`
+        });
+      }
+    });
+    throwIfCancelled(requestId);
+    self.postMessage(
+      { type: "result", requestId, rgba: outRgba.buffer, width, height },
+      { transfer: [outRgba.buffer] }
+    );
+  } catch (err) {
+    if (isCancelled(requestId) || err instanceof HealCancelledError) {
+      throw new WorkerCancelledError(requestId);
+    }
+    throw err;
+  }
+}
+
 async function handleCutout(msg: CutoutRequest, onEngineResolved?: (engine: Engine) => void) {
   const { width: w, height: h, requestId } = msg;
   const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
@@ -1233,6 +1286,9 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
   } else if (msg.type === "sharpen") {
     operation = "enhance";
     activeEngine = "wasm";
+  } else if (msg.type === "heal") {
+    operation = "restore";
+    activeEngine = "wasm";
   } else if (msg.type === "cutout") {
     operation = "cutout";
     modelKey = "cutout";
@@ -1253,6 +1309,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleFaceRestore(msg);
     } else if (msg.type === "sharpen") {
       await handleSharpen(msg);
+    } else if (msg.type === "heal") {
+      await handleHeal(msg);
     } else if (msg.type === "cutout") {
       await handleCutout(msg, onEngineResolved);
     } else if (msg.type === "clearCache") {

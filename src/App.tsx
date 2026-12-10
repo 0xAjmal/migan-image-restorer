@@ -55,7 +55,13 @@ import {
   readImageFromClipboard,
   writeCanvasToClipboard
 } from "./utils/clipboard";
-import { compositeMaskedRegion } from "./utils/compositing";
+import { applyCloneDab, applyCloneStrokeSegment, compositeMaskedRegion } from "./utils/compositing";
+import {
+  computeHealRoi,
+  extractHealRoiBuffers,
+  HEAL_BOUNDARY_RING_PX,
+  type HealBlendMode
+} from "./utils/healing";
 import {
   CROP_PRESETS,
   MIN_CROP_SIZE,
@@ -189,6 +195,18 @@ type CutoutBrushMode = "keep" | "remove";
 type CutoutMaskTarget = "edit" | "restore" | "enhance";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
 type Tool = EditorTool | "hand";
+type RetouchTool = "clone" | "heal";
+interface RetouchToolSettings {
+  brush: number;
+  hardness: number;
+  opacity: number;
+  aligned: boolean;
+  blendMode: HealBlendMode;
+}
+const DEFAULT_RETOUCH_SETTINGS: Record<RetouchTool, RetouchToolSettings> = {
+  clone: { brush: 24, hardness: 75, opacity: 100, aligned: true, blendMode: "normal" },
+  heal: { brush: 24, hardness: 65, opacity: 100, aligned: true, blendMode: "normal" }
+};
 type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "frame";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
@@ -254,6 +272,78 @@ function clampRect(r: Rect, maxW: number, maxH: number): Rect | null {
   const y2 = Math.min(maxH, Math.ceil(r.y + r.h));
   if (x2 <= x || y2 <= y) return null;
   return { x, y, w: x2 - x, h: y2 - y };
+}
+
+function drawRetouchOverlay(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  sourcePt: Point,
+  targetPt: Point | null,
+  brushDiameter: number
+) {
+  ctx.save();
+  const scale = Math.max(1, Math.min(w, h) / 700);
+  const crossRadius = Math.max(7, Math.min(18, 9 * scale));
+  const arm = crossRadius + Math.max(4, 5 * scale);
+  const lineW = Math.max(1.25, 1.5 * scale);
+
+  if (targetPt) {
+    const dist = Math.hypot(targetPt.x - sourcePt.x, targetPt.y - sourcePt.y);
+    if (dist > crossRadius + 4) {
+      ctx.beginPath();
+      ctx.setLineDash([Math.max(4, 5 * scale), Math.max(3, 4 * scale)]);
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+      ctx.lineWidth = lineW + 1;
+      ctx.moveTo(sourcePt.x, sourcePt.y);
+      ctx.lineTo(targetPt.x, targetPt.y);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.strokeStyle = "rgba(94, 234, 212, 0.85)";
+      ctx.lineWidth = lineW;
+      ctx.moveTo(sourcePt.x, sourcePt.y);
+      ctx.lineTo(targetPt.x, targetPt.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
+  ctx.lineWidth = lineW + 1.5;
+  ctx.beginPath();
+  ctx.arc(sourcePt.x, sourcePt.y, crossRadius, 0, Math.PI * 2);
+  ctx.moveTo(sourcePt.x - arm, sourcePt.y);
+  ctx.lineTo(sourcePt.x + arm, sourcePt.y);
+  ctx.moveTo(sourcePt.x, sourcePt.y - arm);
+  ctx.lineTo(sourcePt.x, sourcePt.y + arm);
+  ctx.stroke();
+
+  ctx.strokeStyle = "#5eead4";
+  ctx.lineWidth = lineW;
+  ctx.beginPath();
+  ctx.arc(sourcePt.x, sourcePt.y, crossRadius, 0, Math.PI * 2);
+  ctx.moveTo(sourcePt.x - arm, sourcePt.y);
+  ctx.lineTo(sourcePt.x + arm, sourcePt.y);
+  ctx.moveTo(sourcePt.x, sourcePt.y - arm);
+  ctx.lineTo(sourcePt.x, sourcePt.y + arm);
+  ctx.stroke();
+
+  if (targetPt && brushDiameter > 0) {
+    const r = Math.max(2, brushDiameter / 2);
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+    ctx.lineWidth = lineW + 1;
+    ctx.beginPath();
+    ctx.arc(targetPt.x, targetPt.y, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+    ctx.lineWidth = lineW;
+    ctx.beginPath();
+    ctx.arc(targetPt.x, targetPt.y, r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 function drawDab(
@@ -434,6 +524,22 @@ export default function App() {
   const commandsRef = useRef<MaskCommand[]>([]);
   const commandIdxRef = useRef<number>(0);
   const activeStrokeRef = useRef<Point[]>([]);
+  const retouchSourceRef = useRef<Point | null>(null);
+  const retouchAlignedOffsetRef = useRef<Point | null>(null);
+  const retouchHoverPtRef = useRef<Point | null>(null);
+  const retouchActiveRef = useRef<{
+    tool: RetouchTool;
+    width: number;
+    height: number;
+    offsetX: number;
+    offsetY: number;
+    preStrokeRgba: Uint8ClampedArray;
+    workingRgba: Uint8ClampedArray;
+    maskAlpha: Uint8Array;
+    strokeBounds: Rect | null;
+    lastPt: Point;
+    docId: number;
+  } | null>(null);
   const previewCtxRef = useRef<PreviewAdjustmentContext | null>(null);
   const previewRafRef = useRef<number | null>(null);
 
@@ -496,6 +602,10 @@ export default function App() {
   const [dimensions, setDimensions] = useState("");
   const [imgInfo, setImgInfo] = useState("");
   const [tool, setTool] = useState<Tool>("brush");
+  const [retouchSettings, setRetouchSettings] = useState<Record<RetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
+  const [retouchSource, setRetouchSource] = useState<Point | null>(null);
+  const [pickingRetouchSource, setPickingRetouchSource] = useState(false);
+  const [altDown, setAltDown] = useState(false);
   const [brush, setBrush] = useState(32);
   const [hardness, setHardness] = useState(90);
   const [opacity, setOpacity] = useState(100);
@@ -940,7 +1050,7 @@ export default function App() {
       const { width, height } = mask;
       const region = dirty ? clampRect(dirty, width, height) : { x: 0, y: 0, w: width, h: height };
       if (region) {
-        if (!showMaskRef.current) {
+        if (!showMaskRef.current || !maskBoundsRef.current) {
           ctx.clearRect(region.x, region.y, region.w, region.h);
         } else {
           const src = mctx.getImageData(region.x, region.y, region.w, region.h);
@@ -1088,8 +1198,17 @@ export default function App() {
         source.height
       );
 
+      const prevBaseW = base.width;
+      const prevBaseH = base.height;
       base.width = mask.width = overlay.width = source.width;
       base.height = mask.height = overlay.height = source.height;
+      if (prevBaseW !== source.width || prevBaseH !== source.height) {
+        retouchSourceRef.current = null;
+        retouchAlignedOffsetRef.current = null;
+        retouchHoverPtRef.current = null;
+        setRetouchSource(null);
+        setPickingRetouchSource(false);
+      }
       if (preview) {
         preview.width = source.width;
         preview.height = source.height;
@@ -1641,8 +1760,12 @@ export default function App() {
       resetSpacePan();
       slidingRef.current = false;
       setHoldingOriginal(false);
+      setAltDown(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Alt") {
+        setAltDown(true);
+      }
       const activeEl = document.activeElement;
       if (e.key === "Escape") {
         if (showExport) return;
@@ -1652,6 +1775,11 @@ export default function App() {
           return;
         }
         if (isEditableTarget(activeEl)) return;
+        if (pickingRetouchSource) {
+          e.preventDefault();
+          setPickingRetouchSource(false);
+          return;
+        }
         if (showShortcuts) {
           e.preventDefault();
           setShowShortcuts(false);
@@ -1752,13 +1880,25 @@ export default function App() {
           if (nextTool) {
             e.preventDefault();
             setTool(nextTool);
+            setPickingRetouchSource(false);
             clearActiveSeed();
             return;
           }
           const brushDir = resolveBrushShortcut(e);
           if (brushDir !== null) {
             e.preventDefault();
-            setBrush(b => adjustBrushSize(b, brushDir));
+            if (tool === "clone" || tool === "heal") {
+              const activeRetouch = tool;
+              setRetouchSettings(prev => ({
+                ...prev,
+                [activeRetouch]: {
+                  ...prev[activeRetouch],
+                  brush: adjustBrushSize(prev[activeRetouch].brush, brushDir)
+                }
+              }));
+            } else {
+              setBrush(b => adjustBrushSize(b, brushDir));
+            }
             return;
           }
         }
@@ -1786,6 +1926,8 @@ export default function App() {
         resetSpacePan();
       } else if (e.key === "Tab") {
         setHoldingOriginal(false);
+      } else if (e.key === "Alt") {
+        setAltDown(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1811,6 +1953,8 @@ export default function App() {
     cropRect,
     workspace,
     showResult,
+    tool,
+    pickingRetouchSource,
     clearActiveSeed
   ]);
 
@@ -2649,8 +2793,61 @@ export default function App() {
       paintOverlay(null);
     } else if (!canPaintCutout && (tool === "box" || tool === "lasso")) {
       paintOverlay(null);
+    } else if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+      const active = retouchActiveRef.current;
+      retouchActiveRef.current = null;
+      if (active && imageCanvas.current) {
+        const bctx = imageCanvas.current.getContext("2d");
+        if (bctx) {
+          const imgData = new ImageData(new Uint8ClampedArray(active.preStrokeRgba), active.width, active.height);
+          bctx.putImageData(imgData, 0, 0);
+        }
+      }
+      renderRetouchOverlay();
     }
   };
+
+  const isRetouchTool = workspace === "restore" && (tool === "clone" || tool === "heal");
+  const activeRetouchSettings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+  const activeBrushSize = tool === "clone" || tool === "heal" ? activeRetouchSettings.brush : brush;
+
+  const renderRetouchOverlay = useCallback(
+    (targetPt?: Point | null) => {
+      if (workspace !== "restore" || showResult || (tool !== "clone" && tool !== "heal")) {
+        return;
+      }
+      const anchor = retouchSourceRef.current;
+      if (!anchor) {
+        paintOverlay(null);
+        return;
+      }
+      const active = retouchActiveRef.current;
+      const settings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+      const pt = targetPt !== undefined ? targetPt : retouchHoverPtRef.current;
+      let displaySource: Point = anchor;
+      if (active && pt) {
+        displaySource = { x: pt.x + active.offsetX, y: pt.y + active.offsetY };
+      } else if (settings.aligned && retouchAlignedOffsetRef.current && pt) {
+        displaySource = {
+          x: pt.x + retouchAlignedOffsetRef.current.x,
+          y: pt.y + retouchAlignedOffsetRef.current.y
+        };
+      }
+      paintOverlay(null, (ctx, cw, ch) => {
+        drawRetouchOverlay(ctx, cw, ch, displaySource, pt, active ? settings.brush : 0);
+      });
+    },
+    [paintOverlay, retouchSettings, showResult, tool, workspace]
+  );
+
+  useEffect(() => {
+    if (workspace === "restore" && !showResult && (tool === "clone" || tool === "heal")) {
+      renderRetouchOverlay();
+    } else if (workspace === "restore" && !showResult) {
+      setPickingRetouchSource(false);
+      paintOverlay(null);
+    }
+  }, [docVersion, paintOverlay, renderRetouchOverlay, showResult, tool, workspace, retouchSource]);
 
   const brushCursorEnabled = shouldShowBrushCursor({
     workspace,
@@ -2659,7 +2856,9 @@ export default function App() {
     busy,
     showResult,
     spaceDown,
-    isPanning: false
+    isPanning: false,
+    pickingSource: pickingRetouchSource,
+    altDown
   });
 
   const hideBrushCursor = useCallback(() => {
@@ -2685,7 +2884,9 @@ export default function App() {
       showResult,
       spaceDown,
       isPanning: panningRef.current,
-      pointerType: hover.pointerType
+      pointerType: hover.pointerType,
+      pickingSource: pickingRetouchSource,
+      altDown
     });
     if (!visible) {
       ring.style.display = "none";
@@ -2693,7 +2894,7 @@ export default function App() {
     }
 
     const canvasRect = canvas.getBoundingClientRect();
-    const diameter = computeBrushCursorDiameter(brush, canvas.width, canvasRect.width);
+    const diameter = computeBrushCursorDiameter(activeBrushSize, canvas.width, canvasRect.width);
     if (diameter <= 0) {
       ring.style.display = "none";
       return;
@@ -2702,12 +2903,12 @@ export default function App() {
     const stageRect = stage.getBoundingClientRect();
     const x = hover.clientX - stageRect.left;
     const y = hover.clientY - stageRect.top;
-    ring.classList.toggle("is-clamped", isBrushCursorClamped(brush, canvas.width, canvasRect.width));
+    ring.classList.toggle("is-clamped", isBrushCursorClamped(activeBrushSize, canvas.width, canvasRect.width));
     ring.style.width = `${diameter}px`;
     ring.style.height = `${diameter}px`;
     ring.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
     ring.style.display = "block";
-  }, [brush, busy, fileName, showResult, spaceDown, tool, workspace]);
+  }, [activeBrushSize, altDown, busy, fileName, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
 
   syncBrushCursorRef.current = syncBrushCursor;
 
@@ -3304,6 +3505,100 @@ export default function App() {
       return;
     }
 
+    if (!canPaintCutout && canPaint && (tool === "clone" || tool === "heal")) {
+      if (e.altKey || pickingRetouchSource) {
+        const clampedPt: Point = {
+          x: Math.max(0, Math.min(maskCanvas.current.width - 1, Math.round(p.x))),
+          y: Math.max(0, Math.min(maskCanvas.current.height - 1, Math.round(p.y)))
+        };
+        retouchSourceRef.current = clampedPt;
+        retouchAlignedOffsetRef.current = null;
+        retouchHoverPtRef.current = clampedPt;
+        setRetouchSource(clampedPt);
+        setPickingRetouchSource(false);
+        setMessage(`Retouch source set at (${clampedPt.x}, ${clampedPt.y}). Drag on the canvas to ${tool === "clone" ? "clone" : "heal"}.`);
+        renderRetouchOverlay(clampedPt);
+        return;
+      }
+
+      if (!retouchSourceRef.current) {
+        setMessage("Set a source point first: Alt+click on the canvas or click Pick source.");
+        return;
+      }
+
+      const base = imageCanvas.current;
+      if (!base) return;
+      const bctx = base.getContext("2d", { willReadFrequently: true });
+      if (!bctx) return;
+
+      clearActiveSeed();
+      drawingRef.current = true;
+      strokeStartTimeRef.current = performance.now();
+      activeDrawingPointerIdRef.current = e.pointerId;
+      e.currentTarget.setPointerCapture(e.pointerId);
+
+      const settings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+      const anchor = retouchSourceRef.current;
+      let offsetX: number;
+      let offsetY: number;
+      if (settings.aligned && retouchAlignedOffsetRef.current) {
+        offsetX = retouchAlignedOffsetRef.current.x;
+        offsetY = retouchAlignedOffsetRef.current.y;
+      } else {
+        offsetX = anchor.x - p.x;
+        offsetY = anchor.y - p.y;
+        if (settings.aligned) {
+          retouchAlignedOffsetRef.current = { x: offsetX, y: offsetY };
+        }
+      }
+
+      const w = base.width;
+      const h = base.height;
+      const preStrokeRgba = new Uint8ClampedArray(bctx.getImageData(0, 0, w, h).data);
+      const workingRgba = new Uint8ClampedArray(preStrokeRgba);
+      const maskAlpha = new Uint8Array(w * h);
+
+      const dirty = applyCloneDab(preStrokeRgba, workingRgba, {
+        width: w,
+        height: h,
+        dstX: p.x,
+        dstY: p.y,
+        srcX: p.x + offsetX,
+        srcY: p.y + offsetY,
+        radius: Math.max(0.5, settings.brush / 2),
+        hardness: settings.hardness,
+        opacity: settings.opacity,
+        maskAlpha,
+        baseRgba: preStrokeRgba
+      });
+
+      if (dirty) {
+        const patch = new ImageData(dirty.w, dirty.h);
+        for (let row = 0; row < dirty.h; row++) {
+          const srcStart = ((dirty.y + row) * w + dirty.x) * 4;
+          patch.data.set(workingRgba.subarray(srcStart, srcStart + dirty.w * 4), row * dirty.w * 4);
+        }
+        bctx.putImageData(patch, dirty.x, dirty.y);
+      }
+
+      retouchActiveRef.current = {
+        tool,
+        width: w,
+        height: h,
+        offsetX,
+        offsetY,
+        preStrokeRgba,
+        workingRgba,
+        maskAlpha,
+        strokeBounds: dirty,
+        lastPt: p,
+        docId: docIdRef.current
+      };
+      retouchHoverPtRef.current = p;
+      renderRetouchOverlay(p);
+      return;
+    }
+
     clearActiveSeed();
     drawingRef.current = true;
     strokeStartTimeRef.current = performance.now();
@@ -3368,10 +3663,59 @@ export default function App() {
         const target = hitTestCrop(p, cropRectRef.current, getOverlayRenderedScale());
         const nextCursor = cursorForCropTarget(target, false);
         setCropCursor(prev => (prev === nextCursor ? prev : nextCursor));
+      } else if (!canPaintCutout && canPaint && (tool === "clone" || tool === "heal") && retouchSourceRef.current && maskCanvas.current) {
+        const p = pointerPosition(e);
+        retouchHoverPtRef.current = p;
+        renderRetouchOverlay(p);
       }
       return;
     }
     const p = pointerPosition(e);
+
+    if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+      const active = retouchActiveRef.current;
+      const base = imageCanvas.current;
+      if (!active || !base) return;
+      const prev = active.lastPt;
+      const dx = p.x - prev.x;
+      const dy = p.y - prev.y;
+      if (dx * dx + dy * dy < 2) return;
+
+      const settings = active.tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+      const dirty = applyCloneStrokeSegment(
+        active.preStrokeRgba,
+        active.workingRgba,
+        active.width,
+        active.height,
+        prev.x,
+        prev.y,
+        p.x,
+        p.y,
+        active.offsetX,
+        active.offsetY,
+        settings.brush,
+        settings.hardness,
+        settings.opacity,
+        active.maskAlpha,
+        active.preStrokeRgba
+      );
+      active.lastPt = p;
+      retouchHoverPtRef.current = p;
+      if (dirty) {
+        active.strokeBounds = mergeBounds(active.strokeBounds, dirty);
+        const bctx = base.getContext("2d");
+        if (bctx) {
+          const patch = new ImageData(dirty.w, dirty.h);
+          for (let row = 0; row < dirty.h; row++) {
+            const srcStart = ((dirty.y + row) * active.width + dirty.x) * 4;
+            patch.data.set(active.workingRgba.subarray(srcStart, srcStart + dirty.w * 4), row * dirty.w * 4);
+          }
+          bctx.putImageData(patch, dirty.x, dirty.y);
+        }
+      }
+      renderRetouchOverlay(p);
+      return;
+    }
 
     if (canPaintCutout) {
       const prev = cutoutLastPtRef.current || p;
@@ -3501,6 +3845,127 @@ export default function App() {
       }
       const nextTarget = hitTestCrop(p, cropRectRef.current, getOverlayRenderedScale());
       setCropCursor(cursorForCropTarget(nextTarget, false));
+      return;
+    }
+
+    if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+      const active = retouchActiveRef.current;
+      retouchActiveRef.current = null;
+      if (!active || !active.strokeBounds) {
+        renderRetouchOverlay(p);
+        return;
+      }
+
+      const currentState = docStatesRef.current[docStateIdxRef.current];
+      const currentCrop = currentState?.crop;
+      let existingMaskCopy: HTMLCanvasElement | undefined;
+      if (maskBoundsRef.current && maskCanvas.current) {
+        existingMaskCopy = document.createElement("canvas");
+        existingMaskCopy.width = maskCanvas.current.width;
+        existingMaskCopy.height = maskCanvas.current.height;
+        existingMaskCopy.getContext("2d")!.drawImage(maskCanvas.current, 0, 0);
+      }
+
+      if (active.tool === "clone") {
+        const scratch = document.createElement("canvas");
+        scratch.width = active.width;
+        scratch.height = active.height;
+        const sctx = scratch.getContext("2d")!;
+        sctx.putImageData(new ImageData(new Uint8ClampedArray(active.workingRgba), active.width, active.height), 0, 0);
+        pushDocumentState(
+          scratch,
+          { id: String(Date.now()), kind: "retouch", label: "Clone Stamp", tool: "clone" },
+          currentCrop,
+          existingMaskCopy,
+          { preserveViewport: true }
+        );
+        setMessage("Committed Clone Stamp stroke to Edit History.");
+        renderRetouchOverlay(p);
+        return;
+      }
+
+      const roi = computeHealRoi(active.strokeBounds, active.width, active.height, HEAL_BOUNDARY_RING_PX);
+      if (!roi) {
+        renderRetouchOverlay(p);
+        return;
+      }
+      const { targetRgba, sourceRgba, maskAlpha } = extractHealRoiBuffers(
+        active.preStrokeRgba,
+        active.width,
+        active.height,
+        active.maskAlpha,
+        roi,
+        active.offsetX,
+        active.offsetY
+      );
+      const blendMode = retouchSettings.heal.blendMode;
+      const runEpoch = cancelEpochRef.current;
+
+      setBusy(true);
+      setStatus("running");
+      setProgress(null);
+      setMessage("Blending Healing Brush stroke…");
+
+      void (async () => {
+        try {
+          const res = await runWorkerTask(
+            {
+              type: "heal",
+              width: roi.w,
+              height: roi.h,
+              blendMode,
+              targetRgba: targetRgba.buffer,
+              sourceRgba: sourceRgba.buffer,
+              maskAlpha: maskAlpha.buffer
+            },
+            [targetRgba.buffer, sourceRgba.buffer, maskAlpha.buffer]
+          );
+
+          if (runEpoch !== cancelEpochRef.current || active.docId !== docIdRef.current) {
+            return;
+          }
+
+          const scratch = document.createElement("canvas");
+          scratch.width = active.width;
+          scratch.height = active.height;
+          const sctx = scratch.getContext("2d")!;
+          sctx.putImageData(new ImageData(new Uint8ClampedArray(active.preStrokeRgba), active.width, active.height), 0, 0);
+          sctx.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), roi.x, roi.y);
+
+          pushDocumentState(
+            scratch,
+            { id: String(Date.now()), kind: "retouch", label: "Healing Brush", tool: "heal" },
+            currentCrop,
+            existingMaskCopy,
+            { preserveViewport: true }
+          );
+          setStatus("ready");
+          setProgress(null);
+          setMessage("Committed Healing Brush stroke to Edit History.");
+        } catch (err) {
+          if (active.docId === docIdRef.current && imageCanvas.current) {
+            const bctx = imageCanvas.current.getContext("2d");
+            if (bctx) {
+              bctx.putImageData(
+                new ImageData(new Uint8ClampedArray(active.preStrokeRgba), active.width, active.height),
+                0,
+                0
+              );
+            }
+          }
+          if (isAbortError(err) || runEpoch !== cancelEpochRef.current) {
+            setStatus("ready");
+            setProgress(null);
+            setMessage("Healing cancelled.");
+          } else {
+            setStatus("error");
+            setProgress(null);
+            setMessage(err instanceof Error ? err.message : "Healing Brush failed.");
+          }
+        } finally {
+          setBusy(false);
+        }
+      })();
       return;
     }
 
@@ -5197,7 +5662,7 @@ export default function App() {
       {showShortcuts && (
         <div className="shortcuts-bar" role="region" aria-label="Keyboard shortcuts">
           <div className="shortcuts-row">
-            <span><b>W / B / E / M / L / C</b> Switch tools</span>
+            <span><b>W / B / E / M / L / C / S / J</b> Switch tools</span>
             <span><b>[ / ]</b> Brush size</span>
             <span><b>+ / -</b> Zoom</span>
             <span><b>1 / 0</b> Actual / Fit</span>
@@ -5208,7 +5673,7 @@ export default function App() {
             <span><b>Ctrl+V</b> Paste image</span>
             <span><b>Ctrl+C</b> Copy image as PNG</span>
             <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo (mask or edit)</span>
-            <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
+            <span><b>Alt + Click</b> Subtract Wand / Color Range · Sample Clone / Heal source</span>
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
             <span><b>Hold Tab</b> Preview original (Compare)</span>
@@ -5668,7 +6133,7 @@ export default function App() {
                   <canvas
                     ref={overlayCanvas}
                     className={`overlay-canvas ${
-                      eyedropperTarget && !spaceDown
+                      (eyedropperTarget || (isRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
                         : spaceDown || isHandPan || (!canPaint && !canCrop)
                           ? "panning"
@@ -5678,7 +6143,7 @@ export default function App() {
                     }`}
                     style={{
                       display: fileName && !showResult ? "block" : "none",
-                      opacity: workspace === "cutout" ? 0 : showMask || Boolean(cropRect) ? 1 : 0,
+                      opacity: workspace === "cutout" ? 0 : showMask || Boolean(cropRect) || isRetouchTool ? 1 : 0,
                       cursor: spaceDown || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
                     }}
                     onPointerEnter={handleOverlayPointerEnter}
@@ -5690,6 +6155,10 @@ export default function App() {
                     onPointerLeave={() => {
                       handleOverlayPointerLeave();
                       if (canCrop && !drawingRef.current) setCropCursor("crosshair");
+                      if (isRetouchTool && !drawingRef.current) {
+                        retouchHoverPtRef.current = null;
+                        renderRetouchOverlay(null);
+                      }
                     }}
                   />
                   {workspace === "edit" && textActive && fileName && !showResult && (() => {
@@ -5885,6 +6354,7 @@ export default function App() {
                           className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${tool === t ? "active" : ""}${t === "hand" ? " span-all" : ""}`}
                           onClick={() => {
                             setTool(t);
+                            setPickingRetouchSource(false);
                             clearActiveSeed();
                           }}
                           disabled={!fileName || busy || showResult}
@@ -5898,7 +6368,143 @@ export default function App() {
                   </div>
                 </div>
 
-                {tool === "hand" ? (
+                <div className="insp-section">
+                  <div className="insp-title">Retouch Tool</div>
+                  <div className="tool-pills tool-pills-2">
+                    {(["clone", "heal"] as RetouchTool[]).map(t => {
+                      const label = t === "clone" ? "Clone" : "Heal";
+                      const keyHint = TOOL_SHORTCUT_KEYS[t];
+                      return (
+                        <button
+                          key={t}
+                          className={`tool-btn tool-btn-shortcut ${tool === t ? "active" : ""}`}
+                          onClick={() => {
+                            setTool(t);
+                            setPickingRetouchSource(false);
+                            clearActiveSeed();
+                          }}
+                          disabled={!fileName || busy || showResult}
+                          title={`${label} (${keyHint})`}
+                        >
+                          <span className="tool-btn-label">{label}</span>
+                          <kbd className="tool-key-hint" aria-hidden="true">{keyHint}</kbd>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {tool === "clone" || tool === "heal" ? (
+                  <div className="insp-section">
+                    <div className="insp-title">{tool === "clone" ? "Clone Stamp Options" : "Healing Brush Options"}</div>
+                    <div className="retouch-source-row">
+                      <span className="retouch-source-coords">
+                        Source{" "}
+                        <b>{retouchSource ? `${retouchSource.x}, ${retouchSource.y}` : "Not set"}</b>
+                      </span>
+                      <button
+                        type="button"
+                        className={`subtle small-btn retouch-pick-btn ${pickingRetouchSource ? "active" : ""}`}
+                        onClick={() => setPickingRetouchSource(v => !v)}
+                        disabled={!fileName || busy || showResult}
+                        aria-pressed={pickingRetouchSource}
+                        title="Pick source (Alt+Click on canvas)"
+                      >
+                        {pickingRetouchSource ? "Click canvas…" : "Pick source"}
+                      </button>
+                    </div>
+                    <label className="slider-field" title="Brush size ([ / ])">
+                      <span>
+                        <span className="slider-label-text">
+                          Brush size <kbd className="slider-key-hint" aria-hidden="true">[ / ]</kbd>
+                        </span>
+                        <b>{activeRetouchSettings.brush}px</b>
+                      </span>
+                      <input
+                        aria-label="Retouch Brush size"
+                        type="range"
+                        min={4}
+                        max={160}
+                        value={activeRetouchSettings.brush}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setRetouchSettings(prev => ({ ...prev, [tool]: { ...prev[tool], brush: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <label className="slider-field">
+                      <span>Hardness <b>{activeRetouchSettings.hardness}%</b></span>
+                      <input
+                        aria-label="Retouch Hardness"
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={activeRetouchSettings.hardness}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setRetouchSettings(prev => ({ ...prev, [tool]: { ...prev[tool], hardness: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <label className="slider-field">
+                      <span>Opacity <b>{activeRetouchSettings.opacity}%</b></span>
+                      <input
+                        aria-label="Retouch Opacity"
+                        type="range"
+                        min={1}
+                        max={100}
+                        value={activeRetouchSettings.opacity}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setRetouchSettings(prev => ({ ...prev, [tool]: { ...prev[tool], opacity: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <label className="check-inline">
+                      <input
+                        type="checkbox"
+                        checked={activeRetouchSettings.aligned}
+                        onChange={e => {
+                          const checked = e.target.checked;
+                          if (!checked) retouchAlignedOffsetRef.current = null;
+                          setRetouchSettings(prev => ({ ...prev, [tool]: { ...prev[tool], aligned: checked } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                      <span>Aligned</span>
+                    </label>
+                    {tool === "heal" && (
+                      <div className="insp-sub">
+                        <div className="insp-subtitle">Blend mode</div>
+                        <div className="seg-toggle" role="group" aria-label="Healing blend mode">
+                          <button
+                            type="button"
+                            className={activeRetouchSettings.blendMode === "normal" ? "active" : ""}
+                            onClick={() =>
+                              setRetouchSettings(prev => ({ ...prev, heal: { ...prev.heal, blendMode: "normal" } }))
+                            }
+                            disabled={!fileName || busy || showResult}
+                          >
+                            Normal
+                          </button>
+                          <button
+                            type="button"
+                            className={activeRetouchSettings.blendMode === "luminance" ? "active" : ""}
+                            onClick={() =>
+                              setRetouchSettings(prev => ({ ...prev, heal: { ...prev.heal, blendMode: "luminance" } }))
+                            }
+                            disabled={!fileName || busy || showResult}
+                          >
+                            Luminance
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : tool === "hand" ? (
                   <div className="insp-section">
                     <div className="insp-title">Hand Tool</div>
                     <div className="hint-text">
@@ -5982,6 +6588,8 @@ export default function App() {
                   </div>
                 )}
 
+                {tool !== "clone" && tool !== "heal" && (
+                <>
                 <div className="insp-section">
                   <label className="slider-field">
                     <span>Edge feather <b>{featherPx}px</b></span>
@@ -6040,11 +6648,15 @@ export default function App() {
                     </div>
                   )}
                 </div>
+                </>
+                )}
                 </div>
 
                 <div className="insp-actions">
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                  ) : tool === "clone" || tool === "heal" ? (
+                    <div className="retouch-footer-note">Strokes commit directly to Edit History</div>
                   ) : (
                     <>
                       {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
