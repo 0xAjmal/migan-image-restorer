@@ -146,9 +146,19 @@ import {
   applyMorphToCanvas,
   computeColorRangeMask,
   computeFloodFillMask,
+  computeMorphDirtyRect,
   mergeBounds,
   type MaskPatch
 } from "./utils/maskSelection";
+import {
+  clampRect,
+  drawCommand,
+  drawDab,
+  drawStrokePath,
+  replayMaskCommands,
+  scanMaskBoundsFromCanvas,
+  stepMaskCommand
+} from "./utils/maskReplay";
 import {
   blobToCanvas,
   canvasToBlob,
@@ -247,121 +257,6 @@ function canvasToObjectUrl(canvas: HTMLCanvasElement): Promise<string> {
   });
 }
 
-function clampRect(r: Rect, maxW: number, maxH: number): Rect | null {
-  const x = Math.max(0, Math.floor(r.x));
-  const y = Math.max(0, Math.floor(r.y));
-  const x2 = Math.min(maxW, Math.ceil(r.x + r.w));
-  const y2 = Math.min(maxH, Math.ceil(r.y + r.h));
-  if (x2 <= x || y2 <= y) return null;
-  return { x, y, w: x2 - x, h: y2 - y };
-}
-
-function drawDab(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  radius: number,
-  eraser: boolean,
-  hardnessPct: number,
-  opacityPct: number
-) {
-  const val = eraser ? 255 : 0;
-  const alpha = opacityPct / 100;
-  if (hardnessPct >= 98) {
-    ctx.fillStyle = `rgba(${val},${val},${val},${alpha})`;
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
-    ctx.fill();
-    return;
-  }
-  const innerR = radius * (hardnessPct / 100);
-  const grad = ctx.createRadialGradient(x, y, innerR, x, y, radius);
-  grad.addColorStop(0, `rgba(${val},${val},${val},${alpha})`);
-  grad.addColorStop(1, `rgba(${val},${val},${val},0)`);
-  ctx.fillStyle = grad;
-  ctx.beginPath();
-  ctx.arc(x, y, radius, 0, Math.PI * 2);
-  ctx.fill();
-}
-
-function drawStrokePath(
-  ctx: CanvasRenderingContext2D,
-  points: Point[],
-  brush: number,
-  eraser: boolean,
-  hardness: number,
-  opacity: number
-) {
-  if (points.length === 0) return;
-  const radius = brush / 2;
-  if (hardness >= 98 && opacity >= 99) {
-    const color = eraser ? "white" : "black";
-    if (points.length === 1) {
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.arc(points[0].x, points[0].y, radius, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      ctx.strokeStyle = color;
-      ctx.lineWidth = brush;
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
-      ctx.beginPath();
-      ctx.moveTo(points[0].x, points[0].y);
-      for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
-      ctx.stroke();
-    }
-    return;
-  }
-
-  const step = Math.max(1, radius * 0.35);
-  drawDab(ctx, points[0].x, points[0].y, radius, eraser, hardness, opacity);
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1];
-    const b = points[i];
-    const dist = Math.hypot(b.x - a.x, b.y - a.y);
-    const steps = Math.max(1, Math.ceil(dist / step));
-    for (let s = 1; s <= steps; s++) {
-      const t = s / steps;
-      drawDab(ctx, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, radius, eraser, hardness, opacity);
-    }
-  }
-}
-
-function drawCommand(ctx: CanvasRenderingContext2D, cmd: MaskCommand, w: number, h: number) {
-  if (cmd.kind === "clear") {
-    ctx.fillStyle = "white";
-    ctx.fillRect(0, 0, w, h);
-  } else if (cmd.kind === "selectAll") {
-    ctx.fillStyle = "black";
-    ctx.fillRect(0, 0, w, h);
-  } else if (cmd.kind === "invert") {
-    const img = ctx.getImageData(0, 0, w, h);
-    for (let i = 0; i < img.data.length; i += 4) {
-      const v = 255 - img.data[i];
-      img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
-      img.data[i + 3] = 255;
-    }
-    ctx.putImageData(img, 0, 0);
-  } else if (cmd.kind === "box") {
-    ctx.fillStyle = "black";
-    ctx.fillRect(cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h);
-  } else if (cmd.kind === "lasso" && cmd.points.length >= 3) {
-    ctx.fillStyle = "black";
-    ctx.beginPath();
-    ctx.moveTo(cmd.points[0].x, cmd.points[0].y);
-    for (let i = 1; i < cmd.points.length; i++) ctx.lineTo(cmd.points[i].x, cmd.points[i].y);
-    ctx.closePath();
-    ctx.fill();
-  } else if (cmd.kind === "stroke") {
-    drawStrokePath(ctx, cmd.points, cmd.brush, cmd.eraser, cmd.hardness, cmd.opacity);
-  } else if (cmd.kind === "patch") {
-    applyMaskPatchToCanvas(ctx, w, h, { rect: cmd.rect, data: cmd.data }, cmd.mode);
-  } else if (cmd.kind === "morph") {
-    applyMorphToCanvas(ctx, w, h, cmd.op, cmd.radius);
-  }
-}
-
 export default function App() {
   const imageCanvas = useRef<HTMLCanvasElement>(null);
   const previewCanvas = useRef<HTMLCanvasElement>(null);
@@ -404,6 +299,7 @@ export default function App() {
   const docStatesRef = useRef<{ canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation; blob?: Blob; thumbBlob?: Blob }[]>([]);
   const docStateIdxRef = useRef<number>(-1);
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
+  const checkpointBoundsRef = useRef<Rect | null | undefined>(null);
   const preSeedMaskRef = useRef<HTMLCanvasElement | null>(null);
   const lastSeedRef = useRef<{
     x: number;
@@ -962,49 +858,30 @@ export default function App() {
     []
   );
 
-  const recomputeBoundsFromMask = useCallback(() => {
+  const recomputeBoundsFromMask = useCallback((searchRect?: Rect | null): Rect | null => {
     const mask = maskCanvas.current;
-    if (!mask) return;
-    const { width: w, height: h } = mask;
-    const data = mask.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data;
-    let minX = w, minY = h, maxX = -1, maxY = -1;
-    for (let y = 0; y < h; y++) {
-      const row = y * w;
-      for (let x = 0; x < w; x++) {
-        if (data[(row + x) * 4] < 250) {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-        }
-      }
-    }
-    setMaskBounds(
-      maxX >= minX && maxY >= minY ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 } : null
-    );
+    if (!mask) return null;
+    const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+    const next = scanMaskBoundsFromCanvas(mctx, mask.width, mask.height, searchRect);
+    setMaskBounds(next);
+    return next;
   }, [setMaskBounds]);
 
   const replayMask = useCallback(
     (count: number) => {
       const mask = maskCanvas.current;
       if (!mask) return;
-      const mctx = mask.getContext("2d")!;
-      if (checkpointMaskRef.current && checkpointMaskRef.current.width === mask.width && checkpointMaskRef.current.height === mask.height) {
-        mctx.drawImage(checkpointMaskRef.current, 0, 0);
-      } else {
-        mctx.fillStyle = "white";
-        mctx.fillRect(0, 0, mask.width, mask.height);
-      }
-
+      const mctx = mask.getContext("2d", { willReadFrequently: true })!;
       const cmds = commandsRef.current.slice(0, count);
-      for (const cmd of cmds) {
-        drawCommand(mctx, cmd, mask.width, mask.height);
-      }
-      recomputeBoundsFromMask();
+      const nextBounds = replayMaskCommands(mctx, mask.width, mask.height, cmds, {
+        checkpointMask: checkpointMaskRef.current,
+        checkpointBounds: checkpointBoundsRef.current
+      });
+      setMaskBounds(nextBounds);
       invalidateMaskProxy();
       paintOverlay(null);
     },
-    [invalidateMaskProxy, paintOverlay, recomputeBoundsFromMask]
+    [invalidateMaskProxy, paintOverlay, setMaskBounds]
   );
 
   const pushCommand = useCallback(
@@ -1013,16 +890,31 @@ export default function App() {
       next.push(cmd);
       if (next.length > MAX_COMMANDS && maskCanvas.current) {
         const overflow = next.shift()!;
-        if (!checkpointMaskRef.current || checkpointMaskRef.current.width !== maskCanvas.current.width || checkpointMaskRef.current.height !== maskCanvas.current.height) {
+        const w = maskCanvas.current.width;
+        const h = maskCanvas.current.height;
+        if (!checkpointMaskRef.current || checkpointMaskRef.current.width !== w || checkpointMaskRef.current.height !== h) {
           const cp = document.createElement("canvas");
-          cp.width = maskCanvas.current.width;
-          cp.height = maskCanvas.current.height;
-          const cpCtx = cp.getContext("2d")!;
+          cp.width = w;
+          cp.height = h;
+          const cpCtx = cp.getContext("2d", { willReadFrequently: true })!;
           cpCtx.fillStyle = "white";
           cpCtx.fillRect(0, 0, cp.width, cp.height);
           checkpointMaskRef.current = cp;
+          checkpointBoundsRef.current = null;
         }
-        drawCommand(checkpointMaskRef.current.getContext("2d")!, overflow, maskCanvas.current.width, maskCanvas.current.height);
+        const cpCtx = checkpointMaskRef.current.getContext("2d", { willReadFrequently: true })!;
+        const prevState =
+          checkpointBoundsRef.current !== undefined
+            ? { bounds: checkpointBoundsRef.current, known: true, needsRescan: false }
+            : { bounds: null, known: false, needsRescan: true };
+        const nextState = stepMaskCommand(cpCtx, overflow, w, h, prevState);
+        if (!nextState.known) {
+          checkpointBoundsRef.current = scanMaskBoundsFromCanvas(cpCtx, w, h);
+        } else if (nextState.needsRescan) {
+          checkpointBoundsRef.current = scanMaskBoundsFromCanvas(cpCtx, w, h, nextState.bounds);
+        } else {
+          checkpointBoundsRef.current = nextState.bounds;
+        }
       }
       commandsRef.current = next;
       commandIdxRef.current = next.length;
@@ -1109,6 +1001,7 @@ export default function App() {
       }
 
       checkpointMaskRef.current = null;
+      checkpointBoundsRef.current = null;
       clearActiveSeed();
       commandsRef.current = [];
       commandIdxRef.current = 0;
@@ -2136,6 +2029,13 @@ export default function App() {
     loadWorkingCanvas(activeState.canvas, activeState.crop);
 
     checkpointMaskRef.current = decoded.checkpoint;
+    checkpointBoundsRef.current = decoded.checkpoint
+      ? scanMaskBoundsFromCanvas(
+          decoded.checkpoint.getContext("2d", { willReadFrequently: true })!,
+          decoded.checkpoint.width,
+          decoded.checkpoint.height
+        )
+      : null;
     commandsRef.current = [...session.document.mask.commands];
     commandIdxRef.current = Math.max(
       0,
@@ -2896,7 +2796,7 @@ export default function App() {
     if (mode === "add") {
       setMaskBounds(mergeBounds(preSeedBounds, appliedRect));
     } else {
-      recomputeBoundsFromMask();
+      recomputeBoundsFromMask(preSeedBounds);
     }
     paintOverlay(appliedRect);
     const label = activeTool === "wand" ? "Wand" : "Color Range";
@@ -2973,7 +2873,7 @@ export default function App() {
       if (seed.mode === "add") {
         setMaskBounds(appliedRect ? mergeBounds(seed.preSeedBounds, appliedRect) : seed.preSeedBounds);
       } else {
-        recomputeBoundsFromMask();
+        recomputeBoundsFromMask(seed.preSeedBounds);
       }
       paintOverlay(dirtyRect);
     } catch {
@@ -3028,7 +2928,8 @@ export default function App() {
   async function runMorphOp(op: MorphOp) {
     const mask = maskCanvas.current;
     if (!mask || !fileName || busy || showResult) return;
-    if (!maskBoundsRef.current) {
+    const currentBounds = maskBoundsRef.current;
+    if (!currentBounds) {
       setMessage("Select a mask region first before refining.");
       return;
     }
@@ -3038,22 +2939,30 @@ export default function App() {
     const activeDocId = docIdRef.current;
     const mctx = mask.getContext("2d", { willReadFrequently: true })!;
     const r = morphRadius;
-    let dirtyRect: Rect | null = null;
+    const dirtyRect = computeMorphDirtyRect(currentBounds, mask.width, mask.height, op, r);
+    if (!dirtyRect) return;
+
+    let nextBounds: Rect | null = null;
 
     if (mask.width * mask.height <= LARGE_IMAGE_PIXELS) {
-      dirtyRect = applyMorphToCanvas(mctx, mask.width, mask.height, op, r, maskBoundsRef.current);
+      const res = applyMorphToCanvas(mctx, mask.width, mask.height, op, r, currentBounds);
+      if (!res.dirtyRect) return;
+      nextBounds = res.nextBounds;
     } else {
-      const imgData = mctx.getImageData(0, 0, mask.width, mask.height);
-      const copyBuf = imgData.data.buffer.slice(0);
-      const res = await new Promise<{ rgba: ArrayBuffer; dirtyRect: Rect | null }>((resolve, reject) => {
+      const roiImg = mctx.getImageData(dirtyRect.x, dirtyRect.y, dirtyRect.w, dirtyRect.h);
+      const roiBuf = roiImg.data.buffer;
+      const res = await new Promise<{ rgba: ArrayBuffer; dirtyRect: Rect; nextBounds: Rect | null }>((resolve, reject) => {
         const worker = getMaskWorker();
         const onMessage = (event: MessageEvent) => {
           const msg = event.data;
           if (msg.requestId !== requestId) return;
           worker.removeEventListener("message", onMessage);
           worker.removeEventListener("error", onError);
-          if (msg.type === "morphResult") resolve({ rgba: msg.rgba, dirtyRect: msg.dirtyRect });
-          else if (msg.type === "error") reject(new Error(msg.message));
+          if (msg.type === "morphResult") {
+            resolve({ rgba: msg.rgba, dirtyRect: msg.dirtyRect, nextBounds: msg.nextBounds });
+          } else if (msg.type === "error") {
+            reject(new Error(msg.message));
+          }
         };
         const onError = (err: ErrorEvent) => {
           worker.removeEventListener("message", onMessage);
@@ -3066,33 +2975,24 @@ export default function App() {
           {
             type: "morph",
             requestId,
-            maskRgba: copyBuf,
-            width: mask.width,
-            height: mask.height,
+            roiRgba: roiBuf,
+            dirtyRect,
             op,
-            radius: r,
-            bounds: maskBoundsRef.current
+            radius: r
           },
-          [copyBuf]
+          [roiBuf]
         );
       });
       if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current) return;
-      dirtyRect = res.dirtyRect;
-      if (dirtyRect) {
-        mctx.putImageData(
-          new ImageData(new Uint8ClampedArray(res.rgba), mask.width, mask.height),
-          0,
-          0,
-          dirtyRect.x,
-          dirtyRect.y,
-          dirtyRect.w,
-          dirtyRect.h
-        );
-      }
+      mctx.putImageData(
+        new ImageData(new Uint8ClampedArray(res.rgba), res.dirtyRect.w, res.dirtyRect.h),
+        res.dirtyRect.x,
+        res.dirtyRect.y
+      );
+      nextBounds = res.nextBounds;
     }
 
-    if (!dirtyRect) return;
-    recomputeBoundsFromMask();
+    setMaskBounds(nextBounds);
     pushCommand({ kind: "morph", op, radius: r });
     paintOverlay(dirtyRect);
     const opLabel =
@@ -3510,7 +3410,7 @@ export default function App() {
       activeStrokeRef.current = [];
       if (pts.length > 0) {
         pushCommand({ kind: "stroke", eraser: tool === "eraser", brush, hardness, opacity, points: pts });
-        if (tool === "eraser") recomputeBoundsFromMask();
+        if (tool === "eraser") recomputeBoundsFromMask(maskBoundsRef.current);
       }
     } else if (tool === "box" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
@@ -3716,7 +3616,7 @@ export default function App() {
       commandsRef.current = [];
       commandIdxRef.current = 0;
       if (docRef.current) docRef.current.mask.commands = [];
-      recomputeBoundsFromMask();
+      checkpointBoundsRef.current = recomputeBoundsFromMask();
       invalidateMaskProxy();
       paintOverlay(null);
       syncHistoryFlags();
@@ -4998,7 +4898,7 @@ export default function App() {
     commandIdxRef.current = 0;
     if (docRef.current) docRef.current.mask.commands = [];
 
-    recomputeBoundsFromMask();
+    checkpointBoundsRef.current = recomputeBoundsFromMask();
     invalidateMaskProxy();
     showMaskRef.current = true;
     setShowMask(true);
