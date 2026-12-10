@@ -866,6 +866,14 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .cutout-color-row input[type=color]{width:34px;height:24px;border:1px solid var(--border-control);border-radius:6px;background:transparent;padding:1px;cursor:pointer}
 .cutout-action-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .cutout-action-row button{width:100%}
+.cutout-prerun-notice{flex-shrink:0;border:1px solid var(--border-decorative);border-radius:10px;padding:10px 11px;background:var(--surface-card);font-size:11px;line-height:1.45;color:var(--text-muted)}
+.insp-section[aria-disabled="true"] input:disabled,.insp-section[aria-disabled="true"] select:disabled{cursor:not-allowed;opacity:.55}
+.insp-section--locked{opacity:.52;transition:opacity .15s}
+.insp-section--locked button:disabled,.insp-section--locked input:disabled,.insp-section--locked select:disabled{opacity:1;cursor:not-allowed}
+.insp-section--locked .cutout-swatch-field{cursor:not-allowed}
+.insp-section--locked .slider-field b{color:var(--text-muted)}
+.insp-section--locked .slider-field input{accent-color:var(--text-muted)}
+.insp-section--locked .tool-btn.active{background:var(--surface-tool);color:var(--text-secondary);border-color:var(--border-control)}
 
 /* Inline Inference Error Recovery Banner */
 .inference-error-banner{margin:12px 14px 0;padding:10px 14px;border:1px solid #5c262e;border-radius:11px;background:#1c1014;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}

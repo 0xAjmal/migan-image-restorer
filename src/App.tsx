@@ -5093,6 +5093,8 @@ export default function App() {
   const exportSourceHasTransparency =
     workspace === "cutout" && cutoutActive ? cutoutIsTransparent : true;
 
+  const cutoutControlsDisabled = !fileName || !cutoutActive || busy;
+
   const anyBusy = busy || batchRunning;
   const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
 
@@ -6785,16 +6787,24 @@ export default function App() {
             {workspace === "cutout" && (
               <>
                 <div className="insp-scroll">
-                <div className="insp-section">
+                {!cutoutActive && (
+                  <div className="cutout-prerun-notice">
+                    Run Remove background to unlock backdrop, shadow, edge, touch-up, and mask controls.
+                  </div>
+                )}
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
                   <div className="insp-title">Backdrop</div>
                   <div className="cutout-backdrop-grid">
                     {(["transparent", "solid", "gradient", "image", "blur"] as CutoutBackdropMode[]).map(mode => (
                       <button
                         key={mode}
                         type="button"
-                        className={`tool-btn ${cutoutBackdrop === mode ? "active" : ""}`}
+                        className={`tool-btn ${cutoutActive && cutoutBackdrop === mode ? "active" : ""}`}
                         onClick={() => setCutoutBackdrop(mode)}
-                        disabled={!fileName || busy}
+                        disabled={cutoutControlsDisabled}
                         title={mode === "blur" ? "Blur Original (Bokeh)" : undefined}
                       >
                         {mode === "transparent"
@@ -6814,17 +6824,17 @@ export default function App() {
                       <div className="cutout-solid-presets">
                         <button
                           type="button"
-                          className={`tool-btn ${cutoutSolidColor.toLowerCase() === "#ffffff" ? "active" : ""}`}
+                          className={`tool-btn ${cutoutActive && cutoutSolidColor.toLowerCase() === "#ffffff" ? "active" : ""}`}
                           onClick={() => setCutoutSolidColor("#ffffff")}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         >
                           White
                         </button>
                         <button
                           type="button"
-                          className={`tool-btn ${cutoutSolidColor.toLowerCase() === "#000000" ? "active" : ""}`}
+                          className={`tool-btn ${cutoutActive && cutoutSolidColor.toLowerCase() === "#000000" ? "active" : ""}`}
                           onClick={() => setCutoutSolidColor("#000000")}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         >
                           Black
                         </button>
@@ -6837,7 +6847,7 @@ export default function App() {
                               aria-label="Custom solid backdrop color"
                               value={cutoutSolidColor}
                               onChange={e => setCutoutSolidColor(e.target.value)}
-                              disabled={!fileName || busy}
+                              disabled={cutoutControlsDisabled}
                             />
                           </span>
                         </label>
@@ -6857,7 +6867,7 @@ export default function App() {
                               aria-label="Gradient start color"
                               value={cutoutGradientStart}
                               onChange={e => setCutoutGradientStart(e.target.value)}
-                              disabled={!fileName || busy}
+                              disabled={cutoutControlsDisabled}
                             />
                           </span>
                         </label>
@@ -6870,7 +6880,7 @@ export default function App() {
                               aria-label="Gradient end color"
                               value={cutoutGradientEnd}
                               onChange={e => setCutoutGradientEnd(e.target.value)}
-                              disabled={!fileName || busy}
+                              disabled={cutoutControlsDisabled}
                             />
                           </span>
                         </label>
@@ -6878,17 +6888,17 @@ export default function App() {
                       <div className="cutout-brush-grid">
                         <button
                           type="button"
-                          className={`tool-btn ${cutoutGradientType === "linear" ? "active" : ""}`}
+                          className={`tool-btn ${cutoutActive && cutoutGradientType === "linear" ? "active" : ""}`}
                           onClick={() => setCutoutGradientType("linear")}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         >
                           Linear
                         </button>
                         <button
                           type="button"
-                          className={`tool-btn ${cutoutGradientType === "radial" ? "active" : ""}`}
+                          className={`tool-btn ${cutoutActive && cutoutGradientType === "radial" ? "active" : ""}`}
                           onClick={() => setCutoutGradientType("radial")}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         >
                           Radial
                         </button>
@@ -6903,7 +6913,7 @@ export default function App() {
                             max={360}
                             value={cutoutGradientAngle}
                             onChange={e => setCutoutGradientAngle(Number(e.target.value))}
-                            disabled={!fileName || busy}
+                            disabled={cutoutControlsDisabled}
                           />
                         </label>
                       )}
@@ -6917,6 +6927,7 @@ export default function App() {
                         type="file"
                         accept="image/*"
                         hidden
+                        disabled={cutoutControlsDisabled}
                         onChange={e => {
                           handleUploadCutoutBg(e.target.files?.[0]);
                           e.target.value = "";
@@ -6927,7 +6938,7 @@ export default function App() {
                           type="button"
                           className="subtle small-btn"
                           onClick={() => cutoutBgFileRef.current?.click()}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         >
                           {cutoutBgName ? "Replace image" : "Upload background"}
                         </button>
@@ -6936,7 +6947,7 @@ export default function App() {
                             type="button"
                             className="link-btn"
                             onClick={clearCutoutBgImage}
-                            disabled={busy}
+                            disabled={cutoutControlsDisabled}
                           >
                             Clear
                           </button>
@@ -6959,14 +6970,17 @@ export default function App() {
                           max={40}
                           value={cutoutBlurRadius}
                           onChange={e => setCutoutBlurRadius(Number(e.target.value))}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         />
                       </label>
                     </div>
                   )}
                 </div>
 
-                <div className="insp-section">
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
                   <div className="cutout-card-head">
                     <div className="insp-title">Drop Shadow</div>
                     <button
@@ -6976,7 +6990,7 @@ export default function App() {
                       aria-label="Toggle Drop Shadow"
                       className={`batch-switch ${cutoutShadowEnabled ? "on" : ""}`}
                       onClick={() => setCutoutShadowEnabled(v => !v)}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       <span className="batch-switch-knob" />
                     </button>
@@ -6992,7 +7006,7 @@ export default function App() {
                           max={48}
                           value={cutoutShadowBlur}
                           onChange={e => setCutoutShadowBlur(Number(e.target.value))}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         />
                       </label>
                       <label className="slider-field">
@@ -7004,7 +7018,7 @@ export default function App() {
                           max={100}
                           value={cutoutShadowOpacity}
                           onChange={e => setCutoutShadowOpacity(Number(e.target.value))}
-                          disabled={!fileName || busy}
+                          disabled={cutoutControlsDisabled}
                         />
                       </label>
                       <div className="cutout-offset-grid">
@@ -7017,7 +7031,7 @@ export default function App() {
                             max={48}
                             value={cutoutShadowOffsetX}
                             onChange={e => setCutoutShadowOffsetX(Number(e.target.value))}
-                            disabled={!fileName || busy}
+                            disabled={cutoutControlsDisabled}
                           />
                         </label>
                         <label className="slider-field">
@@ -7029,7 +7043,7 @@ export default function App() {
                             max={48}
                             value={cutoutShadowOffsetY}
                             onChange={e => setCutoutShadowOffsetY(Number(e.target.value))}
-                            disabled={!fileName || busy}
+                            disabled={cutoutControlsDisabled}
                           />
                         </label>
                       </div>
@@ -7037,7 +7051,10 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section">
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
                   <div className="insp-title">Edge Refinement</div>
                   <label className="slider-field">
                     <span>Edge feather <b>{cutoutFeather}px</b></span>
@@ -7048,7 +7065,7 @@ export default function App() {
                       max={20}
                       value={cutoutFeather}
                       onChange={e => setCutoutFeather(Number(e.target.value))}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     />
                   </label>
                   <label className="slider-field">
@@ -7060,27 +7077,30 @@ export default function App() {
                       max={100}
                       value={cutoutThreshold}
                       onChange={e => setCutoutThreshold(Number(e.target.value))}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     />
                   </label>
                 </div>
 
-                <div className="insp-section">
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
                   <div className="insp-title">Touch-up Brush</div>
                   <div className="cutout-brush-grid">
                     <button
                       type="button"
-                      className={`tool-btn ${cutoutBrushMode === "keep" ? "active" : ""}`}
+                      className={`tool-btn ${cutoutActive && cutoutBrushMode === "keep" ? "active" : ""}`}
                       onClick={() => setCutoutBrushMode("keep")}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       Keep
                     </button>
                     <button
                       type="button"
-                      className={`tool-btn ${cutoutBrushMode === "remove" ? "active" : ""}`}
+                      className={`tool-btn ${cutoutActive && cutoutBrushMode === "remove" ? "active" : ""}`}
                       onClick={() => setCutoutBrushMode("remove")}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       Remove
                     </button>
@@ -7094,18 +7114,25 @@ export default function App() {
                       max={128}
                       value={cutoutBrushSize}
                       onChange={e => setCutoutBrushSize(Number(e.target.value))}
-                      disabled={!fileName || busy}
+                      disabled={cutoutControlsDisabled}
                     />
                   </label>
                   {cutoutHasTouchup && (
-                    <button type="button" className="link-btn" onClick={clearCutoutTouchups} disabled={busy}>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={clearCutoutTouchups}
+                      disabled={cutoutControlsDisabled}
+                    >
                       Reset touch-up strokes
                     </button>
                   )}
                 </div>
-                </div>
 
-                <div className="insp-section">
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
                   <div className="cutout-card-head">
                     <div className="insp-title">Use as Mask</div>
                     <select
@@ -7113,7 +7140,7 @@ export default function App() {
                       aria-label="Mask handoff destination workspace"
                       value={cutoutMaskTarget}
                       onChange={e => setCutoutMaskTarget(e.target.value as CutoutMaskTarget)}
-                      disabled={busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       <option value="edit">Send to Edit</option>
                       <option value="restore">Send to Restore</option>
@@ -7125,7 +7152,7 @@ export default function App() {
                       type="button"
                       className="subtle small-btn"
                       onClick={() => handoffCutoutMask("subject")}
-                      disabled={!cutoutActive || busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       Subject mask
                     </button>
@@ -7133,14 +7160,12 @@ export default function App() {
                       type="button"
                       className="subtle small-btn"
                       onClick={() => handoffCutoutMask("background")}
-                      disabled={!cutoutActive || busy}
+                      disabled={cutoutControlsDisabled}
                     >
                       Background mask
                     </button>
                   </div>
-                  {!cutoutActive && (
-                    <small className="hint-text">Run Remove background first to send the matte as a mask.</small>
-                  )}
+                </div>
                 </div>
 
                 <div className="insp-actions">
