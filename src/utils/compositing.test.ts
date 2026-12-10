@@ -22,6 +22,20 @@ describe("compositeMaskedRegion", () => {
     expect(out[0]).toBeLessThan(135);
     expect(out[3]).toBe(255);
   });
+
+  it("returns an exclusively owned ArrayBuffer-backed array with byteOffset 0", () => {
+    const orig = new Uint8ClampedArray([10, 20, 30, 255]);
+    const repaired = new Uint8ClampedArray([200, 210, 220, 255]);
+    const mask = new Uint8ClampedArray([0, 0, 0, 255]);
+
+    const out = compositeMaskedRegion(orig, repaired, mask);
+    expect(out.buffer).toBeInstanceOf(ArrayBuffer);
+    expect(out.byteOffset).toBe(0);
+    expect(out.byteLength).toBe(out.buffer.byteLength);
+    expect(out.buffer).not.toBe(orig.buffer);
+    expect(out.buffer).not.toBe(repaired.buffer);
+    expect(out.buffer).not.toBe(mask.buffer);
+  });
 });
 
 function referenceSharpenAndGrain(
@@ -217,5 +231,15 @@ describe("applySharpenAndGrain", () => {
         );
       }
     }
+  });
+
+  it("returns an exclusively owned ArrayBuffer-backed array with byteOffset 0", () => {
+    const src = new Uint8ClampedArray([100, 120, 140, 255, 80, 90, 100, 200]);
+
+    const out = applySharpenAndGrain(src, 2, 1, 30, 10);
+    expect(out.buffer).toBeInstanceOf(ArrayBuffer);
+    expect(out.byteOffset).toBe(0);
+    expect(out.byteLength).toBe(out.buffer.byteLength);
+    expect(out.buffer).not.toBe(src.buffer);
   });
 });
