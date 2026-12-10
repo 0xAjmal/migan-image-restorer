@@ -862,6 +862,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .cutout-target-select{background:var(--surface-input);border:1px solid var(--border-control);color:var(--text-bright);border-radius:6px;padding:3px 7px;font:10px 'DM Mono';cursor:pointer}
 .cutout-brush-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
 .cutout-brush-grid .tool-btn{padding:7px 8px;font-size:11px;text-align:center}
+.cutout-touchup-actions{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding-top:2px}
+.cutout-touchup-actions button{width:100%;justify-content:center}
 .cutout-color-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px;font:10px 'DM Mono';color:var(--text-secondary)}
 .cutout-color-row input[type=color]{width:34px;height:24px;border:1px solid var(--border-control);border-radius:6px;background:transparent;padding:1px;cursor:pointer}
 .cutout-action-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
