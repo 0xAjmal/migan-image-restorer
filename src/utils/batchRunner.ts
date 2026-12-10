@@ -16,11 +16,16 @@ import { buildDeterministicOutputName, deduplicateFilenames } from "./zipPackage
 
 export const BATCH_MAX_SOURCE_PIXELS = 64_000_000;
 export const BATCH_MAX_OUTPUT_PIXELS = 64_000_000;
+export const BATCH_MAX_ENHANCEMENT_STEPS = 4;
+export const BATCH_WATERMARK_LOGO_MAX_DIM = 512;
+export const BATCH_WATERMARK_LOGO_MAX_BYTES = 256 * 1024;
 
 export type BatchEnhanceMode = "span2x" | "span4x" | "denoise" | "face_restore" | "sharpen" | "sharpen_grain";
 export type BatchItemStatus = "queued" | "processing" | "done" | "error" | "cancelled";
 export type BatchRotateDeg = 0 | 90 | 180 | 270;
 export type BatchBgMode = "transparent" | "white" | "black" | "custom";
+export type BatchWatermarkKind = "text" | "logo";
+export type BatchWatermarkLayout = "single" | "tiled";
 export type BatchWatermarkPosition =
   | "top-left"
   | "top-center"
@@ -30,6 +35,31 @@ export type BatchWatermarkPosition =
   | "bottom-center"
   | "bottom-right";
 
+export interface BatchEnhanceStep {
+  id: string;
+  mode: BatchEnhanceMode;
+  enabled: boolean;
+  detailAmount: number;
+  grainAmount: number;
+  blendAmount: number;
+  fidelityAmount: number;
+}
+
+export function createBatchEnhanceStep(
+  mode: BatchEnhanceMode,
+  overrides: Partial<Omit<BatchEnhanceStep, "mode">> = {}
+): BatchEnhanceStep {
+  return {
+    id: overrides.id ?? `step-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    mode,
+    enabled: overrides.enabled ?? true,
+    detailAmount: overrides.detailAmount ?? 45,
+    grainAmount: overrides.grainAmount ?? 14,
+    blendAmount: overrides.blendAmount ?? 85,
+    fidelityAmount: overrides.fidelityAmount ?? 70
+  };
+}
+
 export interface BatchRecipe {
   cutout: {
     enabled: boolean;
@@ -38,11 +68,7 @@ export interface BatchRecipe {
   };
   enhancement: {
     enabled: boolean;
-    mode: BatchEnhanceMode;
-    detailAmount: number;
-    grainAmount: number;
-    blendAmount?: number;
-    fidelityAmount?: number;
+    steps: BatchEnhanceStep[];
   };
   color: {
     enabled: boolean;
@@ -60,12 +86,19 @@ export interface BatchRecipe {
   };
   watermark: {
     enabled: boolean;
+    kind: BatchWatermarkKind;
+    layout: BatchWatermarkLayout;
     text: string;
     position: BatchWatermarkPosition;
     fontSize: number;
     opacity: number;
     color: string;
     strokeColor: string;
+    logoDataUrl: string;
+    logoName: string;
+    logoScale: number;
+    tileSpacing: number;
+    tileAngle: number;
   };
   export: {
     format: ExportFormat;
@@ -85,11 +118,17 @@ export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
   },
   enhancement: {
     enabled: false,
-    mode: "span2x",
-    detailAmount: 45,
-    grainAmount: 14,
-    blendAmount: 85,
-    fidelityAmount: 70
+    steps: [
+      {
+        id: "step-1",
+        mode: "span2x",
+        enabled: true,
+        detailAmount: 45,
+        grainAmount: 14,
+        blendAmount: 85,
+        fidelityAmount: 70
+      }
+    ]
   },
   color: {
     enabled: false,
@@ -107,12 +146,19 @@ export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
   },
   watermark: {
     enabled: false,
+    kind: "text",
+    layout: "single",
     text: "KROMA STUDIO",
     position: "bottom-right",
     fontSize: 32,
     opacity: 70,
     color: "#ffffff",
-    strokeColor: "#000000"
+    strokeColor: "#000000",
+    logoDataUrl: "",
+    logoName: "",
+    logoScale: 18,
+    tileSpacing: 140,
+    tileAngle: -30
   },
   export: {
     format: "image/webp",
@@ -224,8 +270,10 @@ export interface BatchRunnerDeps {
   ) => HTMLCanvasElement;
   applyWatermark?: (
     canvas: HTMLCanvasElement,
-    watermark: BatchRecipe["watermark"]
+    watermark: BatchRecipe["watermark"],
+    logoImage?: CanvasImageSource | null
   ) => HTMLCanvasElement;
+  decodeWatermarkLogo?: (dataUrl: string) => Promise<CanvasImageSource>;
   createCanvasFromRgba?: (rgba: ArrayBuffer, width: number, height: number) => HTMLCanvasElement;
   extractRgbaBuffer?: (canvas: HTMLCanvasElement) => ArrayBuffer;
 }
@@ -234,49 +282,41 @@ export function isDefaultAdjustments(a: AdjustmentValues): boolean {
   return isDefaultImageAdjustments(a);
 }
 
+export function computeCumulativeUpscaleFactor(recipe: BatchRecipe): number {
+  if (!recipe.enhancement.enabled) return 1;
+  let scale = 1;
+  for (const step of recipe.enhancement.steps) {
+    if (!step.enabled) continue;
+    if (step.mode === "span4x") scale *= 4;
+    else if (step.mode === "span2x") scale *= 2;
+  }
+  return scale;
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  const record = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    const entry = record[key];
+    if (entry !== undefined) {
+      sorted[key] = canonicalizeValue(entry);
+    }
+  }
+  return sorted;
+}
+
 /**
  * Synchronous, deterministic, dependency-free hash of a BatchRecipe.
- * Serializes all recipe fields in a fixed canonical order and produces a 16-char hex digest.
+ * Recursively serializes every recipe field in canonical sorted-key order and produces a 16-char hex digest.
  */
 export function computeRecipeHash(recipe: BatchRecipe): string {
-  const canonical = JSON.stringify([
-    [
-      recipe.enhancement.enabled,
-      recipe.enhancement.mode,
-      recipe.enhancement.detailAmount,
-      recipe.enhancement.grainAmount
-    ],
-    [
-      recipe.color.enabled,
-      recipe.color.adjustments.brightness,
-      recipe.color.adjustments.contrast,
-      recipe.color.adjustments.saturation,
-      recipe.color.adjustments.exposure,
-      recipe.color.adjustments.temperature,
-      recipe.color.adjustments.tint,
-      recipe.color.adjustments.grayscale,
-      recipe.color.adjustments.vignette,
-      recipe.color.adjustments.blur,
-      recipe.color.adjustments.pixelate
-    ],
-    [
-      recipe.transform.enabled,
-      recipe.transform.resizeEnabled,
-      recipe.transform.width,
-      recipe.transform.height,
-      recipe.transform.mode,
-      recipe.transform.rotateDeg,
-      recipe.transform.flipH,
-      recipe.transform.flipV
-    ],
-    [
-      recipe.export.format,
-      recipe.export.quality,
-      recipe.export.targetKb,
-      recipe.export.suffix,
-      recipe.export.bgMode
-    ]
-  ]);
+  const canonical = JSON.stringify(canonicalizeValue(recipe));
 
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
@@ -488,16 +528,229 @@ function watermarkAnchor(position: BatchWatermarkPosition): {
   }
 }
 
+export function prepareWatermarkLogoDataUrl(
+  file: File
+): Promise<{ dataUrl: string; name: string; width: number; height: number }> {
+  const lowerName = file.name.toLowerCase();
+  const isAllowedType =
+    file.type === "image/png" ||
+    file.type === "image/webp" ||
+    lowerName.endsWith(".png") ||
+    lowerName.endsWith(".webp");
+  if (!isAllowedType) {
+    return Promise.reject(new Error("Please choose a PNG or WebP logo image."));
+  }
+
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const srcW = Math.max(1, img.naturalWidth);
+      const srcH = Math.max(1, img.naturalHeight);
+      const scale = Math.min(1, BATCH_WATERMARK_LOGO_MAX_DIM / Math.max(srcW, srcH));
+      const outW = Math.max(1, Math.round(srcW * scale));
+      const outH = Math.max(1, Math.round(srcH * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = outW;
+      canvas.height = outH;
+      try {
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          reject(new Error("Could not initialize 2D canvas context for logo."));
+          return;
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(img, 0, 0, outW, outH);
+
+        let dataUrl = canvas.toDataURL("image/png");
+        if (dataUrl.length > BATCH_WATERMARK_LOGO_MAX_BYTES) {
+          for (const q of [0.9, 0.8, 0.7, 0.55, 0.4]) {
+            const candidate = canvas.toDataURL("image/webp", q);
+            if (candidate.startsWith("data:image/webp;") && candidate.length <= BATCH_WATERMARK_LOGO_MAX_BYTES) {
+              dataUrl = candidate;
+              break;
+            }
+          }
+        }
+        if (dataUrl.length > BATCH_WATERMARK_LOGO_MAX_BYTES) {
+          reject(
+            new Error(
+              `Logo exceeds the ${Math.round(BATCH_WATERMARK_LOGO_MAX_BYTES / 1024)} KB storage limit even after downscaling to ${BATCH_WATERMARK_LOGO_MAX_DIM} px. Try a simpler PNG or WebP.`
+            )
+          );
+          return;
+        }
+        resolve({ dataUrl, name: file.name, width: outW, height: outH });
+      } finally {
+        releaseCanvas(canvas);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error(`Could not decode logo "${file.name}".`));
+    };
+    img.src = url;
+  });
+}
+
+export function decodeWatermarkLogo(dataUrl: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Could not decode watermark logo image."));
+    img.src = dataUrl;
+  });
+}
+
+function getLogoDimensions(logoImage: CanvasImageSource): { width: number; height: number } {
+  const source = logoImage as {
+    naturalWidth?: number;
+    naturalHeight?: number;
+    width?: number;
+    height?: number;
+  };
+  return {
+    width: source.naturalWidth ?? source.width ?? 0,
+    height: source.naturalHeight ?? source.height ?? 0
+  };
+}
+
+function resolveLogoAnchorCoords(
+  position: BatchWatermarkPosition,
+  canvasW: number,
+  canvasH: number,
+  drawW: number,
+  drawH: number
+): { x: number; y: number } {
+  const marginX = Math.round(canvasW * 0.04);
+  const marginY = Math.round(canvasH * 0.04);
+  const rightX = Math.max(0, canvasW - marginX - drawW);
+  const centerX = Math.round((canvasW - drawW) / 2);
+  const bottomY = Math.max(0, canvasH - marginY - drawH);
+  const centerY = Math.round((canvasH - drawH) / 2);
+
+  switch (position) {
+    case "top-left":
+      return { x: marginX, y: marginY };
+    case "top-center":
+      return { x: centerX, y: marginY };
+    case "top-right":
+      return { x: rightX, y: marginY };
+    case "center":
+      return { x: centerX, y: centerY };
+    case "bottom-left":
+      return { x: marginX, y: bottomY };
+    case "bottom-center":
+      return { x: centerX, y: bottomY };
+    case "bottom-right":
+    default:
+      return { x: rightX, y: bottomY };
+  }
+}
+
 export function defaultApplyWatermark(
   src: HTMLCanvasElement,
-  watermark: BatchRecipe["watermark"]
+  watermark: BatchRecipe["watermark"],
+  logoImage?: CanvasImageSource | null
 ): HTMLCanvasElement {
+  const opacity = Math.max(0, Math.min(100, watermark.opacity)) / 100;
+  const minDim = Math.max(1, Math.min(src.width, src.height));
+  const tileSpacingPct = Math.max(50, Math.min(300, watermark.tileSpacing ?? 140));
+  const tileAngleRad = ((Math.max(-45, Math.min(45, watermark.tileAngle ?? -30)) * Math.PI) / 180);
+
+  if (watermark.kind === "logo") {
+    if (!logoImage) return src;
+    const { width: natW, height: natH } = getLogoDimensions(logoImage);
+    if (natW <= 0 || natH <= 0) return src;
+
+    const scalePct = Math.max(5, Math.min(100, watermark.logoScale ?? 18));
+    const targetMax = Math.max(16, Math.round((scalePct / 100) * minDim));
+    const fitScale = targetMax / Math.max(natW, natH);
+    const drawW = Math.max(1, Math.round(natW * fitScale));
+    const drawH = Math.max(1, Math.round(natH * fitScale));
+
+    const out = document.createElement("canvas");
+    out.width = src.width;
+    out.height = src.height;
+    const ctx = out.getContext("2d")!;
+    ctx.drawImage(src, 0, 0);
+    ctx.save();
+    ctx.globalAlpha = opacity;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+
+    if (watermark.layout === "tiled") {
+      const stepX = Math.max(drawW + 16, Math.round(drawW * (tileSpacingPct / 100)));
+      const stepY = Math.max(drawH + 16, Math.round(drawH * (tileSpacingPct / 100)));
+      const diag = Math.hypot(src.width, src.height);
+      const halfDiag = diag / 2;
+      ctx.translate(src.width / 2, src.height / 2);
+      ctx.rotate(tileAngleRad);
+      let rowIndex = 0;
+      for (let y = -halfDiag - stepY; y <= halfDiag + stepY; y += stepY) {
+        const offsetX = (rowIndex % 2) * (stepX / 2);
+        for (let x = -halfDiag - stepX; x <= halfDiag + stepX; x += stepX) {
+          ctx.drawImage(logoImage, x + offsetX - drawW / 2, y - drawH / 2, drawW, drawH);
+        }
+        rowIndex += 1;
+      }
+    } else {
+      const { x, y } = resolveLogoAnchorCoords(watermark.position, src.width, src.height, drawW, drawH);
+      ctx.drawImage(logoImage, x, y, drawW, drawH);
+    }
+
+    ctx.restore();
+    return out;
+  }
+
   const text = watermark.text.trim();
   if (!text) return src;
-  const anchor = watermarkAnchor(watermark.position);
-  const minDim = Math.max(1, Math.min(src.width, src.height));
   const scaledFontSize = Math.max(10, Math.round((watermark.fontSize / 1000) * minDim));
-  const opacity = Math.max(0, Math.min(100, watermark.opacity)) / 100;
+
+  if (watermark.layout === "tiled") {
+    const out = document.createElement("canvas");
+    out.width = src.width;
+    out.height = src.height;
+    const ctx = out.getContext("2d")!;
+    ctx.drawImage(src, 0, 0);
+    ctx.save();
+    ctx.globalAlpha = opacity;
+    ctx.font = `700 ${scaledFontSize}px "Manrope", 'DM Sans', sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.fillStyle = watermark.color || "#ffffff";
+    const hasStroke = Boolean(watermark.strokeColor && watermark.strokeColor !== "none");
+    if (hasStroke) {
+      ctx.strokeStyle = watermark.strokeColor;
+      ctx.lineWidth = Math.max(2, scaledFontSize * 0.12);
+    }
+
+    const measuredWidth = Math.max(scaledFontSize * 2, ctx.measureText?.(text)?.width ?? text.length * scaledFontSize * 0.6);
+    const stepX = Math.max(measuredWidth + scaledFontSize, Math.round(measuredWidth * (tileSpacingPct / 100)));
+    const stepY = Math.max(scaledFontSize * 2, Math.round(scaledFontSize * 2.4 * (tileSpacingPct / 100)));
+    const diag = Math.hypot(src.width, src.height);
+    const halfDiag = diag / 2;
+    ctx.translate(src.width / 2, src.height / 2);
+    ctx.rotate(tileAngleRad);
+    let rowIndex = 0;
+    for (let y = -halfDiag - stepY; y <= halfDiag + stepY; y += stepY) {
+      const offsetX = (rowIndex % 2) * (stepX / 2);
+      for (let x = -halfDiag - stepX; x <= halfDiag + stepX; x += stepX) {
+        if (hasStroke) {
+          ctx.strokeText(text, x + offsetX, y);
+        }
+        ctx.fillText(text, x + offsetX, y);
+      }
+      rowIndex += 1;
+    }
+    ctx.restore();
+    return out;
+  }
+
+  const anchor = watermarkAnchor(watermark.position);
   return drawTextOnCanvas(src, {
     text,
     xPct: anchor.xPct,
@@ -556,6 +809,7 @@ export class BatchQueueRunner {
     const applyColorFn = this.deps.applyColor ?? ((c, adj) => applyCanvasAdjustments(c, adj));
     const applyTransformFn = this.deps.applyTransform ?? defaultApplyTransform;
     const applyWatermarkFn = this.deps.applyWatermark ?? defaultApplyWatermark;
+    const decodeWatermarkLogoFn = this.deps.decodeWatermarkLogo ?? decodeWatermarkLogo;
     const createCanvasFromRgbaFn = this.deps.createCanvasFromRgba ?? defaultCreateCanvasFromRgba;
     const extractRgbaBufferFn = this.deps.extractRgbaBuffer ?? defaultExtractRgbaBuffer;
     const encodeOutputFn =
@@ -569,6 +823,17 @@ export class BatchQueueRunner {
           r.transform.mode,
           effectiveBg
         ));
+
+    const activeEnhancementSteps = recipe.enhancement.enabled
+      ? recipe.enhancement.steps.filter(step => step.enabled)
+      : [];
+    const cumulativeUpscaleFactor = computeCumulativeUpscaleFactor(recipe);
+    const hasActiveWatermark =
+      recipe.watermark.enabled &&
+      (recipe.watermark.kind === "logo"
+        ? Boolean(recipe.watermark.logoDataUrl)
+        : Boolean(recipe.watermark.text.trim()));
+    let cachedLogoImage: CanvasImageSource | null | undefined = undefined;
 
     // Precompute deterministic output names across the entire queue
     const nameSource = allQueueItems ?? items;
@@ -606,20 +871,14 @@ export class BatchQueueRunner {
           );
         }
 
-        // Guard upscaled output pixel limit early before allocating/transferring
-        if (
-          recipe.enhancement.enabled &&
-          (recipe.enhancement.mode === "span2x" || recipe.enhancement.mode === "span4x") &&
-          item.width > 0 &&
-          item.height > 0
-        ) {
-          const scale = recipe.enhancement.mode === "span4x" ? 4 : 2;
-          const outW = item.width * scale;
-          const outH = item.height * scale;
+        // Guard cumulative upscaled output pixel limit early before allocating/transferring
+        if (cumulativeUpscaleFactor > 1 && item.width > 0 && item.height > 0) {
+          const outW = item.width * cumulativeUpscaleFactor;
+          const outH = item.height * cumulativeUpscaleFactor;
           const outPixels = outW * outH;
           if (outPixels > BATCH_MAX_OUTPUT_PIXELS) {
             throw new Error(
-              `Upscaled output (${outW.toLocaleString()} × ${outH.toLocaleString()} = ${(outPixels / 1e6).toFixed(1)} MP) exceeds the ${(BATCH_MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard. Disable ${scale}× upscale or use a smaller image.`
+              `Upscaled output (${outW.toLocaleString()} × ${outH.toLocaleString()} = ${(outPixels / 1e6).toFixed(1)} MP at ${cumulativeUpscaleFactor}× cumulative scale) exceeds the ${(BATCH_MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard. Disable an upscale step or use a smaller image.`
             );
           }
         }
@@ -631,6 +890,17 @@ export class BatchQueueRunner {
           throw new Error(
             `Image (${workingCanvas.width.toLocaleString()} × ${workingCanvas.height.toLocaleString()}) exceeds the ${(BATCH_MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser memory limit.`
           );
+        }
+
+        if (cumulativeUpscaleFactor > 1) {
+          const outW = workingCanvas.width * cumulativeUpscaleFactor;
+          const outH = workingCanvas.height * cumulativeUpscaleFactor;
+          const outPixels = outW * outH;
+          if (outPixels > BATCH_MAX_OUTPUT_PIXELS) {
+            throw new Error(
+              `Upscaled output (${outW.toLocaleString()} × ${outH.toLocaleString()} = ${(outPixels / 1e6).toFixed(1)} MP at ${cumulativeUpscaleFactor}× cumulative scale) exceeds the ${(BATCH_MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard. Disable an upscale step or use a smaller image.`
+            );
+          }
         }
 
         // Step 1: Background Cutout (ORMBG local worker + alpha matte refinement)
@@ -688,88 +958,102 @@ export class BatchQueueRunner {
           if (signal.aborted) throw new BatchCancelledError();
         }
 
-        // Step 3: Enhancement (CPU sharpen or AI Upscale / 1x Denoise / 1x Face Restore via shared worker)
+        // Step 3: Ordered Enhancement Chain (CPU sharpen or AI Upscale / 1x Denoise / 1x Face Restore)
         let completionLabel = "Done";
-        if (recipe.enhancement.enabled) {
-          const mode = recipe.enhancement.mode;
-          if (mode === "sharpen" || mode === "sharpen_grain") {
-            onItemUpdate(item.id, { progress: 50, stageLabel: "Sharpening…" });
-            const grain = mode === "sharpen_grain" ? recipe.enhancement.grainAmount : 0;
-            let next: HTMLCanvasElement;
-            if (this.deps.applySharpen) {
-              next = await this.deps.applySharpen(
-                workingCanvas,
-                recipe.enhancement.detailAmount,
-                grain,
-                signal
-              );
-            } else if (this.deps.runSharpenWorker) {
+        if (activeEnhancementSteps.length > 0) {
+          const totalSteps = activeEnhancementSteps.length;
+          for (let stepIdx = 0; stepIdx < totalSteps; stepIdx++) {
+            if (signal.aborted) throw new BatchCancelledError();
+            const step = activeEnhancementSteps[stepIdx];
+            const stepStart = 40 + Math.round((stepIdx / totalSteps) * 38);
+            const stepEnd = 40 + Math.round(((stepIdx + 1) / totalSteps) * 38);
+            const stepPrefix = totalSteps > 1 ? `Step ${stepIdx + 1}/${totalSteps} · ` : "";
+            const mode = step.mode;
+
+            if (mode === "sharpen" || mode === "sharpen_grain") {
+              onItemUpdate(item.id, {
+                progress: stepStart,
+                stageLabel: `${stepPrefix}Sharpening…`
+              });
+              const grain = mode === "sharpen_grain" ? step.grainAmount : 0;
+              let next: HTMLCanvasElement;
+              if (this.deps.applySharpen) {
+                next = await this.deps.applySharpen(
+                  workingCanvas,
+                  step.detailAmount,
+                  grain,
+                  signal
+                );
+              } else if (this.deps.runSharpenWorker) {
+                const rgbaBuf = extractRgbaBufferFn(workingCanvas);
+                const sharpened = await this.deps.runSharpenWorker({
+                  width: workingCanvas.width,
+                  height: workingCanvas.height,
+                  detailPct: step.detailAmount,
+                  grainPct: grain,
+                  imageRgba: rgbaBuf,
+                  signal
+                });
+                if (signal.aborted) throw new BatchCancelledError();
+                next = createCanvasFromRgbaFn(sharpened.rgba, sharpened.width, sharpened.height);
+              } else {
+                next = defaultApplySharpen(workingCanvas, step.detailAmount, grain);
+              }
+              if (next !== workingCanvas) releaseCanvas(workingCanvas);
+              workingCanvas = next;
+            } else {
+              const scale = mode === "span4x" ? 4 : mode === "span2x" ? 2 : 1;
+              const outW = workingCanvas.width * scale;
+              const outH = workingCanvas.height * scale;
+              const outPixels = outW * outH;
+              if (outPixels > BATCH_MAX_OUTPUT_PIXELS) {
+                throw new Error(
+                  `Upscaled output (${outW.toLocaleString()} × ${outH.toLocaleString()} = ${(outPixels / 1e6).toFixed(1)} MP) exceeds the ${(BATCH_MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard. Disable ${scale}× upscale or use a smaller image.`
+                );
+              }
+
+              const defaultActionLabel =
+                mode === "denoise"
+                  ? "Denoising 1×"
+                  : mode === "face_restore"
+                  ? "Restoring faces"
+                  : `Upscaling ${scale}×`;
+              onItemUpdate(item.id, {
+                progress: stepStart,
+                stageLabel: `${stepPrefix}${defaultActionLabel} · 0%`
+              });
               const rgbaBuf = extractRgbaBufferFn(workingCanvas);
-              const sharpened = await this.deps.runSharpenWorker({
-                width: workingCanvas.width,
-                height: workingCanvas.height,
-                detailPct: recipe.enhancement.detailAmount,
-                grainPct: grain,
+              const w = workingCanvas.width;
+              const h = workingCanvas.height;
+
+              const enhanced = await this.deps.runEnhanceWorker({
+                modelKey: mode,
+                width: w,
+                height: h,
                 imageRgba: rgbaBuf,
-                signal
+                blendPct: step.blendAmount ?? 85,
+                fidelityPct: step.fidelityAmount ?? 70,
+                signal,
+                onProgress: (pct, label) => {
+                  const mapped = stepStart + Math.round((pct / 100) * Math.max(1, stepEnd - stepStart));
+                  onItemUpdate(item.id, {
+                    progress: Math.min(stepEnd, mapped),
+                    stageLabel: `${stepPrefix}${label || `${defaultActionLabel} · ${pct}%`}`
+                  });
+                }
               });
               if (signal.aborted) throw new BatchCancelledError();
-              next = createCanvasFromRgbaFn(sharpened.rgba, sharpened.width, sharpened.height);
-            } else {
-              next = defaultApplySharpen(workingCanvas, recipe.enhancement.detailAmount, grain);
-            }
-            if (next !== workingCanvas) releaseCanvas(workingCanvas);
-            workingCanvas = next;
-          } else {
-            const scale = mode === "span4x" ? 4 : mode === "span2x" ? 2 : 1;
-            const outW = workingCanvas.width * scale;
-            const outH = workingCanvas.height * scale;
-            const outPixels = outW * outH;
-            if (outPixels > BATCH_MAX_OUTPUT_PIXELS) {
-              throw new Error(
-                `Upscaled output (${outW.toLocaleString()} × ${outH.toLocaleString()} = ${(outPixels / 1e6).toFixed(1)} MP) exceeds the ${(BATCH_MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard. Disable ${scale}× upscale or use a smaller image.`
-              );
-            }
 
-            const defaultActionLabel =
-              mode === "denoise"
-                ? "Denoising 1×"
-                : mode === "face_restore"
-                ? "Restoring faces"
-                : `Upscaling ${scale}×`;
-            onItemUpdate(item.id, { progress: 40, stageLabel: `${defaultActionLabel} · 0%` });
-            const rgbaBuf = extractRgbaBufferFn(workingCanvas);
-            const w = workingCanvas.width;
-            const h = workingCanvas.height;
-
-            const enhanced = await this.deps.runEnhanceWorker({
-              modelKey: mode,
-              width: w,
-              height: h,
-              imageRgba: rgbaBuf,
-              blendPct: recipe.enhancement.blendAmount ?? 85,
-              fidelityPct: recipe.enhancement.fidelityAmount ?? 70,
-              signal,
-              onProgress: (pct, label) => {
-                // Map worker 0..100% into item 40..78%
-                const mapped = 40 + Math.round((pct / 100) * 38);
-                onItemUpdate(item.id, {
-                  progress: Math.min(78, mapped),
-                  stageLabel: label || `${defaultActionLabel} · ${pct}%`
-                });
+              if (mode === "face_restore" && enhanced.facesDetected === 0) {
+                completionLabel = "Done · No faces found";
+              } else {
+                const next = createCanvasFromRgbaFn(enhanced.rgba, enhanced.width, enhanced.height);
+                releaseCanvas(workingCanvas);
+                workingCanvas = next;
               }
-            });
-            if (signal.aborted) throw new BatchCancelledError();
-
-            if (mode === "face_restore" && enhanced.facesDetected === 0) {
-              completionLabel = "Done · No faces found";
-            } else {
-              const next = createCanvasFromRgbaFn(enhanced.rgba, enhanced.width, enhanced.height);
-              releaseCanvas(workingCanvas);
-              workingCanvas = next;
             }
+            if (signal.aborted) throw new BatchCancelledError();
           }
-          if (signal.aborted) throw new BatchCancelledError();
         }
 
         // Step 4: Resize & Rotate
@@ -781,10 +1065,14 @@ export class BatchQueueRunner {
           if (signal.aborted) throw new BatchCancelledError();
         }
 
-        // Step 5: Watermark (applied after transform so text scales against final dimensions)
-        if (recipe.watermark.enabled && recipe.watermark.text.trim()) {
+        // Step 5: Watermark (applied after transform so text/logo scales against final dimensions)
+        if (hasActiveWatermark) {
           onItemUpdate(item.id, { progress: 88, stageLabel: "Watermarking…" });
-          const next = applyWatermarkFn(workingCanvas, recipe.watermark);
+          if (recipe.watermark.kind === "logo" && cachedLogoImage === undefined) {
+            cachedLogoImage = await decodeWatermarkLogoFn(recipe.watermark.logoDataUrl);
+            if (signal.aborted) throw new BatchCancelledError();
+          }
+          const next = applyWatermarkFn(workingCanvas, recipe.watermark, cachedLogoImage ?? null);
           if (next !== workingCanvas) releaseCanvas(workingCanvas);
           workingCanvas = next;
           if (signal.aborted) throw new BatchCancelledError();

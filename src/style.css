@@ -830,6 +830,36 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-card-summary{margin:0;font:11px 'DM Mono';color:var(--text-secondary);line-height:1.45}
 .batch-wm-input{width:100%;padding:6px 9px;border-radius:7px;background:var(--surface-input);border:1px solid var(--border-decorative);color:var(--text-bright);font-size:12px}
 .batch-wm-colors{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.batch-step-list{display:flex;flex-direction:column;gap:6px}
+.batch-step-item{border-radius:8px;background:var(--surface-panel);border:1px solid var(--border-decorative);transition:border-color .15s,opacity .15s}
+.batch-step-item.expanded{border-color:var(--border-accent-strong)}
+.batch-step-item.disabled{opacity:.55}
+.batch-step-row{display:flex;align-items:center;gap:6px;padding:6px 8px}
+.batch-step-check{margin:0;accent-color:var(--accent-primary);cursor:pointer;flex-shrink:0}
+.batch-step-title-btn{flex:1;min-width:0;padding:0;border:0;background:transparent;text-align:left;color:var(--text-primary);font-size:11.5px;font-weight:500;cursor:pointer;display:flex;align-items:center}
+.batch-step-title-btn:hover:not(:disabled){color:var(--text-heading)}
+.batch-step-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.batch-step-actions{display:flex;align-items:center;gap:2px;flex-shrink:0}
+.batch-step-icon-btn{width:20px;height:20px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--text-muted);display:grid;place-items:center;cursor:pointer;transition:color .12s,background .12s}
+.batch-step-icon-btn:hover:not(:disabled){color:var(--text-primary);background:var(--surface-input)}
+.batch-step-icon-btn.danger:hover:not(:disabled){color:var(--status-error-text)}
+.batch-step-icon-btn:disabled{opacity:.35;cursor:not-allowed}
+.batch-step-body{padding:8px;border-top:1px solid var(--border-decorative-subtle);display:flex;flex-direction:column;gap:8px}
+.batch-add-step-btn{width:100%;padding:6px 10px;border-radius:8px;border:1px dashed var(--border-control);background:transparent;color:var(--accent-primary);font-size:11px;font-weight:500;cursor:pointer;transition:border-color .15s,background .15s}
+.batch-add-step-btn:hover:not(:disabled){border-color:var(--accent-primary);background:rgba(112,223,185,.08)}
+.batch-add-step-btn:disabled{opacity:.5;cursor:not-allowed}
+.batch-segmented{display:grid;grid-template-columns:1fr 1fr;gap:2px;padding:2px;border-radius:8px;background:var(--surface-panel);border:1px solid var(--border-decorative)}
+.batch-seg-btn{padding:5px 8px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--text-secondary);font-size:11px;font-weight:500;cursor:pointer;transition:color .12s,background .12s,border-color .12s}
+.batch-seg-btn:hover:not(:disabled){color:var(--text-primary)}
+.batch-seg-btn.active{background:var(--accent-primary-soft);border-color:var(--border-accent-strong);color:var(--accent-primary);font-weight:600}
+.batch-logo-picker{display:flex;flex-direction:column;gap:6px}
+.batch-logo-chip{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:8px;background:var(--surface-panel);border:1px solid var(--border-decorative)}
+.batch-logo-chip-left{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+.batch-logo-thumb{width:24px;height:24px;border-radius:5px;object-fit:contain;border:1px solid var(--border-decorative);flex-shrink:0}
+.batch-logo-name{font-size:11.5px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.batch-logo-chip-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}
+.batch-logo-replace-btn{padding:2px 6px;border:0;background:transparent;color:var(--accent-primary);font-size:11px;font-weight:500;cursor:pointer}
+.batch-logo-replace-btn:hover:not(:disabled){text-decoration:underline}
 .batch-color-chip{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--text-secondary)}
 .batch-color-chip input[type="color"],.batch-swatch-input{width:22px;height:22px;padding:1px;border-radius:5px;border:1px solid var(--border-control);background:var(--surface-input);cursor:pointer}
 .batch-hex-inline{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--text-primary)}
