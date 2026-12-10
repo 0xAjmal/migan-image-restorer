@@ -57,7 +57,6 @@ export function EmptyCanvasDropzone({
           className={`empty-dropzone-card${dragOver ? " drag-over" : ""}${disabled ? " disabled" : ""}`}
           role="button"
           tabIndex={disabled ? -1 : 0}
-          aria-label="Drop an image or .kroma project here, or click to browse"
           aria-disabled={disabled || undefined}
           onClick={handleDropzoneClick}
           onKeyDown={handleDropzoneKeyDown}
