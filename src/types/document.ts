@@ -23,6 +23,10 @@ export type EditOperation =
   | { id: string; kind: "restore"; label: string; regions: number }
   | { id: string; kind: "enhance"; label: string; scale: number };
 
+export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
+
+export const SESSION_SCHEMA_VERSION = 1;
+
 export interface ImageDocument {
   id: string;
   original: {
@@ -47,3 +51,57 @@ export interface ImageDocument {
     height: number;
   };
 }
+
+export interface PersistedEditState {
+  imageBlob: Blob;
+  width: number;
+  height: number;
+  crop?: Rect;
+  op?: EditOperation;
+}
+
+export interface PersistedSession {
+  schemaVersion: number;
+  id: string;
+  savedAt: number;
+  workspace: WorkspaceTab;
+  document: {
+    id: string;
+    original: {
+      fileName: string;
+      width: number;
+      height: number;
+      format: string;
+    };
+    working: ImageDocument["working"];
+    operations: EditOperation[];
+    mask: {
+      commands: MaskCommand[];
+      commandIdx: number;
+      checkpointBlob?: Blob;
+    };
+  };
+  editStates: PersistedEditState[];
+  editStateIdx: number;
+  result?: {
+    blob: Blob;
+    width: number;
+    height: number;
+    showResult: boolean;
+  };
+  thumbnailBlob?: Blob;
+  imgInfo: string;
+}
+
+export interface SessionSummary {
+  fileName: string;
+  width: number;
+  height: number;
+  maskActionCount: number;
+  editCount: number;
+  savedAt: number;
+  workspace: WorkspaceTab;
+  thumbnailBlob?: Blob;
+}
+
+export type SessionSaveStatus = "idle" | "saving" | "saved" | "quota" | "unavailable";
