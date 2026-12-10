@@ -1,3 +1,5 @@
+import type { WorkspaceTab } from "../types/document";
+
 export interface SampleImage {
   id: string;
   label: string;
@@ -6,6 +8,7 @@ export interface SampleImage {
   src: string;
   mimeType: "image/webp";
   license: string;
+  workspace: WorkspaceTab;
 }
 
 export const SAMPLE_IMAGES: readonly SampleImage[] = [
@@ -16,7 +19,8 @@ export const SAMPLE_IMAGES: readonly SampleImage[] = [
     fileName: "sample-remove-sign.webp",
     src: "./samples/remove-sign.webp",
     mimeType: "image/webp",
-    license: "CC0"
+    license: "CC0",
+    workspace: "restore"
   },
   {
     id: "repair-photo",
@@ -25,7 +29,8 @@ export const SAMPLE_IMAGES: readonly SampleImage[] = [
     fileName: "sample-repair-photo.webp",
     src: "./samples/repair-photo.webp",
     mimeType: "image/webp",
-    license: "Public Domain (CC0)"
+    license: "Public Domain (CC0)",
+    workspace: "restore"
   },
   {
     id: "expand-scene",
@@ -34,7 +39,8 @@ export const SAMPLE_IMAGES: readonly SampleImage[] = [
     fileName: "sample-expand-scene.webp",
     src: "./samples/expand-scene.webp",
     mimeType: "image/webp",
-    license: "CC0"
+    license: "CC0",
+    workspace: "expand"
   },
   {
     id: "enhance-light",
@@ -43,7 +49,18 @@ export const SAMPLE_IMAGES: readonly SampleImage[] = [
     fileName: "sample-enhance-light.webp",
     src: "./samples/enhance-light.webp",
     mimeType: "image/webp",
-    license: "CC0"
+    license: "CC0",
+    workspace: "enhance"
+  },
+  {
+    id: "cutout-subject",
+    label: "Remove background",
+    alt: "Studio wireless headphones isolated on a clean neutral backdrop",
+    fileName: "sample-cutout-subject.webp",
+    src: "./samples/cutout-subject.webp",
+    mimeType: "image/webp",
+    license: "CC0",
+    workspace: "cutout"
   }
 ];
 

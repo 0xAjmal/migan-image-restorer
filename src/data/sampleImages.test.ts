@@ -7,10 +7,13 @@ import { SAMPLE_IMAGES, fetchSampleAsFile } from "./sampleImages";
 const MAX_SAMPLE_BYTES = 150 * 1024;
 const PUBLIC_DIR = path.resolve(process.cwd(), "public");
 
+const VALID_WORKSPACES = new Set(["restore", "edit", "expand", "enhance", "cutout", "batch"]);
+
 describe("SAMPLE_IMAGES manifest and bundled assets", () => {
-  it("registers four sample images using relative ./samples/ WebP paths", () => {
-    expect(SAMPLE_IMAGES).toHaveLength(4);
+  it("registers five sample images using relative ./samples/ WebP paths with valid workspaces", () => {
+    expect(SAMPLE_IMAGES).toHaveLength(5);
     const ids = new Set<string>();
+    const workspaces = new Set<string>();
     for (const sample of SAMPLE_IMAGES) {
       expect(ids.has(sample.id)).toBe(false);
       ids.add(sample.id);
@@ -18,7 +21,13 @@ describe("SAMPLE_IMAGES manifest and bundled assets", () => {
       expect(sample.alt.trim().length).toBeGreaterThan(0);
       expect(sample.src).toMatch(/^\.\/samples\/[a-z0-9-]+\.webp$/);
       expect(sample.mimeType).toBe("image/webp");
+      expect(VALID_WORKSPACES.has(sample.workspace)).toBe(true);
+      workspaces.add(sample.workspace);
     }
+    expect(workspaces.has("restore")).toBe(true);
+    expect(workspaces.has("expand")).toBe(true);
+    expect(workspaces.has("enhance")).toBe(true);
+    expect(workspaces.has("cutout")).toBe(true);
   });
 
   it("bundles every sample WebP asset locally under 150 KB", () => {
