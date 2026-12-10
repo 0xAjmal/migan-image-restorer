@@ -84,6 +84,24 @@ export class LruSessionCache<T extends ReleasableSession> {
     }
   }
 
+  async deleteByPredicate(predicate: (key: string) => boolean): Promise<number> {
+    const toRelease: T[] = [];
+    for (const [key, session] of this.entries) {
+      if (predicate(key)) {
+        this.entries.delete(key);
+        toRelease.push(session);
+      }
+    }
+    for (const session of toRelease) {
+      try {
+        await session.release();
+      } catch {
+        // Ignore release errors during targeted eviction.
+      }
+    }
+    return toRelease.length;
+  }
+
   async clear(): Promise<void> {
     const toRelease = Array.from(this.entries.values());
     this.entries.clear();

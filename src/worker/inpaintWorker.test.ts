@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../utils/sha256";
-import { CUTOUT_MODEL, ENHANCE_MODELS, MIGAN_MODEL, streamDownload } from "./inpaintWorker";
+import { classifyWorkerError, CUTOUT_MODEL, ENHANCE_MODELS, MIGAN_MODEL, streamDownload } from "./inpaintWorker";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache, type ReleasableSession } from "./sessionCache";
 
 function hexToBytes(hex: string): Uint8Array {
@@ -421,6 +421,88 @@ describe("inpaintWorker LRU session cache integration", () => {
     );
     expect(fallbackStatus).toBeDefined();
     expect(createdSessions[1].id).toContain("wasm:span2x");
+  });
+
+  it("posts typed webgpu_oom error metadata when session.run fails on WebGPU", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    await dispatch(makeInpaintMsg(1, "webgpu"));
+    const [gpuMigan] = createdSessions;
+    gpuMigan.run.mockRejectedValueOnce(new Error("WebGPU buffer allocation failed: out of memory"));
+
+    await workerSelf.onmessage!({ data: makeInpaintMsg(2, "webgpu") } as MessageEvent);
+    const errorMsg = postedMessages.find(m => m.requestId === 2 && m.type === "error");
+    expect(errorMsg).toMatchObject({
+      type: "error",
+      requestId: 2,
+      code: "webgpu_oom",
+      operation: "restore",
+      modelKey: "migan",
+      engine: "webgpu"
+    });
+  });
+
+  it("posts typed memory_guard error metadata when enhance output exceeds memory guard", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const hugeEnhance = {
+      type: "enhance" as const,
+      requestId: 10,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu" as const,
+      modelKey: "span4x" as const,
+      width: 3000,
+      height: 3000,
+      imageRgba: new ArrayBuffer(0)
+    };
+
+    await workerSelf.onmessage!({ data: hugeEnhance } as MessageEvent);
+    const errorMsg = postedMessages.find(m => m.requestId === 10 && m.type === "error");
+    expect(errorMsg).toMatchObject({
+      type: "error",
+      requestId: 10,
+      code: "memory_guard",
+      operation: "enhance",
+      modelKey: "span4x",
+      engine: "webgpu"
+    });
+  });
+
+  it("evicts a single warm session or all warm sessions on clearCache messages", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    await dispatch(makeInpaintMsg(1, "webgpu"));
+    await dispatch(makeEnhanceMsg(2, "span2x", "webgpu"));
+
+    const [gpuMigan, gpuSpan2x] = createdSessions;
+
+    // Clear only span2x
+    await dispatch({ type: "clearCache", requestId: 3, modelKey: "span2x" });
+    expect(gpuSpan2x.release).toHaveBeenCalledTimes(1);
+    expect(gpuMigan.release).not.toHaveBeenCalled();
+    expect(postedMessages.find(m => m.requestId === 3 && m.type === "cacheCleared")).toEqual({
+      type: "cacheCleared",
+      requestId: 3,
+      modelKey: "span2x"
+    });
+
+    // Clear all remaining sessions
+    await dispatch({ type: "clearCache", requestId: 4 });
+    expect(gpuMigan.release).toHaveBeenCalledTimes(1);
+    expect(postedMessages.find(m => m.requestId === 4 && m.type === "cacheCleared")).toEqual({
+      type: "cacheCleared",
+      requestId: 4,
+      modelKey: undefined
+    });
+  });
+});
+
+describe("classifyWorkerError", () => {
+  it("classifies download, integrity, memory, WebGPU OOM, and generic inference errors", () => {
+    expect(classifyWorkerError(new Error("Download timed out for MI-GAN after 120000ms"), "webgpu")).toBe("download_timeout");
+    expect(classifyWorkerError(new Error("HTTP 503"), "wasm")).toBe("network_error");
+    expect(classifyWorkerError(new Error("Failed to fetch"), "webgpu")).toBe("network_error");
+    expect(classifyWorkerError(new Error("Integrity check failed for MI-GAN (SHA-256 mismatch)"), "webgpu")).toBe("integrity_mismatch");
+    expect(classifyWorkerError(new Error("Upscaled output exceeds the 64 MP browser memory guard."), "webgpu")).toBe("memory_guard");
+    expect(classifyWorkerError(new Error("GPUDevice lost: out of memory"), "webgpu")).toBe("webgpu_oom");
+    expect(classifyWorkerError(new Error("Unexpected MI-GAN output shape"), "wasm")).toBe("inference_error");
   });
 });
 

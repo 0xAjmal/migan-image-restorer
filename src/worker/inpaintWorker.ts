@@ -1,5 +1,5 @@
 import * as ort from "onnxruntime-web";
-import modelManifest from "../models/manifest.json";
+import type { InferenceErrorCode, InferenceOperation } from "../types/inference";
 import { applySharpenAndGrain } from "../utils/compositing";
 import {
   hasTransparency,
@@ -7,10 +7,16 @@ import {
   resizeRgbaToRgbNchwFloat32,
   sampleUpscaledAlpha
 } from "../utils/cutout";
+import {
+  clearAllCachedModels,
+  deleteCachedModel,
+  MODEL_CACHE_NAME,
+  MODEL_CATALOG,
+  type ModelKey
+} from "../utils/modelCache";
 import { verifyIntegrity } from "../utils/sha256";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache";
 
-const MODEL_CACHE_NAME = "migan-model-v2";
 const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
 export const MODEL_DOWNLOAD_TIMEOUT_MS = 120_000;
 
@@ -23,9 +29,11 @@ export interface ModelAsset {
 }
 
 export const MIGAN_MODEL: ModelAsset = {
-  ...modelManifest.migan,
-  maxBytes: 28_079_181,
-  label: "MI-GAN model (~28 MB)"
+  localFile: MODEL_CATALOG.migan.localFile,
+  url: MODEL_CATALOG.migan.url,
+  sha256: MODEL_CATALOG.migan.sha256,
+  maxBytes: MODEL_CATALOG.migan.maxBytes,
+  label: MODEL_CATALOG.migan.label
 };
 
 interface EnhanceModelSpec extends ModelAsset {
@@ -37,31 +45,37 @@ interface EnhanceModelSpec extends ModelAsset {
 
 export const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
   span2x: {
-    ...modelManifest.span2x,
-    maxBytes: 1_659_067,
+    localFile: MODEL_CATALOG.span2x.localFile,
+    url: MODEL_CATALOG.span2x.url,
+    sha256: MODEL_CATALOG.span2x.sha256,
+    maxBytes: MODEL_CATALOG.span2x.maxBytes,
     scale: 2,
     tile: 512,
     overlap: 16,
     padMultiple: 8,
-    label: "2x Upscale SPAN (~1.6 MB)"
+    label: MODEL_CATALOG.span2x.label
   },
   span4x: {
-    ...modelManifest.span4x,
-    maxBytes: 1_718_947,
+    localFile: MODEL_CATALOG.span4x.localFile,
+    url: MODEL_CATALOG.span4x.url,
+    sha256: MODEL_CATALOG.span4x.sha256,
+    maxBytes: MODEL_CATALOG.span4x.maxBytes,
     scale: 4,
     tile: 320,
     overlap: 16,
     padMultiple: 8,
-    label: "4x ClearReality SPAN (~1.6 MB)"
+    label: MODEL_CATALOG.span4x.label
   }
 };
 
 const CUTOUT_INPUT_SIZE = 1024;
 
 export const CUTOUT_MODEL: ModelAsset = {
-  ...modelManifest.cutout,
-  maxBytes: 44_315_205,
-  label: "ORMBG Cutout (~42 MB)"
+  localFile: MODEL_CATALOG.cutout.localFile,
+  url: MODEL_CATALOG.cutout.url,
+  sha256: MODEL_CATALOG.cutout.sha256,
+  maxBytes: MODEL_CATALOG.cutout.maxBytes,
+  label: MODEL_CATALOG.cutout.label
 };
 
 type Engine = "webgpu" | "wasm";
@@ -110,7 +124,36 @@ interface CutoutRequest {
   imageRgba: ArrayBuffer;
 }
 
-type WorkerRequest = InpaintRequest | EnhanceRequest | SharpenRequest | CutoutRequest;
+interface ClearCacheRequest {
+  type: "clearCache";
+  requestId: number;
+  modelKey?: ModelKey;
+}
+
+type WorkerRequest = InpaintRequest | EnhanceRequest | SharpenRequest | CutoutRequest | ClearCacheRequest;
+
+export function classifyWorkerError(err: unknown, engine: Engine): InferenceErrorCode {
+  const detail = err instanceof Error ? err.message : String(err);
+  if (/timed out|timeout/i.test(detail)) {
+    return "download_timeout";
+  }
+  if (/integrity check failed|sha-256 mismatch|exceeds maximum allowed size|received html instead of onnx/i.test(detail)) {
+    return "integrity_mismatch";
+  }
+  if (/memory guard|exceeds the .* memory/i.test(detail)) {
+    return "memory_guard";
+  }
+  if (/^http \d+|failed to fetch|networkerror|network error|load failed|err_network|fetch failed/i.test(detail)) {
+    return "network_error";
+  }
+  if (
+    engine === "webgpu" &&
+    /out of memory|\boom\b|allocation failed|device lost|gpudevice|createbuffer|buffer.*size|webgpu|vk_error_out_of_device_memory|storage buffer/i.test(detail)
+  ) {
+    return "webgpu_oom";
+  }
+  return "inference_error";
+}
 
 let configured = false;
 const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_CACHE_CAPACITY);
@@ -357,8 +400,9 @@ async function getSession(
   }
 }
 
-async function handleInpaint(msg: InpaintRequest) {
+async function handleInpaint(msg: InpaintRequest, onEngineResolved?: (engine: Engine) => void) {
   const { session, effectiveEngine } = await getSession(msg.requestId, msg.ortPath, msg.engine, MIGAN_MODEL);
+  onEngineResolved?.(effectiveEngine);
   const { width: w, height: h, requestId } = msg;
   const pixels = w * h;
   const imageData = new Uint8ClampedArray(msg.imageRgba);
@@ -416,7 +460,7 @@ function padToMultiple(val: number, multiple: number): number {
   return rem === 0 ? val : val + (multiple - rem);
 }
 
-async function handleEnhance(msg: EnhanceRequest) {
+async function handleEnhance(msg: EnhanceRequest, onEngineResolved?: (engine: Engine) => void) {
   const spec = ENHANCE_MODELS[msg.modelKey];
   if (!spec) {
     throw new Error(`Unknown enhance model key: ${String(msg.modelKey)}`);
@@ -434,6 +478,7 @@ async function handleEnhance(msg: EnhanceRequest) {
   }
 
   const { session, effectiveEngine } = await getSession(requestId, msg.ortPath, msg.engine, spec);
+  onEngineResolved?.(effectiveEngine);
   if (session.inputNames.length < 1 || session.outputNames.length < 1) {
     throw new Error(`Invalid ONNX model I/O contract for ${spec.label}`);
   }
@@ -565,7 +610,7 @@ function handleSharpen(msg: SharpenRequest) {
   );
 }
 
-async function handleCutout(msg: CutoutRequest) {
+async function handleCutout(msg: CutoutRequest, onEngineResolved?: (engine: Engine) => void) {
   const { width: w, height: h, requestId } = msg;
   const pixels = w * h;
   if (pixels > MAX_OUTPUT_PIXELS) {
@@ -575,6 +620,7 @@ async function handleCutout(msg: CutoutRequest) {
   }
 
   let { session, effectiveEngine } = await getSession(requestId, msg.ortPath, msg.engine, CUTOUT_MODEL);
+  onEngineResolved?.(effectiveEngine);
   if (session.inputNames.length < 1 || session.outputNames.length < 1) {
     throw new Error(`Invalid ONNX model I/O contract for ${CUTOUT_MODEL.label}`);
   }
@@ -616,6 +662,7 @@ async function handleCutout(msg: CutoutRequest) {
         const fallback = await getSession(requestId, msg.ortPath, "wasm", CUTOUT_MODEL);
         session = fallback.session;
         effectiveEngine = fallback.effectiveEngine;
+        onEngineResolved?.(effectiveEngine);
         outTensor = await runInference(session, effectiveEngine);
       } else {
         throw err;
@@ -655,21 +702,75 @@ async function handleCutout(msg: CutoutRequest) {
   }
 }
 
+async function handleClearCache(msg: ClearCacheRequest) {
+  if (msg.modelKey) {
+    const entry = MODEL_CATALOG[msg.modelKey];
+    if (entry) {
+      await sessionCache.deleteByPredicate(key => key.endsWith(`:${entry.url}`));
+      await deleteCachedModel(msg.modelKey);
+    }
+  } else {
+    await sessionCache.clear();
+    await clearAllCachedModels();
+  }
+  self.postMessage({
+    type: "cacheCleared",
+    requestId: msg.requestId,
+    modelKey: msg.modelKey
+  });
+}
+
 async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
   const msg = event.data;
+  let operation: InferenceOperation | undefined;
+  let modelKey: ModelKey | undefined;
+  let activeEngine: Engine = "wasm";
+
+  if (msg.type === "run") {
+    operation = "restore";
+    modelKey = "migan";
+    activeEngine = msg.engine;
+  } else if (msg.type === "enhance") {
+    operation = "enhance";
+    modelKey = msg.modelKey;
+    activeEngine = msg.engine;
+  } else if (msg.type === "sharpen") {
+    operation = "enhance";
+    activeEngine = "wasm";
+  } else if (msg.type === "cutout") {
+    operation = "cutout";
+    modelKey = "cutout";
+    activeEngine = msg.engine;
+  }
+
+  const onEngineResolved = (resolved: Engine) => {
+    activeEngine = resolved;
+  };
+
   try {
     if (msg.type === "run") {
-      await handleInpaint(msg);
+      await handleInpaint(msg, onEngineResolved);
     } else if (msg.type === "enhance") {
-      await handleEnhance(msg);
+      await handleEnhance(msg, onEngineResolved);
     } else if (msg.type === "sharpen") {
       handleSharpen(msg);
     } else if (msg.type === "cutout") {
-      await handleCutout(msg);
+      await handleCutout(msg, onEngineResolved);
+    } else if (msg.type === "clearCache") {
+      await handleClearCache(msg);
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    self.postMessage({ type: "error", requestId: msg.requestId, message: detail });
+    const code = classifyWorkerError(err, activeEngine);
+    self.postMessage({
+      type: "error",
+      requestId: msg.requestId,
+      message: detail,
+      code,
+      operation,
+      modelKey,
+      engine: activeEngine
+    });
   }
 }
 
