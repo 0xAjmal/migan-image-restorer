@@ -21,9 +21,10 @@ export type MaskCommand =
 export type EditOperation =
   | { id: string; kind: "crop"; label: string; crop: Rect }
   | { id: string; kind: "restore"; label: string; regions: number }
-  | { id: string; kind: "enhance"; label: string; scale: number };
+  | { id: string; kind: "enhance"; label: string; scale: number }
+  | { id: string; kind: "cutout"; label: string };
 
-export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "batch";
+export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout" | "batch";
 
 export const SESSION_SCHEMA_VERSION = 1;
 

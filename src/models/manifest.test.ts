@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import manifest from "./manifest.json";
 
-const REQUIRED_MODELS = ["migan", "span2x", "span4x"] as const;
+const REQUIRED_MODELS = ["migan", "span2x", "span4x", "cutout"] as const;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 describe("model manifest", () => {

@@ -335,3 +335,11 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-actions{padding-top:8px;border-top:1px solid #1e2736}
 .batch-cancel-btn{border-color:#713c43;color:#ff9ba2}
 @media(max-width:960px){.batch-body{grid-template-columns:1fr}.batch-stage{min-height:360px;max-height:none}.batch-inspector{max-height:none}}
+.cutout-backdrop-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:5px}
+.cutout-backdrop-grid .tool-btn{padding:6px 4px;font-size:10px;text-align:center}
+.cutout-brush-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+.cutout-brush-grid .tool-btn{padding:7px 8px;font-size:11px;text-align:center}
+.cutout-color-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px;font:10px 'DM Mono';color:var(--text-secondary)}
+.cutout-color-row input[type=color]{width:34px;height:24px;border:1px solid var(--border-control);border-radius:6px;background:transparent;padding:1px;cursor:pointer}
+.cutout-action-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.cutout-action-row button{width:100%}

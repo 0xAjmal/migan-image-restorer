@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../utils/sha256";
-import { ENHANCE_MODELS, MIGAN_MODEL, streamDownload } from "./inpaintWorker";
+import { CUTOUT_MODEL, ENHANCE_MODELS, MIGAN_MODEL, streamDownload } from "./inpaintWorker";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache, type ReleasableSession } from "./sessionCache";
 
 function hexToBytes(hex: string): Uint8Array {
@@ -429,6 +429,7 @@ describe("ModelAsset maxBytes definitions", () => {
     expect(MIGAN_MODEL.maxBytes).toBe(28_079_181);
     expect(ENHANCE_MODELS.span2x.maxBytes).toBe(1_659_067);
     expect(ENHANCE_MODELS.span4x.maxBytes).toBe(1_718_947);
+    expect(CUTOUT_MODEL.maxBytes).toBe(44_315_205);
   });
 });
 

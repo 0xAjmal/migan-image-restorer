@@ -13,5 +13,10 @@
     "localFile": "4x-ClearRealityV1-fp32-opset17.onnx",
     "url": "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx",
     "sha256": "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce"
+  },
+  "cutout": {
+    "localFile": "ormbg_quantized.onnx",
+    "url": "https://huggingface.co/onnx-community/ormbg-ONNX/resolve/034e2d884afbab897e10e78fc5bb566b29533fd6/onnx/model_quantized.onnx",
+    "sha256": "ffbcae62a7b675d616e64cb392ee028786c4cf74f83596590fba13733ef00171"
   }
 }

@@ -1,6 +1,12 @@
 import * as ort from "onnxruntime-web";
 import modelManifest from "../models/manifest.json";
 import { applySharpenAndGrain } from "../utils/compositing";
+import {
+  hasTransparency,
+  resizeAlphaFloat32ToUint8,
+  resizeRgbaToRgbNchwFloat32,
+  sampleUpscaledAlpha
+} from "../utils/cutout";
 import { verifyIntegrity } from "../utils/sha256";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache";
 
@@ -50,6 +56,14 @@ export const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
   }
 };
 
+const CUTOUT_INPUT_SIZE = 1024;
+
+export const CUTOUT_MODEL: ModelAsset = {
+  ...modelManifest.cutout,
+  maxBytes: 44_315_205,
+  label: "ORMBG Cutout (~42 MB)"
+};
+
 type Engine = "webgpu" | "wasm";
 type EnhanceModelKey = keyof typeof ENHANCE_MODELS;
 
@@ -86,7 +100,17 @@ interface SharpenRequest {
   maskRgba?: ArrayBuffer;
 }
 
-type WorkerRequest = InpaintRequest | EnhanceRequest | SharpenRequest;
+interface CutoutRequest {
+  type: "cutout";
+  requestId: number;
+  ortPath: string;
+  engine: Engine;
+  width: number;
+  height: number;
+  imageRgba: ArrayBuffer;
+}
+
+type WorkerRequest = InpaintRequest | EnhanceRequest | SharpenRequest | CutoutRequest;
 
 let configured = false;
 const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_CACHE_CAPACITY);
@@ -417,6 +441,7 @@ async function handleEnhance(msg: EnhanceRequest) {
   const outputName = session.outputNames[0];
 
   const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+  const preserveAlpha = hasTransparency(srcRgba);
   let outRgba: Uint8ClampedArray | null = null;
 
   const cols = Math.max(1, Math.ceil(w / tile));
@@ -509,7 +534,7 @@ async function handleEnhance(msg: EnhanceRequest) {
             outRgba[dIdx] = Math.max(0, Math.min(255, Math.round(outData[sIdx] * 255)));
             outRgba[dIdx + 1] = Math.max(0, Math.min(255, Math.round(outData[outTPixels + sIdx] * 255)));
             outRgba[dIdx + 2] = Math.max(0, Math.min(255, Math.round(outData[2 * outTPixels + sIdx] * 255)));
-            outRgba[dIdx + 3] = 255;
+            outRgba[dIdx + 3] = preserveAlpha ? sampleUpscaledAlpha(srcRgba, w, h, dx, dy, scale) : 255;
           }
         }
       } finally {
@@ -540,6 +565,96 @@ function handleSharpen(msg: SharpenRequest) {
   );
 }
 
+async function handleCutout(msg: CutoutRequest) {
+  const { width: w, height: h, requestId } = msg;
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
+
+  let { session, effectiveEngine } = await getSession(requestId, msg.ortPath, msg.engine, CUTOUT_MODEL);
+  if (session.inputNames.length < 1 || session.outputNames.length < 1) {
+    throw new Error(`Invalid ONNX model I/O contract for ${CUTOUT_MODEL.label}`);
+  }
+
+  self.postMessage({
+    type: "status",
+    requestId,
+    message: `Preparing ${w.toLocaleString()} × ${h.toLocaleString()} image for cutout…`
+  });
+
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+  const inputData = resizeRgbaToRgbNchwFloat32(srcRgba, w, h, CUTOUT_INPUT_SIZE, CUTOUT_INPUT_SIZE);
+  const inTensor = new ort.Tensor("float32", inputData, [1, 3, CUTOUT_INPUT_SIZE, CUTOUT_INPUT_SIZE]);
+  let outTensor: ort.Tensor | undefined;
+
+  try {
+    const runInference = async (activeSession: ort.InferenceSession, eng: Engine) => {
+      const inputName = activeSession.inputNames[0];
+      const outputName = activeSession.outputNames[0];
+      self.postMessage({
+        type: "status",
+        requestId,
+        message: `Removing background (${eng.toUpperCase()}) on ${w.toLocaleString()} × ${h.toLocaleString()} image…`
+      });
+      const outMap = await activeSession.run({ [inputName]: inTensor });
+      return outMap[outputName];
+    };
+
+    try {
+      outTensor = await runInference(session, effectiveEngine);
+    } catch (err) {
+      if (effectiveEngine === "webgpu") {
+        const reason = err instanceof Error ? err.message : String(err);
+        self.postMessage({
+          type: "status",
+          requestId,
+          message: `WebGPU execution failed (${reason}); falling back to WASM…`
+        });
+        const fallback = await getSession(requestId, msg.ortPath, "wasm", CUTOUT_MODEL);
+        session = fallback.session;
+        effectiveEngine = fallback.effectiveEngine;
+        outTensor = await runInference(session, effectiveEngine);
+      } else {
+        throw err;
+      }
+    }
+
+    if (
+      !outTensor ||
+      outTensor.type !== "float32" ||
+      outTensor.dims.length !== 4 ||
+      outTensor.dims[1] !== 1
+    ) {
+      throw new Error(
+        `Unexpected cutout output shape: ${outTensor?.type ?? "none"} [${outTensor?.dims?.join(", ") ?? "none"}]`
+      );
+    }
+
+    const matteH = Number(outTensor.dims[2]);
+    const matteW = Number(outTensor.dims[3]);
+    const rawMatte = outTensor.data as Float32Array;
+    const fullAlpha = resizeAlphaFloat32ToUint8(rawMatte, matteW, matteH, w, h);
+
+    self.postMessage(
+      {
+        type: "cutoutResult",
+        requestId,
+        alpha: fullAlpha.buffer,
+        width: w,
+        height: h,
+        engine: effectiveEngine
+      },
+      { transfer: [fullAlpha.buffer] }
+    );
+  } finally {
+    inTensor.dispose();
+    outTensor?.dispose();
+  }
+}
+
 async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
   const msg = event.data;
   try {
@@ -549,6 +664,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleEnhance(msg);
     } else if (msg.type === "sharpen") {
       handleSharpen(msg);
+    } else if (msg.type === "cutout") {
+      await handleCutout(msg);
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
