@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
+import { DraftSwitchModal } from "./components/DraftSwitchModal";
 import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
 import { ExportModal } from "./components/ExportModal";
 import { HistogramView } from "./components/HistogramView";
@@ -88,6 +89,12 @@ import {
   type MaskHandoffSelection
 } from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
+import {
+  getWorkspaceReadyMessage,
+  getWorkspaceTabLabel,
+  inspectWorkspaceDraft,
+  type ActiveWorkspaceDraft
+} from "./utils/workspaceDrafts";
 import { computeAspectLockedDimensions, parseDimensionDraft } from "./utils/exportValidation";
 import {
   applyCanvasAdjustments,
@@ -634,6 +641,10 @@ export default function App() {
 
   const [showResult, setShowResult] = useState(false);
   const [comparisonSource, setComparisonSource] = useState<ComparisonSource>(null);
+  const [pendingSwitch, setPendingSwitch] = useState<{
+    targetTab: WorkspaceTab;
+    draft: ActiveWorkspaceDraft;
+  } | null>(null);
   const [compareLayout, setCompareLayout] = useState<CompareLayout>("slider");
   const [holdingOriginal, setHoldingOriginal] = useState(false);
   const [beforeUrl, setBeforeUrl] = useState("");
@@ -1631,10 +1642,10 @@ export default function App() {
   }, [disposeCutoutPreviewContext, disposePreviewContext, revokePreviewUrls]);
 
   useEffect(() => {
-    if (!showResult || showExport) {
+    if (!showResult || showExport || Boolean(pendingSwitch)) {
       setHoldingOriginal(false);
     }
-  }, [showResult, showExport]);
+  }, [showResult, showExport, pendingSwitch]);
 
   useEffect(() => {
     const resetSpacePan = () => {
@@ -1648,6 +1659,7 @@ export default function App() {
       setHoldingOriginal(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (pendingSwitch) return;
       const activeEl = document.activeElement;
       if (e.key === "Escape") {
         if (showExport) return;
@@ -1817,6 +1829,7 @@ export default function App() {
     textActive,
     showExport,
     pendingWorkspaceTab,
+    pendingSwitch,
     showShortcuts,
     cropMode,
     cropRect,
@@ -3603,7 +3616,67 @@ export default function App() {
   cancelCropRef.current = cancelCrop;
   nudgeCropRef.current = nudgeCrop;
 
-  function performWorkspaceSwitch(nextTab: WorkspaceTab) {
+  function getActiveWorkspaceDraft(): ActiveWorkspaceDraft | null {
+    const committed = docStatesRef.current[docStateIdxRef.current];
+    const base = imageCanvas.current;
+    const outpaintCanvasModified = Boolean(
+      workspace === "expand" &&
+        committed &&
+        base &&
+        (base.width !== committed.canvas.width || base.height !== committed.canvas.height)
+    );
+    return inspectWorkspaceDraft({
+      workspace,
+      hasImage: Boolean(fileName),
+      showResult: showResult || showResultRef.current,
+      comparisonSource,
+      expandLeft,
+      expandRight,
+      expandTop,
+      expandBottom,
+      outpaintCanvasModified,
+      cutoutActive,
+      hasCropSelection: cropRect !== null,
+      textActive
+    });
+  }
+
+  function requestWorkspaceSwitch(nextTab: WorkspaceTab) {
+    if (nextTab === workspace) return;
+    const activeDraft = getActiveWorkspaceDraft();
+    if (activeDraft) {
+      setPendingSwitch({ targetTab: nextTab, draft: activeDraft });
+      return;
+    }
+    switchWorkspace(nextTab);
+  }
+
+  function handleStayOnWorkspace() {
+    setPendingSwitch(null);
+  }
+
+  function handleDiscardAndSwitch() {
+    if (!pendingSwitch) return;
+    const { targetTab } = pendingSwitch;
+    setPendingSwitch(null);
+    switchWorkspace(targetTab);
+  }
+
+  function handleApplyAndSwitch() {
+    if (!pendingSwitch) return;
+    const { targetTab, draft } = pendingSwitch;
+    setPendingSwitch(null);
+    if (draft.kind === "comparison" || draft.kind === "cutout") {
+      useResultAsInput();
+    } else if (draft.kind === "crop") {
+      applyCrop();
+    } else if (draft.kind === "text") {
+      applyText();
+    }
+    switchWorkspace(targetTab, { skipDraftCleanup: true });
+  }
+
+  function performWorkspaceSwitch(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
     if (nextTab === workspace) return;
 
     setEyedropperTarget(null);
@@ -3613,27 +3686,39 @@ export default function App() {
     cancelPreviewFrame();
     clearEditPreviewCanvas();
 
-    if (workspace === "expand" && nextTab !== "expand") {
-      const committed = docStatesRef.current[docStateIdxRef.current];
-      const base = imageCanvas.current;
-      const hasOutpaintDraft =
-        expandLeft + expandRight + expandTop + expandBottom > 0 ||
-        Boolean(committed && base && (base.width !== committed.canvas.width || base.height !== committed.canvas.height));
-      if (hasOutpaintDraft) {
-        setExpandLeft(0);
-        setExpandRight(0);
-        setExpandTop(0);
-        setExpandBottom(0);
-        if (committed) {
-          loadWorkingCanvas(committed.canvas, committed.crop, undefined, {
-            preserveComparison: showResultRef.current
-          });
+    if (!options?.skipDraftCleanup) {
+      if (workspace === "expand" && nextTab !== "expand") {
+        const committed = docStatesRef.current[docStateIdxRef.current];
+        const base = imageCanvas.current;
+        const hasOutpaintDraft =
+          expandLeft + expandRight + expandTop + expandBottom > 0 ||
+          Boolean(committed && base && (base.width !== committed.canvas.width || base.height !== committed.canvas.height));
+        if (hasOutpaintDraft) {
+          setExpandLeft(0);
+          setExpandRight(0);
+          setExpandTop(0);
+          setExpandBottom(0);
+          if (committed) {
+            loadWorkingCanvas(committed.canvas, committed.crop);
+          }
         }
+      }
+
+      if (workspace === "cutout" && nextTab !== "cutout" && cutoutActive) {
+        clearCutoutState(true);
       }
     }
 
-    if (workspace === "cutout" && nextTab !== "cutout" && cutoutActive) {
-      clearCutoutState(true, showResultRef.current);
+    if (showResultRef.current || showResult) {
+      showResultRef.current = false;
+      setShowResult(false);
+      setComparisonSource(null);
+      setHoldingOriginal(false);
+      resultCanvasRef.current = null;
+      const base = imageCanvas.current;
+      if (base && base.width > 0 && base.height > 0) {
+        setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
+      }
     }
 
     setTextActive(false);
@@ -3650,10 +3735,16 @@ export default function App() {
 
     workspaceRef.current = nextTab;
     setWorkspace(nextTab);
+    if (status === "error") {
+      setStatus("idle");
+    }
+    setMessage(
+      getWorkspaceReadyMessage(nextTab, Boolean(fileName), Boolean(fileName) && !isDefaultAdj(adj))
+    );
     if (docRef.current) scheduleAutosave(400);
   }
 
-  function switchWorkspace(nextTab: WorkspaceTab) {
+  function switchWorkspace(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
     if (nextTab === workspace) return;
 
     if (workspace === "edit" && nextTab !== "edit" && fileName && !isDefaultAdj(adj)) {
@@ -3661,7 +3752,7 @@ export default function App() {
       return;
     }
 
-    performWorkspaceSwitch(nextTab);
+    performWorkspaceSwitch(nextTab, options);
   }
 
   function goToPaintMask() {
@@ -5136,7 +5227,8 @@ export default function App() {
       ? "Local save off"
       : "Autosave ready";
 
-  const hasEditPreview = workspace === "edit" && !showResult && Boolean(fileName) && !isDefaultAdj(adj);
+  const hasPendingEditAdjustments = Boolean(fileName) && !isDefaultAdj(adj);
+  const hasEditPreview = workspace === "edit" && !showResult && hasPendingEditAdjustments;
 
   const comparisonLabel =
     comparisonSource === "enhance"
@@ -5175,28 +5267,26 @@ export default function App() {
           <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
         </div>
         <nav className="nav-tabs" aria-label="Workspace modes">
-          {(["restore", "edit", "expand", "enhance", "cutout", "batch"] as WorkspaceTab[]).map(tab => (
-            <button
-              key={tab}
-              className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => {
-                switchWorkspace(tab);
-              }}
-              disabled={anyBusy}
-            >
-              {tab === "restore"
-                ? "Restore"
-                : tab === "edit"
-                ? "Edit"
-                : tab === "expand"
-                ? "Outpaint"
-                : tab === "enhance"
-                ? "Enhance"
-                : tab === "cutout"
-                ? "Cutout"
-                : "Batch"}
-            </button>
-          ))}
+          {(["restore", "edit", "expand", "enhance", "cutout", "batch"] as WorkspaceTab[]).map(tab => {
+            const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;
+            return (
+              <button
+                key={tab}
+                className={`nav-tab ${workspace === tab ? "active" : ""}`}
+                onClick={() => requestWorkspaceSwitch(tab)}
+                disabled={anyBusy}
+                title={showEditPendingDot ? "Edit (unapplied Color & Tone adjustments)" : undefined}
+              >
+                {getWorkspaceTabLabel(tab)}
+                {showEditPendingDot && (
+                  <>
+                    <span className="nav-tab-dot" aria-hidden="true" />
+                    <span className="sr-only"> (unapplied adjustments)</span>
+                  </>
+                )}
+              </button>
+            );
+          })}
         </nav>
         <div className="topbar-right">
           <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
@@ -7347,6 +7437,17 @@ export default function App() {
           sourceHasTransparency={exportSourceHasTransparency}
           onClose={() => setShowExport(false)}
           onSaveProjectArchive={exportCurrentProjectArchive}
+        />
+      )}
+
+      {pendingSwitch && (
+        <DraftSwitchModal
+          draft={pendingSwitch.draft}
+          currentTab={workspace}
+          targetTab={pendingSwitch.targetTab}
+          onStay={handleStayOnWorkspace}
+          onDiscardAndSwitch={handleDiscardAndSwitch}
+          onApplyAndSwitch={handleApplyAndSwitch}
         />
       )}
     </main>

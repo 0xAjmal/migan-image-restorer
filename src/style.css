@@ -59,6 +59,9 @@
   --status-error-border: #713c43;
   --status-error-text: #ff9ba2;
   --status-error-dot: #ff6874;
+  --danger-bg: #ff7b85;
+  --danger-bg-hover: #ff949c;
+  --text-on-danger: #14080a;
   --status-saving-border: #2e485c;
   --status-saving-text: #9ad0f5;
   --status-saving-dot: #73b9f5;
@@ -136,8 +139,9 @@ a:focus-visible,
 .brand strong { font: 800 13px Manrope; letter-spacing: 1.3px; }
 .brand span { font: 9px 'DM Mono'; color: var(--text-muted); letter-spacing: 1.4px; margin-top: 2px; }
 .nav-tabs { display: flex; gap: 6px; background: var(--surface-panel); border: 1px solid var(--border-decorative); border-radius: 10px; padding: 4px; }
-.nav-tab { background: transparent; color: var(--text-muted); padding: 7px 14px; border-radius: 7px; font-size: 12px; }
+.nav-tab { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 6px; background: transparent; color: var(--text-muted); padding: 7px 14px; border-radius: 7px; font-size: 12px; }
 .nav-tab.active { background: var(--accent-primary-soft); color: var(--accent-primary); }
+.nav-tab-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; background: var(--accent-primary); box-shadow: 0 0 8px var(--status-dot-glow); }
 .shortcuts-bar { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; margin-top: 12px; border: 1px solid var(--border-decorative); border-radius: 10px; background: var(--surface-panel); font-size: 11px; color: var(--text-secondary); }
 .shortcuts-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 18px; }
 .shortcuts-row + .shortcuts-row { padding-top: 8px; border-top: 1px solid var(--border-decorative-subtle); }
@@ -989,3 +993,14 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .adj-sliders-col .slider-field { gap: 3px; font-size: 11px; }
 .adj-sliders-col .slider-field b { color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .adj-sliders-col .slider-field b.changed { color: var(--accent-primary); }
+
+.draft-modal-card { width: min(460px, 100%); }
+.draft-modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+.draft-modal-desc { margin: 0; font-size: 13px; line-height: 1.5; color: var(--text-bright); }
+.draft-modal-meta { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text-secondary); }
+.draft-modal-meta strong { color: var(--text-primary); font-weight: 600; }
+.draft-modal-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.draft-modal-primary-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.danger-btn { background: var(--danger-bg); color: var(--text-on-danger); border: 1px solid transparent; border-radius: 8px; padding: 8px 14px; font-size: 12px; font-weight: 600; cursor: pointer; transition: background .15s; }
+.danger-btn:hover:not(:disabled) { background: var(--danger-bg-hover); }
+.danger-btn:disabled { opacity: .5; cursor: not-allowed; }
