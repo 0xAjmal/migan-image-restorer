@@ -51,7 +51,13 @@ import {
   type PreviewAdjustmentContext,
   type ResizeMode
 } from "./utils/imageOps";
-import { isEditableTarget, isInteractiveSpaceTarget } from "./utils/keyboardShortcuts";
+import {
+  formatEditHistoryTooltip,
+  isEditableTarget,
+  isInteractiveSpaceTarget,
+  resolveUndoRedoAction,
+  type UndoRedoDirection
+} from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 import {
   applyMaskPatchToCanvas,
@@ -322,6 +328,8 @@ export default function App() {
   const [canRedo, setCanRedo] = useState(false);
   const [canUndoEdit, setCanUndoEdit] = useState(false);
   const [canRedoEdit, setCanRedoEdit] = useState(false);
+  const [undoEditLabel, setUndoEditLabel] = useState<string | null>(null);
+  const [redoEditLabel, setRedoEditLabel] = useState<string | null>(null);
   const [hasCrop, setHasCrop] = useState(false);
   const [hasMask, setHasMask] = useState(false);
   const [cropMode, setCropMode] = useState(false);
@@ -427,8 +435,12 @@ export default function App() {
   const syncHistoryFlags = useCallback(() => {
     setCanUndo(commandIdxRef.current > 0);
     setCanRedo(commandIdxRef.current < commandsRef.current.length);
-    setCanUndoEdit(docStateIdxRef.current > 0);
-    setCanRedoEdit(docStateIdxRef.current >= 0 && docStateIdxRef.current < docStatesRef.current.length - 1);
+    const canUndoDoc = docStateIdxRef.current > 0;
+    const canRedoDoc = docStateIdxRef.current >= 0 && docStateIdxRef.current < docStatesRef.current.length - 1;
+    setCanUndoEdit(canUndoDoc);
+    setCanRedoEdit(canRedoDoc);
+    setUndoEditLabel(canUndoDoc ? (docStatesRef.current[docStateIdxRef.current]?.op?.label ?? null) : null);
+    setRedoEditLabel(canRedoDoc ? (docStatesRef.current[docStateIdxRef.current + 1]?.op?.label ?? null) : null);
   }, []);
 
   const revokePreviewUrls = useCallback(() => {
@@ -722,6 +734,7 @@ export default function App() {
     replayMask(commandIdxRef.current);
     syncHistoryFlags();
     scheduleAutosave(400);
+    setMessage("Undid mask step.");
   }, [busy, clearActiveSeed, replayMask, scheduleAutosave, syncHistoryFlags]);
 
   const redo = useCallback(() => {
@@ -731,6 +744,7 @@ export default function App() {
     replayMask(commandIdxRef.current);
     syncHistoryFlags();
     scheduleAutosave(400);
+    setMessage("Redid mask step.");
   }, [busy, clearActiveSeed, replayMask, scheduleAutosave, syncHistoryFlags]);
 
   const loadWorkingCanvas = useCallback(
@@ -1082,13 +1096,27 @@ export default function App() {
           setSpaceDown(true);
         }
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        if (e.shiftKey) redo(); else undo();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
-        e.preventDefault();
-        redo();
-      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "c") {
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (key === "z" || (key === "y" && !e.shiftKey))) {
+        const direction: UndoRedoDirection = key === "y" || e.shiftKey ? "redo" : "undo";
+        const action = resolveUndoRedoAction(direction, {
+          workspace,
+          busy: busy || batchRunning,
+          showExport,
+          showResult: showResult || showResultRef.current,
+          commandIdx: commandIdxRef.current,
+          commandCount: commandsRef.current.length,
+          docStateIdx: docStateIdxRef.current,
+          docStateCount: docStatesRef.current.length
+        });
+        if (action !== "none") {
+          e.preventDefault();
+          if (action === "undo-mask") undo();
+          else if (action === "redo-mask") redo();
+          else if (action === "undo-edit") undoEdit();
+          else if (action === "redo-edit") redoEdit();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === "c") {
         if (busy || !fileName || textActive || showExport || hasActiveTextSelection()) return;
         e.preventDefault();
         void copyActiveImageRef.current();
@@ -1109,7 +1137,7 @@ export default function App() {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", resetSpacePan);
     };
-  }, [undo, redo, busy, fileName, textActive, showExport]);
+  }, [undo, redo, undoEdit, redoEdit, workspace, busy, batchRunning, showResult, fileName, textActive, showExport]);
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
@@ -2899,7 +2927,7 @@ export default function App() {
         <div className="shortcuts-bar">
           <span><b>Ctrl+V</b> Paste image</span>
           <span><b>Ctrl+C</b> Copy image as PNG</span>
-          <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
+          <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo (mask or edit)</span>
           <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
           <span><b>Scroll</b> Zoom toward cursor</span>
           <span><b>Space + Drag</b> Pan canvas</span>
@@ -2954,8 +2982,22 @@ export default function App() {
             </div>
           )}
           <div className="tool-actions">
-            <button className="subtle small-btn" onClick={undoEdit} disabled={!canUndoEdit || anyBusy || workspace === "batch"}>↶ Undo edit</button>
-            <button className="subtle small-btn" onClick={redoEdit} disabled={!canRedoEdit || anyBusy || workspace === "batch"}>↷ Redo edit</button>
+            <button
+              className="subtle small-btn"
+              onClick={undoEdit}
+              disabled={!canUndoEdit || anyBusy || workspace === "batch"}
+              title={formatEditHistoryTooltip("undo", undoEditLabel)}
+            >
+              ↶ Undo edit
+            </button>
+            <button
+              className="subtle small-btn"
+              onClick={redoEdit}
+              disabled={!canRedoEdit || anyBusy || workspace === "batch"}
+              title={formatEditHistoryTooltip("redo", redoEditLabel)}
+            >
+              ↷ Redo edit
+            </button>
             <label className="engine-select" title="Caps per-ROI inference dimensions">ROI budget
               <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={anyBusy}>
                 <option value="2048">Max 2048px</option>

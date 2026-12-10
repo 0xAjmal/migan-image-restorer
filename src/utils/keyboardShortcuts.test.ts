@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { isEditableTarget, isInteractiveSpaceTarget } from "./keyboardShortcuts";
+import {
+  formatEditHistoryTooltip,
+  isEditableTarget,
+  isInteractiveSpaceTarget,
+  resolveUndoRedoAction,
+  type UndoRedoRoutingContext
+} from "./keyboardShortcuts";
 
 interface MockElOptions {
   tagName: string;
@@ -124,5 +130,85 @@ describe("isInteractiveSpaceTarget", () => {
     expect(isInteractiveSpaceTarget(createMockElement({ tagName: "DIV" }))).toBe(false);
     expect(isInteractiveSpaceTarget(createMockElement({ tagName: "CANVAS" }))).toBe(false);
     expect(isInteractiveSpaceTarget(createMockElement({ tagName: "DIV", attrs: { role: "region" } }))).toBe(false);
+  });
+});
+
+function createRoutingContext(overrides: Partial<UndoRedoRoutingContext> = {}): UndoRedoRoutingContext {
+  return {
+    workspace: "restore",
+    busy: false,
+    showExport: false,
+    showResult: false,
+    commandIdx: 0,
+    commandCount: 0,
+    docStateIdx: 0,
+    docStateCount: 1,
+    ...overrides
+  };
+}
+
+describe("resolveUndoRedoAction", () => {
+  it("routes undo and redo to mask history first in Restore when mask steps exist", () => {
+    expect(
+      resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", commandIdx: 2, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+    ).toBe("undo-mask");
+
+    expect(
+      resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", commandIdx: 1, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
+    ).toBe("redo-mask");
+  });
+
+  it("falls back to document edit undo/redo in Restore when mask stack is exhausted", () => {
+    expect(
+      resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", commandIdx: 0, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+    ).toBe("undo-edit");
+
+    expect(
+      resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", commandIdx: 2, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
+    ).toBe("redo-edit");
+  });
+
+  it("routes undo and redo directly to document edits in Edit, Outpaint, Enhance, and Cutout", () => {
+    for (const workspace of ["edit", "expand", "enhance", "cutout"] as const) {
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace, commandIdx: 2, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-edit");
+
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace, commandIdx: 0, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
+      ).toBe("redo-edit");
+    }
+  });
+
+  it("ignores undo and redo in batch workspace, when busy, or when export/result overlays are open", () => {
+    const activeStacks = { workspace: "restore" as const, commandIdx: 1, commandCount: 2, docStateIdx: 1, docStateCount: 2 };
+    expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeStacks, workspace: "batch" }))).toBe("none");
+    expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeStacks, workspace: "batch" }))).toBe("none");
+    expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeStacks, busy: true }))).toBe("none");
+    expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeStacks, busy: true }))).toBe("none");
+    expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeStacks, showExport: true }))).toBe("none");
+    expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeStacks, showExport: true }))).toBe("none");
+    expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeStacks, showResult: true }))).toBe("none");
+    expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeStacks, showResult: true }))).toBe("none");
+  });
+
+  it("returns none when neither mask nor document history has a step available", () => {
+    expect(resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", commandIdx: 0, commandCount: 0, docStateIdx: 0, docStateCount: 1 }))).toBe("none");
+    expect(resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", commandIdx: 0, commandCount: 0, docStateIdx: 0, docStateCount: 1 }))).toBe("none");
+    expect(resolveUndoRedoAction("undo", createRoutingContext({ workspace: "edit", docStateIdx: -1, docStateCount: 0 }))).toBe("none");
+    expect(resolveUndoRedoAction("redo", createRoutingContext({ workspace: "edit", docStateIdx: -1, docStateCount: 0 }))).toBe("none");
+  });
+});
+
+describe("formatEditHistoryTooltip", () => {
+  it("formats undo and redo tooltips with edit labels and keyboard shortcuts", () => {
+    expect(formatEditHistoryTooltip("undo", "Crop (800×600)")).toBe("Undo edit: Crop (800×600) (Ctrl+Z)");
+    expect(formatEditHistoryTooltip("redo", "Rotate 90°")).toBe("Redo edit: Rotate 90° (Ctrl+Y)");
+  });
+
+  it("falls back to generic tooltips when no edit label is available", () => {
+    expect(formatEditHistoryTooltip("undo", null)).toBe("Undo edit (Ctrl+Z)");
+    expect(formatEditHistoryTooltip("redo", undefined)).toBe("Redo edit (Ctrl+Y)");
+    expect(formatEditHistoryTooltip("undo", "   ")).toBe("Undo edit (Ctrl+Z)");
   });
 });
