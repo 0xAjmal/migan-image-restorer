@@ -154,7 +154,7 @@ describe("hasShortcutModifier", () => {
 });
 
 describe("resolveToolShortcut", () => {
-  it("maps unmodified W, B, E, M, L, C keys case-insensitively to selection tools", () => {
+  it("maps unmodified W, B, E, M, L, C, H keys case-insensitively to editor tools", () => {
     expect(resolveToolShortcut({ key: "w" })).toBe("wand");
     expect(resolveToolShortcut({ key: "W" })).toBe("wand");
     expect(resolveToolShortcut({ key: "b" })).toBe("brush");
@@ -167,13 +167,16 @@ describe("resolveToolShortcut", () => {
     expect(resolveToolShortcut({ key: "L" })).toBe("lasso");
     expect(resolveToolShortcut({ key: "c" })).toBe("colorRange");
     expect(resolveToolShortcut({ key: "C" })).toBe("colorRange");
+    expect(resolveToolShortcut({ key: "h" })).toBe("hand");
+    expect(resolveToolShortcut({ key: "H" })).toBe("hand");
     expect(TOOL_SHORTCUT_KEYS).toEqual({
       wand: "W",
       brush: "B",
       eraser: "E",
       box: "M",
       lasso: "L",
-      colorRange: "C"
+      colorRange: "C",
+      hand: "H"
     });
   });
 
@@ -182,6 +185,8 @@ describe("resolveToolShortcut", () => {
     expect(resolveToolShortcut({ key: "c", metaKey: true })).toBeNull();
     expect(resolveToolShortcut({ key: "b", altKey: true })).toBeNull();
     expect(resolveToolShortcut({ key: "w", ctrlKey: true, altKey: true })).toBeNull();
+    expect(resolveToolShortcut({ key: "h", ctrlKey: true })).toBeNull();
+    expect(resolveToolShortcut({ key: "h", metaKey: true })).toBeNull();
   });
 
   it("returns null for unmapped keys", () => {

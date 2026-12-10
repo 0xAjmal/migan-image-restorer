@@ -199,7 +199,7 @@ type EnhanceMode = "sharpen" | "sharpen_grain" | "denoise" | "face_restore" | "s
 type CutoutBrushMode = "keep" | "remove";
 type CutoutMaskTarget = "edit" | "restore" | "enhance";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
-type Tool = EditorTool | "hand";
+type Tool = EditorTool;
 type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "frame";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
@@ -1206,7 +1206,7 @@ export default function App() {
       setCropCursor("crosshair");
       setCropWInput("");
       setCropHInput("");
-      if (!options?.preserveViewport) {
+      if (!preserveViewport) {
         setZoom(1);
         setPan({ x: 0, y: 0 });
       }
@@ -1815,6 +1815,17 @@ export default function App() {
           cancelCropRef.current();
           return;
         }
+        if (eyedropperTarget) {
+          e.preventDefault();
+          setEyedropperTarget(null);
+          setMessage("Eyedropper cancelled.");
+          return;
+        }
+        if (presetEditorMode) {
+          e.preventDefault();
+          setPresetEditorMode(null);
+          return;
+        }
         return;
       }
       const inActiveCrop = workspace === "edit" && cropMode && !showResult && !busy && !showExport && !textActive;
@@ -1901,9 +1912,6 @@ export default function App() {
         void copyActiveImageRef.current();
       } else if (e.key === "?") {
         setShowShortcuts(s => !s);
-      } else if (e.key === "Escape") {
-        setEyedropperTarget(null);
-        setPresetEditorMode(null);
       } else if (!showExport && workspace !== "batch" && !textActive) {
         if (workspace === "restore" && Boolean(fileName) && !busy && !showResult) {
           const nextTool = resolveToolShortcut(e);
@@ -1941,7 +1949,7 @@ export default function App() {
             e.preventDefault();
             setZoom(1);
             setPan({ x: 0, y: 0 });
-          } else if (zoomAction === "actual" && !showResult) {
+          } else if (zoomAction === "actual") {
             e.preventDefault();
             zoomToActualPixels();
           }
@@ -1984,6 +1992,9 @@ export default function App() {
     workspace,
     cutoutActive,
     showResult,
+    eyedropperTarget,
+    presetEditorMode,
+    compareLayout,
     clearActiveSeed
   ]);
 
@@ -3302,6 +3313,7 @@ export default function App() {
         showResult,
         canPaint,
         canCrop,
+        isHandPan,
         isTextOverlayTarget
       })
     ) {
@@ -3472,6 +3484,7 @@ export default function App() {
       return;
     }
     if (eyedropperTarget && !spaceDown && e.button === 0) {
+      e.stopPropagation();
       const p = pointerPosition(e);
       handleEyedropperSample(p, eyedropperTarget);
       return;
@@ -5489,7 +5502,7 @@ export default function App() {
       {showShortcuts && (
         <div className="shortcuts-bar" role="region" aria-label="Keyboard shortcuts">
           <div className="shortcuts-row">
-            <span><b>W / B / E / M / L / C</b> Switch tools</span>
+            <span><b>W / B / E / M / L / C / H</b> Switch tools</span>
             <span><b>[ / ]</b> Brush size (Restore / Cutout)</span>
             <span><b>+ / -</b> Zoom</span>
             <span><b>1 / 0</b> Actual / Fit</span>
@@ -5896,7 +5909,7 @@ export default function App() {
 
               <div
                 ref={stageRef}
-                className={`canvas-stage${fileName ? " has-image" : ""}${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || (!showResult && !canPaint && !canCrop)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
+                className={`canvas-stage${fileName ? " has-image" : ""}${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || isHandPan || (!showResult && !canPaint && !canCrop)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
                 onMouseDown={e => { if (e.button === 1 && fileName) e.preventDefault(); }}
                 onPointerDown={startStagePointer}
                 onPointerMove={moveStagePointer}
@@ -5961,7 +5974,7 @@ export default function App() {
                     style={{
                       display: fileName && !showResult ? "block" : "none",
                       opacity: workspace === "cutout" ? 0 : showMask || Boolean(cropRect) ? 1 : 0,
-                      cursor: spaceDown || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
+                      cursor: spaceDown || isHandPan || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
                     }}
                     onPointerEnter={handleOverlayPointerEnter}
                     onPointerDown={startPointer}
@@ -6166,7 +6179,7 @@ export default function App() {
                                   : t === "hand"
                                     ? "Hand"
                                     : "Color Range";
-                      const keyHint = t === "hand" ? undefined : TOOL_SHORTCUT_KEYS[t];
+                      const keyHint = TOOL_SHORTCUT_KEYS[t];
                       return (
                         <button
                           key={t}

@@ -75,6 +75,16 @@ describe("shouldStartStagePan", () => {
     expect(shouldStartStagePan({ ...base, canPaint: false, canCrop: false, isTextOverlayTarget: true })).toBe(false);
   });
 
+  it("pans on primary click when isHandPan is active in Restore or Edit crop pan mode", () => {
+    expect(shouldStartStagePan({ ...base, canPaint: true, canCrop: false, isHandPan: true })).toBe(true);
+    expect(shouldStartStagePan({ ...base, canPaint: false, canCrop: true, isHandPan: true })).toBe(true);
+    expect(shouldStartStagePan({ ...base, canPaint: true, isHandPan: true, showResult: true })).toBe(false);
+    expect(shouldStartStagePan({ ...base, canPaint: true, isHandPan: true, isTextOverlayTarget: true })).toBe(false);
+    expect(shouldStartStagePan({ ...base, canPaint: true, isHandPan: true, button: 2 })).toBe(false);
+    expect(shouldStartStagePan({ ...base, hasImage: false, isHandPan: true })).toBe(false);
+    expect(shouldStartStagePan({ ...base, busy: true, isHandPan: true })).toBe(false);
+  });
+
   it("does not pan when no image is loaded or app is busy", () => {
     expect(shouldStartStagePan({ ...base, hasImage: false, spaceDown: true })).toBe(false);
     expect(shouldStartStagePan({ ...base, busy: true, button: 1 })).toBe(false);
