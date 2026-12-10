@@ -235,4 +235,310 @@ describe("BatchQueueRunner", () => {
     expect(updates.get("2")?.status).toBe("cancelled");
     expect(updates.has("3")).toBe(false);
   });
+
+  it("delegates sharpen and sharpen_grain modes to runSharpenWorker and releases all canvases", async () => {
+    for (const mode of ["sharpen", "sharpen_grain"] as const) {
+      const items = [makeQueueItem("1", "portrait.jpg", 640, 480)];
+      const recipe: BatchRecipe = {
+        ...DEFAULT_BATCH_RECIPE,
+        enhancement: {
+          enabled: true,
+          mode,
+          detailAmount: 60,
+          grainAmount: 22
+        }
+      };
+
+      const createdCanvases: FakeCanvas[] = [];
+      const workerCalls: Array<{
+        width: number;
+        height: number;
+        detailPct: number;
+        grainPct: number;
+        byteLength: number;
+        aborted: boolean;
+      }> = [];
+      const stageLabels: string[] = [];
+
+      const runner = new BatchQueueRunner({
+        decodeFile: async () => {
+          const c = makeFakeCanvas(640, 480, "decoded");
+          createdCanvases.push(c as unknown as FakeCanvas);
+          return c;
+        },
+        extractRgbaBuffer: canvas => new ArrayBuffer(canvas.width * canvas.height * 4),
+        runEnhanceWorker: async () => {
+          throw new Error("runEnhanceWorker should not be called for sharpen modes");
+        },
+        runSharpenWorker: async ({ width, height, detailPct, grainPct, imageRgba, signal }) => {
+          workerCalls.push({
+            width,
+            height,
+            detailPct,
+            grainPct,
+            byteLength: imageRgba.byteLength,
+            aborted: signal.aborted
+          });
+          return { rgba: new ArrayBuffer(width * height * 4), width, height };
+        },
+        createCanvasFromRgba: (_rgba, w, h) => {
+          const c = makeFakeCanvas(w, h, "sharpened");
+          createdCanvases.push(c as unknown as FakeCanvas);
+          return c;
+        },
+        encodeOutput: async canvas => ({
+          blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/webp" }),
+          width: canvas.width,
+          height: canvas.height
+        })
+      });
+
+      const updates = new Map<string, BatchItemUpdate>();
+      const summary = await runner.run(
+        items,
+        recipe,
+        (id, patch) => {
+          if (patch.stageLabel) stageLabels.push(patch.stageLabel);
+          updates.set(id, { ...(updates.get(id) ?? {}), ...patch });
+        },
+        new AbortController().signal
+      );
+
+      expect(summary).toEqual({ completed: 1, failed: 0, cancelled: false });
+      expect(stageLabels).toContain("Sharpening…");
+      expect(workerCalls).toEqual([
+        {
+          width: 640,
+          height: 480,
+          detailPct: 60,
+          grainPct: mode === "sharpen_grain" ? 22 : 0,
+          byteLength: 640 * 480 * 4,
+          aborted: false
+        }
+      ]);
+      expect(updates.get("1")?.status).toBe("done");
+      expect(updates.get("1")?.outputWidth).toBe(640);
+      expect(updates.get("1")?.outputHeight).toBe(480);
+
+      for (const c of createdCanvases) {
+        expect(c.width).toBe(0);
+        expect(c.height).toBe(0);
+      }
+    }
+  });
+
+  it("cancels cleanly mid-sharpen via AbortSignal, releases workingCanvas, and preserves completed outputs", async () => {
+    const items = [
+      makeQueueItem("1", "one.jpg", 320, 240),
+      makeQueueItem("2", "two.jpg", 320, 240),
+      makeQueueItem("3", "three.jpg", 320, 240)
+    ];
+
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: {
+        enabled: true,
+        mode: "sharpen_grain",
+        detailAmount: 50,
+        grainAmount: 18
+      }
+    };
+
+    const controller = new AbortController();
+    const createdCanvases: FakeCanvas[] = [];
+    let sharpenCalls = 0;
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async file => {
+        const c = makeFakeCanvas(320, 240, `decoded:${file.name}`);
+        createdCanvases.push(c as unknown as FakeCanvas);
+        return c;
+      },
+      extractRgbaBuffer: () => new ArrayBuffer(16),
+      runEnhanceWorker: async () => {
+        throw new Error("should not be called");
+      },
+      runSharpenWorker: async ({ width, height, signal }) => {
+        sharpenCalls += 1;
+        if (sharpenCalls === 2) {
+          controller.abort();
+          if (signal.aborted) throw new BatchCancelledError();
+        }
+        return { rgba: new ArrayBuffer(16), width, height };
+      },
+      createCanvasFromRgba: (_rgba, w, h) => {
+        const c = makeFakeCanvas(w, h, "sharpened");
+        createdCanvases.push(c as unknown as FakeCanvas);
+        return c;
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([7, 7])], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const updates = new Map<string, BatchItemUpdate>();
+    const summary = await runner.run(
+      items,
+      recipe,
+      (id, patch) => updates.set(id, { ...(updates.get(id) ?? {}), ...patch }),
+      controller.signal
+    );
+
+    expect(summary).toEqual({ completed: 1, failed: 0, cancelled: true });
+    expect(sharpenCalls).toBe(2);
+    expect(updates.get("1")?.status).toBe("done");
+    expect(updates.get("1")?.outputBlob).toBeInstanceOf(Blob);
+    expect(updates.get("2")?.status).toBe("cancelled");
+    expect(updates.has("3")).toBe(false);
+
+    for (const c of createdCanvases) {
+      expect(c.width).toBe(0);
+      expect(c.height).toBe(0);
+    }
+  });
+
+  it("isolates sharpen worker errors to the failing item and continues the queue", async () => {
+    const items = [
+      makeQueueItem("1", "a.jpg", 200, 200),
+      makeQueueItem("2", "b.jpg", 200, 200),
+      makeQueueItem("3", "c.jpg", 200, 200)
+    ];
+
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: {
+        enabled: true,
+        mode: "sharpen",
+        detailAmount: 45,
+        grainAmount: 14
+      }
+    };
+
+    const createdCanvases: FakeCanvas[] = [];
+    let sharpenCalls = 0;
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async file => {
+        const c = makeFakeCanvas(200, 200, `decoded:${file.name}`);
+        createdCanvases.push(c as unknown as FakeCanvas);
+        return c;
+      },
+      extractRgbaBuffer: () => new ArrayBuffer(16),
+      runEnhanceWorker: async () => {
+        throw new Error("should not be called");
+      },
+      runSharpenWorker: async ({ width, height }) => {
+        sharpenCalls += 1;
+        if (sharpenCalls === 2) {
+          throw new Error("Sharpen worker crashed");
+        }
+        return { rgba: new ArrayBuffer(16), width, height };
+      },
+      createCanvasFromRgba: (_rgba, w, h) => {
+        const c = makeFakeCanvas(w, h, "sharpened");
+        createdCanvases.push(c as unknown as FakeCanvas);
+        return c;
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1])], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const updates = new Map<string, BatchItemUpdate>();
+    const summary = await runner.run(
+      items,
+      recipe,
+      (id, patch) => updates.set(id, { ...(updates.get(id) ?? {}), ...patch }),
+      new AbortController().signal
+    );
+
+    expect(summary).toEqual({ completed: 2, failed: 1, cancelled: false });
+    expect(updates.get("1")?.status).toBe("done");
+    expect(updates.get("2")?.status).toBe("error");
+    expect(updates.get("2")?.error).toBe("Sharpen worker crashed");
+    expect(updates.get("3")?.status).toBe("done");
+
+    for (const c of createdCanvases) {
+      expect(c.width).toBe(0);
+      expect(c.height).toBe(0);
+    }
+  });
+
+  it("prefers explicit async applySharpen override over runSharpenWorker and avoids redundant buffer copies in defaultExtractRgbaBuffer", async () => {
+    const items = [makeQueueItem("1", "override.jpg", 100, 100)];
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: {
+        enabled: true,
+        mode: "sharpen_grain",
+        detailAmount: 35,
+        grainAmount: 10
+      }
+    };
+
+    const controller = new AbortController();
+    let receivedSignal: AbortSignal | undefined;
+    let workerCalled = false;
+
+    const overrideRunner = new BatchQueueRunner({
+      decodeFile: async () => makeFakeCanvas(100, 100, "decoded"),
+      runEnhanceWorker: async () => {
+        throw new Error("should not be called");
+      },
+      runSharpenWorker: async () => {
+        workerCalled = true;
+        return { rgba: new ArrayBuffer(16), width: 100, height: 100 };
+      },
+      applySharpen: async (canvas, _detail, _grain, signal) => {
+        receivedSignal = signal;
+        return makeFakeCanvas(canvas.width, canvas.height, "override");
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1])], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const overrideSummary = await overrideRunner.run(items, recipe, () => {}, controller.signal);
+    expect(overrideSummary).toEqual({ completed: 1, failed: 0, cancelled: false });
+    expect(workerCalled).toBe(false);
+    expect(receivedSignal).toBe(controller.signal);
+
+    // Verify defaultExtractRgbaBuffer returns imgData.data.buffer directly (zero copy)
+    const sourceData = new Uint8ClampedArray(4 * 4 * 4);
+    let transferredBuffer: ArrayBuffer | null = null;
+    const zeroCopyCanvas = {
+      width: 4,
+      height: 4,
+      getContext: () => ({
+        getImageData: () => ({ data: sourceData })
+      })
+    } as unknown as HTMLCanvasElement;
+
+    const zeroCopyRunner = new BatchQueueRunner({
+      decodeFile: async () => zeroCopyCanvas,
+      runEnhanceWorker: async () => {
+        throw new Error("should not be called");
+      },
+      runSharpenWorker: async ({ imageRgba, width, height }) => {
+        transferredBuffer = imageRgba;
+        return { rgba: new ArrayBuffer(width * height * 4), width, height };
+      },
+      createCanvasFromRgba: (_rgba, w, h) => makeFakeCanvas(w, h, "sharpened"),
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1])], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const zeroCopySummary = await zeroCopyRunner.run(items, recipe, () => {}, new AbortController().signal);
+    expect(zeroCopySummary).toEqual({ completed: 1, failed: 0, cancelled: false });
+    expect(transferredBuffer).toBe(sourceData.buffer);
+  });
 });

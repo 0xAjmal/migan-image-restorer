@@ -133,6 +133,14 @@ export interface BatchRunnerDeps {
     signal: AbortSignal;
     onProgress: (pct: number, label: string) => void;
   }) => Promise<BatchEnhanceWorkerResult>;
+  runSharpenWorker?: (params: {
+    width: number;
+    height: number;
+    detailPct: number;
+    grainPct: number;
+    imageRgba: ArrayBuffer;
+    signal: AbortSignal;
+  }) => Promise<BatchEnhanceWorkerResult>;
   encodeOutput?: (
     canvas: HTMLCanvasElement,
     recipe: BatchRecipe
@@ -141,8 +149,9 @@ export interface BatchRunnerDeps {
   applySharpen?: (
     canvas: HTMLCanvasElement,
     detailAmount: number,
-    grainAmount: number
-  ) => HTMLCanvasElement;
+    grainAmount: number,
+    signal?: AbortSignal
+  ) => HTMLCanvasElement | Promise<HTMLCanvasElement>;
   applyTransform?: (
     canvas: HTMLCanvasElement,
     transform: BatchRecipe["transform"],
@@ -276,7 +285,7 @@ function defaultApplySharpen(
   const out = document.createElement("canvas");
   out.width = w;
   out.height = h;
-  out.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(outData), w, h), 0, 0);
+  out.getContext("2d")!.putImageData(new ImageData(outData, w, h), 0, 0);
   return out;
 }
 
@@ -329,10 +338,13 @@ function defaultCreateCanvasFromRgba(rgba: ArrayBuffer, width: number, height: n
 }
 
 function defaultExtractRgbaBuffer(canvas: HTMLCanvasElement): ArrayBuffer {
-  return canvas
+  const data = canvas
     .getContext("2d", { willReadFrequently: true })!
-    .getImageData(0, 0, canvas.width, canvas.height)
-    .data.buffer.slice(0);
+    .getImageData(0, 0, canvas.width, canvas.height).data;
+  if (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) {
+    return data.buffer;
+  }
+  return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
 }
 
 /**
@@ -355,7 +367,6 @@ export class BatchQueueRunner {
   ): Promise<{ completed: number; failed: number; cancelled: boolean }> {
     const effectiveBg = resolveEffectiveBg(recipe.export.format, recipe.export.bgMode);
     const applyColorFn = this.deps.applyColor ?? ((c, adj) => applyCanvasAdjustments(c, adj));
-    const applySharpenFn = this.deps.applySharpen ?? defaultApplySharpen;
     const applyTransformFn = this.deps.applyTransform ?? defaultApplyTransform;
     const createCanvasFromRgbaFn = this.deps.createCanvasFromRgba ?? defaultCreateCanvasFromRgba;
     const extractRgbaBufferFn = this.deps.extractRgbaBuffer ?? defaultExtractRgbaBuffer;
@@ -449,7 +460,29 @@ export class BatchQueueRunner {
           if (mode === "sharpen" || mode === "sharpen_grain") {
             onItemUpdate(item.id, { progress: 45, stageLabel: "Sharpening…" });
             const grain = mode === "sharpen_grain" ? recipe.enhancement.grainAmount : 0;
-            const next = applySharpenFn(workingCanvas, recipe.enhancement.detailAmount, grain);
+            let next: HTMLCanvasElement;
+            if (this.deps.applySharpen) {
+              next = await this.deps.applySharpen(
+                workingCanvas,
+                recipe.enhancement.detailAmount,
+                grain,
+                signal
+              );
+            } else if (this.deps.runSharpenWorker) {
+              const rgbaBuf = extractRgbaBufferFn(workingCanvas);
+              const sharpened = await this.deps.runSharpenWorker({
+                width: workingCanvas.width,
+                height: workingCanvas.height,
+                detailPct: recipe.enhancement.detailAmount,
+                grainPct: grain,
+                imageRgba: rgbaBuf,
+                signal
+              });
+              if (signal.aborted) throw new BatchCancelledError();
+              next = createCanvasFromRgbaFn(sharpened.rgba, sharpened.width, sharpened.height);
+            } else {
+              next = defaultApplySharpen(workingCanvas, recipe.enhancement.detailAmount, grain);
+            }
             if (next !== workingCanvas) releaseCanvas(workingCanvas);
             workingCanvas = next;
           } else {
