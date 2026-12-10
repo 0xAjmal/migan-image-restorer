@@ -30,6 +30,7 @@ import {
   deleteCustomPreset,
   loadCustomPresets,
   renameCustomPreset,
+  sanitizeAdjustments,
   saveCustomPresets,
   type StorageLike
 } from "./colorPresets";
@@ -1108,6 +1109,34 @@ describe("Batch preset persistence and validation", () => {
     expect(presets[0].id).toBe("ok");
     expect(presets[0].recipe).toEqual(DEFAULT_BATCH_RECIPE);
   });
+
+  it("preserves fractional adjustment values while clamping and falling back in sanitizeBatchRecipe", () => {
+    const sanitized = sanitizeBatchRecipe({
+      color: {
+        enabled: true,
+        adjustments: {
+          shadows: 12.5,
+          highlights: -14.25,
+          whites: 100.4,
+          blacks: -100.6,
+          blur: 2.75,
+          pixelate: 3.5,
+          contrast: Number.NaN,
+          exposure: "bad"
+        }
+      }
+    });
+
+    expect(sanitized.color.enabled).toBe(true);
+    expect(sanitized.color.adjustments.shadows).toBe(12.5);
+    expect(sanitized.color.adjustments.highlights).toBe(-14.25);
+    expect(sanitized.color.adjustments.whites).toBe(100);
+    expect(sanitized.color.adjustments.blacks).toBe(-100);
+    expect(sanitized.color.adjustments.blur).toBe(2.75);
+    expect(sanitized.color.adjustments.pixelate).toBe(3.5);
+    expect(sanitized.color.adjustments.contrast).toBe(DEFAULT_ADJUSTMENTS.contrast);
+    expect(sanitized.color.adjustments.exposure).toBe(DEFAULT_ADJUSTMENTS.exposure);
+  });
 });
 
 describe("tonal recovery batch execution & colorPresets serialization", () => {
@@ -1221,5 +1250,30 @@ describe("tonal recovery batch execution & colorPresets serialization", () => {
     };
     expect(loadCustomPresets(throwingStorage)).toEqual([]);
     expect(saveCustomPresets([createCustomPreset("Test", DEFAULT_ADJUSTMENTS)], throwingStorage)).toBe(false);
+  });
+
+  it("re-exports sanitizeAdjustments from colorPresets with default integer rounding", () => {
+    const rounded = sanitizeAdjustments({
+      shadows: 12.6,
+      highlights: -14.4,
+      whites: 100.4,
+      blacks: -100.6,
+      blur: 2.4,
+      pixelate: 1.6
+    });
+    expect(rounded.shadows).toBe(13);
+    expect(rounded.highlights).toBe(-14);
+    expect(rounded.whites).toBe(100);
+    expect(rounded.blacks).toBe(-100);
+    expect(rounded.blur).toBe(2);
+    expect(rounded.pixelate).toBe(2);
+
+    const created = createCustomPreset("Rounded Preset", {
+      ...DEFAULT_ADJUSTMENTS,
+      shadows: 12.6,
+      blur: 2.4
+    });
+    expect(created.adjustments.shadows).toBe(13);
+    expect(created.adjustments.blur).toBe(2);
   });
 });

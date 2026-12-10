@@ -12,6 +12,7 @@ import {
   isDefaultAdjustments,
   MAX_PREVIEW_PROXY_EDGE,
   rgbToHex,
+  sanitizeAdjustments,
   scaleAdjustmentsForProxy,
   TEXT_LINE_HEIGHT_MULTIPLIER
 } from "./imageOps";
@@ -695,5 +696,161 @@ describe("tonal recovery, vibrance, histogram, and eyedropper helpers", () => {
     expect(isDefaultAdjustments(DEFAULT_ADJUSTMENTS)).toBe(true);
     expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, shadows: 5 })).toBe(false);
     expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, vibrance: -10 })).toBe(false);
+  });
+});
+
+describe("sanitizeAdjustments", () => {
+  it("returns a fresh copy of DEFAULT_ADJUSTMENTS for null, primitives, and arrays", () => {
+    const inputs: unknown[] = [null, undefined, 42, "invalid", true, [], [1, 2, 3]];
+    for (const input of inputs) {
+      const sanitized = sanitizeAdjustments(input);
+      expect(sanitized).toEqual(DEFAULT_ADJUSTMENTS);
+      expect(sanitized).not.toBe(DEFAULT_ADJUSTMENTS);
+      sanitized.shadows = 99;
+      expect(DEFAULT_ADJUSTMENTS.shadows).toBe(0);
+    }
+  });
+
+  it("clamps all 15 fields to their valid ranges and falls back on non-finite or invalid values", () => {
+    const clampedHigh = sanitizeAdjustments({
+      shadows: 150,
+      highlights: 200,
+      whites: 101,
+      blacks: 500,
+      vibrance: 120,
+      brightness: 999,
+      contrast: 105,
+      saturation: 300,
+      exposure: 180,
+      temperature: 250,
+      tint: 111,
+      grayscale: true,
+      vignette: 150,
+      blur: 50,
+      pixelate: 99
+    });
+    expect(clampedHigh).toEqual({
+      shadows: 100,
+      highlights: 100,
+      whites: 100,
+      blacks: 100,
+      vibrance: 100,
+      brightness: 100,
+      contrast: 100,
+      saturation: 100,
+      exposure: 100,
+      temperature: 100,
+      tint: 100,
+      grayscale: true,
+      vignette: 100,
+      blur: 20,
+      pixelate: 40
+    });
+
+    const clampedLow = sanitizeAdjustments({
+      shadows: -150,
+      highlights: -200,
+      whites: -101,
+      blacks: -500,
+      vibrance: -120,
+      brightness: -999,
+      contrast: -105,
+      saturation: -300,
+      exposure: -180,
+      temperature: -250,
+      tint: -111,
+      grayscale: false,
+      vignette: -10,
+      blur: -5,
+      pixelate: 0
+    });
+    expect(clampedLow).toEqual({
+      shadows: -100,
+      highlights: -100,
+      whites: -100,
+      blacks: -100,
+      vibrance: -100,
+      brightness: -100,
+      contrast: -100,
+      saturation: -100,
+      exposure: -100,
+      temperature: -100,
+      tint: -100,
+      grayscale: false,
+      vignette: 0,
+      blur: 0,
+      pixelate: 1
+    });
+
+    const fallbacks = sanitizeAdjustments({
+      shadows: Number.NaN,
+      highlights: Number.POSITIVE_INFINITY,
+      whites: Number.NEGATIVE_INFINITY,
+      blacks: "10",
+      vibrance: null,
+      brightness: undefined,
+      contrast: {},
+      saturation: [],
+      exposure: true,
+      temperature: Number.NaN,
+      tint: Number.POSITIVE_INFINITY,
+      grayscale: "yes",
+      vignette: "50",
+      blur: Number.NaN,
+      pixelate: Number.NEGATIVE_INFINITY
+    });
+    expect(fallbacks).toEqual(DEFAULT_ADJUSTMENTS);
+  });
+
+  it("rounds numeric values before clamping when round is omitted or true", () => {
+    const raw = {
+      shadows: 12.6,
+      highlights: -14.4,
+      whites: 100.4,
+      blacks: -100.6,
+      vignette: 33.5,
+      blur: 2.4,
+      pixelate: 1.6
+    };
+
+    const expected = {
+      ...DEFAULT_ADJUSTMENTS,
+      shadows: 13,
+      highlights: -14,
+      whites: 100,
+      blacks: -100,
+      vignette: 34,
+      blur: 2,
+      pixelate: 2
+    };
+
+    expect(sanitizeAdjustments(raw)).toEqual(expected);
+    expect(sanitizeAdjustments(raw, { round: true })).toEqual(expected);
+  });
+
+  it("preserves fractional values while clamping out-of-range inputs when round is false", () => {
+    const sanitized = sanitizeAdjustments(
+      {
+        shadows: 12.6,
+        highlights: -14.25,
+        whites: 100.4,
+        blacks: -100.6,
+        vignette: 33.5,
+        blur: 2.4,
+        pixelate: 1.6
+      },
+      { round: false }
+    );
+
+    expect(sanitized).toEqual({
+      ...DEFAULT_ADJUSTMENTS,
+      shadows: 12.6,
+      highlights: -14.25,
+      whites: 100,
+      blacks: -100,
+      vignette: 33.5,
+      blur: 2.4,
+      pixelate: 1.6
+    });
   });
 });

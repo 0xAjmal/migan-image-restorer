@@ -37,6 +37,46 @@ export const DEFAULT_ADJUSTMENTS: AdjustmentValues = {
   pixelate: 1
 };
 
+function clampAdjustment(
+  val: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  round: boolean
+): number {
+  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+  const normalized = round ? Math.round(val) : val;
+  return Math.max(min, Math.min(max, normalized));
+}
+
+export function sanitizeAdjustments(
+  raw: unknown,
+  options?: { round?: boolean }
+): AdjustmentValues {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ...DEFAULT_ADJUSTMENTS };
+  }
+  const round = options?.round ?? true;
+  const obj = raw as Record<string, unknown>;
+  return {
+    shadows: clampAdjustment(obj.shadows, DEFAULT_ADJUSTMENTS.shadows, -100, 100, round),
+    highlights: clampAdjustment(obj.highlights, DEFAULT_ADJUSTMENTS.highlights, -100, 100, round),
+    whites: clampAdjustment(obj.whites, DEFAULT_ADJUSTMENTS.whites, -100, 100, round),
+    blacks: clampAdjustment(obj.blacks, DEFAULT_ADJUSTMENTS.blacks, -100, 100, round),
+    vibrance: clampAdjustment(obj.vibrance, DEFAULT_ADJUSTMENTS.vibrance, -100, 100, round),
+    brightness: clampAdjustment(obj.brightness, DEFAULT_ADJUSTMENTS.brightness, -100, 100, round),
+    contrast: clampAdjustment(obj.contrast, DEFAULT_ADJUSTMENTS.contrast, -100, 100, round),
+    saturation: clampAdjustment(obj.saturation, DEFAULT_ADJUSTMENTS.saturation, -100, 100, round),
+    exposure: clampAdjustment(obj.exposure, DEFAULT_ADJUSTMENTS.exposure, -100, 100, round),
+    temperature: clampAdjustment(obj.temperature, DEFAULT_ADJUSTMENTS.temperature, -100, 100, round),
+    tint: clampAdjustment(obj.tint, DEFAULT_ADJUSTMENTS.tint, -100, 100, round),
+    grayscale: typeof obj.grayscale === "boolean" ? obj.grayscale : DEFAULT_ADJUSTMENTS.grayscale,
+    vignette: clampAdjustment(obj.vignette, DEFAULT_ADJUSTMENTS.vignette, 0, 100, round),
+    blur: clampAdjustment(obj.blur, DEFAULT_ADJUSTMENTS.blur, 0, 20, round),
+    pixelate: clampAdjustment(obj.pixelate, DEFAULT_ADJUSTMENTS.pixelate, 1, 40, round)
+  };
+}
+
 export function isDefaultAdjustments(a: AdjustmentValues): boolean {
   return (
     a.shadows === 0 &&

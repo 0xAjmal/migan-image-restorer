@@ -1,4 +1,6 @@
-import { DEFAULT_ADJUSTMENTS, type AdjustmentValues } from "./imageOps";
+import { DEFAULT_ADJUSTMENTS, sanitizeAdjustments, type AdjustmentValues } from "./imageOps";
+
+export { sanitizeAdjustments };
 
 export const COLOR_PRESETS_STORAGE_KEY = "kroma_color_presets_v1";
 
@@ -100,35 +102,6 @@ export const BUILT_IN_PRESETS: readonly ColorPreset[] = [
     }
   }
 ];
-
-function clampNum(val: unknown, fallback: number, min: number, max: number): number {
-  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
-  return Math.max(min, Math.min(max, Math.round(val)));
-}
-
-export function sanitizeAdjustments(raw: unknown): AdjustmentValues {
-  if (!raw || typeof raw !== "object") {
-    return { ...DEFAULT_ADJUSTMENTS };
-  }
-  const obj = raw as Record<string, unknown>;
-  return {
-    shadows: clampNum(obj.shadows, DEFAULT_ADJUSTMENTS.shadows, -100, 100),
-    highlights: clampNum(obj.highlights, DEFAULT_ADJUSTMENTS.highlights, -100, 100),
-    whites: clampNum(obj.whites, DEFAULT_ADJUSTMENTS.whites, -100, 100),
-    blacks: clampNum(obj.blacks, DEFAULT_ADJUSTMENTS.blacks, -100, 100),
-    vibrance: clampNum(obj.vibrance, DEFAULT_ADJUSTMENTS.vibrance, -100, 100),
-    brightness: clampNum(obj.brightness, DEFAULT_ADJUSTMENTS.brightness, -100, 100),
-    contrast: clampNum(obj.contrast, DEFAULT_ADJUSTMENTS.contrast, -100, 100),
-    saturation: clampNum(obj.saturation, DEFAULT_ADJUSTMENTS.saturation, -100, 100),
-    exposure: clampNum(obj.exposure, DEFAULT_ADJUSTMENTS.exposure, -100, 100),
-    temperature: clampNum(obj.temperature, DEFAULT_ADJUSTMENTS.temperature, -100, 100),
-    tint: clampNum(obj.tint, DEFAULT_ADJUSTMENTS.tint, -100, 100),
-    grayscale: typeof obj.grayscale === "boolean" ? obj.grayscale : DEFAULT_ADJUSTMENTS.grayscale,
-    vignette: clampNum(obj.vignette, DEFAULT_ADJUSTMENTS.vignette, 0, 100),
-    blur: clampNum(obj.blur, DEFAULT_ADJUSTMENTS.blur, 0, 20),
-    pixelate: clampNum(obj.pixelate, DEFAULT_ADJUSTMENTS.pixelate, 1, 40)
-  };
-}
 
 function resolveStorage(storage?: StorageLike | null): StorageLike | null {
   if (storage !== undefined) return storage;
