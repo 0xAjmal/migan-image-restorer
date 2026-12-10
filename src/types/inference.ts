@@ -27,6 +27,7 @@ export interface InferenceErrorState {
   engine: InferenceEngine;
   procRes?: "2048" | "1024" | "4096";
   rawMessage: string;
+  batchItemName?: string;
 }
 
 export class WorkerInferenceError extends Error {

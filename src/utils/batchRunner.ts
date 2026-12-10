@@ -1,3 +1,4 @@
+import { WorkerInferenceError, type WorkerErrorPayload } from "../types/inference";
 import { applySharpenAndGrain } from "./compositing";
 import { applyAlphaMatteToRgba, refineAlphaMatte } from "./cutout";
 import { encodeCanvasWithTargetSize, type ExportFormat } from "./exportImage";
@@ -157,6 +158,7 @@ export interface BatchItemUpdate {
   progress?: number;
   stageLabel?: string;
   error?: string;
+  inferenceError?: WorkerErrorPayload;
   outputBlob?: Blob;
   outputThumbnailUrl?: string;
   outputName?: string;
@@ -164,6 +166,17 @@ export interface BatchItemUpdate {
   outputHeight?: number;
   outputSize?: number;
   appliedRecipeHash?: string;
+}
+
+export interface BatchRunSummary {
+  completed: number;
+  failed: number;
+  cancelled: boolean;
+  lastInferenceError?: {
+    itemId: string;
+    itemName: string;
+    error: WorkerErrorPayload;
+  };
 }
 
 export interface BatchEnhanceWorkerResult {
@@ -241,13 +254,25 @@ export function isDefaultAdjustments(a: AdjustmentValues): boolean {
 export function computeRecipeHash(recipe: BatchRecipe): string {
   const canonical = JSON.stringify([
     [
+      recipe.cutout.enabled,
+      recipe.cutout.threshold,
+      recipe.cutout.feather
+    ],
+    [
       recipe.enhancement.enabled,
       recipe.enhancement.mode,
       recipe.enhancement.detailAmount,
-      recipe.enhancement.grainAmount
+      recipe.enhancement.grainAmount,
+      recipe.enhancement.blendAmount ?? 85,
+      recipe.enhancement.fidelityAmount ?? 70
     ],
     [
       recipe.color.enabled,
+      recipe.color.adjustments.shadows,
+      recipe.color.adjustments.highlights,
+      recipe.color.adjustments.whites,
+      recipe.color.adjustments.blacks,
+      recipe.color.adjustments.vibrance,
       recipe.color.adjustments.brightness,
       recipe.color.adjustments.contrast,
       recipe.color.adjustments.saturation,
@@ -270,11 +295,21 @@ export function computeRecipeHash(recipe: BatchRecipe): string {
       recipe.transform.flipV
     ],
     [
+      recipe.watermark.enabled,
+      recipe.watermark.text,
+      recipe.watermark.position,
+      recipe.watermark.fontSize,
+      recipe.watermark.opacity,
+      recipe.watermark.color,
+      recipe.watermark.strokeColor
+    ],
+    [
       recipe.export.format,
       recipe.export.quality,
       recipe.export.targetKb,
       recipe.export.suffix,
-      recipe.export.bgMode
+      recipe.export.bgMode,
+      normalizeHexColor(recipe.export.customBg, "#ffffff")
     ]
   ]);
 
@@ -292,6 +327,44 @@ export function computeRecipeHash(recipe: BatchRecipe): string {
 
 export function isBatchItemOutdated(item: BatchQueueItem, currentRecipeHash: string): boolean {
   return item.status === "done" && item.appliedRecipeHash !== currentRecipeHash;
+}
+
+export function computeBatchProgressPct(
+  finishedCount: number,
+  activeItemProgress: number,
+  totalCount: number
+): number {
+  if (totalCount <= 0) return 0;
+  const clampedFinished = Math.max(0, Math.min(totalCount, finishedCount));
+  const clampedActive = clampedFinished >= totalCount ? 0 : Math.max(0, Math.min(100, activeItemProgress));
+  return Math.max(0, Math.min(100, Math.round(((clampedFinished + clampedActive / 100) / totalCount) * 100)));
+}
+
+export function computeBatchEtaMs(
+  recentDurationsMs: number[],
+  finishedCount: number,
+  activeItemProgress: number,
+  totalCount: number
+): number | null {
+  if (recentDurationsMs.length === 0 || totalCount <= 0 || finishedCount >= totalCount) {
+    return null;
+  }
+  const validDurations = recentDurationsMs.filter(d => Number.isFinite(d) && d > 0);
+  if (validDurations.length === 0) return null;
+  const avgMs = validDurations.reduce((sum, d) => sum + d, 0) / validDurations.length;
+  const clampedActive = Math.max(0, Math.min(100, activeItemProgress));
+  const remainingWork = Math.max(0, totalCount - finishedCount - clampedActive / 100);
+  if (remainingWork <= 0) return 0;
+  return Math.round(remainingWork * avgMs);
+}
+
+export function formatBatchEta(etaMs: number | null): string | null {
+  if (etaMs === null || !Number.isFinite(etaMs) || etaMs < 0) return null;
+  const totalSec = Math.max(1, Math.ceil(etaMs / 1000));
+  if (totalSec < 60) return `~${totalSec}s left`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `~${mins}m ${secs}s left` : `~${mins}m left`;
 }
 
 export function releaseCanvas(canvas: HTMLCanvasElement | null | undefined): void {
@@ -546,7 +619,7 @@ export class BatchQueueRunner {
     onItemUpdate: (itemId: string, patch: BatchItemUpdate) => void,
     signal: AbortSignal,
     allQueueItems?: BatchQueueItem[]
-  ): Promise<{ completed: number; failed: number; cancelled: boolean }> {
+  ): Promise<BatchRunSummary> {
     const effectiveBg = resolveEffectiveBg(
       recipe.export.format,
       recipe.export.bgMode,
@@ -582,6 +655,7 @@ export class BatchQueueRunner {
     let completed = 0;
     let failed = 0;
     let cancelled = false;
+    let lastInferenceError: BatchRunSummary["lastInferenceError"];
 
     for (const item of items) {
       if (signal.aborted) {
@@ -824,11 +898,27 @@ export class BatchQueueRunner {
           break;
         }
         const detail = err instanceof Error ? err.message : String(err);
+        let inferenceError: WorkerErrorPayload | undefined;
+        if (err instanceof WorkerInferenceError) {
+          inferenceError = {
+            message: err.message,
+            code: err.code,
+            operation: err.operation,
+            modelKey: err.modelKey,
+            engine: err.engine
+          };
+          lastInferenceError = {
+            itemId: item.id,
+            itemName: item.name,
+            error: inferenceError
+          };
+        }
         onItemUpdate(item.id, {
           status: "error",
           progress: 0,
           stageLabel: "Failed",
-          error: detail
+          error: detail,
+          ...(inferenceError ? { inferenceError } : {})
         });
         failed += 1;
       } finally {
@@ -838,6 +928,11 @@ export class BatchQueueRunner {
       }
     }
 
-    return { completed, failed, cancelled };
+    return {
+      completed,
+      failed,
+      cancelled,
+      ...(lastInferenceError ? { lastInferenceError } : {})
+    };
   }
 }
