@@ -4644,6 +4644,7 @@ export default function App() {
       }
       const activeDocId = docIdRef.current;
       const mode = enhanceMode;
+      setInferenceError(null);
       setBusy(true);
       setStatus("loading");
       setProgress(null);
@@ -4666,7 +4667,7 @@ export default function App() {
             ? {
                 type: "enhance",
                 ortPath,
-                engine,
+                engine: activeEngine,
                 modelKey: "denoise",
                 width: w,
                 height: h,
@@ -4677,7 +4678,7 @@ export default function App() {
             : {
                 type: "faceRestore",
                 ortPath,
-                engine,
+                engine: activeEngine,
                 width: w,
                 height: h,
                 fidelityPct: faceRestoreFidelity,
@@ -4688,6 +4689,9 @@ export default function App() {
           transfer
         );
         if (docIdRef.current !== activeDocId) return;
+
+        setInferenceError(null);
+        setModelCacheRefreshToken(t => t + 1);
 
         if (mode === "face_restore" && res.facesDetected === 0) {
           setStatus("ready");
@@ -4704,10 +4708,24 @@ export default function App() {
           mode === "denoise"
             ? "AI Denoise (1x) complete. Compare or commit result."
             : `Restored ${res.facesDetected ?? 1} ${(res.facesDetected ?? 1) === 1 ? "face" : "faces"} (1x). Compare or commit result.`;
-        await showComparison(source, outCanvas, doneMsg);
+        await showComparison(source, outCanvas, doneMsg, "enhance");
       } catch (err) {
         if (docIdRef.current !== activeDocId) return;
+        if (isAbortError(err)) {
+          setStatus("ready");
+          setProgress(null);
+          setMessage("Cancelled.");
+          return;
+        }
         const detail = err instanceof Error ? err.message : String(err);
+        const workerErr = err instanceof WorkerInferenceError ? err : null;
+        setInferenceError({
+          code: workerErr?.code ?? "inference_error",
+          operation: "enhance",
+          modelKey: workerErr?.modelKey ?? (mode === "denoise" ? "denoise" : "faceRestore"),
+          engine: workerErr?.engine ?? activeEngine,
+          rawMessage: detail
+        });
         setStatus("error");
         setProgress(null);
         setMessage(`Enhancement failed: ${detail}`);

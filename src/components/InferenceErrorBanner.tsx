@@ -36,7 +36,7 @@ function getErrorCopy(error: InferenceErrorState): { title: string; detail: stri
   switch (error.code) {
     case "webgpu_oom":
       return {
-        title: "WebGPU inference failed — out of memory",
+        title: "WebGPU inference failed: out of memory",
         detail: `${modelLabel} ran out of GPU memory${roiSuffix}. Your image and mask are preserved.`
       };
     case "download_timeout":

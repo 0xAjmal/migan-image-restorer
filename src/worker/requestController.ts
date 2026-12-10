@@ -1,4 +1,52 @@
+import {
+  WorkerInferenceError,
+  type InferenceEngine,
+  type InferenceErrorCode,
+  type InferenceOperation
+} from "../types/inference";
+import { MODEL_CATALOG, type ModelKey } from "../utils/modelCache";
+
 export const DEFAULT_CANCEL_GRACE_MS = 1500;
+
+const VALID_ERROR_CODES = new Set<InferenceErrorCode>([
+  "download_timeout",
+  "network_error",
+  "integrity_mismatch",
+  "webgpu_oom",
+  "memory_guard",
+  "inference_error"
+]);
+
+const VALID_OPERATIONS = new Set<InferenceOperation>(["restore", "enhance", "cutout"]);
+
+function parseErrorCode(rawCode: string): InferenceErrorCode {
+  if (rawCode === "timeout") return "download_timeout";
+  if (VALID_ERROR_CODES.has(rawCode as InferenceErrorCode)) {
+    return rawCode as InferenceErrorCode;
+  }
+  return "inference_error";
+}
+
+function parseOperation(value: unknown): InferenceOperation | undefined {
+  if (typeof value === "string" && VALID_OPERATIONS.has(value as InferenceOperation)) {
+    return value as InferenceOperation;
+  }
+  return undefined;
+}
+
+function parseModelKey(value: unknown): ModelKey | undefined {
+  if (typeof value === "string" && Object.prototype.hasOwnProperty.call(MODEL_CATALOG, value)) {
+    return value as ModelKey;
+  }
+  return undefined;
+}
+
+function parseEngine(value: unknown): InferenceEngine | undefined {
+  if (value === "webgpu" || value === "wasm") {
+    return value;
+  }
+  return undefined;
+}
 
 export class RequestCancelledError extends Error {
   constructor(message = "Request cancelled.") {
@@ -162,14 +210,22 @@ export class WorkerRequestController {
 
     if (type === "error") {
       const detail = typeof msg.message === "string" ? msg.message : "Worker execution failed.";
-      const code = typeof msg.code === "string" ? msg.code : "";
+      const rawCode = typeof msg.code === "string" ? msg.code : "";
       this.activeRequest = null;
       active.cleanupExternalSignal();
-      if (code === "timeout") {
-        // A timed-out ONNX session.create or session.run may still be wedged in the worker.
+      if (rawCode === "download_timeout" || rawCode === "timeout") {
+        // A timed-out download or ONNX session.create/run may still be wedged in the worker.
         this.terminateWorker();
       }
-      active.reject(new Error(detail));
+      active.reject(
+        new WorkerInferenceError({
+          message: detail,
+          code: parseErrorCode(rawCode),
+          operation: parseOperation(msg.operation),
+          modelKey: parseModelKey(msg.modelKey),
+          engine: parseEngine(msg.engine)
+        })
+      );
       return;
     }
 
