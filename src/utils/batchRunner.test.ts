@@ -235,4 +235,68 @@ describe("BatchQueueRunner", () => {
     expect(updates.get("2")?.status).toBe("cancelled");
     expect(updates.has("3")).toBe(false);
   });
+
+  it("runs 1x AI denoise and AI face restore in batch preserving dimensions and handling zero-face items cleanly", async () => {
+    const items = [
+      makeQueueItem("p1", "portrait-1.jpg", 640, 480),
+      makeQueueItem("p2", "landscape-2.jpg", 800, 600)
+    ];
+
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: {
+        enabled: true,
+        mode: "face_restore",
+        detailAmount: 45,
+        grainAmount: 14,
+        blendAmount: 85,
+        fidelityAmount: 70
+      }
+    };
+
+    const calls: Array<{ modelKey: string; blendPct?: number; fidelityPct?: number }> = [];
+    const runner = new BatchQueueRunner({
+      decodeFile: async file => {
+        const it = items.find(i => i.file === file)!;
+        return makeFakeCanvas(it.width, it.height);
+      },
+      extractRgbaBuffer: canvas => new ArrayBuffer(canvas.width * canvas.height * 4),
+      runEnhanceWorker: async ({ modelKey, width, height, blendPct, fidelityPct, onProgress }) => {
+        calls.push({ modelKey, blendPct, fidelityPct });
+        onProgress(100, "Restoring faces · 100%");
+        return {
+          rgba: new ArrayBuffer(16),
+          width,
+          height,
+          facesDetected: width === 640 ? 2 : 0
+        };
+      },
+      createCanvasFromRgba: (_rgba, w, h) => makeFakeCanvas(w, h, "restored"),
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const updates = new Map<string, BatchItemUpdate>();
+    const summary = await runner.run(
+      items,
+      recipe,
+      (id, patch) => updates.set(id, { ...(updates.get(id) ?? {}), ...patch }),
+      new AbortController().signal
+    );
+
+    expect(summary).toEqual({ completed: 2, failed: 0, cancelled: false });
+    expect(calls).toEqual([
+      { modelKey: "face_restore", blendPct: 85, fidelityPct: 70 },
+      { modelKey: "face_restore", blendPct: 85, fidelityPct: 70 }
+    ]);
+    expect(updates.get("p1")?.status).toBe("done");
+    expect(updates.get("p1")?.stageLabel).toBe("Done");
+    expect(updates.get("p1")?.outputWidth).toBe(640);
+    expect(updates.get("p2")?.status).toBe("done");
+    expect(updates.get("p2")?.stageLabel).toBe("Done · No faces found");
+    expect(updates.get("p2")?.outputWidth).toBe(800);
+  });
 });

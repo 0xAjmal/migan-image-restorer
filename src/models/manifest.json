@@ -18,5 +18,20 @@
     "localFile": "ormbg_quantized.onnx",
     "url": "https://huggingface.co/onnx-community/ormbg-ONNX/resolve/034e2d884afbab897e10e78fc5bb566b29533fd6/onnx/model_quantized.onnx",
     "sha256": "ffbcae62a7b675d616e64cb392ee028786c4cf74f83596590fba13733ef00171"
+  },
+  "denoise": {
+    "localFile": "1xDeNoise_realplksr_otf_fp32.onnx",
+    "url": "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/1xDeNoise_realplksr_otf_fp32.onnx",
+    "sha256": "fa7a85412634b30e078299aafc9a9d4074358f1a5abcd8f17a8355715a258c51"
+  },
+  "faceDetect": {
+    "localFile": "face_detection_yunet_2023mar.onnx",
+    "url": "https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx",
+    "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+  },
+  "faceRestore": {
+    "localFile": "CodeFormerFP16.onnx",
+    "url": "https://huggingface.co/Oil3/faster_codeformer_onnx/resolve/bdc482f87050fd09e5ce80f3c12dab6d4057b846/CodeFormerFP16.onnx",
+    "sha256": "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f"
   }
 }

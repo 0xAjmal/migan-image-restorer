@@ -72,7 +72,7 @@ import {
 } from "./utils/sessionStorage";
 import { createZipBlob } from "./utils/zipPackager";
 type Engine = "webgpu" | "wasm";
-type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
+type EnhanceMode = "sharpen" | "sharpen_grain" | "denoise" | "face_restore" | "span2x" | "span4x";
 type CutoutBackdrop = "transparent" | "white" | "black" | "custom";
 type CutoutBrushMode = "keep" | "remove";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
@@ -381,6 +381,9 @@ export default function App() {
   const [enhanceMaskOnly, setEnhanceMaskOnly] = useState(false);
   const [detailAmount, setDetailAmount] = useState(45);
   const [grainAmount, setGrainAmount] = useState(14);
+  const [denoiseBlend, setDenoiseBlend] = useState(85);
+  const [faceRestoreFidelity, setFaceRestoreFidelity] = useState(70);
+  const [faceRestoreBlend, setFaceRestoreBlend] = useState(85);
 
   // Cutout workspace states
   const [cutoutBackdrop, setCutoutBackdrop] = useState<CutoutBackdrop>("transparent");
@@ -2142,7 +2145,7 @@ export default function App() {
       onProgress?: (pct: number, label: string) => void;
       onStatus?: (msg: string) => void;
     }
-  ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> {
+  ): Promise<{ rgba: ArrayBuffer; width: number; height: number; facesDetected?: number }> {
     return new Promise((resolve, reject) => {
       if (options?.signal?.aborted) {
         reject(new BatchCancelledError());
@@ -2194,8 +2197,13 @@ export default function App() {
         } else if (msg.type === "tileProgress") {
           const pct = Math.min(100, Math.round((msg.current / msg.total) * 100));
           if (options?.onProgress) {
-            const scaleLabel = payload.modelKey === "span4x" ? "4×" : "2×";
-            options.onProgress(pct, `Upscaling ${scaleLabel} · ${pct}%`);
+            const actionLabel =
+              payload.type === "faceRestore"
+                ? `Restoring faces · ${pct}%`
+                : payload.modelKey === "denoise"
+                ? `Denoising 1× · ${pct}%`
+                : `Upscaling ${payload.modelKey === "span4x" ? "4×" : "2×"} · ${pct}%`;
+            options.onProgress(pct, actionLabel);
           } else {
             setProgress(pct);
           }
@@ -2212,7 +2220,12 @@ export default function App() {
         } else if (msg.type === "result") {
           settled = true;
           cleanupAbort();
-          resolve({ rgba: msg.rgba, width: msg.width, height: msg.height });
+          resolve({
+            rgba: msg.rgba,
+            width: msg.width,
+            height: msg.height,
+            facesDetected: typeof msg.facesDetected === "number" ? msg.facesDetected : undefined
+          });
         } else if (msg.type === "error") {
           settled = true;
           cleanupAbort();
@@ -2360,9 +2373,29 @@ export default function App() {
     const ortPath = new URL("ort/", window.location.href).href;
     const runner = new BatchQueueRunner({
       decodeFile: decodeFileToCanvas,
-      runEnhanceWorker: ({ modelKey, width, height, imageRgba, signal, onProgress }) =>
+      runEnhanceWorker: ({ modelKey, width, height, imageRgba, blendPct, fidelityPct, signal, onProgress }) =>
         runWorkerTask(
-          { type: "enhance", ortPath, engine, modelKey, width, height, imageRgba },
+          modelKey === "face_restore"
+            ? {
+                type: "faceRestore",
+                ortPath,
+                engine,
+                width,
+                height,
+                fidelityPct: fidelityPct ?? 70,
+                blendPct: blendPct ?? 85,
+                imageRgba
+              }
+            : {
+                type: "enhance",
+                ortPath,
+                engine,
+                modelKey,
+                width,
+                height,
+                blendPct: modelKey === "denoise" ? blendPct ?? 85 : 100,
+                imageRgba
+              },
           [imageRgba],
           {
             signal,
@@ -2637,6 +2670,87 @@ export default function App() {
           outCanvas,
           `${mode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`
         );
+      } catch (err) {
+        if (docIdRef.current !== activeDocId) return;
+        const detail = err instanceof Error ? err.message : String(err);
+        setStatus("error");
+        setProgress(null);
+        setMessage(`Enhancement failed: ${detail}`);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    if (enhanceMode === "denoise" || enhanceMode === "face_restore") {
+      if (enhanceMaskOnly && !maskBoundsRef.current) {
+        setStatus("error");
+        setMessage("Paint a mask in Restore before applying mask-only enhancement.");
+        return;
+      }
+      const activeDocId = docIdRef.current;
+      const mode = enhanceMode;
+      setBusy(true);
+      setStatus("loading");
+      setProgress(null);
+      setMessage(mode === "denoise" ? "Starting 1× AI denoiser…" : "Starting AI face restoration…");
+
+      const w = source.width;
+      const h = source.height;
+      const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
+      const transfer: Transferable[] = [imgBuf];
+      let maskBuf: ArrayBuffer | undefined;
+      if (enhanceMaskOnly && maskCanvas.current && maskCanvas.current.width === w && maskCanvas.current.height === h) {
+        maskBuf = maskCanvas.current.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
+        transfer.push(maskBuf);
+      }
+      const ortPath = new URL("ort/", window.location.href).href;
+
+      try {
+        const res = await runWorkerTask(
+          mode === "denoise"
+            ? {
+                type: "enhance",
+                ortPath,
+                engine,
+                modelKey: "denoise",
+                width: w,
+                height: h,
+                blendPct: denoiseBlend,
+                imageRgba: imgBuf,
+                maskRgba: maskBuf
+              }
+            : {
+                type: "faceRestore",
+                ortPath,
+                engine,
+                width: w,
+                height: h,
+                fidelityPct: faceRestoreFidelity,
+                blendPct: faceRestoreBlend,
+                imageRgba: imgBuf,
+                maskRgba: maskBuf
+              },
+          transfer
+        );
+        if (docIdRef.current !== activeDocId) return;
+
+        if (mode === "face_restore" && res.facesDetected === 0) {
+          setStatus("ready");
+          setProgress(null);
+          setMessage("No faces detected in this image. Image was left unchanged.");
+          return;
+        }
+
+        const outCanvas = document.createElement("canvas");
+        outCanvas.width = res.width;
+        outCanvas.height = res.height;
+        outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+        const doneMsg =
+          mode === "denoise"
+            ? "AI Denoise (1x) complete. Compare or commit result."
+            : `Restored ${res.facesDetected ?? 1} ${(res.facesDetected ?? 1) === 1 ? "face" : "faces"} (1x). Compare or commit result.`;
+        await showComparison(source, outCanvas, doneMsg);
       } catch (err) {
         if (docIdRef.current !== activeDocId) return;
         const detail = err instanceof Error ? err.message : String(err);
@@ -3559,17 +3673,38 @@ export default function App() {
               <>
                 <div className="insp-section">
                   <div className="insp-title">Enhancement Mode</div>
-                  <select className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
+                  <select className="full-select" aria-label="Enhancement Mode" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
                     <option value="sharpen">Sharpen (CPU, No Grain)</option>
                     <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
+                    <option value="denoise">AI Denoise (1x)</option>
+                    <option value="face_restore">AI Face Restore (1x)</option>
                     <option value="span2x">2× AI Upscale (SPAN)</option>
                     <option value="span4x">4× AI Upscale (ClearReality)</option>
                   </select>
-                  {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") && (
+                  {enhanceMode === "denoise" && (
+                    <small className="hint-text">Removes sensor noise and JPEG artifacts locally at native resolution</small>
+                  )}
+                  {enhanceMode === "face_restore" && (
+                    <small className="hint-text">Detects and restores faces locally at native resolution</small>
+                  )}
+                  {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain" || enhanceMode === "denoise" || enhanceMode === "face_restore") && (
                     <div className="insp-sub">
-                      <label className="slider-field"><span>Strength <b>{detailAmount}%</b></span><input type="range" min={0} max={100} value={detailAmount} onChange={e => setDetailAmount(Number(e.target.value))} /></label>
-                      {enhanceMode === "sharpen_grain" && (
-                        <label className="slider-field"><span>Grain <b>{grainAmount}%</b></span><input type="range" min={0} max={100} value={grainAmount} onChange={e => setGrainAmount(Number(e.target.value))} /></label>
+                      {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") && (
+                        <>
+                          <label className="slider-field"><span>Strength <b>{detailAmount}%</b></span><input type="range" min={0} max={100} value={detailAmount} onChange={e => setDetailAmount(Number(e.target.value))} /></label>
+                          {enhanceMode === "sharpen_grain" && (
+                            <label className="slider-field"><span>Grain <b>{grainAmount}%</b></span><input type="range" min={0} max={100} value={grainAmount} onChange={e => setGrainAmount(Number(e.target.value))} /></label>
+                          )}
+                        </>
+                      )}
+                      {enhanceMode === "denoise" && (
+                        <label className="slider-field"><span>Blend <b>{denoiseBlend}%</b></span><input type="range" min={0} max={100} value={denoiseBlend} onChange={e => setDenoiseBlend(Number(e.target.value))} /></label>
+                      )}
+                      {enhanceMode === "face_restore" && (
+                        <>
+                          <label className="slider-field"><span>Fidelity <b>{faceRestoreFidelity}%</b></span><input type="range" min={0} max={100} value={faceRestoreFidelity} onChange={e => setFaceRestoreFidelity(Number(e.target.value))} /></label>
+                          <label className="slider-field"><span>Blend <b>{faceRestoreBlend}%</b></span><input type="range" min={0} max={100} value={faceRestoreBlend} onChange={e => setFaceRestoreBlend(Number(e.target.value))} /></label>
+                        </>
                       )}
                       <div className="row-inputs">
                         <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>

@@ -7,6 +7,18 @@ import {
   resizeRgbaToRgbNchwFloat32,
   sampleUpscaledAlpha
 } from "../utils/cutout";
+import {
+  blendRestoredFaceOntoImage,
+  blendRestoredRgba,
+  decodeYuNetDetections,
+  estimateSimilarityTransform,
+  extractAlignedFaceTensor,
+  FACE_RESTORE_INPUT_SIZE,
+  FFHQ_TEMPLATE_512,
+  prepareYuNetInput,
+  YUNET_INPUT_SIZE,
+  type YuNetRawOutputs
+} from "../utils/faceRestore";
 import { verifyIntegrity } from "../utils/sha256";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache";
 
@@ -29,13 +41,22 @@ export const MIGAN_MODEL: ModelAsset = {
 };
 
 interface EnhanceModelSpec extends ModelAsset {
-  scale: 2 | 4;
+  scale: 1 | 2 | 4;
   tile: number;
   overlap: number;
   padMultiple: number;
 }
 
-export const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
+export const ENHANCE_MODELS: Record<"denoise" | "span2x" | "span4x", EnhanceModelSpec> = {
+  denoise: {
+    ...modelManifest.denoise,
+    maxBytes: 29_874_321,
+    scale: 1,
+    tile: 384,
+    overlap: 16,
+    padMultiple: 8,
+    label: "1× AI Denoise RealPLKSR (~28.5 MB)"
+  },
   span2x: {
     ...modelManifest.span2x,
     maxBytes: 1_659_067,
@@ -54,6 +75,18 @@ export const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
     padMultiple: 8,
     label: "4x ClearReality SPAN (~1.6 MB)"
   }
+};
+
+export const FACE_DETECT_MODEL: ModelAsset = {
+  ...modelManifest.faceDetect,
+  maxBytes: 232_589,
+  label: "YuNet Face Detector (~0.2 MB)"
+};
+
+export const FACE_RESTORE_MODEL: ModelAsset = {
+  ...modelManifest.faceRestore,
+  maxBytes: 188_577_164,
+  label: "CodeFormer Face Restorer (~180 MB)"
 };
 
 const CUTOUT_INPUT_SIZE = 1024;
@@ -87,6 +120,21 @@ interface EnhanceRequest {
   width: number;
   height: number;
   imageRgba: ArrayBuffer;
+  blendPct?: number;
+  maskRgba?: ArrayBuffer;
+}
+
+interface FaceRestoreRequest {
+  type: "faceRestore";
+  requestId: number;
+  ortPath: string;
+  engine: Engine;
+  width: number;
+  height: number;
+  fidelityPct: number;
+  blendPct: number;
+  imageRgba: ArrayBuffer;
+  maskRgba?: ArrayBuffer;
 }
 
 interface SharpenRequest {
@@ -110,7 +158,7 @@ interface CutoutRequest {
   imageRgba: ArrayBuffer;
 }
 
-type WorkerRequest = InpaintRequest | EnhanceRequest | SharpenRequest | CutoutRequest;
+type WorkerRequest = InpaintRequest | EnhanceRequest | FaceRestoreRequest | SharpenRequest | CutoutRequest;
 
 let configured = false;
 const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_CACHE_CAPACITY);
@@ -433,16 +481,16 @@ async function handleEnhance(msg: EnhanceRequest) {
     );
   }
 
-  const { session, effectiveEngine } = await getSession(requestId, msg.ortPath, msg.engine, spec);
+  let { session, effectiveEngine } = await getSession(requestId, msg.ortPath, msg.engine, spec);
   if (session.inputNames.length < 1 || session.outputNames.length < 1) {
     throw new Error(`Invalid ONNX model I/O contract for ${spec.label}`);
   }
-  const inputName = session.inputNames[0];
-  const outputName = session.outputNames[0];
+  let inputName = session.inputNames[0];
+  let outputName = session.outputNames[0];
 
   const srcRgba = new Uint8ClampedArray(msg.imageRgba);
   const preserveAlpha = hasTransparency(srcRgba);
-  let outRgba: Uint8ClampedArray | null = null;
+  let outRgba: Uint8ClampedArray<ArrayBuffer> | null = null;
 
   const cols = Math.max(1, Math.ceil(w / tile));
   const rows = Math.max(1, Math.ceil(h / tile));
@@ -481,19 +529,40 @@ async function handleEnhance(msg: EnhanceRequest) {
         }
       }
 
+      const modePrefix = spec.scale === 1 ? "Denoising (1× AI" : `Enhancing (${spec.scale}× SPAN`;
       self.postMessage({
         type: "tileProgress",
         requestId,
         current: tileIdx,
         total: totalTiles,
-        message: `Enhancing (${spec.scale}× SPAN · ${effectiveEngine.toUpperCase()}) tile ${tileIdx} / ${totalTiles}…`
+        message: `${modePrefix} · ${effectiveEngine.toUpperCase()}) tile ${tileIdx} / ${totalTiles}…`
       });
 
       const inTensor = new ort.Tensor("float32", tileRgb, [1, 3, th, tw]);
       let outTensor: ort.Tensor | undefined;
 
       try {
-        const outMap = await session.run({ [inputName]: inTensor });
+        let outMap: Record<string, ort.Tensor>;
+        try {
+          outMap = await session.run({ [inputName]: inTensor });
+        } catch (err) {
+          if (effectiveEngine === "webgpu") {
+            const reason = err instanceof Error ? err.message : String(err);
+            self.postMessage({
+              type: "status",
+              requestId,
+              message: `WebGPU execution failed (${reason}); falling back to WASM…`
+            });
+            const fallback = await getSession(requestId, msg.ortPath, "wasm", spec);
+            session = fallback.session;
+            effectiveEngine = fallback.effectiveEngine;
+            inputName = session.inputNames[0];
+            outputName = session.outputNames[0];
+            outMap = await session.run({ [inputName]: inTensor });
+          } else {
+            throw err;
+          }
+        }
         outTensor = outMap[outputName];
         const expectedH = th * scale;
         const expectedW = tw * scale;
@@ -534,7 +603,11 @@ async function handleEnhance(msg: EnhanceRequest) {
             outRgba[dIdx] = Math.max(0, Math.min(255, Math.round(outData[sIdx] * 255)));
             outRgba[dIdx + 1] = Math.max(0, Math.min(255, Math.round(outData[outTPixels + sIdx] * 255)));
             outRgba[dIdx + 2] = Math.max(0, Math.min(255, Math.round(outData[2 * outTPixels + sIdx] * 255)));
-            outRgba[dIdx + 3] = preserveAlpha ? sampleUpscaledAlpha(srcRgba, w, h, dx, dy, scale) : 255;
+            outRgba[dIdx + 3] = preserveAlpha
+              ? scale === 1
+                ? srcRgba[dIdx + 3]
+                : sampleUpscaledAlpha(srcRgba, w, h, dx, dy, scale)
+              : 255;
           }
         }
       } finally {
@@ -548,8 +621,207 @@ async function handleEnhance(msg: EnhanceRequest) {
     throw new Error("Enhancement produced no output tiles.");
   }
 
+  const blendPct = msg.blendPct ?? 100;
+  const maskRgba = msg.maskRgba ? new Uint8ClampedArray(msg.maskRgba) : undefined;
+  if (scale === 1 && (blendPct < 100 || maskRgba)) {
+    outRgba = blendRestoredRgba(srcRgba, outRgba, blendPct, maskRgba);
+  }
+
   self.postMessage(
     { type: "result", requestId, rgba: outRgba.buffer, width: outW, height: outH },
+    { transfer: [outRgba.buffer] }
+  );
+}
+
+async function handleFaceRestore(msg: FaceRestoreRequest) {
+  const { width: w, height: h, requestId, fidelityPct, blendPct } = msg;
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
+
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+  const maskRgba = msg.maskRgba ? new Uint8ClampedArray(msg.maskRgba) : undefined;
+
+  // Stage 1: Local ONNX face detection (YuNet)
+  let { session: detectSession, effectiveEngine: detectEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    FACE_DETECT_MODEL
+  );
+
+  self.postMessage({
+    type: "status",
+    requestId,
+    message: `Detecting faces (${detectEngine.toUpperCase()})…`
+  });
+
+  const { data: yunetData, scale: yunetScale } = prepareYuNetInput(srcRgba, w, h, YUNET_INPUT_SIZE);
+  const detectInTensor = new ort.Tensor("float32", yunetData, [1, 3, YUNET_INPUT_SIZE, YUNET_INPUT_SIZE]);
+  let detectOutputs: Record<string, ort.Tensor> | undefined;
+  let faces: ReturnType<typeof decodeYuNetDetections> = [];
+
+  try {
+    const runDetect = async (activeSession: ort.InferenceSession) => {
+      const inName = activeSession.inputNames[0];
+      return activeSession.run({ [inName]: detectInTensor });
+    };
+
+    try {
+      detectOutputs = await runDetect(detectSession);
+    } catch (err) {
+      if (detectEngine === "webgpu") {
+        const reason = err instanceof Error ? err.message : String(err);
+        self.postMessage({
+          type: "status",
+          requestId,
+          message: `WebGPU face detection failed (${reason}); falling back to WASM…`
+        });
+        const fallback = await getSession(requestId, msg.ortPath, "wasm", FACE_DETECT_MODEL);
+        detectSession = fallback.session;
+        detectEngine = fallback.effectiveEngine;
+        detectOutputs = await runDetect(detectSession);
+      } else {
+        throw err;
+      }
+    }
+
+    const requiredHeads = [
+      "cls_8", "cls_16", "cls_32",
+      "obj_8", "obj_16", "obj_32",
+      "bbox_8", "bbox_16", "bbox_32",
+      "kps_8", "kps_16", "kps_32"
+    ] as const;
+
+    const rawHeads: Partial<YuNetRawOutputs> = {};
+    for (const head of requiredHeads) {
+      const tensor = detectOutputs[head];
+      if (!tensor || tensor.type !== "float32") {
+        throw new Error(`Unexpected face detector output head "${head}"`);
+      }
+      rawHeads[head] = tensor.data as Float32Array;
+    }
+
+    faces = decodeYuNetDetections(rawHeads as YuNetRawOutputs, w, h, yunetScale);
+  } finally {
+    detectInTensor.dispose();
+    if (detectOutputs) {
+      for (const tensor of Object.values(detectOutputs)) {
+        tensor?.dispose();
+      }
+    }
+  }
+
+  if (faces.length === 0) {
+    const unchanged = new Uint8ClampedArray(srcRgba);
+    self.postMessage(
+      { type: "result", requestId, rgba: unchanged.buffer, width: w, height: h, facesDetected: 0 },
+      { transfer: [unchanged.buffer] }
+    );
+    return;
+  }
+
+  // Stage 2: Local ONNX 512x512 face restoration (CodeFormer)
+  let { session: restoreSession, effectiveEngine: restoreEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    detectEngine,
+    FACE_RESTORE_MODEL
+  );
+
+  const outRgba = new Uint8ClampedArray(srcRgba);
+  const clampedFidelity = Math.max(0, Math.min(1, fidelityPct / 100));
+
+  for (let i = 0; i < faces.length; i++) {
+    const face = faces[i];
+    self.postMessage({
+      type: "tileProgress",
+      requestId,
+      current: i + 1,
+      total: faces.length,
+      message: `Restoring face ${i + 1} / ${faces.length} (${restoreEngine.toUpperCase()})…`
+    });
+
+    const srcToAligned = estimateSimilarityTransform(face.landmarks, FFHQ_TEMPLATE_512, face, FACE_RESTORE_INPUT_SIZE);
+    const cropTensorData = extractAlignedFaceTensor(srcRgba, w, h, srcToAligned, FACE_RESTORE_INPUT_SIZE);
+
+    const xTensor = new ort.Tensor("float32", cropTensorData, [1, 3, FACE_RESTORE_INPUT_SIZE, FACE_RESTORE_INPUT_SIZE]);
+    let wTensor: ort.Tensor | undefined;
+    let restoreOutputs: Record<string, ort.Tensor> | undefined;
+
+    try {
+      const buildFeeds = (activeSession: ort.InferenceSession) => {
+        const xName = activeSession.inputNames.includes("x") ? "x" : activeSession.inputNames[0];
+        const feeds: Record<string, ort.Tensor> = { [xName]: xTensor };
+        if (activeSession.inputNames.includes("w")) {
+          if (!wTensor) {
+            wTensor = new ort.Tensor("float64", new Float64Array([clampedFidelity]), []);
+          }
+          feeds.w = wTensor;
+        }
+        return feeds;
+      };
+
+      try {
+        restoreOutputs = await restoreSession.run(buildFeeds(restoreSession));
+      } catch (err) {
+        if (restoreEngine === "webgpu") {
+          const reason = err instanceof Error ? err.message : String(err);
+          self.postMessage({
+            type: "status",
+            requestId,
+            message: `WebGPU face restoration failed (${reason}); falling back to WASM…`
+          });
+          const fallback = await getSession(requestId, msg.ortPath, "wasm", FACE_RESTORE_MODEL);
+          restoreSession = fallback.session;
+          restoreEngine = fallback.effectiveEngine;
+          restoreOutputs = await restoreSession.run(buildFeeds(restoreSession));
+        } else {
+          throw err;
+        }
+      }
+
+      const outName = restoreSession.outputNames.includes("y") ? "y" : restoreSession.outputNames[0];
+      const yTensor = restoreOutputs[outName];
+      if (
+        !yTensor ||
+        yTensor.type !== "float32" ||
+        yTensor.dims.length !== 4 ||
+        yTensor.dims[1] !== 3 ||
+        yTensor.dims[2] !== FACE_RESTORE_INPUT_SIZE ||
+        yTensor.dims[3] !== FACE_RESTORE_INPUT_SIZE
+      ) {
+        throw new Error(
+          `Unexpected face restoration output shape: ${yTensor?.type ?? "none"} [${yTensor?.dims?.join(", ") ?? "none"}]`
+        );
+      }
+
+      blendRestoredFaceOntoImage(
+        outRgba,
+        w,
+        h,
+        yTensor.data as Float32Array,
+        srcToAligned,
+        blendPct,
+        maskRgba,
+        FACE_RESTORE_INPUT_SIZE
+      );
+    } finally {
+      xTensor.dispose();
+      wTensor?.dispose();
+      if (restoreOutputs) {
+        for (const tensor of Object.values(restoreOutputs)) {
+          tensor?.dispose();
+        }
+      }
+    }
+  }
+
+  self.postMessage(
+    { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h, facesDetected: faces.length },
     { transfer: [outRgba.buffer] }
   );
 }
@@ -662,6 +934,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleInpaint(msg);
     } else if (msg.type === "enhance") {
       await handleEnhance(msg);
+    } else if (msg.type === "faceRestore") {
+      await handleFaceRestore(msg);
     } else if (msg.type === "sharpen") {
       handleSharpen(msg);
     } else if (msg.type === "cutout") {
