@@ -132,6 +132,7 @@ import {
   shouldStartStagePan,
   shouldUpdateCompareSplit
 } from "./utils/viewport";
+import { isAbortError, WorkerRequestController } from "./worker/requestController";
 type Engine = "webgpu" | "wasm";
 type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
 type CutoutBackdrop = "transparent" | "white" | "black" | "custom";
@@ -332,9 +333,9 @@ export default function App() {
   const fileRef = useRef<HTMLInputElement>(null);
   const batchFileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
-  const workerRef = useRef<Worker | null>(null);
+  const requestControllerRef = useRef<WorkerRequestController | null>(null);
+  const cancelEpochRef = useRef<number>(0);
   const maskWorkerRef = useRef<Worker | null>(null);
-  const reqIdRef = useRef<number>(0);
   const maskReqIdRef = useRef<number>(0);
   const docIdRef = useRef<number>(0);
   const batchIdRef = useRef<number>(0);
@@ -1311,7 +1312,8 @@ export default function App() {
         autosaveTimerRef.current = null;
       }
       batchAbortRef.current?.abort();
-      workerRef.current?.terminate();
+      requestControllerRef.current?.dispose();
+      requestControllerRef.current = null;
       maskWorkerRef.current?.terminate();
       revokePreviewUrls();
       for (const item of batchItemsRef.current) {
@@ -1601,8 +1603,9 @@ export default function App() {
         return;
       }
       docIdRef.current += 1;
-      reqIdRef.current += 1;
       setInferenceError(null);
+      cancelEpochRef.current += 1;
+      requestControllerRef.current?.cancel("Opened a new image.");
       disposePreviewContext();
       disposeCutoutPreviewContext();
       revokePreviewUrls();
@@ -1695,7 +1698,8 @@ export default function App() {
         : null;
 
       docIdRef.current += 1;
-      reqIdRef.current += 1;
+      cancelEpochRef.current += 1;
+      requestControllerRef.current?.cancel("Resumed saved session.");
       revokePreviewUrls();
       setBeforeUrl("");
       setAfterUrl("");
@@ -3060,22 +3064,25 @@ export default function App() {
     previewOutpaint(px, px, px, px, 1, 1);
   }
 
-  function getWorker(): Worker {
-    if (!workerRef.current) {
-      workerRef.current = new Worker(new URL("./worker/inpaintWorker.ts", import.meta.url), { type: "module" });
+  function getRequestController(): WorkerRequestController {
+    if (!requestControllerRef.current) {
+      requestControllerRef.current = new WorkerRequestController({
+        createWorker: () => new Worker(new URL("./worker/inpaintWorker.ts", import.meta.url), { type: "module" })
+      });
     }
-    return workerRef.current;
+    return requestControllerRef.current;
   }
 
   function cancelInference() {
-    reqIdRef.current += 1;
-    workerRef.current?.terminate();
-    workerRef.current = null;
-    setBusy(false);
+    cancelEpochRef.current += 1;
+    const cancelled = requestControllerRef.current?.cancel("Cancelled by user.") ?? false;
     setProgress(null);
     setInferenceError(null);
     setStatus("ready");
-    setMessage("Cancelled. Worker reset.");
+    setMessage("Cancelled.");
+    if (!cancelled) {
+      setBusy(false);
+    }
   }
 
   async function clearModelCache(modelKey?: ModelKey, announce = false): Promise<void> {
@@ -3085,37 +3092,15 @@ export default function App() {
       await clearAllCachedModels();
     }
 
-    const activeWorker = workerRef.current;
-    if (activeWorker) {
-      await new Promise<void>(resolve => {
-        const requestId = ++reqIdRef.current;
-        let finished = false;
-        const finish = () => {
-          if (finished) return;
-          finished = true;
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(() => {
-          workerRef.current?.terminate();
-          workerRef.current = null;
-          finish();
-        }, 2000);
-
-        activeWorker.onmessage = (event: MessageEvent) => {
-          const msg = event.data;
-          if (msg.requestId !== requestId) return;
-          if (msg.type === "cacheCleared" || msg.type === "error") {
-            finish();
-          }
-        };
-        activeWorker.onerror = () => {
-          workerRef.current?.terminate();
-          workerRef.current = null;
-          finish();
-        };
-        activeWorker.postMessage({ type: "clearCache", requestId, modelKey });
-      });
+    const controller = requestControllerRef.current;
+    if (controller) {
+      await controller
+        .run<boolean>(
+          { type: "clearCache", modelKey },
+          [],
+          { onMessage: msg => (msg.type === "cacheCleared" || msg.type === "error" ? true : undefined) }
+        )
+        .catch(() => {});
     }
 
     setModelCacheRefreshToken(t => t + 1);
@@ -3134,152 +3119,105 @@ export default function App() {
       onStatus?: (msg: string) => void;
     }
   ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> {
-    return new Promise((resolve, reject) => {
-      if (options?.signal?.aborted) {
-        reject(new BatchCancelledError());
-        return;
-      }
-
-      const requestId = ++reqIdRef.current;
-      const worker = getWorker();
-      let settled = false;
-
-      const cleanupAbort = () => {
-        options?.signal?.removeEventListener("abort", onAbort);
-      };
-
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        cleanupAbort();
-        reqIdRef.current += 1;
-        workerRef.current?.terminate();
-        workerRef.current = null;
-        reject(new BatchCancelledError());
-      };
-
-      options?.signal?.addEventListener("abort", onAbort, { once: true });
-
-      worker.onmessage = (event: MessageEvent) => {
-        const msg = event.data;
-        if (msg.requestId !== requestId || settled) return;
-
-        if (msg.type === "progress") {
-          const mbLoaded = (msg.loaded / 1048576).toFixed(1);
-          const label = msg.label || "model";
-          if (msg.total > 0) {
-            const pct = Math.min(100, Math.round((msg.loaded / msg.total) * 100));
-            const mbTotal = (msg.total / 1048576).toFixed(1);
-            const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
+    return getRequestController().run<{ rgba: ArrayBuffer; width: number; height: number }>(
+      payload,
+      transfer,
+      {
+        signal: options?.signal,
+        createAbortError: options?.signal ? () => new BatchCancelledError() : undefined,
+        onMessage: (msg) => {
+          if (msg.type === "progress") {
+            const loaded = Number(msg.loaded) || 0;
+            const total = Number(msg.total) || 0;
+            const mbLoaded = (loaded / 1048576).toFixed(1);
+            const label = typeof msg.label === "string" && msg.label ? msg.label : "model";
+            if (total > 0) {
+              const pct = Math.min(100, Math.round((loaded / total) * 100));
+              const mbTotal = (total / 1048576).toFixed(1);
+              const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
+              if (options?.onProgress) {
+                options.onProgress(pct, `Downloading model · ${pct}%`);
+              } else {
+                setProgress(pct);
+              }
+              setMessage(text);
+            } else {
+              const text = `Downloading ${label}… ${mbLoaded} MB`;
+              options?.onStatus?.(text);
+              setMessage(text);
+            }
+          } else if (msg.type === "tileProgress") {
+            const current = Number(msg.current) || 0;
+            const total = Math.max(1, Number(msg.total) || 1);
+            const pct = Math.min(100, Math.round((current / total) * 100));
             if (options?.onProgress) {
-              options.onProgress(pct, `Downloading model · ${pct}%`);
+              const scaleLabel = payload.modelKey === "span4x" ? "4×" : "2×";
+              options.onProgress(pct, `Upscaling ${scaleLabel} · ${pct}%`);
             } else {
               setProgress(pct);
             }
+            setStatus("running");
+            if (typeof msg.message === "string") setMessage(msg.message);
+          } else if (msg.type === "status") {
+            const text = typeof msg.message === "string" ? msg.message : "";
+            if (options?.onStatus) {
+              options.onStatus(text);
+            } else {
+              setProgress(null);
+            }
+            setStatus("running");
             setMessage(text);
-          } else {
-            const text = `Downloading ${label}… ${mbLoaded} MB`;
-            options?.onStatus?.(text);
-            setMessage(text);
+          } else if (msg.type === "result") {
+            return {
+              rgba: msg.rgba as ArrayBuffer,
+              width: Number(msg.width),
+              height: Number(msg.height)
+            };
           }
-        } else if (msg.type === "tileProgress") {
-          const pct = Math.min(100, Math.round((msg.current / msg.total) * 100));
-          if (options?.onProgress) {
-            const scaleLabel = payload.modelKey === "span4x" ? "4×" : "2×";
-            options.onProgress(pct, `Upscaling ${scaleLabel} · ${pct}%`);
-          } else {
-            setProgress(pct);
-          }
-          setStatus("running");
-          setMessage(msg.message);
-        } else if (msg.type === "status") {
-          if (options?.onStatus) {
-            options.onStatus(msg.message);
-          } else {
-            setProgress(null);
-          }
-          setStatus("running");
-          setMessage(msg.message);
-        } else if (msg.type === "result") {
-          settled = true;
-          cleanupAbort();
-          resolve({ rgba: msg.rgba, width: msg.width, height: msg.height });
-        } else if (msg.type === "error") {
-          settled = true;
-          cleanupAbort();
-          reject(
-            new WorkerInferenceError({
-              message: msg.message,
-              code: msg.code ?? "inference_error",
-              operation: msg.operation,
-              modelKey: msg.modelKey,
-              engine: msg.engine
-            })
-          );
+          return undefined;
         }
-      };
-
-      worker.onerror = (err) => {
-        if (settled) return;
-        settled = true;
-        cleanupAbort();
-        workerRef.current?.terminate();
-        workerRef.current = null;
-        reject(new Error(err.message || "Worker execution failed."));
-      };
-      worker.postMessage({ ...payload, requestId }, transfer);
-    });
+      }
+    );
   }
 
   function runCutoutTask(
     payload: Record<string, unknown>,
     transfer: Transferable[]
   ): Promise<{ alpha: ArrayBuffer; width: number; height: number; engine: Engine }> {
-    return new Promise((resolve, reject) => {
-      const requestId = ++reqIdRef.current;
-      const worker = getWorker();
-
-      worker.onmessage = (event: MessageEvent) => {
-        const msg = event.data;
-        if (msg.requestId !== reqIdRef.current) return;
-
-        if (msg.type === "progress") {
-          const mbLoaded = (msg.loaded / 1048576).toFixed(1);
-          const label = msg.label || "model";
-          if (msg.total > 0) {
-            const pct = Math.min(100, Math.round((msg.loaded / msg.total) * 100));
-            const mbTotal = (msg.total / 1048576).toFixed(1);
-            setProgress(pct);
-            setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
-          } else {
-            setMessage(`Downloading ${label}… ${mbLoaded} MB`);
+    return getRequestController().run<{ alpha: ArrayBuffer; width: number; height: number; engine: Engine }>(
+      payload,
+      transfer,
+      {
+        onMessage: (msg) => {
+          if (msg.type === "progress") {
+            const loaded = Number(msg.loaded) || 0;
+            const total = Number(msg.total) || 0;
+            const mbLoaded = (loaded / 1048576).toFixed(1);
+            const label = typeof msg.label === "string" && msg.label ? msg.label : "model";
+            if (total > 0) {
+              const pct = Math.min(100, Math.round((loaded / total) * 100));
+              const mbTotal = (total / 1048576).toFixed(1);
+              setProgress(pct);
+              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
+            } else {
+              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
+            }
+          } else if (msg.type === "status") {
+            setProgress(null);
+            setStatus("running");
+            if (typeof msg.message === "string") setMessage(msg.message);
+          } else if (msg.type === "cutoutResult") {
+            return {
+              alpha: msg.alpha as ArrayBuffer,
+              width: Number(msg.width),
+              height: Number(msg.height),
+              engine: msg.engine as Engine
+            };
           }
-        } else if (msg.type === "status") {
-          setProgress(null);
-          setStatus("running");
-          setMessage(msg.message);
-        } else if (msg.type === "cutoutResult") {
-          resolve({ alpha: msg.alpha, width: msg.width, height: msg.height, engine: msg.engine });
-        } else if (msg.type === "error") {
-          reject(
-            new WorkerInferenceError({
-              message: msg.message,
-              code: msg.code ?? "inference_error",
-              operation: msg.operation,
-              modelKey: msg.modelKey,
-              engine: msg.engine
-            })
-          );
+          return undefined;
         }
-      };
-
-      worker.onerror = (err) => {
-        workerRef.current?.terminate();
-        workerRef.current = null;
-        reject(new Error(err.message || "Worker execution failed."));
-      };
-      worker.postMessage({ ...payload, requestId }, transfer);
-    });
+      }
+    );
   }
 
   async function addBatchFiles(fileList: FileList | File[]) {
@@ -3533,6 +3471,7 @@ export default function App() {
 
     const activeDocId = docIdRef.current;
     setInferenceError(null);
+    const runCancelEpoch = cancelEpochRef.current;
     setBusy(true);
     setStatus("loading");
     setProgress(null);
@@ -3547,7 +3486,7 @@ export default function App() {
 
     try {
       for (let i = 0; i < clusters.length; i++) {
-        if (docIdRef.current !== activeDocId) return;
+        if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
         const { roi, inferW, inferH, downscaled } = clusters[i];
         setMessage(
           `Restoring region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`
@@ -3608,7 +3547,7 @@ export default function App() {
         outCtx.putImageData(new ImageData(blended, roi.w, roi.h), roi.x, roi.y);
       }
 
-      if (docIdRef.current !== activeDocId) return;
+      if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
       setInferenceError(null);
       setModelCacheRefreshToken(t => t + 1);
       const cmpSrc: ComparisonSource = workspaceRef.current === "expand" ? "expand" : "restore";
@@ -3620,6 +3559,12 @@ export default function App() {
       );
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
+      if (isAbortError(err)) {
+        setStatus("ready");
+        setProgress(null);
+        setMessage("Cancelled.");
+        return;
+      }
       const detail = err instanceof Error ? err.message : String(err);
       const workerErr = err instanceof WorkerInferenceError ? err : null;
       setInferenceError({
@@ -3696,6 +3641,12 @@ export default function App() {
         );
       } catch (err) {
         if (docIdRef.current !== activeDocId) return;
+        if (isAbortError(err)) {
+          setStatus("ready");
+          setProgress(null);
+          setMessage("Cancelled.");
+          return;
+        }
         const detail = err instanceof Error ? err.message : String(err);
         setInferenceError({
           code: "inference_error",
@@ -3739,6 +3690,12 @@ export default function App() {
       await showComparison(source, outCanvas, "AI upscale complete. Compare or export.", "enhance");
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
+      if (isAbortError(err)) {
+        setStatus("ready");
+        setProgress(null);
+        setMessage("Cancelled.");
+        return;
+      }
       const detail = err instanceof Error ? err.message : String(err);
       const workerErr = err instanceof WorkerInferenceError ? err : null;
       setInferenceError({
@@ -3818,6 +3775,12 @@ export default function App() {
       );
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
+      if (isAbortError(err)) {
+        setStatus("ready");
+        setProgress(null);
+        setMessage("Cancelled.");
+        return;
+      }
       const detail = err instanceof Error ? err.message : String(err);
       const workerErr = err instanceof WorkerInferenceError ? err : null;
       setInferenceError({
@@ -4425,7 +4388,10 @@ export default function App() {
                   e.preventDefault();
                   stageDragDepthRef.current = 0;
                   setStageDragOver(false);
-                  if (busy) return;
+                  if (busyRef.current || busy) {
+                    setMessage("An operation is currently running. Click Cancel before dropping a new image.");
+                    return;
+                  }
                   openImage(e.dataTransfer.files?.[0]);
                 }}
               >

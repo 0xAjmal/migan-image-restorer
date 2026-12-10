@@ -492,6 +492,160 @@ describe("inpaintWorker LRU session cache integration", () => {
       modelKey: undefined
     });
   });
+
+  it("stops multi-tile handleEnhance cooperatively before the next tile and retains warm sessionCache", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    // Warm up span2x on a small 8x8 image first so session is cached.
+    await dispatch(makeEnhanceMsg(1, "span2x", "webgpu"));
+    const [span2xSession] = createdSessions;
+    expect(createMock).toHaveBeenCalledTimes(1);
+
+    cacheMatchMock.mockClear();
+    digestSpy.mockClear();
+    createMock.mockClear();
+    span2xSession.run.mockClear();
+
+    // Create a multi-tile image (600x600 -> 2x2 = 4 tiles since span2x tile=512).
+    const multiTileW = 600;
+    const multiTileH = 600;
+    let resolveFirstTile!: () => void;
+    const firstTileStarted = new Promise<void>(resolve => {
+      resolveFirstTile = resolve;
+    });
+    let releaseFirstTile!: () => void;
+    const gateFirstTile = new Promise<void>(resolve => {
+      releaseFirstTile = resolve;
+    });
+
+    const defaultRun = span2xSession.run.getMockImplementation()!;
+    let callCount = 0;
+    span2xSession.run.mockImplementation(async (feeds: Record<string, { dims: number[]; type: string }>) => {
+      callCount += 1;
+      if (callCount === 1) {
+        resolveFirstTile();
+        await gateFirstTile;
+      }
+      return defaultRun(feeds);
+    });
+
+    const enhancePromise = workerSelf.onmessage!({
+      data: {
+        type: "enhance",
+        requestId: 10,
+        ortPath: "https://example.test/ort/",
+        engine: "webgpu",
+        modelKey: "span2x",
+        width: multiTileW,
+        height: multiTileH,
+        imageRgba: new Uint8ClampedArray(multiTileW * multiTileH * 4).buffer
+      }
+    } as MessageEvent);
+
+    await firstTileStarted;
+
+    // Send cooperative cancel while tile 1 is in progress.
+    await workerSelf.onmessage!({ data: { type: "cancel", requestId: 10 } } as MessageEvent);
+    releaseFirstTile();
+    await enhancePromise;
+
+    // Should have stopped after tile 1 without running tiles 2..4.
+    expect(callCount).toBe(1);
+    expect(postedMessages.some(m => m.requestId === 10 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 10 && m.type === "result")).toBe(false);
+    expect(postedMessages.some(m => m.requestId === 10 && m.type === "error")).toBe(false);
+
+    // Session cache must remain warm for the next run (zero cache reads, zero verifyIntegrity, zero session creates).
+    span2xSession.run.mockImplementation(defaultRun);
+    await dispatch(makeEnhanceMsg(11, "span2x", "webgpu"));
+    expect(cacheMatchMock).not.toHaveBeenCalled();
+    expect(digestSpy).not.toHaveBeenCalled();
+    expect(createMock).not.toHaveBeenCalled();
+    expect(span2xSession.release).not.toHaveBeenCalled();
+  });
+
+  it("cancels chunked handleSharpen cooperatively with progress updates and preserves warm sessions", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    await dispatch(makeInpaintMsg(1, "webgpu"));
+    const [miganSession] = createdSessions;
+    cacheMatchMock.mockClear();
+    digestSpy.mockClear();
+    createMock.mockClear();
+
+    const w = 16;
+    const h = 32;
+    let cancelledOnce = false;
+    workerSelf.postMessage.mockImplementation((msg: Record<string, unknown>) => {
+      postedMessages.push(msg);
+      if (msg.type === "tileProgress" && msg.requestId === 20 && !cancelledOnce) {
+        cancelledOnce = true;
+        void workerSelf.onmessage!({ data: { type: "cancel", requestId: 20 } } as MessageEvent);
+      }
+    });
+
+    await workerSelf.onmessage!({
+      data: {
+        type: "sharpen",
+        requestId: 20,
+        width: w,
+        height: h,
+        detailPct: 60,
+        grainPct: 20,
+        rowsPerChunk: 4,
+        imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+      }
+    } as MessageEvent);
+
+    expect(postedMessages.some(m => m.requestId === 20 && m.type === "tileProgress")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 20 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 20 && m.type === "result")).toBe(false);
+
+    // Warm MIGAN session is still cached.
+    await dispatch(makeInpaintMsg(21, "webgpu"));
+    expect(cacheMatchMock).not.toHaveBeenCalled();
+    expect(digestSpy).not.toHaveBeenCalled();
+    expect(createMock).not.toHaveBeenCalled();
+    expect(miganSession.release).not.toHaveBeenCalled();
+  });
+
+  it("reports a timeout error code when InferenceSession.create hangs past sessionCreateTimeoutMs", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    createMock.mockImplementation(() => new Promise(() => {}));
+
+    await workerSelf.onmessage!({
+      data: {
+        ...makeInpaintMsg(30, "webgpu"),
+        sessionCreateTimeoutMs: 30
+      }
+    } as MessageEvent);
+
+    const errMsg = postedMessages.find(m => m.requestId === 30 && m.type === "error");
+    expect(errMsg).toBeDefined();
+    expect(errMsg?.code).toBe("download_timeout");
+    expect(String(errMsg?.message)).toMatch(/timed out/i);
+  });
+
+  it("reports a timeout error code when session.run hangs past inferenceTimeoutMs", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    await dispatch(makeInpaintMsg(31, "webgpu"));
+    const [miganSession] = createdSessions;
+    miganSession.run.mockImplementation(() => new Promise(() => {}));
+
+    await workerSelf.onmessage!({
+      data: {
+        ...makeInpaintMsg(32, "webgpu"),
+        inferenceTimeoutMs: 30
+      }
+    } as MessageEvent);
+
+    const errMsg = postedMessages.find(m => m.requestId === 32 && m.type === "error");
+    expect(errMsg).toBeDefined();
+    expect(errMsg?.code).toBe("download_timeout");
+    expect(String(errMsg?.message)).toMatch(/timed out/i);
+  });
 });
 
 describe("classifyWorkerError", () => {
