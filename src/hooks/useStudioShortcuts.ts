@@ -1,11 +1,12 @@
 import { useEffect } from "react";
+import { isEditableTarget, isInteractiveSpaceTarget } from "../utils/keyboardShortcuts";
 
 export type ShortcutWorkspace = "restore" | "edit" | "expand" | "enhance";
-export type ShortcutTool = "brush" | "eraser" | "box" | "lasso" | "crop";
+export type ShortcutTool = "brush" | "eraser" | "box" | "lasso";
 
 export interface UseStudioShortcutsOptions {
   workspace: ShortcutWorkspace;
-  tool: ShortcutTool;
+  cropMode: boolean;
   hasImage: boolean;
   busy: boolean;
   showResult: boolean;
@@ -21,6 +22,7 @@ export interface UseStudioShortcutsOptions {
   onUndoEdit: () => void;
   onRedoEdit: () => void;
   onSelectTool: (tool: ShortcutTool) => void;
+  onActivateCrop: () => void;
   onStepBrush: (direction: -1 | 1) => void;
   onToggleMask: () => void;
   onApplyCrop: () => void;
@@ -29,17 +31,10 @@ export interface UseStudioShortcutsOptions {
   onCloseShortcuts: () => void;
 }
 
-function isEditableElement(el: Element | null): boolean {
-  if (!el) return false;
-  const tag = el.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-  return (el as HTMLElement).isContentEditable === true;
-}
-
 export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
   const {
     workspace,
-    tool,
+    cropMode,
     hasImage,
     busy,
     showResult,
@@ -55,6 +50,7 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
     onUndoEdit,
     onRedoEdit,
     onSelectTool,
+    onActivateCrop,
     onStepBrush,
     onToggleMask,
     onApplyCrop,
@@ -65,11 +61,14 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (showExport || isEditableElement(document.activeElement)) return;
+      const activeEl = document.activeElement;
+      if (showExport || isEditableTarget(activeEl)) return;
 
-      if (e.code === "Space" && !e.repeat) {
+      if (e.code === "Space" && hasImage && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
-        onSpaceDownChange(true);
+        if (!e.repeat) {
+          onSpaceDownChange(true);
+        }
         return;
       }
 
@@ -109,7 +108,7 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
           onCloseShortcuts();
           return;
         }
-        if (workspace === "restore" && tool === "crop" && !busy && !showResult) {
+        if (workspace === "edit" && cropMode && !busy && !showResult) {
           e.preventDefault();
           onCancelCrop();
         }
@@ -117,7 +116,7 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
       }
 
       if (e.key === "Enter") {
-        if (workspace === "restore" && tool === "crop" && hasCropRect && !busy && !showResult) {
+        if (workspace === "edit" && cropMode && hasCropRect && !busy && !showResult) {
           e.preventDefault();
           onApplyCrop();
         }
@@ -125,6 +124,12 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
       }
 
       if (!hasImage || busy || showResult) return;
+
+      if (lower === "c" && (workspace === "edit" || workspace === "restore")) {
+        e.preventDefault();
+        onActivateCrop();
+        return;
+      }
 
       if (workspace === "restore") {
         if (lower === "b") {
@@ -139,9 +144,6 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
         } else if (lower === "l") {
           e.preventDefault();
           onSelectTool("lasso");
-        } else if (lower === "c") {
-          e.preventDefault();
-          onSelectTool("crop");
         } else if (e.key === "[") {
           e.preventDefault();
           onStepBrush(-1);
@@ -177,7 +179,7 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
     };
   }, [
     workspace,
-    tool,
+    cropMode,
     hasImage,
     busy,
     showResult,
@@ -193,6 +195,7 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
     onUndoEdit,
     onRedoEdit,
     onSelectTool,
+    onActivateCrop,
     onStepBrush,
     onToggleMask,
     onApplyCrop,

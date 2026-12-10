@@ -14,7 +14,8 @@ import {
 export interface CanvasInteractionOverlayProps {
   overlayCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   workspace: "restore" | "edit" | "expand" | "enhance";
-  tool: "brush" | "eraser" | "box" | "lasso" | "crop";
+  tool: "brush" | "eraser" | "box" | "lasso";
+  cropMode: boolean;
   brush: number;
   hardness: number;
   zoom: number;
@@ -54,6 +55,7 @@ export function CanvasInteractionOverlay({
   overlayCanvasRef,
   workspace,
   tool,
+  cropMode,
   brush,
   hardness,
   zoom,
@@ -280,7 +282,7 @@ export function CanvasInteractionOverlay({
   }
 
   const showCropOverlay =
-    workspace === "restore" && tool === "crop" && cropRect && canvasWidth > 0 && canvasHeight > 0;
+    workspace === "edit" && cropMode && cropRect && canvasWidth > 0 && canvasHeight > 0;
   const showOutpaintHandles =
     workspace === "expand" && canvasWidth > 0 && canvasHeight > 0 && sourceWidth > 0 && sourceHeight > 0;
 
