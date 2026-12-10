@@ -142,6 +142,8 @@ export class WorkerRequestController {
       type === "cancelled" ||
       type === "result" ||
       type === "cutoutResult" ||
+      type === "modelPrefetched" ||
+      type === "cacheCleared" ||
       type === "error"
     ) {
       if (this.pendingCancelIds.has(requestId)) {

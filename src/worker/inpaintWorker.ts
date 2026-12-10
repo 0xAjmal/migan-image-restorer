@@ -1,6 +1,5 @@
 import * as ort from "onnxruntime-web";
 import type { InferenceErrorCode, InferenceOperation } from "../types/inference";
-import modelManifest from "../models/manifest.json";
 import { applySharpenAndGrainChunked } from "../utils/compositing";
 import {
   hasTransparency,
@@ -106,13 +105,15 @@ interface EnhanceModelSpec extends ModelAsset {
 
 export const ENHANCE_MODELS: Record<"denoise" | "span2x" | "span4x", EnhanceModelSpec> = {
   denoise: {
-    ...modelManifest.denoise,
-    maxBytes: 29_874_321,
+    localFile: MODEL_CATALOG.denoise.localFile,
+    url: MODEL_CATALOG.denoise.url,
+    sha256: MODEL_CATALOG.denoise.sha256,
+    maxBytes: MODEL_CATALOG.denoise.maxBytes,
     scale: 1,
     tile: 384,
     overlap: 16,
     padMultiple: 8,
-    label: "1× AI Denoise RealPLKSR (~28.5 MB)"
+    label: MODEL_CATALOG.denoise.label
   },
   span2x: {
     localFile: MODEL_CATALOG.span2x.localFile,
@@ -139,15 +140,19 @@ export const ENHANCE_MODELS: Record<"denoise" | "span2x" | "span4x", EnhanceMode
 };
 
 export const FACE_DETECT_MODEL: ModelAsset = {
-  ...modelManifest.faceDetect,
-  maxBytes: 232_589,
-  label: "YuNet Face Detector (~0.2 MB)"
+  localFile: MODEL_CATALOG.faceDetect.localFile,
+  url: MODEL_CATALOG.faceDetect.url,
+  sha256: MODEL_CATALOG.faceDetect.sha256,
+  maxBytes: MODEL_CATALOG.faceDetect.maxBytes,
+  label: MODEL_CATALOG.faceDetect.label
 };
 
 export const FACE_RESTORE_MODEL: ModelAsset = {
-  ...modelManifest.faceRestore,
-  maxBytes: 188_577_164,
-  label: "CodeFormer Face Restorer (~180 MB)"
+  localFile: MODEL_CATALOG.faceRestore.localFile,
+  url: MODEL_CATALOG.faceRestore.url,
+  sha256: MODEL_CATALOG.faceRestore.sha256,
+  maxBytes: MODEL_CATALOG.faceRestore.maxBytes,
+  label: MODEL_CATALOG.faceRestore.label
 };
 
 const CUTOUT_INPUT_SIZE = 1024;
@@ -234,6 +239,13 @@ interface ClearCacheRequest {
   modelKey?: ModelKey;
 }
 
+interface PrefetchModelRequest {
+  type: "prefetchModel";
+  requestId: number;
+  ortPath: string;
+  modelKey: ModelKey;
+}
+
 interface CancelRequest {
   type: "cancel";
   requestId: number;
@@ -246,6 +258,7 @@ type WorkerRequest =
   | SharpenRequest
   | CutoutRequest
   | ClearCacheRequest
+  | PrefetchModelRequest
   | CancelRequest;
 
 export function classifyWorkerError(err: unknown, engine: Engine): InferenceErrorCode {
@@ -433,6 +446,8 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
     self.postMessage({ type: "status", requestId, message: `Verifying ${asset.label} SHA-256…` });
     await verifyIntegrity(merged, asset.sha256, asset.label);
   }
+
+  throwIfCancelled(requestId);
 
   if (typeof caches !== "undefined") {
     try {
@@ -1202,6 +1217,28 @@ async function handleClearCache(msg: ClearCacheRequest) {
   });
 }
 
+async function handlePrefetchModel(msg: PrefetchModelRequest) {
+  const entry = MODEL_CATALOG[msg.modelKey];
+  if (!entry) {
+    throw new Error(`Unknown model key: ${String(msg.modelKey)}`);
+  }
+  throwIfCancelled(msg.requestId);
+  const bytes = await fetchModelWithProgress(msg.requestId, msg.ortPath, {
+    localFile: entry.localFile,
+    url: entry.url,
+    sha256: entry.sha256,
+    maxBytes: entry.maxBytes,
+    label: entry.label
+  });
+  throwIfCancelled(msg.requestId);
+  self.postMessage({
+    type: "modelPrefetched",
+    requestId: msg.requestId,
+    modelKey: msg.modelKey,
+    sizeBytes: bytes.byteLength
+  });
+}
+
 async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
   const msg = event.data;
   if (msg.type === "cancel") {
@@ -1237,6 +1274,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     operation = "cutout";
     modelKey = "cutout";
     activeEngine = msg.engine;
+  } else if (msg.type === "prefetchModel") {
+    modelKey = msg.modelKey;
   }
 
   const onEngineResolved = (resolved: Engine) => {
@@ -1257,6 +1296,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleCutout(msg, onEngineResolved);
     } else if (msg.type === "clearCache") {
       await handleClearCache(msg);
+    } else if (msg.type === "prefetchModel") {
+      await handlePrefetchModel(msg);
     }
   } catch (err) {
     if (err instanceof WorkerCancelledError || isCancelled(msg.requestId)) {
