@@ -23,6 +23,17 @@ import {
   type BatchRecipe
 } from "./batchRunner";
 import { encodeCanvasWithTargetSize } from "./exportImage";
+import {
+  BUILT_IN_PRESETS,
+  COLOR_PRESETS_STORAGE_KEY,
+  createCustomPreset,
+  deleteCustomPreset,
+  loadCustomPresets,
+  renameCustomPreset,
+  saveCustomPresets,
+  type StorageLike
+} from "./colorPresets";
+import { DEFAULT_ADJUSTMENTS, isDefaultAdjustments } from "./imageOps";
 
 interface FakeCanvas {
   width: number;
@@ -1096,5 +1107,119 @@ describe("Batch preset persistence and validation", () => {
     expect(presets).toHaveLength(1);
     expect(presets[0].id).toBe("ok");
     expect(presets[0].recipe).toEqual(DEFAULT_BATCH_RECIPE);
+  });
+});
+
+describe("tonal recovery batch execution & colorPresets serialization", () => {
+  it("treats new tonal recovery fields as non-default and invokes applyColor in batch runs", async () => {
+    expect(isDefaultAdjustments(DEFAULT_ADJUSTMENTS)).toBe(true);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, shadows: 12 })).toBe(false);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, highlights: -18 })).toBe(false);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, whites: 4 })).toBe(false);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, blacks: -6 })).toBe(false);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, vibrance: 8 })).toBe(false);
+
+    let colorCalled = false;
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => makeFakeCanvas(200, 200),
+      applyColor: (canvas, adj) => {
+        colorCalled = adj.shadows === 15 && adj.highlights === -20;
+        return makeFakeCanvas(canvas.width, canvas.height, "colored");
+      },
+      runEnhanceWorker: async () => {
+        throw new Error("unexpected");
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1])], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      color: {
+        enabled: true,
+        adjustments: { ...DEFAULT_ADJUSTMENTS, shadows: 15, highlights: -20 }
+      }
+    };
+
+    const summary = await runner.run(
+      [makeQueueItem("1", "scan.jpg", 200, 200)],
+      recipe,
+      () => {},
+      new AbortController().signal
+    );
+
+    expect(summary).toEqual({ completed: 1, failed: 0, cancelled: false });
+    expect(colorCalled).toBe(true);
+  });
+
+  function createMemoryColorStorage(): StorageLike & { data: Map<string, string> } {
+    const data = new Map<string, string>();
+    return {
+      data,
+      getItem: key => data.get(key) ?? null,
+      setItem: (key, value) => {
+        data.set(key, value);
+      }
+    };
+  }
+
+  it("round-trips custom presets through storage and supports rename and delete", () => {
+    const storage = createMemoryColorStorage();
+    const created = createCustomPreset("Faded Album Fix", {
+      ...DEFAULT_ADJUSTMENTS,
+      shadows: 18,
+      highlights: -14,
+      vibrance: 10
+    });
+    expect(saveCustomPresets([created], storage)).toBe(true);
+
+    const loaded = loadCustomPresets(storage);
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0].name).toBe("Faded Album Fix");
+    expect(loaded[0].builtIn).toBe(false);
+    expect(loaded[0].adjustments.shadows).toBe(18);
+    expect(loaded[0].adjustments.highlights).toBe(-14);
+    expect(loaded[0].adjustments.vibrance).toBe(10);
+
+    const renamed = renameCustomPreset(loaded, created.id, "Album Restored");
+    expect(renamed[0].name).toBe("Album Restored");
+
+    const deleted = deleteCustomPreset(renamed, created.id);
+    expect(deleted).toHaveLength(0);
+    expect(BUILT_IN_PRESETS.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("sanitizes corrupted or out-of-range JSON and handles unavailable or full storage gracefully", () => {
+    const storage = createMemoryColorStorage();
+    storage.setItem(COLOR_PRESETS_STORAGE_KEY, "{not valid json");
+    expect(loadCustomPresets(storage)).toEqual([]);
+
+    storage.setItem(
+      COLOR_PRESETS_STORAGE_KEY,
+      JSON.stringify([
+        { id: "p1", name: "Clamped", adjustments: { shadows: 999, blur: -5, pixelate: 0, grayscale: "yes" } },
+        { id: "", name: "Invalid" }
+      ])
+    );
+    const loaded = loadCustomPresets(storage);
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0].adjustments.shadows).toBe(100);
+    expect(loaded[0].adjustments.blur).toBe(0);
+    expect(loaded[0].adjustments.pixelate).toBe(1);
+    expect(loaded[0].adjustments.grayscale).toBe(false);
+
+    const throwingStorage: StorageLike = {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      }
+    };
+    expect(loadCustomPresets(throwingStorage)).toEqual([]);
+    expect(saveCustomPresets([createCustomPreset("Test", DEFAULT_ADJUSTMENTS)], throwingStorage)).toBe(false);
   });
 });

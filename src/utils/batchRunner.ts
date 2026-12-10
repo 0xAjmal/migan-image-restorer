@@ -6,6 +6,7 @@ import {
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
   flipCanvas,
+  isDefaultAdjustments as isDefaultImageAdjustments,
   resizeCanvas,
   rotateCanvas,
   type AdjustmentValues,
@@ -230,18 +231,7 @@ export interface BatchRunnerDeps {
 }
 
 export function isDefaultAdjustments(a: AdjustmentValues): boolean {
-  return (
-    a.brightness === 0 &&
-    a.contrast === 0 &&
-    a.saturation === 0 &&
-    a.exposure === 0 &&
-    a.temperature === 0 &&
-    a.tint === 0 &&
-    !a.grayscale &&
-    a.vignette === 0 &&
-    a.blur === 0 &&
-    a.pixelate === 1
-  );
+  return isDefaultImageAdjustments(a);
 }
 
 /**
