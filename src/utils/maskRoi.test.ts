@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractRoiClusters } from "./maskRoi";
+import { extractRoiClusters, mergeOverlappingRects } from "./maskRoi";
 
 function createMockMaskCanvas(w: number, h: number, paintedRects: { x: number; y: number; w: number; h: number }[]) {
   const data = new Uint8ClampedArray(w * h * 4).fill(255);
@@ -62,5 +62,88 @@ describe("extractRoiClusters", () => {
     expect(clusters.length).toBe(1);
     expect(clusters[0].downscaled).toBe(true);
     expect(Math.max(clusters[0].inferW, clusters[0].inferH)).toBe(1024);
+  });
+
+  it("returns empty array for empty masks and single cluster without merging", () => {
+    const emptyCanvas = createMockMaskCanvas(512, 512, []);
+    expect(extractRoiClusters(emptyCanvas, { x: 0, y: 0, w: 512, h: 512 }, 2048)).toEqual([]);
+
+    const singleCanvas = createMockMaskCanvas(512, 512, [{ x: 200, y: 200, w: 16, h: 16 }]);
+    const clusters = extractRoiClusters(singleCanvas, { x: 0, y: 0, w: 512, h: 512 }, 2048);
+    expect(clusters.length).toBe(1);
+  });
+
+  it("scales cleanly with leading isolated specks and thousands of scattered components", () => {
+    const w = 2048;
+    const h = 2048;
+    const paintedRects: { x: number; y: number; w: number; h: number }[] = [
+      // 3 leading isolated specks spaced > 520px apart horizontally
+      { x: 16, y: 16, w: 4, h: 4 },
+      { x: 700, y: 16, w: 4, h: 4 },
+      { x: 1400, y: 16, w: 4, h: 4 }
+    ];
+    // ~3,600 scattered specks in the lower band that all overlap after 256px padding
+    for (let y = 700; y < 1900; y += 20) {
+      for (let x = 100; x < 1900; x += 30) {
+        paintedRects.push({ x, y, w: 4, h: 4 });
+      }
+    }
+    const canvas = createMockMaskCanvas(w, h, paintedRects);
+    const start = performance.now();
+    const clusters = extractRoiClusters(canvas, { x: 0, y: 0, w, h }, 2048);
+    const elapsedMs = performance.now() - start;
+
+    expect(clusters.length).toBe(4);
+    // Deterministic y-then-x ordering: 3 top isolated specks followed by 1 merged lower band
+    expect(clusters[0].roi.y).toBe(0);
+    expect(clusters[1].roi.y).toBe(0);
+    expect(clusters[2].roi.y).toBe(0);
+    expect(clusters[0].roi.x).toBeLessThan(clusters[1].roi.x);
+    expect(clusters[1].roi.x).toBeLessThan(clusters[2].roi.x);
+    expect(clusters[3].roi.y).toBe(696 - 256);
+    expect(elapsedMs).toBeLessThan(500);
+  });
+});
+
+describe("mergeOverlappingRects", () => {
+  it("handles empty and single-rectangle inputs immediately", () => {
+    expect(mergeOverlappingRects([])).toEqual([]);
+    const single = [{ x: 10, y: 20, w: 30, h: 40 }];
+    expect(mergeOverlappingRects(single)).toEqual(single);
+  });
+
+  it("resolves transitive three-rectangle overlap chains across retired boxes", () => {
+    // A is retired when C is visited (A.x + A.w = 10 <= C.x = 15),
+    // then C merges with B (x: 5..25), expanding leftward to overlap A (0..10, 0..10).
+    const merged = mergeOverlappingRects([
+      { x: 0, y: 0, w: 10, h: 10 },
+      { x: 5, y: 20, w: 20, h: 10 },
+      { x: 15, y: 5, w: 10, h: 20 }
+    ]);
+    expect(merged).toEqual([{ x: 0, y: 0, w: 25, h: 30 }]);
+  });
+
+  it("resolves transitive overlaps within the active set", () => {
+    // D and B are edge-touching (not overlapping). C overlaps B; merging C+B creates
+    // a box that overlaps D while D is still active.
+    const merged = mergeOverlappingRects([
+      { x: 5, y: 0, w: 11, h: 10 },
+      { x: 16, y: 5, w: 4, h: 10 },
+      { x: 15, y: 12, w: 10, h: 8 }
+    ]);
+    expect(merged).toEqual([{ x: 5, y: 0, w: 20, h: 20 }]);
+  });
+
+  it("does not merge edge-touching rectangles", () => {
+    const rects = [
+      { x: 0, y: 0, w: 10, h: 10 },
+      { x: 10, y: 0, w: 10, h: 10 },
+      { x: 0, y: 10, w: 10, h: 10 }
+    ];
+    expect(mergeOverlappingRects(rects)).toEqual([
+      { x: 0, y: 0, w: 10, h: 10 },
+      { x: 10, y: 0, w: 10, h: 10 },
+      { x: 0, y: 10, w: 10, h: 10 }
+    ]);
   });
 });
