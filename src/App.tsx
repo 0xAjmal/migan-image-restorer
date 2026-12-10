@@ -62,7 +62,12 @@ import {
   type CropAspectPreset,
   type CropHandle
 } from "./utils/cropGeometry";
-import { applyAlphaMatteToRgba, refineAlphaMatte } from "./utils/cutout";
+import {
+  applyAlphaMatteToRgba,
+  createCutoutPreviewContext,
+  refineAlphaMatte,
+  type CutoutPreviewContext
+} from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
 import { computeAspectLockedDimensions, parseDimensionDraft } from "./utils/exportValidation";
 import {
@@ -357,6 +362,9 @@ export default function App() {
   const cutoutRawAlphaRef = useRef<Uint8ClampedArray | null>(null);
   const cutoutTouchupCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cutoutPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cutoutPreviewCtxRef = useRef<CutoutPreviewContext | null>(null);
+  const cutoutHasTouchupRef = useRef<boolean>(false);
+  const cutoutFullResDirtyRef = useRef<boolean>(false);
   const cutoutLastPtRef = useRef<Point | null>(null);
   const cutoutRafRef = useRef<number | null>(null);
 
@@ -560,6 +568,17 @@ export default function App() {
       previewCtxRef.current = null;
     }
   }, [cancelPreviewFrame]);
+
+  const disposeCutoutPreviewContext = useCallback(() => {
+    if (cutoutRafRef.current !== null) {
+      cancelAnimationFrame(cutoutRafRef.current);
+      cutoutRafRef.current = null;
+    }
+    if (cutoutPreviewCtxRef.current) {
+      cutoutPreviewCtxRef.current.dispose();
+      cutoutPreviewCtxRef.current = null;
+    }
+  }, []);
 
   const invalidateMaskProxy = useCallback(() => {
     previewCtxRef.current?.invalidateMask();
@@ -891,11 +910,14 @@ export default function App() {
       cancelPreviewFrame();
       previewCtxRef.current?.invalidateMask();
       setDocVersion(v => v + 1);
+      disposeCutoutPreviewContext();
       cutoutSourceCanvasRef.current = null;
       cutoutSourceRgbaRef.current = null;
       cutoutRawAlphaRef.current = null;
       cutoutTouchupCanvasRef.current = null;
       cutoutPreviewCanvasRef.current = null;
+      cutoutHasTouchupRef.current = false;
+      cutoutFullResDirtyRef.current = false;
       setCutoutActive(false);
       setCutoutHasTouchup(false);
       paintOverlay(null);
@@ -930,7 +952,7 @@ export default function App() {
       }
       syncHistoryFlags();
     },
-    [cancelPreviewFrame, clearActiveSeed, paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
+    [cancelPreviewFrame, clearActiveSeed, disposeCutoutPreviewContext, paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
@@ -1088,15 +1110,14 @@ export default function App() {
 
   const clearCutoutState = useCallback(
     (restoreBase: boolean, preserveResult = false) => {
-      if (cutoutRafRef.current !== null) {
-        cancelAnimationFrame(cutoutRafRef.current);
-        cutoutRafRef.current = null;
-      }
+      disposeCutoutPreviewContext();
       cutoutSourceCanvasRef.current = null;
       cutoutSourceRgbaRef.current = null;
       cutoutRawAlphaRef.current = null;
       cutoutTouchupCanvasRef.current = null;
       cutoutPreviewCanvasRef.current = null;
+      cutoutHasTouchupRef.current = false;
+      cutoutFullResDirtyRef.current = false;
       cutoutLastPtRef.current = null;
       setCutoutActive(false);
       setCutoutHasTouchup(false);
@@ -1115,26 +1136,73 @@ export default function App() {
         }
       }
     },
-    []
+    [disposeCutoutPreviewContext]
   );
 
   const renderCutoutPreview = useCallback((featherVal: number, thresholdVal: number) => {
-    const srcRgba = cutoutSourceRgbaRef.current;
     const rawAlpha = cutoutRawAlphaRef.current;
     const srcCanvas = cutoutSourceCanvasRef.current;
     const base = imageCanvas.current;
-    if (!srcRgba || !rawAlpha || !srcCanvas || !base) return;
+    if (!rawAlpha || !srcCanvas || !base) return;
+
+    cutoutFullResDirtyRef.current = true;
+
+    const stage = stageRef.current;
+    const { width, height } = computePreviewProxyDimensions(
+      srcCanvas.width,
+      srcCanvas.height,
+      stage?.clientWidth,
+      stage?.clientHeight,
+      window.devicePixelRatio || 1
+    );
+
+    if (!cutoutPreviewCtxRef.current) {
+      cutoutPreviewCtxRef.current = createCutoutPreviewContext();
+    }
+    cutoutPreviewCtxRef.current.syncSource(srcCanvas, rawAlpha, width, height);
+    const preview = cutoutPreviewCtxRef.current.render(
+      featherVal,
+      thresholdVal,
+      cutoutHasTouchupRef.current ? cutoutTouchupCanvasRef.current : null
+    );
+    if (!preview) return;
+
+    const baseCtx = base.getContext("2d", { willReadFrequently: true })!;
+    baseCtx.imageSmoothingEnabled = true;
+    baseCtx.imageSmoothingQuality = "high";
+    baseCtx.clearRect(0, 0, base.width, base.height);
+    baseCtx.drawImage(
+      preview,
+      0,
+      0,
+      preview.width,
+      preview.height,
+      0,
+      0,
+      base.width,
+      base.height
+    );
+  }, []);
+
+  const materializeFullResCutout = useCallback((featherVal: number, thresholdVal: number): HTMLCanvasElement | null => {
+    if (!cutoutFullResDirtyRef.current && cutoutPreviewCanvasRef.current) {
+      return cutoutPreviewCanvasRef.current;
+    }
+    const srcRgba = cutoutSourceRgbaRef.current;
+    const rawAlpha = cutoutRawAlphaRef.current;
+    const srcCanvas = cutoutSourceCanvasRef.current;
+    if (!srcRgba || !rawAlpha || !srcCanvas) return null;
 
     const w = srcCanvas.width;
     const h = srcCanvas.height;
-    const touchupCanvas = cutoutTouchupCanvasRef.current;
+    const touchupCanvas = cutoutHasTouchupRef.current ? cutoutTouchupCanvasRef.current : null;
     const touchupRgba = touchupCanvas
       ? touchupCanvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data
       : undefined;
 
     const refinedMatte = refineAlphaMatte(rawAlpha, w, h, thresholdVal, featherVal, touchupRgba);
     const outRgba = applyAlphaMatteToRgba(srcRgba, refinedMatte);
-    const imgData = new ImageData(new Uint8ClampedArray(outRgba), w, h);
+    const imgData = new ImageData(outRgba, w, h);
 
     if (!cutoutPreviewCanvasRef.current || cutoutPreviewCanvasRef.current.width !== w || cutoutPreviewCanvasRef.current.height !== h) {
       const preview = document.createElement("canvas");
@@ -1143,27 +1211,48 @@ export default function App() {
       cutoutPreviewCanvasRef.current = preview;
     }
     cutoutPreviewCanvasRef.current.getContext("2d", { willReadFrequently: true })!.putImageData(imgData, 0, 0);
-    base.getContext("2d", { willReadFrequently: true })!.putImageData(imgData, 0, 0);
     resultCanvasRef.current = cutoutPreviewCanvasRef.current;
+    cutoutFullResDirtyRef.current = false;
+    return cutoutPreviewCanvasRef.current;
   }, []);
 
-  // Live update Cutout edge feather & alpha threshold sliders
+  // Live update Cutout edge feather & alpha threshold sliders on capped proxy with rAF coalescing
   useEffect(() => {
     if (workspace !== "cutout" || !cutoutActive) return;
-    const timer = setTimeout(() => {
+    cutoutFullResDirtyRef.current = true;
+    if (cutoutRafRef.current !== null) {
+      cancelAnimationFrame(cutoutRafRef.current);
+      cutoutRafRef.current = null;
+    }
+    let cancelled = false;
+    cutoutRafRef.current = requestAnimationFrame(() => {
+      cutoutRafRef.current = null;
       renderCutoutPreview(cutoutFeather, cutoutThreshold);
-      if (showResult && cutoutPreviewCanvasRef.current) {
-        canvasToObjectUrl(cutoutPreviewCanvasRef.current)
-          .then(url => {
-            if (previewUrlsRef.current.after) URL.revokeObjectURL(previewUrlsRef.current.after);
-            previewUrlsRef.current.after = url;
-            setAfterUrl(url);
-          })
-          .catch(() => {});
+      if (showResult) {
+        const fullRes = materializeFullResCutout(cutoutFeather, cutoutThreshold);
+        if (fullRes) {
+          canvasToObjectUrl(fullRes)
+            .then(url => {
+              if (cancelled) {
+                URL.revokeObjectURL(url);
+                return;
+              }
+              if (previewUrlsRef.current.after) URL.revokeObjectURL(previewUrlsRef.current.after);
+              previewUrlsRef.current.after = url;
+              setAfterUrl(url);
+            })
+            .catch(() => {});
+        }
       }
-    }, 25);
-    return () => clearTimeout(timer);
-  }, [cutoutFeather, cutoutThreshold, workspace, cutoutActive, showResult, renderCutoutPreview]);
+    });
+    return () => {
+      cancelled = true;
+      if (cutoutRafRef.current !== null) {
+        cancelAnimationFrame(cutoutRafRef.current);
+        cutoutRafRef.current = null;
+      }
+    };
+  }, [cutoutFeather, cutoutThreshold, workspace, cutoutActive, showResult, renderCutoutPreview, materializeFullResCutout]);
 
   useEffect(() => {
     busyRef.current = busy;
@@ -1216,7 +1305,7 @@ export default function App() {
   useEffect(() => {
     return () => {
       disposePreviewContext();
-      if (cutoutRafRef.current !== null) cancelAnimationFrame(cutoutRafRef.current);
+      disposeCutoutPreviewContext();
       if (autosaveTimerRef.current) {
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
@@ -1229,7 +1318,7 @@ export default function App() {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
       }
     };
-  }, [disposePreviewContext, revokePreviewUrls]);
+  }, [disposeCutoutPreviewContext, disposePreviewContext, revokePreviewUrls]);
 
   useEffect(() => {
     if (!showResult || showExport) {
@@ -1515,6 +1604,7 @@ export default function App() {
       reqIdRef.current += 1;
       setInferenceError(null);
       disposePreviewContext();
+      disposeCutoutPreviewContext();
       revokePreviewUrls();
       setBeforeUrl("");
       setAfterUrl("");
@@ -1750,7 +1840,12 @@ export default function App() {
 
   async function copyActiveImage(sourceLabel?: string) {
     if (busy || !fileName) return;
-    const targetCanvas = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+    let targetCanvas: HTMLCanvasElement | null = null;
+    if (workspace === "cutout" && cutoutActive) {
+      targetCanvas = materializeFullResCutout(cutoutFeather, cutoutThreshold);
+    } else {
+      targetCanvas = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+    }
     if (!targetCanvas) return;
     try {
       await writeCanvasToClipboard(targetCanvas);
@@ -2068,6 +2163,9 @@ export default function App() {
     const ctx = tCanvas.getContext("2d", { willReadFrequently: true })!;
     const isKeep = cutoutBrushMode === "keep";
     drawStrokePath(ctx, pts, cutoutBrushSize, isKeep, 75, 100);
+    cutoutHasTouchupRef.current = true;
+    cutoutFullResDirtyRef.current = true;
+    cutoutPreviewCtxRef.current?.invalidateTouchup();
     if (!cutoutHasTouchup) setCutoutHasTouchup(true);
     if (cutoutRafRef.current === null) {
       cutoutRafRef.current = requestAnimationFrame(() => {
@@ -3702,6 +3800,10 @@ export default function App() {
       touchup.width = w;
       touchup.height = h;
       cutoutTouchupCanvasRef.current = touchup;
+      cutoutPreviewCanvasRef.current = null;
+      cutoutHasTouchupRef.current = false;
+      cutoutFullResDirtyRef.current = true;
+      cutoutPreviewCtxRef.current?.invalidateTouchup();
 
       setCutoutHasTouchup(false);
       setShowResult(false);
@@ -3768,10 +3870,12 @@ export default function App() {
   }
 
   async function compareCutout() {
-    if (!cutoutSourceCanvasRef.current || !cutoutPreviewCanvasRef.current || busy) return;
+    if (!cutoutSourceCanvasRef.current || busy) return;
+    const fullRes = materializeFullResCutout(cutoutFeather, cutoutThreshold);
+    if (!fullRes) return;
     await showComparison(
       cutoutSourceCanvasRef.current,
-      cutoutPreviewCanvasRef.current,
+      fullRes,
       "Comparing original vs cutout. Drag divider or commit result.",
       "cutout"
     );
@@ -3781,6 +3885,9 @@ export default function App() {
     const tCanvas = cutoutTouchupCanvasRef.current;
     if (!tCanvas) return;
     tCanvas.getContext("2d")!.clearRect(0, 0, tCanvas.width, tCanvas.height);
+    cutoutHasTouchupRef.current = false;
+    cutoutFullResDirtyRef.current = true;
+    cutoutPreviewCtxRef.current?.invalidateTouchup();
     setCutoutHasTouchup(false);
     renderCutoutPreview(cutoutFeather, cutoutThreshold);
   }
@@ -3788,7 +3895,9 @@ export default function App() {
   function useResultAsInput() {
     const isCutoutResult = workspace === "cutout" || comparisonSource === "cutout";
     const res =
-      workspace === "cutout" && cutoutPreviewCanvasRef.current
+      workspace === "cutout" && cutoutActive
+        ? materializeFullResCutout(cutoutFeather, cutoutThreshold)
+        : workspace === "cutout" && cutoutPreviewCanvasRef.current
         ? cutoutPreviewCanvasRef.current
         : resultCanvasRef.current;
     if (!res) return;
@@ -3937,7 +4046,18 @@ export default function App() {
           {workspace !== "batch" && (
             <>
               <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title="Copy image as PNG (Ctrl+C)">Copy</button>
-              <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
+              <button
+                className="primary small-btn"
+                onClick={() => {
+                  if (workspace === "cutout" && cutoutActive) {
+                    materializeFullResCutout(cutoutFeather, cutoutThreshold);
+                  }
+                  setShowExport(true);
+                }}
+                disabled={!fileName || busy}
+              >
+                ↓ Export
+              </button>
             </>
           )}
         </div>
