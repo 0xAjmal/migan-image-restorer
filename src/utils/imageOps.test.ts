@@ -2,10 +2,14 @@ import { describe, expect, it, vi } from "vitest";
 import {
   applyCanvasAdjustments,
   applyPixelAdjustments,
+  computeHistogram,
   computePreviewProxyDimensions,
+  computeWhiteBalanceFromSample,
   createPreviewAdjustmentContext,
   DEFAULT_ADJUSTMENTS,
+  isDefaultAdjustments,
   MAX_PREVIEW_PROXY_EDGE,
+  rgbToHex,
   scaleAdjustmentsForProxy
 } from "./imageOps";
 
@@ -387,5 +391,118 @@ describe("createPreviewAdjustmentContext", () => {
     expect(metrics.getImageDataCalls).toBe(readsBefore + 1);
     const expectedAfterInvalidation = applyPixelAdjustments(srcPixels, 2, 1, adj, maskPixels);
     expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expectedAfterInvalidation));
+  });
+});
+
+describe("tonal recovery, vibrance, histogram, and eyedropper helpers", () => {
+  it("lifts dark shadows and recovers bright highlights while keeping outputs bounded in 0..255", () => {
+    const src = new Uint8ClampedArray([
+      25, 25, 25, 255,   // dark shadow pixel
+      128, 128, 128, 255, // midtone pixel
+      235, 235, 235, 255  // bright highlight pixel
+    ]);
+
+    const liftedShadows = applyPixelAdjustments(src, 3, 1, { ...DEFAULT_ADJUSTMENTS, shadows: 80 });
+    expect(liftedShadows[0]).toBeGreaterThan(55);
+    // Bright highlight should move far less than shadow
+    expect(liftedShadows[8] - src[8]).toBeLessThan(liftedShadows[0] - src[0]);
+
+    const pulledHighlights = applyPixelAdjustments(src, 3, 1, { ...DEFAULT_ADJUSTMENTS, highlights: -80 });
+    expect(pulledHighlights[8]).toBeLessThan(205);
+    // Dark shadow should move far less than highlight
+    expect(src[0] - pulledHighlights[0]).toBeLessThan(src[8] - pulledHighlights[8]);
+
+    // Extreme combinations remain cleanly clamped to 0..255
+    const extremeHigh = applyPixelAdjustments(src, 3, 1, {
+      ...DEFAULT_ADJUSTMENTS,
+      shadows: 100,
+      highlights: 100,
+      whites: 100,
+      blacks: 100
+    });
+    const extremeLow = applyPixelAdjustments(src, 3, 1, {
+      ...DEFAULT_ADJUSTMENTS,
+      shadows: -100,
+      highlights: -100,
+      whites: -100,
+      blacks: -100
+    });
+    for (let i = 0; i < src.length; i += 4) {
+      expect(extremeHigh[i]).toBeGreaterThanOrEqual(0);
+      expect(extremeHigh[i]).toBeLessThanOrEqual(255);
+      expect(extremeLow[i]).toBeGreaterThanOrEqual(0);
+      expect(extremeLow[i]).toBeLessThanOrEqual(255);
+    }
+    expect(extremeLow[0]).toBe(0);
+    expect(extremeHigh[8]).toBe(255);
+  });
+
+  it("boosts muted colors more than already saturated colors with vibrance and respects masks", () => {
+    const src = new Uint8ClampedArray([
+      130, 110, 100, 255, // muted warm tone
+      245, 20, 20, 255,   // highly saturated red
+      120, 120, 120, 255  // neutral gray
+    ]);
+    const out = applyPixelAdjustments(src, 3, 1, { ...DEFAULT_ADJUSTMENTS, vibrance: 80 });
+    // Muted color gains chroma (R - B increases)
+    expect(out[0] - out[2]).toBeGreaterThan(src[0] - src[2]);
+    // Neutral gray remains neutral
+    expect(out[8]).toBe(120);
+    expect(out[9]).toBe(120);
+    expect(out[10]).toBe(120);
+
+    // Mask-only tonal recovery leaves unmasked pixels untouched
+    const mask = new Uint8ClampedArray([
+      255, 255, 255, 255, // untouched
+      0, 0, 0, 255,       // adjusted
+      255, 255, 255, 255  // untouched
+    ]);
+    const maskedOut = applyPixelAdjustments(src, 3, 1, { ...DEFAULT_ADJUSTMENTS, shadows: 100, blacks: 50 }, mask);
+    expect(Array.from(maskedOut.slice(0, 4))).toEqual([130, 110, 100, 255]);
+    expect(Array.from(maskedOut.slice(8, 12))).toEqual([120, 120, 120, 255]);
+  });
+
+  it("computes histogram bin totals accurately and detects shadow and highlight clipping", () => {
+    const rgba = new Uint8ClampedArray([
+      0, 0, 0, 255,         // shadow clipped
+      120, 80, 40, 255,     // midtone
+      255, 255, 255, 255,   // highlight clipped
+      10, 20, 30, 0         // fully transparent (ignored)
+    ]);
+    const hist = computeHistogram(rgba);
+    const sum = (arr: Uint32Array) => arr.reduce((acc, v) => acc + v, 0);
+
+    expect(hist.totalPixels).toBe(3);
+    expect(sum(hist.r)).toBe(3);
+    expect(sum(hist.g)).toBe(3);
+    expect(sum(hist.b)).toBe(3);
+    expect(sum(hist.luma)).toBe(3);
+    expect(hist.r[0]).toBe(1);
+    expect(hist.r[120]).toBe(1);
+    expect(hist.r[255]).toBe(1);
+    expect(hist.shadowClipped).toBe(true);
+    expect(hist.highlightClipped).toBe(true);
+    expect(hist.shadowClipPct).toBeCloseTo(100 / 3, 2);
+    expect(hist.highlightClipPct).toBeCloseTo(100 / 3, 2);
+  });
+
+  it("calibrates white balance to neutralize a color cast and formats hex colors", () => {
+    const { temperature, tint } = computeWhiteBalanceFromSample(240, 225, 180);
+    expect(temperature).toBeLessThan(0);
+    expect(tint).toBeGreaterThan(0);
+
+    const neutralized = applyPixelAdjustments(
+      new Uint8ClampedArray([240, 225, 180, 255]),
+      1,
+      1,
+      { ...DEFAULT_ADJUSTMENTS, temperature, tint }
+    );
+    expect(Math.abs(neutralized[0] - neutralized[1])).toBeLessThanOrEqual(2);
+    expect(Math.abs(neutralized[1] - neutralized[2])).toBeLessThanOrEqual(2);
+
+    expect(rgbToHex(16, 185, 129)).toBe("#10b981");
+    expect(isDefaultAdjustments(DEFAULT_ADJUSTMENTS)).toBe(true);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, shadows: 5 })).toBe(false);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, vibrance: -10 })).toBe(false);
   });
 });

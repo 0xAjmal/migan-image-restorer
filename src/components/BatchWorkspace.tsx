@@ -8,11 +8,13 @@ import {
   type BatchRotateDeg
 } from "../utils/batchRunner";
 import { formatBytes, type ExportFormat } from "../utils/exportImage";
+import { findMatchingPresetId, type ColorPreset } from "../utils/colorPresets";
 import { DEFAULT_ADJUSTMENTS, type AdjustmentValues, type ResizeMode } from "../utils/imageOps";
 
 interface BatchWorkspaceProps {
   items: BatchQueueItem[];
   recipe: BatchRecipe;
+  presets: ColorPreset[];
   engine: "webgpu" | "wasm";
   running: boolean;
   zipping: boolean;
@@ -30,6 +32,11 @@ interface BatchWorkspaceProps {
 function summarizeAdjustments(adj: AdjustmentValues): string {
   if (isDefaultAdjustments(adj)) return "Default (no adjustments)";
   const parts: string[] = [];
+  if (adj.shadows !== 0) parts.push(`Shadows ${adj.shadows > 0 ? `+${adj.shadows}` : adj.shadows}`);
+  if (adj.highlights !== 0) parts.push(`Highlights ${adj.highlights > 0 ? `+${adj.highlights}` : adj.highlights}`);
+  if (adj.whites !== 0) parts.push(`Whites ${adj.whites > 0 ? `+${adj.whites}` : adj.whites}`);
+  if (adj.blacks !== 0) parts.push(`Blacks ${adj.blacks > 0 ? `+${adj.blacks}` : adj.blacks}`);
+  if (adj.vibrance !== 0) parts.push(`Vibrance ${adj.vibrance > 0 ? `+${adj.vibrance}` : adj.vibrance}`);
   if (adj.brightness !== 0) parts.push(`Brightness ${adj.brightness > 0 ? `+${adj.brightness}` : adj.brightness}`);
   if (adj.contrast !== 0) parts.push(`Contrast ${adj.contrast > 0 ? `+${adj.contrast}` : adj.contrast}`);
   if (adj.saturation !== 0) parts.push(`Saturation ${adj.saturation > 0 ? `+${adj.saturation}` : adj.saturation}`);
@@ -52,6 +59,7 @@ function formatLabel(format: ExportFormat, quality: number): string {
 export function BatchWorkspace({
   items,
   recipe,
+  presets,
   engine,
   running,
   zipping,
@@ -349,6 +357,44 @@ export function BatchWorkspace({
               </button>
             </div>
             <p className="batch-card-summary">{summarizeAdjustments(recipe.color.adjustments)}</p>
+            <div className="preset-bar">
+              <select
+                aria-label="Batch color preset"
+                className="full-select"
+                value={findMatchingPresetId(recipe.color.adjustments, presets)}
+                disabled={running}
+                onChange={e => {
+                  const id = e.target.value;
+                  if (!id) {
+                    updateRecipe("color", { adjustments: { ...DEFAULT_ADJUSTMENTS } });
+                    return;
+                  }
+                  const preset = presets.find(p => p.id === id);
+                  if (preset) {
+                    updateRecipe("color", {
+                      enabled: true,
+                      adjustments: { ...preset.adjustments }
+                    });
+                  }
+                }}
+              >
+                <option value="">
+                  {isDefaultAdjustments(recipe.color.adjustments) ? "Preset: Default" : "Preset: Custom"}
+                </option>
+                <optgroup label="Built-in Presets">
+                  {presets.filter(p => p.builtIn).map(p => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </optgroup>
+                {presets.some(p => !p.builtIn) && (
+                  <optgroup label="Saved Presets">
+                    {presets.filter(p => !p.builtIn).map(p => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </div>
             <button
               type="button"
               className="link-btn"
@@ -377,6 +423,29 @@ export function BatchWorkspace({
                   >
                     Reset
                   </button>
+                </div>
+                <div className="tone-group-label">Tone Recovery</div>
+                <div className="adj-sliders">
+                  <label>
+                    Shadows <b>{recipe.color.adjustments.shadows}</b>
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.shadows} disabled={running} onChange={e => updateAdj({ shadows: Number(e.target.value) })} />
+                  </label>
+                  <label>
+                    Highlights <b>{recipe.color.adjustments.highlights}</b>
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.highlights} disabled={running} onChange={e => updateAdj({ highlights: Number(e.target.value) })} />
+                  </label>
+                  <label>
+                    Whites <b>{recipe.color.adjustments.whites}</b>
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.whites} disabled={running} onChange={e => updateAdj({ whites: Number(e.target.value) })} />
+                  </label>
+                  <label>
+                    Blacks <b>{recipe.color.adjustments.blacks}</b>
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.blacks} disabled={running} onChange={e => updateAdj({ blacks: Number(e.target.value) })} />
+                  </label>
+                  <label>
+                    Vibrance <b>{recipe.color.adjustments.vibrance}</b>
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.vibrance} disabled={running} onChange={e => updateAdj({ vibrance: Number(e.target.value) })} />
+                  </label>
                 </div>
                 <div className="adj-sliders">
                   <label>

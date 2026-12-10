@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
 import { ExportModal } from "./components/ExportModal";
+import { HistogramView } from "./components/HistogramView";
 import { RecoveryBanner } from "./components/RecoveryBanner";
 import {
   SESSION_SCHEMA_VERSION,
@@ -37,20 +38,35 @@ import { formatBytes } from "./utils/exportImage";
 import {
   applyCanvasAdjustments,
   applyFrameToCanvas,
+  computeHistogram,
   computePreviewProxyDimensions,
+  computeWhiteBalanceFromSample,
   createPreviewAdjustmentContext,
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
   expandCanvasForOutpaint,
   fillTransparentForInpaint,
   flipCanvas,
+  isDefaultAdjustments,
   resizeCanvas,
+  rgbToHex,
   rotateCanvas,
   type AdjustmentValues,
   type ExpandBgMode,
+  type HistogramData,
   type PreviewAdjustmentContext,
   type ResizeMode
 } from "./utils/imageOps";
+import {
+  createCustomPreset,
+  deleteCustomPreset,
+  findMatchingPresetId,
+  getAllPresets,
+  loadCustomPresets,
+  renameCustomPreset,
+  saveCustomPresets,
+  type ColorPreset
+} from "./utils/colorPresets";
 import { isEditableTarget, isInteractiveSpaceTarget } from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 import {
@@ -79,6 +95,26 @@ type Status = "idle" | "loading" | "ready" | "running" | "error";
 type Tool = "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
+type EyedropperTarget =
+  | "wb"
+  | "textColor"
+  | "textStroke"
+  | "frameColor"
+  | "expandSolid"
+  | "cutoutCustomBg"
+  | null;
+
+function EyedropperIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M19.428 4.572a2.5 2.5 0 0 0-3.536 0l-2.121 2.121-1.414-1.414-1.414 1.414 1.414 1.414-6.364 6.364a2 2 0 0 0-.512.88l-.707 2.828a.5.5 0 0 0 .606.606l2.828-.707a2 2 0 0 0 .88-.512l6.364-6.364 1.414 1.414 1.414-1.414-1.414-1.414 2.121-2.121a2.5 2.5 0 0 0 0-3.536z" />
+    </svg>
+  );
+}
+
+function formatSignedValue(v: number): string {
+  return v > 0 ? `+${v}` : String(v);
+}
 
 const MAX_COMMANDS = 100;
 const LARGE_IMAGE_PIXELS = 4_000_000;
@@ -103,18 +139,7 @@ function hasActiveTextSelection(): boolean {
 }
 
 function isDefaultAdj(a: AdjustmentValues): boolean {
-  return (
-    a.brightness === 0 &&
-    a.contrast === 0 &&
-    a.saturation === 0 &&
-    a.exposure === 0 &&
-    a.temperature === 0 &&
-    a.tint === 0 &&
-    !a.grayscale &&
-    a.vignette === 0 &&
-    a.blur === 0 &&
-    a.pixelate === 1
-  );
+  return isDefaultAdjustments(a);
 }
 function canvasToObjectUrl(canvas: HTMLCanvasElement): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -351,6 +376,18 @@ export default function App() {
   const [straightenDeg, setStraightenDeg] = useState(0);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
   const [adjMaskOnly, setAdjMaskOnly] = useState(false);
+  const [histogram, setHistogram] = useState<HistogramData | null>(null);
+  const [editShowBefore, setEditShowBefore] = useState(false);
+  const [eyedropperTarget, setEyedropperTarget] = useState<EyedropperTarget>(null);
+  const [customPresets, setCustomPresets] = useState<ColorPreset[]>(() => loadCustomPresets());
+  const [presetEditorMode, setPresetEditorMode] = useState<"save" | "rename" | null>(null);
+  const [presetNameDraft, setPresetNameDraft] = useState("");
+  const allPresets = useMemo(() => getAllPresets(customPresets), [customPresets]);
+  const matchedPresetId = useMemo(() => findMatchingPresetId(adj, allPresets), [adj, allPresets]);
+  const matchedCustomPreset = useMemo(
+    () => customPresets.find(p => p.id === matchedPresetId) ?? null,
+    [customPresets, matchedPresetId]
+  );
   const [textActive, setTextActive] = useState(false);
   const [textInput, setTextInput] = useState("Double-click or type here");
   const [textFont, setTextFont] = useState("Manrope");
@@ -843,6 +880,8 @@ export default function App() {
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) {
       disposePreviewContext();
+      setHistogram(null);
+      setEditShowBefore(false);
       return;
     }
     const state = docStatesRef.current[docStateIdxRef.current];
@@ -875,8 +914,22 @@ export default function App() {
 
     cancelPreviewFrame();
 
-    if (isDefaultAdj(adj)) {
+    if (isDefaultAdj(adj) || editShowBefore) {
       restoreCommittedCanvas();
+      const stage = stageRef.current;
+      const { width, height } = computePreviewProxyDimensions(
+        state.canvas.width,
+        state.canvas.height,
+        stage?.clientWidth,
+        stage?.clientHeight,
+        window.devicePixelRatio || 1
+      );
+      if (!previewCtxRef.current) {
+        previewCtxRef.current = createPreviewAdjustmentContext();
+      }
+      previewCtxRef.current.syncSource(state.canvas, width, height);
+      const baseBuf = previewCtxRef.current.baseBuffer;
+      setHistogram(baseBuf ? computeHistogram(baseBuf) : null);
       return;
     }
     previewRafRef.current = requestAnimationFrame(() => {
@@ -903,6 +956,11 @@ export default function App() {
       );
       if (!preview) return;
 
+      const outBuf = previewCtxRef.current.outputBuffer;
+      if (outBuf) {
+        setHistogram(computeHistogram(outBuf));
+      }
+
       const baseCtx = currentBase.getContext("2d", { willReadFrequently: true })!;
       baseCtx.imageSmoothingEnabled = true;
       baseCtx.imageSmoothingQuality = "high";
@@ -923,7 +981,7 @@ export default function App() {
     return () => {
       cancelPreviewFrame();
     };
-  }, [adj, adjMaskOnly, workspace, showResult, fileName, docVersion, maskVersion, cancelPreviewFrame, restoreCommittedCanvas]);
+  }, [adj, adjMaskOnly, editShowBefore, workspace, showResult, fileName, docVersion, maskVersion, cancelPreviewFrame, restoreCommittedCanvas]);
 
   const clearCutoutState = useCallback(
     (restoreBase: boolean) => {
@@ -1094,6 +1152,9 @@ export default function App() {
         void copyActiveImageRef.current();
       } else if (e.key === "?") {
         setShowShortcuts(s => !s);
+      } else if (e.key === "Escape") {
+        setEyedropperTarget(null);
+        setPresetEditorMode(null);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -1641,8 +1702,139 @@ export default function App() {
     setMessage(opLabel);
   }
 
+  function toggleEyedropper(target: NonNullable<EyedropperTarget>) {
+    if (!fileName || busy || showResult) return;
+    setEyedropperTarget(prev => {
+      const next = prev === target ? null : target;
+      if (next === "wb") {
+        setMessage("White balance eyedropper active: click a neutral gray or white area on the canvas (Esc to cancel).");
+      } else if (next) {
+        setMessage("Color eyedropper active: click any pixel on the canvas to sample its color (Esc to cancel).");
+      } else {
+        setMessage("Eyedropper cancelled.");
+      }
+      return next;
+    });
+  }
+
+  function handleEyedropperSample(p: Point, target: NonNullable<EyedropperTarget>) {
+    const srcCanvas =
+      target === "wb"
+        ? docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current
+        : imageCanvas.current;
+    if (!srcCanvas || srcCanvas.width <= 0 || srcCanvas.height <= 0) {
+      setEyedropperTarget(null);
+      return;
+    }
+
+    const ctx = srcCanvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) {
+      setEyedropperTarget(null);
+      return;
+    }
+
+    const px = Math.max(0, Math.min(srcCanvas.width - 1, Math.floor(p.x)));
+    const py = Math.max(0, Math.min(srcCanvas.height - 1, Math.floor(p.y)));
+
+    if (target === "wb") {
+      // Average a 3x3 neighborhood to reduce film-grain noise when calibrating white balance
+      const x0 = Math.max(0, px - 1);
+      const y0 = Math.max(0, py - 1);
+      const sw = Math.min(srcCanvas.width - x0, 3);
+      const sh = Math.min(srcCanvas.height - y0, 3);
+      const data = ctx.getImageData(x0, y0, sw, sh).data;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let count = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] === 0) continue;
+        sumR += data[i];
+        sumG += data[i + 1];
+        sumB += data[i + 2];
+        count += 1;
+      }
+      if (count > 0) {
+        const { temperature, tint } = computeWhiteBalanceFromSample(
+          sumR / count,
+          sumG / count,
+          sumB / count
+        );
+        setAdj(a => ({ ...a, temperature, tint }));
+        setEditShowBefore(false);
+        setMessage(
+          `White balance calibrated from canvas (Temp ${formatSignedValue(temperature)}, Tint ${formatSignedValue(tint)}).`
+        );
+      }
+      setEyedropperTarget(null);
+      return;
+    }
+
+    const pixel = ctx.getImageData(px, py, 1, 1).data;
+    const hex = rgbToHex(pixel[0], pixel[1], pixel[2]);
+    let label = "color";
+    if (target === "textColor") {
+      setTextColor(hex);
+      label = "Text fill";
+    } else if (target === "textStroke") {
+      setTextStroke(hex);
+      label = "Text outline";
+    } else if (target === "frameColor") {
+      setFrameColor(hex);
+      label = "Frame";
+    } else if (target === "expandSolid") {
+      setExpandSolid(hex);
+      label = "Outpaint fill";
+    } else if (target === "cutoutCustomBg") {
+      setCutoutCustomBg(hex);
+      label = "Cutout backdrop";
+    }
+    setEyedropperTarget(null);
+    setMessage(`Sampled ${hex} for ${label}.`);
+  }
+
+  function commitPresetForm() {
+    const trimmed = presetNameDraft.trim();
+    if (!trimmed) return;
+    if (presetEditorMode === "save") {
+      const created = createCustomPreset(trimmed, adj);
+      const next = [...customPresets, created];
+      setCustomPresets(next);
+      const saved = saveCustomPresets(next);
+      setPresetEditorMode(null);
+      setPresetNameDraft("");
+      setMessage(
+        saved
+          ? `Saved color preset "${created.name}". Available in Edit and Batch.`
+          : `Added preset "${created.name}" for this session (localStorage unavailable).`
+      );
+    } else if (presetEditorMode === "rename" && matchedCustomPreset) {
+      const next = renameCustomPreset(customPresets, matchedCustomPreset.id, trimmed);
+      setCustomPresets(next);
+      saveCustomPresets(next);
+      setPresetEditorMode(null);
+      setPresetNameDraft("");
+      setMessage(`Renamed preset to "${trimmed}".`);
+    }
+  }
+
+  function handleDeleteCustomPreset(id: string) {
+    const target = customPresets.find(p => p.id === id);
+    if (!target) return;
+    const next = deleteCustomPreset(customPresets, id);
+    setCustomPresets(next);
+    saveCustomPresets(next);
+    setPresetEditorMode(null);
+    setMessage(`Deleted custom preset "${target.name}".`);
+  }
+
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (!maskCanvas.current || busy) return;
+    if (eyedropperTarget && !spaceDown && e.button === 0) {
+      const p = pointerPosition(e);
+      handleEyedropperSample(p, eyedropperTarget);
+      return;
+    }
     if (spaceDown || e.button === 1 || (!canPaint && !canCrop)) {
       panningRef.current = true;
       panStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
@@ -2006,6 +2198,8 @@ export default function App() {
     const out = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
     setAdj(DEFAULT_ADJUSTMENTS);
+    setEditShowBefore(false);
+    setEyedropperTarget(null);
     setMessage("Adjustments applied to working image.");
   }
 
@@ -2853,7 +3047,10 @@ export default function App() {
                 }
                 workspaceRef.current = tab;
                 setWorkspace(tab);
+                setEyedropperTarget(null);
+                setPresetEditorMode(null);
                 if (tab !== "edit") {
+                  setEditShowBefore(false);
                   setCropMode(false);
                   setCropRect(null);
                   paintOverlay(null);
@@ -2987,6 +3184,7 @@ export default function App() {
           <BatchWorkspace
             items={batchItems}
             recipe={batchRecipe}
+            presets={allPresets}
             engine={engine}
             running={batchRunning}
             zipping={batchZipping}
@@ -3010,11 +3208,43 @@ export default function App() {
                 <span>
                   {showResult
                     ? "COMPARISON"
+                    : eyedropperTarget
+                    ? `${workspace.toUpperCase()} · EYEDROPPER`
+                    : workspace === "edit" && editShowBefore
+                    ? "EDIT · BEFORE"
                     : workspace === "cutout"
                     ? "CUTOUT · PREVIEW"
                     : `${workspace.toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool.toUpperCase()) : canCrop ? "CROP" : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
+                  {workspace === "edit" && fileName && !showResult && (
+                    <>
+                      <button
+                        type="button"
+                        className={`subtle small-btn header-toggle-btn ${editShowBefore ? "active" : ""}`}
+                        aria-pressed={editShowBefore}
+                        onClick={() => setEditShowBefore(v => !v)}
+                        disabled={busy}
+                        title="Toggle between original committed image and live preview"
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
+                        </svg>
+                        Before / After
+                      </button>
+                      <button
+                        type="button"
+                        className={`subtle small-btn icon-only-btn ${eyedropperTarget === "wb" ? "active" : ""}`}
+                        aria-label="White balance eyedropper"
+                        aria-pressed={eyedropperTarget === "wb"}
+                        onClick={() => toggleEyedropper("wb")}
+                        disabled={busy}
+                        title="Sample neutral gray on canvas for White Balance"
+                      >
+                        <EyedropperIcon />
+                      </button>
+                    </>
+                  )}
                   {workspace === "cutout" && cutoutActive && !showResult && (
                     <button className="subtle small-btn" onClick={compareCutout} disabled={busy}>Compare</button>
                   )}
@@ -3056,7 +3286,7 @@ export default function App() {
                   />
                   <canvas
                     ref={overlayCanvas}
-                    className={`overlay-canvas ${spaceDown || (!canPaint && !canCrop) ? "panning" : ""}`}
+                    className={`overlay-canvas ${eyedropperTarget && !spaceDown ? "eyedropper" : spaceDown || (!canPaint && !canCrop) ? "panning" : ""}`}
                     style={{
                       display: fileName && !showResult ? "block" : "none",
                       opacity: workspace === "cutout" ? 0 : showMask || Boolean(cropRect) ? 1 : 0
@@ -3396,15 +3626,154 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="insp-section">
+                <div className="insp-section color-tone-card">
                   <div className="card-head">
-                    <div className="insp-title">Color & Tone</div>
+                    <div className="insp-title">Color &amp; Tone</div>
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}>Reset</button>
-                      <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={() => {
+                          setAdj(DEFAULT_ADJUSTMENTS);
+                          setEditShowBefore(false);
+                        }}
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        className="primary small-btn"
+                        onClick={applyAdjustments}
+                        disabled={!fileName || busy}
+                      >
+                        Apply
+                      </button>
                     </div>
                   </div>
-                  <div className="row-inputs">
+
+                  <HistogramView data={histogram} />
+
+                  <div className="preset-row">
+                    <select
+                      aria-label="Color preset"
+                      value={matchedPresetId}
+                      onChange={e => {
+                        const id = e.target.value;
+                        setPresetEditorMode(null);
+                        if (!id) {
+                          setAdj(DEFAULT_ADJUSTMENTS);
+                          return;
+                        }
+                        const found = allPresets.find(p => p.id === id);
+                        if (found) {
+                          setAdj({ ...found.adjustments });
+                          setEditShowBefore(false);
+                        }
+                      }}
+                    >
+                      <option value="">
+                        {isDefaultAdj(adj) ? "Default" : "Custom"}
+                      </option>
+                      <optgroup label="Built-in Presets">
+                        {allPresets.filter(p => p.builtIn).map(p => (
+                          <option key={p.id} value={p.id}>{p.name}</option>
+                        ))}
+                      </optgroup>
+                      {customPresets.length > 0 && (
+                        <optgroup label="Saved Presets">
+                          {customPresets.map(p => (
+                            <option key={p.id} value={p.id}>{p.name}</option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={() => {
+                        setPresetEditorMode(m => (m === "save" ? null : "save"));
+                        setPresetNameDraft("");
+                      }}
+                      title="Save current Color & Tone settings as a custom preset"
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      className={`subtle small-btn wb-btn ${eyedropperTarget === "wb" ? "active" : ""}`}
+                      aria-label="White balance eyedropper"
+                      aria-pressed={eyedropperTarget === "wb"}
+                      onClick={() => toggleEyedropper("wb")}
+                      disabled={!fileName || busy || showResult}
+                      title="Sample neutral gray on canvas to calibrate White Balance"
+                    >
+                      <EyedropperIcon />
+                      WB
+                    </button>
+                  </div>
+
+                  {presetEditorMode && (
+                    <div className="preset-form-row">
+                      <input
+                        type="text"
+                        aria-label={presetEditorMode === "save" ? "New preset name" : "Rename preset"}
+                        placeholder={presetEditorMode === "save" ? "Preset name…" : "New name…"}
+                        value={presetNameDraft}
+                        maxLength={48}
+                        onChange={e => setPresetNameDraft(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitPresetForm();
+                          } else if (e.key === "Escape") {
+                            setPresetEditorMode(null);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="primary small-btn"
+                        onClick={commitPresetForm}
+                        disabled={!presetNameDraft.trim()}
+                      >
+                        {presetEditorMode === "save" ? "Save" : "Rename"}
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={() => setPresetEditorMode(null)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+
+                  {matchedCustomPreset && !presetEditorMode && (
+                    <div className="preset-manage-row">
+                      <span className="hint-text">Saved preset</span>
+                      <div className="row-inputs">
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => {
+                            setPresetEditorMode("rename");
+                            setPresetNameDraft(matchedCustomPreset.name);
+                          }}
+                        >
+                          Rename
+                        </button>
+                        <button
+                          type="button"
+                          className="link-btn danger-link"
+                          onClick={() => handleDeleteCustomPreset(matchedCustomPreset.id)}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="row-inputs check-grid-2">
                     <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
                     <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>
                       <input type="checkbox" checked={adjMaskOnly} disabled={!hasMask} onChange={e => setAdjMaskOnly(e.target.checked)} />
@@ -3429,16 +3798,72 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  <div className="adj-sliders">
-                    <label>Brightness <b>{adj.brightness}</b><input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} /></label>
-                    <label>Contrast <b>{adj.contrast}</b><input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} /></label>
-                    <label>Saturation <b>{adj.saturation}</b><input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} /></label>
-                    <label>Exposure <b>{adj.exposure}</b><input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} /></label>
-                    <label>Temp <b>{adj.temperature}</b><input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} /></label>
-                    <label>Tint <b>{adj.tint}</b><input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} /></label>
-                    <label>Vignette <b>{adj.vignette}%</b><input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} /></label>
-                    <label>Blur <b>{adj.blur}px</b><input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} /></label>
-                    <label>Pixelate <b>{adj.pixelate}px</b><input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} /></label>
+
+                  <div className="tone-group">
+                    <div className="tone-group-label">Tone Recovery</div>
+                    <div className="adj-sliders-col">
+                      <label className="slider-field">
+                        <span>Shadows <b className={adj.shadows !== 0 ? "changed" : ""}>{formatSignedValue(adj.shadows)}</b></span>
+                        <input type="range" min={-100} max={100} value={adj.shadows} onChange={e => setAdj(a => ({ ...a, shadows: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Highlights <b className={adj.highlights !== 0 ? "changed" : ""}>{formatSignedValue(adj.highlights)}</b></span>
+                        <input type="range" min={-100} max={100} value={adj.highlights} onChange={e => setAdj(a => ({ ...a, highlights: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Whites <b className={adj.whites !== 0 ? "changed" : ""}>{formatSignedValue(adj.whites)}</b></span>
+                        <input type="range" min={-100} max={100} value={adj.whites} onChange={e => setAdj(a => ({ ...a, whites: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Blacks <b className={adj.blacks !== 0 ? "changed" : ""}>{formatSignedValue(adj.blacks)}</b></span>
+                        <input type="range" min={-100} max={100} value={adj.blacks} onChange={e => setAdj(a => ({ ...a, blacks: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Vibrance <b className={adj.vibrance !== 0 ? "changed" : ""}>{formatSignedValue(adj.vibrance)}</b></span>
+                        <input type="range" min={-100} max={100} value={adj.vibrance} onChange={e => setAdj(a => ({ ...a, vibrance: Number(e.target.value) }))} />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="tone-group">
+                    <div className="adj-sliders-col">
+                      <label className="slider-field">
+                        <span>Brightness <b className={adj.brightness !== 0 ? "changed" : ""}>{formatSignedValue(adj.brightness)}</b></span>
+                        <input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Contrast <b className={adj.contrast !== 0 ? "changed" : ""}>{formatSignedValue(adj.contrast)}</b></span>
+                        <input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Saturation <b className={adj.saturation !== 0 ? "changed" : ""}>{formatSignedValue(adj.saturation)}</b></span>
+                        <input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Exposure <b className={adj.exposure !== 0 ? "changed" : ""}>{formatSignedValue(adj.exposure)}</b></span>
+                        <input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Temp <b className={adj.temperature !== 0 ? "changed" : ""}>{formatSignedValue(adj.temperature)}</b></span>
+                        <input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Tint <b className={adj.tint !== 0 ? "changed" : ""}>{formatSignedValue(adj.tint)}</b></span>
+                        <input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Vignette <b className={adj.vignette !== 0 ? "changed" : ""}>{adj.vignette}%</b></span>
+                        <input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Blur <b className={adj.blur !== 0 ? "changed" : ""}>{adj.blur}px</b></span>
+                        <input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} />
+                      </label>
+                      <label className="slider-field">
+                        <span>Pixelate <b className={adj.pixelate > 1 ? "changed" : ""}>{adj.pixelate}px</b></span>
+                        <input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} />
+                      </label>
+                    </div>
                   </div>
                 </div>
 
@@ -3462,14 +3887,53 @@ export default function App() {
                   </div>
                   <div className="row-inputs">
                     <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
-                    <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
-                    <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
+                    <span className="color-pick-group">
+                      <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" aria-label="Text fill color" />
+                      <button
+                        type="button"
+                        className={`subtle small-btn icon-only-btn ${eyedropperTarget === "textColor" ? "active" : ""}`}
+                        aria-label="Sample text fill color from canvas"
+                        aria-pressed={eyedropperTarget === "textColor"}
+                        onClick={() => toggleEyedropper("textColor")}
+                        disabled={!fileName || busy || showResult}
+                        title="Sample text fill color from canvas"
+                      >
+                        <EyedropperIcon />
+                      </button>
+                    </span>
+                    <span className="color-pick-group">
+                      <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" aria-label="Text outline color" />
+                      <button
+                        type="button"
+                        className={`subtle small-btn icon-only-btn ${eyedropperTarget === "textStroke" ? "active" : ""}`}
+                        aria-label="Sample text outline color from canvas"
+                        aria-pressed={eyedropperTarget === "textStroke"}
+                        onClick={() => toggleEyedropper("textStroke")}
+                        disabled={!fileName || busy || showResult}
+                        title="Sample text outline color from canvas"
+                      >
+                        <EyedropperIcon />
+                      </button>
+                    </span>
                   </div>
                   <div className="insp-title" style={{ marginTop: 6 }}>Frame</div>
                   <div className="row-inputs">
                     <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
                     <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
-                    <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
+                    <span className="color-pick-group">
+                      <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} aria-label="Frame color" />
+                      <button
+                        type="button"
+                        className={`subtle small-btn icon-only-btn ${eyedropperTarget === "frameColor" ? "active" : ""}`}
+                        aria-label="Sample frame color from canvas"
+                        aria-pressed={eyedropperTarget === "frameColor"}
+                        onClick={() => toggleEyedropper("frameColor")}
+                        disabled={!fileName || busy || showResult}
+                        title="Sample frame color from canvas"
+                      >
+                        <EyedropperIcon />
+                      </button>
+                    </span>
                     <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
                   </div>
                 </div>
@@ -3533,7 +3997,22 @@ export default function App() {
                       <option value="edge">Edge Extend</option>
                       <option value="solid">Solid Color</option>
                     </select>
-                    {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
+                    {expandBg === "solid" && (
+                      <span className="color-pick-group">
+                        <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} aria-label="Outpaint solid fill color" />
+                        <button
+                          type="button"
+                          className={`subtle small-btn icon-only-btn ${eyedropperTarget === "expandSolid" ? "active" : ""}`}
+                          aria-label="Sample outpaint fill color from canvas"
+                          aria-pressed={eyedropperTarget === "expandSolid"}
+                          onClick={() => toggleEyedropper("expandSolid")}
+                          disabled={!fileName || busy || showResult}
+                          title="Sample outpaint fill color from canvas"
+                        >
+                          <EyedropperIcon />
+                        </button>
+                      </span>
+                    )}
                   </div>
                   <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
                 </div>
@@ -3639,15 +4118,28 @@ export default function App() {
                     ))}
                   </div>
                   {cutoutBackdrop === "custom" && (
-                    <label className="cutout-color-row">
+                    <div className="cutout-color-row">
                       <span>Backdrop color ({cutoutCustomBg})</span>
-                      <input
-                        type="color"
-                        aria-label="Custom backdrop color"
-                        value={cutoutCustomBg}
-                        onChange={e => setCutoutCustomBg(e.target.value)}
-                      />
-                    </label>
+                      <span className="color-pick-group">
+                        <input
+                          type="color"
+                          aria-label="Custom backdrop color"
+                          value={cutoutCustomBg}
+                          onChange={e => setCutoutCustomBg(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className={`subtle small-btn icon-only-btn ${eyedropperTarget === "cutoutCustomBg" ? "active" : ""}`}
+                          aria-label="Sample cutout backdrop color from canvas"
+                          aria-pressed={eyedropperTarget === "cutoutCustomBg"}
+                          onClick={() => toggleEyedropper("cutoutCustomBg")}
+                          disabled={!fileName || busy || showResult}
+                          title="Sample cutout backdrop color from canvas"
+                        >
+                          <EyedropperIcon />
+                        </button>
+                      </span>
+                    </div>
                   )}
                 </div>
 
