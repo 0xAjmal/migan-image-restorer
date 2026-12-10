@@ -23,7 +23,7 @@ export type EditOperation =
   | { id: string; kind: "restore"; label: string; regions: number }
   | { id: string; kind: "enhance"; label: string; scale: number };
 
-export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
+export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "batch";
 
 export const SESSION_SCHEMA_VERSION = 1;
 
