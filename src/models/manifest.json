@@ -1,0 +1,17 @@
+{
+  "migan": {
+    "localFile": "migan_pipeline_v2.onnx",
+    "url": "https://huggingface.co/edgetools/migan/resolve/9d6739f43236827151267aa44b71b930de5edf19/migan_pipeline_v2.onnx",
+    "sha256": "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b"
+  },
+  "span2x": {
+    "localFile": "2x-spanx2-ch48.onnx",
+    "url": "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/2x-spanx2-ch48.onnx",
+    "sha256": "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a"
+  },
+  "span4x": {
+    "localFile": "4x-ClearRealityV1-fp32-opset17.onnx",
+    "url": "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx",
+    "sha256": "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce"
+  }
+}

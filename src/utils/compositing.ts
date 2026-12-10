@@ -6,7 +6,7 @@ export function compositeMaskedRegion(
   originalRgba: Uint8ClampedArray,
   repairedRgba: Uint8ClampedArray,
   maskRgba: Uint8ClampedArray
-): Uint8ClampedArray {
+): Uint8ClampedArray<ArrayBuffer> {
   const out = new Uint8ClampedArray(originalRgba.length);
   for (let p = 0; p < originalRgba.length; p += 4) {
     const alpha = 1 - maskRgba[p] / 255;
@@ -41,7 +41,7 @@ export function applySharpenAndGrain(
   detailPct: number,
   grainPct: number,
   maskRgba?: Uint8ClampedArray
-): Uint8ClampedArray {
+): Uint8ClampedArray<ArrayBuffer> {
   const out = new Uint8ClampedArray(srcRgba.length);
   const amount = (detailPct / 100) * 1.6;
   const grainAmp = (grainPct / 100) * 28;

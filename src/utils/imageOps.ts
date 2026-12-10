@@ -122,7 +122,7 @@ export function applyPixelAdjustments(
   h: number,
   adj: AdjustmentValues,
   maskRgba?: Uint8ClampedArray
-): Uint8ClampedArray {
+): Uint8ClampedArray<ArrayBuffer> {
   const out = new Uint8ClampedArray(srcRgba.length);
   const bright = (adj.brightness / 100) * 255;
   const expGain = Math.pow(2, adj.exposure / 50);
@@ -218,7 +218,7 @@ export function applyCanvasAdjustments(
   const out = document.createElement("canvas");
   out.width = w;
   out.height = h;
-  out.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(adjusted), w, h), 0, 0);
+  out.getContext("2d")!.putImageData(new ImageData(adjusted, w, h), 0, 0);
   return out;
 }
 
