@@ -2,9 +2,55 @@ import { describe, expect, it } from "vitest";
 import {
   buildDeterministicOutputName,
   crc32,
+  crc32Finalize,
+  crc32Update,
   createZipBlob,
   deduplicateFilenames
 } from "./zipPackager";
+
+async function parseZipArchive(zipBlob: Blob) {
+  const buf = await zipBlob.arrayBuffer();
+  const view = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+  const decoder = new TextDecoder();
+
+  const eocdOffset = bytes.byteLength - 22;
+  expect(view.getUint32(eocdOffset, true)).toBe(0x06054b50);
+  const entriesOnDisk = view.getUint16(eocdOffset + 8, true);
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const cdSize = view.getUint32(eocdOffset + 12, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  expect(entriesOnDisk).toBe(totalEntries);
+  expect(cdOffset + cdSize).toBe(eocdOffset);
+
+  let ptr = cdOffset;
+  const entries: { name: string; crc: number; size: number; data: Uint8Array }[] = [];
+  for (let i = 0; i < totalEntries; i++) {
+    expect(view.getUint32(ptr, true)).toBe(0x02014b50);
+    const expectedCrc = view.getUint32(ptr + 16, true);
+    const compressedSize = view.getUint32(ptr + 20, true);
+    const uncompressedSize = view.getUint32(ptr + 24, true);
+    const nameLen = view.getUint16(ptr + 28, true);
+    const localHeaderOffset = view.getUint32(ptr + 42, true);
+    expect(compressedSize).toBe(uncompressedSize);
+    const name = decoder.decode(bytes.slice(ptr + 46, ptr + 46 + nameLen));
+
+    expect(view.getUint32(localHeaderOffset, true)).toBe(0x04034b50);
+    expect(view.getUint32(localHeaderOffset + 14, true)).toBe(expectedCrc);
+    expect(view.getUint32(localHeaderOffset + 18, true)).toBe(compressedSize);
+    expect(view.getUint32(localHeaderOffset + 22, true)).toBe(uncompressedSize);
+    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const payloadStart = localHeaderOffset + 30 + localNameLen;
+    const payload = bytes.slice(payloadStart, payloadStart + compressedSize);
+    expect(crc32(payload)).toBe(expectedCrc);
+
+    entries.push({ name, crc: expectedCrc, size: compressedSize, data: payload });
+    ptr += 46 + nameLen;
+  }
+
+  expect(ptr).toBe(eocdOffset);
+  return { totalEntries, entries, byteLength: bytes.byteLength };
+}
 
 describe("zipPackager", () => {
   it("computes standard IEEE 802.3 CRC-32 checksums", () => {
@@ -74,5 +120,131 @@ describe("zipPackager", () => {
     expect(extracted.map(e => e.name)).toEqual(["photo-a.webp", "photo-a-2.webp"]);
     expect(Array.from(extracted[0].data)).toEqual(Array.from(contentA));
     expect(Array.from(extracted[1].data)).toEqual(Array.from(contentB));
+  });
+
+  it("matches full-buffer crc32 when updated incrementally across arbitrary chunk sizes", () => {
+    const payload = new Uint8Array(1024 * 1024 + 137);
+    for (let i = 0; i < payload.length; i++) {
+      payload[i] = (i * 31 + 17) & 0xff;
+    }
+    const expected = crc32(payload);
+
+    // Split across uneven chunk boundaries including empty slices
+    const boundaries = [0, 1, 7, 4096, 512 * 1024, 512 * 1024, 900_000, payload.length];
+    let state = 0xffffffff;
+    for (let i = 0; i < boundaries.length - 1; i++) {
+      state = crc32Update(state, payload.subarray(boundaries[i], boundaries[i + 1]));
+    }
+    expect(crc32Finalize(state)).toBe(expected);
+    expect(crc32Finalize(crc32Update(0xffffffff, new Uint8Array(0)))).toBe(0);
+    expect(crc32(new Uint8Array(0))).toBe(0);
+  });
+
+  it("produces a valid archive for multi-megabyte entries spanning multiple 512 KB chunks", async () => {
+    const sizeA = 2 * 1024 * 1024 + 333;
+    const sizeB = 1.5 * 1024 * 1024 + 77;
+    const dataA = new Uint8Array(sizeA);
+    const dataB = new Uint8Array(sizeB);
+    for (let i = 0; i < sizeA; i += 257) dataA[i] = (i * 13) & 0xff;
+    for (let i = 0; i < sizeB; i += 193) dataB[i] = (i * 29 + 5) & 0xff;
+
+    const zipBlob = await createZipBlob([
+      { name: "large-a.webp", blob: new Blob([dataA], { type: "image/webp" }) },
+      { name: "large-b.webp", blob: new Blob([dataB], { type: "image/webp" }) }
+    ]);
+
+    const parsed = await parseZipArchive(zipBlob);
+    expect(parsed.totalEntries).toBe(2);
+    expect(parsed.entries[0].name).toBe("large-a.webp");
+    expect(parsed.entries[0].size).toBe(sizeA);
+    expect(parsed.entries[0].crc).toBe(crc32(dataA));
+    expect(parsed.entries[0].data[0]).toBe(dataA[0]);
+    expect(parsed.entries[0].data[sizeA - 1]).toBe(dataA[sizeA - 1]);
+
+    expect(parsed.entries[1].name).toBe("large-b.webp");
+    expect(parsed.entries[1].size).toBe(sizeB);
+    expect(parsed.entries[1].crc).toBe(crc32(dataB));
+    expect(parsed.entries[1].data[0]).toBe(dataB[0]);
+    expect(parsed.entries[1].data[sizeB - 1]).toBe(dataB[sizeB - 1]);
+  });
+
+  it("handles empty entry lists and 0-byte Blobs with valid EOCD and CRC-32 of 0", async () => {
+    const emptyArchive = await createZipBlob([]);
+    expect(emptyArchive.type).toBe("application/zip");
+    const parsedEmpty = await parseZipArchive(emptyArchive);
+    expect(parsedEmpty.totalEntries).toBe(0);
+    expect(parsedEmpty.byteLength).toBe(22);
+
+    const zeroEntryArchive = await createZipBlob([
+      { name: "empty.webp", blob: new Blob([], { type: "image/webp" }) }
+    ]);
+    const parsedZero = await parseZipArchive(zeroEntryArchive);
+    expect(parsedZero.totalEntries).toBe(1);
+    expect(parsedZero.entries[0].name).toBe("empty.webp");
+    expect(parsedZero.entries[0].size).toBe(0);
+    expect(parsedZero.entries[0].crc).toBe(0);
+    expect(parsedZero.entries[0].data.byteLength).toBe(0);
+  });
+
+  it("falls back to blob.slice() when stream() is unavailable and arrayBuffer() for non-Blob mocks", async () => {
+    const sliceBytes = new Uint8Array(600 * 1024);
+    for (let i = 0; i < sliceBytes.length; i += 101) sliceBytes[i] = i & 0xff;
+    const blobWithoutStream = new Blob([sliceBytes], { type: "image/webp" });
+    Object.defineProperty(blobWithoutStream, "stream", { value: undefined });
+
+    const mockBytes = new TextEncoder().encode("mock-entry-payload");
+    const mockBlob = {
+      size: mockBytes.byteLength,
+      type: "image/webp",
+      arrayBuffer: async () => mockBytes.buffer.slice(mockBytes.byteOffset, mockBytes.byteOffset + mockBytes.byteLength)
+    } as unknown as Blob;
+
+    const zipBlob = await createZipBlob([
+      { name: "sliced.webp", blob: blobWithoutStream },
+      { name: "mocked.webp", blob: mockBlob }
+    ]);
+
+    const parsed = await parseZipArchive(zipBlob);
+    expect(parsed.totalEntries).toBe(2);
+    expect(parsed.entries[0].name).toBe("sliced.webp");
+    expect(parsed.entries[0].size).toBe(sliceBytes.byteLength);
+    expect(parsed.entries[0].crc).toBe(crc32(sliceBytes));
+
+    expect(parsed.entries[1].name).toBe("mocked.webp");
+    expect(parsed.entries[1].size).toBe(mockBytes.byteLength);
+    expect(parsed.entries[1].crc).toBe(crc32(mockBytes));
+    expect(Array.from(parsed.entries[1].data)).toEqual(Array.from(mockBytes));
+  });
+
+  it("keeps main-thread timer gaps bounded under 50 ms while packaging a large batch", async () => {
+    const entries = Array.from({ length: 20 }, (_, i) => {
+      const buf = new Uint8Array(2 * 1024 * 1024);
+      buf[0] = i;
+      buf[buf.length - 1] = 255 - i;
+      return {
+        name: `batch-${i}.webp`,
+        blob: new Blob([buf], { type: "image/webp" })
+      };
+    });
+
+    let maxGapMs = 0;
+    let lastTick = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      const gap = now - lastTick;
+      if (gap > maxGapMs) maxGapMs = gap;
+      lastTick = now;
+    }, 5);
+
+    try {
+      const zipBlob = await createZipBlob(entries);
+      const finalGap = performance.now() - lastTick;
+      if (finalGap > maxGapMs) maxGapMs = finalGap;
+      expect(zipBlob.size).toBeGreaterThan(20 * 2 * 1024 * 1024);
+    } finally {
+      clearInterval(timer);
+    }
+
+    expect(maxGapMs).toBeLessThan(50);
   });
 });

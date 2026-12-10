@@ -13,12 +13,130 @@ const CRC32_TABLE = (() => {
   return table;
 })();
 
-export function crc32(data: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < data.length; i++) {
-    crc = CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+const CRC32_INITIAL = 0xffffffff;
+const CRC_CHUNK_SIZE = 512 * 1024;
+const YIELD_BUDGET_MS = 8;
+
+type YieldScheduler = {
+  yield?: () => Promise<void>;
+};
+
+interface YieldState {
+  lastYieldAt: number;
+}
+
+function nowMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+async function yieldToMainThread(): Promise<void> {
+  const scheduler = (globalThis as typeof globalThis & { scheduler?: YieldScheduler }).scheduler;
+  if (typeof scheduler?.yield === "function") {
+    await scheduler.yield();
+    return;
   }
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+}
+
+async function maybeYield(state: YieldState): Promise<void> {
+  if (nowMs() - state.lastYieldAt >= YIELD_BUDGET_MS) {
+    await yieldToMainThread();
+    state.lastYieldAt = nowMs();
+  }
+}
+
+export function crc32Update(crc: number, data: Uint8Array): number {
+  let next = crc >>> 0;
+  for (let i = 0; i < data.length; i++) {
+    next = CRC32_TABLE[(next ^ data[i]) & 0xff] ^ (next >>> 8);
+  }
+  return next >>> 0;
+}
+
+export function crc32Finalize(crc: number): number {
   return (crc ^ 0xffffffff) >>> 0;
+}
+
+export function crc32(data: Uint8Array): number {
+  return crc32Finalize(crc32Update(CRC32_INITIAL, data));
+}
+
+async function hashUint8ArrayChunked(
+  crc: number,
+  data: Uint8Array,
+  state: YieldState
+): Promise<number> {
+  let nextCrc = crc;
+  for (let offset = 0; offset < data.byteLength; offset += CRC_CHUNK_SIZE) {
+    const end = Math.min(offset + CRC_CHUNK_SIZE, data.byteLength);
+    nextCrc = crc32Update(nextCrc, data.subarray(offset, end));
+    await maybeYield(state);
+  }
+  return nextCrc;
+}
+
+async function hashBlobEntry(
+  blob: Blob,
+  state: YieldState
+): Promise<{ checksum: number; size: number; part: BlobPart }> {
+  const isRealBlob = typeof Blob !== "undefined" && blob instanceof Blob;
+
+  if (!isRealBlob) {
+    const payload = new Uint8Array(await blob.arrayBuffer());
+    const crc = await hashUint8ArrayChunked(CRC32_INITIAL, payload, state);
+    return {
+      checksum: crc32Finalize(crc),
+      size: payload.byteLength,
+      part: payload
+    };
+  }
+
+  let crc = CRC32_INITIAL;
+  let size = 0;
+
+  if (typeof blob.stream === "function") {
+    const reader = blob.stream().getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          crc = await hashUint8ArrayChunked(crc, value, state);
+          size += value.byteLength;
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return {
+      checksum: crc32Finalize(crc),
+      size,
+      part: blob
+    };
+  }
+
+  if (typeof blob.slice === "function") {
+    for (let pos = 0; pos < blob.size; pos += CRC_CHUNK_SIZE) {
+      const end = Math.min(pos + CRC_CHUNK_SIZE, blob.size);
+      const chunk = new Uint8Array(await blob.slice(pos, end).arrayBuffer());
+      crc = crc32Update(crc, chunk);
+      size += chunk.byteLength;
+      await maybeYield(state);
+    }
+    return {
+      checksum: crc32Finalize(crc),
+      size,
+      part: blob
+    };
+  }
+
+  const payload = new Uint8Array(await blob.arrayBuffer());
+  crc = await hashUint8ArrayChunked(crc, payload, state);
+  return {
+    checksum: crc32Finalize(crc),
+    size: payload.byteLength,
+    part: blob
+  };
 }
 
 /**
@@ -97,13 +215,12 @@ export async function createZipBlob(entries: ZipEntryInput[], timestamp = new Da
 
   const localParts: BlobPart[] = [];
   const centralParts: Uint8Array[] = [];
+  const yieldState: YieldState = { lastYieldAt: nowMs() };
   let offset = 0;
 
   for (let i = 0; i < entries.length; i++) {
     const nameBytes = encoder.encode(uniqueNames[i]);
-    const payload = new Uint8Array(await entries[i].blob.arrayBuffer());
-    const checksum = crc32(payload);
-    const size = payload.byteLength;
+    const { checksum, size, part } = await hashBlobEntry(entries[i].blob, yieldState);
 
     // Local file header (30 bytes + filename)
     const localHeader = new Uint8Array(30 + nameBytes.length);
@@ -143,9 +260,10 @@ export async function createZipBlob(entries: ZipEntryInput[], timestamp = new Da
     cv.setUint32(42, offset, true); // Relative offset of local header
     centralHeader.set(nameBytes, 46);
 
-    localParts.push(localHeader, payload);
+    localParts.push(localHeader, part);
     centralParts.push(centralHeader);
     offset += localHeader.byteLength + size;
+    await maybeYield(yieldState);
   }
 
   let centralSize = 0;
