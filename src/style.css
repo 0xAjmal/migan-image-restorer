@@ -143,6 +143,9 @@ a:focus-visible,
 .zoom-pill button:focus-visible { position: relative; z-index: 1; }
 .zoom-pill button:hover:not(:disabled), .zoom-pill button.active-mini { background: var(--surface-pill-active); color: var(--accent-primary); }
 .zoom-pill span { font: 10px 'DM Mono'; color: var(--text-secondary); padding: 0 6px; min-width: 40px; text-align: center; }
+.hold-original-btn { gap: 5px; user-select: none; }
+.kbd-hint { display: inline-flex; align-items: center; padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border-control); background: var(--surface-subtle); color: var(--text-control); font: 9px 'DM Mono'; line-height: 1.2; }
+.hold-original-btn.active-mini .kbd-hint { border-color: var(--accent-primary); color: var(--accent-primary); }
 
 .check-pill { display: inline-flex; align-items: center; gap: 6px; font: 10px 'DM Mono'; color: var(--text-secondary); padding: 6px 10px; border: 1px solid var(--border-control); border-radius: 7px; background: var(--surface-pill); cursor: pointer; }
 .check-pill input { accent-color: var(--accent-primary); }
@@ -213,6 +216,15 @@ button:disabled { opacity: .4; cursor: not-allowed; }
 .brush-cursor-ring.eraser { border-style: dashed; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.8); }
 .brush-cursor-ring.is-clamped::after { content: ""; position: absolute; top: 50%; left: 50%; width: 2px; height: 2px; border-radius: 50%; transform: translate(-50%, -50%); background: rgba(255, 255, 255, 0.95); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.75); }
 .compare-box { position: relative; display: inline-block; user-select: none; touch-action: none; cursor: ew-resize; }
+.compare-box.holding-original { cursor: default; }
+.canvas-stage.panning,
+.canvas-stage.panning .overlay-canvas,
+.canvas-stage.panning .compare-box,
+.canvas-stage.panning .side-by-side { cursor: grab; }
+.canvas-stage.is-panning,
+.canvas-stage.is-panning .overlay-canvas,
+.canvas-stage.is-panning .compare-box,
+.canvas-stage.is-panning .side-by-side { cursor: grabbing; }
 .compare-after { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .compare-divider { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--accent-primary); box-shadow: var(--shadow-divider); transform: translateX(-1px); pointer-events: none; }
 .compare-handle { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 28px; height: 28px; border-radius: 50%; background: var(--surface-panel); border: 2px solid var(--accent-primary); color: var(--accent-primary); display: grid; place-items: center; font-size: 12px; font-weight: 700; }

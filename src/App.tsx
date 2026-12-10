@@ -120,6 +120,13 @@ import {
   saveSessionRecord
 } from "./utils/sessionStorage";
 import { createZipBlob } from "./utils/zipPackager";
+import {
+  computeActualPixelsZoom,
+  shouldInterceptTabOriginal,
+  shouldPreserveViewportOnLoad,
+  shouldStartStagePan,
+  shouldUpdateCompareSplit
+} from "./utils/viewport";
 type Engine = "webgpu" | "wasm";
 type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
 type CutoutBackdrop = "transparent" | "white" | "black" | "custom";
@@ -314,6 +321,9 @@ export default function App() {
     pointerType: "mouse"
   });
   const syncBrushCursorRef = useRef<() => void>(() => {});
+  const compareAfterImgRef = useRef<HTMLImageElement>(null);
+  const sideAfterImgRef = useRef<HTMLImageElement>(null);
+  const holdingOriginalImgRef = useRef<HTMLImageElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const batchFileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
@@ -477,6 +487,7 @@ export default function App() {
   const [showResult, setShowResult] = useState(false);
   const [comparisonSource, setComparisonSource] = useState<ComparisonSource>(null);
   const [compareLayout, setCompareLayout] = useState<CompareLayout>("slider");
+  const [holdingOriginal, setHoldingOriginal] = useState(false);
   const [beforeUrl, setBeforeUrl] = useState("");
   const [afterUrl, setAfterUrl] = useState("");
   const [split, setSplit] = useState(50);
@@ -484,6 +495,7 @@ export default function App() {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
   const [spaceDown, setSpaceDown] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
   const [cropRect, setCropRect] = useState<Rect | null>(null);
   const [cropPreset, setCropPreset] = useState<CropAspectPreset | null>("free");
   const [cropRatioOverride, setCropRatioOverride] = useState<number | null>(null);
@@ -837,13 +849,21 @@ export default function App() {
       source: HTMLCanvasElement,
       crop?: Rect,
       customMask?: HTMLCanvasElement,
-      options?: { preserveComparison?: boolean }
+      options?: { preserveComparison?: boolean; preserveViewport?: boolean }
     ) => {
       const base = imageCanvas.current;
       const preview = previewCanvas.current;
       const mask = maskCanvas.current;
       const overlay = overlayCanvas.current;
       if (!base || !mask || !overlay) return;
+
+      const preserveViewport = shouldPreserveViewportOnLoad(
+        options?.preserveViewport,
+        base.width,
+        base.height,
+        source.width,
+        source.height
+      );
 
       base.width = mask.width = overlay.width = source.width;
       base.height = mask.height = overlay.height = source.height;
@@ -885,6 +905,7 @@ export default function App() {
         setComparisonSource(null);
         setDimensions(`${source.width.toLocaleString()} × ${source.height.toLocaleString()}`);
       }
+      setHoldingOriginal(false);
       setCropRect(null);
       setCropMode(false);
       cropDragRef.current = null;
@@ -893,8 +914,10 @@ export default function App() {
       setCropCursor("crosshair");
       setCropWInput("");
       setCropHInput("");
-      setZoom(1);
-      setPan({ x: 0, y: 0 });
+      if (!options?.preserveViewport) {
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+      }
       setHasCrop(Boolean(crop));
       setResizeW(source.width);
       setResizeH(source.height);
@@ -911,7 +934,13 @@ export default function App() {
   );
 
   const pushDocumentState = useCallback(
-    (source: HTMLCanvasElement, op?: EditOperation, crop?: Rect, customMask?: HTMLCanvasElement) => {
+    (
+      source: HTMLCanvasElement,
+      op?: EditOperation,
+      crop?: Rect,
+      customMask?: HTMLCanvasElement,
+      options?: { preserveViewport?: boolean }
+    ) => {
       const snap = document.createElement("canvas");
       snap.width = source.width;
       snap.height = source.height;
@@ -925,7 +954,7 @@ export default function App() {
       if (docRef.current && op) {
         docRef.current.operations = next.map(s => s.op).filter((x): x is EditOperation => Boolean(x));
       }
-      loadWorkingCanvas(snap, crop, customMask);
+      loadWorkingCanvas(snap, crop, customMask, options);
       scheduleAutosave(250);
     },
     [loadWorkingCanvas, scheduleAutosave]
@@ -935,7 +964,7 @@ export default function App() {
     if (busy || docStateIdxRef.current <= 0) return;
     docStateIdxRef.current -= 1;
     const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop);
+    loadWorkingCanvas(state.canvas, state.crop, undefined, { preserveViewport: true });
     scheduleAutosave(250);
     setMessage(`Reverted to ${state.op?.label ?? "original image"}.`);
   }, [busy, loadWorkingCanvas, scheduleAutosave]);
@@ -944,7 +973,7 @@ export default function App() {
     if (busy || docStateIdxRef.current >= docStatesRef.current.length - 1) return;
     docStateIdxRef.current += 1;
     const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop);
+    loadWorkingCanvas(state.canvas, state.crop, undefined, { preserveViewport: true });
     scheduleAutosave(250);
     setMessage(`Reapplied ${state.op?.label ?? "edit"}.`);
   }, [busy, loadWorkingCanvas, scheduleAutosave]);
@@ -1203,9 +1232,21 @@ export default function App() {
   }, [disposePreviewContext, revokePreviewUrls]);
 
   useEffect(() => {
+    if (!showResult || showExport) {
+      setHoldingOriginal(false);
+    }
+  }, [showResult, showExport]);
+
+  useEffect(() => {
     const resetSpacePan = () => {
       setSpaceDown(false);
       panningRef.current = false;
+      setIsPanning(false);
+    };
+    const resetViewportHoldState = () => {
+      resetSpacePan();
+      slidingRef.current = false;
+      setHoldingOriginal(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       const activeEl = document.activeElement;
@@ -1230,7 +1271,8 @@ export default function App() {
         return;
       }
       const inActiveCrop = workspace === "edit" && cropMode && !showResult && !busy && !showExport && !textActive;
-      if (isEditableTarget(activeEl)) return;
+      const editable = isEditableTarget(activeEl);
+      if (editable) return;
       if (inActiveCrop) {
         if (e.key === "Enter") {
           e.preventDefault();
@@ -1258,6 +1300,22 @@ export default function App() {
           nudgeCropRef.current(0, step);
           return;
         }
+      }
+      if (
+        shouldInterceptTabOriginal({
+          key: e.key,
+          showResult,
+          hasImage: Boolean(fileName),
+          showExport,
+          isEditable: editable,
+          hasModifier: e.ctrlKey || e.metaKey || e.altKey
+        })
+      ) {
+        e.preventDefault();
+        if (!e.repeat) {
+          setHoldingOriginal(true);
+        }
+        return;
       }
       if (e.code === "Space" && Boolean(fileName) && !showExport && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
@@ -1329,15 +1387,17 @@ export default function App() {
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === "Space") {
         resetSpacePan();
+      } else if (e.key === "Tab") {
+        setHoldingOriginal(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", resetSpacePan);
+    window.addEventListener("blur", resetViewportHoldState);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", resetSpacePan);
+      window.removeEventListener("blur", resetViewportHoldState);
     };
   }, [
     undo,
@@ -2250,6 +2310,41 @@ export default function App() {
     setMessage(opLabel);
   }
 
+  function startStagePointer(e: React.PointerEvent<HTMLDivElement>) {
+    const targetEl = e.target as HTMLElement | null;
+    const isTextOverlayTarget = Boolean(targetEl?.closest?.(".oncanvas-text-wrap"));
+    if (
+      !shouldStartStagePan({
+        hasImage: Boolean(fileName),
+        busy,
+        button: e.button,
+        spaceDown,
+        showResult,
+        canPaint,
+        canCrop,
+        isTextOverlayTarget
+      })
+    ) {
+      return;
+    }
+    if (e.button === 1) e.preventDefault();
+    panningRef.current = true;
+    setIsPanning(true);
+    panStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+
+  function moveStagePointer(e: React.PointerEvent<HTMLDivElement>) {
+    if (!panningRef.current) return;
+    setPan({ x: e.clientX - panStartRef.current.x, y: e.clientY - panStartRef.current.y });
+  }
+
+  function endStagePointer() {
+    if (!panningRef.current) return;
+    panningRef.current = false;
+    setIsPanning(false);
+  }
+
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (e.pointerType === "touch") {
       brushCursorHoverRef.current.active = false;
@@ -2265,10 +2360,6 @@ export default function App() {
     }
     if (!maskCanvas.current || busy) return;
     if (spaceDown || e.button === 1 || (!canPaint && !canCrop)) {
-      panningRef.current = true;
-      panStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
-      e.currentTarget.setPointerCapture(e.pointerId);
-      syncBrushCursor();
       return;
     }
 
@@ -2331,10 +2422,7 @@ export default function App() {
       pointerType: e.pointerType
     };
     syncBrushCursor();
-    if (panningRef.current) {
-      setPan({ x: e.clientX - panStartRef.current.x, y: e.clientY - panStartRef.current.y });
-      return;
-    }
+    if (panningRef.current) return;
     if (!drawingRef.current || !maskCanvas.current) {
       if (canCrop && !spaceDown && maskCanvas.current) {
         const p = pointerPosition(e);
@@ -2427,11 +2515,6 @@ export default function App() {
   }
 
   function endPointer(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (panningRef.current) {
-      panningRef.current = false;
-      syncBrushCursor();
-      return;
-    }
     if (!drawingRef.current || !maskCanvas.current) return;
     drawingRef.current = false;
     const p = pointerPosition(e);
@@ -3718,7 +3801,7 @@ export default function App() {
     const op: EditOperation = isCutoutResult
       ? { id: String(Date.now()), kind: "cutout", label: "Background cutout" }
       : { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 };
-    pushDocumentState(res, op);
+    pushDocumentState(res, op, undefined, undefined, { preserveViewport: true });
     setMessage(isCutoutResult ? "Cutout committed to document history." : "Result committed to document history.");
   }
 
@@ -3729,12 +3812,26 @@ export default function App() {
   }
 
   function zoomToActualPixels() {
+    if (showResult) {
+      const preferredImg = compareLayout === "side" ? sideAfterImgRef.current : compareAfterImgRef.current;
+      const preferredRect = preferredImg?.getBoundingClientRect();
+      const targetImg =
+        preferredImg && preferredRect && preferredRect.width > 0
+          ? preferredImg
+          : holdingOriginalImgRef.current;
+      if (!targetImg) return;
+      const rect = targetImg.getBoundingClientRect();
+      const intrinsicWidth = resultCanvasRef.current?.width || targetImg.naturalWidth;
+      if (rect.width <= 0 || intrinsicWidth <= 0) return;
+      setZoom(z => computeActualPixelsZoom(z, rect.width, intrinsicWidth));
+      setPan({ x: 0, y: 0 });
+      return;
+    }
     const canvas = imageCanvas.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const currentScale = rect.width / canvas.width;
-    setZoom(z => Math.min(6, Math.max(0.25, Number((z / currentScale).toFixed(3)))));
+    if (rect.width <= 0 || canvas.width <= 0) return;
+    setZoom(z => computeActualPixelsZoom(z, rect.width, canvas.width));
     setPan({ x: 0, y: 0 });
   }
 
@@ -3863,6 +3960,7 @@ export default function App() {
             <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
+            <span><b>Hold Tab</b> Preview original (Compare)</span>
             <span><b>?</b> Toggle shortcuts</span>
           </div>
         </div>
@@ -4115,19 +4213,63 @@ export default function App() {
                   )}
                   {showResult && (
                     <div className="zoom-pill">
-                      <button className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
-                      <button className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
+                      <button
+                        type="button"
+                        className={compareLayout === "slider" && !holdingOriginal ? "active-mini" : ""}
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={() => setCompareLayout("slider")}
+                      >
+                        Slider
+                      </button>
+                      <button
+                        type="button"
+                        className={compareLayout === "side" && !holdingOriginal ? "active-mini" : ""}
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={() => setCompareLayout("side")}
+                      >
+                        Side-by-side
+                      </button>
+                      <button
+                        type="button"
+                        className={`hold-original-btn ${holdingOriginal ? "active-mini" : ""}`}
+                        aria-pressed={holdingOriginal}
+                        title="Hold to view original image (Tab)"
+                        onMouseDown={e => e.preventDefault()}
+                        onPointerDown={e => {
+                          if (e.button !== 0) return;
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                          setHoldingOriginal(true);
+                        }}
+                        onPointerUp={() => setHoldingOriginal(false)}
+                        onPointerCancel={() => setHoldingOriginal(false)}
+                        onLostPointerCapture={() => setHoldingOriginal(false)}
+                        onKeyDown={e => {
+                          if ((e.key === " " || e.key === "Enter") && !e.repeat) {
+                            e.preventDefault();
+                            setHoldingOriginal(true);
+                          }
+                        }}
+                        onKeyUp={e => {
+                          if (e.key === " " || e.key === "Enter") {
+                            setHoldingOriginal(false);
+                          }
+                        }}
+                        onBlur={() => setHoldingOriginal(false)}
+                      >
+                        Hold Original
+                        <kbd className="kbd-hint">Tab</kbd>
+                      </button>
                     </div>
                   )}
                   {fileName && (
                     <div className="zoom-pill">
-                      <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} title="Zoom out (-)" aria-label="Zoom out">−</button>
+                      <button onMouseDown={e => e.preventDefault()} onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} title="Zoom out (-)" aria-label="Zoom out">−</button>
                       <span>{Math.round(zoom * 100)}%</span>
-                      <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} title="Zoom in (+)" aria-label="Zoom in">+</button>
-                      <button onClick={zoomToActualPixels} disabled={showResult} title="Actual size (1)">
+                      <button onMouseDown={e => e.preventDefault()} onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} title="Zoom in (+)" aria-label="Zoom in">+</button>
+                      <button onMouseDown={e => e.preventDefault()} onClick={zoomToActualPixels} title="Actual size (1)">
                         1:1<kbd className="zoom-key-hint" aria-hidden="true">1</kbd>
                       </button>
-                      <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} title="Fit to screen (0)">
+                      <button onMouseDown={e => e.preventDefault()} onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} title="Fit to screen (0)">
                         Fit<kbd className="zoom-key-hint" aria-hidden="true">0</kbd>
                       </button>
                     </div>
@@ -4138,7 +4280,13 @@ export default function App() {
 
               <div
                 ref={stageRef}
-                className={`canvas-stage${stageDragOver ? " drag-over" : ""}`}
+                className={`canvas-stage${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || (!showResult && !canPaint && !canCrop)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
+                onMouseDown={e => { if (e.button === 1 && fileName) e.preventDefault(); }}
+                onPointerDown={startStagePointer}
+                onPointerMove={moveStagePointer}
+                onPointerUp={endStagePointer}
+                onPointerCancel={endStagePointer}
+                onLostPointerCapture={endStagePointer}
                 onDragEnter={e => {
                   e.preventDefault();
                   stageDragDepthRef.current += 1;
@@ -4257,39 +4405,60 @@ export default function App() {
                   })()}
                   {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
                     <div
-                      className="compare-box"
+                      className={`compare-box ${holdingOriginal ? "holding-original" : ""}`}
                       style={{ backgroundColor: cutoutBackdropColor }}
-                      onPointerDown={e => { slidingRef.current = true; e.currentTarget.setPointerCapture(e.pointerId); updateSplit(e.clientX, e.currentTarget); }}
+                      onPointerDown={e => {
+                        if (!shouldUpdateCompareSplit({ button: e.button, spaceDown, holdingOriginal })) return;
+                        e.stopPropagation();
+                        slidingRef.current = true;
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        updateSplit(e.clientX, e.currentTarget);
+                      }}
                       onPointerMove={e => { if (slidingRef.current) updateSplit(e.clientX, e.currentTarget); }}
                       onPointerUp={() => { slidingRef.current = false; }}
                       onPointerCancel={() => { slidingRef.current = false; }}
+                      onLostPointerCapture={() => { slidingRef.current = false; }}
                     >
                       <img
                         className="result-image"
                         src={beforeUrl}
                         alt="Original"
                         draggable={false}
-                        style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}
+                        style={{ clipPath: holdingOriginal ? "none" : `inset(0 ${100 - split}% 0 0)` }}
                       />
                       <img
+                        ref={compareAfterImgRef}
                         className="result-image compare-after"
                         src={afterUrl}
                         alt="Processed"
                         draggable={false}
-                        style={{ clipPath: `inset(0 0 0 ${split}%)` }}
+                        style={{
+                          clipPath: `inset(0 0 0 ${split}%)`,
+                          opacity: holdingOriginal ? 0 : 1
+                        }}
                       />
-                      <div className="compare-divider" style={{ left: `${split}%` }}>
-                        <div className="compare-handle">⇄</div>
-                      </div>
-                      <span className="compare-tag left">BEFORE</span>
-                      <span className="compare-tag right">AFTER</span>
+                      {!holdingOriginal && (
+                        <div className="compare-divider" style={{ left: `${split}%` }}>
+                          <div className="compare-handle">⇄</div>
+                        </div>
+                      )}
+                      <span className="compare-tag left">{holdingOriginal ? "ORIGINAL" : "BEFORE"}</span>
+                      {!holdingOriginal && <span className="compare-tag right">AFTER</span>}
                     </div>
                   )}
                   {showResult && beforeUrl && afterUrl && compareLayout === "side" && (
-                    <div className="side-by-side">
-                      <div><img className="result-image" src={beforeUrl} alt="Before" draggable={false} /><span>BEFORE</span></div>
-                      <div style={{ backgroundColor: cutoutBackdropColor }}><img className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
-                    </div>
+                    <>
+                      <div className="side-by-side" style={{ display: holdingOriginal ? "none" : undefined }}>
+                        <div><img className="result-image" src={beforeUrl} alt="Before" draggable={false} /><span>BEFORE</span></div>
+                        <div style={{ backgroundColor: cutoutBackdropColor }}><img ref={sideAfterImgRef} className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
+                      </div>
+                      {holdingOriginal && (
+                        <div className="compare-box holding-original" style={{ backgroundColor: cutoutBackdropColor }}>
+                          <img ref={holdingOriginalImgRef} className="result-image" src={beforeUrl} alt="Original" draggable={false} />
+                          <span className="compare-tag left">ORIGINAL</span>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
                 <div
@@ -4330,8 +4499,18 @@ export default function App() {
               )}
 
               <div className="canvas-foot">
-                <span>Scroll to zoom toward cursor · Space + drag to pan</span>
-                <span>{showResult ? "Drag divider to compare" : "Working dimensions preserved"}</span>
+                <span>
+                  {showResult
+                    ? "Scroll to zoom toward cursor · Space + drag to pan · Hold Tab for original"
+                    : "Scroll to zoom toward cursor · Space + drag to pan"}
+                </span>
+                <span>
+                  {showResult
+                    ? compareLayout === "slider"
+                      ? "Drag divider to compare · Viewport preserved on commit"
+                      : "Space + drag to pan both views · Viewport preserved on commit"
+                    : "Working dimensions preserved"}
+                </span>
               </div>
             </div>
           </div>
