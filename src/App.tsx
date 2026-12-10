@@ -142,12 +142,18 @@ import {
   shouldUpdateCompareSplit
 } from "./utils/viewport";
 import { isAbortError, WorkerRequestController } from "./worker/requestController";
+import {
+  computePinchTransform,
+  getTouchMetrics,
+  shouldCancelAccidentalStroke,
+  type PinchStartState
+} from "./utils/touchGestures";
 type Engine = "webgpu" | "wasm";
 type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
 type CutoutBackdrop = "transparent" | "white" | "black" | "custom";
 type CutoutBrushMode = "keep" | "remove";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
-type Tool = EditorTool;
+type Tool = EditorTool | "hand";
 type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "frame";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
@@ -424,6 +430,12 @@ export default function App() {
   const [hasCrop, setHasCrop] = useState(false);
   const [hasMask, setHasMask] = useState(false);
   const [cropMode, setCropMode] = useState(false);
+  const [cropPanMode, setCropPanMode] = useState(false);
+  const [isCoarsePointer, setIsCoarsePointer] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(pointer: coarse)").matches
+      : false
+  );
 
   const [fileName, setFileName] = useState("");
   const [dimensions, setDimensions] = useState("");
@@ -518,6 +530,10 @@ export default function App() {
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const panRef = useRef<Point>(pan);
+  panRef.current = pan;
   const [spaceDown, setSpaceDown] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
   const [cropRect, setCropRect] = useState<Rect | null>(null);
@@ -547,6 +563,14 @@ export default function App() {
   const shapeStartRef = useRef<Point | null>(null);
   const lassoPtsRef = useRef<Point[]>([]);
   const slidingRef = useRef(false);
+  const activeTouchPointersRef = useRef<Map<number, Point>>(new Map());
+  const pinchStartRef = useRef<PinchStartState | null>(null);
+  const pinchActiveRef = useRef(false);
+  const suppressSingleTouchUntilAllUpRef = useRef(false);
+  const strokeStartTimeRef = useRef(0);
+  const strokeStartCropRectRef = useRef<Rect | null>(null);
+  const activeDrawingPointerIdRef = useRef<number | null>(null);
+  const cancelAccidentalStrokeRef = useRef<() => void>(() => {});
   const openImageRef = useRef<(file?: File) => void>(() => {});
   const copyActiveImageRef = useRef<(sourceLabel?: string) => Promise<void>>(async () => {});
   const applyCropRef = useRef<() => void>(() => {});
@@ -1580,6 +1604,19 @@ export default function App() {
   }, [textActive]);
 
   useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(pointer: coarse)");
+    const syncPointer = () => setIsCoarsePointer(mq.matches);
+    syncPointer();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", syncPointer);
+      return () => mq.removeEventListener("change", syncPointer);
+    }
+    mq.addListener(syncPointer);
+    return () => mq.removeListener(syncPointer);
+  }, []);
+
+  useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
     const onWheel = (e: WheelEvent) => {
@@ -1599,8 +1636,81 @@ export default function App() {
         return nextZoom;
       });
     };
+
+    const getStageCenter = () => {
+      const rect = stage.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType !== "touch" || !fileName) return;
+      activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (activeTouchPointersRef.current.size === 2) {
+        if (drawingRef.current) {
+          const elapsed = performance.now() - strokeStartTimeRef.current;
+          if (!shouldCancelAccidentalStroke(elapsed, activeStrokeRef.current.length)) {
+            return;
+          }
+          cancelAccidentalStrokeRef.current();
+        }
+        panningRef.current = false;
+        slidingRef.current = false;
+
+        const [p1, p2] = Array.from(activeTouchPointersRef.current.values());
+        const { distance, midpoint } = getTouchMetrics(p1, p2, getStageCenter());
+        pinchStartRef.current = {
+          distance,
+          midpoint,
+          zoom: zoomRef.current,
+          pan: { ...panRef.current }
+        };
+        pinchActiveRef.current = true;
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType !== "touch" || !activeTouchPointersRef.current.has(e.pointerId)) return;
+      activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (!pinchActiveRef.current || !pinchStartRef.current || activeTouchPointersRef.current.size < 2) return;
+      const [p1, p2] = Array.from(activeTouchPointersRef.current.values());
+      const { distance, midpoint } = getTouchMetrics(p1, p2, getStageCenter());
+      const next = computePinchTransform(pinchStartRef.current, distance, midpoint);
+      zoomRef.current = next.zoom;
+      panRef.current = next.pan;
+      setZoom(next.zoom);
+      setPan(next.pan);
+    };
+
+    const onPointerEnd = (e: PointerEvent) => {
+      if (e.pointerType !== "touch" || !activeTouchPointersRef.current.has(e.pointerId)) return;
+      activeTouchPointersRef.current.delete(e.pointerId);
+
+      if (pinchActiveRef.current && activeTouchPointersRef.current.size < 2) {
+        pinchActiveRef.current = false;
+        pinchStartRef.current = null;
+        if (activeTouchPointersRef.current.size > 0) {
+          suppressSingleTouchUntilAllUpRef.current = true;
+        }
+      }
+      if (activeTouchPointersRef.current.size === 0) {
+        suppressSingleTouchUntilAllUpRef.current = false;
+      }
+    };
+
     stage.addEventListener("wheel", onWheel, { passive: false });
-    return () => stage.removeEventListener("wheel", onWheel);
+    stage.addEventListener("pointerdown", onPointerDown, true);
+    stage.addEventListener("pointermove", onPointerMove, true);
+    window.addEventListener("pointerup", onPointerEnd, true);
+    window.addEventListener("pointercancel", onPointerEnd, true);
+    return () => {
+      stage.removeEventListener("wheel", onWheel);
+      stage.removeEventListener("pointerdown", onPointerDown, true);
+      stage.removeEventListener("pointermove", onPointerMove, true);
+      window.removeEventListener("pointerup", onPointerEnd, true);
+      window.removeEventListener("pointercancel", onPointerEnd, true);
+    };
   }, [fileName]);
 
   function openImage(file?: File) {
@@ -2088,6 +2198,42 @@ export default function App() {
   const canPaintCutout = workspace === "cutout" && cutoutActive && !showResult;
   const canPaint = workspace === "restore" || canPaintCutout;
   const canCrop = workspace === "edit" && cropMode && !showResult;
+  const isHandPan =
+    (workspace === "restore" && !showResult && tool === "hand") ||
+    (workspace === "edit" && cropMode && !showResult && cropPanMode);
+
+  cancelAccidentalStrokeRef.current = () => {
+    drawingRef.current = false;
+    const ptrId = activeDrawingPointerIdRef.current;
+    activeDrawingPointerIdRef.current = null;
+    if (ptrId !== null && overlayCanvas.current?.hasPointerCapture?.(ptrId)) {
+      try {
+        overlayCanvas.current.releasePointerCapture(ptrId);
+      } catch {
+        // Ignore if capture was already released.
+      }
+    }
+    activeStrokeRef.current = [];
+    lastPtRef.current = null;
+    shapeStartRef.current = null;
+    lassoPtsRef.current = [];
+    cutoutLastPtRef.current = null;
+
+    if (canCrop) {
+      const prevCrop = strokeStartCropRectRef.current;
+      setCropRect(prevCrop);
+      if (prevCrop) {
+        paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, prevCrop));
+      } else {
+        paintOverlay(null);
+      }
+    } else if (!canPaintCutout && (tool === "brush" || tool === "eraser")) {
+      replayMask(commandIdxRef.current);
+      paintOverlay(null);
+    } else if (!canPaintCutout && (tool === "box" || tool === "lasso")) {
+      paintOverlay(null);
+    }
+  };
 
   const brushCursorEnabled = shouldShowBrushCursor({
     workspace,
@@ -2477,7 +2623,13 @@ export default function App() {
       };
     }
     if (!maskCanvas.current || busy) return;
-    if (spaceDown || e.button === 1 || (!canPaint && !canCrop)) {
+    if (
+      e.pointerType === "touch" &&
+      (pinchActiveRef.current || suppressSingleTouchUntilAllUpRef.current || activeTouchPointersRef.current.size > 1)
+    ) {
+      return;
+    }
+    if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canCrop)) {
       return;
     }
 
@@ -2491,6 +2643,9 @@ export default function App() {
 
     clearActiveSeed();
     drawingRef.current = true;
+    strokeStartTimeRef.current = performance.now();
+    strokeStartCropRectRef.current = cropRectRef.current;
+    activeDrawingPointerIdRef.current = e.pointerId;
     e.currentTarget.setPointerCapture(e.pointerId);
 
     if (canPaintCutout) {
@@ -2533,6 +2688,9 @@ export default function App() {
   }
 
   function movePointer(e: React.PointerEvent<HTMLCanvasElement>) {
+    if (e.pointerType === "touch" && (pinchActiveRef.current || suppressSingleTouchUntilAllUpRef.current)) {
+      return;
+    }
     brushCursorHoverRef.current = {
       active: e.pointerType !== "touch",
       clientX: e.clientX,
@@ -2633,6 +2791,12 @@ export default function App() {
   }
 
   function endPointer(e: React.PointerEvent<HTMLCanvasElement>) {
+    if (activeDrawingPointerIdRef.current === e.pointerId) {
+      activeDrawingPointerIdRef.current = null;
+    }
+    if (e.pointerType === "touch" && (pinchActiveRef.current || suppressSingleTouchUntilAllUpRef.current)) {
+      return;
+    }
     if (!drawingRef.current || !maskCanvas.current) return;
     drawingRef.current = false;
     const p = pointerPosition(e);
@@ -2733,6 +2897,7 @@ export default function App() {
     cropped.getContext("2d")!.drawImage(base, cropRect.x, cropRect.y, cropRect.w, cropRect.h, 0, 0, cropRect.w, cropRect.h);
     pushDocumentState(cropped, { id: String(Date.now()), kind: "crop", label: `Crop (${cropRect.w}×${cropRect.h})`, crop: cropRect }, cropRect);
     setCropMode(false);
+    setCropPanMode(false);
     setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
   }
 
@@ -2742,6 +2907,7 @@ export default function App() {
     const orig = docStatesRef.current[0];
     loadWorkingCanvas(orig.canvas, orig.crop);
     setCropMode(false);
+    setCropPanMode(false);
     scheduleAutosave(250);
     setMessage("Reset to original working document.");
   }
@@ -2755,6 +2921,7 @@ export default function App() {
     setCropCursor("crosshair");
     setCropWInput("");
     setCropHInput("");
+    setCropPanMode(false);
     paintOverlay(null);
   }
 
@@ -2795,6 +2962,7 @@ export default function App() {
     cropDragRef.current = null;
     cropRectRef.current = null;
     setCropMode(false);
+    setCropPanMode(false);
     setCropRect(null);
     setCropRatioOverride(null);
     setCropCursor("crosshair");
@@ -4408,7 +4576,7 @@ export default function App() {
                     ? "COMPARISON"
                     : workspace === "cutout"
                     ? "CUTOUT · PREVIEW"
-                    : `${workspace.toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool.toUpperCase()) : canCrop ? "CROP" : "PREVIEW"}`}
+                    : `${workspace.toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
                   {workspace === "cutout" && cutoutActive && !showResult && (
@@ -4483,7 +4651,7 @@ export default function App() {
 
               <div
                 ref={stageRef}
-                className={`canvas-stage${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || (!showResult && !canPaint && !canCrop)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
+                className={`canvas-stage${fileName ? " has-image" : ""}${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || (!showResult && !canPaint && !canCrop)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
                 onMouseDown={e => { if (e.button === 1 && fileName) e.preventDefault(); }}
                 onPointerDown={startStagePointer}
                 onPointerMove={moveStagePointer}
@@ -4538,7 +4706,7 @@ export default function App() {
                   <canvas
                     ref={overlayCanvas}
                     className={`overlay-canvas ${
-                      spaceDown || (!canPaint && !canCrop)
+                      spaceDown || isHandPan || (!canPaint && !canCrop)
                         ? "panning"
                         : brushCursorEnabled
                           ? "brush-cursor-active"
@@ -4706,9 +4874,11 @@ export default function App() {
 
               <div className="canvas-foot">
                 <span>
-                  {showResult
-                    ? "Scroll to zoom toward cursor · Space + drag to pan · Hold Tab for original"
-                    : "Scroll to zoom toward cursor · Space + drag to pan"}
+                  {isCoarsePointer
+                    ? "Pinch to zoom · Two-finger drag or Hand tool to pan"
+                    : showResult
+                      ? "Scroll to zoom toward cursor · Space + drag to pan · Hold Tab for original"
+                      : "Scroll to zoom toward cursor · Space + drag to pan"}
                 </span>
                 <span>
                   {showResult
@@ -4730,7 +4900,7 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
                   <div className="tool-pills">
-                    {(["wand", "brush", "eraser", "box", "lasso", "colorRange"] as Tool[]).map(t => {
+                    {(["wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as Tool[]).map(t => {
                       const label =
                         t === "wand"
                           ? "Wand"
@@ -4742,28 +4912,37 @@ export default function App() {
                                 ? "Box"
                                 : t === "lasso"
                                   ? "Lasso"
-                                  : "Color Range";
-                      const keyHint = TOOL_SHORTCUT_KEYS[t];
+                                  : t === "hand"
+                                    ? "Hand"
+                                    : "Color Range";
+                      const keyHint = t === "hand" ? undefined : TOOL_SHORTCUT_KEYS[t];
                       return (
                         <button
                           key={t}
-                          className={`tool-btn tool-btn-shortcut ${tool === t ? "active" : ""}`}
+                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${tool === t ? "active" : ""}${t === "hand" ? " span-all" : ""}`}
                           onClick={() => {
                             setTool(t);
                             clearActiveSeed();
                           }}
                           disabled={!fileName || busy || showResult}
-                          title={`${label} (${keyHint})`}
+                          title={keyHint ? `${label} (${keyHint})` : label}
                         >
                           <span className="tool-btn-label">{label}</span>
-                          <kbd className="tool-key-hint" aria-hidden="true">{keyHint}</kbd>
+                          {keyHint && <kbd className="tool-key-hint" aria-hidden="true">{keyHint}</kbd>}
                         </button>
                       );
                     })}
                   </div>
                 </div>
 
-                {tool === "wand" || tool === "colorRange" ? (
+                {tool === "hand" ? (
+                  <div className="insp-section">
+                    <div className="insp-title">Hand Tool</div>
+                    <div className="hint-text">
+                      Drag on the canvas to pan while zoomed in. Switch back to Brush, Eraser, or selection tools to edit the mask.
+                    </div>
+                  </div>
+                ) : tool === "wand" || tool === "colorRange" ? (
                   <div className="insp-section">
                     <div className="insp-title">{tool === "wand" ? "Wand Options" : "Color Range Options"}</div>
                     <label className="slider-field">

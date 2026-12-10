@@ -410,39 +410,41 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
               </select>
             </label>
 
-            <label className="field">Width (px)
-              <input
-                type="number"
-                min={1}
-                max={8192}
-                value={widthDraft}
-                onChange={e => onWidthDraftChange(e.target.value)}
-                onBlur={() => commitDimensionDraft("width")}
-                onKeyDown={e => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    commitDimensionDraft("width");
-                  }
-                }}
-              />
-            </label>
+            <div className="modal-dims-row">
+              <label className="field">Width (px)
+                <input
+                  type="number"
+                  min={1}
+                  max={8192}
+                  value={widthDraft}
+                  onChange={e => onWidthDraftChange(e.target.value)}
+                  onBlur={() => commitDimensionDraft("width")}
+                  onKeyDown={e => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitDimensionDraft("width");
+                    }
+                  }}
+                />
+              </label>
 
-            <label className="field">Height (px)
-              <input
-                type="number"
-                min={1}
-                max={8192}
-                value={heightDraft}
-                onChange={e => onHeightDraftChange(e.target.value)}
-                onBlur={() => commitDimensionDraft("height")}
-                onKeyDown={e => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    commitDimensionDraft("height");
-                  }
-                }}
-              />
-            </label>
+              <label className="field">Height (px)
+                <input
+                  type="number"
+                  min={1}
+                  max={8192}
+                  value={heightDraft}
+                  onChange={e => onHeightDraftChange(e.target.value)}
+                  onBlur={() => commitDimensionDraft("height")}
+                  onKeyDown={e => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitDimensionDraft("height");
+                    }
+                  }}
+                />
+              </label>
+            </div>
 
             <label className="check-pill">
               <input type="checkbox" checked={lockAspect} onChange={e => setLockAspect(e.target.checked)} />
