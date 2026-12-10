@@ -6,6 +6,7 @@ import {
   computePreviewProxyDimensions,
   computeTextLinePositions,
   computeWhiteBalanceFromSample,
+  countModifiedAdjustments,
   createPreviewAdjustmentContext,
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
@@ -695,5 +696,19 @@ describe("tonal recovery, vibrance, histogram, and eyedropper helpers", () => {
     expect(isDefaultAdjustments(DEFAULT_ADJUSTMENTS)).toBe(true);
     expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, shadows: 5 })).toBe(false);
     expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, vibrance: -10 })).toBe(false);
+  });
+
+  it("counts modified Color & Tone adjustments accurately", () => {
+    expect(countModifiedAdjustments(DEFAULT_ADJUSTMENTS)).toBe(0);
+    expect(countModifiedAdjustments({ ...DEFAULT_ADJUSTMENTS, exposure: 15 })).toBe(1);
+    expect(
+      countModifiedAdjustments({
+        ...DEFAULT_ADJUSTMENTS,
+        temperature: -12,
+        tint: 8,
+        grayscale: true,
+        pixelate: 4
+      })
+    ).toBe(4);
   });
 });

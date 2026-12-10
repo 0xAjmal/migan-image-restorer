@@ -95,6 +95,7 @@ import {
   computeHistogram,
   computePreviewProxyDimensions,
   computeWhiteBalanceFromSample,
+  countModifiedAdjustments,
   createPreviewAdjustmentContext,
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
@@ -522,7 +523,11 @@ export default function App() {
   const [straightenDeg, setStraightenDeg] = useState(0);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
   const [adjMaskOnly, setAdjMaskOnly] = useState(false);
+  const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
+  const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
+  const hasUncommittedAdj = changedAdjCount > 0;
+  const showEditColorChrome = activeEditSection === "color" || hasUncommittedAdj;
   const [editShowBefore, setEditShowBefore] = useState(false);
   const [eyedropperTarget, setEyedropperTarget] = useState<EyedropperTarget>(null);
   const [customPresets, setCustomPresets] = useState<ColorPreset[]>(() => loadCustomPresets());
@@ -1646,6 +1651,11 @@ export default function App() {
       const activeEl = document.activeElement;
       if (e.key === "Escape") {
         if (showExport) return;
+        if (pendingWorkspaceTab) {
+          e.preventDefault();
+          setPendingWorkspaceTab(null);
+          return;
+        }
         if (textActive) {
           e.preventDefault();
           setTextActive(false);
@@ -1806,6 +1816,7 @@ export default function App() {
     fileName,
     textActive,
     showExport,
+    pendingWorkspaceTab,
     showShortcuts,
     cropMode,
     cropRect,
@@ -3143,17 +3154,16 @@ export default function App() {
 
   function toggleEyedropper(target: NonNullable<EyedropperTarget>) {
     if (!fileName || busy || showResult) return;
-    setEyedropperTarget(prev => {
-      const next = prev === target ? null : target;
-      if (next === "wb") {
-        setMessage("White balance eyedropper active: click a neutral gray or white area on the canvas (Esc to cancel).");
-      } else if (next) {
-        setMessage("Color eyedropper active: click any pixel on the canvas to sample its color (Esc to cancel).");
-      } else {
-        setMessage("Eyedropper cancelled.");
-      }
-      return next;
-    });
+    const next = eyedropperTarget === target ? null : target;
+    setEyedropperTarget(next);
+    if (next === "wb") {
+      setActiveEditSection("color");
+      setMessage("White balance eyedropper active: click a neutral gray or white area on the canvas (Esc to cancel).");
+    } else if (next) {
+      setMessage("Color eyedropper active: click any pixel on the canvas to sample its color (Esc to cancel).");
+    } else {
+      setMessage("Eyedropper cancelled.");
+    }
   }
 
   function handleEyedropperSample(p: Point, target: NonNullable<EyedropperTarget>) {
@@ -3199,6 +3209,7 @@ export default function App() {
           sumG / count,
           sumB / count
         );
+        setActiveEditSection("color");
         setAdj(a => ({ ...a, temperature, tint }));
         setEditShowBefore(false);
         setMessage(
@@ -3592,8 +3603,12 @@ export default function App() {
   cancelCropRef.current = cancelCrop;
   nudgeCropRef.current = nudgeCrop;
 
-  function switchWorkspace(nextTab: WorkspaceTab) {
+  function performWorkspaceSwitch(nextTab: WorkspaceTab) {
     if (nextTab === workspace) return;
+
+    setEyedropperTarget(null);
+    setPresetEditorMode(null);
+    if (nextTab !== "edit") setEditShowBefore(false);
 
     cancelPreviewFrame();
     clearEditPreviewCanvas();
@@ -3636,6 +3651,17 @@ export default function App() {
     workspaceRef.current = nextTab;
     setWorkspace(nextTab);
     if (docRef.current) scheduleAutosave(400);
+  }
+
+  function switchWorkspace(nextTab: WorkspaceTab) {
+    if (nextTab === workspace) return;
+
+    if (workspace === "edit" && nextTab !== "edit" && fileName && !isDefaultAdj(adj)) {
+      setPendingWorkspaceTab(nextTab);
+      return;
+    }
+
+    performWorkspaceSwitch(nextTab);
   }
 
   function goToPaintMask() {
@@ -3787,13 +3813,13 @@ export default function App() {
     setMessage(`Flipped image ${h ? "horizontally" : "vertically"}.`);
   }
 
-  function applyAdjustments() {
+  function applyAdjustments(): boolean {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
+    if (!state) return false;
     if (adjMaskOnly && !maskBoundsRef.current) {
       setStatus("error");
       setMessage("Paint a mask in Restore before applying mask-only adjustments.");
-      return;
+      return false;
     }
     cancelPreviewFrame();
     clearEditPreviewCanvas();
@@ -3803,6 +3829,7 @@ export default function App() {
     setEditShowBefore(false);
     setEyedropperTarget(null);
     setMessage("Adjustments applied to working image.");
+    return true;
   }
 
   function applyText() {
@@ -5151,9 +5178,6 @@ export default function App() {
               key={tab}
               className={`nav-tab ${workspace === tab ? "active" : ""}`}
               onClick={() => {
-                setEyedropperTarget(null);
-                setPresetEditorMode(null);
-                if (tab !== "edit") setEditShowBefore(false);
                 switchWorkspace(tab);
               }}
               disabled={anyBusy}
@@ -5515,32 +5539,19 @@ export default function App() {
                 </span>
                 <div className="head-right">
                   {workspace === "edit" && fileName && !showResult && (
-                    <>
-                      <button
-                        type="button"
-                        className={`subtle small-btn header-toggle-btn ${editShowBefore ? "active" : ""}`}
-                        aria-pressed={editShowBefore}
-                        onClick={() => setEditShowBefore(v => !v)}
-                        disabled={busy}
-                        title="Toggle between original committed image and live preview"
-                      >
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                          <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
-                        </svg>
-                        Before / After
-                      </button>
-                      <button
-                        type="button"
-                        className={`subtle small-btn icon-only-btn ${eyedropperTarget === "wb" ? "active" : ""}`}
-                        aria-label="White balance eyedropper"
-                        aria-pressed={eyedropperTarget === "wb"}
-                        onClick={() => toggleEyedropper("wb")}
-                        disabled={busy}
-                        title="Sample neutral gray on canvas for White Balance"
-                      >
-                        <EyedropperIcon />
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      className={`subtle small-btn header-toggle-btn ${editShowBefore ? "active" : ""}`}
+                      aria-pressed={editShowBefore}
+                      onClick={() => setEditShowBefore(v => !v)}
+                      disabled={busy}
+                      title="Toggle between original committed image and live preview"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
+                      </svg>
+                      Before / After
+                    </button>
                   )}
                   {workspace === "cutout" && cutoutActive && !showResult && (
                     <button className="subtle small-btn" onClick={compareCutout} disabled={busy}>Compare</button>
@@ -6062,7 +6073,13 @@ export default function App() {
             )}
 
             {workspace === "edit" && (
-              <div className="insp-scroll">
+              <>
+                {showEditColorChrome && (
+                  <div className="insp-pinned-head">
+                    <HistogramView data={histogram} />
+                  </div>
+                )}
+                <div className="insp-scroll">
                 <div className="insp-section accordion-card">
                   <button
                     type="button"
@@ -6299,22 +6316,6 @@ export default function App() {
                   </button>
                   {activeEditSection === "color" && (
                     <div className="accordion-body">
-                      <div className="row-inputs">
-                        <button
-                          type="button"
-                          className="subtle small-btn"
-                          onClick={() => {
-                            setAdj(DEFAULT_ADJUSTMENTS);
-                            setEditShowBefore(false);
-                          }}
-                        >
-                          Reset
-                        </button>
-                        <button type="button" className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
-                      </div>
-
-                      <HistogramView data={histogram} />
-
                       <div className="preset-row">
                         <select
                           aria-label="Color preset"
@@ -6595,7 +6596,39 @@ export default function App() {
                     </div>
                   )}
                 </div>
-              </div>
+                </div>
+                {showEditColorChrome && (
+                  <div className="insp-actions edit-insp-actions">
+                    {hasUncommittedAdj && (
+                      <div className="edit-unsaved-status" role="status" aria-live="polite">
+                        <span className="edit-unsaved-dot" aria-hidden="true" />
+                        <span>{changedAdjCount === 1 ? "1 unsaved edit" : `${changedAdjCount} unsaved edits`}</span>
+                      </div>
+                    )}
+                    <div className="edit-actions-row">
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={() => {
+                          setAdj(DEFAULT_ADJUSTMENTS);
+                          setEditShowBefore(false);
+                        }}
+                        disabled={busy || !hasUncommittedAdj}
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        className="primary small-btn"
+                        onClick={() => { applyAdjustments(); }}
+                        disabled={!fileName || busy || !hasUncommittedAdj}
+                      >
+                        Apply
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
 
             {workspace === "expand" && (
@@ -7201,6 +7234,86 @@ export default function App() {
       </section>
 
       <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
+
+      {pendingWorkspaceTab && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setPendingWorkspaceTab(null)}
+        >
+          <div
+            className="modal-card confirm-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="uncommitted-edit-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <strong id="uncommitted-edit-title">Uncommitted Color & Tone edits</strong>
+              <button
+                type="button"
+                className="subtle small-btn"
+                onClick={() => setPendingWorkspaceTab(null)}
+                aria-label="Close dialog"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="confirm-modal-body">
+              <p>
+                You have {changedAdjCount === 1 ? "1 uncommitted color adjustment" : `${changedAdjCount} uncommitted color adjustments`}. Apply or discard before switching to{" "}
+                {pendingWorkspaceTab === "restore"
+                  ? "Restore"
+                  : pendingWorkspaceTab === "expand"
+                  ? "Outpaint"
+                  : pendingWorkspaceTab === "enhance"
+                  ? "Enhance"
+                  : pendingWorkspaceTab === "cutout"
+                  ? "Cutout"
+                  : "Batch"}
+                ?
+              </p>
+            </div>
+            <div className="modal-foot">
+              <div className="confirm-modal-actions">
+                <button
+                  type="button"
+                  className="subtle small-btn"
+                  onClick={() => setPendingWorkspaceTab(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="subtle small-btn danger-link"
+                  onClick={() => {
+                    const target = pendingWorkspaceTab;
+                    setAdj(DEFAULT_ADJUSTMENTS);
+                    setEditShowBefore(false);
+                    setPendingWorkspaceTab(null);
+                    performWorkspaceSwitch(target);
+                  }}
+                >
+                  Discard
+                </button>
+                <button
+                  type="button"
+                  className="primary small-btn"
+                  onClick={() => {
+                    const target = pendingWorkspaceTab;
+                    const applied = applyAdjustments();
+                    setPendingWorkspaceTab(null);
+                    if (applied) {
+                      performWorkspaceSwitch(target);
+                    }
+                  }}
+                >
+                  Apply & switch
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showExport && exportSource && (
         <ExportModal
