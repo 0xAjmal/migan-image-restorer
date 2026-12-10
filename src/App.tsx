@@ -79,6 +79,7 @@ type Status = "idle" | "loading" | "ready" | "running" | "error";
 type Tool = "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
+type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
 const MAX_COMMANDS = 100;
 const LARGE_IMAGE_PIXELS = 4_000_000;
@@ -251,6 +252,7 @@ function drawCommand(ctx: CanvasRenderingContext2D, cmd: MaskCommand, w: number,
 
 export default function App() {
   const imageCanvas = useRef<HTMLCanvasElement>(null);
+  const previewCanvas = useRef<HTMLCanvasElement>(null);
   const maskCanvas = useRef<HTMLCanvasElement>(null);
   const overlayCanvas = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -400,6 +402,7 @@ export default function App() {
   const [progress, setProgress] = useState<number | null>(null);
 
   const [showResult, setShowResult] = useState(false);
+  const [comparisonSource, setComparisonSource] = useState<ComparisonSource>(null);
   const [compareLayout, setCompareLayout] = useState<CompareLayout>("slider");
   const [beforeUrl, setBeforeUrl] = useState("");
   const [afterUrl, setAfterUrl] = useState("");
@@ -457,15 +460,15 @@ export default function App() {
     setMaskVersion(v => v + 1);
   }, []);
 
-  const restoreCommittedCanvas = useCallback(() => {
-    const state = docStatesRef.current[docStateIdxRef.current];
-    const base = imageCanvas.current;
-    if (!state || !base) return;
-    if (base.width !== state.canvas.width || base.height !== state.canvas.height) return;
-    const baseCtx = base.getContext("2d", { willReadFrequently: true });
-    if (!baseCtx) return;
-    baseCtx.clearRect(0, 0, base.width, base.height);
-    baseCtx.drawImage(state.canvas, 0, 0);
+  const getCommittedCanvas = useCallback((): HTMLCanvasElement | null => {
+    return docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+  }, []);
+
+  const clearEditPreviewCanvas = useCallback(() => {
+    const preview = previewCanvas.current;
+    if (!preview) return;
+    const ctx = preview.getContext("2d");
+    if (ctx) ctx.clearRect(0, 0, preview.width, preview.height);
   }, []);
 
   const persistActiveSession = useCallback(async (seq: number) => {
@@ -734,14 +737,25 @@ export default function App() {
   }, [busy, clearActiveSeed, replayMask, scheduleAutosave, syncHistoryFlags]);
 
   const loadWorkingCanvas = useCallback(
-    (source: HTMLCanvasElement, crop?: Rect, customMask?: HTMLCanvasElement) => {
+    (
+      source: HTMLCanvasElement,
+      crop?: Rect,
+      customMask?: HTMLCanvasElement,
+      options?: { preserveComparison?: boolean }
+    ) => {
       const base = imageCanvas.current;
+      const preview = previewCanvas.current;
       const mask = maskCanvas.current;
       const overlay = overlayCanvas.current;
       if (!base || !mask || !overlay) return;
 
       base.width = mask.width = overlay.width = source.width;
       base.height = mask.height = overlay.height = source.height;
+      if (preview) {
+        preview.width = source.width;
+        preview.height = source.height;
+        preview.getContext("2d")?.clearRect(0, 0, source.width, source.height);
+      }
       base.getContext("2d", { willReadFrequently: true })!.drawImage(source, 0, 0);
 
       const mctx = mask.getContext("2d", { willReadFrequently: true })!;
@@ -769,8 +783,12 @@ export default function App() {
       setCutoutActive(false);
       setCutoutHasTouchup(false);
       paintOverlay(null);
-      showResultRef.current = false;
-      setShowResult(false);
+      if (!options?.preserveComparison) {
+        showResultRef.current = false;
+        setShowResult(false);
+        setComparisonSource(null);
+        setDimensions(`${source.width.toLocaleString()} × ${source.height.toLocaleString()}`);
+      }
       setCropRect(null);
       setCropMode(false);
       setZoom(1);
@@ -778,7 +796,6 @@ export default function App() {
       setHasCrop(Boolean(crop));
       setResizeW(source.width);
       setResizeH(source.height);
-      setDimensions(`${source.width.toLocaleString()} × ${source.height.toLocaleString()}`);
       if (docRef.current) {
         docRef.current.working = { width: source.width, height: source.height, crop };
       }
@@ -843,6 +860,7 @@ export default function App() {
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) {
       disposePreviewContext();
+      clearEditPreviewCanvas();
       return;
     }
     const state = docStatesRef.current[docStateIdxRef.current];
@@ -862,28 +880,32 @@ export default function App() {
     }
     return () => {
       disposePreviewContext();
-      restoreCommittedCanvas();
+      clearEditPreviewCanvas();
     };
-  }, [workspace, showResult, fileName, docVersion, disposePreviewContext, restoreCommittedCanvas]);
+  }, [workspace, showResult, fileName, docVersion, disposePreviewContext, clearEditPreviewCanvas]);
 
-  // Live preview of ALL Edit adjustments on the capped proxy with rAF coalescing
+  // Live preview of ALL Edit adjustments on a dedicated non-destructive preview canvas layer
   useEffect(() => {
-    if (workspace !== "edit" || showResult || !fileName) return;
+    if (workspace !== "edit" || showResult || !fileName) {
+      cancelPreviewFrame();
+      clearEditPreviewCanvas();
+      return;
+    }
     const state = docStatesRef.current[docStateIdxRef.current];
-    const base = imageCanvas.current;
-    if (!state || !base) return;
+    const previewEl = previewCanvas.current;
+    if (!state || !previewEl) return;
 
     cancelPreviewFrame();
 
     if (isDefaultAdj(adj)) {
-      restoreCommittedCanvas();
+      clearEditPreviewCanvas();
       return;
     }
     previewRafRef.current = requestAnimationFrame(() => {
       previewRafRef.current = null;
       const currentState = docStatesRef.current[docStateIdxRef.current];
-      const currentBase = imageCanvas.current;
-      if (!currentState || !currentBase) return;
+      const currentPreview = previewCanvas.current;
+      if (!currentState || !currentPreview) return;
 
       const stage = stageRef.current;
       const { width, height } = computePreviewProxyDimensions(
@@ -903,11 +925,15 @@ export default function App() {
       );
       if (!preview) return;
 
-      const baseCtx = currentBase.getContext("2d", { willReadFrequently: true })!;
-      baseCtx.imageSmoothingEnabled = true;
-      baseCtx.imageSmoothingQuality = "high";
-      baseCtx.clearRect(0, 0, currentBase.width, currentBase.height);
-      baseCtx.drawImage(
+      if (currentPreview.width !== currentState.canvas.width || currentPreview.height !== currentState.canvas.height) {
+        currentPreview.width = currentState.canvas.width;
+        currentPreview.height = currentState.canvas.height;
+      }
+      const pCtx = currentPreview.getContext("2d", { willReadFrequently: true })!;
+      pCtx.imageSmoothingEnabled = true;
+      pCtx.imageSmoothingQuality = "high";
+      pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
+      pCtx.drawImage(
         preview,
         0,
         0,
@@ -915,18 +941,18 @@ export default function App() {
         preview.height,
         0,
         0,
-        currentBase.width,
-        currentBase.height
+        currentPreview.width,
+        currentPreview.height
       );
     });
 
     return () => {
       cancelPreviewFrame();
     };
-  }, [adj, adjMaskOnly, workspace, showResult, fileName, docVersion, maskVersion, cancelPreviewFrame, restoreCommittedCanvas]);
+  }, [adj, adjMaskOnly, workspace, showResult, fileName, docVersion, maskVersion, cancelPreviewFrame, clearEditPreviewCanvas]);
 
   const clearCutoutState = useCallback(
-    (restoreBase: boolean) => {
+    (restoreBase: boolean, preserveResult = false) => {
       if (cutoutRafRef.current !== null) {
         cancelAnimationFrame(cutoutRafRef.current);
         cutoutRafRef.current = null;
@@ -949,7 +975,9 @@ export default function App() {
           ctx.clearRect(0, 0, base.width, base.height);
           ctx.drawImage(state.canvas, 0, 0);
         }
-        resultCanvasRef.current = null;
+        if (!preserveResult) {
+          resultCanvasRef.current = null;
+        }
       }
     },
     []
@@ -1209,8 +1237,16 @@ export default function App() {
       imgInfoRef.current = infoStr;
       setImgInfo(infoStr);
       setRecoverableSession(null);
+      setExpandLeft(0);
+      setExpandRight(0);
+      setExpandTop(0);
+      setExpandBottom(0);
+      setTextActive(false);
       setAdj(DEFAULT_ADJUSTMENTS);
       setStraightenDeg(0);
+      showResultRef.current = false;
+      setShowResult(false);
+      setComparisonSource(null);
       docStatesRef.current = [];
       docStateIdxRef.current = -1;
       pushDocumentState(docCanvas);
@@ -1286,6 +1322,11 @@ export default function App() {
       setFileName(session.document.original.fileName);
       workspaceRef.current = session.workspace;
       setWorkspace(session.workspace);
+      setExpandLeft(0);
+      setExpandRight(0);
+      setExpandTop(0);
+      setExpandBottom(0);
+      setTextActive(false);
       setAdj(DEFAULT_ADJUSTMENTS);
       setStraightenDeg(0);
 
@@ -1304,6 +1345,14 @@ export default function App() {
           setSplit(50);
           showResultRef.current = true;
           setShowResult(true);
+          setComparisonSource(
+            session.workspace === "restore" ||
+            session.workspace === "expand" ||
+            session.workspace === "enhance" ||
+            session.workspace === "cutout"
+              ? session.workspace
+              : null
+          );
         }
       }
 
@@ -1852,7 +1901,7 @@ export default function App() {
   }
 
   function applyCrop() {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base || !cropRect || cropRect.w < 16 || cropRect.h < 16) return;
     const cropped = document.createElement("canvas");
     cropped.width = cropRect.w;
@@ -1879,16 +1928,55 @@ export default function App() {
     paintOverlay(null);
   }
 
-  function goToPaintMask() {
+  function switchWorkspace(nextTab: WorkspaceTab) {
+    if (nextTab === workspace) return;
+
+    cancelPreviewFrame();
+    clearEditPreviewCanvas();
+
+    if (workspace === "expand" && nextTab !== "expand") {
+      const committed = docStatesRef.current[docStateIdxRef.current];
+      const base = imageCanvas.current;
+      const hasOutpaintDraft =
+        expandLeft + expandRight + expandTop + expandBottom > 0 ||
+        Boolean(committed && base && (base.width !== committed.canvas.width || base.height !== committed.canvas.height));
+      if (hasOutpaintDraft) {
+        setExpandLeft(0);
+        setExpandRight(0);
+        setExpandTop(0);
+        setExpandBottom(0);
+        if (committed) {
+          loadWorkingCanvas(committed.canvas, committed.crop, undefined, {
+            preserveComparison: showResultRef.current
+          });
+        }
+      }
+    }
+
+    if (workspace === "cutout" && nextTab !== "cutout" && cutoutActive) {
+      clearCutoutState(true, showResultRef.current);
+    }
+
+    setTextActive(false);
     setCropMode(false);
     setCropRect(null);
     paintOverlay(null);
+
+    workspaceRef.current = nextTab;
+    setWorkspace(nextTab);
+    if (docRef.current) scheduleAutosave(400);
+  }
+
+  function goToPaintMask() {
     setTool("brush");
     showResultRef.current = false;
     setShowResult(false);
-    workspaceRef.current = "restore";
-    setWorkspace("restore");
-    if (docRef.current) scheduleAutosave(400);
+    setComparisonSource(null);
+    const base = imageCanvas.current;
+    if (base && base.width > 0 && base.height > 0) {
+      setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
+    }
+    switchWorkspace("restore");
   }
 
   function clearMask() {
@@ -1970,7 +2058,7 @@ export default function App() {
 
   // Edit workspace operations
   function applyResize() {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base || resizeW < 1 || resizeH < 1) return;
     const resized = resizeCanvas(base, resizeW, resizeH, resizeMode);
     pushDocumentState(resized, { id: String(Date.now()), kind: "enhance", label: `Resize (${resized.width}×${resized.height})`, scale: 1 });
@@ -1978,7 +2066,7 @@ export default function App() {
   }
 
   function applyRotate(deg: number) {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base) return;
     const rotated = rotateCanvas(base, deg);
     pushDocumentState(rotated, { id: String(Date.now()), kind: "crop", label: `Rotate ${deg}°`, crop: { x: 0, y: 0, w: rotated.width, h: rotated.height } });
@@ -1987,7 +2075,7 @@ export default function App() {
   }
 
   function applyFlip(h: boolean, v: boolean) {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base) return;
     const flipped = flipCanvas(base, h, v);
     pushDocumentState(flipped, { id: String(Date.now()), kind: "crop", label: h ? "Flip horizontal" : "Flip vertical", crop: { x: 0, y: 0, w: flipped.width, h: flipped.height } });
@@ -2003,6 +2091,7 @@ export default function App() {
       return;
     }
     cancelPreviewFrame();
+    clearEditPreviewCanvas();
     const out = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
     setAdj(DEFAULT_ADJUSTMENTS);
@@ -2010,7 +2099,7 @@ export default function App() {
   }
 
   function applyText() {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base || !textInput.trim()) {
       setTextActive(false);
       return;
@@ -2047,7 +2136,7 @@ export default function App() {
   }
 
   function applyFrame() {
-    const base = imageCanvas.current;
+    const base = getCommittedCanvas();
     if (!base) return;
     const out = applyFrameToCanvas(base, framePad, frameRadius, frameColor);
     pushDocumentState(out, { id: String(Date.now()), kind: "crop", label: `Frame (+${framePad}px)`, crop: { x: 0, y: 0, w: out.width, h: out.height } });
@@ -2467,7 +2556,12 @@ export default function App() {
     }
   }
 
-  async function showComparison(beforeCanvas: HTMLCanvasElement, afterCanvas: HTMLCanvasElement, doneMsg: string) {
+  async function showComparison(
+    beforeCanvas: HTMLCanvasElement,
+    afterCanvas: HTMLCanvasElement,
+    doneMsg: string,
+    source: ComparisonSource = null
+  ) {
     const [bUrl, aUrl] = await Promise.all([canvasToObjectUrl(beforeCanvas), canvasToObjectUrl(afterCanvas)]);
     revokePreviewUrls();
     previewUrlsRef.current = { before: bUrl, after: aUrl };
@@ -2478,6 +2572,7 @@ export default function App() {
     setSplit(50);
     showResultRef.current = true;
     setShowResult(true);
+    setComparisonSource(source);
     setStatus("ready");
     setProgress(null);
     setMessage(doneMsg);
@@ -2574,7 +2669,13 @@ export default function App() {
       }
 
       if (docIdRef.current !== activeDocId) return;
-      await showComparison(image, outCanvas, `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`);
+      const cmpSrc: ComparisonSource = workspaceRef.current === "expand" ? "expand" : "restore";
+      await showComparison(
+        image,
+        outCanvas,
+        `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`,
+        cmpSrc
+      );
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
@@ -2587,7 +2688,7 @@ export default function App() {
   }
 
   async function enhance() {
-    const source = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+    const source = getCommittedCanvas();
     if (!source || !fileName || busy) return;
 
     if (enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") {
@@ -2635,7 +2736,8 @@ export default function App() {
         await showComparison(
           source,
           outCanvas,
-          `${mode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`
+          `${mode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`,
+          "enhance"
         );
       } catch (err) {
         if (docIdRef.current !== activeDocId) return;
@@ -2670,7 +2772,7 @@ export default function App() {
       outCanvas.width = res.width;
       outCanvas.height = res.height;
       outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-      await showComparison(source, outCanvas, "AI upscale complete. Compare or export.");
+      await showComparison(source, outCanvas, "AI upscale complete. Compare or export.", "enhance");
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
@@ -2750,7 +2852,8 @@ export default function App() {
     await showComparison(
       cutoutSourceCanvasRef.current,
       cutoutPreviewCanvasRef.current,
-      "Comparing original vs cutout. Drag divider or commit result."
+      "Comparing original vs cutout. Drag divider or commit result.",
+      "cutout"
     );
   }
 
@@ -2763,15 +2866,23 @@ export default function App() {
   }
 
   function useResultAsInput() {
-    const res = workspace === "cutout" && cutoutPreviewCanvasRef.current ? cutoutPreviewCanvasRef.current : resultCanvasRef.current;
+    const isCutoutResult = workspace === "cutout" || comparisonSource === "cutout";
+    const res =
+      workspace === "cutout" && cutoutPreviewCanvasRef.current
+        ? cutoutPreviewCanvasRef.current
+        : resultCanvasRef.current;
     if (!res) return;
     resultCanvasRef.current = null;
-    const op: EditOperation =
-      workspace === "cutout"
-        ? { id: String(Date.now()), kind: "cutout", label: "Background cutout" }
-        : { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 };
+    setExpandLeft(0);
+    setExpandRight(0);
+    setExpandTop(0);
+    setExpandBottom(0);
+    setComparisonSource(null);
+    const op: EditOperation = isCutoutResult
+      ? { id: String(Date.now()), kind: "cutout", label: "Background cutout" }
+      : { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 };
     pushDocumentState(res, op);
-    setMessage(workspace === "cutout" ? "Cutout committed to document history." : "Result committed to document history.");
+    setMessage(isCutoutResult ? "Cutout committed to document history." : "Result committed to document history.");
   }
 
   function updateSplit(clientX: number, el: HTMLDivElement) {
@@ -2828,9 +2939,26 @@ export default function App() {
       ? "Local save off"
       : "";
 
+  const hasEditPreview = workspace === "edit" && !showResult && Boolean(fileName) && !isDefaultAdj(adj);
+
+  const comparisonLabel =
+    comparisonSource === "enhance"
+      ? "Enhance preview · Uncommitted"
+      : comparisonSource === "expand"
+      ? "Outpaint preview · Uncommitted"
+      : comparisonSource === "restore"
+      ? "Restore preview · Uncommitted"
+      : comparisonSource === "cutout"
+      ? "Cutout preview · Uncommitted"
+      : "Comparison preview · Uncommitted";
+
   const handleBackToEditor = () => {
     showResultRef.current = false;
     setShowResult(false);
+    const base = imageCanvas.current;
+    if (base && base.width > 0 && base.height > 0) {
+      setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
+    }
     scheduleAutosave(400);
   };
 
@@ -2846,20 +2974,7 @@ export default function App() {
             <button
               key={tab}
               className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => {
-                if (workspace === "cutout" && tab !== "cutout" && cutoutActive) {
-                  clearCutoutState(true);
-                  setShowResult(false);
-                }
-                workspaceRef.current = tab;
-                setWorkspace(tab);
-                if (tab !== "edit") {
-                  setCropMode(false);
-                  setCropRect(null);
-                  paintOverlay(null);
-                }
-                if (docRef.current) scheduleAutosave(400);
-              }}
+              onClick={() => switchWorkspace(tab)}
               disabled={anyBusy}
             >
               {tab === "restore"
@@ -3055,6 +3170,13 @@ export default function App() {
                     }}
                   />
                   <canvas
+                    ref={previewCanvas}
+                    className="preview-canvas"
+                    style={{
+                      display: hasEditPreview ? "block" : "none"
+                    }}
+                  />
+                  <canvas
                     ref={overlayCanvas}
                     className={`overlay-canvas ${spaceDown || (!canPaint && !canCrop) ? "panning" : ""}`}
                     style={{
@@ -3067,7 +3189,7 @@ export default function App() {
                     onPointerCancel={endPointer}
                     onLostPointerCapture={endPointer}
                   />
-                  {textActive && fileName && !showResult && (
+                  {workspace === "edit" && textActive && fileName && !showResult && (
                     <div
                       className="oncanvas-text-wrap"
                       style={{ left: `${textX}%`, top: `${textY}%` }}
@@ -3142,6 +3264,23 @@ export default function App() {
                 </div>
                 {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image here</strong><span>Paste with Ctrl+V or click Open image above</span></div>}
               </div>
+
+              {showResult && (
+                <div className="compare-action-bar" role="region" aria-label="Comparison actions">
+                  <span className="compare-action-status">{comparisonLabel}</span>
+                  <div className="compare-action-buttons">
+                    <button type="button" className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>
+                      Back to editor
+                    </button>
+                    <button type="button" className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>
+                      Copy result
+                    </button>
+                    <button type="button" className="primary small-btn" onClick={useResultAsInput} disabled={busy}>
+                      Commit result
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="canvas-foot">
                 <span>Scroll to zoom toward cursor · Space + drag to pan</span>
@@ -3291,17 +3430,19 @@ export default function App() {
                 </div>
 
                 <div className="insp-actions">
-                  {showResult && (
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
-                      <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
-                    </div>
-                  )}
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
-                    <button className="primary full-btn" onClick={restore} disabled={!fileName}>✦ Restore selection</button>
+                    <>
+                      {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
+                      <button
+                        className={`${showResult ? "subtle" : "primary"} full-btn`}
+                        onClick={restore}
+                        disabled={!fileName}
+                      >
+                        {showResult ? "Re-run Restore" : "✦ Restore selection"}
+                      </button>
+                    </>
                   )}
                 </div>
               </>
@@ -3539,17 +3680,19 @@ export default function App() {
                 </div>
 
                 <div className="insp-actions">
-                  {showResult && (
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
-                      <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
-                    </div>
-                  )}
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
-                    <button className="primary full-btn" onClick={restore} disabled={!fileName || (expandLeft + expandRight + expandTop + expandBottom === 0)}>✦ Generate Outpaint</button>
+                    <>
+                      {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
+                      <button
+                        className={`${showResult ? "subtle" : "primary"} full-btn`}
+                        onClick={restore}
+                        disabled={!fileName || (expandLeft + expandRight + expandTop + expandBottom === 0)}
+                      >
+                        {showResult ? "Re-run Outpaint" : "✦ Generate Outpaint"}
+                      </button>
+                    </>
                   )}
                 </div>
               </>
@@ -3600,17 +3743,19 @@ export default function App() {
                 </div>
 
                 <div className="insp-actions">
-                  {showResult && (
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
-                      <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
-                    </div>
-                  )}
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
-                    <button className="primary full-btn" onClick={enhance} disabled={!fileName}>✨ Run Enhance</button>
+                    <>
+                      {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
+                      <button
+                        className={`${showResult ? "subtle" : "primary"} full-btn`}
+                        onClick={enhance}
+                        disabled={!fileName}
+                      >
+                        {showResult ? "Re-run Enhance" : "✨ Run Enhance"}
+                      </button>
+                    </>
                   )}
                 </div>
               </>
@@ -3717,23 +3862,19 @@ export default function App() {
                 </div>
 
                 <div className="insp-actions">
-                  {(cutoutActive || showResult) && (
+                  {cutoutActive && !showResult && (
                     <div className="cutout-action-row">
                       <button
                         className="subtle small-btn"
                         onClick={() => {
-                          if (showResult) {
-                            setShowResult(false);
-                          } else {
-                            clearCutoutState(true);
-                            setMessage("Discarded uncommitted cutout preview.");
-                          }
+                          clearCutoutState(true);
+                          setMessage("Discarded uncommitted cutout preview.");
                         }}
                         disabled={busy}
                       >
                         Back to editor
                       </button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>
+                      <button className="primary small-btn" onClick={useResultAsInput} disabled={busy}>
                         Commit result
                       </button>
                     </div>
@@ -3741,9 +3882,16 @@ export default function App() {
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
-                    <button className="primary full-btn" onClick={runCutout} disabled={!fileName}>
-                      ✦ Remove background
-                    </button>
+                    <>
+                      {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
+                      <button
+                        className={`${showResult ? "subtle" : "primary"} full-btn`}
+                        onClick={runCutout}
+                        disabled={!fileName}
+                      >
+                        {showResult ? "Re-run Remove background" : "✦ Remove background"}
+                      </button>
+                    </>
                   )}
                 </div>
               </>
