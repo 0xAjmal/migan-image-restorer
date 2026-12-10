@@ -6,7 +6,8 @@ import {
   crc32Update,
   createZipBlob,
   deduplicateFilenames,
-  readZipBlob
+  readZipBlob,
+  readZipBlobEntries
 } from "./zipPackager";
 
 async function parseZipArchive(zipBlob: Blob) {
@@ -290,5 +291,97 @@ describe("zipPackager", () => {
     view.setUint16(cdOffset + 10, 8, true);
 
     await expect(readZipBlob(new Blob([mutated]))).rejects.toThrow(/compression method/i);
+    await expect(readZipBlobEntries(new Blob([mutated]))).rejects.toThrow(/compression method/i);
+  });
+
+  it("reads sliced Blob entries via readZipBlobEntries including 0-byte entries, ZIP comments, and UTF-8 names", async () => {
+    const textBytes = new TextEncoder().encode("slice-reader-payload");
+    const zipBlob = await createZipBlob([
+      { name: "dir/café.txt", blob: new Blob([textBytes]) },
+      { name: "empty.bin", blob: new Blob([]) }
+    ]);
+
+    // Append a ZIP file comment and update EOCD comment length field
+    const baseBytes = new Uint8Array(await zipBlob.arrayBuffer());
+    const comment = new TextEncoder().encode("kroma-archive-comment-12345");
+    const withComment = new Uint8Array(baseBytes.byteLength + comment.byteLength);
+    withComment.set(baseBytes, 0);
+    withComment.set(comment, baseBytes.byteLength);
+    const view = new DataView(withComment.buffer);
+    view.setUint16(baseBytes.byteLength - 2, comment.byteLength, true);
+
+    const entries = await readZipBlobEntries(new Blob([withComment]));
+    expect(entries.size).toBe(2);
+    expect(entries.get("dir/café.txt")).toBeInstanceOf(Blob);
+    expect(await entries.get("dir/café.txt")?.text()).toBe("slice-reader-payload");
+    expect(entries.get("empty.bin")?.size).toBe(0);
+  });
+
+  it("handles non-slice mock Blob objects in readZipBlobEntries and readZipBlob", async () => {
+    const payload = new TextEncoder().encode("mock-fallback-payload");
+    const zipBlob = await createZipBlob([
+      { name: "manifest.json", blob: new Blob([payload], { type: "application/json" }) }
+    ]);
+    const rawBuf = await zipBlob.arrayBuffer();
+    const mockBlob = {
+      size: rawBuf.byteLength,
+      type: "application/zip",
+      arrayBuffer: async () => rawBuf.slice(0)
+    } as unknown as Blob;
+
+    const blobEntries = await readZipBlobEntries(mockBlob);
+    expect(blobEntries.size).toBe(1);
+    expect(await blobEntries.get("manifest.json")?.text()).toBe("mock-fallback-payload");
+
+    const byteEntries = await readZipBlob(mockBlob);
+    expect(new TextDecoder().decode(byteEntries.get("manifest.json"))).toBe(
+      "mock-fallback-payload"
+    );
+  });
+
+  it("keeps main-thread timer gaps bounded under 50 ms while reading a 40 MB archive via readZipBlobEntries and readZipBlob", async () => {
+    const inputs = Array.from({ length: 20 }, (_, i) => {
+      const buf = new Uint8Array(2 * 1024 * 1024);
+      buf[0] = i;
+      buf[buf.length - 1] = 255 - i;
+      return {
+        name: `state-${i}.png`,
+        blob: new Blob([buf], { type: "image/png" })
+      };
+    });
+    const zipBlob = await createZipBlob(inputs);
+
+    const measureMaxGap = async (fn: () => Promise<void>) => {
+      let maxGapMs = 0;
+      let lastTick = performance.now();
+      const timer = setInterval(() => {
+        const now = performance.now();
+        const gap = now - lastTick;
+        if (gap > maxGapMs) maxGapMs = gap;
+        lastTick = now;
+      }, 5);
+      try {
+        await fn();
+        const finalGap = performance.now() - lastTick;
+        if (finalGap > maxGapMs) maxGapMs = finalGap;
+      } finally {
+        clearInterval(timer);
+      }
+      return maxGapMs;
+    };
+
+    const entriesGapMs = await measureMaxGap(async () => {
+      const entries = await readZipBlobEntries(zipBlob);
+      expect(entries.size).toBe(20);
+      expect(entries.get("state-0.png")?.size).toBe(2 * 1024 * 1024);
+    });
+    expect(entriesGapMs).toBeLessThan(50);
+
+    const bytesGapMs = await measureMaxGap(async () => {
+      const entries = await readZipBlob(zipBlob);
+      expect(entries.size).toBe(20);
+      expect(entries.get("state-19.png")?.[0]).toBe(19);
+    });
+    expect(bytesGapMs).toBeLessThan(50);
   });
 });
