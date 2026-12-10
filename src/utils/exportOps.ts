@@ -1,6 +1,7 @@
 import { resizeCanvas, type ResizeMode } from "./imageOps";
+import { encodeCanvas, type ExportCache, type ExportFormat } from "./exportCache";
 
-export type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
+export { encodeCanvas, type ExportFormat };
 
 export interface PrepareExportOptions {
   sourceCanvas: HTMLCanvasElement;
@@ -24,16 +25,7 @@ export interface PrepareExportResult {
 export interface PrepareExportDeps {
   resize?: typeof resizeCanvas;
   encode?: typeof encodeCanvas;
-}
-
-export function encodeCanvas(canvas: HTMLCanvasElement, format: ExportFormat, quality?: number): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      blob => (blob ? resolve(blob) : reject(new Error("Canvas export failed"))),
-      format,
-      quality
-    );
-  });
+  cache?: ExportCache;
 }
 
 export function formatBytes(bytes: number): string {
@@ -57,17 +49,35 @@ export async function prepareExportBlob(
   } = options;
   const resize = deps.resize ?? resizeCanvas;
   const encode = deps.encode ?? encodeCanvas;
+  const cache = deps.cache;
 
   const clampedQuality = Math.max(10, Math.min(100, Math.round(quality)));
   const targetBytes = targetKb > 0 ? targetKb * 1024 : 0;
 
-  let outCanvas = resize(sourceCanvas, width, height, resizeMode, bgColor);
+  let outCanvas: HTMLCanvasElement;
   let effectiveQuality: number | null = format === "image/png" ? null : clampedQuality;
-  let blob = await encode(
-    outCanvas,
-    format,
-    effectiveQuality === null ? undefined : effectiveQuality / 100
-  );
+  let blob: Blob;
+
+  if (cache) {
+    const cacheParams = {
+      sourceCanvas,
+      width,
+      height,
+      resizeMode,
+      effectiveBg: bgColor,
+      format,
+      quality: clampedQuality
+    };
+    outCanvas = cache.getPreparedCanvas(cacheParams);
+    blob = await cache.getEncodedBlob(cacheParams);
+  } else {
+    outCanvas = resize(sourceCanvas, width, height, resizeMode, bgColor);
+    blob = await encode(
+      outCanvas,
+      format,
+      effectiveQuality === null ? undefined : effectiveQuality / 100
+    );
+  }
   let note = "";
 
   if (targetBytes > 0 && blob.size > targetBytes) {

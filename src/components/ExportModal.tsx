@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type ResizeMode } from "../utils/imageOps";
+import { createExportCache, type ExportCache } from "../utils/exportCache";
 import {
   formatBytes,
   prepareExportBlob,
@@ -111,21 +112,36 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
     setPreviewUpdating(false);
   }
 
+  const exportCacheRef = useRef<ExportCache | null>(null);
+  if (!exportCacheRef.current) {
+    exportCacheRef.current = createExportCache();
+  }
+
+  useEffect(() => {
+    const cache = exportCacheRef.current;
+    return () => {
+      cache?.clear();
+    };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     setPreviewUpdating(true);
     const timer = setTimeout(async () => {
       try {
-        const result = await prepareExportBlob({
-          sourceCanvas,
-          width,
-          height,
-          resizeMode,
-          bgColor: effectiveBg,
-          format,
-          quality,
-          targetKb: parsedTargetKb
-        });
+        const result = await prepareExportBlob(
+          {
+            sourceCanvas,
+            width,
+            height,
+            resizeMode,
+            bgColor: effectiveBg,
+            format,
+            quality,
+            targetKb: parsedTargetKb
+          },
+          { cache: exportCacheRef.current! }
+        );
         if (cancelled) return;
         applyPreparedResult(settingsKey, result);
       } catch {
@@ -176,16 +192,19 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
       if (cached && cached.key === settingsKey && cached.sourceCanvas === sourceCanvas) {
         result = cached.result;
       } else {
-        result = await prepareExportBlob({
-          sourceCanvas,
-          width,
-          height,
-          resizeMode,
-          bgColor: effectiveBg,
-          format,
-          quality,
-          targetKb: parsedTargetKb
-        });
+        result = await prepareExportBlob(
+          {
+            sourceCanvas,
+            width,
+            height,
+            resizeMode,
+            bgColor: effectiveBg,
+            format,
+            quality,
+            targetKb: parsedTargetKb
+          },
+          { cache: exportCacheRef.current! }
+        );
         if (isMountedRef.current) {
           applyPreparedResult(settingsKey, result);
         }

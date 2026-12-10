@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createExportCache } from "./exportCache";
 import { formatBytes, prepareExportBlob, type ExportFormat } from "./exportOps";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
 
@@ -198,6 +199,59 @@ describe("prepareExportBlob", () => {
     expect(res.effectiveQuality).toBeNull();
     expect(res.note).toContain("lossless PNG cannot target file size");
     expect(res.note).toContain("900 KB");
+  });
+
+  it("reuses prepared canvas and encoded blob via ExportCache across quality and repeated calls", async () => {
+    const src = makeCanvas(1920, 1080);
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.round(w), Math.round(h))
+    );
+    const encode = vi.fn(async (_c: HTMLCanvasElement, fmt: ExportFormat, q?: number) =>
+      makeBlob(Math.round((q ?? 1) * 100) * 4 * 1024, fmt)
+    );
+    const cache = createExportCache({ resize, encode });
+
+    const first = await prepareExportBlob(
+      {
+        sourceCanvas: src,
+        width: 1080,
+        height: 1080,
+        resizeMode: "fill",
+        bgColor: "#ffffff",
+        format: "image/jpeg",
+        quality: 90
+      },
+      { cache, resize, encode }
+    );
+    const repeated = await prepareExportBlob(
+      {
+        sourceCanvas: src,
+        width: 1080,
+        height: 1080,
+        resizeMode: "fill",
+        bgColor: "#ffffff",
+        format: "image/jpeg",
+        quality: 90
+      },
+      { cache, resize, encode }
+    );
+    const lowerQuality = await prepareExportBlob(
+      {
+        sourceCanvas: src,
+        width: 1080,
+        height: 1080,
+        resizeMode: "fill",
+        bgColor: "#ffffff",
+        format: "image/jpeg",
+        quality: 70
+      },
+      { cache, resize, encode }
+    );
+
+    expect(repeated.blob).toBe(first.blob);
+    expect(lowerQuality.blob).not.toBe(first.blob);
+    expect(resize).toHaveBeenCalledTimes(1);
+    expect(encode).toHaveBeenCalledTimes(2);
   });
 });
 
