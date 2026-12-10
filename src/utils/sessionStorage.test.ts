@@ -2,14 +2,12 @@ import { describe, expect, it } from "vitest";
 import { SESSION_SCHEMA_VERSION, type PersistedSession } from "../types/document";
 import {
   ACTIVE_SESSION_KEY,
-  clearSessionRecord,
   deleteSessionById,
   estimateSessionBytes,
   extractSessionSummary,
   formatRelativeTime,
   listSessionSummaries,
   loadSessionById,
-  loadSessionRecord,
   migrateLegacyActiveSession,
   saveSessionRecord,
   trimSessionToBudget
@@ -191,16 +189,16 @@ describe("sessionStorage", () => {
     const saveRes = await saveSessionRecord(session, { indexedDBFactory: factory });
     expect(saveRes.ok).toBe(true);
 
-    const loaded = await loadSessionRecord(factory);
+    const loaded = await loadSessionById(session.id, factory);
     expect(loaded).not.toBeNull();
     expect(loaded?.schemaVersion).toBe(SESSION_SCHEMA_VERSION);
     expect(loaded?.document.original.fileName).toBe("vintage-portrait.png");
     expect(loaded?.editStates.length).toBe(2);
     expect(loaded?.editStateIdx).toBe(1);
 
-    const cleared = await clearSessionRecord(factory);
+    const cleared = await deleteSessionById(session.id, factory);
     expect(cleared).toBe(true);
-    expect(await loadSessionRecord(factory)).toBeNull();
+    expect(await loadSessionById(session.id, factory)).toBeNull();
   });
 
   it("retries with trimmed history when IndexedDB throws QuotaExceededError", async () => {
@@ -219,7 +217,7 @@ describe("sessionStorage", () => {
     }
     expect(getPutAttempts()).toBe(2);
 
-    const loaded = await loadSessionRecord(factory);
+    const loaded = await loadSessionById(session.id, factory);
     expect(loaded?.editStates.length).toBe(1);
     expect(loaded?.editStateIdx).toBe(0);
     expect(loaded?.editStates[0].op?.label).toBe("Edit 2");
@@ -244,7 +242,7 @@ describe("sessionStorage", () => {
     if (!res.ok) {
       expect(res.reason).toBe("unavailable");
     }
-    expect(await loadSessionRecord(null)).toBeNull();
+    expect(await loadSessionById(session.id, null)).toBeNull();
   });
 
   it("extracts accurate summary metadata and formats relative timestamps", () => {

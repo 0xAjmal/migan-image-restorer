@@ -512,12 +512,6 @@ export async function loadSessionById(
   }
 }
 
-export async function loadSessionRecord(
-  overrideFactory?: IDBFactory | null
-): Promise<PersistedSession | null> {
-  return loadSessionById(ACTIVE_SESSION_KEY, overrideFactory);
-}
-
 export async function deleteSessionById(
   id: string,
   overrideFactory?: IDBFactory | null
@@ -537,10 +531,6 @@ export async function deleteSessionById(
   } finally {
     db.close();
   }
-}
-
-export async function clearSessionRecord(overrideFactory?: IDBFactory | null): Promise<boolean> {
-  return deleteSessionById(ACTIVE_SESSION_KEY, overrideFactory);
 }
 
 export async function listSessionRecords(
