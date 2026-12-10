@@ -36,6 +36,127 @@ export function flattenCanvasBackground(
   return flat;
 }
 
+export interface FitCanvasToTargetSizeOptions {
+  sourceCanvas: HTMLCanvasElement;
+  initialCanvas: HTMLCanvasElement;
+  initialBlob: Blob;
+  format: ExportFormat;
+  maxQualityPct: number;
+  targetBytes: number;
+  baseWidth: number;
+  baseHeight: number;
+  resizeMode: ResizeMode;
+  effectiveBg: string;
+  encode?: typeof encodeCanvas;
+  resize?: typeof resizeCanvas;
+}
+
+export interface FitCanvasToTargetSizeResult {
+  blob: Blob;
+  width: number;
+  height: number;
+  effectiveQuality: number | null;
+  fitted: boolean;
+  allocatedCanvas?: HTMLCanvasElement;
+}
+
+export async function fitCanvasToTargetSize(
+  options: FitCanvasToTargetSizeOptions
+): Promise<FitCanvasToTargetSizeResult> {
+  const {
+    sourceCanvas,
+    initialCanvas,
+    initialBlob,
+    format,
+    maxQualityPct,
+    targetBytes,
+    baseWidth,
+    baseHeight,
+    resizeMode,
+    effectiveBg
+  } = options;
+  const encode = options.encode ?? encodeCanvas;
+  const resize = options.resize ?? resizeCanvas;
+
+  if (targetBytes <= 0 || initialBlob.size <= targetBytes || format === "image/png") {
+    return {
+      blob: initialBlob,
+      width: initialCanvas.width,
+      height: initialCanvas.height,
+      effectiveQuality: format === "image/png" ? null : maxQualityPct,
+      fitted: false
+    };
+  }
+
+  let lo = 10;
+  let hi = maxQualityPct;
+  let bestBlob: Blob | null = null;
+  let bestQuality: number | null = null;
+
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const attempt = await encode(initialCanvas, format, mid / 100);
+    if (attempt.size <= targetBytes) {
+      bestBlob = attempt;
+      bestQuality = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  if (bestBlob && bestQuality !== null) {
+    return {
+      blob: bestBlob,
+      width: initialCanvas.width,
+      height: initialCanvas.height,
+      effectiveQuality: bestQuality,
+      fitted: true
+    };
+  }
+
+  let scale = 0.85;
+  const downscaleQuality = 55;
+  while (scale >= 0.25) {
+    const scaled = resize(
+      sourceCanvas,
+      baseWidth * scale,
+      baseHeight * scale,
+      resizeMode,
+      effectiveBg
+    );
+    let attempt: Blob;
+    try {
+      attempt = await encode(scaled, format, downscaleQuality / 100);
+    } catch (err) {
+      scaled.width = 0;
+      scaled.height = 0;
+      throw err;
+    }
+    if (attempt.size <= targetBytes) {
+      return {
+        blob: attempt,
+        width: scaled.width,
+        height: scaled.height,
+        effectiveQuality: downscaleQuality,
+        fitted: true,
+        allocatedCanvas: scaled
+      };
+    }
+    scaled.width = 0;
+    scaled.height = 0;
+    scale *= 0.8;
+  }
+
+  return {
+    blob: initialBlob,
+    width: initialCanvas.width,
+    height: initialCanvas.height,
+    effectiveQuality: maxQualityPct,
+    fitted: false
+  };
+}
+
 export async function encodeCanvasWithTargetSize(
   sourceCanvas: HTMLCanvasElement,
   format: ExportFormat,
@@ -53,59 +174,40 @@ export async function encodeCanvasWithTargetSize(
   }
 
   try {
-    let blob = await encodeCanvas(outCanvas, format, format === "image/png" ? undefined : qualityPct / 100);
+    const initialBlob = await encodeCanvas(
+      outCanvas,
+      format,
+      format === "image/png" ? undefined : qualityPct / 100
+    );
     const targetBytes = targetKb > 0 ? targetKb * 1024 : 0;
 
-    if (targetBytes > 0 && blob.size > targetBytes && format !== "image/png") {
-      let lo = 10;
-      let hi = qualityPct;
-      let bestBlob: Blob | null = null;
-      while (lo <= hi) {
-        const mid = Math.floor((lo + hi) / 2);
-        const attempt = await encodeCanvas(outCanvas, format, mid / 100);
-        if (attempt.size <= targetBytes) {
-          bestBlob = attempt;
-          lo = mid + 1;
-        } else {
-          hi = mid - 1;
+    if (targetBytes > 0 && initialBlob.size > targetBytes && format !== "image/png") {
+      const fit = await fitCanvasToTargetSize({
+        sourceCanvas,
+        initialCanvas: outCanvas,
+        initialBlob,
+        format,
+        maxQualityPct: qualityPct,
+        targetBytes,
+        baseWidth: sourceCanvas.width,
+        baseHeight: sourceCanvas.height,
+        resizeMode,
+        effectiveBg
+      });
+      if (fit.allocatedCanvas) {
+        if (ownsCanvas) {
+          outCanvas.width = 0;
+          outCanvas.height = 0;
         }
+        outCanvas = fit.allocatedCanvas;
+        ownsCanvas = true;
       }
-
-      if (!bestBlob) {
-        let scale = 0.85;
-        while (scale >= 0.25) {
-          const scaled = resizeCanvas(
-            sourceCanvas,
-            sourceCanvas.width * scale,
-            sourceCanvas.height * scale,
-            resizeMode,
-            effectiveBg
-          );
-          const attempt = await encodeCanvas(scaled, format, 0.55);
-          if (attempt.size <= targetBytes) {
-            if (ownsCanvas) {
-              outCanvas.width = 0;
-              outCanvas.height = 0;
-            }
-            outCanvas = scaled;
-            ownsCanvas = true;
-            bestBlob = attempt;
-            break;
-          }
-          scaled.width = 0;
-          scaled.height = 0;
-          scale *= 0.8;
-        }
-      }
-
-      if (bestBlob) {
-        blob = bestBlob;
-      }
+      return { blob: fit.blob, width: fit.width, height: fit.height };
     }
 
     const width = outCanvas.width;
     const height = outCanvas.height;
-    return { blob, width, height };
+    return { blob: initialBlob, width, height };
   } finally {
     if (ownsCanvas) {
       outCanvas.width = 0;
