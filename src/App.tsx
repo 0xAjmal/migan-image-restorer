@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
+import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
 import { ExportModal } from "./components/ExportModal";
 import { RecoveryBanner } from "./components/RecoveryBanner";
+import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
 import {
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -336,6 +338,8 @@ export default function App() {
   const busyRef = useRef<boolean>(false);
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
+  const [stageDragOver, setStageDragOver] = useState(false);
+  const [loadingSampleId, setLoadingSampleId] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [docVersion, setDocVersion] = useState(0);
   const [maskVersion, setMaskVersion] = useState(0);
@@ -379,7 +383,6 @@ export default function App() {
 
   // Edit workspace states
   const [activeEditSection, setActiveEditSection] = useState<EditSection | null>("crop");
-  const [stageDragOver, setStageDragOver] = useState(false);
   const stageDragDepthRef = useRef(0);
   const [resizeW, setResizeW] = useState(0);
   const [resizeH, setResizeH] = useState(0);
@@ -1385,8 +1388,32 @@ export default function App() {
       setStatus("ready");
       setMessage("Image loaded. Use Restore, Edit, Outpaint, Enhance, or Cutout tabs above.");
     };
-    img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode this image."); };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      setStatus("error");
+      setMessage("Could not decode this image.");
+    };
     img.src = url;
+  }
+
+  async function handleOpenSample(sample: SampleImage) {
+    if (busy || loadingSampleId) return;
+    const startDocId = docIdRef.current;
+    setLoadingSampleId(sample.id);
+    setStatus("loading");
+    setMessage(`Loading sample "${sample.label}"…`);
+    try {
+      const file = await fetchSampleAsFile(sample);
+      if (docIdRef.current !== startDocId) return;
+      openImage(file);
+    } catch (err) {
+      if (docIdRef.current !== startDocId) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      setStatus("error");
+      setMessage(detail);
+    } finally {
+      setLoadingSampleId(prev => (prev === sample.id ? null : prev));
+    }
   }
 
   async function resumeSession() {
@@ -3603,11 +3630,11 @@ export default function App() {
                 onDragEnter={e => {
                   e.preventDefault();
                   stageDragDepthRef.current += 1;
-                  setStageDragOver(true);
+                  if (!busy) setStageDragOver(true);
                 }}
                 onDragOver={e => {
                   e.preventDefault();
-                  if (!stageDragOver) setStageDragOver(true);
+                  if (!busy && !stageDragOver) setStageDragOver(true);
                 }}
                 onDragLeave={e => {
                   e.preventDefault();
@@ -3618,6 +3645,7 @@ export default function App() {
                   e.preventDefault();
                   stageDragDepthRef.current = 0;
                   setStageDragOver(false);
+                  if (busy) return;
                   openImage(e.dataTransfer.files?.[0]);
                 }}
               >
@@ -3742,50 +3770,16 @@ export default function App() {
                   style={{ display: "none" }}
                 />
                 {!fileName && (
-                  <div
-                    className={`empty-state${stageDragOver ? " drag-over" : ""}`}
-                    role="button"
-                    tabIndex={0}
-                    aria-label="Drop an image here or press Enter to open file picker"
-                    onClick={() => {
-                      if (!busy) fileRef.current?.click();
+                  <EmptyCanvasDropzone
+                    samples={SAMPLE_IMAGES}
+                    dragOver={stageDragOver}
+                    disabled={busy || Boolean(loadingSampleId)}
+                    loadingSampleId={loadingSampleId}
+                    onBrowse={() => {
+                      if (!busy && !loadingSampleId) fileRef.current?.click();
                     }}
-                    onKeyDown={e => {
-                      if (e.target !== e.currentTarget) return;
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        if (!busy) fileRef.current?.click();
-                      }
-                    }}
-                  >
-                    <div className="upload-icon" aria-hidden="true">↥</div>
-                    <strong>Drop an image here</strong>
-                    <span>Click anywhere here, drag a file, or press Ctrl+V to paste</span>
-                    <div className="empty-state-actions">
-                      <button
-                        type="button"
-                        className="primary"
-                        onClick={e => {
-                          e.stopPropagation();
-                          fileRef.current?.click();
-                        }}
-                        disabled={busy}
-                      >
-                        ＋ Open image
-                      </button>
-                      <button
-                        type="button"
-                        className="subtle"
-                        onClick={e => {
-                          e.stopPropagation();
-                          void handlePasteImage();
-                        }}
-                        disabled={busy}
-                      >
-                        Paste
-                      </button>
-                    </div>
-                  </div>
+                    onSelectSample={handleOpenSample}
+                  />
                 )}
               </div>
 

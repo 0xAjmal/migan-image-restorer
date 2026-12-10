@@ -28,7 +28,10 @@ self.addEventListener("fetch", (event) => {
       return fetch(request)
         .then((res) => {
           const ctype = res.headers.get("content-type") || "";
-          const isAssetOrOrt = url.pathname.includes("/assets/") || url.pathname.includes("/ort/");
+          const isAssetOrOrt =
+            url.pathname.includes("/assets/") ||
+            url.pathname.includes("/ort/") ||
+            url.pathname.includes("/samples/");
           const validAsset = isAssetOrOrt && !ctype.includes("text/html");
           const validHtml = (url.pathname.endsWith(".html") || url.pathname.endsWith("/")) && ctype.includes("text/html");
           if (res.ok && (validAsset || validHtml)) {
