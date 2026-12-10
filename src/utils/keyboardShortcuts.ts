@@ -1,3 +1,35 @@
+export type EditorTool = "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange";
+export type ZoomShortcutAction = "in" | "out" | "fit" | "actual";
+
+export interface KeyEventLike {
+  key: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+}
+
+export const BRUSH_MIN_SIZE = 4;
+export const BRUSH_MAX_SIZE = 160;
+export const BRUSH_SIZE_STEP = 4;
+
+export const TOOL_SHORTCUT_KEYS: Record<EditorTool, string> = {
+  wand: "W",
+  brush: "B",
+  eraser: "E",
+  box: "M",
+  lasso: "L",
+  colorRange: "C"
+};
+
+const KEY_TO_TOOL: Record<string, EditorTool> = {
+  w: "wand",
+  b: "brush",
+  e: "eraser",
+  m: "box",
+  l: "lasso",
+  c: "colorRange"
+};
+
 const EDITABLE_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
 
 export const INTERACTIVE_SPACE_SELECTOR = [
@@ -23,4 +55,37 @@ export function isInteractiveSpaceTarget(el: Element | null | undefined): boolea
   if (!el) return false;
   if (isEditableTarget(el)) return true;
   return typeof el.closest === "function" && el.closest(INTERACTIVE_SPACE_SELECTOR) !== null;
+}
+
+export function hasShortcutModifier(e: Pick<KeyEventLike, "ctrlKey" | "metaKey" | "altKey">): boolean {
+  return Boolean(e.ctrlKey || e.metaKey || e.altKey);
+}
+
+export function resolveToolShortcut(e: KeyEventLike): EditorTool | null {
+  if (hasShortcutModifier(e)) return null;
+  return KEY_TO_TOOL[e.key.toLowerCase()] ?? null;
+}
+
+export function resolveBrushShortcut(e: KeyEventLike): -1 | 1 | null {
+  if (hasShortcutModifier(e)) return null;
+  if (e.key === "[") return -1;
+  if (e.key === "]") return 1;
+  return null;
+}
+
+export function adjustBrushSize(
+  currentSize: number,
+  direction: -1 | 1,
+  step: number = BRUSH_SIZE_STEP
+): number {
+  return Math.min(BRUSH_MAX_SIZE, Math.max(BRUSH_MIN_SIZE, currentSize + direction * step));
+}
+
+export function resolveZoomShortcut(e: KeyEventLike): ZoomShortcutAction | null {
+  if (hasShortcutModifier(e)) return null;
+  if (e.key === "+" || e.key === "=") return "in";
+  if (e.key === "-") return "out";
+  if (e.key === "0") return "fit";
+  if (e.key === "1") return "actual";
+  return null;
 }

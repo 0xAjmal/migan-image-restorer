@@ -116,7 +116,9 @@ a:focus-visible,
 .nav-tabs { display: flex; gap: 6px; background: var(--surface-panel); border: 1px solid var(--border-decorative); border-radius: 10px; padding: 4px; }
 .nav-tab { background: transparent; color: var(--text-muted); padding: 7px 14px; border-radius: 7px; font-size: 12px; }
 .nav-tab.active { background: var(--accent-primary-soft); color: var(--accent-primary); }
-.shortcuts-bar { display: flex; flex-wrap: wrap; gap: 16px; padding: 10px 14px; margin-top: 12px; border: 1px solid var(--border-decorative); border-radius: 10px; background: var(--surface-panel); font-size: 11px; color: var(--text-secondary); }
+.shortcuts-bar { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; margin-top: 12px; border: 1px solid var(--border-decorative); border-radius: 10px; background: var(--surface-panel); font-size: 11px; color: var(--text-secondary); }
+.shortcuts-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 18px; }
+.shortcuts-row + .shortcuts-row { padding-top: 8px; border-top: 1px solid var(--border-decorative-subtle); }
 .shortcuts-bar b { color: var(--accent-primary); font-family: 'DM Mono', monospace; margin-right: 6px; }
 
 .workspace { margin-top: 14px; border: 1px solid var(--border-decorative); border-radius: 16px; background: var(--surface-panel); box-shadow: var(--shadow-workspace); }
@@ -126,10 +128,16 @@ a:focus-visible,
 .toolbar { padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; border-bottom: 1px solid var(--border-decorative); }
 .tool-btn { background: var(--surface-tool); color: var(--text-secondary); border: 1px solid var(--border-control); padding: 7px 11px; font-size: 11px; }
 .tool-btn.active { background: var(--accent-primary-soft); color: var(--accent-primary); border-color: var(--accent-primary); }
+.tool-btn-shortcut { position: relative; min-height: 38px; padding: 6px 12px; display: flex; align-items: center; justify-content: center; text-align: center; line-height: 1.15; }
+.tool-btn-label { display: inline-block; padding-right: 4px; }
+.tool-key-hint { position: absolute; right: 5px; bottom: 3px; font: 9px 'DM Mono', monospace; color: var(--text-muted); line-height: 1; pointer-events: none; }
+.tool-btn.active .tool-key-hint { color: var(--accent-primary); opacity: .85; }
 .small-btn { padding: 7px 10px; font-size: 11px; }
 
 .zoom-pill { display: inline-flex; align-items: center; border: 1px solid var(--border-control); border-radius: 8px; background: var(--surface-pill); overflow: visible; }
-.zoom-pill button { display: inline-flex; align-items: center; justify-content: center; min-width: var(--target-min-size); min-height: var(--target-min-size); padding: 4px 8px; border-radius: 0; background: transparent; color: var(--text-control); font-size: 10px; line-height: 1; }
+.zoom-pill button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: var(--target-min-size); min-height: var(--target-min-size); padding: 4px 8px; border-radius: 0; background: transparent; color: var(--text-control); font-size: 10px; line-height: 1; }
+.zoom-key-hint { font: 9px 'DM Mono', monospace; color: var(--text-muted); line-height: 1; }
+.zoom-pill button:hover:not(:disabled) .zoom-key-hint { color: var(--accent-primary); opacity: .85; }
 .zoom-pill button:first-child { border-radius: 7px 0 0 7px; }
 .zoom-pill button:last-child { border-radius: 0 7px 7px 0; }
 .zoom-pill button:focus-visible { position: relative; z-index: 1; }
@@ -261,7 +269,9 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .tool-pills { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .tool-pills-2 { grid-template-columns: repeat(2, 1fr); }
 .slider-field { display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--text-secondary); }
-.slider-field span { display: flex; justify-content: space-between; }
+.slider-field > span { display: flex; justify-content: space-between; align-items: baseline; }
+.slider-label-text { display: inline-flex; align-items: baseline; gap: 6px; }
+.slider-key-hint { font: 10px 'DM Mono', monospace; color: var(--text-muted); }
 .slider-field b { color: var(--accent-primary); font: 11px 'DM Mono'; }
 .slider-field input { width: 100%; accent-color: var(--accent-primary); }
 .insp-sub { display: flex; flex-direction: column; gap: 8px; padding-top: 4px; border-top: 1px solid var(--border-decorative-subtle); }

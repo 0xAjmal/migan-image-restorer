@@ -56,7 +56,16 @@ import {
   type PreviewAdjustmentContext,
   type ResizeMode
 } from "./utils/imageOps";
-import { isEditableTarget, isInteractiveSpaceTarget } from "./utils/keyboardShortcuts";
+import {
+  adjustBrushSize,
+  isEditableTarget,
+  isInteractiveSpaceTarget,
+  resolveBrushShortcut,
+  resolveToolShortcut,
+  resolveZoomShortcut,
+  TOOL_SHORTCUT_KEYS,
+  type EditorTool
+} from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 import {
   applyMaskPatchToCanvas,
@@ -81,7 +90,7 @@ type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
 type CutoutBackdrop = "transparent" | "white" | "black" | "custom";
 type CutoutBrushMode = "keep" | "remove";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
-type Tool = "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange";
+type Tool = EditorTool;
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
@@ -1117,6 +1126,26 @@ export default function App() {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       const activeEl = document.activeElement;
+      if (e.key === "Escape") {
+        if (showExport) return;
+        if (textActive) {
+          e.preventDefault();
+          setTextActive(false);
+          return;
+        }
+        if (isEditableTarget(activeEl)) return;
+        if (showShortcuts) {
+          e.preventDefault();
+          setShowShortcuts(false);
+          return;
+        }
+        if (cropMode || cropRect) {
+          e.preventDefault();
+          cancelCrop();
+          return;
+        }
+        return;
+      }
       if (isEditableTarget(activeEl)) return;
       if (e.code === "Space" && Boolean(fileName) && !showExport && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
@@ -1136,6 +1165,39 @@ export default function App() {
         void copyActiveImageRef.current();
       } else if (e.key === "?") {
         setShowShortcuts(s => !s);
+      } else if (!showExport && workspace !== "batch" && !textActive) {
+        if (workspace === "restore" && Boolean(fileName) && !busy && !showResult) {
+          const nextTool = resolveToolShortcut(e);
+          if (nextTool) {
+            e.preventDefault();
+            setTool(nextTool);
+            clearActiveSeed();
+            return;
+          }
+          const brushDir = resolveBrushShortcut(e);
+          if (brushDir !== null) {
+            e.preventDefault();
+            setBrush(b => adjustBrushSize(b, brushDir));
+            return;
+          }
+        }
+        if (Boolean(fileName)) {
+          const zoomAction = resolveZoomShortcut(e);
+          if (zoomAction === "in") {
+            e.preventDefault();
+            setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))));
+          } else if (zoomAction === "out") {
+            e.preventDefault();
+            setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))));
+          } else if (zoomAction === "fit") {
+            e.preventDefault();
+            setZoom(1);
+            setPan({ x: 0, y: 0 });
+          } else if (zoomAction === "actual" && !showResult) {
+            e.preventDefault();
+            zoomToActualPixels();
+          }
+        }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -1151,7 +1213,20 @@ export default function App() {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", resetSpacePan);
     };
-  }, [undo, redo, busy, fileName, textActive, showExport]);
+  }, [
+    undo,
+    redo,
+    busy,
+    fileName,
+    textActive,
+    showExport,
+    showShortcuts,
+    cropMode,
+    cropRect,
+    workspace,
+    showResult,
+    clearActiveSeed
+  ]);
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
@@ -3159,14 +3234,23 @@ export default function App() {
       </header>
 
       {showShortcuts && (
-        <div className="shortcuts-bar">
-          <span><b>Ctrl+V</b> Paste image</span>
-          <span><b>Ctrl+C</b> Copy image as PNG</span>
-          <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
-          <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
-          <span><b>Scroll</b> Zoom toward cursor</span>
-          <span><b>Space + Drag</b> Pan canvas</span>
-          <span><b>?</b> Toggle shortcuts</span>
+        <div className="shortcuts-bar" role="region" aria-label="Keyboard shortcuts">
+          <div className="shortcuts-row">
+            <span><b>W / B / E / M / L / C</b> Switch tools</span>
+            <span><b>[ / ]</b> Brush size</span>
+            <span><b>+ / -</b> Zoom</span>
+            <span><b>1 / 0</b> Actual / Fit</span>
+            <span><b>Space + Drag</b> Pan canvas</span>
+            <span><b>Scroll</b> Zoom toward cursor</span>
+          </div>
+          <div className="shortcuts-row">
+            <span><b>Ctrl+V</b> Paste image</span>
+            <span><b>Ctrl+C</b> Copy image as PNG</span>
+            <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
+            <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
+            <span><b>Esc</b> Close / Cancel</span>
+            <span><b>?</b> Toggle shortcuts</span>
+          </div>
         </div>
       )}
 
@@ -3368,11 +3452,15 @@ export default function App() {
                     </div>
                   )}
                   <div className="zoom-pill">
-                    <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
+                    <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName} title="Zoom out (-)" aria-label="Zoom out">−</button>
                     <span>{Math.round(zoom * 100)}%</span>
-                    <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
-                    <button onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
-                    <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
+                    <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName} title="Zoom in (+)" aria-label="Zoom in">+</button>
+                    <button onClick={zoomToActualPixels} disabled={!fileName || showResult} title="Actual size (1)">
+                      1:1<kbd className="zoom-key-hint" aria-hidden="true">1</kbd>
+                    </button>
+                    <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName} title="Fit to screen (0)">
+                      Fit<kbd className="zoom-key-hint" aria-hidden="true">0</kbd>
+                    </button>
                   </div>
                   <span>{dimensions}</span>
                 </div>
@@ -3538,17 +3626,9 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
                   <div className="tool-pills">
-                    {(["wand", "brush", "eraser", "box", "lasso", "colorRange"] as Tool[]).map(t => (
-                      <button
-                        key={t}
-                        className={`tool-btn ${tool === t ? "active" : ""}`}
-                        onClick={() => {
-                          setTool(t);
-                          clearActiveSeed();
-                        }}
-                        disabled={!fileName || busy || showResult}
-                      >
-                        {t === "wand"
+                    {(["wand", "brush", "eraser", "box", "lasso", "colorRange"] as Tool[]).map(t => {
+                      const label =
+                        t === "wand"
                           ? "Wand"
                           : t === "brush"
                             ? "Brush"
@@ -3558,9 +3638,24 @@ export default function App() {
                                 ? "Box"
                                 : t === "lasso"
                                   ? "Lasso"
-                                  : "Color Range"}
-                      </button>
-                    ))}
+                                  : "Color Range";
+                      const keyHint = TOOL_SHORTCUT_KEYS[t];
+                      return (
+                        <button
+                          key={t}
+                          className={`tool-btn tool-btn-shortcut ${tool === t ? "active" : ""}`}
+                          onClick={() => {
+                            setTool(t);
+                            clearActiveSeed();
+                          }}
+                          disabled={!fileName || busy || showResult}
+                          title={`${label} (${keyHint})`}
+                        >
+                          <span className="tool-btn-label">{label}</span>
+                          <kbd className="tool-key-hint" aria-hidden="true">{keyHint}</kbd>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -3611,8 +3706,13 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="insp-section">
-                    <label className="slider-field">
-                      <span>Brush size <b>{brush}px</b></span>
+                    <label className="slider-field" title="Brush size ([ / ])">
+                      <span>
+                        <span className="slider-label-text">
+                          Brush size <kbd className="slider-key-hint" aria-hidden="true">[ / ]</kbd>
+                        </span>
+                        <b>{brush}px</b>
+                      </span>
                       <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
                     </label>
                     <button className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>

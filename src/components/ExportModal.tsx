@@ -122,6 +122,17 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   }
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
     const cache = exportCacheRef.current;
     return () => {
       cache?.clear();
