@@ -9,7 +9,9 @@ export type ModelKey =
   | "cutout"
   | "denoise"
   | "faceDetect"
-  | "faceRestore";
+  | "faceRestore"
+  | "samEncoder"
+  | "samDecoder";
 
 export interface ModelCatalogEntry {
   key: ModelKey;
@@ -78,6 +80,22 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     label: "CodeFormer Face Restorer (~180 MB)",
     ...modelManifest.faceRestore,
     maxBytes: 188_577_164
+  },
+  samEncoder: {
+    key: "samEncoder",
+    name: "SlimSAM Encoder",
+    approxSize: "~8.5 MB",
+    label: "SlimSAM Encoder (~8.5 MB)",
+    ...modelManifest.samEncoder,
+    maxBytes: 8_882_165
+  },
+  samDecoder: {
+    key: "samDecoder",
+    name: "SlimSAM Decoder",
+    approxSize: "~4.7 MB",
+    label: "SlimSAM Decoder (~4.7 MB)",
+    ...modelManifest.samDecoder,
+    maxBytes: 4_903_810
   }
 };
 
@@ -88,7 +106,9 @@ export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.cutout,
   MODEL_CATALOG.denoise,
   MODEL_CATALOG.faceDetect,
-  MODEL_CATALOG.faceRestore
+  MODEL_CATALOG.faceRestore,
+  MODEL_CATALOG.samEncoder,
+  MODEL_CATALOG.samDecoder
 ];
 
 export interface ModelCacheEntryStatus {

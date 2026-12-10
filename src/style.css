@@ -444,6 +444,15 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 
 .tool-pills-2 { grid-template-columns: repeat(2, 1fr); }
 .tool-btn.span-all { grid-column: 1 / -1; }
+.segment-insp-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.segment-insp-actions .span-all { grid-column: 1 / -1; }
+.segment-floating-bar { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: 25; display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 999px; background: var(--surface-overlay); border: 1px solid var(--border-control); backdrop-filter: blur(10px); box-shadow: var(--shadow-modal); max-width: calc(100% - 24px); flex-wrap: wrap; justify-content: center; }
+.segment-pill-btn { padding: 6px 11px; border-radius: 999px; background: var(--surface-tool); color: var(--text-bright); border: 1px solid var(--border-decorative); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.segment-pill-btn:hover:not(:disabled) { background: var(--surface-subtle-hover); color: var(--text-primary); }
+.segment-pill-btn.active-include { background: var(--accent-primary-soft); color: var(--accent-primary); border-color: var(--accent-primary); }
+.segment-pill-btn.active-exclude { background: var(--surface-status-error); color: var(--status-error-text); border-color: var(--status-error-border); }
+.segment-pill-sep { width: 1px; height: 18px; background: var(--border-decorative); }
+.segment-apply-btn { border-radius: 999px; padding: 6px 13px; white-space: nowrap; }
 .seg-toggle { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px; border: 1px solid var(--border-control); border-radius: 8px; background: var(--surface-panel); }
 .seg-toggle button { padding: 6px 8px; border-radius: 6px; background: transparent; color: var(--text-muted); font-size: 11px; font-weight: 600; border: 1px solid transparent; }
 .seg-toggle button:hover:not(:disabled) { color: var(--text-heading); }

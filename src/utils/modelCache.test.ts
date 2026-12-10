@@ -34,7 +34,9 @@ describe("modelCache Cache Storage helpers", () => {
       "cutout",
       "denoise",
       "faceDetect",
-      "faceRestore"
+      "faceRestore",
+      "samEncoder",
+      "samDecoder"
     ];
     expect(MODEL_CATALOG_LIST.map(e => e.key)).toEqual(expectedKeys);
     expect(MODEL_CATALOG_LIST.map(e => e.key).sort()).toEqual(Object.keys(modelManifest).sort());
@@ -58,9 +60,12 @@ describe("modelCache Cache Storage helpers", () => {
       "cutout",
       "denoise",
       "faceDetect",
-      "faceRestore"
+      "faceRestore",
+      "samEncoder",
+      "samDecoder"
     ]);
     expect(result.entries.every(e => !e.cached)).toBe(true);
+    expect(MODEL_CATALOG.samEncoder.maxBytes + MODEL_CATALOG.samDecoder.maxBytes).toBeLessThan(45 * 1024 * 1024);
   });
 
   it("inspects cached entries, computes total size, and deletes single or all entries including denoise, faceDetect, and faceRestore", async () => {
@@ -114,7 +119,7 @@ describe("modelCache Cache Storage helpers", () => {
 
     const initial = await inspectModelCache();
     expect(initial.supported).toBe(true);
-    expect(initial.entries).toHaveLength(7);
+    expect(initial.entries).toHaveLength(9);
     expect(initial.totalCachedBytes).toBe(
       1024 * 1024 + 512 * 1024 + 256 * 1024 + 64 * 1024 + 2 * 1024 * 1024
     );

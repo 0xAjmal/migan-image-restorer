@@ -1,6 +1,6 @@
 import type { WorkspaceTab } from "../types/document";
 
-export type EditorTool = "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange" | "hand" | "clone" | "heal";
+export type EditorTool = "object" | "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange" | "hand" | "clone" | "heal";
 export type ZoomShortcutAction = "in" | "out" | "fit" | "actual";
 
 export interface KeyEventLike {
@@ -16,6 +16,7 @@ export const CUTOUT_BRUSH_MAX_SIZE = 128;
 export const BRUSH_SIZE_STEP = 4;
 
 export const TOOL_SHORTCUT_KEYS: Record<EditorTool, string> = {
+  object: "O",
   wand: "W",
   brush: "B",
   eraser: "E",
@@ -28,6 +29,7 @@ export const TOOL_SHORTCUT_KEYS: Record<EditorTool, string> = {
 };
 
 const KEY_TO_TOOL: Record<string, EditorTool> = {
+  o: "object",
   w: "wand",
   b: "brush",
   e: "eraser",

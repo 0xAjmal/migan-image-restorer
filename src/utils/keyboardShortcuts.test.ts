@@ -154,7 +154,9 @@ describe("hasShortcutModifier", () => {
 });
 
 describe("resolveToolShortcut", () => {
-  it("maps unmodified W, B, E, M, L, C, H, S, J keys case-insensitively to editor tools", () => {
+  it("maps unmodified O, W, B, E, M, L, C, H, S, J keys case-insensitively to editor tools", () => {
+    expect(resolveToolShortcut({ key: "o" })).toBe("object");
+    expect(resolveToolShortcut({ key: "O" })).toBe("object");
     expect(resolveToolShortcut({ key: "w" })).toBe("wand");
     expect(resolveToolShortcut({ key: "W" })).toBe("wand");
     expect(resolveToolShortcut({ key: "b" })).toBe("brush");
@@ -174,6 +176,7 @@ describe("resolveToolShortcut", () => {
     expect(resolveToolShortcut({ key: "j" })).toBe("heal");
     expect(resolveToolShortcut({ key: "J" })).toBe("heal");
     expect(TOOL_SHORTCUT_KEYS).toEqual({
+      object: "O",
       wand: "W",
       brush: "B",
       eraser: "E",

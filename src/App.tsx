@@ -182,6 +182,7 @@ import {
   MODEL_CATALOG,
   type ModelKey
 } from "./utils/modelCache";
+import type { SegmentPromptPoint } from "./utils/segmentMask";
 import {
   applyMaskPatchToCanvas,
   applyMorphToCanvas,
@@ -611,6 +612,9 @@ export default function App() {
     lastPt: Point;
     docId: number;
   } | null>(null);
+  const segmentPointsRef = useRef<SegmentPromptPoint[]>([]);
+  const segmentPreviewPatchRef = useRef<MaskPatch | null>(null);
+  const segmentEmbeddingVersionRef = useRef<number | null>(null);
   const previewCtxRef = useRef<PreviewAdjustmentContext | null>(null);
   const previewRafRef = useRef<number | null>(null);
 
@@ -715,6 +719,10 @@ export default function App() {
   const [selectionMode, setSelectionMode] = useState<SelectionMode>("add");
   const [contiguous, setContiguous] = useState(true);
   const [morphRadius, setMorphRadius] = useState(2);
+  const [segmentPromptMode, setSegmentPromptMode] = useState<"include" | "exclude">("include");
+  const [segmentPoints, setSegmentPoints] = useState<SegmentPromptPoint[]>([]);
+  const [segmentPreviewPatch, setSegmentPreviewPatch] = useState<MaskPatch | null>(null);
+  const [segmentEmbeddingCached, setSegmentEmbeddingCached] = useState(false);
   const [showMask, setShowMask] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showAdvancedBrush, setShowAdvancedBrush] = useState(false);
@@ -996,6 +1004,13 @@ export default function App() {
   const invalidateSourceImageCache = useCallback(() => {
     sourceImageVersionRef.current += 1;
     workerImageVersionRef.current = -1;
+    segmentEmbeddingVersionRef.current = null;
+    segmentPointsRef.current = [];
+    segmentPreviewPatchRef.current = null;
+    setSegmentEmbeddingCached(false);
+    setSegmentPoints([]);
+    setSegmentPreviewPatch(null);
+    requestControllerRef.current?.postNotification({ type: "clearSegmentEmbedding" });
     if (maskWorkerRef.current) {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
     }
@@ -1282,6 +1297,14 @@ export default function App() {
       toleranceRafRef.current = null;
     }
   }, []);
+
+  const clearSegmentDraft = useCallback(() => {
+    segmentPointsRef.current = [];
+    segmentPreviewPatchRef.current = null;
+    setSegmentPoints([]);
+    setSegmentPreviewPatch(null);
+    paintOverlay(null);
+  }, [paintOverlay]);
 
   const undo = useCallback(() => {
     if (busy || commandIdxRef.current <= 0) return;
@@ -2225,6 +2248,9 @@ export default function App() {
           const nextTool = resolveToolShortcut(e);
           if (nextTool) {
             e.preventDefault();
+            if (nextTool !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+              clearSegmentDraft();
+            }
             setTool(nextTool);
             setPickingRetouchSource(false);
             clearActiveSeed();
@@ -3162,6 +3188,94 @@ export default function App() {
     ctx.restore();
   }
 
+  function drawSegmentPreview(
+    ctx: CanvasRenderingContext2D,
+    cw: number,
+    ch: number,
+    patch: MaskPatch | null,
+    points: readonly SegmentPromptPoint[],
+    renderedScale: number = getOverlayRenderedScale()
+  ) {
+    if (patch && patch.rect.w > 0 && patch.rect.h > 0) {
+      const { rect, data } = patch;
+      const off = document.createElement("canvas");
+      off.width = rect.w;
+      off.height = rect.h;
+      const octx = off.getContext("2d");
+      if (octx) {
+        const img = octx.createImageData(rect.w, rect.h);
+        const w = rect.w;
+        const h = rect.h;
+        for (let y = 0; y < h; y++) {
+          const row = y * w;
+          for (let x = 0; x < w; x++) {
+            const idx = row + x;
+            if (data[idx] === 0) continue;
+            const isEdge =
+              x === 0 ||
+              y === 0 ||
+              x === w - 1 ||
+              y === h - 1 ||
+              data[idx - 1] === 0 ||
+              data[idx + 1] === 0 ||
+              data[idx - w] === 0 ||
+              data[idx + w] === 0;
+            const off4 = idx * 4;
+            img.data[off4] = 112;
+            img.data[off4 + 1] = 223;
+            img.data[off4 + 2] = 185;
+            img.data[off4 + 3] = isEdge ? 235 : 102;
+          }
+        }
+        octx.putImageData(img, 0, 0);
+        ctx.drawImage(off, rect.x, rect.y);
+      }
+    }
+
+    if (points.length === 0) return;
+    const invScale = 1 / Math.max(0.01, renderedScale);
+    const radius = Math.max(4, Math.min(Math.max(cw, ch) * 0.04, 10 * invScale));
+    const ringW = Math.max(1.2, 2 * invScale);
+    const plusHalf = radius * 0.48;
+
+    ctx.save();
+    for (const pt of points) {
+      const isInclude = pt.label === 1;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = isInclude ? "#22c55e" : "#f43f5e";
+      ctx.fill();
+      ctx.lineWidth = ringW;
+      ctx.strokeStyle = "#0b0f15";
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = Math.max(1.2, 2 * invScale);
+      ctx.lineCap = "round";
+      ctx.moveTo(pt.x - plusHalf, pt.y);
+      ctx.lineTo(pt.x + plusHalf, pt.y);
+      if (isInclude) {
+        ctx.moveTo(pt.x, pt.y - plusHalf);
+        ctx.lineTo(pt.x, pt.y + plusHalf);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  useEffect(() => {
+    if (workspace !== "restore" || showResult || !fileName) return;
+    if (tool !== "object") return;
+    if (segmentPoints.length === 0 && !segmentPreviewPatch) {
+      paintOverlay(null);
+      return;
+    }
+    paintOverlay(null, (ctx, cw, ch) => {
+      drawSegmentPreview(ctx, cw, ch, segmentPreviewPatch, segmentPoints);
+    });
+  }, [workspace, showResult, fileName, tool, segmentPoints, segmentPreviewPatch, zoom, showMask, paintOverlay]);
+
   function renderCropOverlay(r: Rect | null) {
     const overlay = overlayCanvas.current;
     if (!overlay) return;
@@ -4026,6 +4140,16 @@ export default function App() {
 
     const p = pointerPosition(e);
 
+    if (!canPaintCutout && canPaint && tool === "object") {
+      if (e.button !== 0 && e.button !== 2) return;
+      e.preventDefault();
+      const label: 0 | 1 =
+        e.button === 2 || e.altKey ? 0 : segmentPromptMode === "include" ? 1 : 0;
+      const nextPoints: SegmentPromptPoint[] = [...segmentPointsRef.current, { x: p.x, y: p.y, label }];
+      void runSegmentForPoints(nextPoints);
+      return;
+    }
+
     if (!canPaintCutout && canPaint && (tool === "wand" || tool === "colorRange")) {
       const effectiveMode: SelectionMode = e.altKey ? "subtract" : selectionMode;
       void runSelectionAtPoint(p, tool, effectiveMode, tolerance, contiguous);
@@ -4701,6 +4825,10 @@ export default function App() {
       }
     }
 
+    if (workspace === "restore" && nextTab !== "restore" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+      clearSegmentDraft();
+    }
+
     setTextActive(false);
     cropDragRef.current = null;
     cropRectRef.current = null;
@@ -5080,6 +5208,11 @@ export default function App() {
         .catch(() => {});
     }
 
+    if (!modelKey || modelKey === "samEncoder" || modelKey === "samDecoder") {
+      segmentEmbeddingVersionRef.current = null;
+      setSegmentEmbeddingCached(false);
+    }
+
     setModelCacheRefreshToken(t => t + 1);
     if (announce) {
       const label = modelKey ? MODEL_CATALOG[modelKey]?.name ?? modelKey : "All cached AI models";
@@ -5262,6 +5395,245 @@ export default function App() {
           return undefined;
         }
       }
+    );
+  }
+
+  function runSegmentEncodeTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[]
+  ): Promise<{ imageVersion: number; engine: Engine; cached: boolean }> {
+    return getRequestController().run<{ imageVersion: number; engine: Engine; cached: boolean }>(
+      payload,
+      transfer,
+      {
+        onMessage: (msg) => {
+          if (msg.type === "progress") {
+            const loaded = Number(msg.loaded) || 0;
+            const total = Number(msg.total) || 0;
+            const mbLoaded = (loaded / 1048576).toFixed(1);
+            const label = typeof msg.label === "string" && msg.label ? msg.label : "SlimSAM model";
+            if (total > 0) {
+              const pct = Math.min(100, Math.round((loaded / total) * 100));
+              const mbTotal = (total / 1048576).toFixed(1);
+              setProgress(pct);
+              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
+            } else {
+              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
+            }
+          } else if (msg.type === "status") {
+            setProgress(null);
+            setStatus("running");
+            if (typeof msg.message === "string") setMessage(msg.message);
+          } else if (msg.type === "segmentEncoded") {
+            return {
+              imageVersion: Number(msg.imageVersion),
+              engine: msg.engine as Engine,
+              cached: Boolean(msg.cached)
+            };
+          }
+          return undefined;
+        }
+      }
+    );
+  }
+
+  function runSegmentDecodeTask(
+    payload: Record<string, unknown>
+  ): Promise<{ imageVersion: number; patch: MaskPatch | null; iouScore: number; engine: Engine }> {
+    return getRequestController().run<{ imageVersion: number; patch: MaskPatch | null; iouScore: number; engine: Engine }>(
+      payload,
+      [],
+      {
+        onMessage: (msg) => {
+          if (msg.type === "progress") {
+            const loaded = Number(msg.loaded) || 0;
+            const total = Number(msg.total) || 0;
+            const mbLoaded = (loaded / 1048576).toFixed(1);
+            const label = typeof msg.label === "string" && msg.label ? msg.label : "SlimSAM Decoder";
+            if (total > 0) {
+              const pct = Math.min(100, Math.round((loaded / total) * 100));
+              const mbTotal = (total / 1048576).toFixed(1);
+              setProgress(pct);
+              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
+            } else {
+              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
+            }
+          } else if (msg.type === "status") {
+            setProgress(null);
+            setStatus("running");
+            if (typeof msg.message === "string") setMessage(msg.message);
+          } else if (msg.type === "segmentDecoded") {
+            const rawPatch = msg.patch as { rect: Rect; data: ArrayBuffer } | null;
+            const patch: MaskPatch | null = rawPatch
+              ? { rect: rawPatch.rect, data: new Uint8Array(rawPatch.data) }
+              : null;
+            return {
+              imageVersion: Number(msg.imageVersion),
+              patch,
+              iouScore: Number(msg.iouScore) || 0,
+              engine: msg.engine as Engine
+            };
+          }
+          return undefined;
+        }
+      }
+    );
+  }
+
+  async function runSegmentForPoints(
+    nextPoints: SegmentPromptPoint[],
+    overrides?: { engine?: Engine }
+  ) {
+    const base = imageCanvas.current;
+    if (!base || base.width <= 0 || base.height <= 0 || busyRef.current) return;
+
+    const prevPoints = segmentPointsRef.current;
+    const prevPatch = segmentPreviewPatchRef.current;
+    const activeEngine = overrides?.engine ?? engine;
+    const imageVersion = sourceImageVersionRef.current;
+    const runEpoch = cancelEpochRef.current;
+
+    segmentPointsRef.current = nextPoints;
+    setSegmentPoints(nextPoints);
+
+    if (nextPoints.length === 0) {
+      segmentPreviewPatchRef.current = null;
+      setSegmentPreviewPatch(null);
+      setStatus("ready");
+      setMessage("Object selection cleared · Click on an object to segment.");
+      return;
+    }
+
+    setBusy(true);
+    setInferenceError(null);
+    setProgress(null);
+    setStatus("running");
+
+    const ortPath = new URL("ort/", window.location.href).href;
+    let activeModelKey: ModelKey = "samEncoder";
+
+    try {
+      if (segmentEmbeddingVersionRef.current !== imageVersion) {
+        activeModelKey = "samEncoder";
+        setMessage("Encoding local SAM image embedding…");
+        const bctx = base.getContext("2d", { willReadFrequently: true })!;
+        const imgData = bctx.getImageData(0, 0, base.width, base.height);
+        const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
+        await runSegmentEncodeTask(
+          {
+            type: "segmentEncode",
+            ortPath,
+            engine: activeEngine,
+            imageVersion,
+            width: base.width,
+            height: base.height,
+            imageRgba: rgbaCopy
+          },
+          [rgbaCopy]
+        );
+        if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
+        segmentEmbeddingVersionRef.current = imageVersion;
+        setSegmentEmbeddingCached(true);
+        setModelCacheRefreshToken(t => t + 1);
+      }
+
+      activeModelKey = "samDecoder";
+      const decoded = await runSegmentDecodeTask({
+        type: "segmentDecode",
+        ortPath,
+        engine: activeEngine,
+        imageVersion,
+        points: nextPoints
+      });
+      if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
+
+      segmentPreviewPatchRef.current = decoded.patch;
+      setSegmentPreviewPatch(decoded.patch);
+      setModelCacheRefreshToken(t => t + 1);
+      setStatus("ready");
+      if (decoded.patch) {
+        const ptLabel = nextPoints.length === 1 ? "1 point" : `${nextPoints.length} points`;
+        setMessage(`Object mask ready (${ptLabel}) · Click to refine or press Apply mask.`);
+      } else {
+        setMessage("No object detected at those points · Click inside the object or press Reset.");
+      }
+    } catch (err) {
+      if (isAbortError(err) || cancelEpochRef.current !== runEpoch) {
+        segmentPointsRef.current = prevPoints;
+        setSegmentPoints(prevPoints);
+        segmentPreviewPatchRef.current = prevPatch;
+        setSegmentPreviewPatch(prevPatch);
+        setStatus("ready");
+        return;
+      }
+      segmentPointsRef.current = prevPoints;
+      setSegmentPoints(prevPoints);
+      segmentPreviewPatchRef.current = prevPatch;
+      setSegmentPreviewPatch(prevPatch);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
+      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
+      const errModelKey = err instanceof WorkerInferenceError && err.modelKey ? err.modelKey : activeModelKey;
+      setStatus("error");
+      setMessage(rawMessage);
+      setInferenceError({
+        code: errCode,
+        operation: "segment",
+        modelKey: errModelKey,
+        engine: errEngine,
+        rawMessage
+      });
+    } finally {
+      setBusy(false);
+      setProgress(null);
+    }
+  }
+
+  function undoSegmentPoint() {
+    if (busy || segmentPointsRef.current.length === 0) return;
+    const nextPoints = segmentPointsRef.current.slice(0, -1);
+    if (nextPoints.length === 0) {
+      clearSegmentDraft();
+      setStatus("ready");
+      setMessage("Object prompt cleared · Click on an object to segment.");
+      return;
+    }
+    void runSegmentForPoints(nextPoints);
+  }
+
+  function resetSegmentDraft() {
+    if (busy) return;
+    clearSegmentDraft();
+    setStatus("ready");
+    setMessage(
+      segmentEmbeddingCached
+        ? "Object selection reset · Cached embedding ready for next click."
+        : "Object selection reset."
+    );
+  }
+
+  function applySegmentMask() {
+    const patch = segmentPreviewPatchRef.current;
+    const mask = maskCanvas.current;
+    if (!patch || !mask || busy) return;
+    const mctx = mask.getContext("2d", { willReadFrequently: true });
+    if (!mctx) return;
+    const applied = applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, selectionMode);
+    if (applied) {
+      if (selectionMode === "add") {
+        setMaskBounds(mergeBounds(maskBoundsRef.current, applied));
+      } else {
+        recomputeBoundsFromMask();
+      }
+      pushCommand({ kind: "patch", rect: patch.rect, data: patch.data, mode: selectionMode });
+    }
+    clearSegmentDraft();
+    paintOverlay(null);
+    setStatus("ready");
+    setMessage(
+      selectionMode === "add"
+        ? "Applied object mask to selection · Ready for Restore or refinement."
+        : "Subtracted object mask from selection."
     );
   }
 
@@ -6194,6 +6566,8 @@ export default function App() {
       void enhance({ engine: overrides?.engine });
     } else if (inferenceError.operation === "cutout") {
       void runCutout({ engine: overrides?.engine });
+    } else if (inferenceError.operation === "segment" && segmentPointsRef.current.length > 0) {
+      void runSegmentForPoints(segmentPointsRef.current, { engine: overrides?.engine });
     }
   }
 
@@ -6221,6 +6595,8 @@ export default function App() {
       void enhance();
     } else if (failedError.operation === "cutout") {
       void runCutout();
+    } else if (failedError.operation === "segment" && segmentPointsRef.current.length > 0) {
+      void runSegmentForPoints(segmentPointsRef.current);
     }
   }
 
@@ -6624,7 +7000,7 @@ export default function App() {
       {showShortcuts && (
         <div className="shortcuts-bar" role="region" aria-label="Keyboard shortcuts">
           <div className="shortcuts-row">
-            <span><b>W / B / E / M / L / C / H / S / J</b> Switch tools</span>
+            <span><b>O / W / B / E / M / L / C / H / S / J</b> Switch tools</span>
             <span><b>[ / ]</b> Brush size (Restore / Cutout)</span>
             <span><b>+ / -</b> Zoom</span>
             <span><b>1 / 0</b> Actual / Fit</span>
@@ -7268,8 +7644,23 @@ export default function App() {
                     }`}
                     style={{
                       display: fileName && !showResult ? "block" : "none",
-                      opacity: workspace === "cutout" ? 0 : showMask || Boolean(cropRect) || isRetouchTool ? 1 : 0,
+                      opacity:
+                        workspace === "cutout"
+                          ? 0
+                          : showMask ||
+                              Boolean(cropRect) ||
+                              isRetouchTool ||
+                              (workspace === "restore" &&
+                                tool === "object" &&
+                                (segmentPoints.length > 0 || Boolean(segmentPreviewPatch)))
+                            ? 1
+                            : 0,
                       cursor: spaceDown || isHandPan || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
+                    }}
+                    onContextMenu={e => {
+                      if (workspace === "restore" && !showResult && tool === "object") {
+                        e.preventDefault();
+                      }
                     }}
                     onPointerEnter={handleOverlayPointerEnter}
                     onPointerDown={startPointer}
@@ -7402,6 +7793,58 @@ export default function App() {
                   aria-hidden="true"
                   style={{ display: "none" }}
                 />
+                {workspace === "restore" && fileName && !showResult && tool === "object" && (
+                  <div
+                    className="segment-floating-bar"
+                    role="toolbar"
+                    aria-label="Object selection prompt controls"
+                    onPointerDown={e => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      className={`segment-pill-btn ${segmentPromptMode === "include" ? "active-include" : ""}`}
+                      aria-pressed={segmentPromptMode === "include"}
+                      onClick={() => setSegmentPromptMode("include")}
+                      disabled={busy}
+                    >
+                      Include
+                    </button>
+                    <button
+                      type="button"
+                      className={`segment-pill-btn ${segmentPromptMode === "exclude" ? "active-exclude" : ""}`}
+                      aria-pressed={segmentPromptMode === "exclude"}
+                      onClick={() => setSegmentPromptMode("exclude")}
+                      disabled={busy}
+                    >
+                      Exclude
+                    </button>
+                    <span className="segment-pill-sep" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="segment-pill-btn"
+                      onClick={undoSegmentPoint}
+                      disabled={busy || segmentPoints.length === 0}
+                    >
+                      Undo point
+                    </button>
+                    <button
+                      type="button"
+                      className="segment-pill-btn"
+                      onClick={resetSegmentDraft}
+                      disabled={busy || (segmentPoints.length === 0 && !segmentPreviewPatch)}
+                    >
+                      Reset
+                    </button>
+                    <button
+                      type="button"
+                      className="primary small-btn segment-apply-btn"
+                      onClick={applySegmentMask}
+                      disabled={busy || !segmentPreviewPatch}
+                    >
+                      Apply mask
+                    </button>
+                  </div>
+                )}
                 {!fileName && (
                   <EmptyCanvasDropzone
                     samples={SAMPLE_IMAGES}
@@ -7465,27 +7908,32 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
                   <div className="tool-pills">
-                    {(["wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as Tool[]).map(t => {
+                    {(["object", "wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as Tool[]).map(t => {
                       const label =
-                        t === "wand"
-                          ? "Wand"
-                          : t === "brush"
-                            ? "Brush"
-                            : t === "eraser"
-                              ? "Eraser"
-                              : t === "box"
-                                ? "Box"
-                                : t === "lasso"
-                                  ? "Lasso"
-                                  : t === "hand"
-                                    ? "Hand"
-                                    : "Color Range";
+                        t === "object"
+                          ? "Object"
+                          : t === "wand"
+                            ? "Wand"
+                            : t === "brush"
+                              ? "Brush"
+                              : t === "eraser"
+                                ? "Eraser"
+                                : t === "box"
+                                  ? "Box"
+                                  : t === "lasso"
+                                    ? "Lasso"
+                                    : t === "hand"
+                                      ? "Hand"
+                                      : "Color Range";
                       const keyHint = TOOL_SHORTCUT_KEYS[t];
                       return (
                         <button
                           key={t}
-                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${tool === t ? "active" : ""}${t === "hand" ? " span-all" : ""}`}
+                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${tool === t ? "active" : ""}${t === "hand" || t === "colorRange" ? " span-all" : ""}`}
                           onClick={() => {
+                            if (t !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+                              clearSegmentDraft();
+                            }
                             setTool(t);
                             setPickingRetouchSource(false);
                             clearActiveSeed();
@@ -7636,6 +8084,77 @@ export default function App() {
                         </div>
                       </div>
                     )}
+                  </div>
+                ) : tool === "object" ? (
+                  <div className="insp-section">
+                    <div className="insp-title">Object Options</div>
+                    <div className="seg-toggle" role="group" aria-label="Object prompt mode">
+                      <button
+                        type="button"
+                        className={segmentPromptMode === "include" ? "active" : ""}
+                        onClick={() => setSegmentPromptMode("include")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Include
+                      </button>
+                      <button
+                        type="button"
+                        className={segmentPromptMode === "exclude" ? "active" : ""}
+                        onClick={() => setSegmentPromptMode("exclude")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Exclude
+                      </button>
+                    </div>
+                    <div className="seg-toggle" role="group" aria-label="Mask action">
+                      <button
+                        type="button"
+                        className={selectionMode === "add" ? "active" : ""}
+                        onClick={() => setSelectionMode("add")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Add to mask
+                      </button>
+                      <button
+                        type="button"
+                        className={selectionMode === "subtract" ? "active" : ""}
+                        onClick={() => setSelectionMode("subtract")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Subtract
+                      </button>
+                    </div>
+                    <div className="segment-insp-actions">
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={undoSegmentPoint}
+                        disabled={!fileName || busy || showResult || segmentPoints.length === 0}
+                      >
+                        Undo point
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={resetSegmentDraft}
+                        disabled={!fileName || busy || showResult || (segmentPoints.length === 0 && !segmentPreviewPatch)}
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        className="primary small-btn span-all"
+                        onClick={applySegmentMask}
+                        disabled={!fileName || busy || showResult || !segmentPreviewPatch}
+                      >
+                        Apply mask
+                      </button>
+                    </div>
+                    <p className="hint-text" style={{ margin: 0 }}>
+                      {segmentEmbeddingCached
+                        ? "Local SAM embedding cached · Left-click include, right-click exclude."
+                        : "Click an object to encode locally · Left-click include, right-click exclude."}
+                    </p>
                   </div>
                 ) : tool === "hand" ? (
                   <div className="insp-section">
