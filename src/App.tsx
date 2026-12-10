@@ -381,6 +381,7 @@ export default function App() {
   const holdingOriginalImgRef = useRef<HTMLImageElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const kromaFileRef = useRef<HTMLInputElement>(null);
+  const projectsToggleBtnRef = useRef<HTMLButtonElement>(null);
   const batchFileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
   const requestControllerRef = useRef<WorkerRequestController | null>(null);
@@ -1696,6 +1697,7 @@ export default function App() {
         }
       }
       if (
+        !showProjectsDrawer &&
         shouldInterceptTabOriginal({
           key: e.key,
           showResult,
@@ -1711,7 +1713,7 @@ export default function App() {
         }
         return;
       }
-      if (e.code === "Space" && Boolean(fileName) && !showExport && !isInteractiveSpaceTarget(activeEl)) {
+      if (e.code === "Space" && Boolean(fileName) && !showExport && !showProjectsDrawer && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
         if (!e.repeat) {
           setSpaceDown(true);
@@ -1746,7 +1748,7 @@ export default function App() {
       } else if (e.key === "Escape") {
         setEyedropperTarget(null);
         setPresetEditorMode(null);
-      } else if (!showExport && workspace !== "batch" && !textActive) {
+      } else if (!showExport && !showProjectsDrawer && workspace !== "batch" && !textActive) {
         if (workspace === "restore" && Boolean(fileName) && !busy && !showResult) {
           const nextTool = resolveToolShortcut(e);
           if (nextTool) {
@@ -1806,6 +1808,7 @@ export default function App() {
     fileName,
     textActive,
     showExport,
+    showProjectsDrawer,
     showShortcuts,
     cropMode,
     cropRect,
@@ -5249,9 +5252,12 @@ export default function App() {
               <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
               <button className="subtle" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
               <button
+                ref={projectsToggleBtnRef}
                 type="button"
                 className={`projects-toggle-btn${showProjectsDrawer ? " active" : ""}`}
-                aria-pressed={showProjectsDrawer}
+                aria-expanded={showProjectsDrawer}
+                aria-haspopup="dialog"
+                aria-controls="projects-drawer"
                 onClick={() => {
                   if (!showProjectsDrawer) {
                     void refreshProjectLibrary();
@@ -5497,7 +5503,7 @@ export default function App() {
           className={`studio-body${!fileName ? " studio-body--empty" : ""}`}
           style={{ display: workspace === "batch" ? "none" : undefined }}
         >
-          <div className="studio-main">
+          <div className="studio-main" inert={showProjectsDrawer}>
             <div className="canvas-frame">
               <div className="canvas-head">
                 <span>
@@ -5856,7 +5862,7 @@ export default function App() {
 
           {/* Right Inspector Sidebar */}
           {fileName && (
-          <aside className="inspector">
+          <aside className="inspector" inert={showProjectsDrawer}>
             {workspace === "restore" && (
               <>
                 <div className="insp-scroll">
@@ -7184,6 +7190,7 @@ export default function App() {
           )}
           <ProjectsDrawer
             open={showProjectsDrawer}
+            returnFocusRef={projectsToggleBtnRef}
             projects={projectSummaries}
             activeProjectId={activeProjectId}
             totalBytes={storageUsage.totalBytes}

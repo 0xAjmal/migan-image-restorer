@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import type { SessionSummary } from "../types/document";
+import { resolveReturnFocusTarget, trapFocusOnTab } from "../utils/focusTrap";
 import { formatRelativeTime } from "../utils/sessionStorage";
 
 function formatStorageMb(bytes: number): string {
@@ -57,6 +58,7 @@ interface ProjectsDrawerProps {
   onExportProject: (id: string) => void;
   onDeleteProject: (id: string) => void;
   onImportClick: () => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 export function ProjectsDrawer({
@@ -72,9 +74,14 @@ export function ProjectsDrawer({
   onOpenProject,
   onExportProject,
   onDeleteProject,
-  onImportClick
+  onImportClick,
+  returnFocusRef
 }: ProjectsDrawerProps) {
   const [now, setNow] = useState<number>(() => Date.now());
+  const drawerRef = useRef<HTMLElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
@@ -84,15 +91,40 @@ export function ProjectsDrawer({
   }, [open]);
 
   useEffect(() => {
+    if (open) {
+      if (!wasOpenRef.current) {
+        const active = document.activeElement;
+        previousFocusRef.current = active instanceof HTMLElement ? active : null;
+        wasOpenRef.current = true;
+        const target = closeBtnRef.current ?? drawerRef.current;
+        target?.focus();
+      }
+    } else if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const returnTarget = resolveReturnFocusTarget(
+        previousFocusRef.current,
+        returnFocusRef?.current
+      );
+      previousFocusRef.current = null;
+      returnTarget?.focus();
+    }
+  }, [open, returnFocusRef]);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
+        return;
+      }
+      if (e.key === "Tab") {
+        trapFocusOnTab(e, drawerRef.current);
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [open, onClose]);
 
   if (!open) return null;
@@ -104,12 +136,16 @@ export function ProjectsDrawer({
 
   return (
     <aside
+      ref={drawerRef}
+      id="projects-drawer"
       className="projects-drawer"
-      aria-label="Recent Projects"
-      role="region"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="projects-drawer-title"
+      tabIndex={-1}
     >
       <div className="projects-drawer-head">
-        <h2>Recent Projects</h2>
+        <h2 id="projects-drawer-title">Recent Projects</h2>
         <div className="projects-drawer-head-actions">
           <button
             type="button"
@@ -120,6 +156,7 @@ export function ProjectsDrawer({
             {importing ? "Importing…" : "Import .kroma"}
           </button>
           <button
+            ref={closeBtnRef}
             type="button"
             className="projects-close-btn"
             onClick={onClose}
@@ -198,6 +235,7 @@ export function ProjectsDrawer({
                     className="primary project-open-btn"
                     onClick={() => onOpenProject(project.id)}
                     disabled={disabled || isBusy || isActive}
+                    aria-label={`${isBusy ? "Opening…" : isActive ? "Current" : "Open"} ${project.fileName}`}
                   >
                     {isBusy ? "Opening…" : isActive ? "Current" : "Open"}
                   </button>
@@ -206,6 +244,7 @@ export function ProjectsDrawer({
                     className="project-export-btn"
                     onClick={() => onExportProject(project.id)}
                     disabled={disabled || isBusy}
+                    aria-label={`Export .kroma for ${project.fileName}`}
                   >
                     Export .kroma
                   </button>
