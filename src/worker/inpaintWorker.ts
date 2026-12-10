@@ -1,6 +1,6 @@
 import * as ort from "onnxruntime-web";
 import modelManifest from "../models/manifest.json";
-import { applySharpenAndGrain } from "../utils/compositing";
+import { applySharpenAndGrainChunked } from "../utils/compositing";
 import {
   hasTransparency,
   resizeAlphaFloat32ToUint8,
@@ -13,6 +13,54 @@ import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache"
 const MODEL_CACHE_NAME = "migan-model-v2";
 const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
 export const MODEL_DOWNLOAD_TIMEOUT_MS = 120_000;
+export const SESSION_CREATE_TIMEOUT_MS = 90_000;
+export const INFERENCE_RUN_TIMEOUT_MS = 120_000;
+
+export class WorkerCancelledError extends Error {
+  readonly requestId: number;
+  constructor(requestId: number, message = `Request ${requestId} was cancelled.`) {
+    super(message);
+    this.name = "AbortError";
+    this.requestId = requestId;
+  }
+}
+
+export class WorkerTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkerTimeoutError";
+  }
+}
+
+export function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return promise;
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const secs = Math.max(1, Math.round(timeoutMs / 1000));
+      reject(new WorkerTimeoutError(`${label} timed out after ${secs}s.`));
+    }, timeoutMs);
+
+    promise.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      err => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 export interface ModelAsset {
   localFile: string;
@@ -76,6 +124,8 @@ interface InpaintRequest {
   height: number;
   imageRgba: ArrayBuffer;
   maskRgba: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
 }
 
 interface EnhanceRequest {
@@ -87,6 +137,8 @@ interface EnhanceRequest {
   width: number;
   height: number;
   imageRgba: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
 }
 
 interface SharpenRequest {
@@ -98,6 +150,7 @@ interface SharpenRequest {
   grainPct: number;
   imageRgba: ArrayBuffer;
   maskRgba?: ArrayBuffer;
+  rowsPerChunk?: number;
 }
 
 interface CutoutRequest {
@@ -108,12 +161,32 @@ interface CutoutRequest {
   width: number;
   height: number;
   imageRgba: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
 }
 
-type WorkerRequest = InpaintRequest | EnhanceRequest | SharpenRequest | CutoutRequest;
+interface CancelRequest {
+  type: "cancel";
+  requestId: number;
+}
+
+type WorkerRequest = InpaintRequest | EnhanceRequest | SharpenRequest | CutoutRequest | CancelRequest;
 
 let configured = false;
 const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_CACHE_CAPACITY);
+const inFlightRequestIds = new Set<number>();
+const cancelledRequestIds = new Set<number>();
+const activeDownloadControllers = new Map<number, AbortController>();
+
+function isCancelled(requestId: number): boolean {
+  return cancelledRequestIds.has(requestId);
+}
+
+function throwIfCancelled(requestId: number): void {
+  if (cancelledRequestIds.has(requestId)) {
+    throw new WorkerCancelledError(requestId);
+  }
+}
 
 export async function streamDownload(
   requestId: number,
@@ -122,9 +195,15 @@ export async function streamDownload(
   maxBytes: number,
   timeoutMs: number = MODEL_DOWNLOAD_TIMEOUT_MS
 ): Promise<Uint8Array<ArrayBuffer>> {
+  throwIfCancelled(requestId);
   const controller = new AbortController();
+  activeDownloadControllers.set(requestId, controller);
   let timedOut = false;
   let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const onAbort = () => {
+    void activeReader?.cancel().catch(() => {});
+  };
+  controller.signal.addEventListener("abort", onAbort, { once: true });
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
@@ -133,6 +212,7 @@ export async function streamDownload(
 
   try {
     const res = await fetch(url, { signal: controller.signal });
+    throwIfCancelled(requestId);
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -157,6 +237,7 @@ export async function streamDownload(
       if (timedOut) {
         throw new Error(`Download timed out for ${label} after ${timeoutMs}ms`);
       }
+      throwIfCancelled(requestId);
       if (buf.byteLength > maxBytes) {
         throw new Error(`Model ${label} exceeds maximum allowed size (${buf.byteLength} > ${maxBytes} bytes)`);
       }
@@ -171,6 +252,7 @@ export async function streamDownload(
       if (timedOut) {
         throw new Error(`Download timed out for ${label} after ${timeoutMs}ms`);
       }
+      throwIfCancelled(requestId);
       if (done) break;
       const nextLoaded = loaded + value.byteLength;
       if (nextLoaded > maxBytes) {
@@ -192,12 +274,19 @@ export async function streamDownload(
     }
     return merged;
   } catch (err) {
+    if (isCancelled(requestId)) {
+      throw new WorkerCancelledError(requestId);
+    }
     if (timedOut) {
       throw new Error(`Download timed out for ${label} after ${timeoutMs}ms`);
     }
     throw err;
   } finally {
     clearTimeout(timer);
+    controller.signal.removeEventListener("abort", onAbort);
+    if (activeDownloadControllers.get(requestId) === controller) {
+      activeDownloadControllers.delete(requestId);
+    }
     activeReader = null;
   }
 }
@@ -233,10 +322,15 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
   self.postMessage({ type: "status", requestId, message: `Downloading ${asset.label}…` });
   try {
     const candidate = await streamDownload(requestId, sameOriginUrl, asset.label, asset.maxBytes);
+    throwIfCancelled(requestId);
     await verifyIntegrity(candidate, asset.sha256, asset.label);
     merged = candidate;
-  } catch {
+  } catch (err) {
+    if (err instanceof WorkerCancelledError || isCancelled(requestId)) {
+      throw new WorkerCancelledError(requestId);
+    }
     merged = await streamDownload(requestId, asset.url, asset.label, asset.maxBytes);
+    throwIfCancelled(requestId);
     self.postMessage({ type: "status", requestId, message: `Verifying ${asset.label} SHA-256…` });
     await verifyIntegrity(merged, asset.sha256, asset.label);
   }
@@ -293,8 +387,10 @@ async function getSession(
   requestId: number,
   ortPath: string,
   preferredEngine: Engine,
-  asset: ModelAsset
+  asset: ModelAsset,
+  sessionCreateTimeoutMs: number = SESSION_CREATE_TIMEOUT_MS
 ): Promise<{ session: ort.InferenceSession; effectiveEngine: Engine; gpuLabel: string }> {
+  throwIfCancelled(requestId);
   if (!configured) {
     ort.env.wasm.wasmPaths = ortPath;
     ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
@@ -303,6 +399,7 @@ async function getSession(
   }
 
   const { engine: effectiveEngine, gpuLabel } = await resolveEffectiveEngine(preferredEngine);
+  throwIfCancelled(requestId);
   await sessionCache.evictOtherEngines(effectiveEngine);
 
   const key = `${effectiveEngine}:${asset.url}`;
@@ -312,6 +409,7 @@ async function getSession(
   }
 
   const modelBytes = await fetchModelWithProgress(requestId, ortPath, asset);
+  throwIfCancelled(requestId);
   self.postMessage({
     type: "status",
     requestId,
@@ -326,18 +424,34 @@ async function getSession(
   try {
     let session: ort.InferenceSession;
     try {
-      session = await ort.InferenceSession.create(modelBytes, createOptions);
+      session = await runWithTimeout(
+        ort.InferenceSession.create(modelBytes, createOptions),
+        sessionCreateTimeoutMs,
+        `ONNX session initialization (${asset.label})`
+      );
     } catch (err) {
+      if (err instanceof WorkerTimeoutError || err instanceof WorkerCancelledError) {
+        throw err;
+      }
       if (sessionCache.size > 0) {
         await sessionCache.clear();
-        session = await ort.InferenceSession.create(modelBytes, createOptions);
+        throwIfCancelled(requestId);
+        session = await runWithTimeout(
+          ort.InferenceSession.create(modelBytes, createOptions),
+          sessionCreateTimeoutMs,
+          `ONNX session initialization (${asset.label})`
+        );
       } else {
         throw err;
       }
     }
     await sessionCache.set(key, session);
+    throwIfCancelled(requestId);
     return { session, effectiveEngine, gpuLabel };
   } catch (err) {
+    if (err instanceof WorkerTimeoutError || err instanceof WorkerCancelledError) {
+      throw err;
+    }
     if (effectiveEngine === "webgpu") {
       const reason = err instanceof Error ? err.message : String(err);
       self.postMessage({
@@ -346,11 +460,17 @@ async function getSession(
         message: `WebGPU failed (${reason}); falling back to WASM…`
       });
       await sessionCache.evictOtherEngines("wasm");
-      const fallback = await ort.InferenceSession.create(modelBytes, {
-        graphOptimizationLevel: "all",
-        executionProviders: ["wasm"]
-      });
+      throwIfCancelled(requestId);
+      const fallback = await runWithTimeout(
+        ort.InferenceSession.create(modelBytes, {
+          graphOptimizationLevel: "all",
+          executionProviders: ["wasm"]
+        }),
+        sessionCreateTimeoutMs,
+        `ONNX WASM session initialization (${asset.label})`
+      );
       await sessionCache.set(`wasm:${asset.url}`, fallback);
+      throwIfCancelled(requestId);
       return { session: fallback, effectiveEngine: "wasm", gpuLabel: "" };
     }
     throw err;
@@ -358,8 +478,20 @@ async function getSession(
 }
 
 async function handleInpaint(msg: InpaintRequest) {
-  const { session, effectiveEngine } = await getSession(msg.requestId, msg.ortPath, msg.engine, MIGAN_MODEL);
   const { width: w, height: h, requestId } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+
+  throwIfCancelled(requestId);
+  const { session, effectiveEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    MIGAN_MODEL,
+    sessionCreateTimeoutMs
+  );
+  throwIfCancelled(requestId);
+
   const pixels = w * h;
   const imageData = new Uint8ClampedArray(msg.imageRgba);
   const maskData = new Uint8ClampedArray(msg.maskRgba);
@@ -373,6 +505,7 @@ async function handleInpaint(msg: InpaintRequest) {
     mask[p] = maskData[p * 4] < 128 ? 0 : 255;
   }
 
+  throwIfCancelled(requestId);
   self.postMessage({
     type: "status",
     requestId,
@@ -384,7 +517,13 @@ async function handleInpaint(msg: InpaintRequest) {
   let outTensor: ort.Tensor | undefined;
 
   try {
-    const output = await session.run({ image: imgTensor, mask: maskTensor });
+    throwIfCancelled(requestId);
+    const output = await runWithTimeout(
+      session.run({ image: imgTensor, mask: maskTensor }),
+      inferenceTimeoutMs,
+      `MI-GAN inference (${effectiveEngine.toUpperCase()})`
+    );
+    throwIfCancelled(requestId);
     const outputName = session.outputNames.includes("result") ? "result" : session.outputNames[0];
     outTensor = output[outputName];
     if (!outTensor || outTensor.dims.length !== 4 || outTensor.dims[1] !== 3 || outTensor.dims[2] !== h || outTensor.dims[3] !== w) {
@@ -400,6 +539,7 @@ async function handleInpaint(msg: InpaintRequest) {
       outRgba[p * 4 + 3] = imageData[p * 4 + 3];
     }
 
+    throwIfCancelled(requestId);
     self.postMessage(
       { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h },
       { transfer: [outRgba.buffer] }
@@ -423,6 +563,8 @@ async function handleEnhance(msg: EnhanceRequest) {
   }
 
   const { width: w, height: h, requestId } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
   const { scale, tile, overlap, padMultiple } = spec;
   const outW = w * scale;
   const outH = h * scale;
@@ -433,7 +575,16 @@ async function handleEnhance(msg: EnhanceRequest) {
     );
   }
 
-  const { session, effectiveEngine } = await getSession(requestId, msg.ortPath, msg.engine, spec);
+  throwIfCancelled(requestId);
+  const { session, effectiveEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    spec,
+    sessionCreateTimeoutMs
+  );
+  throwIfCancelled(requestId);
+
   if (session.inputNames.length < 1 || session.outputNames.length < 1) {
     throw new Error(`Invalid ONNX model I/O contract for ${spec.label}`);
   }
@@ -451,6 +602,7 @@ async function handleEnhance(msg: EnhanceRequest) {
 
   for (let ty = 0; ty < rows; ty++) {
     for (let tx = 0; tx < cols; tx++) {
+      throwIfCancelled(requestId);
       tileIdx += 1;
       const xStart = tx * tile;
       const yStart = ty * tile;
@@ -493,7 +645,13 @@ async function handleEnhance(msg: EnhanceRequest) {
       let outTensor: ort.Tensor | undefined;
 
       try {
-        const outMap = await session.run({ [inputName]: inTensor });
+        throwIfCancelled(requestId);
+        const outMap = await runWithTimeout(
+          session.run({ [inputName]: inTensor }),
+          inferenceTimeoutMs,
+          `${spec.label} tile ${tileIdx}/${totalTiles}`
+        );
+        throwIfCancelled(requestId);
         outTensor = outMap[outputName];
         const expectedH = th * scale;
         const expectedW = tw * scale;
@@ -544,6 +702,7 @@ async function handleEnhance(msg: EnhanceRequest) {
     }
   }
 
+  throwIfCancelled(requestId);
   if (!outRgba) {
     throw new Error("Enhancement produced no output tiles.");
   }
@@ -554,19 +713,47 @@ async function handleEnhance(msg: EnhanceRequest) {
   );
 }
 
-function handleSharpen(msg: SharpenRequest) {
-  const { requestId, width, height, detailPct, grainPct, imageRgba, maskRgba } = msg;
+async function handleSharpen(msg: SharpenRequest) {
+  const { requestId, width, height, detailPct, grainPct, imageRgba, maskRgba, rowsPerChunk } = msg;
+  throwIfCancelled(requestId);
   const srcRgba = new Uint8ClampedArray(imageRgba);
   const mask = maskRgba ? new Uint8ClampedArray(maskRgba) : undefined;
-  const outRgba = applySharpenAndGrain(srcRgba, width, height, detailPct, grainPct, mask);
-  self.postMessage(
-    { type: "result", requestId, rgba: outRgba.buffer, width, height },
-    { transfer: [outRgba.buffer] }
-  );
+  const label = grainPct > 0 ? "Sharpen + Grain" : "Sharpen";
+
+  try {
+    const outRgba = await applySharpenAndGrainChunked(srcRgba, width, height, detailPct, grainPct, {
+      maskRgba: mask,
+      rowsPerChunk,
+      shouldCancel: () => isCancelled(requestId),
+      onProgress: (completedRows, totalRows) => {
+        if (isCancelled(requestId)) return;
+        const pct = totalRows > 0 ? Math.min(100, Math.round((completedRows / totalRows) * 100)) : 100;
+        self.postMessage({
+          type: "tileProgress",
+          requestId,
+          current: completedRows,
+          total: Math.max(1, totalRows),
+          message: `Applying ${label}… ${pct}%`
+        });
+      }
+    });
+    throwIfCancelled(requestId);
+    self.postMessage(
+      { type: "result", requestId, rgba: outRgba.buffer, width, height },
+      { transfer: [outRgba.buffer] }
+    );
+  } catch (err) {
+    if (isCancelled(requestId) || (err instanceof Error && err.name === "AbortError")) {
+      throw new WorkerCancelledError(requestId);
+    }
+    throw err;
+  }
 }
 
 async function handleCutout(msg: CutoutRequest) {
   const { width: w, height: h, requestId } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
   const pixels = w * h;
   if (pixels > MAX_OUTPUT_PIXELS) {
     throw new Error(
@@ -574,7 +761,15 @@ async function handleCutout(msg: CutoutRequest) {
     );
   }
 
-  let { session, effectiveEngine } = await getSession(requestId, msg.ortPath, msg.engine, CUTOUT_MODEL);
+  throwIfCancelled(requestId);
+  let { session, effectiveEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    CUTOUT_MODEL,
+    sessionCreateTimeoutMs
+  );
+  throwIfCancelled(requestId);
   if (session.inputNames.length < 1 || session.outputNames.length < 1) {
     throw new Error(`Invalid ONNX model I/O contract for ${CUTOUT_MODEL.label}`);
   }
@@ -592,6 +787,7 @@ async function handleCutout(msg: CutoutRequest) {
 
   try {
     const runInference = async (activeSession: ort.InferenceSession, eng: Engine) => {
+      throwIfCancelled(requestId);
       const inputName = activeSession.inputNames[0];
       const outputName = activeSession.outputNames[0];
       self.postMessage({
@@ -599,13 +795,21 @@ async function handleCutout(msg: CutoutRequest) {
         requestId,
         message: `Removing background (${eng.toUpperCase()}) on ${w.toLocaleString()} × ${h.toLocaleString()} image…`
       });
-      const outMap = await activeSession.run({ [inputName]: inTensor });
+      const outMap = await runWithTimeout(
+        activeSession.run({ [inputName]: inTensor }),
+        inferenceTimeoutMs,
+        `Cutout inference (${eng.toUpperCase()})`
+      );
+      throwIfCancelled(requestId);
       return outMap[outputName];
     };
 
     try {
       outTensor = await runInference(session, effectiveEngine);
     } catch (err) {
+      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
+        throw err;
+      }
       if (effectiveEngine === "webgpu") {
         const reason = err instanceof Error ? err.message : String(err);
         self.postMessage({
@@ -613,7 +817,7 @@ async function handleCutout(msg: CutoutRequest) {
           requestId,
           message: `WebGPU execution failed (${reason}); falling back to WASM…`
         });
-        const fallback = await getSession(requestId, msg.ortPath, "wasm", CUTOUT_MODEL);
+        const fallback = await getSession(requestId, msg.ortPath, "wasm", CUTOUT_MODEL, sessionCreateTimeoutMs);
         session = fallback.session;
         effectiveEngine = fallback.effectiveEngine;
         outTensor = await runInference(session, effectiveEngine);
@@ -638,6 +842,7 @@ async function handleCutout(msg: CutoutRequest) {
     const rawMatte = outTensor.data as Float32Array;
     const fullAlpha = resizeAlphaFloat32ToUint8(rawMatte, matteW, matteH, w, h);
 
+    throwIfCancelled(requestId);
     self.postMessage(
       {
         type: "cutoutResult",
@@ -657,19 +862,39 @@ async function handleCutout(msg: CutoutRequest) {
 
 async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
   const msg = event.data;
+  if (msg.type === "cancel") {
+    if (inFlightRequestIds.has(msg.requestId)) {
+      cancelledRequestIds.add(msg.requestId);
+      activeDownloadControllers.get(msg.requestId)?.abort();
+    } else {
+      self.postMessage({ type: "cancelled", requestId: msg.requestId });
+    }
+    return;
+  }
+
+  inFlightRequestIds.add(msg.requestId);
   try {
     if (msg.type === "run") {
       await handleInpaint(msg);
     } else if (msg.type === "enhance") {
       await handleEnhance(msg);
     } else if (msg.type === "sharpen") {
-      handleSharpen(msg);
+      await handleSharpen(msg);
     } else if (msg.type === "cutout") {
       await handleCutout(msg);
     }
   } catch (err) {
+    if (err instanceof WorkerCancelledError || isCancelled(msg.requestId)) {
+      self.postMessage({ type: "cancelled", requestId: msg.requestId });
+      return;
+    }
     const detail = err instanceof Error ? err.message : String(err);
-    self.postMessage({ type: "error", requestId: msg.requestId, message: detail });
+    const code = err instanceof WorkerTimeoutError ? "timeout" : undefined;
+    self.postMessage({ type: "error", requestId: msg.requestId, message: detail, ...(code ? { code } : {}) });
+  } finally {
+    inFlightRequestIds.delete(msg.requestId);
+    cancelledRequestIds.delete(msg.requestId);
+    activeDownloadControllers.delete(msg.requestId);
   }
 }
 

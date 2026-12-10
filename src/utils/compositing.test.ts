@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applySharpenAndGrain, compositeMaskedRegion } from "./compositing";
+import { applySharpenAndGrain, applySharpenAndGrainChunked, compositeMaskedRegion } from "./compositing";
 
 describe("compositeMaskedRegion", () => {
   it("preserves untouched alpha and makes repaired transparent pixels opaque", () => {
@@ -241,5 +241,98 @@ describe("applySharpenAndGrain", () => {
     expect(out.byteOffset).toBe(0);
     expect(out.byteLength).toBe(out.buffer.byteLength);
     expect(out.buffer).not.toBe(src.buffer);
+  });
+});
+
+describe("applySharpenAndGrainChunked", () => {
+  it("matches synchronous applySharpenAndGrain bit-for-bit across unmasked, binary-masked, and feathered-masked buffers", async () => {
+    const w = 15;
+    const h = 13;
+    const src = makeTestBuffer(w, h, 404);
+    const mask = new Uint8ClampedArray(w * h * 4);
+    const levels = [0, 32, 128, 224, 255];
+    for (let i = 0; i < w * h; i++) {
+      const val = levels[i % levels.length];
+      mask[i * 4] = val;
+      mask[i * 4 + 1] = val;
+      mask[i * 4 + 2] = val;
+      mask[i * 4 + 3] = 255;
+    }
+
+    for (const [detail, grain] of [
+      [0, 0],
+      [60, 0],
+      [0, 35],
+      [70, 25],
+      [100, 100]
+    ]) {
+      const chunkedUnmasked = await applySharpenAndGrainChunked(src, w, h, detail, grain, { rowsPerChunk: 3 });
+      expect(chunkedUnmasked).toEqual(applySharpenAndGrain(src, w, h, detail, grain));
+
+      const chunkedMasked = await applySharpenAndGrainChunked(src, w, h, detail, grain, {
+        maskRgba: mask,
+        rowsPerChunk: 3
+      });
+      expect(chunkedMasked).toEqual(applySharpenAndGrain(src, w, h, detail, grain, mask));
+    }
+  });
+
+  it("reports monotonic progress and yields to the event loop between chunks", async () => {
+    const w = 16;
+    const h = 20;
+    const src = makeTestBuffer(w, h, 505);
+    const progressEvents: Array<[number, number]> = [];
+    let timerRanDuringProcessing = false;
+
+    const promise = applySharpenAndGrainChunked(src, w, h, 50, 15, {
+      rowsPerChunk: 4,
+      onProgress: (completed, total) => {
+        progressEvents.push([completed, total]);
+        if (progressEvents.length === 1) {
+          setTimeout(() => {
+            timerRanDuringProcessing = true;
+          }, 0);
+        }
+      }
+    });
+
+    const out = await promise;
+    expect(out).toEqual(applySharpenAndGrain(src, w, h, 50, 15));
+    expect(progressEvents).toEqual([
+      [4, 20],
+      [8, 20],
+      [12, 20],
+      [16, 20],
+      [20, 20]
+    ]);
+    expect(timerRanDuringProcessing).toBe(true);
+  });
+
+  it("aborts immediately when signal is pre-aborted or aborted mid-flight", async () => {
+    const w = 16;
+    const h = 24;
+    const src = makeTestBuffer(w, h, 606);
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      applySharpenAndGrainChunked(src, w, h, 50, 20, { signal: preAborted.signal, rowsPerChunk: 4 })
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    const midFlight = new AbortController();
+    let chunksProcessed = 0;
+    await expect(
+      applySharpenAndGrainChunked(src, w, h, 50, 20, {
+        signal: midFlight.signal,
+        rowsPerChunk: 4,
+        onProgress: () => {
+          chunksProcessed += 1;
+          if (chunksProcessed === 2) {
+            midFlight.abort();
+          }
+        }
+      })
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(chunksProcessed).toBe(2);
   });
 });
