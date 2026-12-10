@@ -254,6 +254,7 @@ export default function App() {
   const maskCanvas = useRef<HTMLCanvasElement>(null);
   const overlayCanvas = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const compareAfterImgRef = useRef<HTMLImageElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const batchFileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
@@ -401,6 +402,7 @@ export default function App() {
 
   const [showResult, setShowResult] = useState(false);
   const [compareLayout, setCompareLayout] = useState<CompareLayout>("slider");
+  const [compareSource, setCompareSource] = useState<string>("");
   const [beforeUrl, setBeforeUrl] = useState("");
   const [afterUrl, setAfterUrl] = useState("");
   const [split, setSplit] = useState(50);
@@ -771,6 +773,7 @@ export default function App() {
       paintOverlay(null);
       showResultRef.current = false;
       setShowResult(false);
+      setCompareSource("");
       setCropRect(null);
       setCropMode(false);
       setZoom(1);
@@ -1641,14 +1644,37 @@ export default function App() {
     setMessage(opLabel);
   }
 
+  function startStagePan(e: React.PointerEvent<HTMLDivElement>) {
+    if (!fileName || busy) return;
+    if (e.button !== 1 && (e.target as HTMLElement).closest(".oncanvas-text-wrap")) return;
+    const isPanGesture =
+      e.button === 1 ||
+      (e.button === 0 && (spaceDown || showResult || (!canPaint && !canCrop)));
+    if (!isPanGesture) return;
+    if (e.button === 1) e.preventDefault();
+    panningRef.current = true;
+    panStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+
+  function moveStagePan(e: React.PointerEvent<HTMLDivElement>) {
+    if (!panningRef.current) return;
+    setPan({ x: e.clientX - panStartRef.current.x, y: e.clientY - panStartRef.current.y });
+  }
+
+  function endStagePan() {
+    if (panningRef.current) {
+      panningRef.current = false;
+    }
+  }
+
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (!maskCanvas.current || busy) return;
     if (spaceDown || e.button === 1 || (!canPaint && !canCrop)) {
-      panningRef.current = true;
-      panStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
-      e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
+    if (e.button !== 0) return;
+    e.stopPropagation();
 
     const p = pointerPosition(e);
 
@@ -1690,10 +1716,6 @@ export default function App() {
   }
 
   function movePointer(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (panningRef.current) {
-      setPan({ x: e.clientX - panStartRef.current.x, y: e.clientY - panStartRef.current.y });
-      return;
-    }
     if (!drawingRef.current || !maskCanvas.current) return;
     const p = pointerPosition(e);
 
@@ -1768,10 +1790,6 @@ export default function App() {
   }
 
   function endPointer(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (panningRef.current) {
-      panningRef.current = false;
-      return;
-    }
     if (!drawingRef.current || !maskCanvas.current) return;
     drawingRef.current = false;
     const p = pointerPosition(e);
@@ -1971,7 +1989,7 @@ export default function App() {
   // Edit workspace operations
   function applyResize() {
     const base = imageCanvas.current;
-    if (!base || resizeW < 1 || resizeH < 1) return;
+    if (!base || showResult || resizeW < 1 || resizeH < 1) return;
     const resized = resizeCanvas(base, resizeW, resizeH, resizeMode);
     pushDocumentState(resized, { id: String(Date.now()), kind: "enhance", label: `Resize (${resized.width}×${resized.height})`, scale: 1 });
     setMessage(`Resized working image to ${resized.width} × ${resized.height} px.`);
@@ -1979,7 +1997,7 @@ export default function App() {
 
   function applyRotate(deg: number) {
     const base = imageCanvas.current;
-    if (!base) return;
+    if (!base || showResult) return;
     const rotated = rotateCanvas(base, deg);
     pushDocumentState(rotated, { id: String(Date.now()), kind: "crop", label: `Rotate ${deg}°`, crop: { x: 0, y: 0, w: rotated.width, h: rotated.height } });
     setStraightenDeg(0);
@@ -1988,7 +2006,7 @@ export default function App() {
 
   function applyFlip(h: boolean, v: boolean) {
     const base = imageCanvas.current;
-    if (!base) return;
+    if (!base || showResult) return;
     const flipped = flipCanvas(base, h, v);
     pushDocumentState(flipped, { id: String(Date.now()), kind: "crop", label: h ? "Flip horizontal" : "Flip vertical", crop: { x: 0, y: 0, w: flipped.width, h: flipped.height } });
     setMessage(`Flipped image ${h ? "horizontally" : "vertically"}.`);
@@ -1996,7 +2014,7 @@ export default function App() {
 
   function applyAdjustments() {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
+    if (!state || showResult) return;
     if (adjMaskOnly && !maskBoundsRef.current) {
       setStatus("error");
       setMessage("Paint a mask in Restore before applying mask-only adjustments.");
@@ -2048,7 +2066,7 @@ export default function App() {
 
   function applyFrame() {
     const base = imageCanvas.current;
-    if (!base) return;
+    if (!base || showResult) return;
     const out = applyFrameToCanvas(base, framePad, frameRadius, frameColor);
     pushDocumentState(out, { id: String(Date.now()), kind: "crop", label: `Frame (+${framePad}px)`, crop: { x: 0, y: 0, w: out.width, h: out.height } });
     setMessage(`Frame applied (${out.width} × ${out.height} px).`);
@@ -2467,13 +2485,14 @@ export default function App() {
     }
   }
 
-  async function showComparison(beforeCanvas: HTMLCanvasElement, afterCanvas: HTMLCanvasElement, doneMsg: string) {
+  async function showComparison(beforeCanvas: HTMLCanvasElement, afterCanvas: HTMLCanvasElement, doneMsg: string, sourceLabel = "") {
     const [bUrl, aUrl] = await Promise.all([canvasToObjectUrl(beforeCanvas), canvasToObjectUrl(afterCanvas)]);
     revokePreviewUrls();
     previewUrlsRef.current = { before: bUrl, after: aUrl };
     resultCanvasRef.current = afterCanvas;
     setBeforeUrl(bUrl);
     setAfterUrl(aUrl);
+    setCompareSource(sourceLabel);
     setDimensions(`${afterCanvas.width.toLocaleString()} × ${afterCanvas.height.toLocaleString()}`);
     setSplit(50);
     showResultRef.current = true;
@@ -2574,7 +2593,12 @@ export default function App() {
       }
 
       if (docIdRef.current !== activeDocId) return;
-      await showComparison(image, outCanvas, `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`);
+      await showComparison(
+        image,
+        outCanvas,
+        `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`,
+        workspaceRef.current === "expand" ? "Outpaint" : "Restore"
+      );
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
@@ -2587,7 +2611,7 @@ export default function App() {
   }
 
   async function enhance() {
-    const source = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+    const source = imageCanvas.current;
     if (!source || !fileName || busy) return;
 
     if (enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") {
@@ -2635,7 +2659,8 @@ export default function App() {
         await showComparison(
           source,
           outCanvas,
-          `${mode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`
+          `${mode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`,
+          "Enhance"
         );
       } catch (err) {
         if (docIdRef.current !== activeDocId) return;
@@ -2670,7 +2695,7 @@ export default function App() {
       outCanvas.width = res.width;
       outCanvas.height = res.height;
       outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-      await showComparison(source, outCanvas, "AI upscale complete. Compare or export.");
+      await showComparison(source, outCanvas, "AI upscale complete. Compare or export.", "Enhance");
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
@@ -2750,7 +2775,8 @@ export default function App() {
     await showComparison(
       cutoutSourceCanvasRef.current,
       cutoutPreviewCanvasRef.current,
-      "Comparing original vs cutout. Drag divider or commit result."
+      "Comparing original vs cutout. Drag divider or commit result.",
+      "Cutout"
     );
   }
 
@@ -2781,11 +2807,21 @@ export default function App() {
   }
 
   function zoomToActualPixels() {
-    const canvas = imageCanvas.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const currentScale = rect.width / canvas.width;
+    let renderedWidth = 0;
+    let intrinsicWidth = 0;
+    if (showResult) {
+      const img = compareAfterImgRef.current;
+      if (!img) return;
+      renderedWidth = img.getBoundingClientRect().width;
+      intrinsicWidth = img.naturalWidth || resultCanvasRef.current?.width || 0;
+    } else {
+      const canvas = imageCanvas.current;
+      if (!canvas) return;
+      renderedWidth = canvas.getBoundingClientRect().width;
+      intrinsicWidth = canvas.width;
+    }
+    if (renderedWidth <= 0 || intrinsicWidth <= 0) return;
+    const currentScale = renderedWidth / intrinsicWidth;
     setZoom(z => Math.min(6, Math.max(0.25, Number((z / currentScale).toFixed(3)))));
     setPan({ x: 0, y: 0 });
   }
@@ -2831,6 +2867,7 @@ export default function App() {
   const handleBackToEditor = () => {
     showResultRef.current = false;
     setShowResult(false);
+    setCompareSource("");
     scheduleAutosave(400);
   };
 
@@ -3028,16 +3065,35 @@ export default function App() {
                     <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
                     <span>{Math.round(zoom * 100)}%</span>
                     <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
-                    <button onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
+                    <button onClick={zoomToActualPixels} disabled={!fileName}>1:1</button>
                     <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
                   </div>
                   <span>{dimensions}</span>
                 </div>
               </div>
 
+              {showResult && (
+                <div className="compare-bar" role="region" aria-label="Comparison actions">
+                  <span className="compare-bar-label">
+                    {compareSource ? `Uncommitted ${compareSource} preview` : "Uncommitted preview"}
+                  </span>
+                  <div className="compare-bar-actions">
+                    <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
+                    <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
+                    <button className="primary small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
+                  </div>
+                </div>
+              )}
+
               <div
                 ref={stageRef}
-                className="canvas-stage"
+                className={`canvas-stage ${fileName && (spaceDown || (showResult && compareLayout === "side") || (!showResult && !canPaint && !canCrop)) ? "panning" : ""}`}
+                onPointerDown={startStagePan}
+                onPointerMove={moveStagePan}
+                onPointerUp={endStagePan}
+                onPointerCancel={endStagePan}
+                onLostPointerCapture={endStagePan}
+                onAuxClick={e => { if (e.button === 1) e.preventDefault(); }}
                 onDragOver={e => e.preventDefault()}
                 onDrop={e => { e.preventDefault(); openImage(e.dataTransfer.files?.[0]); }}
               >
@@ -3105,26 +3161,33 @@ export default function App() {
                   )}
                   {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
                     <div
-                      className="compare-box"
+                      className={`compare-box ${spaceDown ? "panning" : ""}`}
                       style={{ backgroundColor: cutoutBackdropColor }}
-                      onPointerDown={e => { slidingRef.current = true; e.currentTarget.setPointerCapture(e.pointerId); updateSplit(e.clientX, e.currentTarget); }}
+                      onPointerDown={e => {
+                        if (spaceDown || e.button === 1 || e.button !== 0) return;
+                        e.stopPropagation();
+                        slidingRef.current = true;
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        updateSplit(e.clientX, e.currentTarget);
+                      }}
                       onPointerMove={e => { if (slidingRef.current) updateSplit(e.clientX, e.currentTarget); }}
                       onPointerUp={() => { slidingRef.current = false; }}
                       onPointerCancel={() => { slidingRef.current = false; }}
                     >
                       <img
+                        ref={compareAfterImgRef}
                         className="result-image"
-                        src={beforeUrl}
-                        alt="Original"
-                        draggable={false}
-                        style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}
-                      />
-                      <img
-                        className="result-image compare-after"
                         src={afterUrl}
                         alt="Processed"
                         draggable={false}
                         style={{ clipPath: `inset(0 0 0 ${split}%)` }}
+                      />
+                      <img
+                        className="result-image compare-before"
+                        src={beforeUrl}
+                        alt="Original"
+                        draggable={false}
+                        style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}
                       />
                       <div className="compare-divider" style={{ left: `${split}%` }}>
                         <div className="compare-handle">⇄</div>
@@ -3136,7 +3199,7 @@ export default function App() {
                   {showResult && beforeUrl && afterUrl && compareLayout === "side" && (
                     <div className="side-by-side">
                       <div><img className="result-image" src={beforeUrl} alt="Before" draggable={false} /><span>BEFORE</span></div>
-                      <div style={{ backgroundColor: cutoutBackdropColor }}><img className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
+                      <div style={{ backgroundColor: cutoutBackdropColor }}><img ref={compareAfterImgRef} className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
                     </div>
                   )}
                 </div>
@@ -3145,7 +3208,13 @@ export default function App() {
 
               <div className="canvas-foot">
                 <span>Scroll to zoom toward cursor · Space + drag to pan</span>
-                <span>{showResult ? "Drag divider to compare" : "Working dimensions preserved"}</span>
+                <span>
+                  {showResult
+                    ? compareLayout === "side"
+                      ? "Side-by-side comparison · Space + drag to pan"
+                      : "Drag divider to compare · Space + drag to pan"
+                    : "Working dimensions preserved"}
+                </span>
               </div>
             </div>
           </div>
@@ -3291,13 +3360,6 @@ export default function App() {
                 </div>
 
                 <div className="insp-actions">
-                  {showResult && (
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
-                      <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
-                    </div>
-                  )}
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
@@ -3309,6 +3371,11 @@ export default function App() {
 
             {workspace === "edit" && (
               <>
+                {showResult && (
+                  <p className="hint-text compare-edit-hint">
+                    Commit or exit comparison to edit.
+                  </p>
+                )}
                 <div className="insp-section">
                   <div className="insp-title">Crop</div>
                   <div className="crop-bar">
@@ -3340,7 +3407,7 @@ export default function App() {
                           type="button"
                           className="primary small-btn"
                           onClick={applyCrop}
-                          disabled={busy || cropRect.w < 16 || cropRect.h < 16}
+                          disabled={busy || showResult || cropRect.w < 16 || cropRect.h < 16}
                         >
                           Apply crop
                         </button>
@@ -3377,22 +3444,22 @@ export default function App() {
                     <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
                       <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
                     </select>
-                    <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>Apply</button>
+                    <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy || showResult}>Apply</button>
                   </div>
                 </div>
 
                 <div className="insp-section">
                   <div className="insp-title">Rotate & Flip</div>
                   <div className="row-inputs">
-                    <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>↻ 90°</button>
-                    <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
-                    <button className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy}>↺ 270°</button>
-                    <button className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy}>Flip H</button>
-                    <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
+                    <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy || showResult}>↻ 90°</button>
+                    <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy || showResult}>180°</button>
+                    <button className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy || showResult}>↺ 270°</button>
+                    <button className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy || showResult}>Flip H</button>
+                    <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy || showResult}>Flip V</button>
                   </div>
                   <div className="row-inputs">
                     <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
-                    <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
+                    <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || showResult || straightenDeg === 0}>Straighten°</button>
                   </div>
                 </div>
 
@@ -3401,7 +3468,7 @@ export default function App() {
                     <div className="insp-title">Color & Tone</div>
                     <div className="row-inputs">
                       <button className="subtle small-btn" onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}>Reset</button>
-                      <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
+                      <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy || showResult}>Apply</button>
                     </div>
                   </div>
                   <div className="row-inputs">
@@ -3470,7 +3537,7 @@ export default function App() {
                     <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
                     <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
                     <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
-                    <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
+                    <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy || showResult}>Frame</button>
                   </div>
                 </div>
               </>
@@ -3539,13 +3606,6 @@ export default function App() {
                 </div>
 
                 <div className="insp-actions">
-                  {showResult && (
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
-                      <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
-                    </div>
-                  )}
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
@@ -3600,13 +3660,6 @@ export default function App() {
                 </div>
 
                 <div className="insp-actions">
-                  {showResult && (
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
-                      <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
-                    </div>
-                  )}
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
@@ -3717,17 +3770,13 @@ export default function App() {
                 </div>
 
                 <div className="insp-actions">
-                  {(cutoutActive || showResult) && (
+                  {cutoutActive && !showResult && (
                     <div className="cutout-action-row">
                       <button
                         className="subtle small-btn"
                         onClick={() => {
-                          if (showResult) {
-                            setShowResult(false);
-                          } else {
-                            clearCutoutState(true);
-                            setMessage("Discarded uncommitted cutout preview.");
-                          }
+                          clearCutoutState(true);
+                          setMessage("Discarded uncommitted cutout preview.");
                         }}
                         disabled={busy}
                       >
