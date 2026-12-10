@@ -1,6 +1,30 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BatchWorkspace } from "./components/BatchWorkspace";
 import { ExportModal } from "./components/ExportModal";
-import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
+import { RecoveryBanner } from "./components/RecoveryBanner";
+import {
+  SESSION_SCHEMA_VERSION,
+  type EditOperation,
+  type ImageDocument,
+  type MaskCommand,
+  type MorphOp,
+  type PersistedEditState,
+  type PersistedSession,
+  type Point,
+  type SelectionMode,
+  type SessionSaveStatus,
+  type WorkspaceTab
+} from "./types/document";
+import {
+  BatchCancelledError,
+  BatchQueueRunner,
+  DEFAULT_BATCH_RECIPE,
+  decodeFileToCanvas,
+  inspectFileForQueue,
+  type BatchItemUpdate,
+  type BatchQueueItem,
+  type BatchRecipe
+} from "./utils/batchRunner";
 import {
   extractImageFromClipboardEvent,
   getClipboardErrorMessage,
@@ -8,6 +32,7 @@ import {
   writeCanvasToClipboard
 } from "./utils/clipboard";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
+import { formatBytes } from "./utils/exportImage";
 import {
   applyCanvasAdjustments,
   applyFrameToCanvas,
@@ -24,16 +49,33 @@ import {
 } from "./utils/imageOps";
 import { isEditableTarget, isInteractiveSpaceTarget } from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
-
-type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
+import {
+  applyMaskPatchToCanvas,
+  applyMorphToCanvas,
+  computeColorRangeMask,
+  computeFloodFillMask,
+  type MaskPatch
+} from "./utils/maskSelection";
+import {
+  ACTIVE_SESSION_KEY,
+  blobToCanvas,
+  canvasToBlob,
+  clearSessionRecord,
+  createThumbnailBlob,
+  extractSessionSummary,
+  loadSessionRecord,
+  saveSessionRecord
+} from "./utils/sessionStorage";
+import { createZipBlob } from "./utils/zipPackager";
 type Engine = "webgpu" | "wasm";
 type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
-type Tool = "brush" | "eraser" | "box" | "lasso";
+type Tool = "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 
 const MAX_COMMANDS = 100;
+const LARGE_IMAGE_PIXELS = 4_000_000;
 const BASE_FONTS = [
   "Manrope",
   "DM Sans",
@@ -194,6 +236,10 @@ function drawCommand(ctx: CanvasRenderingContext2D, cmd: MaskCommand, w: number,
     ctx.fill();
   } else if (cmd.kind === "stroke") {
     drawStrokePath(ctx, cmd.points, cmd.brush, cmd.eraser, cmd.hardness, cmd.opacity);
+  } else if (cmd.kind === "patch") {
+    applyMaskPatchToCanvas(ctx, w, h, { rect: cmd.rect, data: cmd.data }, cmd.mode);
+  } else if (cmd.kind === "morph") {
+    applyMorphToCanvas(ctx, w, h, cmd.op, cmd.radius);
   }
 }
 
@@ -203,16 +249,31 @@ export default function App() {
   const overlayCanvas = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const batchFileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
   const workerRef = useRef<Worker | null>(null);
+  const maskWorkerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
+  const maskReqIdRef = useRef<number>(0);
   const docIdRef = useRef<number>(0);
+  const batchIdRef = useRef<number>(0);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const batchItemsRef = useRef<BatchQueueItem[]>([]);
   const previewUrlsRef = useRef<{ before: string; after: string }>({ before: "", after: "" });
 
   const docRef = useRef<ImageDocument | null>(null);
-  const docStatesRef = useRef<{ canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation }[]>([]);
+  const docStatesRef = useRef<{ canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation; blob?: Blob; thumbBlob?: Blob }[]>([]);
   const docStateIdxRef = useRef<number>(-1);
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
+  const preSeedMaskRef = useRef<HTMLCanvasElement | null>(null);
+  const lastSeedRef = useRef<{
+    x: number;
+    y: number;
+    tool: "wand" | "colorRange";
+    mode: SelectionMode;
+    contiguous: boolean;
+    commandIndex: number;
+  } | null>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const maskBoundsRef = useRef<Rect | null>(null);
 
@@ -220,8 +281,25 @@ export default function App() {
   const commandIdxRef = useRef<number>(0);
   const activeStrokeRef = useRef<Point[]>([]);
 
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autosaveSeqRef = useRef<number>(0);
+  const pendingAutosaveRef = useRef<boolean>(false);
+  const workspaceRef = useRef<WorkspaceTab>("restore");
+  const showResultRef = useRef<boolean>(false);
+  const imgInfoRef = useRef<string>("");
+  const busyRef = useRef<boolean>(false);
+
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
   const [showExport, setShowExport] = useState(false);
+  const [recoverableSession, setRecoverableSession] = useState<PersistedSession | null>(null);
+  const [restoringSession, setRestoringSession] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<SessionSaveStatus>("idle");
+
+  // Batch workspace state (isolated from single-image refs)
+  const [batchItems, setBatchItems] = useState<BatchQueueItem[]>([]);
+  const [batchRecipe, setBatchRecipe] = useState<BatchRecipe>(DEFAULT_BATCH_RECIPE);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchZipping, setBatchZipping] = useState(false);
 
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -239,6 +317,10 @@ export default function App() {
   const [hardness, setHardness] = useState(90);
   const [opacity, setOpacity] = useState(100);
   const [featherPx, setFeatherPx] = useState(4);
+  const [tolerance, setTolerance] = useState(28);
+  const [selectionMode, setSelectionMode] = useState<SelectionMode>("add");
+  const [contiguous, setContiguous] = useState(true);
+  const [morphRadius, setMorphRadius] = useState(2);
   const [showMask, setShowMask] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showAdvancedBrush, setShowAdvancedBrush] = useState(false);
@@ -327,6 +409,132 @@ export default function App() {
     previewUrlsRef.current = { before: "", after: "" };
   }, []);
 
+  const persistActiveSession = useCallback(async (seq: number) => {
+    if (seq !== autosaveSeqRef.current) return;
+    if (drawingRef.current) {
+      autosaveTimerRef.current = setTimeout(() => {
+        autosaveTimerRef.current = null;
+        void persistActiveSession(seq);
+      }, 400);
+      return;
+    }
+
+    const doc = docRef.current;
+    const states = docStatesRef.current;
+    const stateIdx = docStateIdxRef.current;
+    if (!doc || states.length === 0 || stateIdx < 0 || stateIdx >= states.length) {
+      pendingAutosaveRef.current = false;
+      return;
+    }
+
+    try {
+      const persistedStates: PersistedEditState[] = [];
+      for (const entry of states) {
+        if (seq !== autosaveSeqRef.current) return;
+        if (!entry.blob) {
+          entry.blob = await canvasToBlob(entry.canvas, "image/png");
+        }
+        persistedStates.push({
+          imageBlob: entry.blob,
+          width: entry.canvas.width,
+          height: entry.canvas.height,
+          crop: entry.crop,
+          op: entry.op
+        });
+      }
+
+      const activeEntry = states[stateIdx];
+      if (!activeEntry.thumbBlob) {
+        activeEntry.thumbBlob = await createThumbnailBlob(activeEntry.canvas, 96);
+      }
+
+      const checkpointBlob = checkpointMaskRef.current
+        ? await canvasToBlob(checkpointMaskRef.current, "image/png")
+        : undefined;
+
+      const resultBlob = resultCanvasRef.current
+        ? await canvasToBlob(resultCanvasRef.current, "image/png")
+        : undefined;
+
+      if (seq !== autosaveSeqRef.current) return;
+
+      const record: PersistedSession = {
+        schemaVersion: SESSION_SCHEMA_VERSION,
+        id: ACTIVE_SESSION_KEY,
+        savedAt: Date.now(),
+        workspace: workspaceRef.current,
+        document: {
+          id: doc.id,
+          original: {
+            fileName: doc.original.fileName,
+            width: doc.original.width,
+            height: doc.original.height,
+            format: doc.original.format
+          },
+          working: { ...doc.working },
+          operations: [...doc.operations],
+          mask: {
+            commands: [...commandsRef.current],
+            commandIdx: commandIdxRef.current,
+            checkpointBlob
+          }
+        },
+        editStates: persistedStates,
+        editStateIdx: stateIdx,
+        result:
+          resultBlob && resultCanvasRef.current
+            ? {
+                blob: resultBlob,
+                width: resultCanvasRef.current.width,
+                height: resultCanvasRef.current.height,
+                showResult: showResultRef.current
+              }
+            : undefined,
+        thumbnailBlob: activeEntry.thumbBlob,
+        imgInfo: imgInfoRef.current
+      };
+
+      const res = await saveSessionRecord(record);
+      if (seq !== autosaveSeqRef.current) return;
+      pendingAutosaveRef.current = false;
+
+      if (res.ok) {
+        setSaveStatus("saved");
+        if (res.trimmedHistoryCount > 0) {
+          setMessage(
+            `Saved locally (trimmed ${res.trimmedHistoryCount} older edit snapshot${res.trimmedHistoryCount > 1 ? "s" : ""} to stay within browser storage budget).`
+          );
+        }
+      } else {
+        setSaveStatus(res.reason === "quota" ? "quota" : "unavailable");
+        setMessage(res.message);
+      }
+    } catch {
+      if (seq !== autosaveSeqRef.current) return;
+      pendingAutosaveRef.current = false;
+      setSaveStatus("unavailable");
+      setMessage("Local autosave unavailable; continuing in memory only.");
+    }
+  }, []);
+
+  const scheduleAutosave = useCallback(
+    (debounceMs: number = 600) => {
+      if (!docRef.current || docStatesRef.current.length === 0) return;
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      const seq = ++autosaveSeqRef.current;
+      pendingAutosaveRef.current = true;
+      setSaveStatus("saving");
+      autosaveTimerRef.current = setTimeout(() => {
+        autosaveTimerRef.current = null;
+        void persistActiveSession(seq);
+      }, debounceMs);
+    },
+    [persistActiveSession]
+  );
+
   const setMaskBounds = useCallback((next: Rect | null) => {
     maskBoundsRef.current = next;
     const active = Boolean(next);
@@ -336,7 +544,6 @@ export default function App() {
       setEnhanceMaskOnly(false);
     }
   }, []);
-
   const paintOverlay = useCallback(
     (dirty?: Rect | null, preview?: (ctx: CanvasRenderingContext2D, w: number, h: number) => void) => {
       const mask = maskCanvas.current;
@@ -436,23 +643,34 @@ export default function App() {
       commandIdxRef.current = next.length;
       if (docRef.current) docRef.current.mask.commands = next;
       syncHistoryFlags();
+      scheduleAutosave(650);
     },
-    [syncHistoryFlags]
+    [scheduleAutosave, syncHistoryFlags]
   );
+
+  const clearActiveSeed = useCallback(() => {
+    maskReqIdRef.current += 1;
+    lastSeedRef.current = null;
+    preSeedMaskRef.current = null;
+  }, []);
 
   const undo = useCallback(() => {
     if (busy || commandIdxRef.current <= 0) return;
+    clearActiveSeed();
     commandIdxRef.current -= 1;
     replayMask(commandIdxRef.current);
     syncHistoryFlags();
-  }, [busy, replayMask, syncHistoryFlags]);
+    scheduleAutosave(400);
+  }, [busy, clearActiveSeed, replayMask, scheduleAutosave, syncHistoryFlags]);
 
   const redo = useCallback(() => {
     if (busy || commandIdxRef.current >= commandsRef.current.length) return;
+    clearActiveSeed();
     commandIdxRef.current += 1;
     replayMask(commandIdxRef.current);
     syncHistoryFlags();
-  }, [busy, replayMask, syncHistoryFlags]);
+    scheduleAutosave(400);
+  }, [busy, clearActiveSeed, replayMask, scheduleAutosave, syncHistoryFlags]);
 
   const loadWorkingCanvas = useCallback(
     (source: HTMLCanvasElement, crop?: Rect, customMask?: HTMLCanvasElement) => {
@@ -476,9 +694,11 @@ export default function App() {
       }
 
       checkpointMaskRef.current = null;
+      clearActiveSeed();
       commandsRef.current = [];
       commandIdxRef.current = 0;
       paintOverlay(null);
+      showResultRef.current = false;
       setShowResult(false);
       setCropRect(null);
       setCropMode(false);
@@ -493,7 +713,7 @@ export default function App() {
       }
       syncHistoryFlags();
     },
-    [paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
+    [clearActiveSeed, paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
@@ -512,8 +732,9 @@ export default function App() {
         docRef.current.operations = next.map(s => s.op).filter((x): x is EditOperation => Boolean(x));
       }
       loadWorkingCanvas(snap, crop, customMask);
+      scheduleAutosave(250);
     },
-    [loadWorkingCanvas]
+    [loadWorkingCanvas, scheduleAutosave]
   );
 
   const undoEdit = useCallback(() => {
@@ -521,16 +742,18 @@ export default function App() {
     docStateIdxRef.current -= 1;
     const state = docStatesRef.current[docStateIdxRef.current];
     loadWorkingCanvas(state.canvas, state.crop);
+    scheduleAutosave(250);
     setMessage(`Reverted to ${state.op?.label ?? "original image"}.`);
-  }, [busy, loadWorkingCanvas]);
+  }, [busy, loadWorkingCanvas, scheduleAutosave]);
 
   const redoEdit = useCallback(() => {
     if (busy || docStateIdxRef.current >= docStatesRef.current.length - 1) return;
     docStateIdxRef.current += 1;
     const state = docStatesRef.current[docStateIdxRef.current];
     loadWorkingCanvas(state.canvas, state.crop);
+    scheduleAutosave(250);
     setMessage(`Reapplied ${state.op?.label ?? "edit"}.`);
-  }, [busy, loadWorkingCanvas]);
+  }, [busy, loadWorkingCanvas, scheduleAutosave]);
 
   useEffect(() => {
     const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
@@ -563,6 +786,11 @@ export default function App() {
   }, [adj, adjMaskOnly, workspace, showResult, fileName]);
 
   useEffect(() => {
+    busyRef.current = busy;
+    batchItemsRef.current = batchItems;
+  }, [busy, batchItems]);
+
+  useEffect(() => {
     if (!fileName) return;
     const activeCrop = cropRectRef.current;
     if (activeCrop) {
@@ -573,9 +801,51 @@ export default function App() {
   }, [showMask, fileName, paintOverlay]);
 
   useEffect(() => {
+    let cancelled = false;
+    loadSessionRecord()
+      .then(session => {
+        if (!cancelled && session && !docRef.current) {
+          setRecoverableSession(session);
+        }
+      })
+      .catch(() => {});
     return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const hasActiveEdits =
+        Boolean(docRef.current) &&
+        (docStateIdxRef.current > 0 ||
+          docStatesRef.current.length > 1 ||
+          commandIdxRef.current > 0 ||
+          commandsRef.current.length > 0 ||
+          checkpointMaskRef.current !== null ||
+          resultCanvasRef.current !== null);
+      if (busyRef.current || pendingAutosaveRef.current || hasActiveEdits) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      batchAbortRef.current?.abort();
       workerRef.current?.terminate();
+      maskWorkerRef.current?.terminate();
       revokePreviewUrls();
+      for (const item of batchItemsRef.current) {
+        if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+      }
     };
   }, [revokePreviewUrls]);
 
@@ -715,7 +985,10 @@ export default function App() {
       };
 
       const sizeStr = file.size >= 1048576 ? `${(file.size / 1048576).toFixed(2)} MB` : `${Math.round(file.size / 1024)} KB`;
-      setImgInfo(`${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`);
+      const infoStr = `${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`;
+      imgInfoRef.current = infoStr;
+      setImgInfo(infoStr);
+      setRecoverableSession(null);
       setAdj(DEFAULT_ADJUSTMENTS);
       setStraightenDeg(0);
       docStatesRef.current = [];
@@ -727,6 +1000,116 @@ export default function App() {
     };
     img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode this image."); };
     img.src = url;
+  }
+
+  async function resumeSession() {
+    if (!recoverableSession || restoringSession) return;
+    setRestoringSession(true);
+    try {
+      const session = recoverableSession;
+      const decodedCanvases = await Promise.all(
+        session.editStates.map(s => blobToCanvas(s.imageBlob))
+      );
+      const decodedCheckpoint = session.document.mask.checkpointBlob
+        ? await blobToCanvas(session.document.mask.checkpointBlob)
+        : null;
+      const decodedResult = session.result
+        ? await blobToCanvas(session.result.blob)
+        : null;
+
+      docIdRef.current += 1;
+      reqIdRef.current += 1;
+      revokePreviewUrls();
+      setBeforeUrl("");
+      setAfterUrl("");
+      resultCanvasRef.current = null;
+
+      const restoredStates = session.editStates.map((s, idx) => ({
+        canvas: decodedCanvases[idx],
+        crop: s.crop,
+        op: s.op,
+        blob: s.imageBlob
+      }));
+      const clampedStateIdx = Math.max(0, Math.min(session.editStateIdx, restoredStates.length - 1));
+      const activeState = restoredStates[clampedStateIdx];
+
+      docStatesRef.current = restoredStates;
+      docStateIdxRef.current = clampedStateIdx;
+      docRef.current = {
+        id: session.document.id,
+        original: {
+          fileName: session.document.original.fileName,
+          blob: session.editStates[0].imageBlob,
+          width: session.document.original.width,
+          height: session.document.original.height,
+          format: session.document.original.format
+        },
+        working: { ...session.document.working },
+        operations: [...session.document.operations],
+        mask: { commands: [...session.document.mask.commands] }
+      };
+
+      loadWorkingCanvas(activeState.canvas, activeState.crop);
+
+      checkpointMaskRef.current = decodedCheckpoint;
+      commandsRef.current = [...session.document.mask.commands];
+      commandIdxRef.current = Math.max(
+        0,
+        Math.min(session.document.mask.commandIdx, commandsRef.current.length)
+      );
+      docRef.current.mask.commands = commandsRef.current;
+      replayMask(commandIdxRef.current);
+      syncHistoryFlags();
+
+      imgInfoRef.current = session.imgInfo;
+      setImgInfo(session.imgInfo);
+      setFileName(session.document.original.fileName);
+      workspaceRef.current = session.workspace;
+      setWorkspace(session.workspace);
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setStraightenDeg(0);
+
+      if (decodedResult && session.result) {
+        resultCanvasRef.current = decodedResult;
+        if (session.result.showResult && imageCanvas.current) {
+          const [bUrl, aUrl] = await Promise.all([
+            canvasToObjectUrl(imageCanvas.current),
+            canvasToObjectUrl(decodedResult)
+          ]);
+          revokePreviewUrls();
+          previewUrlsRef.current = { before: bUrl, after: aUrl };
+          setBeforeUrl(bUrl);
+          setAfterUrl(aUrl);
+          setDimensions(`${decodedResult.width.toLocaleString()} × ${decodedResult.height.toLocaleString()}`);
+          setSplit(50);
+          showResultRef.current = true;
+          setShowResult(true);
+        }
+      }
+
+      setRecoverableSession(null);
+      setSaveStatus("saved");
+      setStatus("ready");
+      setMessage(`Resumed session for ${session.document.original.fileName}.`);
+    } catch {
+      await clearSessionRecord();
+      setRecoverableSession(null);
+      setMessage("Could not restore saved session; cleared corrupted recovery data.");
+    } finally {
+      setRestoringSession(false);
+    }
+  }
+
+  async function discardSession() {
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    autosaveSeqRef.current += 1;
+    pendingAutosaveRef.current = false;
+    setRecoverableSession(null);
+    await clearSessionRecord();
+    setMessage("Previous saved session discarded.");
   }
 
   async function handlePasteImage() {
@@ -789,6 +1172,238 @@ export default function App() {
   const canPaint = workspace === "restore";
   const canCrop = workspace === "edit" && cropMode && !showResult;
 
+  function getMaskWorker(): Worker {
+    if (!maskWorkerRef.current) {
+      maskWorkerRef.current = new Worker(new URL("./worker/maskWorker.ts", import.meta.url), { type: "module" });
+    }
+    return maskWorkerRef.current;
+  }
+
+  function computeSelectionPatch(
+    imageData: ImageData,
+    seedX: number,
+    seedY: number,
+    tol: number,
+    isContiguous: boolean,
+    requestId: number
+  ): Promise<MaskPatch | null> {
+    const { width, height, data } = imageData;
+    if (width * height <= LARGE_IMAGE_PIXELS) {
+      const patch = isContiguous
+        ? computeFloodFillMask(data, width, height, seedX, seedY, tol)
+        : computeColorRangeMask(data, width, height, seedX, seedY, tol);
+      return Promise.resolve(patch);
+    }
+
+    return new Promise((resolve, reject) => {
+      const worker = getMaskWorker();
+      const copyBuf = data.buffer.slice(0);
+      const onMessage = (event: MessageEvent) => {
+        const msg = event.data;
+        if (msg.requestId !== requestId) return;
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+        if (msg.type === "patchResult") {
+          resolve(msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null);
+        } else if (msg.type === "error") {
+          reject(new Error(msg.message));
+        }
+      };
+      const onError = (err: ErrorEvent) => {
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+        reject(new Error(err.message || "Mask worker failed."));
+      };
+      worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
+      worker.postMessage(
+        {
+          type: isContiguous ? "floodFill" : "colorRange",
+          requestId,
+          imageRgba: copyBuf,
+          width,
+          height,
+          seedX,
+          seedY,
+          tolerance: tol
+        },
+        [copyBuf]
+      );
+    });
+  }
+
+  async function runSelectionAtPoint(
+    p: Point,
+    activeTool: "wand" | "colorRange",
+    mode: SelectionMode,
+    tol: number,
+    isContiguous: boolean
+  ) {
+    const base = imageCanvas.current;
+    const mask = maskCanvas.current;
+    if (!base || !mask) return;
+
+    const requestId = ++maskReqIdRef.current;
+    const activeDocId = docIdRef.current;
+    const useContiguous = activeTool === "wand" && isContiguous;
+
+    // Snapshot mask before applying this selection so Tolerance slider can live-preview cleanly
+    const snap = document.createElement("canvas");
+    snap.width = mask.width;
+    snap.height = mask.height;
+    snap.getContext("2d")!.drawImage(mask, 0, 0);
+
+    const imgData = base.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, base.width, base.height);
+    const patch = await computeSelectionPatch(imgData, p.x, p.y, tol, useContiguous, requestId);
+    if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current || !patch) return;
+
+    const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+    const appliedRect = applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, mode);
+    if (!appliedRect) return;
+
+    preSeedMaskRef.current = snap;
+    pushCommand({ kind: "patch", rect: patch.rect, data: patch.data, mode });
+    lastSeedRef.current = {
+      x: p.x,
+      y: p.y,
+      tool: activeTool,
+      mode,
+      contiguous: useContiguous,
+      commandIndex: commandIdxRef.current
+    };
+
+    if (mode === "add") {
+      setMaskBounds(mergeBounds(maskBoundsRef.current, appliedRect));
+    } else {
+      recomputeBoundsFromMask();
+    }
+    paintOverlay(appliedRect);
+    const label = activeTool === "wand" ? "Wand" : "Color Range";
+    setMessage(`${label} ${mode === "add" ? "selected" : "subtracted"} ${appliedRect.w}×${appliedRect.h} region (tolerance ${tol}%).`);
+  }
+
+  async function handleToleranceChange(nextTol: number) {
+    setTolerance(nextTol);
+    const seed = lastSeedRef.current;
+    const preMask = preSeedMaskRef.current;
+    const base = imageCanvas.current;
+    const mask = maskCanvas.current;
+    if (
+      !seed ||
+      !preMask ||
+      !base ||
+      !mask ||
+      busy ||
+      showResult ||
+      seed.tool !== tool ||
+      seed.commandIndex !== commandIdxRef.current ||
+      commandIdxRef.current <= 0
+    ) {
+      return;
+    }
+
+    const requestId = ++maskReqIdRef.current;
+    const activeDocId = docIdRef.current;
+    const imgData = base.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, base.width, base.height);
+    const patch = await computeSelectionPatch(imgData, seed.x, seed.y, nextTol, seed.contiguous, requestId);
+    if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current || !patch) return;
+
+    const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+    mctx.drawImage(preMask, 0, 0);
+    applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, seed.mode);
+
+    commandsRef.current[commandIdxRef.current - 1] = {
+      kind: "patch",
+      rect: patch.rect,
+      data: patch.data,
+      mode: seed.mode
+    };
+    if (docRef.current) docRef.current.mask.commands = commandsRef.current;
+    recomputeBoundsFromMask();
+    paintOverlay(null);
+  }
+
+  async function runMorphOp(op: MorphOp) {
+    const mask = maskCanvas.current;
+    if (!mask || !fileName || busy || showResult) return;
+    if (!maskBoundsRef.current) {
+      setMessage("Select a mask region first before refining.");
+      return;
+    }
+
+    clearActiveSeed();
+    const requestId = ++maskReqIdRef.current;
+    const activeDocId = docIdRef.current;
+    const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+    const r = morphRadius;
+    let dirtyRect: Rect | null = null;
+
+    if (mask.width * mask.height <= LARGE_IMAGE_PIXELS) {
+      dirtyRect = applyMorphToCanvas(mctx, mask.width, mask.height, op, r, maskBoundsRef.current);
+    } else {
+      const imgData = mctx.getImageData(0, 0, mask.width, mask.height);
+      const copyBuf = imgData.data.buffer.slice(0);
+      const res = await new Promise<{ rgba: ArrayBuffer; dirtyRect: Rect | null }>((resolve, reject) => {
+        const worker = getMaskWorker();
+        const onMessage = (event: MessageEvent) => {
+          const msg = event.data;
+          if (msg.requestId !== requestId) return;
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          if (msg.type === "morphResult") resolve({ rgba: msg.rgba, dirtyRect: msg.dirtyRect });
+          else if (msg.type === "error") reject(new Error(msg.message));
+        };
+        const onError = (err: ErrorEvent) => {
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          reject(new Error(err.message || "Mask worker failed."));
+        };
+        worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", onError);
+        worker.postMessage(
+          {
+            type: "morph",
+            requestId,
+            maskRgba: copyBuf,
+            width: mask.width,
+            height: mask.height,
+            op,
+            radius: r,
+            bounds: maskBoundsRef.current
+          },
+          [copyBuf]
+        );
+      });
+      if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current) return;
+      dirtyRect = res.dirtyRect;
+      if (dirtyRect) {
+        mctx.putImageData(
+          new ImageData(new Uint8ClampedArray(res.rgba), mask.width, mask.height),
+          0,
+          0,
+          dirtyRect.x,
+          dirtyRect.y,
+          dirtyRect.w,
+          dirtyRect.h
+        );
+      }
+    }
+
+    if (!dirtyRect) return;
+    recomputeBoundsFromMask();
+    pushCommand({ kind: "morph", op, radius: r });
+    paintOverlay(dirtyRect);
+    const opLabel =
+      op === "grow"
+        ? `Grew mask by ${r}px.`
+        : op === "shrink"
+          ? `Shrank mask by ${r}px.`
+          : op === "smooth"
+            ? `Smoothed mask (radius ${r}px).`
+            : "Filled interior mask holes.";
+    setMessage(opLabel);
+  }
+
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (!maskCanvas.current || busy) return;
     if (spaceDown || e.button === 1 || (!canPaint && !canCrop)) {
@@ -798,9 +1413,17 @@ export default function App() {
       return;
     }
 
+    const p = pointerPosition(e);
+
+    if (canPaint && (tool === "wand" || tool === "colorRange")) {
+      const effectiveMode: SelectionMode = e.altKey ? "subtract" : selectionMode;
+      void runSelectionAtPoint(p, tool, effectiveMode, tolerance, contiguous);
+      return;
+    }
+
+    clearActiveSeed();
     drawingRef.current = true;
     e.currentTarget.setPointerCapture(e.pointerId);
-    const p = pointerPosition(e);
 
     if (canCrop) {
       shapeStartRef.current = p;
@@ -982,6 +1605,7 @@ export default function App() {
     const orig = docStatesRef.current[0];
     loadWorkingCanvas(orig.canvas, orig.crop);
     setCropMode(false);
+    scheduleAutosave(250);
     setMessage("Reset to original working document.");
   }
 
@@ -996,13 +1620,17 @@ export default function App() {
     setCropRect(null);
     paintOverlay(null);
     setTool("brush");
+    showResultRef.current = false;
     setShowResult(false);
+    workspaceRef.current = "restore";
     setWorkspace("restore");
+    if (docRef.current) scheduleAutosave(400);
   }
 
   function clearMask() {
     const mask = maskCanvas.current;
     if (!mask) return;
+    clearActiveSeed();
     const ctx = mask.getContext("2d")!;
     ctx.fillStyle = "white";
     ctx.fillRect(0, 0, mask.width, mask.height);
@@ -1015,6 +1643,7 @@ export default function App() {
   function invertMask() {
     const mask = maskCanvas.current;
     if (!mask) return;
+    clearActiveSeed();
     drawCommand(mask.getContext("2d")!, { kind: "invert" }, mask.width, mask.height);
     recomputeBoundsFromMask();
     pushCommand({ kind: "invert" });
@@ -1025,6 +1654,7 @@ export default function App() {
   function selectAllMask() {
     const mask = maskCanvas.current;
     if (!mask) return;
+    clearActiveSeed();
     drawCommand(mask.getContext("2d")!, { kind: "selectAll" }, mask.width, mask.height);
     setMaskBounds({ x: 0, y: 0, w: mask.width, h: mask.height });
     pushCommand({ kind: "selectAll" });
@@ -1052,10 +1682,21 @@ export default function App() {
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(url);
+      clearActiveSeed();
       const mask = maskCanvas.current!;
       mask.getContext("2d")!.drawImage(img, 0, 0, mask.width, mask.height);
+      const cp = document.createElement("canvas");
+      cp.width = mask.width;
+      cp.height = mask.height;
+      cp.getContext("2d")!.drawImage(mask, 0, 0);
+      checkpointMaskRef.current = cp;
+      commandsRef.current = [];
+      commandIdxRef.current = 0;
+      if (docRef.current) docRef.current.mask.commands = [];
       recomputeBoundsFromMask();
       paintOverlay(null);
+      syncHistoryFlags();
+      scheduleAutosave(250);
       setMessage("Loaded mask image.");
     };
     img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode mask file."); };
@@ -1227,14 +1868,44 @@ export default function App() {
     setMessage("Cancelled. Worker reset.");
   }
 
-  function runWorkerTask(payload: Record<string, unknown>, transfer: Transferable[]): Promise<{ rgba: ArrayBuffer; width: number; height: number }> {
+  function runWorkerTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[],
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (pct: number, label: string) => void;
+      onStatus?: (msg: string) => void;
+    }
+  ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> {
     return new Promise((resolve, reject) => {
+      if (options?.signal?.aborted) {
+        reject(new BatchCancelledError());
+        return;
+      }
+
       const requestId = ++reqIdRef.current;
       const worker = getWorker();
+      let settled = false;
+
+      const cleanupAbort = () => {
+        options?.signal?.removeEventListener("abort", onAbort);
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        reqIdRef.current += 1;
+        workerRef.current?.terminate();
+        workerRef.current = null;
+        reject(new BatchCancelledError());
+      };
+
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
 
       worker.onmessage = (event: MessageEvent) => {
         const msg = event.data;
-        if (msg.requestId !== reqIdRef.current) return;
+        if (msg.requestId !== requestId || settled) return;
 
         if (msg.type === "progress") {
           const mbLoaded = (msg.loaded / 1048576).toFixed(1);
@@ -1242,34 +1913,249 @@ export default function App() {
           if (msg.total > 0) {
             const pct = Math.min(100, Math.round((msg.loaded / msg.total) * 100));
             const mbTotal = (msg.total / 1048576).toFixed(1);
-            setProgress(pct);
-            setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
+            const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
+            if (options?.onProgress) {
+              options.onProgress(pct, `Downloading model · ${pct}%`);
+            } else {
+              setProgress(pct);
+            }
+            setMessage(text);
           } else {
-            setMessage(`Downloading ${label}… ${mbLoaded} MB`);
+            const text = `Downloading ${label}… ${mbLoaded} MB`;
+            options?.onStatus?.(text);
+            setMessage(text);
           }
         } else if (msg.type === "tileProgress") {
           const pct = Math.min(100, Math.round((msg.current / msg.total) * 100));
-          setProgress(pct);
+          if (options?.onProgress) {
+            const scaleLabel = payload.modelKey === "span4x" ? "4×" : "2×";
+            options.onProgress(pct, `Upscaling ${scaleLabel} · ${pct}%`);
+          } else {
+            setProgress(pct);
+          }
           setStatus("running");
           setMessage(msg.message);
         } else if (msg.type === "status") {
-          setProgress(null);
+          if (options?.onStatus) {
+            options.onStatus(msg.message);
+          } else {
+            setProgress(null);
+          }
           setStatus("running");
           setMessage(msg.message);
         } else if (msg.type === "result") {
+          settled = true;
+          cleanupAbort();
           resolve({ rgba: msg.rgba, width: msg.width, height: msg.height });
         } else if (msg.type === "error") {
+          settled = true;
+          cleanupAbort();
           reject(new Error(msg.message));
         }
       };
 
       worker.onerror = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
         workerRef.current?.terminate();
         workerRef.current = null;
         reject(new Error(err.message || "Worker execution failed."));
       };
       worker.postMessage({ ...payload, requestId }, transfer);
     });
+  }
+
+  async function addBatchFiles(fileList: FileList | File[]) {
+    const incoming = Array.from(fileList).filter(
+      f => f.type.startsWith("image/") || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)
+    );
+    if (incoming.length === 0) {
+      setStatus("error");
+      setMessage("Please choose supported image files (PNG, JPG, WebP, or BMP).");
+      return;
+    }
+
+    const newItems: BatchQueueItem[] = [];
+    for (const file of incoming) {
+      const id = `batch-${++batchIdRef.current}`;
+      try {
+        const meta = await inspectFileForQueue(file);
+        newItems.push({
+          id,
+          file,
+          name: file.name,
+          fileSize: file.size,
+          width: meta.width,
+          height: meta.height,
+          thumbnailUrl: meta.thumbnailUrl,
+          status: "queued",
+          progress: 0,
+          stageLabel: "Queued"
+        });
+      } catch (err) {
+        newItems.push({
+          id,
+          file,
+          name: file.name,
+          fileSize: file.size,
+          width: 0,
+          height: 0,
+          thumbnailUrl: "",
+          status: "error",
+          progress: 0,
+          stageLabel: "Failed",
+          error: err instanceof Error ? err.message : `Could not decode "${file.name}".`
+        });
+      }
+    }
+
+    setBatchItems(prev => [...prev, ...newItems]);
+    setStatus("ready");
+    setMessage(`Added ${newItems.length} ${newItems.length === 1 ? "image" : "images"} to batch queue.`);
+  }
+
+  function removeBatchItem(id: string) {
+    setBatchItems(prev => {
+      const target = prev.find(item => item.id === id);
+      if (target?.thumbnailUrl) URL.revokeObjectURL(target.thumbnailUrl);
+      return prev.filter(item => item.id !== id);
+    });
+  }
+
+  function clearBatchQueue() {
+    if (batchRunning) return;
+    setBatchItems(prev => {
+      for (const item of prev) {
+        if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+      }
+      return [];
+    });
+    setMessage("Batch queue cleared.");
+  }
+
+  const updateBatchItem = useCallback((itemId: string, patch: BatchItemUpdate) => {
+    setBatchItems(prev => prev.map(it => (it.id === itemId ? { ...it, ...patch } : it)));
+  }, []);
+
+  async function executeBatchRun(itemsToRun: BatchQueueItem[], fullQueueSnapshot: BatchQueueItem[]) {
+    if (batchRunning || busy || itemsToRun.length === 0) return;
+
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
+    setBatchRunning(true);
+    setStatus("running");
+    setProgress(null);
+    setMessage(`Running batch on ${itemsToRun.length} ${itemsToRun.length === 1 ? "image" : "images"}…`);
+
+    const ortPath = new URL("ort/", window.location.href).href;
+    const runner = new BatchQueueRunner({
+      decodeFile: decodeFileToCanvas,
+      runEnhanceWorker: ({ modelKey, width, height, imageRgba, signal, onProgress }) =>
+        runWorkerTask(
+          { type: "enhance", ortPath, engine, modelKey, width, height, imageRgba },
+          [imageRgba],
+          {
+            signal,
+            onProgress: (pct, label) => onProgress(pct, label),
+            onStatus: msg => setMessage(msg)
+          }
+        )
+    });
+
+    try {
+      const summary = await runner.run(
+        itemsToRun,
+        batchRecipe,
+        updateBatchItem,
+        controller.signal,
+        fullQueueSnapshot
+      );
+      if (summary.cancelled) {
+        setStatus("ready");
+        setMessage("Batch cancelled. Completed outputs remain ready to download.");
+      } else if (summary.failed > 0) {
+        setStatus("error");
+        setMessage(
+          `Batch finished with ${summary.completed} completed and ${summary.failed} failed. Review flagged items or download completed ZIP.`
+        );
+      } else {
+        setStatus("ready");
+        setMessage(`Batch complete: ${summary.completed} ${summary.completed === 1 ? "image" : "images"} ready for ZIP download.`);
+      }
+    } finally {
+      batchAbortRef.current = null;
+      setBatchRunning(false);
+      setProgress(null);
+    }
+  }
+
+  function runBatch() {
+    const current = batchItemsRef.current;
+    if (current.length === 0) return;
+    const pending = current.filter(i => i.status !== "done");
+    if (pending.length > 0) {
+      void executeBatchRun(pending, current);
+    } else {
+      const reset = current.map(i => ({
+        ...i,
+        status: "queued" as const,
+        progress: 0,
+        stageLabel: "Queued",
+        error: undefined
+      }));
+      setBatchItems(reset);
+      void executeBatchRun(reset, reset);
+    }
+  }
+
+  function retryBatchItem(id: string) {
+    const current = batchItemsRef.current;
+    const target = current.find(i => i.id === id);
+    if (!target || batchRunning) return;
+    const resetTarget: BatchQueueItem = {
+      ...target,
+      status: "queued",
+      progress: 0,
+      stageLabel: "Queued",
+      error: undefined
+    };
+    const nextQueue = current.map(i => (i.id === id ? resetTarget : i));
+    setBatchItems(nextQueue);
+    void executeBatchRun([resetTarget], nextQueue);
+  }
+
+  function cancelBatch() {
+    batchAbortRef.current?.abort();
+  }
+
+  async function downloadBatchZip() {
+    const ready = batchItemsRef.current.filter(
+      (i): i is BatchQueueItem & { outputBlob: Blob } => i.status === "done" && Boolean(i.outputBlob)
+    );
+    if (ready.length === 0 || batchZipping) return;
+    setBatchZipping(true);
+    try {
+      const zipBlob = await createZipBlob(
+        ready.map(item => ({
+          name: item.outputName || item.name,
+          blob: item.outputBlob
+        }))
+      );
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `kroma-batch-${ready.length}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setStatus("ready");
+      setMessage(`Downloaded ZIP archive with ${ready.length} ${ready.length === 1 ? "image" : "images"} (${formatBytes(zipBlob.size)}).`);
+    } catch (err) {
+      setStatus("error");
+      setMessage(`ZIP export failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBatchZipping(false);
+    }
   }
 
   async function showComparison(beforeCanvas: HTMLCanvasElement, afterCanvas: HTMLCanvasElement, doneMsg: string) {
@@ -1281,10 +2167,12 @@ export default function App() {
     setAfterUrl(aUrl);
     setDimensions(`${afterCanvas.width.toLocaleString()} × ${afterCanvas.height.toLocaleString()}`);
     setSplit(50);
+    showResultRef.current = true;
     setShowResult(true);
     setStatus("ready");
     setProgress(null);
     setMessage(doneMsg);
+    scheduleAutosave(250);
   }
 
   async function restore() {
@@ -1337,8 +2225,8 @@ export default function App() {
         rmCtx.imageSmoothingEnabled = false;
         rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
 
-        const imgBuf = roiImgData.data.buffer.slice(0);
-        const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer.slice(0);
+        const imgBuf = roiImgData.data.buffer;
+        const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
 
         const res = await runWorkerTask(
           { type: "run", ortPath, engine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
@@ -1373,7 +2261,7 @@ export default function App() {
           if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
         }
         const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
-        outCtx.putImageData(new ImageData(new Uint8ClampedArray(blended), roi.w, roi.h), roi.x, roi.y);
+        outCtx.putImageData(new ImageData(blended, roi.w, roi.h), roi.x, roi.y);
       }
 
       if (docIdRef.current !== activeDocId) return;
@@ -1411,7 +2299,7 @@ export default function App() {
       const outCanvas = document.createElement("canvas");
       outCanvas.width = w;
       outCanvas.height = h;
-      outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(outData), w, h), 0, 0);
+      outCanvas.getContext("2d")!.putImageData(new ImageData(outData, w, h), 0, 0);
       await showComparison(
         source,
         outCanvas,
@@ -1428,7 +2316,7 @@ export default function App() {
 
     const w = source.width;
     const h = source.height;
-    const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer.slice(0);
+    const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
     const ortPath = new URL("ort/", window.location.href).href;
 
     try {
@@ -1456,6 +2344,7 @@ export default function App() {
   function useResultAsInput() {
     const res = resultCanvasRef.current;
     if (!res) return;
+    resultCanvasRef.current = null;
     pushDocumentState(res, { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 });
     setMessage("Result committed to document history.");
   }
@@ -1477,6 +2366,31 @@ export default function App() {
   }
 
   const exportSource = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+  const anyBusy = busy || batchRunning;
+  const batchCompletedCount = batchItems.filter(i => i.status === "done" && i.outputBlob).length;
+  const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
+
+  const recoverySummary = useMemo(
+    () => (recoverableSession ? extractSessionSummary(recoverableSession) : null),
+    [recoverableSession]
+  );
+
+  const saveStatusLabel =
+    saveStatus === "saving"
+      ? "Saving…"
+      : saveStatus === "saved"
+      ? "Saved locally"
+      : saveStatus === "quota"
+      ? "Storage full"
+      : saveStatus === "unavailable"
+      ? "Local save off"
+      : "";
+
+  const handleBackToEditor = () => {
+    showResultRef.current = false;
+    setShowResult(false);
+    scheduleAutosave(400);
+  };
 
   return (
     <main className="app-shell">
@@ -1485,29 +2399,43 @@ export default function App() {
           <img src="./logo.svg" alt="Kroma Studio" className="brand-logo" />
           <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
         </div>
-        <nav className="nav-tabs">
-          {(["restore", "edit", "expand", "enhance"] as WorkspaceTab[]).map(tab => (
+        <nav className="nav-tabs" aria-label="Workspace modes">
+          {(["restore", "edit", "expand", "enhance", "batch"] as WorkspaceTab[]).map(tab => (
             <button
               key={tab}
               className={`nav-tab ${workspace === tab ? "active" : ""}`}
               onClick={() => {
+                workspaceRef.current = tab;
                 setWorkspace(tab);
                 if (tab !== "edit") {
                   setCropMode(false);
                   setCropRect(null);
                   paintOverlay(null);
                 }
+                if (docRef.current) scheduleAutosave(400);
               }}
-              disabled={busy}
+              disabled={anyBusy}
             >
-              {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : "Enhance"}
+              {tab === "restore" ? "Restore" : tab === "edit" ? "Edit" : tab === "expand" ? "Outpaint" : tab === "enhance" ? "Enhance" : "Batch"}
             </button>
           ))}
         </nav>
         <div className="topbar-right">
           <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
-          <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title="Copy image as PNG (Ctrl+C)">Copy</button>
-          <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
+          {workspace === "batch" ? (
+            <button
+              className="primary small-btn"
+              onClick={downloadBatchZip}
+              disabled={batchCompletedCount === 0 || batchZipping}
+            >
+              ↓ Export
+            </button>
+          ) : (
+            <>
+              <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title="Copy image as PNG (Ctrl+C)">Copy</button>
+              <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
+            </>
+          )}
         </div>
       </header>
 
@@ -1516,6 +2444,7 @@ export default function App() {
           <span><b>Ctrl+V</b> Paste image</span>
           <span><b>Ctrl+C</b> Copy image as PNG</span>
           <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
+          <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
           <span><b>Scroll</b> Zoom toward cursor</span>
           <span><b>Space + Drag</b> Pan canvas</span>
           <span><b>?</b> Toggle shortcuts</span>
@@ -1524,24 +2453,62 @@ export default function App() {
 
       <section className="workspace">
         <div className="toolbar">
-          <div className="file-control">
-            <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
-            <button className="subtle" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
-            <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden onChange={e => openImage(e.target.files?.[0])} />
-            <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
-          </div>
+          {workspace === "batch" ? (
+            <div className="file-control">
+              <button className="primary" onClick={() => batchFileRef.current?.click()} disabled={batchRunning}>＋ Add images</button>
+              <input
+                ref={batchFileRef}
+                type="file"
+                multiple
+                accept="image/png,image/jpeg,image/webp,image/bmp"
+                hidden
+                onChange={e => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    void addBatchFiles(e.target.files);
+                  }
+                  e.target.value = "";
+                }}
+              />
+              <div className="file-meta">
+                <strong>
+                  {batchItems.length > 0
+                    ? `${batchItems.length} ${batchItems.length === 1 ? "image" : "images"} queued · ${formatBytes(batchTotalBytes)}`
+                    : "No images queued"}
+                </strong>
+                <span>PNG · JPG · WEBP · BMP</span>
+              </div>
+            </div>
+          ) : (
+            <div className="file-control">
+              <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
+              <button className="subtle" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
+              <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden onChange={e => openImage(e.target.files?.[0])} />
+              <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
+              {saveStatusLabel && (fileName || saveStatus === "quota" || saveStatus === "unavailable") && (
+                <span
+                  className={`save-status-badge ${
+                    saveStatus === "saving" ? "saving" : saveStatus === "saved" ? "saved" : "warning"
+                  }`}
+                  aria-live="polite"
+                >
+                  <span className="save-dot" aria-hidden="true" />
+                  {saveStatusLabel}
+                </span>
+              )}
+            </div>
+          )}
           <div className="tool-actions">
-            <button className="subtle small-btn" onClick={undoEdit} disabled={!canUndoEdit || busy}>↶ Undo edit</button>
-            <button className="subtle small-btn" onClick={redoEdit} disabled={!canRedoEdit || busy}>↷ Redo edit</button>
+            <button className="subtle small-btn" onClick={undoEdit} disabled={!canUndoEdit || anyBusy || workspace === "batch"}>↶ Undo edit</button>
+            <button className="subtle small-btn" onClick={redoEdit} disabled={!canRedoEdit || anyBusy || workspace === "batch"}>↷ Redo edit</button>
             <label className="engine-select" title="Caps per-ROI inference dimensions">ROI budget
-              <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={busy}>
+              <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={anyBusy}>
                 <option value="2048">Max 2048px</option>
                 <option value="1024">Max 1024px</option>
                 <option value="4096">Max 4096px</option>
               </select>
             </label>
             <label className="engine-select">Engine
-              <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={busy}>
+              <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={anyBusy}>
                 <option value="webgpu" disabled={!webGpuSupported}>
                   {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
                 </option>
@@ -1551,15 +2518,43 @@ export default function App() {
           </div>
         </div>
 
-        {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) */}
-        <div className="studio-body">
+        {recoverySummary && !fileName && workspace !== "batch" && (
+          <RecoveryBanner
+            summary={recoverySummary}
+            restoring={restoringSession}
+            onResume={resumeSession}
+            onDiscard={discardSession}
+          />
+        )}
+
+        {workspace === "batch" && (
+          <BatchWorkspace
+            items={batchItems}
+            recipe={batchRecipe}
+            engine={engine}
+            running={batchRunning}
+            zipping={batchZipping}
+            onAddFiles={files => { void addBatchFiles(files); }}
+            onRemoveItem={removeBatchItem}
+            onRetryItem={retryBatchItem}
+            onClearQueue={clearBatchQueue}
+            onRecipeChange={setBatchRecipe}
+            onRunBatch={runBatch}
+            onCancelBatch={cancelBatch}
+            onDownloadZip={() => { void downloadBatchZip(); }}
+            onOpenFilePicker={() => batchFileRef.current?.click()}
+          />
+        )}
+
+        {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) — kept mounted to preserve single-image refs */}
+        <div className="studio-body" style={{ display: workspace === "batch" ? "none" : undefined }}>
           <div className="studio-main">
             <div className="canvas-frame">
               <div className="canvas-head">
                 <span>
                   {showResult
                     ? "COMPARISON"
-                    : `${workspace.toUpperCase()} · ${canPaint ? tool.toUpperCase() : canCrop ? "CROP" : "PREVIEW"}`}
+                    : `${workspace.toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool.toUpperCase()) : canCrop ? "CROP" : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
                   {showResult && (
@@ -1687,44 +2682,125 @@ export default function App() {
               <>
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
-                  <div className="tool-pills tool-pills-2">
-                    {(["brush", "eraser", "box", "lasso"] as Tool[]).map(t => (
+                  <div className="tool-pills">
+                    {(["wand", "brush", "eraser", "box", "lasso", "colorRange"] as Tool[]).map(t => (
                       <button
                         key={t}
                         className={`tool-btn ${tool === t ? "active" : ""}`}
-                        onClick={() => setTool(t)}
+                        onClick={() => {
+                          setTool(t);
+                          clearActiveSeed();
+                        }}
                         disabled={!fileName || busy || showResult}
                       >
-                        {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : "Lasso"}
+                        {t === "wand"
+                          ? "Wand"
+                          : t === "brush"
+                            ? "Brush"
+                            : t === "eraser"
+                              ? "Eraser"
+                              : t === "box"
+                                ? "Box"
+                                : t === "lasso"
+                                  ? "Lasso"
+                                  : "Color Range"}
                       </button>
                     ))}
                   </div>
                 </div>
 
-                <div className="insp-section">
-                  <label className="slider-field">
-                    <span>Brush size <b>{brush}px</b></span>
-                    <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
-                  </label>
-                  <button className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>
-                    {showAdvancedBrush ? "▾ Hide brush & edge options" : "▸ Brush & edge options"}
-                  </button>
-                  {showAdvancedBrush && (
-                    <div className="insp-sub">
-                      <label className="slider-field"><span>Hardness <b>{hardness}%</b></span><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} /></label>
-                      <label className="slider-field"><span>Opacity <b>{opacity}%</b></span><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} /></label>
-                      <label className="slider-field"><span>Edge feather <b>{featherPx}px</b></span><input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} /></label>
+                {tool === "wand" || tool === "colorRange" ? (
+                  <div className="insp-section">
+                    <div className="insp-title">{tool === "wand" ? "Wand Options" : "Color Range Options"}</div>
+                    <label className="slider-field">
+                      <span>Tolerance <b>{tolerance}%</b></span>
+                      <input
+                        aria-label={tool === "wand" ? "Wand Tolerance" : "Color Range Tolerance"}
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={tolerance}
+                        onChange={e => void handleToleranceChange(Number(e.target.value))}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <div className="seg-toggle" role="group" aria-label="Selection mode">
+                      <button
+                        type="button"
+                        className={selectionMode === "add" ? "active" : ""}
+                        onClick={() => setSelectionMode("add")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Add
+                      </button>
+                      <button
+                        type="button"
+                        className={selectionMode === "subtract" ? "active" : ""}
+                        onClick={() => setSelectionMode("subtract")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Subtract
+                      </button>
                     </div>
-                  )}
-                </div>
+                    {tool === "wand" && (
+                      <label className="check-inline">
+                        <input
+                          type="checkbox"
+                          checked={contiguous}
+                          onChange={e => setContiguous(e.target.checked)}
+                          disabled={!fileName || busy || showResult}
+                        />
+                        <span>Contiguous</span>
+                      </label>
+                    )}
+                  </div>
+                ) : (
+                  <div className="insp-section">
+                    <label className="slider-field">
+                      <span>Brush size <b>{brush}px</b></span>
+                      <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
+                    </label>
+                    <button className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>
+                      {showAdvancedBrush ? "▾ Hide brush & edge options" : "▸ Brush & edge options"}
+                    </button>
+                    {showAdvancedBrush && (
+                      <div className="insp-sub">
+                        <label className="slider-field"><span>Hardness <b>{hardness}%</b></span><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} /></label>
+                        <label className="slider-field"><span>Opacity <b>{opacity}%</b></span><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} /></label>
+                        <label className="slider-field"><span>Edge feather <b>{featherPx}px</b></span><input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} /></label>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="insp-section">
                   <div className="insp-title">Mask History & Actions</div>
-                  <div className="row-inputs">
+                  <div className="mask-action-grid">
                     <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
                     <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
                     <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || busy || showResult}>Clear</button>
                     <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide" : "Show"}</button>
+                  </div>
+                  <div className="insp-sub">
+                    <div className="insp-subtitle">Mask Refinement</div>
+                    <div className="morph-grid">
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("grow")} disabled={!fileName || busy || showResult}>Grow</button>
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("shrink")} disabled={!fileName || busy || showResult}>Shrink</button>
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("smooth")} disabled={!fileName || busy || showResult}>Smooth</button>
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("fillHoles")} disabled={!fileName || busy || showResult}>Fill holes</button>
+                    </div>
+                    <label className="slider-field">
+                      <span>Radius <b>{morphRadius}px</b></span>
+                      <input
+                        aria-label="Mask Refinement Radius"
+                        type="range"
+                        min={1}
+                        max={12}
+                        value={morphRadius}
+                        onChange={e => setMorphRadius(Number(e.target.value))}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
                   </div>
                   <button className="link-btn" onClick={() => setShowMaskMore(v => !v)}>
                     {showMaskMore ? "▾ Hide extra mask tools" : "▸ Invert, Select All, Save/Load mask"}
@@ -1743,7 +2819,7 @@ export default function App() {
                 <div className="insp-actions">
                   {showResult && (
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
+                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
                       <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
                       <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
                     </div>
@@ -1991,7 +3067,7 @@ export default function App() {
                 <div className="insp-actions">
                   {showResult && (
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
+                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
                       <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
                       <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
                     </div>
@@ -2052,7 +3128,7 @@ export default function App() {
                 <div className="insp-actions">
                   {showResult && (
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
+                      <button className="subtle small-btn" onClick={handleBackToEditor} disabled={busy}>Back to editor</button>
                       <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
                       <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
                     </div>
