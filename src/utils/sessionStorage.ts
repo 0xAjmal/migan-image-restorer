@@ -1,5 +1,6 @@
 import {
   SESSION_SCHEMA_VERSION,
+  type MaskCommand,
   type PersistedSession,
   type SessionSummary
 } from "../types/document";
@@ -79,6 +80,38 @@ export function openSessionDb(overrideFactory?: IDBFactory | null): Promise<IDBD
   });
 }
 
+function estimateMaskCommandsBytes(commands: MaskCommand[]): number {
+  let bytes = 0;
+  for (const cmd of commands) {
+    switch (cmd.kind) {
+      case "patch":
+        bytes += (cmd.data?.byteLength ?? 0) + 96;
+        break;
+      case "stroke":
+        bytes += 64 + (cmd.points?.length ?? 0) * 16;
+        break;
+      case "lasso":
+        bytes += 48 + (cmd.points?.length ?? 0) * 16;
+        break;
+      case "box":
+        bytes += 64;
+        break;
+      case "morph":
+        bytes += 48;
+        break;
+      case "invert":
+      case "selectAll":
+      case "clear":
+        bytes += 32;
+        break;
+      default:
+        bytes += 64;
+        break;
+    }
+  }
+  return Math.max(1024, bytes);
+}
+
 export function estimateSessionBytes(session: PersistedSession): number {
   let bytes = 0;
   for (const state of session.editStates) {
@@ -93,8 +126,8 @@ export function estimateSessionBytes(session: PersistedSession): number {
   if (session.thumbnailBlob) {
     bytes += session.thumbnailBlob.size;
   }
-  // Rough JSON overhead for mask commands and metadata
-  bytes += Math.max(1024, JSON.stringify(session.document.mask.commands).length * 2);
+  // Direct byte estimate for mask commands and metadata (avoids JSON.stringify on Uint8Array patches)
+  bytes += estimateMaskCommandsBytes(session.document.mask.commands);
   return bytes;
 }
 
@@ -109,48 +142,42 @@ export function trimSessionToBudget(
   const states = [...session.editStates];
   let idx = Math.max(0, Math.min(session.editStateIdx, states.length - 1));
   let trimmed = 0;
-
-  let candidate: PersistedSession = {
-    ...session,
-    editStates: states,
-    editStateIdx: idx
-  };
+  let totalBytes = estimateSessionBytes(session);
 
   // First trim oldest undo history snapshots (before current idx)
-  while (idx > 0 && estimateSessionBytes(candidate) > maxBytes) {
-    states.shift();
+  while (idx > 0 && totalBytes > maxBytes) {
+    const removed = states.shift();
+    if (removed) {
+      totalBytes -= removed.imageBlob.size;
+    }
     idx -= 1;
     trimmed += 1;
-    candidate = {
-      ...candidate,
-      editStates: [...states],
-      editStateIdx: idx
-    };
   }
 
   // Next trim farthest redo snapshots (after current idx) if still over budget
-  while (states.length - 1 > idx && estimateSessionBytes(candidate) > maxBytes) {
-    states.pop();
+  while (states.length - 1 > idx && totalBytes > maxBytes) {
+    const removed = states.pop();
+    if (removed) {
+      totalBytes -= removed.imageBlob.size;
+    }
     trimmed += 1;
-    candidate = {
-      ...candidate,
-      editStates: [...states],
-      editStateIdx: idx
-    };
   }
 
-  if (trimmed > 0) {
-    const remainingOps = states
-      .map(s => s.op)
-      .filter((op): op is NonNullable<typeof op> => Boolean(op));
-    candidate = {
-      ...candidate,
-      document: {
-        ...candidate.document,
-        operations: remainingOps
-      }
-    };
-  }
+  const candidate: PersistedSession = {
+    ...session,
+    editStates: states,
+    editStateIdx: idx,
+    ...(trimmed > 0
+      ? {
+          document: {
+            ...session.document,
+            operations: states
+              .map(s => s.op)
+              .filter((op): op is NonNullable<typeof op> => Boolean(op))
+          }
+        }
+      : {})
+  };
 
   return { session: candidate, trimmedHistoryCount: trimmed };
 }

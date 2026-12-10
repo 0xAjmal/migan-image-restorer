@@ -249,4 +249,93 @@ describe("sessionStorage", () => {
     expect(formatRelativeTime(now - 10_000, now)).toBe("just now");
     expect(formatRelativeTime(now - 3_600_000 * 3, now)).toBe("3h ago");
   });
+
+  it("estimates large Uint8Array patch commands directly without RangeError or JSON inflation", () => {
+    const patchSize4K = 3840 * 2160; // ~8.29 MB per 4K patch
+    const six4KPatches = Array.from({ length: 6 }, () => ({
+      kind: "patch" as const,
+      rect: { x: 0, y: 0, w: 3840, h: 2160 },
+      data: new Uint8Array(patchSize4K),
+      mode: "add" as const
+    }));
+
+    const session = makeSession([10_000], 0);
+    session.document.mask.commands = six4KPatches;
+    session.document.mask.commandIdx = six4KPatches.length;
+
+    const estimated = estimateSessionBytes(session);
+    const expectedMaskBytes = six4KPatches.length * (patchSize4K + 96);
+    const expectedTotal = 10_000 + 512 + expectedMaskBytes;
+
+    expect(estimated).toBe(expectedTotal);
+  });
+
+  it("preserves undo history snapshots when large Uint8Array patches fit within budget", () => {
+    const budget50MB = 50 * 1024 * 1024;
+    const patchSize1080p = 1920 * 1080; // ~2.07 MB per 1080p patch
+    const patches = Array.from({ length: 4 }, () => ({
+      kind: "patch" as const,
+      rect: { x: 0, y: 0, w: 1920, h: 1080 },
+      data: new Uint8Array(patchSize1080p),
+      mode: "add" as const
+    }));
+
+    // 5 snapshots * 2 MB = 10 MB + 4 patches * ~2.07 MB = ~18.3 MB (well under 50 MB budget)
+    const session = makeSession([2_000_000, 2_000_000, 2_000_000, 2_000_000, 2_000_000], 4);
+    session.document.mask.commands = patches;
+    session.document.mask.commandIdx = patches.length;
+
+    const { session: trimmed, trimmedHistoryCount } = trimSessionToBudget(session, budget50MB);
+
+    expect(trimmedHistoryCount).toBe(0);
+    expect(trimmed.editStates.length).toBe(5);
+    expect(trimmed.editStateIdx).toBe(4);
+  });
+
+  it("trims incrementally when large patch commands plus history exceed budget", () => {
+    const patchSize = 100_000;
+    const session = makeSession([50_000, 50_000, 50_000, 50_000], 2);
+    session.document.mask.commands = [
+      { kind: "patch", rect: { x: 0, y: 0, w: 200, h: 500 }, data: new Uint8Array(patchSize), mode: "add" },
+      { kind: "lasso", points: [{ x: 0, y: 0 }, { x: 10, y: 10 }] },
+      { kind: "morph", op: "grow", radius: 2 },
+      { kind: "invert" },
+      { kind: "selectAll" },
+      { kind: "clear" }
+    ];
+    session.document.mask.commandIdx = session.document.mask.commands.length;
+
+    // Mask bytes: (100_000 + 96) + (48 + 32) + 48 + 32 + 32 + 32 = 100_320
+    // Thumbnail: 512. Base non-state bytes: 100_832.
+    // With 2 states (100_000), total = 200_832 <= 210_000.
+    // Should trim 2 oldest undo snapshots (idx 2 -> 0) and keep active + 1 redo.
+    const { session: trimmed, trimmedHistoryCount } = trimSessionToBudget(session, 210_000);
+
+    expect(trimmedHistoryCount).toBe(2);
+    expect(trimmed.editStates.length).toBe(2);
+    expect(trimmed.editStateIdx).toBe(0);
+    expect(trimmed.editStates[trimmed.editStateIdx].op?.label).toBe("Edit 2");
+    expect(estimateSessionBytes(trimmed)).toBe(200_832);
+  });
+
+  it("handles patch commands with empty or missing data and preserves 1024-byte floor", () => {
+    const session = makeSession([1_000], 0);
+    session.document.mask.commands = [
+      {
+        kind: "patch",
+        rect: { x: 0, y: 0, w: 0, h: 0 },
+        data: new Uint8Array(0),
+        mode: "add"
+      },
+      {
+        kind: "patch",
+        rect: { x: 0, y: 0, w: 0, h: 0 },
+        data: undefined as unknown as Uint8Array,
+        mode: "subtract"
+      }
+    ];
+
+    // 1_000 (state) + 512 (thumbnail) + 1024 (mask floor) = 2536
+    expect(estimateSessionBytes(session)).toBe(2_536);
+  });
 });
