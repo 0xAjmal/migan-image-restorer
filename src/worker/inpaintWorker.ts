@@ -232,6 +232,8 @@ interface FaceRestoreRequest {
   blendPct: number;
   imageRgba: ArrayBuffer;
   maskRgba?: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
 }
 
 interface SharpenRequest {
@@ -969,6 +971,8 @@ async function handleFaceRestore(
   onModelKeyChange?: (key: ModelKey) => void
 ) {
   const { width: w, height: h, requestId, fidelityPct, blendPct } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
   const pixels = w * h;
   if (pixels > MAX_OUTPUT_PIXELS) {
     throw new Error(
@@ -976,6 +980,7 @@ async function handleFaceRestore(
     );
   }
 
+  throwIfCancelled(requestId);
   const srcRgba = new Uint8ClampedArray(msg.imageRgba);
   const maskRgba = msg.maskRgba ? new Uint8ClampedArray(msg.maskRgba) : undefined;
 
@@ -985,9 +990,11 @@ async function handleFaceRestore(
     requestId,
     msg.ortPath,
     msg.engine,
-    FACE_DETECT_MODEL
+    FACE_DETECT_MODEL,
+    sessionCreateTimeoutMs
   );
   onEngineResolved?.(detectEngine);
+  throwIfCancelled(requestId);
 
   self.postMessage({
     type: "status",
@@ -1001,16 +1008,47 @@ async function handleFaceRestore(
   let faces: ReturnType<typeof decodeYuNetDetections> = [];
 
   try {
-    const runDetect = async (activeSession: ort.InferenceSession) => {
+    const runDetect = async (activeSession: ort.InferenceSession, eng: Engine) => {
+      throwIfCancelled(requestId);
       const inName = activeSession.inputNames[0];
-      return activeSession.run({ [inName]: detectInTensor });
+      return runWithTimeout(
+        activeSession.run({ [inName]: detectInTensor }),
+        inferenceTimeoutMs,
+        `Face detection inference (${eng.toUpperCase()})`
+      );
     };
 
-    ({ output: detectOutputs, session: detectSession, effectiveEngine: detectEngine } = await runWithWasmFallback(
-      { requestId, ortPath: msg.ortPath, asset: FACE_DETECT_MODEL, session: detectSession, effectiveEngine: detectEngine, failureLabel: "WebGPU face detection failed" },
-      runDetect
-    ));
-    onEngineResolved?.(detectEngine);
+    try {
+      detectOutputs = await runDetect(detectSession, detectEngine);
+    } catch (err) {
+      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
+        throw err;
+      }
+      if (detectEngine === "webgpu") {
+        const reason = err instanceof Error ? err.message : String(err);
+        self.postMessage({
+          type: "status",
+          requestId,
+          message: `WebGPU face detection failed (${reason}); falling back to WASM…`
+        });
+        const fallback = await getSession(
+          requestId,
+          msg.ortPath,
+          "wasm",
+          FACE_DETECT_MODEL,
+          sessionCreateTimeoutMs
+        );
+        detectSession = fallback.session;
+        detectEngine = fallback.effectiveEngine;
+        onEngineResolved?.(detectEngine);
+        throwIfCancelled(requestId);
+        detectOutputs = await runDetect(detectSession, detectEngine);
+      } else {
+        throw err;
+      }
+    }
+
+    throwIfCancelled(requestId);
 
     const requiredHeads = [
       "cls_8", "cls_16", "cls_32",
@@ -1038,6 +1076,7 @@ async function handleFaceRestore(
     }
   }
 
+  throwIfCancelled(requestId);
   if (faces.length === 0) {
     const unchanged = new Uint8ClampedArray(srcRgba);
     self.postMessage(
@@ -1053,14 +1092,17 @@ async function handleFaceRestore(
     requestId,
     msg.ortPath,
     detectEngine,
-    FACE_RESTORE_MODEL
+    FACE_RESTORE_MODEL,
+    sessionCreateTimeoutMs
   );
   onEngineResolved?.(restoreEngine);
+  throwIfCancelled(requestId);
 
   const outRgba = new Uint8ClampedArray(srcRgba);
   const clampedFidelity = Math.max(0, Math.min(1, fidelityPct / 100));
 
   for (let i = 0; i < faces.length; i++) {
+    throwIfCancelled(requestId);
     const face = faces[i];
     self.postMessage({
       type: "tileProgress",
@@ -1078,6 +1120,7 @@ async function handleFaceRestore(
     let restoreOutputs: Record<string, ort.Tensor> | undefined;
 
     try {
+      throwIfCancelled(requestId);
       const buildFeeds = (activeSession: ort.InferenceSession) => {
         const xName = activeSession.inputNames.includes("x") ? "x" : activeSession.inputNames[0];
         const feeds: Record<string, ort.Tensor> = { [xName]: xTensor };
@@ -1090,11 +1133,46 @@ async function handleFaceRestore(
         return feeds;
       };
 
-      ({ output: restoreOutputs, session: restoreSession, effectiveEngine: restoreEngine } = await runWithWasmFallback(
-        { requestId, ortPath: msg.ortPath, asset: FACE_RESTORE_MODEL, session: restoreSession, effectiveEngine: restoreEngine, failureLabel: "WebGPU face restoration failed" },
-        activeSession => activeSession.run(buildFeeds(activeSession))
-      ));
-      onEngineResolved?.(restoreEngine);
+      const runRestore = async (activeSession: ort.InferenceSession, eng: Engine) => {
+        throwIfCancelled(requestId);
+        return runWithTimeout(
+          activeSession.run(buildFeeds(activeSession)),
+          inferenceTimeoutMs,
+          `Face restoration inference ${i + 1}/${faces.length} (${eng.toUpperCase()})`
+        );
+      };
+
+      try {
+        restoreOutputs = await runRestore(restoreSession, restoreEngine);
+      } catch (err) {
+        if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
+          throw err;
+        }
+        if (restoreEngine === "webgpu") {
+          const reason = err instanceof Error ? err.message : String(err);
+          self.postMessage({
+            type: "status",
+            requestId,
+            message: `WebGPU face restoration failed (${reason}); falling back to WASM…`
+          });
+          const fallback = await getSession(
+            requestId,
+            msg.ortPath,
+            "wasm",
+            FACE_RESTORE_MODEL,
+            sessionCreateTimeoutMs
+          );
+          restoreSession = fallback.session;
+          restoreEngine = fallback.effectiveEngine;
+          onEngineResolved?.(restoreEngine);
+          throwIfCancelled(requestId);
+          restoreOutputs = await runRestore(restoreSession, restoreEngine);
+        } else {
+          throw err;
+        }
+      }
+
+      throwIfCancelled(requestId);
 
       const outName = restoreSession.outputNames.includes("y") ? "y" : restoreSession.outputNames[0];
       const yTensor = restoreOutputs[outName];
@@ -1132,6 +1210,7 @@ async function handleFaceRestore(
     }
   }
 
+  throwIfCancelled(requestId);
   self.postMessage(
     { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h, facesDetected: faces.length },
     { transfer: [outRgba.buffer] }
