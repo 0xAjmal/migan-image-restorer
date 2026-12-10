@@ -1,5 +1,6 @@
 import * as ort from "onnxruntime-web";
 import type { ErrorCategory } from "../utils/errorClassification";
+import { verifyIntegrity as verifySha256Integrity } from "../utils/sha256";
 
 class WorkerError extends Error {
   category: ErrorCategory;
@@ -82,34 +83,19 @@ interface EnhanceRequest {
   imageRgba: ArrayBuffer;
 }
 
-interface DisposeRequest {
-  type: "dispose";
-  requestId: number;
-}
-
-type WorkerRequest = InpaintRequest | EnhanceRequest | DisposeRequest;
+type WorkerRequest = InpaintRequest | EnhanceRequest;
 
 let configured = false;
 let cachedSession: ort.InferenceSession | null = null;
 let cachedSessionKey: string | null = null;
 
-async function sha256Hex(bytes: Uint8Array): Promise<string | null> {
-  if (typeof crypto === "undefined" || !crypto.subtle) return null;
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
-  return Array.from(new Uint8Array(digest))
-    .map(b => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
 async function verifyIntegrity(bytes: Uint8Array, expectedSha256: string, label: string): Promise<boolean> {
-  const actual = await sha256Hex(bytes);
-  if (actual === null) return true; // SubtleCrypto unavailable in non-secure context
-  if (actual !== expectedSha256) {
-    throw new WorkerError("integrity", `Integrity check failed for ${label} (SHA-256 mismatch)`);
+  try {
+    return await verifySha256Integrity(bytes, expectedSha256, label);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new WorkerError("integrity", detail);
   }
-  return true;
 }
 
 async function streamDownload(requestId: number, url: string, label: string): Promise<Uint8Array> {
@@ -502,10 +488,7 @@ async function handleEnhance(msg: EnhanceRequest) {
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   try {
-    if (msg.type === "dispose") {
-      await releaseSession();
-      self.postMessage({ type: "disposed", requestId: msg.requestId });
-    } else if (msg.type === "run") {
+    if (msg.type === "run") {
       await handleInpaint(msg);
     } else if (msg.type === "enhance") {
       await handleEnhance(msg);
