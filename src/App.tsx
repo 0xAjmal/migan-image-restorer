@@ -21,6 +21,15 @@ import {
   type WorkspaceTab
 } from "./types/document";
 import {
+  BUILTIN_BATCH_PRESETS,
+  deleteUserBatchPreset,
+  loadActiveBatchRecipe,
+  loadUserBatchPresets,
+  saveActiveBatchRecipe,
+  upsertUserBatchPreset,
+  type BatchPreset
+} from "./utils/batchPresets";
+import {
   BatchCancelledError,
   BatchQueueRunner,
   computeRecipeHash,
@@ -396,9 +405,15 @@ export default function App() {
 
   // Batch workspace state (isolated from single-image refs)
   const [batchItems, setBatchItems] = useState<BatchQueueItem[]>([]);
-  const [batchRecipe, setBatchRecipe] = useState<BatchRecipe>(DEFAULT_BATCH_RECIPE);
+  const [batchRecipe, setBatchRecipe] = useState<BatchRecipe>(() => loadActiveBatchRecipe());
+  const [userBatchPresets, setUserBatchPresets] = useState<BatchPreset[]>(() => loadUserBatchPresets());
+  const [activeBatchPresetId, setActiveBatchPresetId] = useState<string>("");
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchZipping, setBatchZipping] = useState(false);
+  const allBatchPresets = useMemo(
+    () => [...BUILTIN_BATCH_PRESETS, ...userBatchPresets],
+    [userBatchPresets]
+  );
 
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -1318,6 +1333,7 @@ export default function App() {
       revokePreviewUrls();
       for (const item of batchItemsRef.current) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+        if (item.outputThumbnailUrl) URL.revokeObjectURL(item.outputThumbnailUrl);
       }
     };
   }, [disposeCutoutPreviewContext, disposePreviewContext, revokePreviewUrls]);
@@ -3182,12 +3198,19 @@ export default function App() {
 
   function runCutoutTask(
     payload: Record<string, unknown>,
-    transfer: Transferable[]
+    transfer: Transferable[],
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (pct: number, label: string) => void;
+      onStatus?: (msg: string) => void;
+    }
   ): Promise<{ alpha: ArrayBuffer; width: number; height: number; engine: Engine }> {
     return getRequestController().run<{ alpha: ArrayBuffer; width: number; height: number; engine: Engine }>(
       payload,
       transfer,
       {
+        signal: options?.signal,
+        createAbortError: options?.signal ? () => new BatchCancelledError() : undefined,
         onMessage: (msg) => {
           if (msg.type === "progress") {
             const loaded = Number(msg.loaded) || 0;
@@ -3197,13 +3220,24 @@ export default function App() {
             if (total > 0) {
               const pct = Math.min(100, Math.round((loaded / total) * 100));
               const mbTotal = (total / 1048576).toFixed(1);
-              setProgress(pct);
-              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
+              const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
+              if (options?.onProgress) {
+                options.onProgress(pct, `Downloading cutout model · ${pct}%`);
+              } else {
+                setProgress(pct);
+              }
+              setMessage(text);
             } else {
-              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
+              const text = `Downloading ${label}… ${mbLoaded} MB`;
+              options?.onStatus?.(text);
+              setMessage(text);
             }
           } else if (msg.type === "status") {
-            setProgress(null);
+            if (options?.onStatus) {
+              options.onStatus(String(msg.message ?? ""));
+            } else {
+              setProgress(null);
+            }
             setStatus("running");
             if (typeof msg.message === "string") setMessage(msg.message);
           } else if (msg.type === "cutoutResult") {
@@ -3269,10 +3303,48 @@ export default function App() {
     setMessage(`Added ${newItems.length} ${newItems.length === 1 ? "image" : "images"} to batch queue.`);
   }
 
+  function handleBatchRecipeChange(nextRecipe: BatchRecipe) {
+    setBatchRecipe(nextRecipe);
+    setActiveBatchPresetId("");
+    saveActiveBatchRecipe(nextRecipe);
+  }
+
+  function handleSelectBatchPreset(presetId: string) {
+    const found = allBatchPresets.find(p => p.id === presetId);
+    if (!found) return;
+    setActiveBatchPresetId(found.id);
+    setBatchRecipe(found.recipe);
+    saveActiveBatchRecipe(found.recipe);
+    setMessage(`Loaded preset "${found.name}".`);
+  }
+
+  function handleSaveBatchPreset(name: string) {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const { preset, userPresets } = upsertUserBatchPreset(trimmed, batchRecipe);
+    setUserBatchPresets(userPresets);
+    setActiveBatchPresetId(preset.id);
+    setStatus("ready");
+    setMessage(`Saved preset "${preset.name}".`);
+  }
+
+  function handleDeleteBatchPreset(presetId: string) {
+    const target = userBatchPresets.find(p => p.id === presetId);
+    const next = deleteUserBatchPreset(presetId);
+    setUserBatchPresets(next);
+    if (activeBatchPresetId === presetId) {
+      setActiveBatchPresetId("");
+    }
+    if (target) {
+      setMessage(`Deleted preset "${target.name}".`);
+    }
+  }
+
   function removeBatchItem(id: string) {
     setBatchItems(prev => {
       const target = prev.find(item => item.id === id);
       if (target?.thumbnailUrl) URL.revokeObjectURL(target.thumbnailUrl);
+      if (target?.outputThumbnailUrl) URL.revokeObjectURL(target.outputThumbnailUrl);
       return prev.filter(item => item.id !== id);
     });
   }
@@ -3282,6 +3354,7 @@ export default function App() {
     setBatchItems(prev => {
       for (const item of prev) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+        if (item.outputThumbnailUrl) URL.revokeObjectURL(item.outputThumbnailUrl);
       }
       return [];
     });
@@ -3289,7 +3362,17 @@ export default function App() {
   }
 
   const updateBatchItem = useCallback((itemId: string, patch: BatchItemUpdate) => {
-    setBatchItems(prev => prev.map(it => (it.id === itemId ? { ...it, ...patch } : it)));
+    setBatchItems(prev =>
+      prev.map(it => {
+        if (it.id !== itemId) return it;
+        let nextOutputThumb = it.outputThumbnailUrl;
+        if (patch.outputBlob) {
+          if (it.outputThumbnailUrl) URL.revokeObjectURL(it.outputThumbnailUrl);
+          nextOutputThumb = URL.createObjectURL(patch.outputBlob);
+        }
+        return { ...it, ...patch, outputThumbnailUrl: nextOutputThumb };
+      })
+    );
   }, []);
 
   async function executeBatchRun(itemsToRun: BatchQueueItem[], fullQueueSnapshot: BatchQueueItem[]) {
@@ -3305,6 +3388,16 @@ export default function App() {
     const ortPath = new URL("ort/", window.location.href).href;
     const runner = new BatchQueueRunner({
       decodeFile: decodeFileToCanvas,
+      runCutoutWorker: ({ width, height, imageRgba, signal, onProgress }) =>
+        runCutoutTask(
+          { type: "cutout", ortPath, engine, width, height, imageRgba },
+          [imageRgba],
+          {
+            signal,
+            onProgress: (pct, label) => onProgress(pct, label),
+            onStatus: msg => setMessage(msg)
+          }
+        ),
       runEnhanceWorker: ({ modelKey, width, height, imageRgba, signal, onProgress }) =>
         runWorkerTask(
           { type: "enhance", ortPath, engine, modelKey, width, height, imageRgba },
@@ -3341,7 +3434,7 @@ export default function App() {
         );
       } else {
         setStatus("ready");
-        setMessage(`Batch complete: ${summary.completed} ${summary.completed === 1 ? "image" : "images"} ready for ZIP download.`);
+        setMessage(`Batch complete: ${summary.completed} ${summary.completed === 1 ? "image" : "images"} processed locally.`);
       }
     } finally {
       batchAbortRef.current = null;
@@ -3360,14 +3453,19 @@ export default function App() {
     if (pending.length > 0) {
       void executeBatchRun(pending, current);
     } else {
-      const reset = current.map(i => ({
-        ...i,
-        status: "queued" as const,
-        progress: 0,
-        stageLabel: "Queued",
-        error: undefined,
-        appliedRecipeHash: undefined
-      }));
+      const reset = current.map(i => {
+        if (i.outputThumbnailUrl) URL.revokeObjectURL(i.outputThumbnailUrl);
+        return {
+          ...i,
+          status: "queued" as const,
+          progress: 0,
+          stageLabel: "Queued",
+          error: undefined,
+          appliedRecipeHash: undefined,
+          outputBlob: undefined,
+          outputThumbnailUrl: undefined
+        };
+      });
       setBatchItems(reset);
       void executeBatchRun(reset, reset);
     }
@@ -3377,13 +3475,16 @@ export default function App() {
     const current = batchItemsRef.current;
     const target = current.find(i => i.id === id);
     if (!target || batchRunning) return;
+    if (target.outputThumbnailUrl) URL.revokeObjectURL(target.outputThumbnailUrl);
     const resetTarget: BatchQueueItem = {
       ...target,
       status: "queued",
       progress: 0,
       stageLabel: "Queued",
       error: undefined,
-      appliedRecipeHash: undefined
+      appliedRecipeHash: undefined,
+      outputBlob: undefined,
+      outputThumbnailUrl: undefined
     };
     const nextQueue = current.map(i => (i.id === id ? resetTarget : i));
     setBatchItems(nextQueue);
@@ -3392,6 +3493,19 @@ export default function App() {
 
   function cancelBatch() {
     batchAbortRef.current?.abort();
+  }
+
+  function downloadSingleBatchItem(id: string) {
+    const target = batchItemsRef.current.find(i => i.id === id);
+    if (!target || !target.outputBlob) return;
+    const url = URL.createObjectURL(target.outputBlob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = target.outputName || target.name;
+    a.click();
+    URL.revokeObjectURL(url);
+    setStatus("ready");
+    setMessage(`Downloaded ${target.outputName || target.name} (${formatBytes(target.outputBlob.size)}).`);
   }
 
   async function downloadBatchZip() {
@@ -4258,6 +4372,8 @@ export default function App() {
           <BatchWorkspace
             items={batchItems}
             recipe={batchRecipe}
+            presets={allBatchPresets}
+            activePresetId={activeBatchPresetId}
             engine={engine}
             running={batchRunning}
             zipping={batchZipping}
@@ -4265,7 +4381,11 @@ export default function App() {
             onRemoveItem={removeBatchItem}
             onRetryItem={retryBatchItem}
             onClearQueue={clearBatchQueue}
-            onRecipeChange={setBatchRecipe}
+            onRecipeChange={handleBatchRecipeChange}
+            onSelectPreset={handleSelectBatchPreset}
+            onSavePreset={handleSaveBatchPreset}
+            onDeletePreset={handleDeleteBatchPreset}
+            onDownloadItem={downloadSingleBatchItem}
             onRunBatch={runBatch}
             onCancelBatch={cancelBatch}
             onDownloadZip={() => { void downloadBatchZip(); }}

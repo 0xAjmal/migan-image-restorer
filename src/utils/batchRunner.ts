@@ -1,8 +1,10 @@
 import { applySharpenAndGrain } from "./compositing";
+import { applyAlphaMatteToRgba, refineAlphaMatte } from "./cutout";
 import { encodeCanvasWithTargetSize, type ExportFormat } from "./exportImage";
 import {
   applyCanvasAdjustments,
   DEFAULT_ADJUSTMENTS,
+  drawTextOnCanvas,
   flipCanvas,
   resizeCanvas,
   rotateCanvas,
@@ -17,9 +19,22 @@ export const BATCH_MAX_OUTPUT_PIXELS = 64_000_000;
 export type BatchEnhanceMode = "span2x" | "span4x" | "sharpen" | "sharpen_grain";
 export type BatchItemStatus = "queued" | "processing" | "done" | "error" | "cancelled";
 export type BatchRotateDeg = 0 | 90 | 180 | 270;
-export type BatchBgMode = "transparent" | "white" | "black";
+export type BatchBgMode = "transparent" | "white" | "black" | "custom";
+export type BatchWatermarkPosition =
+  | "top-left"
+  | "top-center"
+  | "top-right"
+  | "center"
+  | "bottom-left"
+  | "bottom-center"
+  | "bottom-right";
 
 export interface BatchRecipe {
+  cutout: {
+    enabled: boolean;
+    threshold: number;
+    feather: number;
+  };
   enhancement: {
     enabled: boolean;
     mode: BatchEnhanceMode;
@@ -40,16 +55,31 @@ export interface BatchRecipe {
     flipH: boolean;
     flipV: boolean;
   };
+  watermark: {
+    enabled: boolean;
+    text: string;
+    position: BatchWatermarkPosition;
+    fontSize: number;
+    opacity: number;
+    color: string;
+    strokeColor: string;
+  };
   export: {
     format: ExportFormat;
     quality: number;
     targetKb: string;
     suffix: string;
     bgMode: BatchBgMode;
+    customBg: string;
   };
 }
 
 export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
+  cutout: {
+    enabled: false,
+    threshold: 50,
+    feather: 2
+  },
   enhancement: {
     enabled: false,
     mode: "span2x",
@@ -70,12 +100,22 @@ export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
     flipH: false,
     flipV: false
   },
+  watermark: {
+    enabled: false,
+    text: "KROMA STUDIO",
+    position: "bottom-right",
+    fontSize: 32,
+    opacity: 70,
+    color: "#ffffff",
+    strokeColor: "#000000"
+  },
   export: {
     format: "image/webp",
     quality: 90,
     targetKb: "",
     suffix: "-restored",
-    bgMode: "transparent"
+    bgMode: "transparent",
+    customBg: "#f4f4f5"
   }
 };
 
@@ -87,6 +127,7 @@ export interface BatchQueueItem {
   width: number;
   height: number;
   thumbnailUrl: string;
+  outputThumbnailUrl?: string;
   status: BatchItemStatus;
   progress: number;
   stageLabel: string;
@@ -112,6 +153,7 @@ export interface BatchItemUpdate {
   stageLabel?: string;
   error?: string;
   outputBlob?: Blob;
+  outputThumbnailUrl?: string;
   outputName?: string;
   outputWidth?: number;
   outputHeight?: number;
@@ -121,6 +163,12 @@ export interface BatchItemUpdate {
 
 export interface BatchEnhanceWorkerResult {
   rgba: ArrayBuffer;
+  width: number;
+  height: number;
+}
+
+export interface BatchCutoutWorkerResult {
+  alpha: ArrayBuffer;
   width: number;
   height: number;
 }
@@ -143,6 +191,13 @@ export interface BatchRunnerDeps {
     imageRgba: ArrayBuffer;
     signal: AbortSignal;
   }) => Promise<BatchEnhanceWorkerResult>;
+  runCutoutWorker?: (params: {
+    width: number;
+    height: number;
+    imageRgba: ArrayBuffer;
+    signal: AbortSignal;
+    onProgress: (pct: number, label: string) => void;
+  }) => Promise<BatchCutoutWorkerResult>;
   encodeOutput?: (
     canvas: HTMLCanvasElement,
     recipe: BatchRecipe
@@ -158,6 +213,10 @@ export interface BatchRunnerDeps {
     canvas: HTMLCanvasElement,
     transform: BatchRecipe["transform"],
     effectiveBg: string
+  ) => HTMLCanvasElement;
+  applyWatermark?: (
+    canvas: HTMLCanvasElement,
+    watermark: BatchRecipe["watermark"]
   ) => HTMLCanvasElement;
   createCanvasFromRgba?: (rgba: ArrayBuffer, width: number, height: number) => HTMLCanvasElement;
   extractRgbaBuffer?: (canvas: HTMLCanvasElement) => ArrayBuffer;
@@ -244,10 +303,27 @@ export function releaseCanvas(canvas: HTMLCanvasElement | null | undefined): voi
   canvas.height = 0;
 }
 
-export function resolveEffectiveBg(format: ExportFormat, bgMode: BatchBgMode): string {
+export function normalizeHexColor(value: string, fallback = "#ffffff"): string {
+  const trimmed = value.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const r = trimmed[1];
+    const g = trimmed[2];
+    const b = trimmed[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return fallback;
+}
+
+export function resolveEffectiveBg(
+  format: ExportFormat,
+  bgMode: BatchBgMode,
+  customBg = "#ffffff"
+): string {
   if (format === "image/jpeg" && bgMode === "transparent") return "#ffffff";
   if (bgMode === "white") return "#ffffff";
   if (bgMode === "black") return "#000000";
+  if (bgMode === "custom") return normalizeHexColor(customBg, "#ffffff");
   return "transparent";
 }
 
@@ -391,6 +467,53 @@ function defaultApplyTransform(
   return current;
 }
 
+function watermarkAnchor(position: BatchWatermarkPosition): {
+  xPct: number;
+  yPct: number;
+  align: CanvasTextAlign;
+} {
+  switch (position) {
+    case "top-left":
+      return { xPct: 4, yPct: 7, align: "left" };
+    case "top-center":
+      return { xPct: 50, yPct: 7, align: "center" };
+    case "top-right":
+      return { xPct: 96, yPct: 7, align: "right" };
+    case "center":
+      return { xPct: 50, yPct: 50, align: "center" };
+    case "bottom-left":
+      return { xPct: 4, yPct: 93, align: "left" };
+    case "bottom-center":
+      return { xPct: 50, yPct: 93, align: "center" };
+    case "bottom-right":
+    default:
+      return { xPct: 96, yPct: 93, align: "right" };
+  }
+}
+
+export function defaultApplyWatermark(
+  src: HTMLCanvasElement,
+  watermark: BatchRecipe["watermark"]
+): HTMLCanvasElement {
+  const text = watermark.text.trim();
+  if (!text) return src;
+  const anchor = watermarkAnchor(watermark.position);
+  const minDim = Math.max(1, Math.min(src.width, src.height));
+  const scaledFontSize = Math.max(10, Math.round((watermark.fontSize / 1000) * minDim));
+  const opacity = Math.max(0, Math.min(100, watermark.opacity)) / 100;
+  return drawTextOnCanvas(src, {
+    text,
+    xPct: anchor.xPct,
+    yPct: anchor.yPct,
+    fontSize: scaledFontSize,
+    fontFamily: "Manrope",
+    color: watermark.color || "#ffffff",
+    strokeColor: watermark.strokeColor || "none",
+    align: anchor.align,
+    opacity
+  });
+}
+
 function defaultCreateCanvasFromRgba(rgba: ArrayBuffer, width: number, height: number): HTMLCanvasElement {
   const out = document.createElement("canvas");
   out.width = width;
@@ -427,10 +550,15 @@ export class BatchQueueRunner {
     signal: AbortSignal,
     allQueueItems?: BatchQueueItem[]
   ): Promise<{ completed: number; failed: number; cancelled: boolean }> {
-    const effectiveBg = resolveEffectiveBg(recipe.export.format, recipe.export.bgMode);
+    const effectiveBg = resolveEffectiveBg(
+      recipe.export.format,
+      recipe.export.bgMode,
+      recipe.export.customBg
+    );
     const recipeHash = computeRecipeHash(recipe);
     const applyColorFn = this.deps.applyColor ?? ((c, adj) => applyCanvasAdjustments(c, adj));
     const applyTransformFn = this.deps.applyTransform ?? defaultApplyTransform;
+    const applyWatermarkFn = this.deps.applyWatermark ?? defaultApplyWatermark;
     const createCanvasFromRgbaFn = this.deps.createCanvasFromRgba ?? defaultCreateCanvasFromRgba;
     const extractRgbaBufferFn = this.deps.extractRgbaBuffer ?? defaultExtractRgbaBuffer;
     const encodeOutputFn =
@@ -508,20 +636,66 @@ export class BatchQueueRunner {
           );
         }
 
-        // Step 1: Color & Tone adjustments
+        // Step 1: Background Cutout (ORMBG local worker + alpha matte refinement)
+        if (recipe.cutout.enabled) {
+          if (!this.deps.runCutoutWorker) {
+            throw new Error("Background cutout worker is not configured.");
+          }
+          onItemUpdate(item.id, { progress: 12, stageLabel: "Removing background…" });
+          const srcBuf = extractRgbaBufferFn(workingCanvas);
+          const srcRgba = new Uint8ClampedArray(srcBuf);
+          const workerBuf = srcBuf.slice(0);
+          const w = workingCanvas.width;
+          const h = workingCanvas.height;
+
+          const cutoutRes = await this.deps.runCutoutWorker({
+            width: w,
+            height: h,
+            imageRgba: workerBuf,
+            signal,
+            onProgress: (pct, label) => {
+              const mapped = 12 + Math.round((pct / 100) * 20);
+              onItemUpdate(item.id, {
+                progress: Math.min(32, mapped),
+                stageLabel: label || `Removing background · ${pct}%`
+              });
+            }
+          });
+          if (signal.aborted) throw new BatchCancelledError();
+
+          const rawAlpha = new Uint8ClampedArray(cutoutRes.alpha);
+          const refinedMatte = refineAlphaMatte(
+            rawAlpha,
+            cutoutRes.width,
+            cutoutRes.height,
+            recipe.cutout.threshold,
+            recipe.cutout.feather
+          );
+          const cutoutRgba = applyAlphaMatteToRgba(srcRgba, refinedMatte);
+          const next = createCanvasFromRgbaFn(
+            cutoutRgba.buffer as ArrayBuffer,
+            cutoutRes.width,
+            cutoutRes.height
+          );
+          releaseCanvas(workingCanvas);
+          workingCanvas = next;
+          if (signal.aborted) throw new BatchCancelledError();
+        }
+
+        // Step 2: Color & Tone adjustments
         if (recipe.color.enabled && !isDefaultAdjustments(recipe.color.adjustments)) {
-          onItemUpdate(item.id, { progress: 18, stageLabel: "Color & Tone…" });
+          onItemUpdate(item.id, { progress: 36, stageLabel: "Color & Tone…" });
           const next = applyColorFn(workingCanvas, recipe.color.adjustments);
           if (next !== workingCanvas) releaseCanvas(workingCanvas);
           workingCanvas = next;
           if (signal.aborted) throw new BatchCancelledError();
         }
 
-        // Step 2: Enhancement (CPU sharpen or AI Upscale via shared worker)
+        // Step 3: Enhancement (CPU sharpen or AI Upscale via shared worker)
         if (recipe.enhancement.enabled) {
           const mode = recipe.enhancement.mode;
           if (mode === "sharpen" || mode === "sharpen_grain") {
-            onItemUpdate(item.id, { progress: 45, stageLabel: "Sharpening…" });
+            onItemUpdate(item.id, { progress: 50, stageLabel: "Sharpening…" });
             const grain = mode === "sharpen_grain" ? recipe.enhancement.grainAmount : 0;
             let next: HTMLCanvasElement;
             if (this.deps.applySharpen) {
@@ -559,7 +733,7 @@ export class BatchQueueRunner {
               );
             }
 
-            onItemUpdate(item.id, { progress: 25, stageLabel: `Upscaling ${scale}× · 0%` });
+            onItemUpdate(item.id, { progress: 40, stageLabel: `Upscaling ${scale}× · 0%` });
             const rgbaBuf = extractRgbaBufferFn(workingCanvas);
             const w = workingCanvas.width;
             const h = workingCanvas.height;
@@ -571,10 +745,10 @@ export class BatchQueueRunner {
               imageRgba: rgbaBuf,
               signal,
               onProgress: (pct, label) => {
-                // Map worker 0..100% into item 25..80%
-                const mapped = 25 + Math.round((pct / 100) * 55);
+                // Map worker 0..100% into item 40..78%
+                const mapped = 40 + Math.round((pct / 100) * 38);
                 onItemUpdate(item.id, {
-                  progress: Math.min(80, mapped),
+                  progress: Math.min(78, mapped),
                   stageLabel: label || `Upscaling ${scale}× · ${pct}%`
                 });
               }
@@ -588,17 +762,26 @@ export class BatchQueueRunner {
           if (signal.aborted) throw new BatchCancelledError();
         }
 
-        // Step 3: Resize & Rotate
+        // Step 4: Resize & Rotate
         if (recipe.transform.enabled) {
-          onItemUpdate(item.id, { progress: 84, stageLabel: "Resizing & rotating…" });
+          onItemUpdate(item.id, { progress: 82, stageLabel: "Resizing & rotating…" });
           const next = applyTransformFn(workingCanvas, recipe.transform, effectiveBg);
           if (next !== workingCanvas) releaseCanvas(workingCanvas);
           workingCanvas = next;
           if (signal.aborted) throw new BatchCancelledError();
         }
 
-        // Step 4: Export encoding
-        onItemUpdate(item.id, { progress: 92, stageLabel: "Encoding…" });
+        // Step 5: Watermark (applied after transform so text scales against final dimensions)
+        if (recipe.watermark.enabled && recipe.watermark.text.trim()) {
+          onItemUpdate(item.id, { progress: 88, stageLabel: "Watermarking…" });
+          const next = applyWatermarkFn(workingCanvas, recipe.watermark);
+          if (next !== workingCanvas) releaseCanvas(workingCanvas);
+          workingCanvas = next;
+          if (signal.aborted) throw new BatchCancelledError();
+        }
+
+        // Step 6: Export encoding
+        onItemUpdate(item.id, { progress: 93, stageLabel: "Encoding…" });
         const encoded = await encodeOutputFn(workingCanvas, recipe);
         if (signal.aborted) throw new BatchCancelledError();
 
