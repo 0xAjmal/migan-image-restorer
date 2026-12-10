@@ -23,7 +23,10 @@ function hexToBytes(hex: string): Uint8Array {
 
 function makeMockSession(id: string) {
   const release = vi.fn(async () => {});
-  const run = vi.fn(async (feeds: Record<string, { dims: number[]; type: string }>) => {
+  const run = vi.fn(
+    async (
+      feeds: Record<string, { dims: number[]; type: string }>
+    ): Promise<Record<string, { type: string; dims: number[]; data: ArrayBufferView; dispose: ReturnType<typeof vi.fn> }>> => {
     if ("image" in feeds && "mask" in feeds) {
       const [, , h, w] = feeds.image.dims;
       return {
@@ -126,6 +129,16 @@ function makeMockSession(id: string) {
           type: "float32",
           dims: [1, 1, 3, maskSize, maskSize],
           data: predMasks,
+          dispose: vi.fn()
+        }
+      };
+    }
+    if (id.includes("cutout")) {
+      return {
+        output: {
+          type: "float32",
+          dims: [1, 1, 8, 8],
+          data: new Float32Array(8 * 8).fill(0.5),
           dispose: vi.fn()
         }
       };
@@ -285,7 +298,8 @@ describe("inpaintWorker LRU session cache integration", () => {
     5: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
     6: "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f",
     7: "cce23c7b2e5d4f330932738fb67ba518e04b0d99ccdd1cccd22a7da4e01f2971",
-    8: "cb90b279f549d2cab7fd6e20c38522438c65d84bdcca3d2a764cff7d857fdce2"
+    8: "cb90b279f549d2cab7fd6e20c38522438c65d84bdcca3d2a764cff7d857fdce2",
+    9: CUTOUT_MODEL.sha256
   };
 
   const MODEL_BYTES: Record<string, Uint8Array> = {
@@ -296,7 +310,8 @@ describe("inpaintWorker LRU session cache integration", () => {
     [FACE_DETECT_URL]: new Uint8Array([5, 0, 1, 2]),
     [FACE_RESTORE_URL]: new Uint8Array([6, 0, 1, 2]),
     [SAM_ENCODER_URL]: new Uint8Array([7, 0, 1, 2]),
-    [SAM_DECODER_URL]: new Uint8Array([8, 0, 1, 2])
+    [SAM_DECODER_URL]: new Uint8Array([8, 0, 1, 2]),
+    [CUTOUT_MODEL.url]: new Uint8Array([9, 0, 1, 2])
   };
 
   type CreateSessionFn = (
@@ -339,7 +354,9 @@ describe("inpaintWorker LRU session cache integration", () => {
           ? "faceRestore"
           : tag === 7
           ? "samEncoder"
-          : "samDecoder";
+          : tag === 8
+          ? "samDecoder"
+          : "cutout";
       const provider = sessionOpts?.executionProviders?.[0] ?? "wasm";
       const session = makeMockSession(`${provider}:${modelName}#${createdSessions.length + 1}`);
       createdSessions.push(session);
@@ -474,6 +491,25 @@ describe("inpaintWorker LRU session cache integration", () => {
       fidelityPct: extras?.fidelityPct ?? 70,
       blendPct: extras?.blendPct ?? 85,
       imageRgba: rgba.buffer
+    };
+  }
+
+  function makeCutoutMsg(
+    requestId: number,
+    engine: "webgpu" | "wasm" = "webgpu",
+    extras?: { inferenceTimeoutMs?: number; sessionCreateTimeoutMs?: number }
+  ) {
+    const w = 8;
+    const h = 8;
+    return {
+      type: "cutout" as const,
+      requestId,
+      ortPath: "https://example.test/ort/",
+      engine,
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer,
+      ...extras
     };
   }
 
@@ -1157,6 +1193,282 @@ describe("inpaintWorker LRU session cache integration", () => {
     const errMsg = postedMessages.find(m => m.requestId === 202 && m.type === "error");
     expect(errMsg).toBeDefined();
     expect(errMsg!.code).toBe("memory_guard");
+  });
+
+  it("falls back from WebGPU to WASM at execution time in handleEnhance, refreshes I/O names, and keeps WASM across remaining tiles", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:denoise")) {
+        session.run.mockRejectedValueOnce(new Error("WebGPU shader dispatch failed"));
+      } else if (session.id.startsWith("wasm:denoise")) {
+        session.inputNames = ["wasm_in"];
+        session.outputNames = ["wasm_out"];
+        session.run.mockImplementation(async (feeds: Record<string, { dims: number[]; type: string }>) => {
+          const input = feeds.wasm_in;
+          expect(input).toBeDefined();
+          const [, , h, w] = input.dims;
+          return {
+            wasm_out: {
+              type: "float32",
+              dims: [1, 3, h, w],
+              data: new Float32Array(3 * h * w).fill(0.5),
+              dispose: vi.fn()
+            }
+          };
+        });
+      }
+      return session;
+    });
+
+    // 400x400 with denoise (tile=384) produces 2x2 = 4 tiles
+    const w = 400;
+    const h = 400;
+    await dispatch({
+      type: "enhance",
+      requestId: 200,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      modelKey: "denoise",
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+
+    const fallbackStatus = postedMessages.find(
+      m =>
+        m.requestId === 200 &&
+        m.type === "status" &&
+        m.message === "WebGPU execution failed (WebGPU shader dispatch failed); falling back to WASM…"
+    );
+    expect(fallbackStatus).toBeDefined();
+    expect(createdSessions).toHaveLength(2);
+    expect(createdSessions[0].id).toContain("webgpu:denoise");
+    expect(createdSessions[1].id).toContain("wasm:denoise");
+    expect(createdSessions[0].run).toHaveBeenCalledTimes(1);
+    expect(createdSessions[1].run).toHaveBeenCalledTimes(4);
+
+    const tileProgressMsgs = postedMessages.filter(m => m.requestId === 200 && m.type === "tileProgress");
+    expect(tileProgressMsgs).toHaveLength(4);
+    expect(String(tileProgressMsgs[0].message)).toContain("WEBGPU");
+    expect(String(tileProgressMsgs[1].message)).toContain("WASM");
+    expect(String(tileProgressMsgs[2].message)).toContain("WASM");
+    expect(String(tileProgressMsgs[3].message)).toContain("WASM");
+
+    const result = postedMessages.find(m => m.requestId === 200 && m.type === "result");
+    expect(result).toBeDefined();
+    expect(result?.width).toBe(w);
+    expect(result?.height).toBe(h);
+  });
+
+  it("falls back from WebGPU to WASM during handleFaceRestore Stage 1 and propagates wasm engine to Stage 2", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFace: true });
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:faceDetect")) {
+        session.run.mockRejectedValueOnce(new Error("WebGPU detect kernel failed"));
+      }
+      return session;
+    });
+
+    await dispatch(makeFaceRestoreMsg(201, "webgpu"));
+
+    const fallbackStatus = postedMessages.find(
+      m =>
+        m.requestId === 201 &&
+        m.type === "status" &&
+        m.message === "WebGPU face detection failed (WebGPU detect kernel failed); falling back to WASM…"
+    );
+    expect(fallbackStatus).toBeDefined();
+    expect(createdSessions).toHaveLength(3);
+    expect(createdSessions[0].id).toContain("webgpu:faceDetect");
+    expect(createdSessions[1].id).toContain("wasm:faceDetect");
+    expect(createdSessions[2].id).toContain("wasm:faceRestore");
+
+    const result = postedMessages.find(m => m.requestId === 201 && m.type === "result");
+    expect(result).toBeDefined();
+    expect(result?.facesDetected).toBe(1);
+  });
+
+  it("falls back from WebGPU to WASM during handleFaceRestore Stage 2 and completes restoration", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFace: true });
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:faceRestore")) {
+        session.run.mockRejectedValueOnce(new Error("WebGPU restore kernel failed"));
+      }
+      return session;
+    });
+
+    await dispatch(makeFaceRestoreMsg(202, "webgpu", { fidelityPct: 70, blendPct: 100 }));
+
+    const fallbackStatus = postedMessages.find(
+      m =>
+        m.requestId === 202 &&
+        m.type === "status" &&
+        m.message === "WebGPU face restoration failed (WebGPU restore kernel failed); falling back to WASM…"
+    );
+    expect(fallbackStatus).toBeDefined();
+    expect(createdSessions).toHaveLength(3);
+    expect(createdSessions[0].id).toContain("webgpu:faceDetect");
+    expect(createdSessions[1].id).toContain("webgpu:faceRestore");
+    expect(createdSessions[2].id).toContain("wasm:faceRestore");
+    expect(createdSessions[2].run).toHaveBeenCalledTimes(1);
+
+    const result = postedMessages.find(m => m.requestId === 202 && m.type === "result");
+    expect(result).toBeDefined();
+    expect(result?.facesDetected).toBe(1);
+    const out = new Uint8ClampedArray(result!.rgba as ArrayBuffer);
+    const center = (32 * 64 + 32) * 4;
+    expect(out[center]).toBeGreaterThan(40);
+  });
+
+  it("falls back from WebGPU to WASM at execution time in handleCutout", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:cutout")) {
+        session.run.mockRejectedValueOnce(new Error("WebGPU cutout kernel failed"));
+      }
+      return session;
+    });
+
+    await dispatch(makeCutoutMsg(203, "webgpu"));
+
+    const fallbackStatus = postedMessages.find(
+      m =>
+        m.requestId === 203 &&
+        m.type === "status" &&
+        m.message === "WebGPU execution failed (WebGPU cutout kernel failed); falling back to WASM…"
+    );
+    expect(fallbackStatus).toBeDefined();
+    expect(createdSessions).toHaveLength(2);
+    expect(createdSessions[0].id).toContain("webgpu:cutout");
+    expect(createdSessions[1].id).toContain("wasm:cutout");
+
+    const result = postedMessages.find(m => m.requestId === 203 && m.type === "cutoutResult");
+    expect(result).toBeDefined();
+    expect(result?.engine).toBe("wasm");
+    expect(result?.width).toBe(8);
+    expect(result?.height).toBe(8);
+  });
+
+  it("skips WASM fallback and rethrows timeout error in handleCutout", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:cutout")) {
+        session.run.mockImplementation(() => new Promise(() => {}));
+      }
+      return session;
+    });
+
+    await workerSelf.onmessage!({
+      data: makeCutoutMsg(204, "webgpu", { inferenceTimeoutMs: 30 })
+    } as MessageEvent);
+
+    const fallbackStatus = postedMessages.find(
+      m => m.requestId === 204 && m.type === "status" && String(m.message).includes("falling back to WASM")
+    );
+    expect(fallbackStatus).toBeUndefined();
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("webgpu:cutout");
+
+    const errMsg = postedMessages.find(m => m.requestId === 204 && m.type === "error");
+    expect(errMsg).toMatchObject({
+      type: "error",
+      requestId: 204,
+      code: "download_timeout",
+      operation: "cutout",
+      modelKey: "cutout",
+      engine: "webgpu"
+    });
+  });
+
+  it("skips WASM fallback when handleCutout is cancelled in flight", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    // Case 1: session.run resolves after cancel -> WorkerCancelledError thrown inside runInference
+    let resolveStarted1!: () => void;
+    const started1 = new Promise<void>(r => {
+      resolveStarted1 = r;
+    });
+    let releaseRun1!: () => void;
+    const gate1 = new Promise<void>(r => {
+      releaseRun1 = r;
+    });
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:cutout")) {
+        const defaultRun = session.run.getMockImplementation()!;
+        session.run.mockImplementationOnce(async (feeds: Record<string, { dims: number[]; type: string }>) => {
+          resolveStarted1();
+          await gate1;
+          return defaultRun(feeds);
+        });
+      }
+      return session;
+    });
+
+    const promise1 = workerSelf.onmessage!({ data: makeCutoutMsg(205, "webgpu") } as MessageEvent);
+    await started1;
+    await workerSelf.onmessage!({ data: { type: "cancel", requestId: 205 } } as MessageEvent);
+    releaseRun1();
+    await promise1;
+
+    expect(
+      postedMessages.some(
+        m => m.requestId === 205 && m.type === "status" && String(m.message).includes("falling back to WASM")
+      )
+    ).toBe(false);
+    expect(createdSessions).toHaveLength(1);
+    expect(postedMessages.some(m => m.requestId === 205 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 205 && m.type === "cutoutResult")).toBe(false);
+    expect(postedMessages.some(m => m.requestId === 205 && m.type === "error")).toBe(false);
+
+    // Case 2: session.run rejects with a WebGPU error after cancel -> isCancelled(requestId) skips fallback
+    let resolveStarted2!: () => void;
+    const started2 = new Promise<void>(r => {
+      resolveStarted2 = r;
+    });
+    let releaseRun2!: () => void;
+    const gate2 = new Promise<void>(r => {
+      releaseRun2 = r;
+    });
+
+    createdSessions[0].run.mockImplementationOnce(async () => {
+      resolveStarted2();
+      await gate2;
+      throw new Error("WebGPU device lost after cancel");
+    });
+
+    const promise2 = workerSelf.onmessage!({ data: makeCutoutMsg(206, "webgpu") } as MessageEvent);
+    await started2;
+    await workerSelf.onmessage!({ data: { type: "cancel", requestId: 206 } } as MessageEvent);
+    releaseRun2();
+    await promise2;
+
+    expect(
+      postedMessages.some(
+        m => m.requestId === 206 && m.type === "status" && String(m.message).includes("falling back to WASM")
+      )
+    ).toBe(false);
+    expect(createdSessions).toHaveLength(1);
+    expect(postedMessages.some(m => m.requestId === 206 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 206 && m.type === "cutoutResult")).toBe(false);
+    expect(postedMessages.some(m => m.requestId === 206 && m.type === "error")).toBe(false);
   });
 });
 

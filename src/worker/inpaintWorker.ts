@@ -688,6 +688,36 @@ async function getSession(
   }
 }
 
+async function runWithWasmFallback<T>(
+  options: {
+    requestId: number;
+    ortPath: string;
+    asset: ModelAsset;
+    session: ort.InferenceSession;
+    effectiveEngine: Engine;
+    failureLabel: string;
+    sessionCreateTimeoutMs?: number;
+    onEngineResolved?: (engine: Engine) => void;
+    skipOnCancelOrTimeout?: boolean;
+  },
+  run: (activeSession: ort.InferenceSession, activeEngine: Engine) => Promise<T>
+): Promise<{ output: T; session: ort.InferenceSession; effectiveEngine: Engine }> {
+  let { session, effectiveEngine } = options;
+  try {
+    return { output: await run(session, effectiveEngine), session, effectiveEngine };
+  } catch (err) {
+    if (options.skipOnCancelOrTimeout && (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(options.requestId))) {
+      throw err;
+    }
+    if (effectiveEngine !== "webgpu") throw err;
+    const reason = err instanceof Error ? err.message : String(err);
+    self.postMessage({ type: "status", requestId: options.requestId, message: `${options.failureLabel} (${reason}); falling back to WASM…` });
+    ({ session, effectiveEngine } = await getSession(options.requestId, options.ortPath, "wasm", options.asset, options.sessionCreateTimeoutMs));
+    options.onEngineResolved?.(effectiveEngine);
+    return { output: await run(session, effectiveEngine), session, effectiveEngine };
+  }
+}
+
 async function handleInpaint(msg: InpaintRequest, onEngineResolved?: (engine: Engine) => void) {
   const { width: w, height: h, requestId } = msg;
   const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
@@ -853,35 +883,14 @@ async function handleEnhance(msg: EnhanceRequest, onEngineResolved?: (engine: En
       try {
         throwIfCancelled(requestId);
         let outMap: Record<string, ort.Tensor>;
-        try {
-          outMap = await runWithTimeout(
-            session.run({ [inputName]: inTensor }),
-            inferenceTimeoutMs,
-            `${spec.label} tile ${tileIdx}/${totalTiles}`
-          );
-        } catch (err) {
-          if (effectiveEngine === "webgpu") {
-            const reason = err instanceof Error ? err.message : String(err);
-            self.postMessage({
-              type: "status",
-              requestId,
-              message: `WebGPU execution failed (${reason}); falling back to WASM…`
-            });
-            const fallback = await getSession(requestId, msg.ortPath, "wasm", spec, sessionCreateTimeoutMs);
-            session = fallback.session;
-            effectiveEngine = fallback.effectiveEngine;
-            onEngineResolved?.(effectiveEngine);
-            inputName = session.inputNames[0];
-            outputName = session.outputNames[0];
-            outMap = await runWithTimeout(
-              session.run({ [inputName]: inTensor }),
-              inferenceTimeoutMs,
-              `${spec.label} tile ${tileIdx}/${totalTiles}`
-            );
-          } else {
-            throw err;
+        ({ output: outMap, session, effectiveEngine } = await runWithWasmFallback(
+          { requestId, ortPath: msg.ortPath, asset: spec, session, effectiveEngine, failureLabel: "WebGPU execution failed", sessionCreateTimeoutMs, onEngineResolved },
+          activeSession => {
+            inputName = activeSession.inputNames[0];
+            outputName = activeSession.outputNames[0];
+            return runWithTimeout(activeSession.run({ [inputName]: inTensor }), inferenceTimeoutMs, `${spec.label} tile ${tileIdx}/${totalTiles}`);
           }
-        }
+        ));
         throwIfCancelled(requestId);
         outTensor = outMap[outputName];
         const expectedH = th * scale;
@@ -997,25 +1006,11 @@ async function handleFaceRestore(
       return activeSession.run({ [inName]: detectInTensor });
     };
 
-    try {
-      detectOutputs = await runDetect(detectSession);
-    } catch (err) {
-      if (detectEngine === "webgpu") {
-        const reason = err instanceof Error ? err.message : String(err);
-        self.postMessage({
-          type: "status",
-          requestId,
-          message: `WebGPU face detection failed (${reason}); falling back to WASM…`
-        });
-        const fallback = await getSession(requestId, msg.ortPath, "wasm", FACE_DETECT_MODEL);
-        detectSession = fallback.session;
-        detectEngine = fallback.effectiveEngine;
-        onEngineResolved?.(detectEngine);
-        detectOutputs = await runDetect(detectSession);
-      } else {
-        throw err;
-      }
-    }
+    ({ output: detectOutputs, session: detectSession, effectiveEngine: detectEngine } = await runWithWasmFallback(
+      { requestId, ortPath: msg.ortPath, asset: FACE_DETECT_MODEL, session: detectSession, effectiveEngine: detectEngine, failureLabel: "WebGPU face detection failed" },
+      runDetect
+    ));
+    onEngineResolved?.(detectEngine);
 
     const requiredHeads = [
       "cls_8", "cls_16", "cls_32",
@@ -1095,25 +1090,11 @@ async function handleFaceRestore(
         return feeds;
       };
 
-      try {
-        restoreOutputs = await restoreSession.run(buildFeeds(restoreSession));
-      } catch (err) {
-        if (restoreEngine === "webgpu") {
-          const reason = err instanceof Error ? err.message : String(err);
-          self.postMessage({
-            type: "status",
-            requestId,
-            message: `WebGPU face restoration failed (${reason}); falling back to WASM…`
-          });
-          const fallback = await getSession(requestId, msg.ortPath, "wasm", FACE_RESTORE_MODEL);
-          restoreSession = fallback.session;
-          restoreEngine = fallback.effectiveEngine;
-          onEngineResolved?.(restoreEngine);
-          restoreOutputs = await restoreSession.run(buildFeeds(restoreSession));
-        } else {
-          throw err;
-        }
-      }
+      ({ output: restoreOutputs, session: restoreSession, effectiveEngine: restoreEngine } = await runWithWasmFallback(
+        { requestId, ortPath: msg.ortPath, asset: FACE_RESTORE_MODEL, session: restoreSession, effectiveEngine: restoreEngine, failureLabel: "WebGPU face restoration failed" },
+        activeSession => activeSession.run(buildFeeds(activeSession))
+      ));
+      onEngineResolved?.(restoreEngine);
 
       const outName = restoreSession.outputNames.includes("y") ? "y" : restoreSession.outputNames[0];
       const yTensor = restoreOutputs[outName];
@@ -1288,28 +1269,10 @@ async function handleCutout(msg: CutoutRequest, onEngineResolved?: (engine: Engi
       return outMap[outputName];
     };
 
-    try {
-      outTensor = await runInference(session, effectiveEngine);
-    } catch (err) {
-      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
-        throw err;
-      }
-      if (effectiveEngine === "webgpu") {
-        const reason = err instanceof Error ? err.message : String(err);
-        self.postMessage({
-          type: "status",
-          requestId,
-          message: `WebGPU execution failed (${reason}); falling back to WASM…`
-        });
-        const fallback = await getSession(requestId, msg.ortPath, "wasm", CUTOUT_MODEL, sessionCreateTimeoutMs);
-        session = fallback.session;
-        effectiveEngine = fallback.effectiveEngine;
-        onEngineResolved?.(effectiveEngine);
-        outTensor = await runInference(session, effectiveEngine);
-      } else {
-        throw err;
-      }
-    }
+    ({ output: outTensor, session, effectiveEngine } = await runWithWasmFallback(
+      { requestId, ortPath: msg.ortPath, asset: CUTOUT_MODEL, session, effectiveEngine, failureLabel: "WebGPU execution failed", sessionCreateTimeoutMs, onEngineResolved, skipOnCancelOrTimeout: true },
+      runInference
+    ));
 
     if (
       !outTensor ||
