@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { isEditableTarget, isInteractiveSpaceTarget } from "./keyboardShortcuts";
+import {
+  isEditableTarget,
+  isInteractiveSpaceTarget,
+  resolveEscapeDismissTarget,
+  resolveGlobalShortcut
+} from "./keyboardShortcuts";
 
 interface MockElOptions {
   tagName: string;
@@ -101,7 +106,7 @@ describe("isInteractiveSpaceTarget", () => {
   });
 
   it("returns true for interactive ARIA widget roles and their descendants", () => {
-    const roles = ["button", "checkbox", "radio", "switch", "tab", "menuitem", "option"];
+    const roles = ["button", "checkbox", "radio", "slider", "switch", "tab", "menuitem", "option"];
     for (const role of roles) {
       const widget = createMockElement({ tagName: "DIV", attrs: { role } });
       const child = createMockElement({ tagName: "SPAN", parent: widget as unknown as MockElement });
@@ -124,5 +129,45 @@ describe("isInteractiveSpaceTarget", () => {
     expect(isInteractiveSpaceTarget(createMockElement({ tagName: "DIV" }))).toBe(false);
     expect(isInteractiveSpaceTarget(createMockElement({ tagName: "CANVAS" }))).toBe(false);
     expect(isInteractiveSpaceTarget(createMockElement({ tagName: "DIV", attrs: { role: "region" } }))).toBe(false);
+  });
+});
+
+describe("resolveGlobalShortcut", () => {
+  it("resolves undo, redo, and shortcuts toggle when Export modal is closed", () => {
+    expect(resolveGlobalShortcut({ key: "z", ctrlKey: true, metaKey: false, shiftKey: false }, { showExport: false })).toBe("undo");
+    expect(resolveGlobalShortcut({ key: "Z", ctrlKey: false, metaKey: true, shiftKey: false }, { showExport: false })).toBe("undo");
+    expect(resolveGlobalShortcut({ key: "z", ctrlKey: true, metaKey: false, shiftKey: true }, { showExport: false })).toBe("redo");
+    expect(resolveGlobalShortcut({ key: "y", ctrlKey: true, metaKey: false, shiftKey: false }, { showExport: false })).toBe("redo");
+    expect(resolveGlobalShortcut({ key: "?", ctrlKey: false, metaKey: false, shiftKey: true }, { showExport: false })).toBe("toggleShortcuts");
+  });
+
+  it("blocks Ctrl+Z, Ctrl+Y, and ? while Export modal is open", () => {
+    expect(resolveGlobalShortcut({ key: "z", ctrlKey: true, metaKey: false, shiftKey: false }, { showExport: true })).toBeNull();
+    expect(resolveGlobalShortcut({ key: "z", ctrlKey: true, metaKey: false, shiftKey: true }, { showExport: true })).toBeNull();
+    expect(resolveGlobalShortcut({ key: "y", ctrlKey: true, metaKey: false, shiftKey: false }, { showExport: true })).toBeNull();
+    expect(resolveGlobalShortcut({ key: "?", ctrlKey: false, metaKey: false, shiftKey: true }, { showExport: true })).toBeNull();
+  });
+});
+
+describe("resolveEscapeDismissTarget", () => {
+  it("returns null while Export modal is open", () => {
+    expect(
+      resolveEscapeDismissTarget({ showExport: true, showShortcuts: true, textActive: true, cropActive: true })
+    ).toBeNull();
+  });
+
+  it("dismisses shortcuts bar, then text mode, then crop mode when Export modal is closed", () => {
+    expect(
+      resolveEscapeDismissTarget({ showExport: false, showShortcuts: true, textActive: true, cropActive: true })
+    ).toBe("shortcuts");
+    expect(
+      resolveEscapeDismissTarget({ showExport: false, showShortcuts: false, textActive: true, cropActive: true })
+    ).toBe("text");
+    expect(
+      resolveEscapeDismissTarget({ showExport: false, showShortcuts: false, textActive: false, cropActive: true })
+    ).toBe("crop");
+    expect(
+      resolveEscapeDismissTarget({ showExport: false, showShortcuts: false, textActive: false, cropActive: false })
+    ).toBeNull();
   });
 });

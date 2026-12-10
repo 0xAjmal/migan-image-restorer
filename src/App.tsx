@@ -51,7 +51,12 @@ import {
   type PreviewAdjustmentContext,
   type ResizeMode
 } from "./utils/imageOps";
-import { isEditableTarget, isInteractiveSpaceTarget } from "./utils/keyboardShortcuts";
+import {
+  isEditableTarget,
+  isInteractiveSpaceTarget,
+  resolveEscapeDismissTarget,
+  resolveGlobalShortcut
+} from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 import {
   applyMaskPatchToCanvas,
@@ -300,6 +305,7 @@ export default function App() {
   const autosaveSeqRef = useRef<number>(0);
   const pendingAutosaveRef = useRef<boolean>(false);
   const workspaceRef = useRef<WorkspaceTab>("restore");
+  const tabRefs = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement | null>>>({});
   const showResultRef = useRef<boolean>(false);
   const imgInfoRef = useRef<string>("");
   const busyRef = useRef<boolean>(false);
@@ -1074,6 +1080,29 @@ export default function App() {
       panningRef.current = false;
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        const dismissTarget = resolveEscapeDismissTarget({
+          showExport,
+          showShortcuts,
+          textActive,
+          cropActive: cropMode || Boolean(cropRect)
+        });
+        if (dismissTarget === "shortcuts") {
+          e.preventDefault();
+          setShowShortcuts(false);
+          return;
+        }
+        if (dismissTarget === "text") {
+          e.preventDefault();
+          setTextActive(false);
+          return;
+        }
+        if (dismissTarget === "crop") {
+          e.preventDefault();
+          cancelCrop();
+          return;
+        }
+      }
       const activeEl = document.activeElement;
       if (isEditableTarget(activeEl)) return;
       if (e.code === "Space" && Boolean(fileName) && !showExport && !isInteractiveSpaceTarget(activeEl)) {
@@ -1082,17 +1111,18 @@ export default function App() {
           setSpaceDown(true);
         }
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      const globalAction = resolveGlobalShortcut(e, { showExport });
+      if (globalAction === "undo") {
         e.preventDefault();
-        if (e.shiftKey) redo(); else undo();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        undo();
+      } else if (globalAction === "redo") {
         e.preventDefault();
         redo();
       } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "c") {
         if (busy || !fileName || textActive || showExport || hasActiveTextSelection()) return;
         e.preventDefault();
         void copyActiveImageRef.current();
-      } else if (e.key === "?") {
+      } else if (globalAction === "toggleShortcuts") {
         setShowShortcuts(s => !s);
       }
     };
@@ -1109,7 +1139,7 @@ export default function App() {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", resetSpacePan);
     };
-  }, [undo, redo, busy, fileName, textActive, showExport]);
+  }, [undo, redo, busy, fileName, textActive, showExport, showShortcuts, cropMode, cropRect]);
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
@@ -2834,6 +2864,28 @@ export default function App() {
     scheduleAutosave(400);
   };
 
+  const workspaceTabs: WorkspaceTab[] = ["restore", "edit", "expand", "enhance", "cutout", "batch"];
+  const anchorLabels: readonly (readonly string[])[] = [
+    ["Top left", "Top center", "Top right"],
+    ["Middle left", "Center", "Middle right"],
+    ["Bottom left", "Bottom center", "Bottom right"]
+  ];
+
+  const selectWorkspaceTab = (tab: WorkspaceTab) => {
+    if (workspace === "cutout" && tab !== "cutout" && cutoutActive) {
+      clearCutoutState(true);
+      setShowResult(false);
+    }
+    workspaceRef.current = tab;
+    setWorkspace(tab);
+    if (tab !== "edit") {
+      setCropMode(false);
+      setCropRect(null);
+      paintOverlay(null);
+    }
+    if (docRef.current) scheduleAutosave(400);
+  };
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -2841,24 +2893,36 @@ export default function App() {
           <img src="./logo.svg" alt="Kroma Studio" className="brand-logo" />
           <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
         </div>
-        <nav className="nav-tabs" aria-label="Workspace modes">
-          {(["restore", "edit", "expand", "enhance", "cutout", "batch"] as WorkspaceTab[]).map(tab => (
+        <nav className="nav-tabs" role="tablist" aria-label="Workspace modes">
+          {workspaceTabs.map((tab, index) => (
             <button
               key={tab}
+              ref={el => { tabRefs.current[tab] = el; }}
+              type="button"
+              role="tab"
+              id={`workspace-tab-${tab}`}
+              aria-selected={workspace === tab}
+              tabIndex={workspace === tab ? 0 : -1}
               className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => {
-                if (workspace === "cutout" && tab !== "cutout" && cutoutActive) {
-                  clearCutoutState(true);
-                  setShowResult(false);
+              onClick={() => selectWorkspaceTab(tab)}
+              onKeyDown={e => {
+                if (anyBusy) return;
+                let nextIndex: number | null = null;
+                if (e.key === "ArrowRight") {
+                  nextIndex = (index + 1) % workspaceTabs.length;
+                } else if (e.key === "ArrowLeft") {
+                  nextIndex = (index - 1 + workspaceTabs.length) % workspaceTabs.length;
+                } else if (e.key === "Home") {
+                  nextIndex = 0;
+                } else if (e.key === "End") {
+                  nextIndex = workspaceTabs.length - 1;
                 }
-                workspaceRef.current = tab;
-                setWorkspace(tab);
-                if (tab !== "edit") {
-                  setCropMode(false);
-                  setCropRect(null);
-                  paintOverlay(null);
+                if (nextIndex !== null) {
+                  e.preventDefault();
+                  const nextTab = workspaceTabs[nextIndex];
+                  selectWorkspaceTab(nextTab);
+                  tabRefs.current[nextTab]?.focus();
                 }
-                if (docRef.current) scheduleAutosave(400);
               }}
               disabled={anyBusy}
             >
@@ -2877,7 +2941,16 @@ export default function App() {
           ))}
         </nav>
         <div className="topbar-right">
-          <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
+          <button
+            type="button"
+            className="subtle small-btn"
+            aria-label="Keyboard shortcuts"
+            aria-expanded={showShortcuts}
+            onClick={() => setShowShortcuts(s => !s)}
+            title="Keyboard shortcuts (?)"
+          >
+            ?
+          </button>
           {workspace === "batch" ? (
             <button
               className="primary small-btn"
@@ -3019,17 +3092,17 @@ export default function App() {
                     <button className="subtle small-btn" onClick={compareCutout} disabled={busy}>Compare</button>
                   )}
                   {showResult && (
-                    <div className="zoom-pill">
-                      <button className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
-                      <button className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
+                    <div className="zoom-pill" role="group" aria-label="Comparison layout">
+                      <button type="button" aria-pressed={compareLayout === "slider"} className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
+                      <button type="button" aria-pressed={compareLayout === "side"} className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
                     </div>
                   )}
-                  <div className="zoom-pill">
-                    <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
+                  <div className="zoom-pill" role="group" aria-label="Canvas zoom controls">
+                    <button type="button" aria-label="Zoom out" onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
                     <span>{Math.round(zoom * 100)}%</span>
-                    <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
-                    <button onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
-                    <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
+                    <button type="button" aria-label="Zoom in" onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
+                    <button type="button" aria-label="Actual pixels (1:1)" onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
+                    <button type="button" aria-label="Fit to canvas" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
                   </div>
                   <span>{dimensions}</span>
                 </div>
@@ -3091,6 +3164,7 @@ export default function App() {
                       <div className="text-drag-bar">⠿ Drag to move</div>
                       <textarea
                         className="oncanvas-textarea"
+                        aria-label="Text overlay content"
                         rows={1}
                         value={textInput}
                         onChange={e => setTextInput(e.target.value)}
@@ -3106,7 +3180,30 @@ export default function App() {
                   {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
                     <div
                       className="compare-box"
+                      role="slider"
+                      tabIndex={0}
+                      aria-label="Before and after comparison divider"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(split)}
+                      aria-valuetext={`${Math.round(split)}% before, ${100 - Math.round(split)}% after`}
                       style={{ backgroundColor: cutoutBackdropColor }}
+                      onKeyDown={e => {
+                        const step = e.shiftKey ? 10 : 2;
+                        if (e.key === "ArrowLeft") {
+                          e.preventDefault();
+                          setSplit(s => Math.max(0, Math.round(s) - step));
+                        } else if (e.key === "ArrowRight") {
+                          e.preventDefault();
+                          setSplit(s => Math.min(100, Math.round(s) + step));
+                        } else if (e.key === "Home") {
+                          e.preventDefault();
+                          setSplit(0);
+                        } else if (e.key === "End") {
+                          e.preventDefault();
+                          setSplit(100);
+                        }
+                      }}
                       onPointerDown={e => { slidingRef.current = true; e.currentTarget.setPointerCapture(e.pointerId); updateSplit(e.clientX, e.currentTarget); }}
                       onPointerMove={e => { if (slidingRef.current) updateSplit(e.clientX, e.currentTarget); }}
                       onPointerUp={() => { slidingRef.current = false; }}
@@ -3127,7 +3224,7 @@ export default function App() {
                         style={{ clipPath: `inset(0 0 0 ${split}%)` }}
                       />
                       <div className="compare-divider" style={{ left: `${split}%` }}>
-                        <div className="compare-handle">⇄</div>
+                        <div className="compare-handle" aria-hidden="true">⇄</div>
                       </div>
                       <span className="compare-tag left">BEFORE</span>
                       <span className="compare-tag right">AFTER</span>
@@ -3160,6 +3257,8 @@ export default function App() {
                     {(["wand", "brush", "eraser", "box", "lasso", "colorRange"] as Tool[]).map(t => (
                       <button
                         key={t}
+                        type="button"
+                        aria-pressed={tool === t}
                         className={`tool-btn ${tool === t ? "active" : ""}`}
                         onClick={() => {
                           setTool(t);
@@ -3201,6 +3300,7 @@ export default function App() {
                     <div className="seg-toggle" role="group" aria-label="Selection mode">
                       <button
                         type="button"
+                        aria-pressed={selectionMode === "add"}
                         className={selectionMode === "add" ? "active" : ""}
                         onClick={() => setSelectionMode("add")}
                         disabled={!fileName || busy || showResult}
@@ -3209,6 +3309,7 @@ export default function App() {
                       </button>
                       <button
                         type="button"
+                        aria-pressed={selectionMode === "subtract"}
                         className={selectionMode === "subtract" ? "active" : ""}
                         onClick={() => setSelectionMode("subtract")}
                         disabled={!fileName || busy || showResult}
@@ -3234,7 +3335,7 @@ export default function App() {
                       <span>Brush size <b>{brush}px</b></span>
                       <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
                     </label>
-                    <button className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>
+                    <button type="button" className="link-btn" aria-expanded={showAdvancedBrush} onClick={() => setShowAdvancedBrush(v => !v)}>
                       {showAdvancedBrush ? "▾ Hide brush & edge options" : "▸ Brush & edge options"}
                     </button>
                     {showAdvancedBrush && (
@@ -3253,7 +3354,7 @@ export default function App() {
                     <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
                     <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
                     <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || busy || showResult}>Clear</button>
-                    <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide" : "Show"}</button>
+                    <button type="button" className="subtle small-btn" aria-pressed={showMask} onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide" : "Show"}</button>
                   </div>
                   <div className="insp-sub">
                     <div className="insp-subtitle">Mask Refinement</div>
@@ -3276,7 +3377,7 @@ export default function App() {
                       />
                     </label>
                   </div>
-                  <button className="link-btn" onClick={() => setShowMaskMore(v => !v)}>
+                  <button type="button" className="link-btn" aria-expanded={showMaskMore} onClick={() => setShowMaskMore(v => !v)}>
                     {showMaskMore ? "▾ Hide extra mask tools" : "▸ Invert, Select All, Save/Load mask"}
                   </button>
                   {showMaskMore && (
@@ -3314,6 +3415,7 @@ export default function App() {
                   <div className="crop-bar">
                     <button
                       type="button"
+                      aria-pressed={cropMode}
                       className={`tool-btn ${cropMode ? "active" : ""}`}
                       onClick={() => {
                         if (cropMode) {
@@ -3360,13 +3462,13 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Resize</div>
                   <div className="row-inputs">
-                    <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
+                    <input type="number" aria-label="Resize width in pixels" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
                       const w = Number(e.target.value) || 1;
                       setResizeW(w);
                       if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
                     }} />
-                    <span>×</span>
-                    <input type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
+                    <span aria-hidden="true">×</span>
+                    <input type="number" aria-label="Resize height in pixels" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
                       const h = Number(e.target.value) || 1;
                       setResizeH(h);
                       if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
@@ -3374,7 +3476,7 @@ export default function App() {
                   </div>
                   <div className="row-inputs">
                     <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>
-                    <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
+                    <select aria-label="Resize mode" value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
                       <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
                     </select>
                     <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>Apply</button>
@@ -3391,7 +3493,7 @@ export default function App() {
                     <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
                   </div>
                   <div className="row-inputs">
-                    <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
+                    <input type="number" aria-label="Straighten angle in degrees" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
                     <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
                   </div>
                 </div>
@@ -3413,6 +3515,7 @@ export default function App() {
                     {hasMask && (
                       <button
                         type="button"
+                        aria-pressed={showMask}
                         className="subtle small-btn"
                         onClick={() => setShowMask(v => !v)}
                         disabled={!fileName || showResult}
@@ -3455,21 +3558,21 @@ export default function App() {
                     )}
                   </div>
                   <div className="row-inputs">
-                    <select value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
+                    <select aria-label="Text font family" value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
                       {availableFonts.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
                     </select>
                     <button className="subtle small-btn" onClick={loadSystemFonts} title="Load all fonts installed on your computer">System fonts</button>
                   </div>
                   <div className="row-inputs">
-                    <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
-                    <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
-                    <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
+                    <label className="engine-select">Size<input type="number" aria-label="Text size in pixels" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
+                    <input type="color" aria-label="Text fill color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
+                    <input type="color" aria-label="Text outline color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
                   </div>
                   <div className="insp-title" style={{ marginTop: 6 }}>Frame</div>
                   <div className="row-inputs">
-                    <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
-                    <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
-                    <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
+                    <label className="engine-select">Pad<input type="number" aria-label="Frame padding in pixels" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
+                    <label className="engine-select">Rad<input type="number" aria-label="Frame corner radius in pixels" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
+                    <input type="color" aria-label="Frame color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
                     <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
                   </div>
                 </div>
@@ -3506,10 +3609,13 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Anchor & Context Fill</div>
                   <div className="row-inputs">
-                    <div className="anchor-grid">
+                    <div className="anchor-grid" role="group" aria-label="Outpaint anchor position">
                       {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
                         <button
                           key={`${ax}-${ay}`}
+                          type="button"
+                          aria-label={`Anchor ${anchorLabels[ay][ax]}`}
+                          aria-pressed={anchorX === ax && anchorY === ay}
                           className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
                           onClick={() => {
                             const nx = ax as 0 | 1 | 2;
@@ -3525,15 +3631,15 @@ export default function App() {
                             setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
                             previewOutpaint(l, r, t, b, nx, ny);
                           }}
-                          title={`Anchor (${ax},${ay})`}
+                          title={`Anchor ${anchorLabels[ay][ax]}`}
                         />
                       )))}
                     </div>
-                    <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
+                    <select aria-label="Outpaint context fill mode" value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
                       <option value="edge">Edge Extend</option>
                       <option value="solid">Solid Color</option>
                     </select>
-                    {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
+                    {expandBg === "solid" && <input type="color" aria-label="Outpaint solid fill color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
                   </div>
                   <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
                 </div>
@@ -3559,7 +3665,7 @@ export default function App() {
               <>
                 <div className="insp-section">
                   <div className="insp-title">Enhancement Mode</div>
-                  <select className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
+                  <select aria-label="Enhancement mode" className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
                     <option value="sharpen">Sharpen (CPU, No Grain)</option>
                     <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
                     <option value="span2x">2× AI Upscale (SPAN)</option>
@@ -3579,6 +3685,7 @@ export default function App() {
                         {hasMask && (
                           <button
                             type="button"
+                            aria-pressed={showMask}
                             className="subtle small-btn"
                             onClick={() => setShowMask(v => !v)}
                             disabled={!fileName || showResult}
@@ -3624,6 +3731,8 @@ export default function App() {
                     {(["transparent", "white", "black", "custom"] as CutoutBackdrop[]).map(mode => (
                       <button
                         key={mode}
+                        type="button"
+                        aria-pressed={cutoutBackdrop === mode}
                         className={`tool-btn ${cutoutBackdrop === mode ? "active" : ""}`}
                         onClick={() => setCutoutBackdrop(mode)}
                         disabled={!fileName || busy}
@@ -3683,6 +3792,8 @@ export default function App() {
                   <div className="insp-title">Touch-up Brush</div>
                   <div className="cutout-brush-grid">
                     <button
+                      type="button"
+                      aria-pressed={cutoutBrushMode === "keep"}
                       className={`tool-btn ${cutoutBrushMode === "keep" ? "active" : ""}`}
                       onClick={() => setCutoutBrushMode("keep")}
                       disabled={!fileName || busy}
@@ -3690,6 +3801,8 @@ export default function App() {
                       Keep
                     </button>
                     <button
+                      type="button"
+                      aria-pressed={cutoutBrushMode === "remove"}
                       className={`tool-btn ${cutoutBrushMode === "remove" ? "active" : ""}`}
                       onClick={() => setCutoutBrushMode("remove")}
                       disabled={!fileName || busy}
@@ -3751,10 +3864,19 @@ export default function App() {
           </aside>
         </div>
 
-        <div className={`status-line ${status === "error" ? "error" : ""}`}>
-          <div className="status-text"><span className="status-dot" />{message}</div>
+        <div className={`status-line ${status === "error" ? "error" : ""}`} role="status" aria-live="polite" aria-atomic="true">
+          <div className="status-text"><span className="status-dot" aria-hidden="true" />{message}</div>
           {progress !== null && (
-            <div className="progress-track"><div className="progress-fill" style={{ width: `${progress}%` }} /></div>
+            <div
+              className="progress-track"
+              role="progressbar"
+              aria-label="Processing progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(progress)}
+            >
+              <div className="progress-fill" style={{ width: `${progress}%` }} />
+            </div>
           )}
         </div>
       </section>
