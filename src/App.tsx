@@ -41,6 +41,7 @@ import {
 import { compositeMaskedRegion } from "./utils/compositing";
 import { applyAlphaMatteToRgba, refineAlphaMatte } from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
+import { computeAspectLockedDimensions, parseDimensionDraft } from "./utils/exportValidation";
 import {
   applyCanvasAdjustments,
   applyFrameToCanvas,
@@ -373,6 +374,9 @@ export default function App() {
   // Edit workspace states
   const [resizeW, setResizeW] = useState(0);
   const [resizeH, setResizeH] = useState(0);
+  const [resizeWDraft, setResizeWDraft] = useState("0");
+  const [resizeHDraft, setResizeHDraft] = useState("0");
+  const lastEditedResizeAxisRef = useRef<"width" | "height" | null>(null);
   const [resizeLock, setResizeLock] = useState(true);
   const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
   const [straightenDeg, setStraightenDeg] = useState(0);
@@ -821,6 +825,10 @@ export default function App() {
       setHasCrop(Boolean(crop));
       setResizeW(source.width);
       setResizeH(source.height);
+      setResizeWDraft(String(source.width));
+      setResizeHDraft(String(source.height));
+      lastEditedResizeAxisRef.current = null;
+      setDimensions(`${source.width.toLocaleString()} × ${source.height.toLocaleString()}`);
       if (docRef.current) {
         docRef.current.working = { width: source.width, height: source.height, crop };
       }
@@ -2282,10 +2290,44 @@ export default function App() {
   }
 
   // Edit workspace operations
+  function commitResizeDimension(axis: "width" | "height", rawOverride?: string): { width: number; height: number } {
+    const base = imageCanvas.current;
+    const fallbackW = resizeW || base?.width || 1;
+    const fallbackH = resizeH || base?.height || 1;
+    const raw = rawOverride ?? (axis === "width" ? resizeWDraft : resizeHDraft);
+    const parsed = parseDimensionDraft(raw, axis === "width" ? fallbackW : fallbackH);
+    const aspect = base ? base.width / Math.max(1, base.height) : fallbackW / Math.max(1, fallbackH);
+    const next = computeAspectLockedDimensions(
+      axis,
+      parsed,
+      aspect,
+      resizeLock && Boolean(base),
+      fallbackW,
+      fallbackH
+    );
+    setResizeW(next.width);
+    setResizeH(next.height);
+    setResizeWDraft(String(next.width));
+    setResizeHDraft(String(next.height));
+    lastEditedResizeAxisRef.current = null;
+    return next;
+  }
+
+  function commitPendingResizeDimensions(): { width: number; height: number } {
+    if (lastEditedResizeAxisRef.current === "width" || resizeWDraft !== String(resizeW)) {
+      return commitResizeDimension("width", resizeWDraft);
+    }
+    if (lastEditedResizeAxisRef.current === "height" || resizeHDraft !== String(resizeH)) {
+      return commitResizeDimension("height", resizeHDraft);
+    }
+    return { width: resizeW, height: resizeH };
+  }
+
   function applyResize() {
     const base = getCommittedCanvas();
-    if (!base || resizeW < 1 || resizeH < 1) return;
-    const resized = resizeCanvas(base, resizeW, resizeH, resizeMode);
+    const { width: targetW, height: targetH } = commitPendingResizeDimensions();
+    if (!base || targetW < 1 || targetH < 1) return;
+    const resized = resizeCanvas(base, targetW, targetH, resizeMode);
     pushDocumentState(resized, { id: String(Date.now()), kind: "enhance", label: `Resize (${resized.width}×${resized.height})`, scale: 1 });
     setMessage(`Resized working image to ${resized.width} × ${resized.height} px.`);
   }
@@ -3290,7 +3332,16 @@ export default function App() {
             <div className="file-control">
               <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
               <button className="subtle" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
-              <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden onChange={e => openImage(e.target.files?.[0])} />
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/bmp"
+                hidden
+                onChange={e => {
+                  openImage(e.target.files?.[0]);
+                  e.target.value = "";
+                }}
+              />
               <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
               <span
                 className={`save-status-badge ${
@@ -3771,7 +3822,16 @@ export default function App() {
                       <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>Select all</button>
                       <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || busy}>Save PNG</button>
                       <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load PNG</button>
-                      <input ref={maskFileRef} type="file" accept="image/png,image/webp" hidden onChange={e => loadMaskPng(e.target.files?.[0])} />
+                      <input
+                        ref={maskFileRef}
+                        type="file"
+                        accept="image/png,image/webp"
+                        hidden
+                        onChange={e => {
+                          loadMaskPng(e.target.files?.[0]);
+                          e.target.value = "";
+                        }}
+                      />
                     </div>
                   )}
                 </div>
@@ -3848,17 +3908,45 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Resize</div>
                   <div className="row-inputs">
-                    <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
-                      const w = Number(e.target.value) || 1;
-                      setResizeW(w);
-                      if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
-                    }} />
+                    <input
+                      type="number"
+                      aria-label="Resize width"
+                      min={1}
+                      max={8192}
+                      value={resizeWDraft}
+                      disabled={!fileName}
+                      onChange={e => {
+                        lastEditedResizeAxisRef.current = "width";
+                        setResizeWDraft(e.target.value);
+                      }}
+                      onBlur={() => commitResizeDimension("width")}
+                      onKeyDown={e => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          commitResizeDimension("width");
+                        }
+                      }}
+                    />
                     <span>×</span>
-                    <input type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
-                      const h = Number(e.target.value) || 1;
-                      setResizeH(h);
-                      if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
-                    }} />
+                    <input
+                      type="number"
+                      aria-label="Resize height"
+                      min={1}
+                      max={8192}
+                      value={resizeHDraft}
+                      disabled={!fileName}
+                      onChange={e => {
+                        lastEditedResizeAxisRef.current = "height";
+                        setResizeHDraft(e.target.value);
+                      }}
+                      onBlur={() => commitResizeDimension("height")}
+                      onKeyDown={e => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          commitResizeDimension("height");
+                        }
+                      }}
+                    />
                   </div>
                   <div className="row-inputs">
                     <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>

@@ -10,6 +10,12 @@ import {
   type BatchRotateDeg
 } from "../utils/batchRunner";
 import { formatBytes, type ExportFormat } from "../utils/exportImage";
+import {
+  isTargetSizeSupported,
+  isTransparencySupported,
+  normalizeExportOptionsForFormat,
+  parseDimensionDraft
+} from "../utils/exportValidation";
 import { DEFAULT_ADJUSTMENTS, type AdjustmentValues, type ResizeMode } from "../utils/imageOps";
 
 interface BatchWorkspaceProps {
@@ -72,6 +78,35 @@ export function BatchWorkspace({
   const [showTransformControls, setShowTransformControls] = useState(false);
   const [showExportControls, setShowExportControls] = useState(false);
   const [confirmingClear, setConfirmingClear] = useState(false);
+  const [widthDraft, setWidthDraft] = useState(String(recipe.transform.width));
+  const [heightDraft, setHeightDraft] = useState(String(recipe.transform.height));
+
+  useEffect(() => {
+    setWidthDraft(String(recipe.transform.width));
+  }, [recipe.transform.width]);
+
+  useEffect(() => {
+    setHeightDraft(String(recipe.transform.height));
+  }, [recipe.transform.height]);
+
+  function commitWidthDraft() {
+    const nextW = parseDimensionDraft(widthDraft, recipe.transform.width);
+    setWidthDraft(String(nextW));
+    if (nextW !== recipe.transform.width) {
+      updateRecipe("transform", { width: nextW });
+    }
+  }
+
+  function commitHeightDraft() {
+    const nextH = parseDimensionDraft(heightDraft, recipe.transform.height);
+    setHeightDraft(String(nextH));
+    if (nextH !== recipe.transform.height) {
+      updateRecipe("transform", { height: nextH });
+    }
+  }
+
+  const targetSizeSupported = isTargetSizeSupported(recipe.export.format);
+  const transparencySupported = isTransparencySupported(recipe.export.format);
 
   useEffect(() => {
     if (!confirmingClear) return;
@@ -543,9 +578,16 @@ export function BatchWorkspace({
                         aria-label="Resize width"
                         min={1}
                         max={8192}
-                        value={recipe.transform.width}
+                        value={widthDraft}
                         disabled={running}
-                        onChange={e => updateTransform({ width: Math.max(1, Number(e.target.value) || 1) })}
+                        onChange={e => setWidthDraft(e.target.value)}
+                        onBlur={commitWidthDraft}
+                        onKeyDown={e => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitWidthDraft();
+                          }
+                        }}
                       />
                       <span>×</span>
                       <input
@@ -553,9 +595,16 @@ export function BatchWorkspace({
                         aria-label="Resize height"
                         min={1}
                         max={8192}
-                        value={recipe.transform.height}
+                        value={heightDraft}
                         disabled={running}
-                        onChange={e => updateTransform({ height: Math.max(1, Number(e.target.value) || 1) })}
+                        onChange={e => setHeightDraft(e.target.value)}
+                        onBlur={commitHeightDraft}
+                        onKeyDown={e => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitHeightDraft();
+                          }
+                        }}
                       />
                     </div>
                     <select
@@ -636,7 +685,7 @@ export function BatchWorkspace({
                 <span>Suffix</span>
                 <b className="accent">{recipe.export.suffix || "(none)"}</b>
               </div>
-              {recipe.export.targetKb && (
+              {targetSizeSupported && recipe.export.targetKb && (
                 <div className="batch-kv">
                   <span>Target size</span>
                   <b>Under {recipe.export.targetKb} KB</b>
@@ -652,7 +701,18 @@ export function BatchWorkspace({
                     aria-label="Export format"
                     value={recipe.export.format}
                     disabled={running}
-                    onChange={e => updateRecipe("export", { format: e.target.value as ExportFormat })}
+                    onChange={e => {
+                      const nextFormat = e.target.value as ExportFormat;
+                      const normalized = normalizeExportOptionsForFormat(nextFormat, {
+                        targetKb: recipe.export.targetKb,
+                        bgMode: recipe.export.bgMode
+                      });
+                      updateRecipe("export", {
+                        format: nextFormat,
+                        targetKb: normalized.targetKb,
+                        bgMode: normalized.bgMode
+                      });
+                    }}
                   >
                     <option value="image/webp">WebP (Modern · Alpha)</option>
                     <option value="image/jpeg">JPEG (Smallest photos)</option>
@@ -676,12 +736,12 @@ export function BatchWorkspace({
                   </label>
                 )}
 
-                <label className="field">
+                <label className={`field${!targetSizeSupported ? " field-disabled" : ""}`}>
                   Target file size
                   <select
                     aria-label="Target file size"
-                    value={recipe.export.targetKb}
-                    disabled={running}
+                    value={targetSizeSupported ? recipe.export.targetKb : ""}
+                    disabled={running || !targetSizeSupported}
                     onChange={e => updateRecipe("export", { targetKb: e.target.value })}
                   >
                     <option value="">No limit</option>
@@ -689,6 +749,11 @@ export function BatchWorkspace({
                     <option value="1024">Under 1 MB</option>
                     <option value="2048">Under 2 MB</option>
                   </select>
+                  {!targetSizeSupported && (
+                    <span className="field-hint">
+                      Lossless PNG does not support size limits. Switch to JPEG or WebP.
+                    </span>
+                  )}
                 </label>
 
                 <label className="field">
@@ -699,10 +764,17 @@ export function BatchWorkspace({
                     disabled={running}
                     onChange={e => updateRecipe("export", { bgMode: e.target.value as BatchBgMode })}
                   >
-                    <option value="transparent">Preserve transparency</option>
+                    <option value="transparent" disabled={!transparencySupported}>
+                      Preserve transparency
+                    </option>
                     <option value="white">White</option>
                     <option value="black">Black</option>
                   </select>
+                  {!transparencySupported && (
+                    <span className="field-hint">
+                      JPEG does not support transparency. Transparent areas use a solid fill.
+                    </span>
+                  )}
                 </label>
 
                 <label className="field">
