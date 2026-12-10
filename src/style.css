@@ -122,6 +122,18 @@ a:focus-visible,
 .check-pill input:disabled { cursor: not-allowed; }
 .crop-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .crop-dims { font: 11px 'DM Mono'; color: var(--accent-primary); }
+.tool-pills.crop-ratio-grid { grid-template-columns: repeat(4, 1fr); gap: 5px; }
+.tool-pills.crop-ratio-grid .tool-btn { padding: 6px 4px; font-size: 10px; text-align: center; }
+.crop-options-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.crop-dims-row { display: flex; align-items: center; gap: 6px; }
+.crop-dim-field { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; background: var(--surface-input); border: 1px solid var(--border-control); border-radius: 6px; padding: 5px 8px; }
+.crop-dim-field:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; box-shadow: 0 0 0 2px var(--focus-offset-bg); }
+.crop-dim-field span { font: 10px 'DM Mono'; color: var(--text-muted); flex-shrink: 0; }
+.crop-dim-field input { width: 100%; min-width: 0; background: transparent; border: 0; color: var(--text-bright); font: 11px 'DM Mono'; padding: 0; outline: none; }
+.crop-dim-field input:focus-visible { outline: none; box-shadow: none; }
+.crop-dim-sep { font: 11px 'DM Mono'; color: var(--text-muted); flex-shrink: 0; }
+.crop-actions-row { display: flex; align-items: center; gap: 8px; }
+.crop-apply-btn { flex: 1; }
 .mask-hint-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .row-inputs { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

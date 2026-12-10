@@ -32,6 +32,24 @@ import {
   writeCanvasToClipboard
 } from "./utils/clipboard";
 import { compositeMaskedRegion } from "./utils/compositing";
+import {
+  CROP_PRESETS,
+  MIN_CROP_SIZE,
+  createCropRectFromDrag,
+  createInitialCropRect,
+  cursorForCropTarget,
+  findMatchingPreset,
+  getCropHandlePositions,
+  hitTestCrop,
+  moveCropRect,
+  nudgeCropRect,
+  resizeCropRect,
+  resolvePresetRatio,
+  swapCropOrientation,
+  updateCropDimension,
+  type CropAspectPreset,
+  type CropHandle
+} from "./utils/cropGeometry";
 import { applyAlphaMatteToRgba, refineAlphaMatte } from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
 import {
@@ -409,10 +427,24 @@ export default function App() {
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
   const [spaceDown, setSpaceDown] = useState(false);
   const [cropRect, setCropRect] = useState<Rect | null>(null);
+  const [cropPreset, setCropPreset] = useState<CropAspectPreset | null>("free");
+  const [cropRatioOverride, setCropRatioOverride] = useState<number | null>(null);
+  const [showCropGrid, setShowCropGrid] = useState(true);
+  const [cropCursor, setCropCursor] = useState<string>("crosshair");
+  const [cropWInput, setCropWInput] = useState("");
+  const [cropHInput, setCropHInput] = useState("");
   const showMaskRef = useRef(showMask);
   showMaskRef.current = showMask;
+  const showCropGridRef = useRef(showCropGrid);
+  showCropGridRef.current = showCropGrid;
   const cropRectRef = useRef<Rect | null>(null);
   cropRectRef.current = cropRect;
+  const cropDragRef = useRef<
+    | { mode: "move"; startPoint: Point; startRect: Rect }
+    | { mode: "resize"; handle: CropHandle; startRect: Rect }
+    | { mode: "create"; startPoint: Point; previousRect: Rect | null }
+    | null
+  >(null);
 
   const drawingRef = useRef(false);
   const panningRef = useRef(false);
@@ -423,6 +455,9 @@ export default function App() {
   const slidingRef = useRef(false);
   const openImageRef = useRef<(file?: File) => void>(() => {});
   const copyActiveImageRef = useRef<(sourceLabel?: string) => Promise<void>>(async () => {});
+  const applyCropRef = useRef<() => void>(() => {});
+  const cancelCropRef = useRef<() => void>(() => {});
+  const nudgeCropRef = useRef<(dx: number, dy: number) => void>(() => {});
 
   const syncHistoryFlags = useCallback(() => {
     setCanUndo(commandIdxRef.current > 0);
@@ -773,6 +808,12 @@ export default function App() {
       setShowResult(false);
       setCropRect(null);
       setCropMode(false);
+      cropDragRef.current = null;
+      setCropPreset("free");
+      setCropRatioOverride(null);
+      setCropCursor("crosshair");
+      setCropWInput("");
+      setCropHInput("");
       setZoom(1);
       setPan({ x: 0, y: 0 });
       setHasCrop(Boolean(crop));
@@ -1010,12 +1051,12 @@ export default function App() {
   useEffect(() => {
     if (!fileName) return;
     const activeCrop = cropRectRef.current;
-    if (activeCrop) {
-      paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, activeCrop));
+    if (cropMode && activeCrop) {
+      renderCropOverlay(activeCrop);
     } else {
       paintOverlay(null);
     }
-  }, [showMask, fileName, paintOverlay]);
+  }, [showMask, fileName, paintOverlay, cropMode, showCropGrid, zoom]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1075,7 +1116,41 @@ export default function App() {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       const activeEl = document.activeElement;
+      const inActiveCrop = workspace === "edit" && cropMode && !showResult && !busy && !showExport && !textActive;
+      if (inActiveCrop && e.key === "Escape") {
+        e.preventDefault();
+        cancelCropRef.current();
+        return;
+      }
       if (isEditableTarget(activeEl)) return;
+      if (inActiveCrop) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          applyCropRef.current();
+          return;
+        }
+        const step = e.shiftKey ? 10 : 1;
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          nudgeCropRef.current(-step, 0);
+          return;
+        }
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          nudgeCropRef.current(step, 0);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          nudgeCropRef.current(0, -step);
+          return;
+        }
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          nudgeCropRef.current(0, step);
+          return;
+        }
+      }
       if (e.code === "Space" && Boolean(fileName) && !showExport && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
         if (!e.repeat) {
@@ -1109,7 +1184,7 @@ export default function App() {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", resetSpacePan);
     };
-  }, [undo, redo, busy, fileName, textActive, showExport]);
+  }, [undo, redo, busy, fileName, textActive, showExport, workspace, cropMode, showResult]);
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
@@ -1378,15 +1453,191 @@ export default function App() {
     };
   }
 
-  function drawCropPreview(ctx: CanvasRenderingContext2D, cw: number, ch: number, r: Rect) {
+  function getOverlayRenderedScale(): number {
+    const overlay = overlayCanvas.current;
+    if (!overlay || overlay.width <= 0 || overlay.height <= 0) return 1;
+    const rect = overlay.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return 1;
+    return Math.max(0.01, Math.min(rect.width / overlay.width, rect.height / overlay.height));
+  }
+
+  function getActiveCropRatio(imageW: number, imageH: number): number | null {
+    if (cropRatioOverride !== null) return cropRatioOverride;
+    if (!cropPreset) return null;
+    return resolvePresetRatio(cropPreset, imageW, imageH);
+  }
+
+  function drawCropPreview(
+    ctx: CanvasRenderingContext2D,
+    cw: number,
+    ch: number,
+    r: Rect,
+    renderedScale: number = getOverlayRenderedScale(),
+    showGrid: boolean = showCropGridRef.current
+  ) {
+    const invScale = 1 / Math.max(0.01, renderedScale);
     ctx.save();
     ctx.fillStyle = "rgba(8, 12, 18, 0.62)";
     ctx.fillRect(0, 0, cw, ch);
     ctx.clearRect(r.x, r.y, r.w, r.h);
+
+    if (showGrid && r.w >= MIN_CROP_SIZE && r.h >= MIN_CROP_SIZE) {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+      ctx.lineWidth = Math.max(0.75, invScale);
+      ctx.beginPath();
+      const x1 = r.x + r.w / 3;
+      const x2 = r.x + (r.w * 2) / 3;
+      const y1 = r.y + r.h / 3;
+      const y2 = r.y + (r.h * 2) / 3;
+      ctx.moveTo(x1, r.y);
+      ctx.lineTo(x1, r.y + r.h);
+      ctx.moveTo(x2, r.y);
+      ctx.lineTo(x2, r.y + r.h);
+      ctx.moveTo(r.x, y1);
+      ctx.lineTo(r.x + r.w, y1);
+      ctx.moveTo(r.x, y2);
+      ctx.lineTo(r.x + r.w, y2);
+      ctx.stroke();
+    }
+
+    const borderW = Math.max(1.5, 2 * invScale);
     ctx.strokeStyle = "#70dfb9";
-    ctx.lineWidth = Math.max(2, cw / 450);
-    ctx.strokeRect(r.x, r.y, r.w, r.h);
+    ctx.lineWidth = borderW;
+    const inset = borderW / 2;
+    const bx = Math.max(inset, Math.min(cw - inset, r.x));
+    const by = Math.max(inset, Math.min(ch - inset, r.y));
+    const bx2 = Math.max(bx, Math.min(cw - inset, r.x + r.w));
+    const by2 = Math.max(by, Math.min(ch - inset, r.y + r.h));
+    ctx.strokeRect(bx, by, bx2 - bx, by2 - by);
+
+    const handleSize = Math.max(4, 10 * invScale);
+    const halfHandle = handleSize / 2;
+    const handleBorder = Math.max(1, 1.5 * invScale);
+    const handles = getCropHandlePositions(r);
+    ctx.fillStyle = "#70dfb9";
+    ctx.strokeStyle = "#0b0f15";
+    ctx.lineWidth = handleBorder;
+    for (const key of Object.keys(handles) as CropHandle[]) {
+      const pt = handles[key];
+      const hx = Math.max(handleBorder / 2, Math.min(cw - handleSize - handleBorder / 2, pt.x - halfHandle));
+      const hy = Math.max(handleBorder / 2, Math.min(ch - handleSize - handleBorder / 2, pt.y - halfHandle));
+      ctx.fillRect(hx, hy, handleSize, handleSize);
+      ctx.strokeRect(hx, hy, handleSize, handleSize);
+    }
     ctx.restore();
+  }
+
+  function renderCropOverlay(r: Rect | null) {
+    const overlay = overlayCanvas.current;
+    if (!overlay) return;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    if (r) {
+      drawCropPreview(ctx, overlay.width, overlay.height, r);
+    }
+  }
+
+  function updateActiveCropRect(next: Rect | null, syncInputs = true) {
+    cropRectRef.current = next;
+    setCropRect(next);
+    if (syncInputs) {
+      setCropWInput(next ? String(next.w) : "");
+      setCropHInput(next ? String(next.h) : "");
+    }
+    renderCropOverlay(next);
+  }
+
+  function startCropMode() {
+    const base = imageCanvas.current;
+    if (!base) return;
+    cropDragRef.current = null;
+    setCropMode(true);
+    setCropPreset("free");
+    setCropRatioOverride(null);
+    setCropCursor("crosshair");
+    const initial = createInitialCropRect(base.width, base.height, null);
+    updateActiveCropRect(initial);
+    setMessage("Crop active: drag handles to resize, drag inside to move, or choose an aspect preset.");
+  }
+
+  function selectCropPreset(preset: CropAspectPreset) {
+    const base = imageCanvas.current;
+    if (!base) return;
+    setCropPreset(preset);
+    setCropRatioOverride(null);
+    if (!cropMode) setCropMode(true);
+    if (preset === "free") {
+      const next = cropRectRef.current ?? createInitialCropRect(base.width, base.height, null);
+      updateActiveCropRect(next);
+      setMessage(`Free crop: ${next.w} × ${next.h} px.`);
+      return;
+    }
+    const ratio = resolvePresetRatio(preset, base.width, base.height);
+    const next = createInitialCropRect(base.width, base.height, ratio);
+    updateActiveCropRect(next);
+    setMessage(`Crop preset ${preset}: ${next.w} × ${next.h} px.`);
+  }
+
+  function handleSwapCropOrientation() {
+    const base = imageCanvas.current;
+    const current = cropRectRef.current;
+    if (!base || !current) return;
+    const activeRatio = getActiveCropRatio(base.width, base.height);
+    const { rect: next, ratio: nextRatio } = swapCropOrientation(current, base.width, base.height, activeRatio);
+    if (nextRatio !== null) {
+      const matched = findMatchingPreset(nextRatio, base.width, base.height);
+      if (matched) {
+        setCropPreset(matched);
+        setCropRatioOverride(null);
+      } else {
+        setCropPreset(null);
+        setCropRatioOverride(nextRatio);
+      }
+    }
+    updateActiveCropRect(next);
+    setMessage(`Swapped crop orientation: ${next.w} × ${next.h} px.`);
+  }
+
+  function handleCropDimChange(axis: "w" | "h", raw: string) {
+    if (axis === "w") setCropWInput(raw);
+    else setCropHInput(raw);
+    const base = imageCanvas.current;
+    const current = cropRectRef.current;
+    if (!base || !current) return;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < MIN_CROP_SIZE) return;
+    const activeRatio = getActiveCropRatio(base.width, base.height);
+    const next = updateCropDimension(current, axis, parsed, base.width, base.height, activeRatio);
+    cropRectRef.current = next;
+    setCropRect(next);
+    if (axis === "w") setCropHInput(String(next.h));
+    else setCropWInput(String(next.w));
+    renderCropOverlay(next);
+  }
+
+  function commitCropDimInput(axis: "w" | "h") {
+    const base = imageCanvas.current;
+    const current = cropRectRef.current;
+    if (!base || !current) return;
+    const raw = axis === "w" ? cropWInput : cropHInput;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) {
+      setCropWInput(String(current.w));
+      setCropHInput(String(current.h));
+      return;
+    }
+    const activeRatio = getActiveCropRatio(base.width, base.height);
+    const next = updateCropDimension(current, axis, parsed, base.width, base.height, activeRatio);
+    updateActiveCropRect(next);
+  }
+
+  function nudgeCrop(dx: number, dy: number) {
+    const base = imageCanvas.current;
+    const current = cropRectRef.current;
+    if (!base || !current) return;
+    const next = nudgeCropRect(current, dx, dy, base.width, base.height);
+    updateActiveCropRect(next);
   }
 
   const canPaintCutout = workspace === "cutout" && cutoutActive && !showResult;
@@ -1669,7 +1920,19 @@ export default function App() {
     }
 
     if (canCrop) {
-      shapeStartRef.current = p;
+      const renderedScale = getOverlayRenderedScale();
+      const current = cropRectRef.current;
+      const target = hitTestCrop(p, current, renderedScale);
+      if (current && target === "move") {
+        cropDragRef.current = { mode: "move", startPoint: p, startRect: current };
+        setCropCursor("grabbing");
+      } else if (current && target !== "outside" && target !== "move") {
+        cropDragRef.current = { mode: "resize", handle: target, startRect: current };
+        setCropCursor(cursorForCropTarget(target, true));
+      } else {
+        cropDragRef.current = { mode: "create", startPoint: p, previousRect: current };
+        setCropCursor("crosshair");
+      }
       return;
     }
 
@@ -1694,7 +1957,15 @@ export default function App() {
       setPan({ x: e.clientX - panStartRef.current.x, y: e.clientY - panStartRef.current.y });
       return;
     }
-    if (!drawingRef.current || !maskCanvas.current) return;
+    if (!drawingRef.current || !maskCanvas.current) {
+      if (canCrop && !spaceDown && maskCanvas.current) {
+        const p = pointerPosition(e);
+        const target = hitTestCrop(p, cropRectRef.current, getOverlayRenderedScale());
+        const nextCursor = cursorForCropTarget(target, false);
+        setCropCursor(prev => (prev === nextCursor ? prev : nextCursor));
+      }
+      return;
+    }
     const p = pointerPosition(e);
 
     if (canPaintCutout) {
@@ -1708,10 +1979,20 @@ export default function App() {
     }
 
     if (canCrop) {
-      if (shapeStartRef.current) {
-        const r = normalizeRect(shapeStartRef.current, p);
-        setCropRect(r);
-        paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
+      const drag = cropDragRef.current;
+      const cw = maskCanvas.current.width;
+      const ch = maskCanvas.current.height;
+      if (drag) {
+        const activeRatio = getActiveCropRatio(cw, ch);
+        let next: Rect;
+        if (drag.mode === "move") {
+          next = moveCropRect(drag.startRect, p.x - drag.startPoint.x, p.y - drag.startPoint.y, cw, ch);
+        } else if (drag.mode === "resize") {
+          next = resizeCropRect(drag.startRect, drag.handle, p, cw, ch, activeRatio);
+        } else {
+          next = createCropRectFromDrag(drag.startPoint, p, cw, ch, activeRatio);
+        }
+        updateActiveCropRect(next);
       }
       return;
     }
@@ -1789,18 +2070,30 @@ export default function App() {
     const mctx = maskCanvas.current.getContext("2d")!;
 
     if (canCrop) {
-      if (shapeStartRef.current) {
-        const r = normalizeRect(shapeStartRef.current, p);
-        shapeStartRef.current = null;
-        if (r.w >= 16 && r.h >= 16) {
-          setCropRect(r);
-          paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
-          setMessage(`Crop region: ${r.w} × ${r.h} px. Click Apply crop or Cancel.`);
+      const drag = cropDragRef.current;
+      cropDragRef.current = null;
+      const cw = maskCanvas.current.width;
+      const ch = maskCanvas.current.height;
+      if (drag) {
+        const activeRatio = getActiveCropRatio(cw, ch);
+        if (drag.mode === "create") {
+          const r = createCropRectFromDrag(drag.startPoint, p, cw, ch, activeRatio);
+          if (r.w >= MIN_CROP_SIZE && r.h >= MIN_CROP_SIZE) {
+            updateActiveCropRect(r);
+            setMessage(`Crop region: ${r.w} × ${r.h} px. Press Enter or click Apply crop.`);
+          } else {
+            const fallback = drag.previousRect ?? createInitialCropRect(cw, ch, activeRatio);
+            updateActiveCropRect(fallback);
+          }
         } else {
-          setCropRect(null);
-          paintOverlay(null);
+          const finalRect = cropRectRef.current;
+          if (finalRect) {
+            setMessage(`Crop region: ${finalRect.w} × ${finalRect.h} px. Press Enter or click Apply crop.`);
+          }
         }
       }
+      const nextTarget = hitTestCrop(p, cropRectRef.current, getOverlayRenderedScale());
+      setCropCursor(cursorForCropTarget(nextTarget, false));
       return;
     }
 
@@ -1874,10 +2167,20 @@ export default function App() {
   }
 
   function cancelCrop() {
+    cropDragRef.current = null;
+    cropRectRef.current = null;
     setCropRect(null);
     setCropMode(false);
+    setCropRatioOverride(null);
+    setCropCursor("crosshair");
+    setCropWInput("");
+    setCropHInput("");
     paintOverlay(null);
   }
+
+  applyCropRef.current = applyCrop;
+  cancelCropRef.current = cancelCrop;
+  nudgeCropRef.current = nudgeCrop;
 
   function goToPaintMask() {
     setCropMode(false);
@@ -2854,8 +3157,14 @@ export default function App() {
                 workspaceRef.current = tab;
                 setWorkspace(tab);
                 if (tab !== "edit") {
+                  cropDragRef.current = null;
+                  cropRectRef.current = null;
                   setCropMode(false);
                   setCropRect(null);
+                  setCropRatioOverride(null);
+                  setCropCursor("crosshair");
+                  setCropWInput("");
+                  setCropHInput("");
                   paintOverlay(null);
                 }
                 if (docRef.current) scheduleAutosave(400);
@@ -2903,6 +3212,8 @@ export default function App() {
           <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
           <span><b>Scroll</b> Zoom toward cursor</span>
           <span><b>Space + Drag</b> Pan canvas</span>
+          <span><b>Enter / Esc</b> Apply / Cancel crop</span>
+          <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
           <span><b>?</b> Toggle shortcuts</span>
         </div>
       )}
@@ -3059,13 +3370,17 @@ export default function App() {
                     className={`overlay-canvas ${spaceDown || (!canPaint && !canCrop) ? "panning" : ""}`}
                     style={{
                       display: fileName && !showResult ? "block" : "none",
-                      opacity: workspace === "cutout" ? 0 : showMask || Boolean(cropRect) ? 1 : 0
+                      opacity: workspace === "cutout" ? 0 : showMask || Boolean(cropRect) ? 1 : 0,
+                      cursor: spaceDown || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
                     }}
                     onPointerDown={startPointer}
                     onPointerMove={movePointer}
                     onPointerUp={endPointer}
                     onPointerCancel={endPointer}
                     onLostPointerCapture={endPointer}
+                    onPointerLeave={() => {
+                      if (canCrop && !drawingRef.current) setCropCursor("crosshair");
+                    }}
                   />
                   {textActive && fileName && !showResult && (
                     <div
@@ -3319,10 +3634,7 @@ export default function App() {
                         if (cropMode) {
                           cancelCrop();
                         } else {
-                          setCropMode(true);
-                          setCropRect(null);
-                          paintOverlay(null);
-                          setMessage("Drag on the canvas to select a crop region.");
+                          startCropMode();
                         }
                       }}
                       disabled={!fileName || busy || showResult}
@@ -3330,25 +3642,101 @@ export default function App() {
                       Crop image
                     </button>
                     <span className={cropRect ? "crop-dims" : "hint-text"}>
-                      {cropRect ? `${cropRect.w} × ${cropRect.h} px` : "Drag on canvas to crop"}
+                      {cropRect ? `${cropRect.w} × ${cropRect.h} px` : "Click Crop image"}
                     </span>
                   </div>
                   {(cropRect || cropMode) && (
-                    <div className="row-inputs">
-                      {cropRect && (
+                    <>
+                      <div className="tool-pills crop-ratio-grid" role="group" aria-label="Crop aspect ratio presets">
+                        {CROP_PRESETS.map(preset => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`tool-btn ${cropPreset === preset.id && cropRatioOverride === null ? "active" : ""}`}
+                            onClick={() => selectCropPreset(preset.id)}
+                            disabled={!fileName || busy || showResult}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="crop-options-row">
                         <button
                           type="button"
-                          className="primary small-btn"
-                          onClick={applyCrop}
-                          disabled={busy || cropRect.w < 16 || cropRect.h < 16}
+                          className="subtle small-btn"
+                          onClick={handleSwapCropOrientation}
+                          disabled={!cropRect || busy || showResult}
+                          title="Swap crop width and height"
                         >
-                          Apply crop
+                          ⇄ Swap
                         </button>
-                      )}
-                      <button type="button" className="subtle small-btn" onClick={cancelCrop} disabled={busy}>
-                        Cancel
-                      </button>
-                    </div>
+                        <label className="check-pill">
+                          <input
+                            type="checkbox"
+                            checked={showCropGrid}
+                            onChange={e => setShowCropGrid(e.target.checked)}
+                            disabled={busy}
+                          />
+                          Rule of thirds
+                        </label>
+                      </div>
+                      <div className="crop-dims-row">
+                        <label className="crop-dim-field">
+                          <span>W</span>
+                          <input
+                            type="number"
+                            aria-label="Crop width"
+                            min={MIN_CROP_SIZE}
+                            max={imageCanvas.current?.width || 8192}
+                            value={cropWInput}
+                            disabled={!cropRect || busy}
+                            onChange={e => handleCropDimChange("w", e.target.value)}
+                            onBlur={() => commitCropDimInput("w")}
+                            onKeyDown={e => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                commitCropDimInput("w");
+                              }
+                            }}
+                          />
+                        </label>
+                        <span className="crop-dim-sep" aria-hidden="true">×</span>
+                        <label className="crop-dim-field">
+                          <span>H</span>
+                          <input
+                            type="number"
+                            aria-label="Crop height"
+                            min={MIN_CROP_SIZE}
+                            max={imageCanvas.current?.height || 8192}
+                            value={cropHInput}
+                            disabled={!cropRect || busy}
+                            onChange={e => handleCropDimChange("h", e.target.value)}
+                            onBlur={() => commitCropDimInput("h")}
+                            onKeyDown={e => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                commitCropDimInput("h");
+                              }
+                            }}
+                          />
+                        </label>
+                      </div>
+                      <div className="crop-actions-row">
+                        {cropRect && (
+                          <button
+                            type="button"
+                            className="primary small-btn crop-apply-btn"
+                            onClick={applyCrop}
+                            disabled={busy || cropRect.w < MIN_CROP_SIZE || cropRect.h < MIN_CROP_SIZE}
+                          >
+                            Apply crop
+                          </button>
+                        )}
+                        <button type="button" className="subtle small-btn" onClick={cancelCrop} disabled={busy}>
+                          Cancel
+                        </button>
+                      </div>
+                    </>
                   )}
                   {hasCrop && !showResult && (
                     <button type="button" className="subtle small-btn" onClick={resetCrop} disabled={busy}>
