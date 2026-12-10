@@ -167,3 +167,118 @@ export async function createZipBlob(entries: ZipEntryInput[], timestamp = new Da
 
   return new Blob([...localParts, ...centralParts, eocd], { type: "application/zip" });
 }
+
+const EOCD_SIGNATURE = 0x06054b50;
+const CENTRAL_DIR_SIGNATURE = 0x02014b50;
+const LOCAL_HEADER_SIGNATURE = 0x04034b50;
+
+/**
+ * Reads an uncompressed (STORE, method 0) ZIP archive from a Blob and verifies CRC-32 checksums.
+ * Returns a Map from entry filename to its raw Uint8Array payload.
+ */
+export async function readZipBlob(blob: Blob): Promise<Map<string, Uint8Array>> {
+  const buf = await blob.arrayBuffer();
+  const len = buf.byteLength;
+  if (len < 22) {
+    throw new Error("Invalid archive: file is too small to be a valid ZIP archive.");
+  }
+
+  const view = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+
+  // Locate End of Central Directory (EOCD) scanning backwards (max comment length 65535)
+  const minEocdOffset = Math.max(0, len - 22 - 65535);
+  let eocdOffset = -1;
+  for (let pos = len - 22; pos >= minEocdOffset; pos--) {
+    if (view.getUint32(pos, true) === EOCD_SIGNATURE) {
+      const commentLen = view.getUint16(pos + 20, true);
+      if (pos + 22 + commentLen === len) {
+        eocdOffset = pos;
+        break;
+      }
+    }
+  }
+
+  if (eocdOffset === -1) {
+    throw new Error("Invalid archive: missing ZIP end-of-central-directory record.");
+  }
+
+  const diskNum = view.getUint16(eocdOffset + 4, true);
+  const cdStartDisk = view.getUint16(eocdOffset + 6, true);
+  if (diskNum !== 0 || cdStartDisk !== 0) {
+    throw new Error("Unsupported archive: multi-disk ZIP archives are not supported.");
+  }
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const cdSize = view.getUint32(eocdOffset + 12, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+
+  if (cdOffset + cdSize > eocdOffset) {
+    throw new Error("Corrupted archive: central directory extends past end of file.");
+  }
+
+  const entries = new Map<string, Uint8Array>();
+  let ptr = cdOffset;
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (ptr + 46 > cdOffset + cdSize) {
+      throw new Error("Corrupted archive: truncated central directory header.");
+    }
+    if (view.getUint32(ptr, true) !== CENTRAL_DIR_SIGNATURE) {
+      throw new Error("Corrupted archive: invalid central directory signature.");
+    }
+
+    const compressionMethod = view.getUint16(ptr + 10, true);
+    if (compressionMethod !== 0) {
+      throw new Error(
+        `Unsupported archive compression method (${compressionMethod}); only uncompressed STORE archives are supported.`
+      );
+    }
+
+    const expectedCrc = view.getUint32(ptr + 16, true);
+    const compressedSize = view.getUint32(ptr + 20, true);
+    const uncompressedSize = view.getUint32(ptr + 24, true);
+    if (compressedSize !== uncompressedSize) {
+      throw new Error("Corrupted archive: STORE entry size mismatch.");
+    }
+
+    const nameLen = view.getUint16(ptr + 28, true);
+    const extraLen = view.getUint16(ptr + 30, true);
+    const commentLen = view.getUint16(ptr + 32, true);
+    const localHeaderOffset = view.getUint32(ptr + 42, true);
+
+    if (ptr + 46 + nameLen + extraLen + commentLen > cdOffset + cdSize) {
+      throw new Error("Corrupted archive: central directory entry exceeds directory bounds.");
+    }
+
+    const name = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+
+    if (localHeaderOffset + 30 > cdOffset) {
+      throw new Error(`Corrupted archive: local header for "${name}" is out of bounds.`);
+    }
+    if (view.getUint32(localHeaderOffset, true) !== LOCAL_HEADER_SIGNATURE) {
+      throw new Error(`Corrupted archive: invalid local header signature for "${name}".`);
+    }
+
+    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const payloadStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const payloadEnd = payloadStart + uncompressedSize;
+
+    if (payloadEnd > cdOffset) {
+      throw new Error(`Corrupted archive: payload for "${name}" extends past central directory.`);
+    }
+
+    const payload = bytes.slice(payloadStart, payloadEnd);
+    const actualCrc = crc32(payload);
+    if (actualCrc !== expectedCrc) {
+      throw new Error(`Corrupted archive: CRC-32 checksum mismatch for "${name}".`);
+    }
+
+    entries.set(name, payload);
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+
+  return entries;
+}

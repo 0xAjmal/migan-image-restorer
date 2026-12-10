@@ -32,6 +32,7 @@ interface ExportModalProps {
   sourceCanvas: HTMLCanvasElement;
   defaultName: string;
   onClose: () => void;
+  onSaveProjectArchive?: () => Promise<void>;
 }
 
 interface CachedExport {
@@ -46,7 +47,12 @@ function formatLabel(format: ExportFormat): string {
   return "PNG";
 }
 
-export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalProps) {
+export function ExportModal({
+  sourceCanvas,
+  defaultName,
+  onClose,
+  onSaveProjectArchive
+}: ExportModalProps) {
   const [format, setFormat] = useState<ExportFormat>("image/png");
   const [width, setWidth] = useState(sourceCanvas.width);
   const [height, setHeight] = useState(sourceCanvas.height);
@@ -60,6 +66,7 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   const [estimate, setEstimate] = useState<string>("Calculating…");
   const [exporting, setExporting] = useState(false);
   const [copying, setCopying] = useState(false);
+  const [savingArchive, setSavingArchive] = useState(false);
   const [note, setNote] = useState("");
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewResult, setPreviewResult] = useState<PrepareExportResult | null>(null);
@@ -260,6 +267,26 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
     }
   }
 
+  async function handleSaveArchive() {
+    if (!onSaveProjectArchive) return;
+    setSavingArchive(true);
+    setNote("");
+    try {
+      await onSaveProjectArchive();
+      if (isMountedRef.current) {
+        setNote("Saved portable .kroma project archive.");
+      }
+    } catch {
+      if (isMountedRef.current) {
+        setNote("Could not save .kroma project archive.");
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setSavingArchive(false);
+      }
+    }
+  }
+
   const outWidth = previewResult?.width ?? width;
   const outHeight = previewResult?.height ?? height;
   const captionQuality =
@@ -377,10 +404,19 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
             <small>Canvas export strips EXIF/ICC metadata.{note ? ` ${note}` : ""}</small>
           </div>
           <div className="row-inputs">
-            <button className="subtle" onClick={handleCopyPng} disabled={exporting || copying}>
+            {onSaveProjectArchive && (
+              <button
+                className="subtle"
+                onClick={handleSaveArchive}
+                disabled={exporting || copying || savingArchive}
+              >
+                {savingArchive ? "Saving…" : "Save project (.kroma)"}
+              </button>
+            )}
+            <button className="subtle" onClick={handleCopyPng} disabled={exporting || copying || savingArchive}>
               {copying ? "Copying…" : "Copy PNG"}
             </button>
-            <button className="primary" onClick={handleExport} disabled={exporting || copying}>
+            <button className="primary" onClick={handleExport} disabled={exporting || copying || savingArchive}>
               {exporting ? "Exporting…" : "↓ Download file"}
             </button>
           </div>

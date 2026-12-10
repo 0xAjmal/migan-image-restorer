@@ -11,12 +11,46 @@ export const DEFAULT_STORAGE_BUDGET_BYTES = 50 * 1024 * 1024; // 50 MB default l
 const MIN_STORAGE_BUDGET_BYTES = 4 * 1024 * 1024; // 4 MB floor when quota estimate is tight
 
 export type SaveSessionResult =
-  | { ok: true; trimmedHistoryCount: number; estimatedBytes: number }
+  | {
+      ok: true;
+      trimmedHistoryCount: number;
+      trimmedInactiveHistoryCount?: number;
+      estimatedBytes: number;
+      totalBytes?: number;
+    }
   | { ok: false; reason: "quota" | "unavailable" | "error"; message: string };
 
 export interface SaveSessionOptions {
   budgetBytes?: number;
   indexedDBFactory?: IDBFactory | null;
+}
+
+export interface SessionLibrarySnapshot {
+  summaries: SessionSummary[];
+  totalBytes: number;
+  budgetBytes: number;
+}
+
+export function generateProjectId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const rand = Math.random().toString(36).slice(2, 10);
+  const rand2 = Math.random().toString(36).slice(2, 10);
+  return `proj-${Date.now().toString(36)}-${rand}-${rand2}`;
+}
+
+export function isValidPersistedSession(record: unknown): record is PersistedSession {
+  if (!record || typeof record !== "object") return false;
+  const parsed = record as Partial<PersistedSession>;
+  return (
+    parsed.schemaVersion === SESSION_SCHEMA_VERSION &&
+    typeof parsed.id === "string" &&
+    parsed.id.length > 0 &&
+    Boolean(parsed.document) &&
+    Array.isArray(parsed.editStates) &&
+    parsed.editStates.length > 0
+  );
 }
 
 function isQuotaError(err: unknown): boolean {
@@ -219,6 +253,57 @@ function putRecord(db: IDBDatabase, record: PersistedSession): Promise<void> {
   });
 }
 
+function getAllRecords(db: IDBDatabase): Promise<PersistedSession[]> {
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(SESSION_STORE_NAME, "readonly");
+      const store = tx.objectStore(SESSION_STORE_NAME);
+      if (typeof store.getAll !== "function") {
+        resolve([]);
+        return;
+      }
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const raw = Array.isArray(req.result) ? req.result : [];
+        resolve(raw.filter(isValidPersistedSession));
+      };
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+function getRecordById(db: IDBDatabase, id: string): Promise<PersistedSession | null> {
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction(SESSION_STORE_NAME, "readonly");
+      const req = tx.objectStore(SESSION_STORE_NAME).get(id);
+      req.onsuccess = () => {
+        const result = req.result ?? null;
+        resolve(isValidPersistedSession(result) ? result : null);
+      };
+      req.onerror = () => reject(req.error ?? new Error("Failed to read session."));
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function deleteRecordById(db: IDBDatabase, id: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction(SESSION_STORE_NAME, "readwrite");
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("Failed to delete session."));
+      tx.onabort = () => reject(tx.error ?? new Error("Delete session aborted."));
+      tx.objectStore(SESSION_STORE_NAME).delete(id);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
 export async function saveSessionRecord(
   session: PersistedSession,
   options?: SaveSessionOptions
@@ -243,14 +328,57 @@ export async function saveSessionRecord(
 
   try {
     const budget = await resolveStorageBudget(options?.budgetBytes);
-    const { session: budgeted, trimmedHistoryCount } = trimSessionToBudget(session, budget);
+
+    // Load all other projects to enforce combined storage budget across the entire library
+    const existingRecords = await getAllRecords(db);
+    const inactiveRecords = existingRecords
+      .filter(r => r.id !== session.id)
+      .sort((a, b) => a.savedAt - b.savedAt); // Oldest inactive projects first
+
+    let inactiveBytes = inactiveRecords.reduce((sum, r) => sum + estimateSessionBytes(r), 0);
+    const activeInitialBytes = estimateSessionBytes(session);
+    let trimmedInactiveHistoryCount = 0;
+
+    // Trim oldest edit history snapshots from inactive projects first while keeping each project's active image + mask
+    if (inactiveBytes + activeInitialBytes > budget) {
+      for (let i = 0; i < inactiveRecords.length && inactiveBytes + activeInitialBytes > budget; i++) {
+        const inactive = inactiveRecords[i];
+        if (inactive.editStates.length <= 1) continue;
+        const currentInactiveBytes = estimateSessionBytes(inactive);
+        const overflow = inactiveBytes + activeInitialBytes - budget;
+        const targetInactiveBytes = Math.max(0, currentInactiveBytes - overflow);
+        const { session: trimmedInactive, trimmedHistoryCount: trimmedCount } = trimSessionToBudget(
+          inactive,
+          targetInactiveBytes
+        );
+        if (trimmedCount > 0) {
+          try {
+            await putRecord(db, trimmedInactive);
+            const updatedBytes = estimateSessionBytes(trimmedInactive);
+            inactiveBytes = inactiveBytes - currentInactiveBytes + updatedBytes;
+            trimmedInactiveHistoryCount += trimmedCount;
+          } catch {
+            // Continue attempting to save active session even if inactive trim write fails
+          }
+        }
+      }
+    }
+
+    const remainingForActive = Math.max(0, budget - inactiveBytes);
+    const { session: budgeted, trimmedHistoryCount } = trimSessionToBudget(
+      session,
+      remainingForActive
+    );
 
     try {
       await putRecord(db, budgeted);
+      const estimatedBytes = estimateSessionBytes(budgeted);
       return {
         ok: true,
         trimmedHistoryCount,
-        estimatedBytes: estimateSessionBytes(budgeted)
+        trimmedInactiveHistoryCount,
+        estimatedBytes,
+        totalBytes: inactiveBytes + estimatedBytes
       };
     } catch (err) {
       if (!isQuotaError(err)) {
@@ -278,10 +406,13 @@ export async function saveSessionRecord(
         if (budgeted.editStates.length > 1) {
           try {
             await putRecord(db, minimalWithResult);
+            const estimatedBytes = estimateSessionBytes(minimalWithResult);
             return {
               ok: true,
               trimmedHistoryCount: trimmedAll,
-              estimatedBytes: estimateSessionBytes(minimalWithResult)
+              trimmedInactiveHistoryCount,
+              estimatedBytes,
+              totalBytes: inactiveBytes + estimatedBytes
             };
           } catch (retryErr) {
             if (!isQuotaError(retryErr)) {
@@ -303,10 +434,13 @@ export async function saveSessionRecord(
           };
           try {
             await putRecord(db, bareMinimum);
+            const estimatedBytes = estimateSessionBytes(bareMinimum);
             return {
               ok: true,
               trimmedHistoryCount: trimmedAll,
-              estimatedBytes: estimateSessionBytes(bareMinimum)
+              trimmedInactiveHistoryCount,
+              estimatedBytes,
+              totalBytes: inactiveBytes + estimatedBytes
             };
           } catch (finalErr) {
             if (!isQuotaError(finalErr)) {
@@ -331,7 +465,8 @@ export async function saveSessionRecord(
   }
 }
 
-export async function loadSessionRecord(
+export async function loadSessionById(
+  id: string,
   overrideFactory?: IDBFactory | null
 ): Promise<PersistedSession | null> {
   let db: IDBDatabase;
@@ -342,28 +477,7 @@ export async function loadSessionRecord(
   }
 
   try {
-    const record = await new Promise<unknown>((resolve, reject) => {
-      try {
-        const tx = db.transaction(SESSION_STORE_NAME, "readonly");
-        const req = tx.objectStore(SESSION_STORE_NAME).get(ACTIVE_SESSION_KEY);
-        req.onsuccess = () => resolve(req.result ?? null);
-        req.onerror = () => reject(req.error ?? new Error("Failed to read session."));
-      } catch (err) {
-        reject(err);
-      }
-    });
-
-    if (!record || typeof record !== "object") return null;
-    const parsed = record as Partial<PersistedSession>;
-    if (
-      parsed.schemaVersion !== SESSION_SCHEMA_VERSION ||
-      !parsed.document ||
-      !Array.isArray(parsed.editStates) ||
-      parsed.editStates.length === 0
-    ) {
-      return null;
-    }
-    return parsed as PersistedSession;
+    return await getRecordById(db, id);
   } catch {
     return null;
   } finally {
@@ -371,7 +485,16 @@ export async function loadSessionRecord(
   }
 }
 
-export async function clearSessionRecord(overrideFactory?: IDBFactory | null): Promise<boolean> {
+export async function loadSessionRecord(
+  overrideFactory?: IDBFactory | null
+): Promise<PersistedSession | null> {
+  return loadSessionById(ACTIVE_SESSION_KEY, overrideFactory);
+}
+
+export async function deleteSessionById(
+  id: string,
+  overrideFactory?: IDBFactory | null
+): Promise<boolean> {
   let db: IDBDatabase;
   try {
     db = await openSessionDb(overrideFactory);
@@ -380,20 +503,99 @@ export async function clearSessionRecord(overrideFactory?: IDBFactory | null): P
   }
 
   try {
+    await deleteRecordById(db, id);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+export async function clearSessionRecord(overrideFactory?: IDBFactory | null): Promise<boolean> {
+  return deleteSessionById(ACTIVE_SESSION_KEY, overrideFactory);
+}
+
+export async function listSessionRecords(
+  overrideFactory?: IDBFactory | null
+): Promise<PersistedSession[]> {
+  let db: IDBDatabase;
+  try {
+    db = await openSessionDb(overrideFactory);
+  } catch {
+    return [];
+  }
+
+  try {
+    const records = await getAllRecords(db);
+    return records.sort((a, b) => b.savedAt - a.savedAt);
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+export async function listSessionSummaries(
+  overrideFactory?: IDBFactory | null,
+  budgetOverrideBytes?: number
+): Promise<SessionLibrarySnapshot> {
+  const budgetBytes = await resolveStorageBudget(budgetOverrideBytes);
+  const records = await listSessionRecords(overrideFactory);
+  const summaries = records.map(extractSessionSummary);
+  const totalBytes = summaries.reduce((sum, s) => sum + s.estimatedBytes, 0);
+  return {
+    summaries,
+    totalBytes,
+    budgetBytes
+  };
+}
+
+/**
+ * Migrates any legacy single-slot `active-session` record into a unique UUID-keyed project
+ * so returning users preserve their prior work in the multi-project library.
+ */
+export async function migrateLegacyActiveSession(
+  overrideFactory?: IDBFactory | null
+): Promise<string | null> {
+  let db: IDBDatabase;
+  try {
+    db = await openSessionDb(overrideFactory);
+  } catch {
+    return null;
+  }
+
+  try {
+    const legacy = await getRecordById(db, ACTIVE_SESSION_KEY);
+    if (!legacy) return null;
+
+    const migratedId = generateProjectId();
+    const migrated: PersistedSession = {
+      ...legacy,
+      id: migratedId,
+      document: {
+        ...legacy.document,
+        id: migratedId
+      }
+    };
+
     await new Promise<void>((resolve, reject) => {
       try {
         const tx = db.transaction(SESSION_STORE_NAME, "readwrite");
         tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error("Failed to clear session."));
-        tx.onabort = () => reject(tx.error ?? new Error("Clear session aborted."));
-        tx.objectStore(SESSION_STORE_NAME).delete(ACTIVE_SESSION_KEY);
+        tx.onerror = () => reject(tx.error ?? new Error("Legacy session migration failed."));
+        tx.onabort = () => reject(tx.error ?? new Error("Legacy session migration aborted."));
+        const store = tx.objectStore(SESSION_STORE_NAME);
+        store.put(migrated);
+        store.delete(ACTIVE_SESSION_KEY);
       } catch (err) {
         reject(err);
       }
     });
-    return true;
+
+    return migratedId;
   } catch {
-    return false;
+    return null;
   } finally {
     db.close();
   }
@@ -403,6 +605,7 @@ export function extractSessionSummary(session: PersistedSession): SessionSummary
   const activeState = session.editStates[Math.max(0, Math.min(session.editStateIdx, session.editStates.length - 1))];
   const maskActions = Math.max(0, session.document.mask.commandIdx);
   return {
+    id: session.id,
     fileName: session.document.original.fileName,
     width: activeState?.width ?? session.document.working.width,
     height: activeState?.height ?? session.document.working.height,
@@ -410,6 +613,7 @@ export function extractSessionSummary(session: PersistedSession): SessionSummary
     editCount: session.document.operations.length,
     savedAt: session.savedAt,
     workspace: session.workspace,
+    estimatedBytes: estimateSessionBytes(session),
     thumbnailBlob: session.thumbnailBlob
   };
 }
