@@ -3922,6 +3922,84 @@ export default function App() {
     return requestControllerRef.current;
   }
 
+  function runInferenceTask<TResult>(
+    payload: Record<string, unknown>,
+    transfer: Transferable[],
+    options:
+      | {
+          signal?: AbortSignal;
+          onProgress?: (pct: number, label: string) => void;
+          onStatus?: (msg: string) => void;
+        }
+      | undefined,
+    config: {
+      downloadLabelPrefix: string;
+      handleTileProgress?: boolean;
+      extractResult: (msg: Record<string, unknown>) => TResult | undefined;
+    }
+  ): Promise<TResult> {
+    return getRequestController().run<TResult>(
+      payload,
+      transfer,
+      {
+        signal: options?.signal,
+        createAbortError: options?.signal ? () => new BatchCancelledError() : undefined,
+        onMessage: (msg) => {
+          if (msg.type === "progress") {
+            const loaded = Number(msg.loaded) || 0;
+            const total = Number(msg.total) || 0;
+            const mbLoaded = (loaded / 1048576).toFixed(1);
+            const label = typeof msg.label === "string" && msg.label ? msg.label : "model";
+            if (total > 0) {
+              const pct = Math.min(100, Math.round((loaded / total) * 100));
+              const mbTotal = (total / 1048576).toFixed(1);
+              const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
+              if (options?.onProgress) {
+                options.onProgress(pct, `${config.downloadLabelPrefix} · ${pct}%`);
+              } else {
+                setProgress(pct);
+              }
+              setMessage(text);
+            } else {
+              const text = `Downloading ${label}… ${mbLoaded} MB`;
+              options?.onStatus?.(text);
+              setMessage(text);
+            }
+          } else if (config.handleTileProgress && msg.type === "tileProgress") {
+            const current = Number(msg.current) || 0;
+            const total = Math.max(1, Number(msg.total) || 1);
+            const pct = Math.min(100, Math.round((current / total) * 100));
+            if (options?.onProgress) {
+              const actionLabel =
+                payload.type === "faceRestore"
+                  ? `Restoring faces · ${pct}%`
+                  : payload.modelKey === "denoise"
+                  ? `Denoising 1× · ${pct}%`
+                  : `Upscaling ${payload.modelKey === "span4x" ? "4×" : "2×"} · ${pct}%`;
+              options.onProgress(pct, actionLabel);
+            } else {
+              setProgress(pct);
+            }
+            setStatus("running");
+            if (typeof msg.message === "string") setMessage(msg.message);
+          } else if (msg.type === "status") {
+            const text = typeof msg.message === "string" ? msg.message : "";
+            if (options?.onStatus) {
+              options.onStatus(text);
+            } else {
+              setProgress(null);
+            }
+            setStatus("running");
+            if (typeof msg.message === "string") setMessage(msg.message);
+          } else {
+            return config.extractResult(msg);
+          }
+          return undefined;
+        }
+      }
+    );
+  }
+
   function cancelInference() {
     cancelEpochRef.current += 1;
     const cancelled = requestControllerRef.current?.cancel("Cancelled by user.") ?? false;
@@ -3968,71 +4046,19 @@ export default function App() {
       onStatus?: (msg: string) => void;
     }
   ): Promise<{ rgba: ArrayBuffer; width: number; height: number; facesDetected?: number }> {
-    return getRequestController().run<{ rgba: ArrayBuffer; width: number; height: number; facesDetected?: number }>(
-      payload,
-      transfer,
-      {
-        signal: options?.signal,
-        createAbortError: options?.signal ? () => new BatchCancelledError() : undefined,
-        onMessage: (msg) => {
-          if (msg.type === "progress") {
-            const loaded = Number(msg.loaded) || 0;
-            const total = Number(msg.total) || 0;
-            const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "model";
-            if (total > 0) {
-              const pct = Math.min(100, Math.round((loaded / total) * 100));
-              const mbTotal = (total / 1048576).toFixed(1);
-              const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
-              if (options?.onProgress) {
-                options.onProgress(pct, `Downloading model · ${pct}%`);
-              } else {
-                setProgress(pct);
-              }
-              setMessage(text);
-            } else {
-              const text = `Downloading ${label}… ${mbLoaded} MB`;
-              options?.onStatus?.(text);
-              setMessage(text);
-            }
-          } else if (msg.type === "tileProgress") {
-            const current = Number(msg.current) || 0;
-            const total = Math.max(1, Number(msg.total) || 1);
-            const pct = Math.min(100, Math.round((current / total) * 100));
-            if (options?.onProgress) {
-              const actionLabel =
-                payload.type === "faceRestore"
-                  ? `Restoring faces · ${pct}%`
-                  : payload.modelKey === "denoise"
-                  ? `Denoising 1× · ${pct}%`
-                  : `Upscaling ${payload.modelKey === "span4x" ? "4×" : "2×"} · ${pct}%`;
-              options.onProgress(pct, actionLabel);
-            } else {
-              setProgress(pct);
-            }
-            setStatus("running");
-            if (typeof msg.message === "string") setMessage(msg.message);
-          } else if (msg.type === "status") {
-            const text = typeof msg.message === "string" ? msg.message : "";
-            if (options?.onStatus) {
-              options.onStatus(text);
-            } else {
-              setProgress(null);
-            }
-            setStatus("running");
-            setMessage(text);
-          } else if (msg.type === "result") {
-            return {
-              rgba: msg.rgba as ArrayBuffer,
-              width: Number(msg.width),
-              height: Number(msg.height),
-              facesDetected: typeof msg.facesDetected === "number" ? msg.facesDetected : undefined
-            };
-          }
-          return undefined;
-        }
+    return runInferenceTask(payload, transfer, options, {
+      downloadLabelPrefix: "Downloading model",
+      handleTileProgress: true,
+      extractResult: (msg) => {
+        if (msg.type !== "result") return undefined;
+        return {
+          rgba: msg.rgba as ArrayBuffer,
+          width: Number(msg.width),
+          height: Number(msg.height),
+          facesDetected: typeof msg.facesDetected === "number" ? msg.facesDetected : undefined
+        };
       }
-    );
+    });
   }
 
   function runCutoutTask(
@@ -4044,53 +4070,19 @@ export default function App() {
       onStatus?: (msg: string) => void;
     }
   ): Promise<{ alpha: ArrayBuffer; width: number; height: number; engine: Engine }> {
-    return getRequestController().run<{ alpha: ArrayBuffer; width: number; height: number; engine: Engine }>(
-      payload,
-      transfer,
-      {
-        signal: options?.signal,
-        createAbortError: options?.signal ? () => new BatchCancelledError() : undefined,
-        onMessage: (msg) => {
-          if (msg.type === "progress") {
-            const loaded = Number(msg.loaded) || 0;
-            const total = Number(msg.total) || 0;
-            const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "model";
-            if (total > 0) {
-              const pct = Math.min(100, Math.round((loaded / total) * 100));
-              const mbTotal = (total / 1048576).toFixed(1);
-              const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
-              if (options?.onProgress) {
-                options.onProgress(pct, `Downloading cutout model · ${pct}%`);
-              } else {
-                setProgress(pct);
-              }
-              setMessage(text);
-            } else {
-              const text = `Downloading ${label}… ${mbLoaded} MB`;
-              options?.onStatus?.(text);
-              setMessage(text);
-            }
-          } else if (msg.type === "status") {
-            if (options?.onStatus) {
-              options.onStatus(String(msg.message ?? ""));
-            } else {
-              setProgress(null);
-            }
-            setStatus("running");
-            if (typeof msg.message === "string") setMessage(msg.message);
-          } else if (msg.type === "cutoutResult") {
-            return {
-              alpha: msg.alpha as ArrayBuffer,
-              width: Number(msg.width),
-              height: Number(msg.height),
-              engine: msg.engine as Engine
-            };
-          }
-          return undefined;
-        }
+    return runInferenceTask(payload, transfer, options, {
+      downloadLabelPrefix: "Downloading cutout model",
+      handleTileProgress: false,
+      extractResult: (msg) => {
+        if (msg.type !== "cutoutResult") return undefined;
+        return {
+          alpha: msg.alpha as ArrayBuffer,
+          width: Number(msg.width),
+          height: Number(msg.height),
+          engine: msg.engine as Engine
+        };
       }
-    );
+    });
   }
 
   async function addBatchFiles(fileList: FileList | File[]) {
