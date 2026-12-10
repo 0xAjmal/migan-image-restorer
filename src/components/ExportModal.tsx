@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { resizeCanvas, type ResizeMode } from "../utils/imageOps";
+import { createExportCache, encodeCanvas, type ExportCache, type ExportFormat } from "../utils/exportCache";
 
-export type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
+export type { ExportFormat };
 
 interface ExportPreset {
   label: string;
@@ -24,16 +25,6 @@ interface ExportModalProps {
   sourceCanvas: HTMLCanvasElement;
   defaultName: string;
   onClose: () => void;
-}
-
-function encodeCanvas(canvas: HTMLCanvasElement, format: ExportFormat, quality?: number): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      blob => (blob ? resolve(blob) : reject(new Error("Canvas export failed"))),
-      format,
-      quality
-    );
-  });
 }
 
 function formatBytes(bytes: number): string {
@@ -68,12 +59,31 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
       ? "#000000"
       : customBg;
 
+  const exportCacheRef = useRef<ExportCache | null>(null);
+  if (!exportCacheRef.current) {
+    exportCacheRef.current = createExportCache();
+  }
+
+  useEffect(() => {
+    const cache = exportCacheRef.current;
+    return () => {
+      cache?.clear();
+    };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
-        const prepared = resizeCanvas(sourceCanvas, width, height, resizeMode, effectiveBg);
-        const blob = await encodeCanvas(prepared, format, format === "image/png" ? undefined : quality / 100);
+        const blob = await exportCacheRef.current!.getEncodedBlob({
+          sourceCanvas,
+          width,
+          height,
+          resizeMode,
+          effectiveBg,
+          format,
+          quality
+        });
         if (!cancelled) setEstimate(formatBytes(blob.size));
       } catch {
         if (!cancelled) setEstimate("Unavailable");
@@ -114,8 +124,17 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
     setNote("");
     try {
       const targetBytes = Number(targetKb) > 0 ? Number(targetKb) * 1024 : 0;
-      let outCanvas = resizeCanvas(sourceCanvas, width, height, resizeMode, effectiveBg);
-      let blob = await encodeCanvas(outCanvas, format, format === "image/png" ? undefined : quality / 100);
+      const exportParams = {
+        sourceCanvas,
+        width,
+        height,
+        resizeMode,
+        effectiveBg,
+        format,
+        quality
+      };
+      let outCanvas = exportCacheRef.current!.getPreparedCanvas(exportParams);
+      let blob = await exportCacheRef.current!.getEncodedBlob(exportParams);
 
       if (targetBytes > 0 && blob.size > targetBytes) {
         if (format === "image/png") {
