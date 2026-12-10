@@ -1,4 +1,4 @@
-# MI-GAN Studio
+# Kroma Studio
 
 A local-first browser image editor and AI restoration studio powered by MI-GAN, SPAN, and ONNX Runtime Web.
 
