@@ -36,6 +36,7 @@ export interface TextOverlayOptions {
   color: string;
   strokeColor: string;
   align: CanvasTextAlign;
+  opacity?: number;
 }
 
 export function resizeCanvas(
@@ -639,6 +640,10 @@ export function drawTextOnCanvas(src: HTMLCanvasElement, opts: TextOverlayOption
   if (!opts.text.trim()) return out;
   const x = (opts.xPct / 100) * src.width;
   const y = (opts.yPct / 100) * src.height;
+  ctx.save();
+  if (opts.opacity !== undefined) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, opts.opacity));
+  }
   ctx.font = `700 ${opts.fontSize}px "${opts.fontFamily}", 'DM Sans', sans-serif`;
   ctx.textAlign = opts.align;
   ctx.textBaseline = "middle";
@@ -650,6 +655,7 @@ export function drawTextOnCanvas(src: HTMLCanvasElement, opts: TextOverlayOption
   }
   ctx.fillStyle = opts.color;
   ctx.fillText(opts.text, x, y);
+  ctx.restore();
   return out;
 }
 

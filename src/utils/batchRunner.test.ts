@@ -1,12 +1,26 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import {
+  ACTIVE_RECIPE_STORAGE_KEY,
+  BUILTIN_BATCH_PRESETS,
+  USER_PRESETS_STORAGE_KEY,
+  deleteUserBatchPreset,
+  loadActiveBatchRecipe,
+  loadUserBatchPresets,
+  sanitizeBatchRecipe,
+  saveActiveBatchRecipe,
+  upsertUserBatchPreset
+} from "./batchPresets";
 import {
   BatchCancelledError,
   BatchQueueRunner,
   DEFAULT_BATCH_RECIPE,
+  normalizeHexColor,
+  resolveEffectiveBg,
   type BatchItemUpdate,
   type BatchQueueItem,
   type BatchRecipe
 } from "./batchRunner";
+import { encodeCanvasWithTargetSize } from "./exportImage";
 
 interface FakeCanvas {
   width: number;
@@ -59,6 +73,7 @@ describe("BatchQueueRunner", () => {
         flipV: false
       },
       export: {
+        ...DEFAULT_BATCH_RECIPE.export,
         format: "image/webp",
         quality: 90,
         targetKb: "",
@@ -234,5 +249,382 @@ describe("BatchQueueRunner", () => {
     expect(updates.get("1")?.outputBlob).toBeInstanceOf(Blob);
     expect(updates.get("2")?.status).toBe("cancelled");
     expect(updates.has("3")).toBe(false);
+  });
+
+  it("executes local cutout with alpha matte refinement and releases intermediate canvases", async () => {
+    const items = [makeQueueItem("1", "product.png", 2, 2)];
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      cutout: {
+        enabled: true,
+        threshold: 50,
+        feather: 0
+      }
+    };
+
+    const createdCanvases: FakeCanvas[] = [];
+    // 2x2 opaque red image
+    const srcPixels = new Uint8ClampedArray([
+      255, 0, 0, 255, 255, 0, 0, 255,
+      255, 0, 0, 255, 255, 0, 0, 255
+    ]);
+    // Top row foreground (255), bottom row background (0)
+    const workerAlpha = new Uint8ClampedArray([255, 255, 0, 0]);
+    let capturedRgba: Uint8ClampedArray | null = null;
+    let cutoutCalls = 0;
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => {
+        const c = makeFakeCanvas(2, 2, "decoded");
+        createdCanvases.push(c as unknown as FakeCanvas);
+        return c;
+      },
+      extractRgbaBuffer: () => srcPixels.buffer.slice(0),
+      runCutoutWorker: async ({ width, height, onProgress }) => {
+        cutoutCalls += 1;
+        onProgress(50, "Removing background · 50%");
+        return { alpha: workerAlpha.buffer.slice(0), width, height };
+      },
+      runEnhanceWorker: async () => {
+        throw new Error("should not call enhance");
+      },
+      createCanvasFromRgba: (rgba, w, h) => {
+        capturedRgba = new Uint8ClampedArray(rgba);
+        const c = makeFakeCanvas(w, h, "cutout");
+        createdCanvases.push(c as unknown as FakeCanvas);
+        return c;
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const updates = new Map<string, BatchItemUpdate>();
+    const summary = await runner.run(
+      items,
+      recipe,
+      (id, patch) => updates.set(id, { ...(updates.get(id) ?? {}), ...patch }),
+      new AbortController().signal
+    );
+
+    expect(summary).toEqual({ completed: 1, failed: 0, cancelled: false });
+    expect(cutoutCalls).toBe(1);
+    expect(capturedRgba).not.toBeNull();
+    // Pixel 0 & 1 keep alpha 255; pixel 2 & 3 become alpha 0 while preserving RGB
+    expect(Array.from(capturedRgba!)).toEqual([
+      255, 0, 0, 255, 255, 0, 0, 255,
+      255, 0, 0, 0, 255, 0, 0, 0
+    ]);
+    for (const c of createdCanvases) {
+      expect(c.width).toBe(0);
+      expect(c.height).toBe(0);
+    }
+  });
+
+  it("aborts cleanly during ORMBG cutout inference and preserves already completed items", async () => {
+    const items = [
+      makeQueueItem("1", "item-1.png", 2, 2),
+      makeQueueItem("2", "item-2.png", 2, 2),
+      makeQueueItem("3", "item-3.png", 2, 2)
+    ];
+
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      cutout: { enabled: true, threshold: 50, feather: 1 }
+    };
+
+    const controller = new AbortController();
+    let cutoutCalls = 0;
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => makeFakeCanvas(2, 2),
+      extractRgbaBuffer: () => new Uint8ClampedArray(16).fill(255).buffer,
+      runCutoutWorker: async ({ width, height, signal }) => {
+        cutoutCalls += 1;
+        if (cutoutCalls === 2) {
+          controller.abort();
+          if (signal.aborted) throw new BatchCancelledError();
+        }
+        return { alpha: new Uint8ClampedArray(width * height).fill(255).buffer, width, height };
+      },
+      runEnhanceWorker: async () => {
+        throw new Error("should not call enhance");
+      },
+      createCanvasFromRgba: (_rgba, w, h) => makeFakeCanvas(w, h, "cutout"),
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([7, 8])], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const updates = new Map<string, BatchItemUpdate>();
+    const summary = await runner.run(
+      items,
+      recipe,
+      (id, patch) => updates.set(id, { ...(updates.get(id) ?? {}), ...patch }),
+      controller.signal
+    );
+
+    expect(summary).toEqual({ completed: 1, failed: 0, cancelled: true });
+    expect(cutoutCalls).toBe(2);
+    expect(updates.get("1")?.status).toBe("done");
+    expect(updates.get("1")?.outputBlob).toBeInstanceOf(Blob);
+    expect(updates.get("2")?.status).toBe("cancelled");
+    expect(updates.has("3")).toBe(false);
+  });
+
+  it("applies watermark after transform so text scales against final output dimensions", async () => {
+    const items = [makeQueueItem("1", "social.jpg", 2000, 1500)];
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      transform: {
+        enabled: true,
+        resizeEnabled: true,
+        width: 1080,
+        height: 1080,
+        mode: "fit",
+        rotateDeg: 0,
+        flipH: false,
+        flipV: false
+      },
+      watermark: {
+        enabled: true,
+        text: "KROMA STUDIO",
+        position: "bottom-right",
+        fontSize: 36,
+        opacity: 75,
+        color: "#ffffff",
+        strokeColor: "#000000"
+      }
+    };
+
+    const stageOrder: string[] = [];
+    let watermarkInputDims: { w: number; h: number } | null = null;
+    const createdCanvases: FakeCanvas[] = [];
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => {
+        const c = makeFakeCanvas(2000, 1500, "decoded");
+        createdCanvases.push(c as unknown as FakeCanvas);
+        return c;
+      },
+      runEnhanceWorker: async () => {
+        throw new Error("should not call enhance");
+      },
+      applyTransform: (_canvas, transform) => {
+        stageOrder.push("transform");
+        const c = makeFakeCanvas(transform.width, transform.height, "transformed");
+        createdCanvases.push(c as unknown as FakeCanvas);
+        return c;
+      },
+      applyWatermark: (canvas, watermark) => {
+        stageOrder.push(`watermark:${watermark.text}`);
+        watermarkInputDims = { w: canvas.width, h: canvas.height };
+        const c = makeFakeCanvas(canvas.width, canvas.height, "watermarked");
+        createdCanvases.push(c as unknown as FakeCanvas);
+        return c;
+      },
+      encodeOutput: async canvas => {
+        stageOrder.push("encode");
+        return {
+          blob: new Blob([new Uint8Array([1, 2])], { type: "image/webp" }),
+          width: canvas.width,
+          height: canvas.height
+        };
+      }
+    });
+
+    const summary = await runner.run(
+      items,
+      recipe,
+      () => {},
+      new AbortController().signal
+    );
+
+    expect(summary).toEqual({ completed: 1, failed: 0, cancelled: false });
+    expect(stageOrder).toEqual(["transform", "watermark:KROMA STUDIO", "encode"]);
+    expect(watermarkInputDims).toEqual({ w: 1080, h: 1080 });
+    for (const c of createdCanvases) {
+      expect(c.width).toBe(0);
+      expect(c.height).toBe(0);
+    }
+  });
+});
+
+describe("Custom backdrop flattening without resize", () => {
+  it("resolves custom hex, white, black, and JPEG fallback backdrops", () => {
+    expect(resolveEffectiveBg("image/webp", "custom", "#F4F4F5")).toBe("#f4f4f5");
+    expect(resolveEffectiveBg("image/png", "custom", "#abc")).toBe("#aabbcc");
+    expect(resolveEffectiveBg("image/png", "custom", "not-a-color")).toBe("#ffffff");
+    expect(resolveEffectiveBg("image/webp", "white")).toBe("#ffffff");
+    expect(resolveEffectiveBg("image/webp", "black")).toBe("#000000");
+    expect(resolveEffectiveBg("image/webp", "transparent")).toBe("transparent");
+    expect(resolveEffectiveBg("image/jpeg", "transparent")).toBe("#ffffff");
+    expect(normalizeHexColor("#12Ab34")).toBe("#12ab34");
+  });
+
+  it("composites non-transparent effectiveBg onto a flattened canvas before encoding even without resize", async () => {
+    const fillCalls: Array<{ fillStyle: string; w: number; h: number }> = [];
+    let drawImageCalledWith: unknown = null;
+    const createdCanvases: Array<{ width: number; height: number }> = [];
+
+    const mockFlatCanvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        fillStyle: "",
+        fillRect(_x: number, _y: number, w: number, h: number) {
+          fillCalls.push({ fillStyle: this.fillStyle, w, h });
+        },
+        drawImage(src: unknown) {
+          drawImageCalledWith = src;
+        }
+      }),
+      toBlob(cb: (b: Blob | null) => void, format?: string) {
+        cb(new Blob([new Uint8Array([10, 20, 30])], { type: format || "image/webp" }));
+      }
+    };
+
+    const origDocument = globalThis.document;
+    globalThis.document = {
+      createElement: vi.fn(() => {
+        createdCanvases.push(mockFlatCanvas);
+        return mockFlatCanvas;
+      })
+    } as unknown as Document;
+
+    try {
+      const sourceCanvas = {
+        width: 320,
+        height: 240,
+        toBlob: vi.fn()
+      } as unknown as HTMLCanvasElement;
+
+      const res = await encodeCanvasWithTargetSize(
+        sourceCanvas,
+        "image/webp",
+        90,
+        0,
+        "fit",
+        "#f4f4f5"
+      );
+
+      expect(res.width).toBe(320);
+      expect(res.height).toBe(240);
+      expect(res.blob.size).toBe(3);
+      expect(fillCalls).toEqual([{ fillStyle: "#f4f4f5", w: 320, h: 240 }]);
+      expect(drawImageCalledWith).toBe(sourceCanvas);
+      // Source canvas must not be encoded directly when flattening
+      expect(sourceCanvas.toBlob).not.toHaveBeenCalled();
+      // Flattened canvas must be released after encoding
+      expect(createdCanvases[0].width).toBe(0);
+      expect(createdCanvases[0].height).toBe(0);
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
+});
+
+describe("Batch preset persistence and validation", () => {
+  function createMemoryStorage(): Storage {
+    const store = new Map<string, string>();
+    return {
+      get length() {
+        return store.size;
+      },
+      clear() {
+        store.clear();
+      },
+      getItem(key: string) {
+        return store.get(key) ?? null;
+      },
+      key(index: number) {
+        return Array.from(store.keys())[index] ?? null;
+      },
+      removeItem(key: string) {
+        store.delete(key);
+      },
+      setItem(key: string, value: string) {
+        store.set(key, value);
+      }
+    };
+  }
+
+  it("ships valid built-in starter presets", () => {
+    expect(BUILTIN_BATCH_PRESETS.length).toBeGreaterThanOrEqual(3);
+    for (const preset of BUILTIN_BATCH_PRESETS) {
+      expect(preset.builtIn).toBe(true);
+      expect(preset.name.length).toBeGreaterThan(0);
+      expect(sanitizeBatchRecipe(preset.recipe)).toEqual(preset.recipe);
+    }
+  });
+
+  it("persists and restores active recipe and named user presets across reloads", () => {
+    const storage = createMemoryStorage();
+    const customRecipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      cutout: { enabled: true, threshold: 42, feather: 1.5 },
+      watermark: {
+        ...DEFAULT_BATCH_RECIPE.watermark,
+        enabled: true,
+        text: "ACME SHOP",
+        position: "top-left",
+        opacity: 60
+      },
+      export: {
+        ...DEFAULT_BATCH_RECIPE.export,
+        bgMode: "custom",
+        customBg: "#112233",
+        suffix: "-shop"
+      }
+    };
+
+    saveActiveBatchRecipe(customRecipe, storage);
+    const restored = loadActiveBatchRecipe(storage);
+    expect(restored).toEqual(customRecipe);
+
+    const { preset } = upsertUserBatchPreset("My Shop Cutout", customRecipe, storage);
+    const loadedPresets = loadUserBatchPresets(storage);
+    expect(loadedPresets).toHaveLength(1);
+    expect(loadedPresets[0].name).toBe("My Shop Cutout");
+    expect(loadedPresets[0].recipe).toEqual(customRecipe);
+
+    const afterDelete = deleteUserBatchPreset(preset.id, storage);
+    expect(afterDelete).toHaveLength(0);
+    expect(loadUserBatchPresets(storage)).toHaveLength(0);
+  });
+
+  it("falls back safely on corrupted or out-of-range persisted JSON", () => {
+    const storage = createMemoryStorage();
+    storage.setItem(ACTIVE_RECIPE_STORAGE_KEY, "{not valid json");
+    expect(loadActiveBatchRecipe(storage)).toEqual(DEFAULT_BATCH_RECIPE);
+
+    storage.setItem(
+      ACTIVE_RECIPE_STORAGE_KEY,
+      JSON.stringify({
+        cutout: { enabled: true, threshold: 999, feather: -5 },
+        watermark: { enabled: true, position: "invalid-anchor", opacity: 0, color: "bad" },
+        export: { format: "image/gif", bgMode: "custom", customBg: "nope", quality: 200 }
+      })
+    );
+    const sanitized = loadActiveBatchRecipe(storage);
+    expect(sanitized.cutout.enabled).toBe(true);
+    expect(sanitized.cutout.threshold).toBe(100);
+    expect(sanitized.cutout.feather).toBe(0);
+    expect(sanitized.watermark.position).toBe(DEFAULT_BATCH_RECIPE.watermark.position);
+    expect(sanitized.watermark.opacity).toBe(5);
+    expect(sanitized.watermark.color).toBe(DEFAULT_BATCH_RECIPE.watermark.color);
+    expect(sanitized.export.format).toBe(DEFAULT_BATCH_RECIPE.export.format);
+    expect(sanitized.export.customBg).toBe(DEFAULT_BATCH_RECIPE.export.customBg);
+    expect(sanitized.export.quality).toBe(100);
+
+    storage.setItem(USER_PRESETS_STORAGE_KEY, JSON.stringify([null, { id: "", name: "Bad" }, { id: "ok", name: "Valid", recipe: {} }]));
+    const presets = loadUserBatchPresets(storage);
+    expect(presets).toHaveLength(1);
+    expect(presets[0].id).toBe("ok");
+    expect(presets[0].recipe).toEqual(DEFAULT_BATCH_RECIPE);
   });
 });

@@ -1,11 +1,14 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { type BatchPreset } from "../utils/batchPresets";
 import {
   isDefaultAdjustments,
+  normalizeHexColor,
   type BatchBgMode,
   type BatchEnhanceMode,
   type BatchQueueItem,
   type BatchRecipe,
-  type BatchRotateDeg
+  type BatchRotateDeg,
+  type BatchWatermarkPosition
 } from "../utils/batchRunner";
 import { formatBytes, type ExportFormat } from "../utils/exportImage";
 import { DEFAULT_ADJUSTMENTS, type AdjustmentValues, type ResizeMode } from "../utils/imageOps";
@@ -13,6 +16,8 @@ import { DEFAULT_ADJUSTMENTS, type AdjustmentValues, type ResizeMode } from "../
 interface BatchWorkspaceProps {
   items: BatchQueueItem[];
   recipe: BatchRecipe;
+  presets: BatchPreset[];
+  activePresetId: string;
   engine: "webgpu" | "wasm";
   running: boolean;
   zipping: boolean;
@@ -21,6 +26,10 @@ interface BatchWorkspaceProps {
   onRetryItem: (id: string) => void;
   onClearQueue: () => void;
   onRecipeChange: (recipe: BatchRecipe) => void;
+  onSelectPreset: (presetId: string) => void;
+  onSavePreset: (name: string) => void;
+  onDeletePreset: (presetId: string) => void;
+  onDownloadItem: (id: string) => void;
   onRunBatch: () => void;
   onCancelBatch: () => void;
   onDownloadZip: () => void;
@@ -49,9 +58,18 @@ function formatLabel(format: ExportFormat, quality: number): string {
   return `WebP (${quality}%)`;
 }
 
+function bgModeLabel(bgMode: BatchBgMode): string {
+  if (bgMode === "white") return "White";
+  if (bgMode === "black") return "Black";
+  if (bgMode === "custom") return "Custom";
+  return "Transparent";
+}
+
 export function BatchWorkspace({
   items,
   recipe,
+  presets,
+  activePresetId,
   engine,
   running,
   zipping,
@@ -60,6 +78,10 @@ export function BatchWorkspace({
   onRetryItem,
   onClearQueue,
   onRecipeChange,
+  onSelectPreset,
+  onSavePreset,
+  onDeletePreset,
+  onDownloadItem,
   onRunBatch,
   onCancelBatch,
   onDownloadZip,
@@ -68,12 +90,91 @@ export function BatchWorkspace({
   const [dragOver, setDragOver] = useState(false);
   const [showColorSliders, setShowColorSliders] = useState(false);
   const [showTransformControls, setShowTransformControls] = useState(false);
+  const [showWatermarkControls, setShowWatermarkControls] = useState(false);
   const [showExportControls, setShowExportControls] = useState(false);
+
+  // Preset save UI state
+  const [savingPreset, setSavingPreset] = useState(false);
+  const [presetNameInput, setPresetNameInput] = useState("");
+
+  // Custom hex draft input so users can type partial hex codes smoothly
+  const [customHexDraft, setCustomHexDraft] = useState(recipe.export.customBg.toUpperCase());
+  useEffect(() => {
+    setCustomHexDraft(recipe.export.customBg.toUpperCase());
+  }, [recipe.export.customBg]);
+
+  // Before/After preview modal state
+  const [previewItemId, setPreviewItemId] = useState<string | null>(null);
+  const [previewBeforeUrl, setPreviewBeforeUrl] = useState<string | null>(null);
+  const [previewSplit, setPreviewSplit] = useState(50);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const draggingSplitRef = useRef(false);
+
+  const previewItem =
+    previewItemId
+      ? items.find(i => i.id === previewItemId && i.status === "done" && Boolean(i.outputBlob)) ?? null
+      : null;
+
+  useEffect(() => {
+    if (!previewItem) {
+      setPreviewBeforeUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(previewItem.file);
+    setPreviewBeforeUrl(url);
+    setPreviewSplit(50);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [previewItem]);
+
+  useEffect(() => {
+    if (!previewItem) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPreviewItemId(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewItem]);
+
+  function updateSplitFromClientX(clientX: number) {
+    const el = splitContainerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = Math.max(4, Math.min(96, ((clientX - rect.left) / rect.width) * 100));
+    setPreviewSplit(pct);
+  }
+
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      if (!draggingSplitRef.current) return;
+      updateSplitFromClientX(e.clientX);
+    };
+    const onPointerUp = () => {
+      draggingSplitRef.current = false;
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, []);
 
   const completedCount = items.filter(i => i.status === "done" && i.outputBlob).length;
   const failedCount = items.filter(i => i.status === "error").length;
   const pendingCount = items.filter(i => i.status !== "done").length;
   const runCount = pendingCount > 0 ? pendingCount : items.length;
+
+  const builtInPresets = presets.filter(p => p.builtIn);
+  const userPresets = presets.filter(p => !p.builtIn);
+  const activePreset = presets.find(p => p.id === activePresetId);
+  const canDeleteActivePreset = Boolean(activePreset && !activePreset.builtIn);
 
   function updateRecipe<K extends keyof BatchRecipe>(key: K, patch: Partial<BatchRecipe[K]>) {
     onRecipeChange({
@@ -90,6 +191,23 @@ export function BatchWorkspace({
         adjustments: { ...recipe.color.adjustments, ...patch }
       }
     });
+  }
+
+  function commitCustomHex(raw: string) {
+    const withHash = raw.trim().startsWith("#") ? raw.trim() : `#${raw.trim()}`;
+    const normalized = normalizeHexColor(withHash, recipe.export.customBg);
+    setCustomHexDraft(normalized.toUpperCase());
+    if (normalized !== recipe.export.customBg) {
+      updateRecipe("export", { customBg: normalized });
+    }
+  }
+
+  function submitSavePreset() {
+    const trimmed = presetNameInput.trim();
+    if (!trimmed) return;
+    onSavePreset(trimmed);
+    setPresetNameInput("");
+    setSavingPreset(false);
   }
 
   const transformSummary = (() => {
@@ -143,7 +261,15 @@ export function BatchWorkspace({
 
         <div className="batch-queue-list">
           {items.length === 0 ? (
-            <div className="batch-empty" onClick={onOpenFilePicker} role="button" tabIndex={0} onKeyDown={e => { if (e.key === "Enter" || e.key === " ") onOpenFilePicker(); }}>
+            <div
+              className="batch-empty"
+              onClick={onOpenFilePicker}
+              role="button"
+              tabIndex={0}
+              onKeyDown={e => {
+                if (e.key === "Enter" || e.key === " ") onOpenFilePicker();
+              }}
+            >
               <div className="upload-icon">↥</div>
               <strong>Drop multiple images here</strong>
               <span>or click + Add images above · PNG, JPG, WEBP, BMP</span>
@@ -151,9 +277,10 @@ export function BatchWorkspace({
           ) : (
             items.map(item => {
               const isProcessing = item.status === "processing";
-              const isDone = item.status === "done";
+              const isDone = item.status === "done" && Boolean(item.outputBlob);
               const isError = item.status === "error";
               const isCancelled = item.status === "cancelled";
+              const displayThumb = isDone && item.outputThumbnailUrl ? item.outputThumbnailUrl : item.thumbnailUrl;
 
               return (
                 <div
@@ -161,12 +288,23 @@ export function BatchWorkspace({
                   className={`batch-row ${isProcessing ? "active" : ""} ${isError ? "error" : ""}`}
                 >
                   <div className="batch-row-left">
-                    {item.thumbnailUrl ? (
-                      <img
-                        src={item.thumbnailUrl}
-                        alt={`${item.name} thumbnail`}
-                        className="batch-thumb"
-                      />
+                    {displayThumb ? (
+                      <button
+                        type="button"
+                        className={`batch-thumb-btn ${isDone ? "clickable" : ""}`}
+                        onClick={() => {
+                          if (isDone) setPreviewItemId(item.id);
+                        }}
+                        disabled={!isDone}
+                        aria-label={isDone ? `Preview ${item.name}` : `${item.name} thumbnail`}
+                        title={isDone ? `Preview ${item.name}` : undefined}
+                      >
+                        <img
+                          src={displayThumb}
+                          alt={`${item.name} ${isDone ? "output " : ""}thumbnail`}
+                          className="batch-thumb batch-checker"
+                        />
+                      </button>
                     ) : (
                       <div className="batch-thumb batch-thumb-placeholder">IMG</div>
                     )}
@@ -175,11 +313,13 @@ export function BatchWorkspace({
                         {item.name}
                       </div>
                       <div className="batch-row-dims">
-                        {item.width > 0 && item.height > 0
-                          ? `${item.width}×${item.height}`
+                        {isDone && item.outputWidth && item.outputHeight
+                          ? `${item.outputWidth} × ${item.outputHeight}`
+                          : item.width > 0 && item.height > 0
+                          ? `${item.width} × ${item.height}`
                           : "Unknown size"}
                         {" · "}
-                        {formatBytes(item.fileSize)}
+                        {formatBytes(isDone && item.outputSize ? item.outputSize : item.fileSize)}
                       </div>
                       {isError && item.error && (
                         <div className="batch-row-error-msg" role="alert">
@@ -191,10 +331,28 @@ export function BatchWorkspace({
 
                   <div className="batch-row-right">
                     {isDone && (
-                      <span className="batch-status done">
-                        <span className="batch-dot done" />
-                        Done · {item.outputWidth}×{item.outputHeight}
-                      </span>
+                      <>
+                        <span className="batch-status-pill done">Done</span>
+                        <button
+                          type="button"
+                          className="subtle batch-preview-btn"
+                          onClick={() => setPreviewItemId(item.id)}
+                          aria-label={`Preview ${item.name}`}
+                        >
+                          Preview
+                        </button>
+                        <button
+                          type="button"
+                          className="subtle batch-icon-btn"
+                          onClick={() => onDownloadItem(item.id)}
+                          aria-label={`Download ${item.outputName || item.name}`}
+                          title={`Download ${item.outputName || item.name}`}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3" />
+                          </svg>
+                        </button>
+                      </>
                     )}
 
                     {isProcessing && (
@@ -255,9 +413,109 @@ export function BatchWorkspace({
           )}
         </div>
 
+        {/* Floating Before / After Preview Modal centered over the batch queue */}
+        {previewItem && previewItem.outputThumbnailUrl && (
+          <div
+            className="batch-preview-backdrop"
+            role="presentation"
+            onClick={() => setPreviewItemId(null)}
+          >
+            <div
+              className="batch-preview-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="batch-preview-title"
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="batch-preview-head">
+                <div className="batch-preview-title-wrap">
+                  <strong id="batch-preview-title">{previewItem.name}</strong>
+                  <span className="batch-preview-dims">
+                    {previewItem.outputWidth ?? previewItem.width} × {previewItem.outputHeight ?? previewItem.height}
+                  </span>
+                </div>
+                <span className="batch-preview-tag">BEFORE / AFTER</span>
+              </div>
+
+              <div
+                ref={splitContainerRef}
+                className="batch-split-stage batch-checker"
+                onPointerDown={e => {
+                  draggingSplitRef.current = true;
+                  updateSplitFromClientX(e.clientX);
+                }}
+                role="slider"
+                tabIndex={0}
+                aria-label="Before and after comparison divider"
+                aria-valuemin={4}
+                aria-valuemax={96}
+                aria-valuenow={Math.round(previewSplit)}
+                onKeyDown={e => {
+                  if (e.key === "ArrowLeft") {
+                    e.preventDefault();
+                    setPreviewSplit(s => Math.max(4, s - 4));
+                  } else if (e.key === "ArrowRight") {
+                    e.preventDefault();
+                    setPreviewSplit(s => Math.min(96, s + 4));
+                  }
+                }}
+              >
+                {/* After layer (processed output on checkerboard) */}
+                <img
+                  src={previewItem.outputThumbnailUrl}
+                  alt={`Processed output of ${previewItem.name}`}
+                  className="batch-split-img"
+                  draggable={false}
+                />
+                <span className="batch-split-badge after">
+                  {recipe.cutout.enabled ? "Cutout" : "After"}
+                </span>
+
+                {/* Before layer (original image clipped to left side) */}
+                {previewBeforeUrl && (
+                  <div
+                    className="batch-split-before"
+                    style={{ clipPath: `inset(0 ${100 - previewSplit}% 0 0)` }}
+                  >
+                    <img
+                      src={previewBeforeUrl}
+                      alt={`Original ${previewItem.name}`}
+                      className="batch-split-img"
+                      draggable={false}
+                    />
+                    <span className="batch-split-badge before">Original</span>
+                  </div>
+                )}
+
+                {/* Vertical split handle */}
+                <div className="batch-split-handle" style={{ left: `${previewSplit}%` }}>
+                  <div className="batch-split-knob" aria-hidden="true">↔</div>
+                </div>
+              </div>
+
+              <div className="batch-preview-foot">
+                <button
+                  type="button"
+                  className="primary batch-preview-action"
+                  onClick={() => onDownloadItem(previewItem.id)}
+                >
+                  Download file
+                </button>
+                <button
+                  type="button"
+                  className="subtle batch-preview-action"
+                  onClick={() => setPreviewItemId(null)}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="batch-stage-foot">
           <span>Processing locally · {engine === "webgpu" ? "WebGPU" : "WebAssembly"}</span>
-          <span>
+          <span className="batch-stage-count">
             {completedCount} of {items.length} completed
             {failedCount > 0 ? ` · ${failedCount} failed` : ""}
           </span>
@@ -269,7 +527,148 @@ export function BatchWorkspace({
         <div className="batch-recipe-scroll">
           <div className="batch-recipe-heading">BATCH RECIPE</div>
 
-          {/* Card 1: Enhancement */}
+          {/* Preset Bar */}
+          <div className="batch-preset-bar">
+            <select
+              aria-label="Batch recipe preset"
+              className="batch-preset-select"
+              value={activePresetId}
+              disabled={running}
+              onChange={e => {
+                if (e.target.value) onSelectPreset(e.target.value);
+              }}
+            >
+              <option value="">Custom recipe</option>
+              <optgroup label="Starter presets">
+                {builtInPresets.map(p => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </optgroup>
+              {userPresets.length > 0 && (
+                <optgroup label="Saved presets">
+                  {userPresets.map(p => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+            <button
+              type="button"
+              className="subtle batch-preset-btn"
+              disabled={running}
+              onClick={() => {
+                setPresetNameInput(activePreset && !activePreset.builtIn ? activePreset.name : "");
+                setSavingPreset(v => !v);
+              }}
+            >
+              Save
+            </button>
+            {canDeleteActivePreset && (
+              <button
+                type="button"
+                className="batch-remove-btn"
+                disabled={running}
+                aria-label={`Delete preset ${activePreset?.name ?? ""}`}
+                title="Delete saved preset"
+                onClick={() => onDeletePreset(activePresetId)}
+              >
+                ×
+              </button>
+            )}
+          </div>
+
+          {savingPreset && (
+            <form
+              className="batch-preset-save-row"
+              onSubmit={e => {
+                e.preventDefault();
+                submitSavePreset();
+              }}
+            >
+              <input
+                type="text"
+                aria-label="New preset name"
+                placeholder="Preset name…"
+                value={presetNameInput}
+                maxLength={60}
+                autoFocus
+                onChange={e => setPresetNameInput(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="primary small-btn"
+                disabled={!presetNameInput.trim()}
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                className="subtle small-btn"
+                onClick={() => setSavingPreset(false)}
+              >
+                Cancel
+              </button>
+            </form>
+          )}
+
+          {/* Card 1: Background Cutout */}
+          <div className="insp-section batch-card">
+            <div className="batch-card-head">
+              <span className="insp-title">Background Cutout</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={recipe.cutout.enabled}
+                aria-label="Toggle Background Cutout"
+                className={`batch-switch ${recipe.cutout.enabled ? "on" : ""}`}
+                onClick={() => updateRecipe("cutout", { enabled: !recipe.cutout.enabled })}
+                disabled={running}
+              >
+                <span className="batch-switch-knob" />
+              </button>
+            </div>
+            {recipe.cutout.enabled ? (
+              <div className="insp-sub">
+                <label className="slider-field">
+                  <span>
+                    Edge Threshold <b>{(recipe.cutout.threshold / 100).toFixed(2)}</b>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Cutout edge threshold"
+                    min={0}
+                    max={100}
+                    value={recipe.cutout.threshold}
+                    disabled={running}
+                    onChange={e => updateRecipe("cutout", { threshold: Number(e.target.value) })}
+                  />
+                </label>
+                <label className="slider-field">
+                  <span>
+                    Feather <b>{recipe.cutout.feather.toFixed(1)} px</b>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Cutout feather radius"
+                    min={0}
+                    max={10}
+                    step={0.5}
+                    value={recipe.cutout.feather}
+                    disabled={running}
+                    onChange={e => updateRecipe("cutout", { feather: Number(e.target.value) })}
+                  />
+                </label>
+              </div>
+            ) : (
+              <p className="batch-card-summary">Local ORMBG subject extraction</p>
+            )}
+          </div>
+
+          {/* Card 2: Enhancement */}
           <div className="insp-section batch-card">
             <div className="batch-card-head">
               <span className="insp-title">Enhancement</span>
@@ -332,7 +731,7 @@ export function BatchWorkspace({
               )}
           </div>
 
-          {/* Card 2: Color & Tone */}
+          {/* Card 3: Color & Tone */}
           <div className="insp-section batch-card">
             <div className="batch-card-head">
               <span className="insp-title">Color &amp; Tone</span>
@@ -420,7 +819,7 @@ export function BatchWorkspace({
             )}
           </div>
 
-          {/* Card 3: Resize & Rotate */}
+          {/* Card 4: Resize & Rotate */}
           <div className="insp-section batch-card">
             <div className="batch-card-head">
               <span className="insp-title">Resize &amp; Rotate</span>
@@ -527,7 +926,137 @@ export function BatchWorkspace({
             )}
           </div>
 
-          {/* Card 4: Export Settings */}
+          {/* Card 5: Watermark */}
+          <div className="insp-section batch-card">
+            <div className="batch-card-head">
+              <span className="insp-title">Watermark</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={recipe.watermark.enabled}
+                aria-label="Toggle Watermark"
+                className={`batch-switch ${recipe.watermark.enabled ? "on" : ""}`}
+                onClick={() => updateRecipe("watermark", { enabled: !recipe.watermark.enabled })}
+                disabled={running}
+              >
+                <span className="batch-switch-knob" />
+              </button>
+            </div>
+            <input
+              type="text"
+              aria-label="Watermark text"
+              className="batch-wm-input"
+              value={recipe.watermark.text}
+              placeholder="Watermark text…"
+              maxLength={120}
+              disabled={running || !recipe.watermark.enabled}
+              onChange={e => updateRecipe("watermark", { text: e.target.value })}
+            />
+            {recipe.watermark.enabled && (
+              <>
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => setShowWatermarkControls(v => !v)}
+                  disabled={running}
+                >
+                  {showWatermarkControls ? "▾ Hide watermark options" : "▸ Position, size & style"}
+                </button>
+                {showWatermarkControls && (
+                  <div className="insp-sub">
+                    <label className="field">
+                      Position
+                      <select
+                        aria-label="Watermark position"
+                        value={recipe.watermark.position}
+                        disabled={running}
+                        onChange={e =>
+                          updateRecipe("watermark", { position: e.target.value as BatchWatermarkPosition })
+                        }
+                      >
+                        <option value="bottom-right">Bottom Right</option>
+                        <option value="bottom-left">Bottom Left</option>
+                        <option value="bottom-center">Bottom Center</option>
+                        <option value="top-right">Top Right</option>
+                        <option value="top-left">Top Left</option>
+                        <option value="top-center">Top Center</option>
+                        <option value="center">Center</option>
+                      </select>
+                    </label>
+                    <label className="slider-field">
+                      <span>
+                        Font Size <b>{recipe.watermark.fontSize}</b>
+                      </span>
+                      <input
+                        type="range"
+                        aria-label="Watermark font size"
+                        min={12}
+                        max={120}
+                        value={recipe.watermark.fontSize}
+                        disabled={running}
+                        onChange={e => updateRecipe("watermark", { fontSize: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label className="slider-field">
+                      <span>
+                        Opacity <b>{recipe.watermark.opacity}%</b>
+                      </span>
+                      <input
+                        type="range"
+                        aria-label="Watermark opacity"
+                        min={5}
+                        max={100}
+                        value={recipe.watermark.opacity}
+                        disabled={running}
+                        onChange={e => updateRecipe("watermark", { opacity: Number(e.target.value) })}
+                      />
+                    </label>
+                    <div className="batch-wm-colors">
+                      <label className="batch-color-chip">
+                        <span>Fill</span>
+                        <input
+                          type="color"
+                          aria-label="Watermark fill color"
+                          value={normalizeHexColor(recipe.watermark.color, "#ffffff")}
+                          disabled={running}
+                          onChange={e => updateRecipe("watermark", { color: e.target.value })}
+                        />
+                      </label>
+                      <label className="batch-color-chip">
+                        <span>Stroke</span>
+                        <input
+                          type="color"
+                          aria-label="Watermark stroke color"
+                          value={
+                            recipe.watermark.strokeColor === "none"
+                              ? "#000000"
+                              : normalizeHexColor(recipe.watermark.strokeColor, "#000000")
+                          }
+                          disabled={running || recipe.watermark.strokeColor === "none"}
+                          onChange={e => updateRecipe("watermark", { strokeColor: e.target.value })}
+                        />
+                      </label>
+                      <label className="check-pill">
+                        <input
+                          type="checkbox"
+                          checked={recipe.watermark.strokeColor !== "none"}
+                          disabled={running}
+                          onChange={e =>
+                            updateRecipe("watermark", {
+                              strokeColor: e.target.checked ? "#000000" : "none"
+                            })
+                          }
+                        />
+                        Outline
+                      </label>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Card 6: Export Settings */}
           <div className="insp-section batch-card">
             <div className="batch-card-head">
               <span className="insp-title">Export Settings</span>
@@ -541,6 +1070,39 @@ export function BatchWorkspace({
               </button>
             </div>
             <div className="batch-kv-list">
+              <div className="batch-kv">
+                <span>Background / Alpha</span>
+                {recipe.export.bgMode === "custom" ? (
+                  <div className="batch-hex-inline">
+                    <span>Custom</span>
+                    <input
+                      type="color"
+                      aria-label="Custom background swatch"
+                      className="batch-swatch-input"
+                      value={normalizeHexColor(recipe.export.customBg, "#f4f4f5")}
+                      disabled={running}
+                      onChange={e => updateRecipe("export", { customBg: e.target.value })}
+                    />
+                    <input
+                      type="text"
+                      aria-label="Custom background hex"
+                      className="batch-hex-text"
+                      value={customHexDraft}
+                      maxLength={7}
+                      disabled={running}
+                      onChange={e => {
+                        setCustomHexDraft(e.target.value);
+                        if (/^#[0-9a-fA-F]{6}$/.test(e.target.value.trim())) {
+                          updateRecipe("export", { customBg: e.target.value.trim().toLowerCase() });
+                        }
+                      }}
+                      onBlur={() => commitCustomHex(customHexDraft)}
+                    />
+                  </div>
+                ) : (
+                  <b>{bgModeLabel(recipe.export.bgMode)}</b>
+                )}
+              </div>
               <div className="batch-kv">
                 <span>Format</span>
                 <b>{formatLabel(recipe.export.format, recipe.export.quality)}</b>
@@ -621,10 +1183,39 @@ export function BatchWorkspace({
                     onChange={e => updateRecipe("export", { bgMode: e.target.value as BatchBgMode })}
                   >
                     <option value="transparent">Preserve transparency</option>
-                    <option value="white">White</option>
-                    <option value="black">Black</option>
+                    <option value="white">White (#FFFFFF)</option>
+                    <option value="black">Black (#000000)</option>
+                    <option value="custom">Custom hex color</option>
                   </select>
                 </label>
+
+                {recipe.export.bgMode === "custom" && (
+                  <div className="row-inputs">
+                    <input
+                      type="color"
+                      aria-label="Custom backdrop color picker"
+                      className="batch-swatch-input"
+                      value={normalizeHexColor(recipe.export.customBg, "#f4f4f5")}
+                      disabled={running}
+                      onChange={e => updateRecipe("export", { customBg: e.target.value })}
+                    />
+                    <input
+                      type="text"
+                      aria-label="Custom backdrop hex input"
+                      value={customHexDraft}
+                      maxLength={7}
+                      disabled={running}
+                      placeholder="#F4F4F5"
+                      onChange={e => {
+                        setCustomHexDraft(e.target.value);
+                        if (/^#[0-9a-fA-F]{6}$/.test(e.target.value.trim())) {
+                          updateRecipe("export", { customBg: e.target.value.trim().toLowerCase() });
+                        }
+                      }}
+                      onBlur={() => commitCustomHex(customHexDraft)}
+                    />
+                  </div>
+                )}
 
                 <label className="field">
                   Filename suffix

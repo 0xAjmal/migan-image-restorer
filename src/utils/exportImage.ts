@@ -22,6 +22,20 @@ export function encodeCanvas(canvas: HTMLCanvasElement, format: ExportFormat, qu
   });
 }
 
+export function flattenCanvasBackground(
+  sourceCanvas: HTMLCanvasElement,
+  effectiveBg: string
+): HTMLCanvasElement {
+  const flat = document.createElement("canvas");
+  flat.width = sourceCanvas.width;
+  flat.height = sourceCanvas.height;
+  const ctx = flat.getContext("2d")!;
+  ctx.fillStyle = effectiveBg;
+  ctx.fillRect(0, 0, flat.width, flat.height);
+  ctx.drawImage(sourceCanvas, 0, 0);
+  return flat;
+}
+
 export async function encodeCanvasWithTargetSize(
   sourceCanvas: HTMLCanvasElement,
   format: ExportFormat,
@@ -32,61 +46,70 @@ export async function encodeCanvasWithTargetSize(
 ): Promise<{ blob: Blob; width: number; height: number }> {
   let outCanvas = sourceCanvas;
   let ownsCanvas = false;
-  let blob = await encodeCanvas(outCanvas, format, format === "image/png" ? undefined : qualityPct / 100);
-  const targetBytes = targetKb > 0 ? targetKb * 1024 : 0;
 
-  if (targetBytes > 0 && blob.size > targetBytes && format !== "image/png") {
-    let lo = 10;
-    let hi = qualityPct;
-    let bestBlob: Blob | null = null;
-    while (lo <= hi) {
-      const mid = Math.floor((lo + hi) / 2);
-      const attempt = await encodeCanvas(outCanvas, format, mid / 100);
-      if (attempt.size <= targetBytes) {
-        bestBlob = attempt;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
+  if (effectiveBg && effectiveBg !== "transparent") {
+    outCanvas = flattenCanvasBackground(sourceCanvas, effectiveBg);
+    ownsCanvas = true;
+  }
 
-    if (!bestBlob) {
-      let scale = 0.85;
-      while (scale >= 0.25) {
-        const scaled = resizeCanvas(
-          sourceCanvas,
-          sourceCanvas.width * scale,
-          sourceCanvas.height * scale,
-          resizeMode,
-          effectiveBg
-        );
-        const attempt = await encodeCanvas(scaled, format, 0.55);
+  try {
+    let blob = await encodeCanvas(outCanvas, format, format === "image/png" ? undefined : qualityPct / 100);
+    const targetBytes = targetKb > 0 ? targetKb * 1024 : 0;
+
+    if (targetBytes > 0 && blob.size > targetBytes && format !== "image/png") {
+      let lo = 10;
+      let hi = qualityPct;
+      let bestBlob: Blob | null = null;
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const attempt = await encodeCanvas(outCanvas, format, mid / 100);
         if (attempt.size <= targetBytes) {
-          if (ownsCanvas) {
-            outCanvas.width = 0;
-            outCanvas.height = 0;
-          }
-          outCanvas = scaled;
-          ownsCanvas = true;
           bestBlob = attempt;
-          break;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
         }
-        scaled.width = 0;
-        scaled.height = 0;
-        scale *= 0.8;
+      }
+
+      if (!bestBlob) {
+        let scale = 0.85;
+        while (scale >= 0.25) {
+          const scaled = resizeCanvas(
+            sourceCanvas,
+            sourceCanvas.width * scale,
+            sourceCanvas.height * scale,
+            resizeMode,
+            effectiveBg
+          );
+          const attempt = await encodeCanvas(scaled, format, 0.55);
+          if (attempt.size <= targetBytes) {
+            if (ownsCanvas) {
+              outCanvas.width = 0;
+              outCanvas.height = 0;
+            }
+            outCanvas = scaled;
+            ownsCanvas = true;
+            bestBlob = attempt;
+            break;
+          }
+          scaled.width = 0;
+          scaled.height = 0;
+          scale *= 0.8;
+        }
+      }
+
+      if (bestBlob) {
+        blob = bestBlob;
       }
     }
 
-    if (bestBlob) {
-      blob = bestBlob;
+    const width = outCanvas.width;
+    const height = outCanvas.height;
+    return { blob, width, height };
+  } finally {
+    if (ownsCanvas) {
+      outCanvas.width = 0;
+      outCanvas.height = 0;
     }
   }
-
-  const width = outCanvas.width;
-  const height = outCanvas.height;
-  if (ownsCanvas) {
-    outCanvas.width = 0;
-    outCanvas.height = 0;
-  }
-  return { blob, width, height };
 }

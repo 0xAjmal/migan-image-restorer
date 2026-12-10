@@ -1,0 +1,374 @@
+import {
+  DEFAULT_BATCH_RECIPE,
+  normalizeHexColor,
+  type BatchBgMode,
+  type BatchEnhanceMode,
+  type BatchRecipe,
+  type BatchRotateDeg,
+  type BatchWatermarkPosition
+} from "./batchRunner";
+import { type ExportFormat } from "./exportImage";
+import { DEFAULT_ADJUSTMENTS, type AdjustmentValues, type ResizeMode } from "./imageOps";
+
+export const ACTIVE_RECIPE_STORAGE_KEY = "kroma:batch:active-recipe:v1";
+export const USER_PRESETS_STORAGE_KEY = "kroma:batch:user-presets:v1";
+
+export interface BatchPreset {
+  id: string;
+  name: string;
+  builtIn?: boolean;
+  recipe: BatchRecipe;
+}
+
+export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
+  {
+    id: "builtin-ecommerce-cutout",
+    name: "E-commerce Cutout",
+    builtIn: true,
+    recipe: {
+      ...DEFAULT_BATCH_RECIPE,
+      cutout: { enabled: true, threshold: 50, feather: 1.5 },
+      color: { enabled: false, adjustments: { ...DEFAULT_ADJUSTMENTS } },
+      enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, enabled: false },
+      transform: { ...DEFAULT_BATCH_RECIPE.transform, enabled: false },
+      watermark: { ...DEFAULT_BATCH_RECIPE.watermark, enabled: false },
+      export: {
+        format: "image/webp",
+        quality: 90,
+        targetKb: "",
+        suffix: "-cutout",
+        bgMode: "custom",
+        customBg: "#f4f4f5"
+      }
+    }
+  },
+  {
+    id: "builtin-social-watermark",
+    name: "Social Watermark",
+    builtIn: true,
+    recipe: {
+      ...DEFAULT_BATCH_RECIPE,
+      cutout: { ...DEFAULT_BATCH_RECIPE.cutout, enabled: false },
+      color: { enabled: false, adjustments: { ...DEFAULT_ADJUSTMENTS } },
+      enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, enabled: false },
+      transform: {
+        ...DEFAULT_BATCH_RECIPE.transform,
+        enabled: true,
+        resizeEnabled: true,
+        width: 1080,
+        height: 1080,
+        mode: "fit"
+      },
+      watermark: {
+        ...DEFAULT_BATCH_RECIPE.watermark,
+        enabled: true,
+        text: "KROMA STUDIO",
+        position: "bottom-right",
+        fontSize: 32,
+        opacity: 70
+      },
+      export: {
+        format: "image/webp",
+        quality: 88,
+        targetKb: "",
+        suffix: "-social",
+        bgMode: "transparent",
+        customBg: "#ffffff"
+      }
+    }
+  },
+  {
+    id: "builtin-webp-optimize",
+    name: "WebP Optimize",
+    builtIn: true,
+    recipe: {
+      ...DEFAULT_BATCH_RECIPE,
+      cutout: { ...DEFAULT_BATCH_RECIPE.cutout, enabled: false },
+      color: { enabled: false, adjustments: { ...DEFAULT_ADJUSTMENTS } },
+      enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, enabled: false },
+      transform: { ...DEFAULT_BATCH_RECIPE.transform, enabled: false },
+      watermark: { ...DEFAULT_BATCH_RECIPE.watermark, enabled: false },
+      export: {
+        format: "image/webp",
+        quality: 85,
+        targetKb: "500",
+        suffix: "-web",
+        bgMode: "transparent",
+        customBg: "#ffffff"
+      }
+    }
+  }
+];
+
+const VALID_ENHANCE_MODES = new Set<BatchEnhanceMode>(["span2x", "span4x", "sharpen", "sharpen_grain"]);
+const VALID_RESIZE_MODES = new Set<ResizeMode>(["fit", "fill", "stretch"]);
+const VALID_ROTATE_DEGS = new Set<BatchRotateDeg>([0, 90, 180, 270]);
+const VALID_EXPORT_FORMATS = new Set<ExportFormat>(["image/png", "image/jpeg", "image/webp"]);
+const VALID_BG_MODES = new Set<BatchBgMode>(["transparent", "white", "black", "custom"]);
+const VALID_WATERMARK_POSITIONS = new Set<BatchWatermarkPosition>([
+  "top-left",
+  "top-center",
+  "top-right",
+  "center",
+  "bottom-left",
+  "bottom-center",
+  "bottom-right"
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, value));
+}
+
+function asBool(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function asString(value: unknown, fallback: string, maxLen = 120): string {
+  return typeof value === "string" ? value.slice(0, maxLen) : fallback;
+}
+
+function sanitizeAdjustments(raw: unknown): AdjustmentValues {
+  if (!isRecord(raw)) return { ...DEFAULT_ADJUSTMENTS };
+  return {
+    brightness: clampNumber(raw.brightness, -100, 100, DEFAULT_ADJUSTMENTS.brightness),
+    contrast: clampNumber(raw.contrast, -100, 100, DEFAULT_ADJUSTMENTS.contrast),
+    saturation: clampNumber(raw.saturation, -100, 100, DEFAULT_ADJUSTMENTS.saturation),
+    exposure: clampNumber(raw.exposure, -100, 100, DEFAULT_ADJUSTMENTS.exposure),
+    temperature: clampNumber(raw.temperature, -100, 100, DEFAULT_ADJUSTMENTS.temperature),
+    tint: clampNumber(raw.tint, -100, 100, DEFAULT_ADJUSTMENTS.tint),
+    grayscale: asBool(raw.grayscale, DEFAULT_ADJUSTMENTS.grayscale),
+    vignette: clampNumber(raw.vignette, 0, 100, DEFAULT_ADJUSTMENTS.vignette),
+    blur: clampNumber(raw.blur, 0, 20, DEFAULT_ADJUSTMENTS.blur),
+    pixelate: clampNumber(raw.pixelate, 1, 40, DEFAULT_ADJUSTMENTS.pixelate)
+  };
+}
+
+/**
+ * Validates and normalizes an untrusted JSON object against DEFAULT_BATCH_RECIPE.
+ */
+export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
+  const root = isRecord(raw) ? raw : {};
+  const cutoutRaw = isRecord(root.cutout) ? root.cutout : {};
+  const enhRaw = isRecord(root.enhancement) ? root.enhancement : {};
+  const colorRaw = isRecord(root.color) ? root.color : {};
+  const transRaw = isRecord(root.transform) ? root.transform : {};
+  const wmRaw = isRecord(root.watermark) ? root.watermark : {};
+  const expRaw = isRecord(root.export) ? root.export : {};
+
+  const enhanceMode = VALID_ENHANCE_MODES.has(enhRaw.mode as BatchEnhanceMode)
+    ? (enhRaw.mode as BatchEnhanceMode)
+    : DEFAULT_BATCH_RECIPE.enhancement.mode;
+
+  const resizeMode = VALID_RESIZE_MODES.has(transRaw.mode as ResizeMode)
+    ? (transRaw.mode as ResizeMode)
+    : DEFAULT_BATCH_RECIPE.transform.mode;
+
+  const rotateDeg = VALID_ROTATE_DEGS.has(transRaw.rotateDeg as BatchRotateDeg)
+    ? (transRaw.rotateDeg as BatchRotateDeg)
+    : DEFAULT_BATCH_RECIPE.transform.rotateDeg;
+
+  const wmPos = VALID_WATERMARK_POSITIONS.has(wmRaw.position as BatchWatermarkPosition)
+    ? (wmRaw.position as BatchWatermarkPosition)
+    : DEFAULT_BATCH_RECIPE.watermark.position;
+
+  const exportFormat = VALID_EXPORT_FORMATS.has(expRaw.format as ExportFormat)
+    ? (expRaw.format as ExportFormat)
+    : DEFAULT_BATCH_RECIPE.export.format;
+
+  const bgMode = VALID_BG_MODES.has(expRaw.bgMode as BatchBgMode)
+    ? (expRaw.bgMode as BatchBgMode)
+    : DEFAULT_BATCH_RECIPE.export.bgMode;
+
+  const rawStroke = asString(wmRaw.strokeColor, DEFAULT_BATCH_RECIPE.watermark.strokeColor, 16);
+  const strokeColor =
+    rawStroke === "none"
+      ? "none"
+      : normalizeHexColor(rawStroke, DEFAULT_BATCH_RECIPE.watermark.strokeColor);
+
+  const rawTargetKb = asString(expRaw.targetKb, DEFAULT_BATCH_RECIPE.export.targetKb, 10).trim();
+  const targetKb = rawTargetKb === "" || /^\d+$/.test(rawTargetKb) ? rawTargetKb : "";
+
+  return {
+    cutout: {
+      enabled: asBool(cutoutRaw.enabled, DEFAULT_BATCH_RECIPE.cutout.enabled),
+      threshold: clampNumber(cutoutRaw.threshold, 0, 100, DEFAULT_BATCH_RECIPE.cutout.threshold),
+      feather: clampNumber(cutoutRaw.feather, 0, 20, DEFAULT_BATCH_RECIPE.cutout.feather)
+    },
+    enhancement: {
+      enabled: asBool(enhRaw.enabled, DEFAULT_BATCH_RECIPE.enhancement.enabled),
+      mode: enhanceMode,
+      detailAmount: clampNumber(enhRaw.detailAmount, 0, 100, DEFAULT_BATCH_RECIPE.enhancement.detailAmount),
+      grainAmount: clampNumber(enhRaw.grainAmount, 0, 100, DEFAULT_BATCH_RECIPE.enhancement.grainAmount)
+    },
+    color: {
+      enabled: asBool(colorRaw.enabled, DEFAULT_BATCH_RECIPE.color.enabled),
+      adjustments: sanitizeAdjustments(colorRaw.adjustments)
+    },
+    transform: {
+      enabled: asBool(transRaw.enabled, DEFAULT_BATCH_RECIPE.transform.enabled),
+      resizeEnabled: asBool(transRaw.resizeEnabled, DEFAULT_BATCH_RECIPE.transform.resizeEnabled),
+      width: Math.round(clampNumber(transRaw.width, 1, 8192, DEFAULT_BATCH_RECIPE.transform.width)),
+      height: Math.round(clampNumber(transRaw.height, 1, 8192, DEFAULT_BATCH_RECIPE.transform.height)),
+      mode: resizeMode,
+      rotateDeg,
+      flipH: asBool(transRaw.flipH, DEFAULT_BATCH_RECIPE.transform.flipH),
+      flipV: asBool(transRaw.flipV, DEFAULT_BATCH_RECIPE.transform.flipV)
+    },
+    watermark: {
+      enabled: asBool(wmRaw.enabled, DEFAULT_BATCH_RECIPE.watermark.enabled),
+      text: asString(wmRaw.text, DEFAULT_BATCH_RECIPE.watermark.text, 120),
+      position: wmPos,
+      fontSize: Math.round(clampNumber(wmRaw.fontSize, 10, 140, DEFAULT_BATCH_RECIPE.watermark.fontSize)),
+      opacity: Math.round(clampNumber(wmRaw.opacity, 5, 100, DEFAULT_BATCH_RECIPE.watermark.opacity)),
+      color: normalizeHexColor(
+        asString(wmRaw.color, DEFAULT_BATCH_RECIPE.watermark.color, 16),
+        DEFAULT_BATCH_RECIPE.watermark.color
+      ),
+      strokeColor
+    },
+    export: {
+      format: exportFormat,
+      quality: Math.round(clampNumber(expRaw.quality, 10, 100, DEFAULT_BATCH_RECIPE.export.quality)),
+      targetKb,
+      suffix: asString(expRaw.suffix, DEFAULT_BATCH_RECIPE.export.suffix, 64),
+      bgMode,
+      customBg: normalizeHexColor(
+        asString(expRaw.customBg, DEFAULT_BATCH_RECIPE.export.customBg, 16),
+        DEFAULT_BATCH_RECIPE.export.customBg
+      )
+    }
+  };
+}
+
+function getDefaultStorage(): Storage | null {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Ignore storage access errors (private mode / restricted environments)
+  }
+  return null;
+}
+
+export function loadActiveBatchRecipe(storage: Storage | null = getDefaultStorage()): BatchRecipe {
+  if (!storage) return sanitizeBatchRecipe(DEFAULT_BATCH_RECIPE);
+  try {
+    const raw = storage.getItem(ACTIVE_RECIPE_STORAGE_KEY);
+    if (!raw) return sanitizeBatchRecipe(DEFAULT_BATCH_RECIPE);
+    const parsed: unknown = JSON.parse(raw);
+    return sanitizeBatchRecipe(parsed);
+  } catch {
+    return sanitizeBatchRecipe(DEFAULT_BATCH_RECIPE);
+  }
+}
+
+export function saveActiveBatchRecipe(
+  recipe: BatchRecipe,
+  storage: Storage | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(ACTIVE_RECIPE_STORAGE_KEY, JSON.stringify(sanitizeBatchRecipe(recipe)));
+  } catch {
+    // Ignore quota / private browsing storage failures
+  }
+}
+
+export function loadUserBatchPresets(storage: Storage | null = getDefaultStorage()): BatchPreset[] {
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(USER_PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const result: BatchPreset[] = [];
+    const seenIds = new Set<string>();
+    for (const entry of parsed) {
+      if (!isRecord(entry)) continue;
+      const id = asString(entry.id, "", 80).trim();
+      const name = asString(entry.name, "", 80).trim();
+      if (!id || !name || seenIds.has(id)) continue;
+      seenIds.add(id);
+      result.push({
+        id,
+        name,
+        builtIn: false,
+        recipe: sanitizeBatchRecipe(entry.recipe)
+      });
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+export function saveUserBatchPresets(
+  presets: BatchPreset[],
+  storage: Storage | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  try {
+    const clean = presets
+      .filter(p => !p.builtIn && p.id.trim() && p.name.trim())
+      .map(p => ({
+        id: p.id.trim(),
+        name: p.name.trim(),
+        recipe: sanitizeBatchRecipe(p.recipe)
+      }));
+    storage.setItem(USER_PRESETS_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    // Ignore storage write failures
+  }
+}
+
+export function getAllBatchPresets(storage: Storage | null = getDefaultStorage()): BatchPreset[] {
+  return [...BUILTIN_BATCH_PRESETS, ...loadUserBatchPresets(storage)];
+}
+
+export function upsertUserBatchPreset(
+  name: string,
+  recipe: BatchRecipe,
+  storage: Storage | null = getDefaultStorage()
+): { preset: BatchPreset; userPresets: BatchPreset[] } {
+  const trimmed = name.trim().slice(0, 60);
+  if (!trimmed) {
+    throw new Error("Preset name cannot be empty.");
+  }
+  const existing = loadUserBatchPresets(storage);
+  const matchIdx = existing.findIndex(p => p.name.toLowerCase() === trimmed.toLowerCase());
+  const sanitized = sanitizeBatchRecipe(recipe);
+
+  let preset: BatchPreset;
+  let next: BatchPreset[];
+  if (matchIdx >= 0) {
+    preset = { ...existing[matchIdx], name: trimmed, recipe: sanitized };
+    next = existing.map((p, i) => (i === matchIdx ? preset : p));
+  } else {
+    const slug = trimmed
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    const id = `user-${slug || "preset"}-${Date.now()}`;
+    preset = { id, name: trimmed, builtIn: false, recipe: sanitized };
+    next = [...existing, preset];
+  }
+
+  saveUserBatchPresets(next, storage);
+  return { preset, userPresets: next };
+}
+
+export function deleteUserBatchPreset(
+  id: string,
+  storage: Storage | null = getDefaultStorage()
+): BatchPreset[] {
+  const existing = loadUserBatchPresets(storage);
+  const next = existing.filter(p => p.id !== id);
+  saveUserBatchPresets(next, storage);
+  return next;
+}
