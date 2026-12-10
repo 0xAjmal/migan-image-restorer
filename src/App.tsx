@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
+import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
 import { ExportModal } from "./components/ExportModal";
 import { RecoveryBanner } from "./components/RecoveryBanner";
+import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
 import {
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -305,6 +307,8 @@ export default function App() {
   const busyRef = useRef<boolean>(false);
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
+  const [stageDragOver, setStageDragOver] = useState(false);
+  const [loadingSampleId, setLoadingSampleId] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [docVersion, setDocVersion] = useState(0);
   const [maskVersion, setMaskVersion] = useState(0);
@@ -1218,8 +1222,32 @@ export default function App() {
       setStatus("ready");
       setMessage("Image loaded. Use Restore, Edit, Outpaint, Enhance, or Cutout tabs above.");
     };
-    img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode this image."); };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      setStatus("error");
+      setMessage("Could not decode this image.");
+    };
     img.src = url;
+  }
+
+  async function handleOpenSample(sample: SampleImage) {
+    if (busy || loadingSampleId) return;
+    const startDocId = docIdRef.current;
+    setLoadingSampleId(sample.id);
+    setStatus("loading");
+    setMessage(`Loading sample "${sample.label}"…`);
+    try {
+      const file = await fetchSampleAsFile(sample);
+      if (docIdRef.current !== startDocId) return;
+      openImage(file);
+    } catch (err) {
+      if (docIdRef.current !== startDocId) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      setStatus("error");
+      setMessage(detail);
+    } finally {
+      setLoadingSampleId(prev => (prev === sample.id ? null : prev));
+    }
   }
 
   async function resumeSession() {
@@ -3037,9 +3065,22 @@ export default function App() {
 
               <div
                 ref={stageRef}
-                className="canvas-stage"
-                onDragOver={e => e.preventDefault()}
-                onDrop={e => { e.preventDefault(); openImage(e.dataTransfer.files?.[0]); }}
+                className={`canvas-stage${stageDragOver ? " drag-over" : ""}`}
+                onDragOver={e => {
+                  e.preventDefault();
+                  if (!busy) setStageDragOver(true);
+                }}
+                onDragLeave={e => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setStageDragOver(false);
+                  }
+                }}
+                onDrop={e => {
+                  e.preventDefault();
+                  setStageDragOver(false);
+                  if (busy) return;
+                  openImage(e.dataTransfer.files?.[0]);
+                }}
               >
                 <div
                   className="canvas-viewport"
@@ -3140,7 +3181,18 @@ export default function App() {
                     </div>
                   )}
                 </div>
-                {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image here</strong><span>Paste with Ctrl+V or click Open image above</span></div>}
+                {!fileName && (
+                  <EmptyCanvasDropzone
+                    samples={SAMPLE_IMAGES}
+                    dragOver={stageDragOver}
+                    disabled={busy || Boolean(loadingSampleId)}
+                    loadingSampleId={loadingSampleId}
+                    onBrowse={() => {
+                      if (!busy && !loadingSampleId) fileRef.current?.click();
+                    }}
+                    onSelectSample={handleOpenSample}
+                  />
+                )}
               </div>
 
               <div className="canvas-foot">

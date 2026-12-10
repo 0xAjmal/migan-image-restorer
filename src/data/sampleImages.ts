@@ -1,0 +1,80 @@
+export interface SampleImage {
+  id: string;
+  label: string;
+  alt: string;
+  fileName: string;
+  src: string;
+  mimeType: "image/webp";
+  license: string;
+}
+
+export const SAMPLE_IMAGES: readonly SampleImage[] = [
+  {
+    id: "remove-sign",
+    label: "Remove sign",
+    alt: "City night street photo with prominent neon signs",
+    fileName: "sample-remove-sign.webp",
+    src: "./samples/remove-sign.webp",
+    mimeType: "image/webp",
+    license: "CC0"
+  },
+  {
+    id: "repair-photo",
+    label: "Repair photo",
+    alt: "Vintage archival family portrait photograph",
+    fileName: "sample-repair-photo.webp",
+    src: "./samples/repair-photo.webp",
+    mimeType: "image/webp",
+    license: "Public Domain (CC0)"
+  },
+  {
+    id: "expand-scene",
+    label: "Expand scene",
+    alt: "Coastal mountain cliffs and ocean landscape",
+    fileName: "sample-expand-scene.webp",
+    src: "./samples/expand-scene.webp",
+    mimeType: "image/webp",
+    license: "CC0"
+  },
+  {
+    id: "enhance-light",
+    label: "Enhance light",
+    alt: "Warm indoor cafe table with coffee cups",
+    fileName: "sample-enhance-light.webp",
+    src: "./samples/enhance-light.webp",
+    mimeType: "image/webp",
+    license: "CC0"
+  }
+];
+
+export async function fetchSampleAsFile(
+  sample: SampleImage,
+  fetcher: typeof fetch = fetch
+): Promise<File> {
+  let response: Response;
+  try {
+    response = await fetcher(sample.src);
+  } catch {
+    throw new Error(`Could not load sample "${sample.label}". Check your connection or try again.`);
+  }
+
+  if (!response.ok) {
+    if (response.status === 503) {
+      throw new Error(`Sample "${sample.label}" is not cached for offline use yet.`);
+    }
+    throw new Error(`Could not load sample "${sample.label}" (HTTP ${response.status}).`);
+  }
+
+  const contentType = response.headers.get("content-type") || "";
+  if (contentType.includes("text/html")) {
+    throw new Error(`Sample "${sample.label}" returned an unexpected response.`);
+  }
+
+  const blob = await response.blob();
+  if (blob.size === 0) {
+    throw new Error(`Sample "${sample.label}" is empty.`);
+  }
+
+  const resolvedType = blob.type && blob.type.startsWith("image/") ? blob.type : sample.mimeType;
+  return new File([blob], sample.fileName, { type: resolvedType });
+}
