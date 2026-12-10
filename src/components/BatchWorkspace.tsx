@@ -1,15 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
+  BATCH_MAX_ENHANCEMENT_STEPS,
   computeRecipeHash,
+  createBatchEnhanceStep,
   isBatchItemOutdated,
   isDefaultAdjustments,
   normalizeHexColor,
+  prepareWatermarkLogoDataUrl,
   type BatchBgMode,
   type BatchEnhanceMode,
+  type BatchEnhanceStep,
   type BatchQueueItem,
   type BatchRecipe,
   type BatchRotateDeg,
+  type BatchWatermarkKind,
+  type BatchWatermarkLayout,
   type BatchWatermarkPosition
 } from "../utils/batchRunner";
 import { formatBytes, type ExportFormat } from "../utils/exportImage";
@@ -83,6 +89,24 @@ function bgModeLabel(bgMode: BatchBgMode): string {
   return "Transparent";
 }
 
+const ENHANCE_MODE_LABELS: Record<BatchEnhanceMode, string> = {
+  denoise: "AI Denoise (1x)",
+  face_restore: "AI Face Restore (1x)",
+  span2x: "2× AI Upscale (SPAN)",
+  span4x: "4× AI Upscale (ClearReality)",
+  sharpen: "Sharpen (CPU, No Grain)",
+  sharpen_grain: "Sharpen + Grain (CPU)"
+};
+
+const ENHANCE_ADD_ORDER: BatchEnhanceMode[] = [
+  "denoise",
+  "face_restore",
+  "span2x",
+  "sharpen",
+  "span4x",
+  "sharpen_grain"
+];
+
 export function BatchWorkspace({
   items,
   recipe,
@@ -114,6 +138,11 @@ export function BatchWorkspace({
   const [showTransformControls, setShowTransformControls] = useState(false);
   const [showWatermarkControls, setShowWatermarkControls] = useState(false);
   const [showExportControls, setShowExportControls] = useState(false);
+  const [expandedStepId, setExpandedStepId] = useState<string | null>(
+    recipe.enhancement.steps[0]?.id ?? null
+  );
+  const [logoUploadError, setLogoUploadError] = useState<string | null>(null);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [widthDraft, setWidthDraft] = useState(String(recipe.transform.width));
   const [heightDraft, setHeightDraft] = useState(String(recipe.transform.height));
@@ -286,6 +315,58 @@ export function BatchWorkspace({
         ...patch
       }
     });
+  }
+
+  function updateEnhancementSteps(nextSteps: BatchEnhanceStep[], enabled = recipe.enhancement.enabled) {
+    updateRecipe("enhancement", { enabled, steps: nextSteps });
+  }
+
+  function addEnhancementStep() {
+    if (recipe.enhancement.steps.length >= BATCH_MAX_ENHANCEMENT_STEPS) return;
+    const usedModes = new Set(recipe.enhancement.steps.map(s => s.mode));
+    const nextMode = ENHANCE_ADD_ORDER.find(m => !usedModes.has(m)) ?? "span2x";
+    const step = createBatchEnhanceStep(nextMode);
+    updateEnhancementSteps([...recipe.enhancement.steps, step], true);
+    setExpandedStepId(step.id);
+  }
+
+  function updateEnhancementStep(stepId: string, patch: Partial<BatchEnhanceStep>) {
+    updateEnhancementSteps(
+      recipe.enhancement.steps.map(step => (step.id === stepId ? { ...step, ...patch } : step))
+    );
+  }
+
+  function moveEnhancementStep(index: number, direction: -1 | 1) {
+    const target = index + direction;
+    if (target < 0 || target >= recipe.enhancement.steps.length) return;
+    const next = [...recipe.enhancement.steps];
+    const [moved] = next.splice(index, 1);
+    next.splice(target, 0, moved);
+    updateEnhancementSteps(next);
+  }
+
+  function removeEnhancementStep(stepId: string) {
+    const next = recipe.enhancement.steps.filter(step => step.id !== stepId);
+    updateEnhancementSteps(next);
+    if (expandedStepId === stepId) {
+      setExpandedStepId(next[0]?.id ?? null);
+    }
+  }
+
+  async function handleLogoFileSelected(file: File | null) {
+    if (!file) return;
+    setLogoUploadError(null);
+    try {
+      const prepared = await prepareWatermarkLogoDataUrl(file);
+      updateRecipe("watermark", {
+        enabled: true,
+        kind: "logo",
+        logoDataUrl: prepared.dataUrl,
+        logoName: prepared.name
+      });
+    } catch (err) {
+      setLogoUploadError(err instanceof Error ? err.message : "Could not load logo image.");
+    }
   }
 
   function commitCustomHex(raw: string) {
@@ -853,7 +934,16 @@ export function BatchWorkspace({
                 aria-checked={recipe.enhancement.enabled}
                 aria-label="Toggle Enhancement"
                 className={`batch-switch ${recipe.enhancement.enabled ? "on" : ""}`}
-                onClick={() => updateRecipe("enhancement", { enabled: !recipe.enhancement.enabled })}
+                onClick={() => {
+                  const nextEnabled = !recipe.enhancement.enabled;
+                  if (nextEnabled && recipe.enhancement.steps.length === 0) {
+                    const step = createBatchEnhanceStep("span2x");
+                    updateEnhancementSteps([step], true);
+                    setExpandedStepId(step.id);
+                  } else {
+                    updateRecipe("enhancement", { enabled: nextEnabled });
+                  }
+                }}
                 disabled={running}
               >
                 <span className="batch-switch-knob" />
@@ -862,86 +952,183 @@ export function BatchWorkspace({
             {!recipe.enhancement.enabled ? (
               <p className="batch-card-summary">Off · skipped on run</p>
             ) : (
-              <>
-                <select
-                  aria-label="Enhancement model"
-                  className="full-select"
-                  value={recipe.enhancement.mode}
-                  onChange={e => updateRecipe("enhancement", { mode: e.target.value as BatchEnhanceMode })}
-                  disabled={running}
+              <div className="batch-step-list">
+                {recipe.enhancement.steps.map((step, index) => {
+                  const isExpanded = expandedStepId === step.id;
+                  return (
+                    <div
+                      key={step.id}
+                      className={`batch-step-item ${isExpanded ? "expanded" : ""} ${!step.enabled ? "disabled" : ""}`}
+                    >
+                      <div className="batch-step-row">
+                        <input
+                          type="checkbox"
+                          className="batch-step-check"
+                          aria-label={`Enable step ${index + 1}`}
+                          checked={step.enabled}
+                          disabled={running}
+                          onChange={e => updateEnhancementStep(step.id, { enabled: e.target.checked })}
+                        />
+                        <button
+                          type="button"
+                          className="batch-step-title-btn"
+                          aria-expanded={isExpanded}
+                          disabled={running}
+                          onClick={() => setExpandedStepId(isExpanded ? null : step.id)}
+                        >
+                          <span className="batch-step-label">
+                            {index + 1}. {ENHANCE_MODE_LABELS[step.mode]}
+                          </span>
+                        </button>
+                        <div className="batch-step-actions">
+                          <button
+                            type="button"
+                            className="batch-step-icon-btn"
+                            aria-label={`Move step ${index + 1} up`}
+                            title="Move up"
+                            disabled={running || index === 0}
+                            onClick={() => moveEnhancementStep(index, -1)}
+                          >
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                              <path d="M5 15l7-7 7 7" />
+                            </svg>
+                          </button>
+                          <button
+                            type="button"
+                            className="batch-step-icon-btn"
+                            aria-label={`Move step ${index + 1} down`}
+                            title="Move down"
+                            disabled={running || index === recipe.enhancement.steps.length - 1}
+                            onClick={() => moveEnhancementStep(index, 1)}
+                          >
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                              <path d="M19 9l-7 7-7-7" />
+                            </svg>
+                          </button>
+                          <button
+                            type="button"
+                            className="batch-step-icon-btn danger"
+                            aria-label={`Remove step ${index + 1}`}
+                            title="Remove step"
+                            disabled={running}
+                            onClick={() => removeEnhancementStep(step.id)}
+                          >
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                              <path d="M6 18L18 6M6 6l12 12" />
+                            </svg>
+                          </button>
+                        </div>
+                      </div>
+                      {isExpanded && (
+                        <div className="batch-step-body">
+                          <select
+                            aria-label={`Enhancement model for step ${index + 1}`}
+                            className="full-select"
+                            value={step.mode}
+                            disabled={running}
+                            onChange={e =>
+                              updateEnhancementStep(step.id, { mode: e.target.value as BatchEnhanceMode })
+                            }
+                          >
+                            <option value="denoise">AI Denoise (1x)</option>
+                            <option value="face_restore">AI Face Restore (1x)</option>
+                            <option value="span2x">2× AI Upscale (SPAN)</option>
+                            <option value="span4x">4× AI Upscale (ClearReality)</option>
+                            <option value="sharpen">Sharpen (CPU, No Grain)</option>
+                            <option value="sharpen_grain">Sharpen + Grain (CPU)</option>
+                          </select>
+                          {(step.mode === "denoise" || step.mode === "face_restore") && (
+                            <div className="insp-sub">
+                              {step.mode === "face_restore" && (
+                                <label className="slider-field">
+                                  <span>
+                                    Fidelity <b>{step.fidelityAmount}%</b>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    aria-label={`Step ${index + 1} fidelity`}
+                                    min={0}
+                                    max={100}
+                                    value={step.fidelityAmount}
+                                    disabled={running}
+                                    onChange={e =>
+                                      updateEnhancementStep(step.id, { fidelityAmount: Number(e.target.value) })
+                                    }
+                                  />
+                                </label>
+                              )}
+                              <label className="slider-field">
+                                <span>
+                                  Blend <b>{step.blendAmount}%</b>
+                                </span>
+                                <input
+                                  type="range"
+                                  aria-label={`Step ${index + 1} blend`}
+                                  min={0}
+                                  max={100}
+                                  value={step.blendAmount}
+                                  disabled={running}
+                                  onChange={e =>
+                                    updateEnhancementStep(step.id, { blendAmount: Number(e.target.value) })
+                                  }
+                                />
+                              </label>
+                            </div>
+                          )}
+                          {(step.mode === "sharpen" || step.mode === "sharpen_grain") && (
+                            <div className="insp-sub">
+                              <label className="slider-field">
+                                <span>
+                                  Strength <b>{step.detailAmount}%</b>
+                                </span>
+                                <input
+                                  type="range"
+                                  aria-label={`Step ${index + 1} strength`}
+                                  min={0}
+                                  max={100}
+                                  value={step.detailAmount}
+                                  disabled={running}
+                                  onChange={e =>
+                                    updateEnhancementStep(step.id, { detailAmount: Number(e.target.value) })
+                                  }
+                                />
+                              </label>
+                              {step.mode === "sharpen_grain" && (
+                                <label className="slider-field">
+                                  <span>
+                                    Grain <b>{step.grainAmount}%</b>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    aria-label={`Step ${index + 1} grain`}
+                                    min={0}
+                                    max={100}
+                                    value={step.grainAmount}
+                                    disabled={running}
+                                    onChange={e =>
+                                      updateEnhancementStep(step.id, { grainAmount: Number(e.target.value) })
+                                    }
+                                  />
+                                </label>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  className="batch-add-step-btn"
+                  disabled={running || recipe.enhancement.steps.length >= BATCH_MAX_ENHANCEMENT_STEPS}
+                  onClick={addEnhancementStep}
                 >
-                  <option value="denoise">AI Denoise (1x)</option>
-                  <option value="face_restore">AI Face Restore (1x)</option>
-                  <option value="span2x">2× AI Upscale (SPAN)</option>
-                  <option value="span4x">4× AI Upscale (ClearReality)</option>
-                  <option value="sharpen">Sharpen (CPU, No Grain)</option>
-                  <option value="sharpen_grain">Sharpen + Grain (CPU)</option>
-                </select>
-                {(recipe.enhancement.mode === "denoise" || recipe.enhancement.mode === "face_restore") && (
-                  <div className="insp-sub">
-                    {recipe.enhancement.mode === "face_restore" && (
-                      <label className="slider-field">
-                        <span>
-                          Fidelity <b>{recipe.enhancement.fidelityAmount ?? 70}%</b>
-                        </span>
-                        <input
-                          type="range"
-                          min={0}
-                          max={100}
-                          value={recipe.enhancement.fidelityAmount ?? 70}
-                          disabled={running}
-                          onChange={e => updateRecipe("enhancement", { fidelityAmount: Number(e.target.value) })}
-                        />
-                      </label>
-                    )}
-                    <label className="slider-field">
-                      <span>
-                        Blend <b>{recipe.enhancement.blendAmount ?? 85}%</b>
-                      </span>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        value={recipe.enhancement.blendAmount ?? 85}
-                        disabled={running}
-                        onChange={e => updateRecipe("enhancement", { blendAmount: Number(e.target.value) })}
-                      />
-                    </label>
-                  </div>
-                )}
-                {(recipe.enhancement.mode === "sharpen" || recipe.enhancement.mode === "sharpen_grain") && (
-                  <div className="insp-sub">
-                    <label className="slider-field">
-                      <span>
-                        Strength <b>{recipe.enhancement.detailAmount}%</b>
-                      </span>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        value={recipe.enhancement.detailAmount}
-                        disabled={running}
-                        onChange={e => updateRecipe("enhancement", { detailAmount: Number(e.target.value) })}
-                      />
-                    </label>
-                    {recipe.enhancement.mode === "sharpen_grain" && (
-                      <label className="slider-field">
-                        <span>
-                          Grain <b>{recipe.enhancement.grainAmount}%</b>
-                        </span>
-                        <input
-                          type="range"
-                          min={0}
-                          max={100}
-                          value={recipe.enhancement.grainAmount}
-                          disabled={running}
-                          onChange={e => updateRecipe("enhancement", { grainAmount: Number(e.target.value) })}
-                        />
-                      </label>
-                    )}
-                  </div>
-                )}
-              </>
+                  {recipe.enhancement.steps.length >= BATCH_MAX_ENHANCEMENT_STEPS
+                    ? `Maximum ${BATCH_MAX_ENHANCEMENT_STEPS} steps reached`
+                    : "+ Add enhancement step"}
+                </button>
+              </div>
             )}
           </div>
 
@@ -1220,7 +1407,7 @@ export function BatchWorkspace({
           </div>
 
           {/* Card 5: Watermark */}
-          <div className="insp-section batch-card">
+          <div className={`insp-section batch-card ${!recipe.watermark.enabled ? "batch-card-off" : ""}`}>
             <div className="batch-card-head">
               <span className="insp-title">Watermark</span>
               <button
@@ -1235,59 +1422,134 @@ export function BatchWorkspace({
                 <span className="batch-switch-knob" />
               </button>
             </div>
-            <input
-              type="text"
-              aria-label="Watermark text"
-              className="batch-wm-input"
-              value={recipe.watermark.text}
-              placeholder="Watermark text…"
-              maxLength={120}
-              disabled={running || !recipe.watermark.enabled}
-              onChange={e => updateRecipe("watermark", { text: e.target.value })}
-            />
-            {recipe.watermark.enabled && (
+            {!recipe.watermark.enabled ? (
+              <p className="batch-card-summary">Off · skipped on run</p>
+            ) : (
               <>
-                <button
-                  type="button"
-                  className="link-btn"
-                  onClick={() => setShowWatermarkControls(v => !v)}
-                  disabled={running}
-                >
-                  {showWatermarkControls ? "▾ Hide watermark options" : "▸ Position, size & style"}
-                </button>
-                {showWatermarkControls && (
-                  <div className="insp-sub">
-                    <label className="field">
-                      Position
-                      <select
-                        aria-label="Watermark position"
-                        value={recipe.watermark.position}
+                <div className="batch-segmented" role="group" aria-label="Watermark type">
+                  {(["text", "logo"] as BatchWatermarkKind[]).map(kind => (
+                    <button
+                      key={kind}
+                      type="button"
+                      className={`batch-seg-btn ${recipe.watermark.kind === kind ? "active" : ""}`}
+                      aria-pressed={recipe.watermark.kind === kind}
+                      disabled={running}
+                      onClick={() => updateRecipe("watermark", { kind })}
+                    >
+                      {kind === "text" ? "Text" : "Logo"}
+                    </button>
+                  ))}
+                </div>
+
+                {recipe.watermark.kind === "text" ? (
+                  <input
+                    type="text"
+                    aria-label="Watermark text"
+                    className="batch-wm-input"
+                    value={recipe.watermark.text}
+                    placeholder="Watermark text…"
+                    maxLength={120}
+                    disabled={running}
+                    onChange={e => updateRecipe("watermark", { text: e.target.value })}
+                  />
+                ) : (
+                  <div className="batch-logo-picker">
+                    <input
+                      ref={logoInputRef}
+                      type="file"
+                      accept="image/png,image/webp"
+                      aria-label="Upload watermark logo"
+                      className="sr-only"
+                      disabled={running}
+                      onChange={e => {
+                        const file = e.target.files?.[0] ?? null;
+                        e.target.value = "";
+                        void handleLogoFileSelected(file);
+                      }}
+                    />
+                    {recipe.watermark.logoDataUrl ? (
+                      <div className="batch-logo-chip">
+                        <div className="batch-logo-chip-left">
+                          <img
+                            src={recipe.watermark.logoDataUrl}
+                            alt={`${recipe.watermark.logoName || "Logo"} preview`}
+                            className="batch-logo-thumb batch-checker"
+                          />
+                          <span className="batch-logo-name" title={recipe.watermark.logoName || "logo.png"}>
+                            {recipe.watermark.logoName || "logo.png"}
+                          </span>
+                        </div>
+                        <div className="batch-logo-chip-actions">
+                          <button
+                            type="button"
+                            className="batch-logo-replace-btn"
+                            disabled={running}
+                            onClick={() => logoInputRef.current?.click()}
+                          >
+                            Replace
+                          </button>
+                          <button
+                            type="button"
+                            className="batch-step-icon-btn danger"
+                            aria-label="Clear watermark logo"
+                            title="Clear logo"
+                            disabled={running}
+                            onClick={() => {
+                              setLogoUploadError(null);
+                              updateRecipe("watermark", { logoDataUrl: "", logoName: "" });
+                            }}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="batch-add-step-btn"
                         disabled={running}
-                        onChange={e =>
-                          updateRecipe("watermark", { position: e.target.value as BatchWatermarkPosition })
-                        }
+                        onClick={() => logoInputRef.current?.click()}
                       >
-                        <option value="bottom-right">Bottom Right</option>
-                        <option value="bottom-left">Bottom Left</option>
-                        <option value="bottom-center">Bottom Center</option>
-                        <option value="top-right">Top Right</option>
-                        <option value="top-left">Top Left</option>
-                        <option value="top-center">Top Center</option>
-                        <option value="center">Center</option>
-                      </select>
-                    </label>
+                        + Upload PNG or WebP logo
+                      </button>
+                    )}
+                    {logoUploadError && (
+                      <div className="batch-row-error-msg" role="alert">
+                        {logoUploadError}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="batch-segmented" role="group" aria-label="Watermark layout">
+                  {(["single", "tiled"] as BatchWatermarkLayout[]).map(layout => (
+                    <button
+                      key={layout}
+                      type="button"
+                      className={`batch-seg-btn ${recipe.watermark.layout === layout ? "active" : ""}`}
+                      aria-pressed={recipe.watermark.layout === layout}
+                      disabled={running}
+                      onClick={() => updateRecipe("watermark", { layout })}
+                    >
+                      {layout === "single" ? "Single" : "Tiled"}
+                    </button>
+                  ))}
+                </div>
+
+                {recipe.watermark.kind === "logo" && (
+                  <div className="insp-sub">
                     <label className="slider-field">
                       <span>
-                        Font Size <b>{recipe.watermark.fontSize}</b>
+                        Scale <b>{recipe.watermark.logoScale}%</b>
                       </span>
                       <input
                         type="range"
-                        aria-label="Watermark font size"
-                        min={12}
-                        max={120}
-                        value={recipe.watermark.fontSize}
+                        aria-label="Watermark logo scale"
+                        min={5}
+                        max={100}
+                        value={recipe.watermark.logoScale}
                         disabled={running}
-                        onChange={e => updateRecipe("watermark", { fontSize: Number(e.target.value) })}
+                        onChange={e => updateRecipe("watermark", { logoScale: Number(e.target.value) })}
                       />
                     </label>
                     <label className="slider-field">
@@ -1304,45 +1566,146 @@ export function BatchWorkspace({
                         onChange={e => updateRecipe("watermark", { opacity: Number(e.target.value) })}
                       />
                     </label>
-                    <div className="batch-wm-colors">
-                      <label className="batch-color-chip">
-                        <span>Fill</span>
-                        <input
-                          type="color"
-                          aria-label="Watermark fill color"
-                          value={normalizeHexColor(recipe.watermark.color, "#ffffff")}
-                          disabled={running}
-                          onChange={e => updateRecipe("watermark", { color: e.target.value })}
-                        />
-                      </label>
-                      <label className="batch-color-chip">
-                        <span>Stroke</span>
-                        <input
-                          type="color"
-                          aria-label="Watermark stroke color"
-                          value={
-                            recipe.watermark.strokeColor === "none"
-                              ? "#000000"
-                              : normalizeHexColor(recipe.watermark.strokeColor, "#000000")
-                          }
-                          disabled={running || recipe.watermark.strokeColor === "none"}
-                          onChange={e => updateRecipe("watermark", { strokeColor: e.target.value })}
-                        />
-                      </label>
-                      <label className="check-pill">
-                        <input
-                          type="checkbox"
-                          checked={recipe.watermark.strokeColor !== "none"}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => setShowWatermarkControls(v => !v)}
+                  disabled={running}
+                >
+                  {showWatermarkControls
+                    ? "▾ Hide watermark options"
+                    : recipe.watermark.layout === "tiled"
+                    ? "▸ Tile spacing, angle & style"
+                    : "▸ Position, size & style"}
+                </button>
+                {showWatermarkControls && (
+                  <div className="insp-sub">
+                    {recipe.watermark.layout === "single" ? (
+                      <label className="field">
+                        Position
+                        <select
+                          aria-label="Watermark position"
+                          value={recipe.watermark.position}
                           disabled={running}
                           onChange={e =>
-                            updateRecipe("watermark", {
-                              strokeColor: e.target.checked ? "#000000" : "none"
-                            })
+                            updateRecipe("watermark", { position: e.target.value as BatchWatermarkPosition })
                           }
-                        />
-                        Outline
+                        >
+                          <option value="bottom-right">Bottom Right</option>
+                          <option value="bottom-left">Bottom Left</option>
+                          <option value="bottom-center">Bottom Center</option>
+                          <option value="top-right">Top Right</option>
+                          <option value="top-left">Top Left</option>
+                          <option value="top-center">Top Center</option>
+                          <option value="center">Center</option>
+                        </select>
                       </label>
-                    </div>
+                    ) : (
+                      <>
+                        <label className="slider-field">
+                          <span>
+                            Tile Spacing <b>{recipe.watermark.tileSpacing}%</b>
+                          </span>
+                          <input
+                            type="range"
+                            aria-label="Watermark tile spacing"
+                            min={50}
+                            max={300}
+                            value={recipe.watermark.tileSpacing}
+                            disabled={running}
+                            onChange={e => updateRecipe("watermark", { tileSpacing: Number(e.target.value) })}
+                          />
+                        </label>
+                        <label className="slider-field">
+                          <span>
+                            Tile Angle <b>{recipe.watermark.tileAngle}°</b>
+                          </span>
+                          <input
+                            type="range"
+                            aria-label="Watermark tile angle"
+                            min={-45}
+                            max={45}
+                            value={recipe.watermark.tileAngle}
+                            disabled={running}
+                            onChange={e => updateRecipe("watermark", { tileAngle: Number(e.target.value) })}
+                          />
+                        </label>
+                      </>
+                    )}
+                    {recipe.watermark.kind === "text" && (
+                      <>
+                        <label className="slider-field">
+                          <span>
+                            Font Size <b>{recipe.watermark.fontSize}</b>
+                          </span>
+                          <input
+                            type="range"
+                            aria-label="Watermark font size"
+                            min={12}
+                            max={120}
+                            value={recipe.watermark.fontSize}
+                            disabled={running}
+                            onChange={e => updateRecipe("watermark", { fontSize: Number(e.target.value) })}
+                          />
+                        </label>
+                        <label className="slider-field">
+                          <span>
+                            Opacity <b>{recipe.watermark.opacity}%</b>
+                          </span>
+                          <input
+                            type="range"
+                            aria-label="Watermark opacity"
+                            min={5}
+                            max={100}
+                            value={recipe.watermark.opacity}
+                            disabled={running}
+                            onChange={e => updateRecipe("watermark", { opacity: Number(e.target.value) })}
+                          />
+                        </label>
+                        <div className="batch-wm-colors">
+                          <label className="batch-color-chip">
+                            <span>Fill</span>
+                            <input
+                              type="color"
+                              aria-label="Watermark fill color"
+                              value={normalizeHexColor(recipe.watermark.color, "#ffffff")}
+                              disabled={running}
+                              onChange={e => updateRecipe("watermark", { color: e.target.value })}
+                            />
+                          </label>
+                          <label className="batch-color-chip">
+                            <span>Stroke</span>
+                            <input
+                              type="color"
+                              aria-label="Watermark stroke color"
+                              value={
+                                recipe.watermark.strokeColor === "none"
+                                  ? "#000000"
+                                  : normalizeHexColor(recipe.watermark.strokeColor, "#000000")
+                              }
+                              disabled={running || recipe.watermark.strokeColor === "none"}
+                              onChange={e => updateRecipe("watermark", { strokeColor: e.target.value })}
+                            />
+                          </label>
+                          <label className="check-pill">
+                            <input
+                              type="checkbox"
+                              checked={recipe.watermark.strokeColor !== "none"}
+                              disabled={running}
+                              onChange={e =>
+                                updateRecipe("watermark", {
+                                  strokeColor: e.target.checked ? "#000000" : "none"
+                                })
+                              }
+                            />
+                            Outline
+                          </label>
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
               </>

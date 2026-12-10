@@ -1,10 +1,15 @@
 import {
+  BATCH_MAX_ENHANCEMENT_STEPS,
+  BATCH_WATERMARK_LOGO_MAX_BYTES,
   DEFAULT_BATCH_RECIPE,
   normalizeHexColor,
   type BatchBgMode,
   type BatchEnhanceMode,
+  type BatchEnhanceStep,
   type BatchRecipe,
   type BatchRotateDeg,
+  type BatchWatermarkKind,
+  type BatchWatermarkLayout,
   type BatchWatermarkPosition
 } from "./batchRunner";
 import { type ExportFormat } from "./exportImage";
@@ -29,7 +34,10 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
       ...DEFAULT_BATCH_RECIPE,
       cutout: { enabled: true, threshold: 50, feather: 1.5 },
       color: { enabled: false, adjustments: { ...DEFAULT_ADJUSTMENTS } },
-      enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, enabled: false },
+      enhancement: {
+        enabled: false,
+        steps: DEFAULT_BATCH_RECIPE.enhancement.steps.map(s => ({ ...s }))
+      },
       transform: { ...DEFAULT_BATCH_RECIPE.transform, enabled: false },
       watermark: { ...DEFAULT_BATCH_RECIPE.watermark, enabled: false },
       export: {
@@ -50,7 +58,10 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
       ...DEFAULT_BATCH_RECIPE,
       cutout: { ...DEFAULT_BATCH_RECIPE.cutout, enabled: false },
       color: { enabled: false, adjustments: { ...DEFAULT_ADJUSTMENTS } },
-      enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, enabled: false },
+      enhancement: {
+        enabled: false,
+        steps: DEFAULT_BATCH_RECIPE.enhancement.steps.map(s => ({ ...s }))
+      },
       transform: {
         ...DEFAULT_BATCH_RECIPE.transform,
         enabled: true,
@@ -85,7 +96,10 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
       ...DEFAULT_BATCH_RECIPE,
       cutout: { ...DEFAULT_BATCH_RECIPE.cutout, enabled: false },
       color: { enabled: false, adjustments: { ...DEFAULT_ADJUSTMENTS } },
-      enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, enabled: false },
+      enhancement: {
+        enabled: false,
+        steps: DEFAULT_BATCH_RECIPE.enhancement.steps.map(s => ({ ...s }))
+      },
       transform: { ...DEFAULT_BATCH_RECIPE.transform, enabled: false },
       watermark: { ...DEFAULT_BATCH_RECIPE.watermark, enabled: false },
       export: {
@@ -112,6 +126,8 @@ const VALID_RESIZE_MODES = new Set<ResizeMode>(["fit", "fill", "stretch"]);
 const VALID_ROTATE_DEGS = new Set<BatchRotateDeg>([0, 90, 180, 270]);
 const VALID_EXPORT_FORMATS = new Set<ExportFormat>(["image/png", "image/jpeg", "image/webp"]);
 const VALID_BG_MODES = new Set<BatchBgMode>(["transparent", "white", "black", "custom"]);
+const VALID_WATERMARK_KINDS = new Set<BatchWatermarkKind>(["text", "logo"]);
+const VALID_WATERMARK_LAYOUTS = new Set<BatchWatermarkLayout>(["single", "tiled"]);
 const VALID_WATERMARK_POSITIONS = new Set<BatchWatermarkPosition>([
   "top-left",
   "top-center",
@@ -121,6 +137,7 @@ const VALID_WATERMARK_POSITIONS = new Set<BatchWatermarkPosition>([
   "bottom-center",
   "bottom-right"
 ]);
+const VALID_LOGO_DATA_URL_PREFIX = /^data:image\/(png|webp);base64,[a-zA-Z0-9+/=]+$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -160,6 +177,60 @@ function sanitizeAdjustments(raw: unknown): AdjustmentValues {
   };
 }
 
+function sanitizeEnhanceSteps(enhRaw: Record<string, unknown>): BatchEnhanceStep[] {
+  const defaultStep = DEFAULT_BATCH_RECIPE.enhancement.steps[0];
+  if (Array.isArray(enhRaw.steps)) {
+    const result: BatchEnhanceStep[] = [];
+    const seenIds = new Set<string>();
+    for (let i = 0; i < enhRaw.steps.length && result.length < BATCH_MAX_ENHANCEMENT_STEPS; i++) {
+      const entry = enhRaw.steps[i];
+      if (!isRecord(entry)) continue;
+      const mode = VALID_ENHANCE_MODES.has(entry.mode as BatchEnhanceMode)
+        ? (entry.mode as BatchEnhanceMode)
+        : defaultStep.mode;
+      let id = asString(entry.id, "", 64).trim() || `step-${result.length + 1}`;
+      if (seenIds.has(id)) {
+        id = `step-${result.length + 1}-${i}`;
+      }
+      seenIds.add(id);
+      result.push({
+        id,
+        mode,
+        enabled: asBool(entry.enabled, true),
+        detailAmount: clampNumber(entry.detailAmount, 0, 100, defaultStep.detailAmount),
+        grainAmount: clampNumber(entry.grainAmount, 0, 100, defaultStep.grainAmount),
+        blendAmount: clampNumber(entry.blendAmount, 0, 100, defaultStep.blendAmount),
+        fidelityAmount: clampNumber(entry.fidelityAmount, 0, 100, defaultStep.fidelityAmount)
+      });
+    }
+    return result;
+  }
+
+  // Migrate legacy single-mode enhancement config (or missing enhancement) into a 1-step list
+  const legacyMode = VALID_ENHANCE_MODES.has(enhRaw.mode as BatchEnhanceMode)
+    ? (enhRaw.mode as BatchEnhanceMode)
+    : defaultStep.mode;
+  return [
+    {
+      id: "step-1",
+      mode: legacyMode,
+      enabled: true,
+      detailAmount: clampNumber(enhRaw.detailAmount, 0, 100, defaultStep.detailAmount),
+      grainAmount: clampNumber(enhRaw.grainAmount, 0, 100, defaultStep.grainAmount),
+      blendAmount: clampNumber(enhRaw.blendAmount, 0, 100, defaultStep.blendAmount),
+      fidelityAmount: clampNumber(enhRaw.fidelityAmount, 0, 100, defaultStep.fidelityAmount)
+    }
+  ];
+}
+
+function sanitizeLogoDataUrl(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > BATCH_WATERMARK_LOGO_MAX_BYTES) return "";
+  if (!VALID_LOGO_DATA_URL_PREFIX.test(trimmed)) return "";
+  return trimmed;
+}
+
 /**
  * Validates and normalizes an untrusted JSON object against DEFAULT_BATCH_RECIPE.
  */
@@ -172,9 +243,7 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
   const wmRaw = isRecord(root.watermark) ? root.watermark : {};
   const expRaw = isRecord(root.export) ? root.export : {};
 
-  const enhanceMode = VALID_ENHANCE_MODES.has(enhRaw.mode as BatchEnhanceMode)
-    ? (enhRaw.mode as BatchEnhanceMode)
-    : DEFAULT_BATCH_RECIPE.enhancement.mode;
+  const enhanceSteps = sanitizeEnhanceSteps(enhRaw);
 
   const resizeMode = VALID_RESIZE_MODES.has(transRaw.mode as ResizeMode)
     ? (transRaw.mode as ResizeMode)
@@ -184,9 +253,20 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
     ? (transRaw.rotateDeg as BatchRotateDeg)
     : DEFAULT_BATCH_RECIPE.transform.rotateDeg;
 
+  const wmKind = VALID_WATERMARK_KINDS.has(wmRaw.kind as BatchWatermarkKind)
+    ? (wmRaw.kind as BatchWatermarkKind)
+    : DEFAULT_BATCH_RECIPE.watermark.kind;
+
+  const wmLayout = VALID_WATERMARK_LAYOUTS.has(wmRaw.layout as BatchWatermarkLayout)
+    ? (wmRaw.layout as BatchWatermarkLayout)
+    : DEFAULT_BATCH_RECIPE.watermark.layout;
+
   const wmPos = VALID_WATERMARK_POSITIONS.has(wmRaw.position as BatchWatermarkPosition)
     ? (wmRaw.position as BatchWatermarkPosition)
     : DEFAULT_BATCH_RECIPE.watermark.position;
+
+  const logoDataUrl = sanitizeLogoDataUrl(wmRaw.logoDataUrl);
+  const logoName = logoDataUrl ? asString(wmRaw.logoName, "logo.png", 120) : "";
 
   const exportFormat = VALID_EXPORT_FORMATS.has(expRaw.format as ExportFormat)
     ? (expRaw.format as ExportFormat)
@@ -213,11 +293,7 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
     },
     enhancement: {
       enabled: asBool(enhRaw.enabled, DEFAULT_BATCH_RECIPE.enhancement.enabled),
-      mode: enhanceMode,
-      detailAmount: clampNumber(enhRaw.detailAmount, 0, 100, DEFAULT_BATCH_RECIPE.enhancement.detailAmount),
-      grainAmount: clampNumber(enhRaw.grainAmount, 0, 100, DEFAULT_BATCH_RECIPE.enhancement.grainAmount),
-      blendAmount: clampNumber(enhRaw.blendAmount, 0, 100, DEFAULT_BATCH_RECIPE.enhancement.blendAmount ?? 85),
-      fidelityAmount: clampNumber(enhRaw.fidelityAmount, 0, 100, DEFAULT_BATCH_RECIPE.enhancement.fidelityAmount ?? 70)
+      steps: enhanceSteps
     },
     color: {
       enabled: asBool(colorRaw.enabled, DEFAULT_BATCH_RECIPE.color.enabled),
@@ -235,6 +311,8 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
     },
     watermark: {
       enabled: asBool(wmRaw.enabled, DEFAULT_BATCH_RECIPE.watermark.enabled),
+      kind: wmKind,
+      layout: wmLayout,
       text: asString(wmRaw.text, DEFAULT_BATCH_RECIPE.watermark.text, 120),
       position: wmPos,
       fontSize: Math.round(clampNumber(wmRaw.fontSize, 10, 140, DEFAULT_BATCH_RECIPE.watermark.fontSize)),
@@ -243,7 +321,12 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
         asString(wmRaw.color, DEFAULT_BATCH_RECIPE.watermark.color, 16),
         DEFAULT_BATCH_RECIPE.watermark.color
       ),
-      strokeColor
+      strokeColor,
+      logoDataUrl,
+      logoName,
+      logoScale: Math.round(clampNumber(wmRaw.logoScale, 5, 100, DEFAULT_BATCH_RECIPE.watermark.logoScale)),
+      tileSpacing: Math.round(clampNumber(wmRaw.tileSpacing, 50, 300, DEFAULT_BATCH_RECIPE.watermark.tileSpacing)),
+      tileAngle: Math.round(clampNumber(wmRaw.tileAngle, -45, 45, DEFAULT_BATCH_RECIPE.watermark.tileAngle))
     },
     export: {
       format: exportFormat,

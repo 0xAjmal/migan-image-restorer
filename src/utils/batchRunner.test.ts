@@ -13,10 +13,14 @@ import {
 import {
   BatchCancelledError,
   BatchQueueRunner,
+  BATCH_WATERMARK_LOGO_MAX_BYTES,
   computeBatchEtaMs,
   computeBatchProgressPct,
+  computeCumulativeUpscaleFactor,
   computeRecipeHash,
+  createBatchEnhanceStep,
   DEFAULT_BATCH_RECIPE,
+  defaultApplyWatermark,
   formatBatchEta,
   isBatchItemOutdated,
   normalizeHexColor,
@@ -168,9 +172,7 @@ describe("BatchQueueRunner", () => {
       ...DEFAULT_BATCH_RECIPE,
       enhancement: {
         enabled: true,
-        mode: "span2x",
-        detailAmount: 45,
-        grainAmount: 14
+        steps: [createBatchEnhanceStep("span2x", { id: "s1", detailAmount: 45, grainAmount: 14 })]
       }
     };
 
@@ -224,9 +226,7 @@ describe("BatchQueueRunner", () => {
       ...DEFAULT_BATCH_RECIPE,
       enhancement: {
         enabled: true,
-        mode: "span2x",
-        detailAmount: 45,
-        grainAmount: 14
+        steps: [createBatchEnhanceStep("span2x", { id: "s1", detailAmount: 45, grainAmount: 14 })]
       }
     };
 
@@ -276,9 +276,7 @@ describe("BatchQueueRunner", () => {
         ...DEFAULT_BATCH_RECIPE,
         enhancement: {
           enabled: true,
-          mode,
-          detailAmount: 60,
-          grainAmount: 22
+          steps: [createBatchEnhanceStep(mode, { id: "s1", detailAmount: 60, grainAmount: 22 })]
         }
       };
 
@@ -371,9 +369,7 @@ describe("BatchQueueRunner", () => {
       ...DEFAULT_BATCH_RECIPE,
       enhancement: {
         enabled: true,
-        mode: "sharpen_grain",
-        detailAmount: 50,
-        grainAmount: 18
+        steps: [createBatchEnhanceStep("sharpen_grain", { id: "s1", detailAmount: 50, grainAmount: 18 })]
       }
     };
 
@@ -443,9 +439,7 @@ describe("BatchQueueRunner", () => {
       ...DEFAULT_BATCH_RECIPE,
       enhancement: {
         enabled: true,
-        mode: "sharpen",
-        detailAmount: 45,
-        grainAmount: 14
+        steps: [createBatchEnhanceStep("sharpen", { id: "s1", detailAmount: 45, grainAmount: 14 })]
       }
     };
 
@@ -641,7 +635,10 @@ describe("BatchQueueRunner", () => {
         flipV: false
       },
       watermark: {
+        ...DEFAULT_BATCH_RECIPE.watermark,
         enabled: true,
+        kind: "text",
+        layout: "single",
         text: "KROMA STUDIO",
         position: "bottom-right",
         fontSize: 36,
@@ -709,9 +706,7 @@ describe("BatchQueueRunner", () => {
       ...DEFAULT_BATCH_RECIPE,
       enhancement: {
         enabled: true,
-        mode: "sharpen_grain",
-        detailAmount: 35,
-        grainAmount: 10
+        steps: [createBatchEnhanceStep("sharpen_grain", { id: "s1", detailAmount: 35, grainAmount: 10 })]
       }
     };
 
@@ -787,11 +782,15 @@ describe("BatchQueueRunner", () => {
       ...DEFAULT_BATCH_RECIPE,
       enhancement: {
         enabled: true,
-        mode: "face_restore",
-        detailAmount: 45,
-        grainAmount: 14,
-        blendAmount: 85,
-        fidelityAmount: 70
+        steps: [
+          createBatchEnhanceStep("face_restore", {
+            id: "s1",
+            detailAmount: 45,
+            grainAmount: 14,
+            blendAmount: 85,
+            fidelityAmount: 70
+          })
+        ]
       }
     };
 
@@ -840,6 +839,280 @@ describe("BatchQueueRunner", () => {
     expect(updates.get("p2")?.stageLabel).toBe("Done · No faces found");
     expect(updates.get("p2")?.outputWidth).toBe(800);
   });
+
+  it("executes chained enhancement steps (denoise -> face_restore -> span2x) in order, reports per-step progress, and releases intermediate canvases", async () => {
+    const items = [makeQueueItem("1", "family-scan.jpg", 600, 400)];
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: {
+        enabled: true,
+        steps: [
+          createBatchEnhanceStep("denoise", { id: "s1", blendAmount: 65 }),
+          createBatchEnhanceStep("face_restore", { id: "s2", fidelityAmount: 75, blendAmount: 90 }),
+          createBatchEnhanceStep("sharpen", { id: "s-disabled", enabled: false, detailAmount: 80 }),
+          createBatchEnhanceStep("span2x", { id: "s3" })
+        ]
+      }
+    };
+
+    const createdCanvases: FakeCanvas[] = [];
+    const workerCalls: Array<{ modelKey: string; w: number; h: number; blendPct?: number; fidelityPct?: number }> = [];
+    const stageLabels: string[] = [];
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => {
+        const c = makeFakeCanvas(600, 400, "decoded");
+        createdCanvases.push(c as unknown as FakeCanvas);
+        return c;
+      },
+      extractRgbaBuffer: canvas => new ArrayBuffer(canvas.width * canvas.height * 4),
+      runEnhanceWorker: async ({ modelKey, width, height, blendPct, fidelityPct, onProgress }) => {
+        workerCalls.push({ modelKey, w: width, h: height, blendPct, fidelityPct });
+        onProgress(50, modelKey === "face_restore" ? "Restoring faces · 50%" : "");
+        const scale = modelKey === "span2x" ? 2 : 1;
+        return {
+          rgba: new ArrayBuffer(16),
+          width: width * scale,
+          height: height * scale,
+          facesDetected: modelKey === "face_restore" ? 1 : undefined
+        };
+      },
+      createCanvasFromRgba: (_rgba, w, h) => {
+        const c = makeFakeCanvas(w, h, `step:${w}x${h}`);
+        createdCanvases.push(c as unknown as FakeCanvas);
+        return c;
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const updates = new Map<string, BatchItemUpdate>();
+    const summary = await runner.run(
+      items,
+      recipe,
+      (id, patch) => {
+        if (patch.stageLabel) stageLabels.push(patch.stageLabel);
+        updates.set(id, { ...(updates.get(id) ?? {}), ...patch });
+      },
+      new AbortController().signal
+    );
+
+    expect(summary).toEqual({ completed: 1, failed: 0, cancelled: false });
+    expect(workerCalls).toEqual([
+      { modelKey: "denoise", w: 600, h: 400, blendPct: 65, fidelityPct: 70 },
+      { modelKey: "face_restore", w: 600, h: 400, blendPct: 90, fidelityPct: 75 },
+      { modelKey: "span2x", w: 600, h: 400, blendPct: 85, fidelityPct: 70 }
+    ]);
+    expect(stageLabels.some(l => l.startsWith("Step 1/3 · Denoising"))).toBe(true);
+    expect(stageLabels.some(l => l.startsWith("Step 2/3 · Restoring faces"))).toBe(true);
+    expect(stageLabels.some(l => l.startsWith("Step 3/3 · Upscaling 2×"))).toBe(true);
+    expect(updates.get("1")?.outputWidth).toBe(1200);
+    expect(updates.get("1")?.outputHeight).toBe(800);
+    // 1 decoded + 3 step outputs = 4 canvases, all released
+    expect(createdCanvases).toHaveLength(4);
+    for (const c of createdCanvases) {
+      expect(c.width).toBe(0);
+      expect(c.height).toBe(0);
+    }
+  });
+
+  it("rejects chained upscalers (2x + 4x = 8x) exceeding 64 MP before decoding", async () => {
+    const items = [makeQueueItem("huge", "catalog.jpg", 1200, 1200)]; // 1200*8 = 9600 => 92.16 MP > 64 MP
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: {
+        enabled: true,
+        steps: [
+          createBatchEnhanceStep("span2x", { id: "s1" }),
+          createBatchEnhanceStep("span4x", { id: "s2" })
+        ]
+      }
+    };
+
+    expect(computeCumulativeUpscaleFactor(recipe)).toBe(8);
+
+    const decodeFile = vi.fn(async () => makeFakeCanvas(1200, 1200));
+    const runEnhanceWorker = vi.fn();
+
+    const runner = new BatchQueueRunner({
+      decodeFile,
+      runEnhanceWorker
+    });
+
+    const updates = new Map<string, BatchItemUpdate>();
+    const summary = await runner.run(
+      items,
+      recipe,
+      (id, patch) => updates.set(id, { ...(updates.get(id) ?? {}), ...patch }),
+      new AbortController().signal
+    );
+
+    expect(summary).toEqual({ completed: 0, failed: 1, cancelled: false });
+    expect(decodeFile).not.toHaveBeenCalled();
+    expect(runEnhanceWorker).not.toHaveBeenCalled();
+    expect(updates.get("huge")?.status).toBe("error");
+    expect(updates.get("huge")?.error).toContain("64 MP");
+    expect(updates.get("huge")?.error).toContain("8×");
+  });
+
+  it("caches decoded logo image once per batch run and passes it to applyWatermark for every item", async () => {
+    const items = [
+      makeQueueItem("1", "prod-1.jpg", 800, 600),
+      makeQueueItem("2", "prod-2.jpg", 800, 600),
+      makeQueueItem("3", "prod-3.jpg", 800, 600)
+    ];
+    const sampleLogoDataUrl = "data:image/png;base64,iVBORw0KGgo=";
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      watermark: {
+        ...DEFAULT_BATCH_RECIPE.watermark,
+        enabled: true,
+        kind: "logo",
+        layout: "tiled",
+        logoDataUrl: sampleLogoDataUrl,
+        logoName: "brand-mark.png",
+        logoScale: 18,
+        opacity: 45
+      }
+    };
+
+    const fakeLogo = { naturalWidth: 128, naturalHeight: 64 } as unknown as CanvasImageSource;
+    const decodeWatermarkLogo = vi.fn(async () => fakeLogo);
+    const receivedLogos: Array<CanvasImageSource | null | undefined> = [];
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => makeFakeCanvas(800, 600),
+      runEnhanceWorker: async () => {
+        throw new Error("should not call enhance");
+      },
+      decodeWatermarkLogo,
+      applyWatermark: (canvas, _wm, logoImg) => {
+        receivedLogos.push(logoImg);
+        return makeFakeCanvas(canvas.width, canvas.height, "watermarked");
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1])], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const summary = await runner.run(items, recipe, () => {}, new AbortController().signal);
+    expect(summary).toEqual({ completed: 3, failed: 0, cancelled: false });
+    expect(decodeWatermarkLogo).toHaveBeenCalledTimes(1);
+    expect(decodeWatermarkLogo).toHaveBeenCalledWith(sampleLogoDataUrl);
+    expect(receivedLogos).toEqual([fakeLogo, fakeLogo, fakeLogo]);
+  });
+
+  it("renders logo single-anchor, logo tiled, and text tiled watermarks in defaultApplyWatermark", () => {
+    const drawImageCalls: Array<{ img: unknown; args: number[] }> = [];
+    const fillTextCalls: Array<{ text: string; x: number; y: number }> = [];
+    const rotateCalls: number[] = [];
+
+    const mockCtx = {
+      globalAlpha: 1,
+      imageSmoothingEnabled: false,
+      imageSmoothingQuality: "low",
+      font: "",
+      textAlign: "",
+      textBaseline: "",
+      lineJoin: "",
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn((rad: number) => rotateCalls.push(rad)),
+      measureText: vi.fn((t: string) => ({ width: t.length * 14 })),
+      drawImage: vi.fn((img: unknown, ...args: number[]) => drawImageCalls.push({ img, args })),
+      fillText: vi.fn((text: string, x: number, y: number) => fillTextCalls.push({ text, x, y })),
+      strokeText: vi.fn()
+    };
+
+    const origDocument = globalThis.document;
+    globalThis.document = {
+      createElement: vi.fn(() => ({
+        width: 0,
+        height: 0,
+        getContext: () => mockCtx
+      }))
+    } as unknown as Document;
+
+    try {
+      const src = makeFakeCanvas(1000, 800, "src");
+      const logo = { naturalWidth: 200, naturalHeight: 100 } as unknown as CanvasImageSource;
+
+      // 1. Single-anchor logo watermark (bottom-right)
+      drawImageCalls.length = 0;
+      const singleLogoOut = defaultApplyWatermark(
+        src,
+        {
+          ...DEFAULT_BATCH_RECIPE.watermark,
+          enabled: true,
+          kind: "logo",
+          layout: "single",
+          position: "bottom-right",
+          logoScale: 20,
+          opacity: 60
+        },
+        logo
+      );
+      expect(singleLogoOut.width).toBe(1000);
+      expect(singleLogoOut.height).toBe(800);
+      // 1st drawImage copies src, 2nd draws logo
+      expect(drawImageCalls).toHaveLength(2);
+      expect(drawImageCalls[1].img).toBe(logo);
+      // 20% of min(1000,800)=800 => 160px wide, 80px tall (2:1 aspect)
+      expect(drawImageCalls[1].args[2]).toBe(160);
+      expect(drawImageCalls[1].args[3]).toBe(80);
+      expect(mockCtx.globalAlpha).toBeCloseTo(0.6);
+
+      // 2. Tiled logo watermark
+      drawImageCalls.length = 0;
+      rotateCalls.length = 0;
+      defaultApplyWatermark(
+        src,
+        {
+          ...DEFAULT_BATCH_RECIPE.watermark,
+          enabled: true,
+          kind: "logo",
+          layout: "tiled",
+          logoScale: 18,
+          opacity: 45,
+          tileSpacing: 150,
+          tileAngle: -30
+        },
+        logo
+      );
+      expect(drawImageCalls.length).toBeGreaterThan(5);
+      expect(rotateCalls).toHaveLength(1);
+      expect(rotateCalls[0]).toBeCloseTo((-30 * Math.PI) / 180);
+
+      // 3. Tiled text watermark
+      fillTextCalls.length = 0;
+      rotateCalls.length = 0;
+      defaultApplyWatermark(src, {
+        ...DEFAULT_BATCH_RECIPE.watermark,
+        enabled: true,
+        kind: "text",
+        layout: "tiled",
+        text: "PROOF",
+        fontSize: 40,
+        opacity: 35,
+        tileSpacing: 140,
+        tileAngle: -25
+      });
+      expect(fillTextCalls.length).toBeGreaterThan(5);
+      expect(fillTextCalls[0].text).toBe("PROOF");
+      expect(rotateCalls[0]).toBeCloseTo((-25 * Math.PI) / 180);
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
 });
 
 describe("computeRecipeHash & isBatchItemOutdated", () => {
@@ -871,9 +1144,15 @@ describe("computeRecipeHash & isBatchItemOutdated", () => {
         enabled: DEFAULT_BATCH_RECIPE.color.enabled
       },
       enhancement: {
-        grainAmount: DEFAULT_BATCH_RECIPE.enhancement.grainAmount,
-        detailAmount: DEFAULT_BATCH_RECIPE.enhancement.detailAmount,
-        mode: DEFAULT_BATCH_RECIPE.enhancement.mode,
+        steps: DEFAULT_BATCH_RECIPE.enhancement.steps.map(s => ({
+          fidelityAmount: s.fidelityAmount,
+          blendAmount: s.blendAmount,
+          grainAmount: s.grainAmount,
+          detailAmount: s.detailAmount,
+          enabled: s.enabled,
+          mode: s.mode,
+          id: s.id
+        })),
         enabled: DEFAULT_BATCH_RECIPE.enhancement.enabled
       }
     };
@@ -883,39 +1162,102 @@ describe("computeRecipeHash & isBatchItemOutdated", () => {
     expect(hashB).toBe(hashA);
   });
 
-  it("changes hash when any recipe section or export setting changes", () => {
+  it("changes hash when any recipe section, enhancement step, watermark, cutout, tone recovery, or customBg field changes", () => {
     const base = computeRecipeHash(DEFAULT_BATCH_RECIPE);
-
-    expect(
-      computeRecipeHash({
+    const variants: BatchRecipe[] = [
+      // Cutout fields
+      { ...DEFAULT_BATCH_RECIPE, cutout: { ...DEFAULT_BATCH_RECIPE.cutout, enabled: true } },
+      { ...DEFAULT_BATCH_RECIPE, cutout: { ...DEFAULT_BATCH_RECIPE.cutout, threshold: 62 } },
+      { ...DEFAULT_BATCH_RECIPE, cutout: { ...DEFAULT_BATCH_RECIPE.cutout, feather: 5 } },
+      // Enhancement chain fields
+      { ...DEFAULT_BATCH_RECIPE, enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, enabled: true } },
+      {
         ...DEFAULT_BATCH_RECIPE,
-        color: {
-          enabled: true,
-          adjustments: { ...DEFAULT_BATCH_RECIPE.color.adjustments, grayscale: true }
+        enhancement: {
+          enabled: false,
+          steps: [{ ...DEFAULT_BATCH_RECIPE.enhancement.steps[0], blendAmount: 60 }]
         }
-      })
-    ).not.toBe(base);
-
-    expect(
-      computeRecipeHash({
+      },
+      {
         ...DEFAULT_BATCH_RECIPE,
-        transform: { ...DEFAULT_BATCH_RECIPE.transform, enabled: true, rotateDeg: 90 }
-      })
-    ).not.toBe(base);
-
-    expect(
-      computeRecipeHash({
+        enhancement: {
+          enabled: false,
+          steps: [{ ...DEFAULT_BATCH_RECIPE.enhancement.steps[0], fidelityAmount: 55 }]
+        }
+      },
+      {
         ...DEFAULT_BATCH_RECIPE,
-        enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, enabled: true }
-      })
-    ).not.toBe(base);
-
-    expect(
-      computeRecipeHash({
+        enhancement: {
+          enabled: false,
+          steps: [
+            DEFAULT_BATCH_RECIPE.enhancement.steps[0],
+            createBatchEnhanceStep("denoise", { id: "step-2" })
+          ]
+        }
+      },
+      // Watermark fields (including logo & tiled settings)
+      { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, enabled: true } },
+      { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, kind: "logo" } },
+      { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, layout: "tiled" } },
+      { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, opacity: 45 } },
+      { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, logoScale: 24 } },
+      { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, tileSpacing: 180 } },
+      { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, tileAngle: -15 } },
+      {
         ...DEFAULT_BATCH_RECIPE,
-        export: { ...DEFAULT_BATCH_RECIPE.export, suffix: "-v2" }
-      })
-    ).not.toBe(base);
+        watermark: {
+          ...DEFAULT_BATCH_RECIPE.watermark,
+          logoDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+          logoName: "brand.png"
+        }
+      },
+      // All 5 tone recovery fields + grayscale
+      {
+        ...DEFAULT_BATCH_RECIPE,
+        color: { enabled: true, adjustments: { ...DEFAULT_BATCH_RECIPE.color.adjustments, shadows: 14 } }
+      },
+      {
+        ...DEFAULT_BATCH_RECIPE,
+        color: { enabled: true, adjustments: { ...DEFAULT_BATCH_RECIPE.color.adjustments, highlights: -12 } }
+      },
+      {
+        ...DEFAULT_BATCH_RECIPE,
+        color: { enabled: true, adjustments: { ...DEFAULT_BATCH_RECIPE.color.adjustments, whites: 8 } }
+      },
+      {
+        ...DEFAULT_BATCH_RECIPE,
+        color: { enabled: true, adjustments: { ...DEFAULT_BATCH_RECIPE.color.adjustments, blacks: -6 } }
+      },
+      {
+        ...DEFAULT_BATCH_RECIPE,
+        color: { enabled: true, adjustments: { ...DEFAULT_BATCH_RECIPE.color.adjustments, vibrance: 16 } }
+      },
+      {
+        ...DEFAULT_BATCH_RECIPE,
+        color: { enabled: true, adjustments: { ...DEFAULT_BATCH_RECIPE.color.adjustments, grayscale: true } }
+      },
+      // Transform & export.customBg
+      { ...DEFAULT_BATCH_RECIPE, transform: { ...DEFAULT_BATCH_RECIPE.transform, enabled: true, rotateDeg: 90 } },
+      { ...DEFAULT_BATCH_RECIPE, export: { ...DEFAULT_BATCH_RECIPE.export, suffix: "-v2" } },
+      { ...DEFAULT_BATCH_RECIPE, export: { ...DEFAULT_BATCH_RECIPE.export, customBg: "#112233" } }
+    ];
+
+    for (const variant of variants) {
+      expect(computeRecipeHash(variant)).not.toBe(base);
+    }
+
+    // Reordering steps in enhancement chain changes the hash
+    const stepA = createBatchEnhanceStep("denoise", { id: "a" });
+    const stepB = createBatchEnhanceStep("face_restore", { id: "b" });
+    const orderAB = computeRecipeHash({
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: { enabled: true, steps: [stepA, stepB] }
+    });
+    const orderBA = computeRecipeHash({
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: { enabled: true, steps: [stepB, stepA] }
+    });
+    expect(orderAB).not.toBe(orderBA);
   });
 
   it("flags completed items as outdated only when appliedRecipeHash differs from current hash", () => {
@@ -959,8 +1301,26 @@ describe("computeRecipeHash & isBatchItemOutdated", () => {
       ["watermark.color", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, color: "#ff0000" } }],
       ["watermark.strokeColor", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, strokeColor: "#112233" } }],
       ["export.customBg", { ...DEFAULT_BATCH_RECIPE, export: { ...DEFAULT_BATCH_RECIPE.export, customBg: "#123456" } }],
-      ["enhancement.blendAmount", { ...DEFAULT_BATCH_RECIPE, enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, blendAmount: 50 } }],
-      ["enhancement.fidelityAmount", { ...DEFAULT_BATCH_RECIPE, enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, fidelityAmount: 35 } }],
+      [
+        "enhancement.steps.blendAmount",
+        {
+          ...DEFAULT_BATCH_RECIPE,
+          enhancement: {
+            ...DEFAULT_BATCH_RECIPE.enhancement,
+            steps: [createBatchEnhanceStep("face_restore", { blendAmount: 50 })]
+          }
+        }
+      ],
+      [
+        "enhancement.steps.fidelityAmount",
+        {
+          ...DEFAULT_BATCH_RECIPE,
+          enhancement: {
+            ...DEFAULT_BATCH_RECIPE.enhancement,
+            steps: [createBatchEnhanceStep("face_restore", { fidelityAmount: 35 })]
+          }
+        }
+      ],
       [
         "color.adjustments.shadows",
         {
@@ -1037,7 +1397,7 @@ describe("Batch telemetry & WorkerInferenceError capture", () => {
       enhancement: {
         ...DEFAULT_BATCH_RECIPE.enhancement,
         enabled: true,
-        mode: "span2x"
+        steps: [createBatchEnhanceStep("span2x", { id: "step-span2x" })]
       }
     };
 
@@ -1267,6 +1627,78 @@ describe("Batch preset persistence and validation", () => {
     expect(presets).toHaveLength(1);
     expect(presets[0].id).toBe("ok");
     expect(presets[0].recipe).toEqual(DEFAULT_BATCH_RECIPE);
+  });
+
+  it("migrates legacy enhancement.mode recipes into a one-step list and validates logo data URLs", () => {
+    const legacy = sanitizeBatchRecipe({
+      enhancement: {
+        enabled: true,
+        mode: "face_restore",
+        detailAmount: 55,
+        grainAmount: 10,
+        blendAmount: 92,
+        fidelityAmount: 64
+      },
+      watermark: {
+        enabled: true,
+        kind: "logo",
+        layout: "tiled",
+        logoDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+        logoName: "brand-mark.png",
+        logoScale: 22,
+        tileSpacing: 160,
+        tileAngle: -20
+      }
+    });
+
+    expect(legacy.enhancement.enabled).toBe(true);
+    expect(legacy.enhancement.steps).toEqual([
+      {
+        id: "step-1",
+        mode: "face_restore",
+        enabled: true,
+        detailAmount: 55,
+        grainAmount: 10,
+        blendAmount: 92,
+        fidelityAmount: 64
+      }
+    ]);
+    expect(legacy.watermark.kind).toBe("logo");
+    expect(legacy.watermark.layout).toBe("tiled");
+    expect(legacy.watermark.logoDataUrl).toBe("data:image/png;base64,iVBORw0KGgo=");
+    expect(legacy.watermark.logoName).toBe("brand-mark.png");
+    expect(legacy.watermark.logoScale).toBe(22);
+    expect(legacy.watermark.tileSpacing).toBe(160);
+    expect(legacy.watermark.tileAngle).toBe(-20);
+
+    // Oversized (>256 KB) or non-PNG/WebP data URLs are rejected
+    const oversizedLogo = `data:image/png;base64,${"A".repeat(BATCH_WATERMARK_LOGO_MAX_BYTES + 10)}`;
+    const rejected = sanitizeBatchRecipe({
+      enhancement: {
+        enabled: true,
+        steps: [
+          { mode: "denoise" },
+          { mode: "face_restore" },
+          { mode: "span2x" },
+          { mode: "sharpen" },
+          { mode: "span4x" } // 5th step should be dropped (max 4)
+        ]
+      },
+      watermark: {
+        enabled: true,
+        kind: "logo",
+        logoDataUrl: oversizedLogo,
+        logoName: "huge.png"
+      }
+    });
+    expect(rejected.enhancement.steps).toHaveLength(4);
+    expect(rejected.watermark.logoDataUrl).toBe("");
+    expect(rejected.watermark.logoName).toBe("");
+
+    // Logo watermark persists across reloads in active recipe storage
+    const storage = createMemoryStorage();
+    saveActiveBatchRecipe(legacy, storage);
+    expect(loadActiveBatchRecipe(storage)).toEqual(legacy);
   });
 });
 
