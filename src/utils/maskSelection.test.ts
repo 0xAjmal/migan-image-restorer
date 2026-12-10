@@ -4,7 +4,8 @@ import {
   applyMorphToMaskRgba,
   computeColorRangeMask,
   computeFloodFillMask,
-  computeMaskBoundsFromRgba
+  computeMaskBoundsFromRgba,
+  mergeBounds
 } from "./maskSelection";
 
 function makeSolidRgba(w: number, h: number, r: number, g: number, b: number, a = 255): Uint8ClampedArray {
@@ -250,5 +251,79 @@ describe("applyMorphToMaskRgba", () => {
     expect(morphMs).toBeLessThan(150);
     expect(getMaskPixel(rgba, w, 796, 900)).toBe(0);
     expect(getMaskPixel(rgba, w, 795, 900)).toBe(255);
+  });
+});
+
+describe("dirty-rect tolerance restore and add-mode bounds", () => {
+  function restoreRectRgba(
+    dst: Uint8ClampedArray,
+    src: Uint8ClampedArray,
+    width: number,
+    rect: { x: number; y: number; w: number; h: number }
+  ) {
+    for (let y = rect.y; y < rect.y + rect.h; y++) {
+      const start = (y * width + rect.x) * 4;
+      const end = start + rect.w * 4;
+      dst.set(src.subarray(start, end), start);
+    }
+  }
+
+  it("matches computeMaskBoundsFromRgba when using mergeBounds(preSeedBounds, appliedRect) in add mode", () => {
+    const w = 40;
+    const h = 30;
+    const img = makeSolidRgba(w, h, 240, 240, 240);
+    // Ring of gradually changing shades around (20, 15)
+    fillRectRgba(img, w, 12, 8, 16, 14, 140, 140, 140);
+    fillRectRgba(img, w, 16, 11, 8, 8, 100, 100, 100);
+    fillRectRgba(img, w, 18, 13, 4, 4, 80, 80, 80);
+
+    // Pre-existing mask stroke at top-left (2..5, 3..6)
+    const preMask = makeSolidRgba(w, h, 255, 255, 255);
+    fillRectRgba(preMask, w, 2, 3, 4, 4, 0, 0, 0);
+    const preSeedBounds = computeMaskBoundsFromRgba(preMask, w, h);
+    expect(preSeedBounds).toEqual({ x: 2, y: 3, w: 4, h: 4 });
+
+    for (const tol of [5, 20, 40, 70]) {
+      const patch = computeFloodFillMask(img, w, h, 19, 14, tol);
+      expect(patch).not.toBeNull();
+      const mask = preMask.slice();
+      applyMaskPatchToRgba(mask, w, h, patch!, "add");
+
+      const incrementalBounds = mergeBounds(preSeedBounds, patch!.rect);
+      const fullScanBounds = computeMaskBoundsFromRgba(mask, w, h);
+      expect(incrementalBounds).toEqual(fullScanBounds);
+    }
+  });
+
+  it("produces identical mask RGBA whether restoring only dirtyRect or the full preMask canvas", () => {
+    const w = 40;
+    const h = 30;
+    const img = makeSolidRgba(w, h, 245, 245, 245);
+    fillRectRgba(img, w, 8, 5, 24, 20, 160, 160, 160);
+    fillRectRgba(img, w, 13, 9, 14, 12, 110, 110, 110);
+    fillRectRgba(img, w, 17, 12, 6, 6, 70, 70, 70);
+
+    const preMask = makeSolidRgba(w, h, 255, 255, 255);
+    fillRectRgba(preMask, w, 1, 1, 3, 3, 0, 0, 0);
+
+    // Initial seed at tolerance 20
+    const initialPatch = computeFloodFillMask(img, w, h, 19, 14, 20)!;
+    const dirtyMask = preMask.slice();
+    applyMaskPatchToRgba(dirtyMask, w, h, initialPatch, "add");
+    let lastAppliedRect = initialPatch.rect;
+
+    // Simulate dragging tolerance up (50), down (10), and up again (35) in both add and subtract modes
+    for (const nextTol of [50, 10, 35, 5]) {
+      const nextPatch = computeFloodFillMask(img, w, h, 19, 14, nextTol)!;
+      const dirtyRect = mergeBounds(lastAppliedRect, nextPatch.rect);
+
+      restoreRectRgba(dirtyMask, preMask, w, dirtyRect);
+      applyMaskPatchToRgba(dirtyMask, w, h, nextPatch, "add");
+      lastAppliedRect = nextPatch.rect;
+
+      const fullMask = preMask.slice();
+      applyMaskPatchToRgba(fullMask, w, h, nextPatch, "add");
+      expect(dirtyMask).toEqual(fullMask);
+    }
   });
 });

@@ -123,6 +123,7 @@ import {
   applyMorphToCanvas,
   computeColorRangeMask,
   computeFloodFillMask,
+  mergeBounds,
   type MaskPatch
 } from "./utils/maskSelection";
 import {
@@ -171,6 +172,7 @@ type CompareLayout = "slider" | "side";
 type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
 const MAX_COMMANDS = 100;
+const SELECTION_WORKER_PIXELS = 250_000;
 const LARGE_IMAGE_PIXELS = 4_000_000;
 const BASE_FONTS = [
   "Manrope",
@@ -211,15 +213,6 @@ function canvasToObjectUrl(canvas: HTMLCanvasElement): Promise<string> {
       else resolve(URL.createObjectURL(blob));
     }, "image/png");
   });
-}
-
-function mergeBounds(a: Rect | null, b: Rect): Rect {
-  if (!a) return b;
-  const x = Math.min(a.x, b.x);
-  const y = Math.min(a.y, b.y);
-  const x2 = Math.max(a.x + a.w, b.x + b.w);
-  const y2 = Math.max(a.y + a.h, b.y + b.h);
-  return { x, y, w: x2 - x, h: y2 - y };
 }
 
 function clampRect(r: Rect, maxW: number, maxH: number): Rect | null {
@@ -362,6 +355,12 @@ export default function App() {
   const cancelEpochRef = useRef<number>(0);
   const maskWorkerRef = useRef<Worker | null>(null);
   const maskReqIdRef = useRef<number>(0);
+  const sourceImageVersionRef = useRef<number>(0);
+  const workerImageVersionRef = useRef<number>(-1);
+  const toleranceInFlightRef = useRef<boolean>(false);
+  const toleranceInFlightReqIdRef = useRef<number>(0);
+  const pendingToleranceRef = useRef<number | null>(null);
+  const toleranceRafRef = useRef<number | null>(null);
   const docIdRef = useRef<number>(0);
   const batchIdRef = useRef<number>(0);
   const batchAbortRef = useRef<AbortController | null>(null);
@@ -380,6 +379,8 @@ export default function App() {
     mode: SelectionMode;
     contiguous: boolean;
     commandIndex: number;
+    preSeedBounds: Rect | null;
+    lastAppliedRect: Rect;
   } | null>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const maskBoundsRef = useRef<Rect | null>(null);
@@ -568,6 +569,8 @@ export default function App() {
   showMaskRef.current = showMask;
   const showCropGridRef = useRef(showCropGrid);
   showCropGridRef.current = showCropGrid;
+  const toolRef = useRef<Tool>(tool);
+  toolRef.current = tool;
   const cropRectRef = useRef<Rect | null>(null);
   cropRectRef.current = cropRect;
   const cropDragRef = useRef<
@@ -669,6 +672,26 @@ export default function App() {
       // Ignore refresh errors when IndexedDB is unavailable
     }
   }, []);
+
+  const invalidateSourceImageCache = useCallback(() => {
+    sourceImageVersionRef.current += 1;
+    workerImageVersionRef.current = -1;
+    if (maskWorkerRef.current) {
+      maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
+    }
+  }, []);
+
+  const restoreCommittedCanvas = useCallback(() => {
+    const state = docStatesRef.current[docStateIdxRef.current];
+    const base = imageCanvas.current;
+    if (!state || !base) return;
+    if (base.width !== state.canvas.width || base.height !== state.canvas.height) return;
+    const baseCtx = base.getContext("2d", { willReadFrequently: true });
+    if (!baseCtx) return;
+    baseCtx.clearRect(0, 0, base.width, base.height);
+    baseCtx.drawImage(state.canvas, 0, 0);
+    invalidateSourceImageCache();
+  }, [invalidateSourceImageCache]);
 
   const persistActiveSession = useCallback(async (seq: number) => {
     if (seq !== autosaveSeqRef.current) return;
@@ -930,6 +953,13 @@ export default function App() {
     maskReqIdRef.current += 1;
     lastSeedRef.current = null;
     preSeedMaskRef.current = null;
+    pendingToleranceRef.current = null;
+    toleranceInFlightRef.current = false;
+    toleranceInFlightReqIdRef.current = 0;
+    if (toleranceRafRef.current !== null) {
+      cancelAnimationFrame(toleranceRafRef.current);
+      toleranceRafRef.current = null;
+    }
   }, []);
 
   const undo = useCallback(() => {
@@ -981,6 +1011,7 @@ export default function App() {
         preview.getContext("2d")?.clearRect(0, 0, source.width, source.height);
       }
       base.getContext("2d", { willReadFrequently: true })!.drawImage(source, 0, 0);
+      invalidateSourceImageCache();
 
       const mctx = mask.getContext("2d", { willReadFrequently: true })!;
       if (customMask && customMask.width === source.width && customMask.height === source.height) {
@@ -1041,7 +1072,7 @@ export default function App() {
       }
       syncHistoryFlags();
     },
-    [cancelPreviewFrame, clearActiveSeed, disposeCutoutPreviewContext, paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
+    [cancelPreviewFrame, clearActiveSeed, disposeCutoutPreviewContext, invalidateSourceImageCache, paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
@@ -1219,13 +1250,14 @@ export default function App() {
           const ctx = base.getContext("2d", { willReadFrequently: true })!;
           ctx.clearRect(0, 0, base.width, base.height);
           ctx.drawImage(state.canvas, 0, 0);
+          invalidateSourceImageCache();
         }
         if (!preserveResult) {
           resultCanvasRef.current = null;
         }
       }
     },
-    [disposeCutoutPreviewContext]
+    [disposeCutoutPreviewContext, invalidateSourceImageCache]
   );
 
   const renderCutoutPreview = useCallback((featherVal: number, thresholdVal: number) => {
@@ -1400,6 +1432,15 @@ export default function App() {
     return () => {
       disposePreviewContext();
       disposeCutoutPreviewContext();
+      if (cutoutRafRef.current !== null) cancelAnimationFrame(cutoutRafRef.current);
+      if (toleranceRafRef.current !== null) {
+        cancelAnimationFrame(toleranceRafRef.current);
+        toleranceRafRef.current = null;
+      }
+      pendingToleranceRef.current = null;
+      toleranceInFlightRef.current = false;
+      toleranceInFlightReqIdRef.current = 0;
+      workerImageVersionRef.current = -1;
       if (autosaveTimerRef.current) {
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
@@ -2553,16 +2594,37 @@ export default function App() {
     return maskWorkerRef.current;
   }
 
+  function syncWorkerSourceImage(worker: Worker, base: HTMLCanvasElement, imageVersion: number) {
+    if (workerImageVersionRef.current === imageVersion) return;
+    const imgData = base.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, base.width, base.height);
+    const buffer = imgData.data.buffer;
+    worker.postMessage(
+      {
+        type: "setSourceImage",
+        imageVersion,
+        imageRgba: buffer,
+        width: imgData.width,
+        height: imgData.height
+      },
+      [buffer]
+    );
+    workerImageVersionRef.current = imageVersion;
+  }
+
   function computeSelectionPatch(
-    imageData: ImageData,
+    base: HTMLCanvasElement,
     seedX: number,
     seedY: number,
     tol: number,
     isContiguous: boolean,
-    requestId: number
+    requestId: number,
+    retried = false
   ): Promise<MaskPatch | null> {
-    const { width, height, data } = imageData;
-    if (width * height <= LARGE_IMAGE_PIXELS) {
+    const pixelCount = base.width * base.height;
+    if (pixelCount <= SELECTION_WORKER_PIXELS || typeof Worker === "undefined") {
+      const { width, height, data } = base
+        .getContext("2d", { willReadFrequently: true })!
+        .getImageData(0, 0, base.width, base.height);
       const patch = isContiguous
         ? computeFloodFillMask(data, width, height, seedX, seedY, tol)
         : computeColorRangeMask(data, width, height, seedX, seedY, tol);
@@ -2571,7 +2633,8 @@ export default function App() {
 
     return new Promise((resolve, reject) => {
       const worker = getMaskWorker();
-      const copyBuf = data.buffer.slice(0);
+      const imageVersion = sourceImageVersionRef.current;
+      syncWorkerSourceImage(worker, base, imageVersion);
       const onMessage = (event: MessageEvent) => {
         const msg = event.data;
         if (msg.requestId !== requestId) return;
@@ -2580,29 +2643,32 @@ export default function App() {
         if (msg.type === "patchResult") {
           resolve(msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null);
         } else if (msg.type === "error") {
+          if (msg.code === "IMAGE_VERSION_MISMATCH") {
+            workerImageVersionRef.current = -1;
+            if (!retried && sourceImageVersionRef.current === imageVersion) {
+              computeSelectionPatch(base, seedX, seedY, tol, isContiguous, requestId, true).then(resolve, reject);
+              return;
+            }
+          }
           reject(new Error(msg.message));
         }
       };
       const onError = (err: ErrorEvent) => {
         worker.removeEventListener("message", onMessage);
         worker.removeEventListener("error", onError);
+        workerImageVersionRef.current = -1;
         reject(new Error(err.message || "Mask worker failed."));
       };
       worker.addEventListener("message", onMessage);
       worker.addEventListener("error", onError);
-      worker.postMessage(
-        {
-          type: isContiguous ? "floodFill" : "colorRange",
-          requestId,
-          imageRgba: copyBuf,
-          width,
-          height,
-          seedX,
-          seedY,
-          tolerance: tol
-        },
-        [copyBuf]
-      );
+      worker.postMessage({
+        type: isContiguous ? "floodFill" : "colorRange",
+        requestId,
+        imageVersion,
+        seedX,
+        seedY,
+        tolerance: tol
+      });
     });
   }
 
@@ -2617,6 +2683,14 @@ export default function App() {
     const mask = maskCanvas.current;
     if (!base || !mask) return;
 
+    pendingToleranceRef.current = null;
+    toleranceInFlightRef.current = false;
+    toleranceInFlightReqIdRef.current = 0;
+    if (toleranceRafRef.current !== null) {
+      cancelAnimationFrame(toleranceRafRef.current);
+      toleranceRafRef.current = null;
+    }
+
     const requestId = ++maskReqIdRef.current;
     const activeDocId = docIdRef.current;
     const useContiguous = activeTool === "wand" && isContiguous;
@@ -2627,14 +2701,14 @@ export default function App() {
     snap.height = mask.height;
     snap.getContext("2d")!.drawImage(mask, 0, 0);
 
-    const imgData = base.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, base.width, base.height);
-    const patch = await computeSelectionPatch(imgData, p.x, p.y, tol, useContiguous, requestId);
+    const patch = await computeSelectionPatch(base, p.x, p.y, tol, useContiguous, requestId);
     if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current || !patch) return;
 
     const mctx = mask.getContext("2d", { willReadFrequently: true })!;
     const appliedRect = applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, mode);
     if (!appliedRect) return;
 
+    const preSeedBounds = maskBoundsRef.current ? { ...maskBoundsRef.current } : null;
     preSeedMaskRef.current = snap;
     pushCommand({ kind: "patch", rect: patch.rect, data: patch.data, mode });
     lastSeedRef.current = {
@@ -2643,11 +2717,13 @@ export default function App() {
       tool: activeTool,
       mode,
       contiguous: useContiguous,
-      commandIndex: commandIdxRef.current
+      commandIndex: commandIdxRef.current,
+      preSeedBounds,
+      lastAppliedRect: appliedRect
     };
 
     if (mode === "add") {
-      setMaskBounds(mergeBounds(maskBoundsRef.current, appliedRect));
+      setMaskBounds(mergeBounds(preSeedBounds, appliedRect));
     } else {
       recomputeBoundsFromMask();
     }
@@ -2656,7 +2732,97 @@ export default function App() {
     setMessage(`${label} ${mode === "add" ? "selected" : "subtracted"} ${appliedRect.w}×${appliedRect.h} region (tolerance ${tol}%).`);
   }
 
-  async function handleToleranceChange(nextTol: number) {
+  async function flushPendingTolerance() {
+    if (toleranceInFlightRef.current) return;
+    const nextTol = pendingToleranceRef.current;
+    if (nextTol === null) return;
+    pendingToleranceRef.current = null;
+
+    const seed = lastSeedRef.current;
+    const preMask = preSeedMaskRef.current;
+    const base = imageCanvas.current;
+    const mask = maskCanvas.current;
+    if (
+      !seed ||
+      !preMask ||
+      !base ||
+      !mask ||
+      busyRef.current ||
+      showResultRef.current ||
+      seed.tool !== toolRef.current ||
+      seed.commandIndex !== commandIdxRef.current ||
+      commandIdxRef.current <= 0
+    ) {
+      return;
+    }
+
+    const requestId = ++maskReqIdRef.current;
+    const activeDocId = docIdRef.current;
+    toleranceInFlightRef.current = true;
+    toleranceInFlightReqIdRef.current = requestId;
+
+    try {
+      const patch = await computeSelectionPatch(base, seed.x, seed.y, nextTol, seed.contiguous, requestId);
+      if (
+        requestId !== maskReqIdRef.current ||
+        activeDocId !== docIdRef.current ||
+        lastSeedRef.current !== seed ||
+        !patch
+      ) {
+        return;
+      }
+
+      const nextRect = clampRect(patch.rect, mask.width, mask.height);
+      const dirtyRect = nextRect ? mergeBounds(seed.lastAppliedRect, nextRect) : seed.lastAppliedRect;
+      const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+      mctx.drawImage(
+        preMask,
+        dirtyRect.x,
+        dirtyRect.y,
+        dirtyRect.w,
+        dirtyRect.h,
+        dirtyRect.x,
+        dirtyRect.y,
+        dirtyRect.w,
+        dirtyRect.h
+      );
+      const appliedRect = applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, seed.mode);
+      if (appliedRect) {
+        seed.lastAppliedRect = appliedRect;
+      }
+
+      commandsRef.current[commandIdxRef.current - 1] = {
+        kind: "patch",
+        rect: patch.rect,
+        data: patch.data,
+        mode: seed.mode
+      };
+      if (docRef.current) docRef.current.mask.commands = commandsRef.current;
+      invalidateMaskProxy();
+      if (seed.mode === "add") {
+        setMaskBounds(appliedRect ? mergeBounds(seed.preSeedBounds, appliedRect) : seed.preSeedBounds);
+      } else {
+        recomputeBoundsFromMask();
+      }
+      paintOverlay(dirtyRect);
+    } catch {
+      // Ignore superseded or failed live-preview updates; active seed state remains intact.
+    } finally {
+      if (toleranceInFlightReqIdRef.current === requestId) {
+        toleranceInFlightRef.current = false;
+        toleranceInFlightReqIdRef.current = 0;
+      }
+      if (
+        pendingToleranceRef.current !== null &&
+        lastSeedRef.current === seed &&
+        activeDocId === docIdRef.current
+      ) {
+        void flushPendingTolerance();
+      }
+    }
+  }
+
+  function handleToleranceChange(nextTol: number) {
     setTolerance(nextTol);
     const seed = lastSeedRef.current;
     const preMask = preSeedMaskRef.current;
@@ -2676,26 +2842,16 @@ export default function App() {
       return;
     }
 
-    const requestId = ++maskReqIdRef.current;
-    const activeDocId = docIdRef.current;
-    const imgData = base.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, base.width, base.height);
-    const patch = await computeSelectionPatch(imgData, seed.x, seed.y, nextTol, seed.contiguous, requestId);
-    if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current || !patch) return;
-
-    const mctx = mask.getContext("2d", { willReadFrequently: true })!;
-    mctx.drawImage(preMask, 0, 0);
-    applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, seed.mode);
-
-    commandsRef.current[commandIdxRef.current - 1] = {
-      kind: "patch",
-      rect: patch.rect,
-      data: patch.data,
-      mode: seed.mode
-    };
-    if (docRef.current) docRef.current.mask.commands = commandsRef.current;
-    invalidateMaskProxy();
-    recomputeBoundsFromMask();
-    paintOverlay(null);
+    pendingToleranceRef.current = nextTol;
+    if (toleranceInFlightRef.current) {
+      return;
+    }
+    if (toleranceRafRef.current === null) {
+      toleranceRafRef.current = requestAnimationFrame(() => {
+        toleranceRafRef.current = null;
+        void flushPendingTolerance();
+      });
+    }
   }
 
   async function runMorphOp(op: MorphOp) {
