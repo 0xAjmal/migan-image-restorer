@@ -75,25 +75,39 @@ export function ProjectsDrawer({
   onImportClick
 }: ProjectsDrawerProps) {
   const [now, setNow] = useState<number>(() => Date.now());
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setConfirmDeleteId(null);
+      return;
+    }
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, [open]);
 
   useEffect(() => {
+    if (confirmDeleteId && !projects.some(p => p.id === confirmDeleteId)) {
+      setConfirmDeleteId(null);
+    }
+  }, [projects, confirmDeleteId]);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        if (confirmDeleteId) {
+          setConfirmDeleteId(null);
+        } else {
+          onClose();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, confirmDeleteId]);
 
   if (!open) return null;
 
@@ -162,6 +176,7 @@ export function ProjectsDrawer({
           projects.map(project => {
             const isActive = project.id === activeProjectId;
             const isBusy = busyProjectId === project.id;
+            const isConfirmingDelete = confirmDeleteId === project.id;
             const strokeLabel =
               project.maskActionCount === 1
                 ? "1 mask stroke"
@@ -171,7 +186,7 @@ export function ProjectsDrawer({
             return (
               <article
                 key={project.id}
-                className={`project-card${isActive ? " active" : ""}`}
+                className={`project-card${isActive ? " active" : ""}${isConfirmingDelete ? " confirming-delete" : ""}`}
               >
                 <div className="project-card-top">
                   <ProjectThumbnail
@@ -209,28 +224,53 @@ export function ProjectsDrawer({
                   >
                     Export .kroma
                   </button>
-                  <button
-                    type="button"
-                    className="project-delete-btn"
-                    onClick={() => onDeleteProject(project.id)}
-                    disabled={disabled || isBusy}
-                    aria-label={`Delete ${project.fileName}`}
-                    title={`Delete ${project.fileName}`}
-                  >
-                    <svg
-                      width="14"
-                      height="14"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
+                  {isConfirmingDelete ? (
+                    <div className="batch-confirm-group project-delete-confirm">
+                      <button
+                        type="button"
+                        className="batch-text-btn"
+                        onClick={() => setConfirmDeleteId(null)}
+                        disabled={disabled || isBusy}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="confirm-danger-btn"
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          onDeleteProject(project.id);
+                        }}
+                        disabled={disabled || isBusy}
+                        aria-label={`Confirm delete ${project.fileName}`}
+                      >
+                        Delete?
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="project-delete-btn"
+                      onClick={() => setConfirmDeleteId(project.id)}
+                      disabled={disabled || isBusy}
+                      aria-label={`Delete ${project.fileName}`}
+                      title={`Delete ${project.fileName}`}
                     >
-                      <path d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                    </svg>
-                  </button>
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                      </svg>
+                    </button>
+                  )}
                 </div>
               </article>
             );

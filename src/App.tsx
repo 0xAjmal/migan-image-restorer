@@ -88,6 +88,14 @@ import {
   type MaskHandoffSelection
 } from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
+import {
+  computeHasUnsavedChanges,
+  findPreCropStateIndex,
+  formatClearProjectsLabel,
+  formatDraftList,
+  getActiveDraftKinds,
+  hasCommittableDrafts
+} from "./utils/workspaceGuards";
 import { computeAspectLockedDimensions, parseDimensionDraft } from "./utils/exportValidation";
 import {
   applyCanvasAdjustments,
@@ -441,6 +449,8 @@ export default function App() {
   const autosaveSeqRef = useRef<number>(0);
   const pendingAutosaveRef = useRef<boolean>(false);
   const deletedActiveProjectRef = useRef<boolean>(false);
+  const deleteUndoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasUnsavedChangesRef = useRef<boolean>(false);
   const workspaceRef = useRef<WorkspaceTab>("restore");
   const showResultRef = useRef<boolean>(false);
   const imgInfoRef = useRef<string>("");
@@ -453,6 +463,17 @@ export default function App() {
   const [docVersion, setDocVersion] = useState(0);
   const [maskVersion, setMaskVersion] = useState(0);
   const [clearingSession, setClearingSession] = useState(false);
+  const [confirmClearAllStorage, setConfirmClearAllStorage] = useState(false);
+  const [deletedProjectUndo, setDeletedProjectUndo] = useState<{
+    record: PersistedSession;
+    wasActive: boolean;
+    token: number;
+  } | null>(null);
+  const [pendingSwitch, setPendingSwitch] = useState<
+    | { kind: "openImage"; file: File; label: string }
+    | { kind: "openProject"; projectId: string; label: string }
+    | null
+  >(null);
   const [projectSummaries, setProjectSummaries] = useState<SessionSummary[]>([]);
   const [storageUsage, setStorageUsage] = useState<{ totalBytes: number; budgetBytes: number }>({
     totalBytes: 0,
@@ -1578,16 +1599,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (saveStatus !== "quota" && saveStatus !== "unavailable") {
+      setConfirmClearAllStorage(false);
+    }
+  }, [saveStatus]);
+
+  useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      const hasActiveEdits =
-        Boolean(docRef.current) &&
-        (docStateIdxRef.current > 0 ||
-          docStatesRef.current.length > 1 ||
-          commandIdxRef.current > 0 ||
-          commandsRef.current.length > 0 ||
-          checkpointMaskRef.current !== null ||
-          resultCanvasRef.current !== null);
-      if (busyRef.current || pendingAutosaveRef.current || hasActiveEdits) {
+      if (busyRef.current || pendingAutosaveRef.current || hasUnsavedChangesRef.current) {
         e.preventDefault();
         e.returnValue = "";
       }
@@ -1612,6 +1631,10 @@ export default function App() {
       if (autosaveTimerRef.current) {
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
+      }
+      if (deleteUndoTimerRef.current) {
+        clearTimeout(deleteUndoTimerRef.current);
+        deleteUndoTimerRef.current = null;
       }
       batchAbortRef.current?.abort();
       requestControllerRef.current?.dispose();
@@ -1979,15 +2002,21 @@ export default function App() {
     };
   }, [fileName]);
 
-  function openImage(file?: File) {
+  function openImage(file?: File, bypassDraftGuard = false) {
     if (!file) return;
-    if (isKromaArchiveFile(file)) {
-      void importKromaArchive(file);
-      return;
-    }
-    if (!file.type.startsWith("image/")) {
+    if (!isKromaArchiveFile(file) && !file.type.startsWith("image/")) {
       setStatus("error");
       setMessage("Please choose a supported image file or .kroma project archive.");
+      return;
+    }
+    if (!bypassDraftGuard && activeDrafts.length > 0) {
+      setShowProjectsDrawer(false);
+      setPendingSwitch({ kind: "openImage", file, label: file.name });
+      return;
+    }
+    setPendingSwitch(null);
+    if (isKromaArchiveFile(file)) {
+      void importKromaArchive(file);
       return;
     }
     const url = URL.createObjectURL(file);
@@ -2190,12 +2219,23 @@ export default function App() {
     setMessage(successMessage);
   }
 
-  async function openSavedProject(id: string) {
+  async function openSavedProject(id: string, bypassDraftGuard = false) {
     if (busy || projectBusyId || importingArchive) return;
     if (id === docRef.current?.id) {
       setShowProjectsDrawer(false);
       return;
     }
+    if (!bypassDraftGuard && activeDrafts.length > 0) {
+      const target = projectSummaries.find(p => p.id === id);
+      setShowProjectsDrawer(false);
+      setPendingSwitch({
+        kind: "openProject",
+        projectId: id,
+        label: target?.fileName ?? "saved project"
+      });
+      return;
+    }
+    setPendingSwitch(null);
     setProjectBusyId(id);
     try {
       await flushActiveSession();
@@ -2227,11 +2267,93 @@ export default function App() {
     }
   }
 
+  function discardActiveDrafts() {
+    if (!isDefaultAdj(adj)) {
+      cancelPreviewFrame();
+      clearEditPreviewCanvas();
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setEditShowBefore(false);
+      setEyedropperTarget(null);
+    }
+    if (cropMode || cropRect) {
+      cancelCrop();
+    }
+    if (textActive) {
+      setTextActive(false);
+    }
+    if (expandLeft + expandRight + expandTop + expandBottom > 0) {
+      setExpandLeft(0);
+      setExpandRight(0);
+      setExpandTop(0);
+      setExpandBottom(0);
+      const committed = docStatesRef.current[docStateIdxRef.current];
+      if (committed) {
+        loadWorkingCanvas(committed.canvas, committed.crop);
+      }
+    }
+    if (cutoutActive) {
+      clearCutoutState(true);
+    }
+  }
+
+  function commitActiveDrafts() {
+    if (cutoutActive) {
+      useResultAsInput();
+    }
+    if (!isDefaultAdj(adj)) {
+      const state = docStatesRef.current[docStateIdxRef.current];
+      if (state) {
+        cancelPreviewFrame();
+        clearEditPreviewCanvas();
+        const mask = adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null;
+        const out = applyCanvasAdjustments(state.canvas, adj, mask);
+        pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
+        setAdj(DEFAULT_ADJUSTMENTS);
+        setEditShowBefore(false);
+        setEyedropperTarget(null);
+      }
+    }
+    if (cropMode && cropRect && cropRect.w >= MIN_CROP_SIZE && cropRect.h >= MIN_CROP_SIZE) {
+      applyCrop();
+    } else if (cropMode || cropRect) {
+      cancelCrop();
+    }
+    if (textActive && textInput.trim().length > 0) {
+      applyText();
+    } else if (textActive) {
+      setTextActive(false);
+    }
+    if (expandLeft + expandRight + expandTop + expandBottom > 0) {
+      setExpandLeft(0);
+      setExpandRight(0);
+      setExpandTop(0);
+      setExpandBottom(0);
+    }
+  }
+
+  function handleConfirmPendingSwitch(mode: "commit" | "discard") {
+    const target = pendingSwitch;
+    if (!target) return;
+    setPendingSwitch(null);
+    if (mode === "commit") {
+      commitActiveDrafts();
+    } else {
+      discardActiveDrafts();
+    }
+    if (target.kind === "openImage") {
+      openImage(target.file, true);
+    } else {
+      void openSavedProject(target.projectId, true);
+    }
+  }
+
   async function deleteSavedProject(id: string) {
     if (busy || projectBusyId) return;
     setProjectBusyId(id);
     try {
-      if (id === docRef.current?.id) {
+      const existingRecord = await loadSessionById(id);
+      const wasActive = id === docRef.current?.id;
+      if (wasActive) {
         if (autosaveTimerRef.current) {
           clearTimeout(autosaveTimerRef.current);
           autosaveTimerRef.current = null;
@@ -2242,12 +2364,52 @@ export default function App() {
         setActiveProjectId(null);
         setSaveStatus("idle");
       }
-      await deleteSessionById(id);
+      const deleted = await deleteSessionById(id);
       await refreshProjectLibrary();
+      if (deleted && existingRecord) {
+        if (deleteUndoTimerRef.current) {
+          clearTimeout(deleteUndoTimerRef.current);
+          deleteUndoTimerRef.current = null;
+        }
+        const token = Date.now();
+        setDeletedProjectUndo({ record: existingRecord, wasActive, token });
+        deleteUndoTimerRef.current = setTimeout(() => {
+          deleteUndoTimerRef.current = null;
+          setDeletedProjectUndo(curr => (curr?.token === token ? null : curr));
+        }, 10_000);
+      }
       setStatus("ready");
-      setMessage("Deleted saved project from local storage.");
+      setMessage(
+        existingRecord
+          ? `Deleted ${existingRecord.document.original.fileName} from local storage.`
+          : "Deleted saved project from local storage."
+      );
     } finally {
       setProjectBusyId(null);
+    }
+  }
+
+  async function handleUndoDeleteProject() {
+    const pending = deletedProjectUndo;
+    if (!pending) return;
+    if (deleteUndoTimerRef.current) {
+      clearTimeout(deleteUndoTimerRef.current);
+      deleteUndoTimerRef.current = null;
+    }
+    setDeletedProjectUndo(null);
+    const res = await saveSessionRecord(pending.record);
+    if (res.ok) {
+      if (pending.wasActive && docRef.current?.id === pending.record.id) {
+        deletedActiveProjectRef.current = false;
+        setActiveProjectId(pending.record.id);
+        setSaveStatus("saved");
+      }
+      await refreshProjectLibrary();
+      setStatus("ready");
+      setMessage(`Restored ${pending.record.document.original.fileName} to Recent Projects.`);
+    } else {
+      setStatus("error");
+      setMessage(res.message || "Could not restore deleted project.");
     }
   }
 
@@ -2390,8 +2552,19 @@ export default function App() {
     let targetCanvas: HTMLCanvasElement | null = null;
     if (workspace === "cutout" && cutoutActive) {
       targetCanvas = materializeFullResCutout(cutoutFeather, cutoutThreshold);
+    } else if (showResult && resultCanvasRef.current) {
+      targetCanvas = resultCanvasRef.current;
+    } else if (hasEditPreview) {
+      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+      if (base) {
+        targetCanvas = applyCanvasAdjustments(
+          base,
+          adj,
+          adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
+        );
+      }
     } else {
-      targetCanvas = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+      targetCanvas = imageCanvas.current;
     }
     if (!targetCanvas) return;
     try {
@@ -3566,13 +3739,17 @@ export default function App() {
 
   function resetCrop() {
     if (docStatesRef.current.length === 0) return;
-    docStateIdxRef.current = 0;
-    const orig = docStatesRef.current[0];
-    loadWorkingCanvas(orig.canvas, orig.crop);
+    const preCropIdx = findPreCropStateIndex(docStatesRef.current, docStateIdxRef.current);
+    if (preCropIdx < 0) return;
+    const preCropState = docStatesRef.current[preCropIdx];
+    pushDocumentState(
+      preCropState.canvas,
+      { id: String(Date.now()), kind: "restore", label: "Reset crop", regions: 0 },
+      preCropState.crop
+    );
     setCropMode(false);
     setCropPanMode(false);
-    scheduleAutosave(250);
-    setMessage("Reset to original working document.");
+    setMessage("Reverted crop and preserved earlier edits.");
   }
 
   function cancelCrop() {
@@ -5079,12 +5256,75 @@ export default function App() {
     setPan({ x: 0, y: 0 });
   }
 
-  const exportSource =
-    workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current
-      ? cutoutPreviewCanvasRef.current
-      : showResult && resultCanvasRef.current
-      ? resultCanvasRef.current
-      : imageCanvas.current;
+  const hasEditPreview = workspace === "edit" && !showResult && Boolean(fileName) && !isDefaultAdj(adj);
+
+  const activeDrafts = useMemo(
+    () =>
+      getActiveDraftKinds({
+        hasDocument: Boolean(fileName),
+        hasEditAdjustments: !isDefaultAdj(adj),
+        hasCropDraft: cropMode && Boolean(cropRect),
+        hasTextDraft: textActive && textInput.trim().length > 0,
+        hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
+        hasCutoutDraft: cutoutActive
+      }),
+    [fileName, adj, cropMode, cropRect, textActive, textInput, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
+  );
+
+  const hasUnsavedChanges = useMemo(
+    () =>
+      computeHasUnsavedChanges({
+        hasDocument: Boolean(fileName),
+        hasEditAdjustments: !isDefaultAdj(adj),
+        hasCropDraft: cropMode && Boolean(cropRect),
+        hasTextDraft: textActive && textInput.trim().length > 0,
+        hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
+        hasCutoutDraft: cutoutActive,
+        busy,
+        batchRunning,
+        importingArchive,
+        pendingAutosave: pendingAutosaveRef.current,
+        saveStatus
+      }),
+    [
+      fileName,
+      adj,
+      cropMode,
+      cropRect,
+      textActive,
+      textInput,
+      expandLeft,
+      expandRight,
+      expandTop,
+      expandBottom,
+      cutoutActive,
+      busy,
+      batchRunning,
+      importingArchive,
+      saveStatus
+    ]
+  );
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
+
+  const exportSource = useMemo(() => {
+    if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
+      return cutoutPreviewCanvasRef.current;
+    }
+    if (showResult && resultCanvasRef.current) {
+      return resultCanvasRef.current;
+    }
+    if (showExport && hasEditPreview) {
+      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+      if (base) {
+        return applyCanvasAdjustments(
+          base,
+          adj,
+          adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
+        );
+      }
+    }
+    return imageCanvas.current;
+  }, [workspace, cutoutActive, showResult, showExport, hasEditPreview, adj, adjMaskOnly, docVersion, maskVersion]);
 
   const cutoutIsTransparent =
     cutoutBackdrop === "transparent" ||
@@ -5106,8 +5346,6 @@ export default function App() {
       : saveStatus === "unavailable"
       ? "Local save off"
       : "Autosave ready";
-
-  const hasEditPreview = workspace === "edit" && !showResult && Boolean(fileName) && !isDefaultAdj(adj);
 
   const comparisonLabel =
     comparisonSource === "enhance"
@@ -5417,7 +5655,7 @@ export default function App() {
                 </strong>
                 <span className="recovery-details">
                   {saveStatus === "quota"
-                    ? "Autosave is paused while your edits stay in memory. Clear saved session data to free space or export your image."
+                    ? "Autosave is paused. Free space or export your image."
                     : "Browser storage is blocked or unavailable. Your edits stay in memory — export your image to keep a copy."}
                 </span>
               </div>
@@ -5426,18 +5664,108 @@ export default function App() {
               <button
                 type="button"
                 className="subtle small-btn"
-                onClick={() => void handleClearSavedSession()}
-                disabled={clearingSession || busy}
+                onClick={() => {
+                  void refreshProjectLibrary();
+                  setShowProjectsDrawer(true);
+                }}
+                disabled={busy}
               >
-                {clearingSession ? "Clearing…" : "Clear saved session"}
+                Manage storage
               </button>
+              {confirmClearAllStorage ? (
+                <div className="batch-confirm-group">
+                  <button
+                    type="button"
+                    className="confirm-danger-btn"
+                    onClick={() => {
+                      setConfirmClearAllStorage(false);
+                      void handleClearSavedSession();
+                    }}
+                    disabled={clearingSession || busy || projectSummaries.length === 0}
+                  >
+                    {clearingSession ? "Clearing…" : `Confirm ${formatClearProjectsLabel(projectSummaries.length).toLowerCase()}`}
+                  </button>
+                  <button
+                    type="button"
+                    className="batch-text-btn"
+                    onClick={() => setConfirmClearAllStorage(false)}
+                    disabled={clearingSession}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="confirm-danger-btn"
+                  onClick={() => setConfirmClearAllStorage(true)}
+                  disabled={clearingSession || busy || projectSummaries.length === 0}
+                >
+                  {clearingSession ? "Clearing…" : formatClearProjectsLabel(projectSummaries.length)}
+                </button>
+              )}
               <button
                 type="button"
                 className="primary small-btn"
-                onClick={() => setShowExport(true)}
+                onClick={() => {
+                  if (workspace === "cutout" && cutoutActive) {
+                    materializeFullResCutout(cutoutFeather, cutoutThreshold);
+                  }
+                  setShowExport(true);
+                }}
                 disabled={!fileName || busy}
               >
                 Export image
+              </button>
+            </div>
+          </section>
+        )}
+
+        {pendingSwitch && workspace !== "batch" && (
+          <section
+            className="recovery-banner draft-switch-banner"
+            aria-label="Uncommitted drafts confirmation"
+            role="region"
+          >
+            <div className="recovery-info">
+              <span className="storage-warning-dot" aria-hidden="true" />
+              <div className="recovery-meta">
+                <strong className="recovery-title">
+                  Uncommitted {formatDraftList(activeDrafts)} {activeDrafts.length === 1 ? "draft" : "drafts"}
+                </strong>
+                <span className="recovery-details">
+                  Switch to {pendingSwitch.label}?{" "}
+                  {hasCommittableDrafts(activeDrafts)
+                    ? "Commit your active edits before switching, or discard them."
+                    : "Outpaint preview has not been generated yet — discard it to switch."}
+                </span>
+              </div>
+            </div>
+            <div className="recovery-actions">
+              {hasCommittableDrafts(activeDrafts) && (
+                <button
+                  type="button"
+                  className="primary small-btn"
+                  onClick={() => handleConfirmPendingSwitch("commit")}
+                  disabled={busy}
+                >
+                  Commit and switch
+                </button>
+              )}
+              <button
+                type="button"
+                className="confirm-danger-btn"
+                onClick={() => handleConfirmPendingSwitch("discard")}
+                disabled={busy}
+              >
+                Discard drafts
+              </button>
+              <button
+                type="button"
+                className="subtle small-btn"
+                onClick={() => setPendingSwitch(null)}
+              >
+                Cancel
               </button>
             </div>
           </section>
@@ -7201,6 +7529,46 @@ export default function App() {
       </section>
 
       <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
+
+      {deletedProjectUndo && (
+        <div
+          className="undo-toast"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          <div className="undo-toast-body">
+            <div className="undo-toast-msg">
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+              </svg>
+              <span className="undo-toast-name">
+                Deleted <strong>{deletedProjectUndo.record.document.original.fileName}</strong>
+              </span>
+            </div>
+            <button
+              type="button"
+              className="undo-toast-btn"
+              onClick={() => void handleUndoDeleteProject()}
+            >
+              Undo
+            </button>
+          </div>
+          <div className="undo-toast-progress" aria-hidden="true">
+            <div key={deletedProjectUndo.token} className="undo-toast-progress-bar" />
+          </div>
+        </div>
+      )}
 
       {showExport && exportSource && (
         <ExportModal
