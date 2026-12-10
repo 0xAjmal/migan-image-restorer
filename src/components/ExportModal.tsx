@@ -314,13 +314,15 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
               </select>
             </label>
 
-            <label className="field">Width (px)
-              <input type="number" min={1} max={8192} value={width} onChange={e => onWidthChange(Number(e.target.value))} />
-            </label>
+            <div className="modal-dims-row">
+              <label className="field">Width (px)
+                <input type="number" min={1} max={8192} value={width} onChange={e => onWidthChange(Number(e.target.value))} />
+              </label>
 
-            <label className="field">Height (px)
-              <input type="number" min={1} max={8192} value={height} onChange={e => onHeightChange(Number(e.target.value))} />
-            </label>
+              <label className="field">Height (px)
+                <input type="number" min={1} max={8192} value={height} onChange={e => onHeightChange(Number(e.target.value))} />
+              </label>
+            </div>
 
             <label className="check-pill">
               <input type="checkbox" checked={lockAspect} onChange={e => setLockAspect(e.target.checked)} />
