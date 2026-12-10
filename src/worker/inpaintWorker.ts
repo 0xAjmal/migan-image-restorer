@@ -1,6 +1,7 @@
 import * as ort from "onnxruntime-web";
 import modelManifest from "../models/manifest.json";
 import { verifyIntegrity } from "../utils/sha256";
+import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache";
 
 const MODEL_CACHE_NAME = "migan-model-v2";
 const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
@@ -76,8 +77,7 @@ interface EnhanceRequest {
 type WorkerRequest = InpaintRequest | EnhanceRequest;
 
 let configured = false;
-let cachedSession: ort.InferenceSession | null = null;
-let cachedSessionKey: string | null = null;
+const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_CACHE_CAPACITY);
 
 export async function streamDownload(
   requestId: number,
@@ -220,14 +220,6 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
   return merged;
 }
 
-async function releaseSession() {
-  if (cachedSession) {
-    await cachedSession.release();
-    cachedSession = null;
-    cachedSessionKey = null;
-  }
-}
-
 interface GpuAdapterLike {
   info?: { vendor?: string; architecture?: string; description?: string };
 }
@@ -275,11 +267,13 @@ async function getSession(
   }
 
   const { engine: effectiveEngine, gpuLabel } = await resolveEffectiveEngine(preferredEngine);
+  await sessionCache.evictOtherEngines(effectiveEngine);
+
   const key = `${effectiveEngine}:${asset.url}`;
-  if (cachedSession && cachedSessionKey === key) {
-    return { session: cachedSession, effectiveEngine, gpuLabel };
+  const warmSession = sessionCache.get(key);
+  if (warmSession) {
+    return { session: warmSession, effectiveEngine, gpuLabel };
   }
-  await releaseSession();
 
   const modelBytes = await fetchModelWithProgress(requestId, ortPath, asset);
   self.postMessage({
@@ -288,13 +282,24 @@ async function getSession(
     message: `Initializing ${effectiveEngine.toUpperCase()}${gpuLabel ? ` (${gpuLabel})` : ""} runtime…`
   });
 
+  const createOptions: ort.InferenceSession.SessionOptions = {
+    graphOptimizationLevel: "all",
+    executionProviders: effectiveEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"]
+  };
+
   try {
-    const session = await ort.InferenceSession.create(modelBytes, {
-      graphOptimizationLevel: "all",
-      executionProviders: effectiveEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"]
-    });
-    cachedSession = session;
-    cachedSessionKey = key;
+    let session: ort.InferenceSession;
+    try {
+      session = await ort.InferenceSession.create(modelBytes, createOptions);
+    } catch (err) {
+      if (sessionCache.size > 0) {
+        await sessionCache.clear();
+        session = await ort.InferenceSession.create(modelBytes, createOptions);
+      } else {
+        throw err;
+      }
+    }
+    await sessionCache.set(key, session);
     return { session, effectiveEngine, gpuLabel };
   } catch (err) {
     if (effectiveEngine === "webgpu") {
@@ -304,12 +309,12 @@ async function getSession(
         requestId,
         message: `WebGPU failed (${reason}); falling back to WASM…`
       });
+      await sessionCache.evictOtherEngines("wasm");
       const fallback = await ort.InferenceSession.create(modelBytes, {
         graphOptimizationLevel: "all",
         executionProviders: ["wasm"]
       });
-      cachedSession = fallback;
-      cachedSessionKey = `wasm:${asset.url}`;
+      await sessionCache.set(`wasm:${asset.url}`, fallback);
       return { session: fallback, effectiveEngine: "wasm", gpuLabel: "" };
     }
     throw err;
@@ -512,18 +517,20 @@ async function handleEnhance(msg: EnhanceRequest) {
   );
 }
 
-if (typeof self !== "undefined") {
-  self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-    const msg = event.data;
-    try {
-      if (msg.type === "run") {
-        await handleInpaint(msg);
-      } else if (msg.type === "enhance") {
-        await handleEnhance(msg);
-      }
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      self.postMessage({ type: "error", requestId: msg.requestId, message: detail });
+async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
+  const msg = event.data;
+  try {
+    if (msg.type === "run") {
+      await handleInpaint(msg);
+    } else if (msg.type === "enhance") {
+      await handleEnhance(msg);
     }
-  };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    self.postMessage({ type: "error", requestId: msg.requestId, message: detail });
+  }
+}
+
+if (typeof self !== "undefined") {
+  self.onmessage = handleWorkerMessage;
 }
