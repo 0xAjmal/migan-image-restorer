@@ -31,9 +31,12 @@ interface BatchWorkspaceProps {
   engine: "webgpu" | "wasm";
   running: boolean;
   zipping: boolean;
+  progressPct: number | null;
+  etaLabel: string | null;
   onAddFiles: (files: FileList | File[]) => void;
   onRemoveItem: (id: string) => void;
   onRetryItem: (id: string) => void;
+  onPreviewItem: (id: string) => Promise<boolean>;
   onClearQueue: () => void;
   onRecipeChange: (recipe: BatchRecipe) => void;
   onSelectPreset: (presetId: string) => void;
@@ -89,9 +92,12 @@ export function BatchWorkspace({
   engine,
   running,
   zipping,
+  progressPct,
+  etaLabel,
   onAddFiles,
   onRemoveItem,
   onRetryItem,
+  onPreviewItem,
   onClearQueue,
   onRecipeChange,
   onSelectPreset,
@@ -172,6 +178,22 @@ export function BatchWorkspace({
     previewItemId
       ? items.find(i => i.id === previewItemId && i.status === "done" && Boolean(i.outputBlob)) ?? null
       : null;
+
+  async function handlePreviewClick(item: BatchQueueItem) {
+    if (running) return;
+    const isDoneAndFresh =
+      item.status === "done" &&
+      Boolean(item.outputBlob) &&
+      !isBatchItemOutdated(item, currentRecipeHash);
+    if (isDoneAndFresh) {
+      setPreviewItemId(item.id);
+      return;
+    }
+    const ok = await onPreviewItem(item.id);
+    if (ok) {
+      setPreviewItemId(item.id);
+    }
+  }
 
   useEffect(() => {
     if (!previewItem) {
@@ -385,8 +407,10 @@ export function BatchWorkspace({
               const isProcessing = item.status === "processing";
               const isDone = item.status === "done" && Boolean(item.outputBlob);
               const isOutdated = isBatchItemOutdated(item, currentRecipeHash);
+              const isQueued = item.status === "queued";
               const isError = item.status === "error";
               const isCancelled = item.status === "cancelled";
+              const canPreview = isDone || isQueued;
               const displayThumb = isDone && item.outputThumbnailUrl ? item.outputThumbnailUrl : item.thumbnailUrl;
 
               return (
@@ -398,13 +422,13 @@ export function BatchWorkspace({
                     {displayThumb ? (
                       <button
                         type="button"
-                        className={`batch-thumb-btn ${isDone ? "clickable" : ""}`}
+                        className={`batch-thumb-btn ${canPreview && !running ? "clickable" : ""}`}
                         onClick={() => {
-                          if (isDone) setPreviewItemId(item.id);
+                          if (canPreview && !running) void handlePreviewClick(item);
                         }}
-                        disabled={!isDone}
-                        aria-label={isDone ? `Preview ${item.name}` : `${item.name} thumbnail`}
-                        title={isDone ? `Preview ${item.name}` : undefined}
+                        disabled={!canPreview || running}
+                        aria-label={canPreview ? `Preview ${item.name}` : `${item.name} thumbnail`}
+                        title={canPreview ? `Preview ${item.name}` : undefined}
                       >
                         <img
                           src={displayThumb}
@@ -447,7 +471,10 @@ export function BatchWorkspace({
                         <button
                           type="button"
                           className="subtle batch-preview-btn"
-                          onClick={() => setPreviewItemId(item.id)}
+                          onClick={() => {
+                            void handlePreviewClick(item);
+                          }}
+                          disabled={running}
                           aria-label={`Preview ${item.name}`}
                         >
                           Preview
@@ -480,8 +507,21 @@ export function BatchWorkspace({
                       </div>
                     )}
 
-                    {item.status === "queued" && (
-                      <span className="batch-status queued">Queued</span>
+                    {isQueued && (
+                      <>
+                        <span className="batch-status queued">Queued</span>
+                        <button
+                          type="button"
+                          className="subtle batch-preview-btn queued-preview"
+                          onClick={() => {
+                            void handlePreviewClick(item);
+                          }}
+                          disabled={running}
+                          aria-label={`Preview ${item.name}`}
+                        >
+                          Preview
+                        </button>
+                      </>
                     )}
 
                     {isCancelled && (
@@ -625,7 +665,30 @@ export function BatchWorkspace({
         )}
 
         <div className="batch-stage-foot">
-          <span>Processing locally · {engine === "webgpu" ? "WebGPU" : "WebAssembly"}</span>
+          <span className="batch-stage-engine">
+            <span className={`batch-dot ${running ? "done" : ""}`} aria-hidden="true" />
+            Processing locally · {engine === "webgpu" ? "WebGPU" : "WebAssembly"}
+          </span>
+          {running && progressPct !== null && (
+            <div
+              className="batch-foot-progress"
+              role="progressbar"
+              aria-label="Overall batch progress"
+              aria-valuenow={progressPct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div className="batch-progress-track">
+                <div
+                  className="batch-progress-fill"
+                  style={{ width: `${Math.max(4, Math.min(100, progressPct))}%` }}
+                />
+              </div>
+              <span className="batch-foot-telemetry">
+                {progressPct}%{etaLabel ? ` · ${etaLabel}` : ""}
+              </span>
+            </div>
+          )}
           <span className="batch-stage-count">
             {completedCount} of {items.length} completed
             {outdatedCount > 0 ? ` · ${outdatedCount} outdated` : ""}

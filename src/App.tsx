@@ -35,14 +35,18 @@ import {
 import {
   BatchCancelledError,
   BatchQueueRunner,
+  computeBatchEtaMs,
+  computeBatchProgressPct,
   computeRecipeHash,
   DEFAULT_BATCH_RECIPE,
   decodeFileToCanvas,
+  formatBatchEta,
   inspectFileForQueue,
   isBatchItemOutdated,
   type BatchItemUpdate,
   type BatchQueueItem,
-  type BatchRecipe
+  type BatchRecipe,
+  type BatchRunSummary
 } from "./utils/batchRunner";
 import {
   computeBrushCursorDiameter,
@@ -471,6 +475,10 @@ export default function App() {
   const [activeBatchPresetId, setActiveBatchPresetId] = useState<string>("");
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchZipping, setBatchZipping] = useState(false);
+  const [batchTelemetry, setBatchTelemetry] = useState<{
+    progressPct: number;
+    etaMs: number | null;
+  } | null>(null);
   const allBatchPresets = useMemo(
     () => [...BUILTIN_BATCH_PRESETS, ...userBatchPresets],
     [userBatchPresets]
@@ -4197,6 +4205,7 @@ export default function App() {
       }
       return [];
     });
+    setInferenceError(prev => (prev?.batchItemName ? null : prev));
     setMessage("Batch queue cleared.");
   }
 
@@ -4214,22 +4223,82 @@ export default function App() {
     );
   }, []);
 
-  async function executeBatchRun(itemsToRun: BatchQueueItem[], fullQueueSnapshot: BatchQueueItem[]) {
-    if (batchRunning || busy || itemsToRun.length === 0) return;
+  async function executeBatchRun(
+    itemsToRun: BatchQueueItem[],
+    fullQueueSnapshot: BatchQueueItem[],
+    overrides?: { engine?: Engine }
+  ): Promise<BatchRunSummary | null> {
+    if (batchRunning || busy || itemsToRun.length === 0) return null;
 
+    const activeEngine = overrides?.engine ?? engine;
     const controller = new AbortController();
     batchAbortRef.current = controller;
+    setInferenceError(null);
     setBatchRunning(true);
     setStatus("running");
-    setProgress(null);
+    setProgress(0);
+    setBatchTelemetry({ progressPct: 0, etaMs: null });
     setMessage(`Running batch on ${itemsToRun.length} ${itemsToRun.length === 1 ? "image" : "images"}…`);
+
+    const totalToRun = itemsToRun.length;
+    const itemNameById = new Map(itemsToRun.map(it => [it.id, it.name]));
+    let finishedCount = 0;
+    let activeItemId: string | null = null;
+    let activeItemStartMs = 0;
+    let activeItemProgress = 0;
+    const recentDurationsMs: number[] = [];
+
+    const handleBatchItemUpdate = (itemId: string, patch: BatchItemUpdate) => {
+      updateBatchItem(itemId, patch);
+
+      if (patch.status === "processing") {
+        if (activeItemId !== itemId) {
+          activeItemId = itemId;
+          activeItemStartMs = performance.now();
+        }
+        activeItemProgress = patch.progress ?? 0;
+      } else if (patch.status === "done" || patch.status === "error") {
+        finishedCount += 1;
+        if (patch.status === "done" && activeItemId === itemId && activeItemStartMs > 0) {
+          const elapsed = Math.max(1, performance.now() - activeItemStartMs);
+          recentDurationsMs.push(elapsed);
+          if (recentDurationsMs.length > 5) recentDurationsMs.shift();
+        }
+        activeItemId = null;
+        activeItemStartMs = 0;
+        activeItemProgress = 0;
+      } else if (patch.status === "cancelled") {
+        activeItemId = null;
+        activeItemStartMs = 0;
+        activeItemProgress = 0;
+      } else if (typeof patch.progress === "number" && itemId === activeItemId) {
+        activeItemProgress = patch.progress;
+      }
+
+      if (patch.inferenceError) {
+        const errPayload = patch.inferenceError;
+        setInferenceError({
+          code: errPayload.code,
+          operation: errPayload.operation ?? (batchRecipe.cutout.enabled ? "cutout" : "enhance"),
+          modelKey: errPayload.modelKey,
+          engine: errPayload.engine ?? activeEngine,
+          rawMessage: errPayload.message,
+          batchItemName: itemNameById.get(itemId)
+        });
+      }
+
+      const aggregatePct = computeBatchProgressPct(finishedCount, activeItemProgress, totalToRun);
+      const etaMs = computeBatchEtaMs(recentDurationsMs, finishedCount, activeItemProgress, totalToRun);
+      setProgress(aggregatePct);
+      setBatchTelemetry({ progressPct: aggregatePct, etaMs });
+    };
 
     const ortPath = new URL("ort/", window.location.href).href;
     const runner = new BatchQueueRunner({
       decodeFile: decodeFileToCanvas,
       runCutoutWorker: ({ width, height, imageRgba, signal, onProgress }) =>
         runCutoutTask(
-          { type: "cutout", ortPath, engine, width, height, imageRgba },
+          { type: "cutout", ortPath, engine: activeEngine, width, height, imageRgba },
           [imageRgba],
           {
             signal,
@@ -4243,7 +4312,7 @@ export default function App() {
             ? {
                 type: "faceRestore",
                 ortPath,
-                engine,
+                engine: activeEngine,
                 width,
                 height,
                 fidelityPct: fidelityPct ?? 70,
@@ -4253,7 +4322,7 @@ export default function App() {
             : {
                 type: "enhance",
                 ortPath,
-                engine,
+                engine: activeEngine,
                 modelKey,
                 width,
                 height,
@@ -4279,10 +4348,21 @@ export default function App() {
       const summary = await runner.run(
         itemsToRun,
         batchRecipe,
-        updateBatchItem,
+        handleBatchItemUpdate,
         controller.signal,
         fullQueueSnapshot
       );
+      if (summary.lastInferenceError) {
+        const last = summary.lastInferenceError;
+        setInferenceError({
+          code: last.error.code,
+          operation: last.error.operation ?? (batchRecipe.cutout.enabled ? "cutout" : "enhance"),
+          modelKey: last.error.modelKey,
+          engine: last.error.engine ?? activeEngine,
+          rawMessage: last.error.message,
+          batchItemName: last.itemName
+        });
+      }
       if (summary.cancelled) {
         setStatus("ready");
         setMessage("Batch cancelled. Completed outputs remain ready to download.");
@@ -4295,9 +4375,11 @@ export default function App() {
         setStatus("ready");
         setMessage(`Batch complete: ${summary.completed} ${summary.completed === 1 ? "image" : "images"} processed locally.`);
       }
+      return summary;
     } finally {
       batchAbortRef.current = null;
       setBatchRunning(false);
+      setBatchTelemetry(null);
       setProgress(null);
     }
   }
@@ -4328,6 +4410,43 @@ export default function App() {
       setBatchItems(reset);
       void executeBatchRun(reset, reset);
     }
+  }
+
+  async function previewBatchItem(id: string): Promise<boolean> {
+    const current = batchItemsRef.current;
+    const target = current.find(i => i.id === id);
+    if (!target || batchRunning || busy) return false;
+    const currentHash = computeRecipeHash(batchRecipe);
+    if (target.status === "done" && target.outputBlob && !isBatchItemOutdated(target, currentHash)) {
+      return true;
+    }
+    const summary = await executeBatchRun([target], current);
+    return Boolean(summary && summary.completed === 1 && !summary.cancelled && summary.failed === 0);
+  }
+
+  function retryFailedBatchItems(overrides?: { engine?: Engine }) {
+    const current = batchItemsRef.current;
+    if (batchRunning || busy) return;
+    const failedItems = current.filter(i => i.status === "error");
+    if (failedItems.length === 0) return;
+    const failedIds = new Set(failedItems.map(i => i.id));
+    const nextQueue = current.map(i => {
+      if (!failedIds.has(i.id)) return i;
+      if (i.outputThumbnailUrl) URL.revokeObjectURL(i.outputThumbnailUrl);
+      return {
+        ...i,
+        status: "queued" as const,
+        progress: 0,
+        stageLabel: "Queued",
+        error: undefined,
+        appliedRecipeHash: undefined,
+        outputBlob: undefined,
+        outputThumbnailUrl: undefined
+      };
+    });
+    const toRun = nextQueue.filter(i => failedIds.has(i.id));
+    setBatchItems(nextQueue);
+    void executeBatchRun(toRun, nextQueue, overrides);
   }
 
   function retryBatchItem(id: string) {
@@ -4853,7 +4972,11 @@ export default function App() {
   }
 
   function retryFailedInference(overrides?: { engine?: Engine; procRes?: ProcRes }) {
-    if (!inferenceError || busy) return;
+    if (!inferenceError || anyBusy) return;
+    if (workspace === "batch") {
+      retryFailedBatchItems({ engine: overrides?.engine });
+      return;
+    }
     if (inferenceError.operation === "restore") {
       void restore(overrides);
     } else if (inferenceError.operation === "enhance") {
@@ -4874,9 +4997,13 @@ export default function App() {
   }
 
   async function handleClearCacheAndRetry() {
-    if (!inferenceError || busy) return;
+    if (!inferenceError || anyBusy) return;
     const failedError = inferenceError;
     await clearModelCache(failedError.modelKey, false);
+    if (workspace === "batch") {
+      retryFailedBatchItems();
+      return;
+    }
     if (failedError.operation === "restore") {
       void restore();
     } else if (failedError.operation === "enhance") {
@@ -5390,15 +5517,23 @@ export default function App() {
             </span>
           </div>
           {progress !== null && (
-            <div
-              className="progress-track"
-              role="progressbar"
-              aria-label="Processing progress"
-              aria-valuenow={Math.round(progress)}
-              aria-valuemin={0}
-              aria-valuemax={100}
-            >
-              <div className="progress-fill" style={{ width: `${progress}%` }} />
+            <div className="progress-row">
+              <div
+                className="progress-track"
+                role="progressbar"
+                aria-label="Processing progress"
+                aria-valuenow={Math.round(progress)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div className="progress-fill" style={{ width: `${progress}%` }} />
+              </div>
+              {workspace === "batch" && batchTelemetry && (
+                <span className="progress-meta">
+                  {batchTelemetry.progressPct}%
+                  {formatBatchEta(batchTelemetry.etaMs) ? ` · ${formatBatchEta(batchTelemetry.etaMs)}` : ""}
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -5454,10 +5589,10 @@ export default function App() {
           />
         )}
 
-        {inferenceError && workspace !== "batch" && (
+        {inferenceError && (
           <InferenceErrorBanner
             error={inferenceError}
-            busy={busy}
+            busy={anyBusy}
             onRetry={() => retryFailedInference()}
             onSwitchToWasmAndRetry={handleSwitchToWasmAndRetry}
             onLowerRoiAndRetry={handleLowerRoiAndRetry}
@@ -5476,9 +5611,12 @@ export default function App() {
             engine={engine}
             running={batchRunning}
             zipping={batchZipping}
+            progressPct={batchTelemetry?.progressPct ?? null}
+            etaLabel={formatBatchEta(batchTelemetry?.etaMs ?? null)}
             onAddFiles={files => { void addBatchFiles(files); }}
             onRemoveItem={removeBatchItem}
             onRetryItem={retryBatchItem}
+            onPreviewItem={previewBatchItem}
             onClearQueue={clearBatchQueue}
             onRecipeChange={handleBatchRecipeChange}
             onSelectPreset={handleSelectBatchPreset}

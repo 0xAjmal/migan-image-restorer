@@ -13,8 +13,11 @@ import {
 import {
   BatchCancelledError,
   BatchQueueRunner,
+  computeBatchEtaMs,
+  computeBatchProgressPct,
   computeRecipeHash,
   DEFAULT_BATCH_RECIPE,
+  formatBatchEta,
   isBatchItemOutdated,
   normalizeHexColor,
   resolveEffectiveBg,
@@ -22,6 +25,7 @@ import {
   type BatchQueueItem,
   type BatchRecipe
 } from "./batchRunner";
+import { WorkerInferenceError } from "../types/inference";
 import { encodeCanvasWithTargetSize } from "./exportImage";
 import {
   BUILT_IN_PRESETS,
@@ -932,6 +936,162 @@ describe("computeRecipeHash & isBatchItemOutdated", () => {
     expect(isBatchItemOutdated(doneItem, originalHash)).toBe(false);
     expect(isBatchItemOutdated(doneItem, updatedHash)).toBe(true);
     expect(isBatchItemOutdated(queuedItem, updatedHash)).toBe(false);
+  });
+
+  it("changes hash and flags completed items outdated when any cutout, watermark, customBg, blend, fidelity, or Tone Recovery field changes", () => {
+    const baseHash = computeRecipeHash(DEFAULT_BATCH_RECIPE);
+    const doneItem: BatchQueueItem = {
+      ...makeQueueItem("done-1", "product.png"),
+      status: "done",
+      outputBlob: new Blob([new Uint8Array([1, 2])]),
+      appliedRecipeHash: baseHash
+    };
+
+    const mutatedRecipes: Array<[string, BatchRecipe]> = [
+      ["cutout.enabled", { ...DEFAULT_BATCH_RECIPE, cutout: { ...DEFAULT_BATCH_RECIPE.cutout, enabled: true } }],
+      ["cutout.threshold", { ...DEFAULT_BATCH_RECIPE, cutout: { ...DEFAULT_BATCH_RECIPE.cutout, threshold: 62 } }],
+      ["cutout.feather", { ...DEFAULT_BATCH_RECIPE, cutout: { ...DEFAULT_BATCH_RECIPE.cutout, feather: 5 } }],
+      ["watermark.enabled", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, enabled: true } }],
+      ["watermark.text", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, text: "ACME STUDIO" } }],
+      ["watermark.position", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, position: "top-left" } }],
+      ["watermark.fontSize", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, fontSize: 44 } }],
+      ["watermark.opacity", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, opacity: 45 } }],
+      ["watermark.color", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, color: "#ff0000" } }],
+      ["watermark.strokeColor", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, strokeColor: "#112233" } }],
+      ["export.customBg", { ...DEFAULT_BATCH_RECIPE, export: { ...DEFAULT_BATCH_RECIPE.export, customBg: "#123456" } }],
+      ["enhancement.blendAmount", { ...DEFAULT_BATCH_RECIPE, enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, blendAmount: 50 } }],
+      ["enhancement.fidelityAmount", { ...DEFAULT_BATCH_RECIPE, enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, fidelityAmount: 35 } }],
+      [
+        "color.adjustments.shadows",
+        {
+          ...DEFAULT_BATCH_RECIPE,
+          color: { ...DEFAULT_BATCH_RECIPE.color, adjustments: { ...DEFAULT_ADJUSTMENTS, shadows: 18 } }
+        }
+      ],
+      [
+        "color.adjustments.highlights",
+        {
+          ...DEFAULT_BATCH_RECIPE,
+          color: { ...DEFAULT_BATCH_RECIPE.color, adjustments: { ...DEFAULT_ADJUSTMENTS, highlights: -22 } }
+        }
+      ],
+      [
+        "color.adjustments.whites",
+        {
+          ...DEFAULT_BATCH_RECIPE,
+          color: { ...DEFAULT_BATCH_RECIPE.color, adjustments: { ...DEFAULT_ADJUSTMENTS, whites: 14 } }
+        }
+      ],
+      [
+        "color.adjustments.blacks",
+        {
+          ...DEFAULT_BATCH_RECIPE,
+          color: { ...DEFAULT_BATCH_RECIPE.color, adjustments: { ...DEFAULT_ADJUSTMENTS, blacks: -12 } }
+        }
+      ],
+      [
+        "color.adjustments.vibrance",
+        {
+          ...DEFAULT_BATCH_RECIPE,
+          color: { ...DEFAULT_BATCH_RECIPE.color, adjustments: { ...DEFAULT_ADJUSTMENTS, vibrance: 25 } }
+        }
+      ]
+    ];
+
+    for (const [label, mutated] of mutatedRecipes) {
+      const nextHash = computeRecipeHash(mutated);
+      expect(nextHash, `expected ${label} to change recipe hash`).not.toBe(baseHash);
+      expect(isBatchItemOutdated(doneItem, nextHash), `expected ${label} to mark item outdated`).toBe(true);
+    }
+  });
+});
+
+describe("Batch telemetry & WorkerInferenceError capture", () => {
+  it("computes aggregate batch progress and omits ETA until at least one item completes", () => {
+    expect(computeBatchProgressPct(0, 0, 4)).toBe(0);
+    expect(computeBatchProgressPct(1, 64, 4)).toBe(41);
+    expect(computeBatchProgressPct(4, 0, 4)).toBe(100);
+    expect(computeBatchProgressPct(0, 50, 0)).toBe(0);
+
+    // No completed items yet -> ETA must be null to avoid initial spikes
+    expect(computeBatchEtaMs([], 0, 50, 4)).toBeNull();
+    expect(formatBatchEta(null)).toBeNull();
+
+    // Rolling average over completed items: avg = 10s, remaining work = 4 - 1 - 0.5 = 2.5 -> 25s
+    const etaMs = computeBatchEtaMs([8000, 12000], 1, 50, 4);
+    expect(etaMs).toBe(25000);
+    expect(formatBatchEta(etaMs)).toBe("~25s left");
+    expect(formatBatchEta(125000)).toBe("~2m 5s left");
+    expect(formatBatchEta(120000)).toBe("~2m left");
+  });
+
+  it("captures structured WorkerInferenceError payloads in BatchQueueRunner.run while preserving completed outputs", async () => {
+    const items = [
+      makeQueueItem("1", "product-01.png", 400, 400),
+      makeQueueItem("2", "product-02.png", 400, 400),
+      makeQueueItem("3", "product-03.png", 400, 400)
+    ];
+
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: {
+        ...DEFAULT_BATCH_RECIPE.enhancement,
+        enabled: true,
+        mode: "span2x"
+      }
+    };
+
+    let calls = 0;
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => makeFakeCanvas(400, 400),
+      extractRgbaBuffer: () => new ArrayBuffer(16),
+      runEnhanceWorker: async ({ width, height }) => {
+        calls += 1;
+        if (calls === 2) {
+          throw new WorkerInferenceError({
+            message: "GPU buffer allocation failed",
+            code: "webgpu_oom",
+            operation: "enhance",
+            modelKey: "span2x",
+            engine: "webgpu"
+          });
+        }
+        return { rgba: new ArrayBuffer(16), width: width * 2, height: height * 2 };
+      },
+      createCanvasFromRgba: (_rgba, w, h) => makeFakeCanvas(w, h),
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const updates = new Map<string, BatchItemUpdate>();
+    const summary = await runner.run(
+      items,
+      recipe,
+      (id, patch) => updates.set(id, { ...(updates.get(id) ?? {}), ...patch }),
+      new AbortController().signal
+    );
+
+    expect(summary.completed).toBe(2);
+    expect(summary.failed).toBe(1);
+    expect(summary.cancelled).toBe(false);
+    expect(summary.lastInferenceError).toEqual({
+      itemId: "2",
+      itemName: "product-02.png",
+      error: {
+        message: "GPU buffer allocation failed",
+        code: "webgpu_oom",
+        operation: "enhance",
+        modelKey: "span2x",
+        engine: "webgpu"
+      }
+    });
+    expect(updates.get("1")?.status).toBe("done");
+    expect(updates.get("2")?.status).toBe("error");
+    expect(updates.get("2")?.inferenceError?.code).toBe("webgpu_oom");
+    expect(updates.get("3")?.status).toBe("done");
   });
 });
 
