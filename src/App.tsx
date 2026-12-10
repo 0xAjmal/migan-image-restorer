@@ -192,6 +192,7 @@ import {
 import {
   blobToCanvas,
   canvasToBlob,
+  clearAllSessions,
   createThumbnailBlob,
   DEFAULT_STORAGE_BUDGET_BYTES,
   deleteSessionById,
@@ -3025,9 +3026,7 @@ export default function App() {
       }
       autosaveSeqRef.current += 1;
       pendingAutosaveRef.current = false;
-      const lib = await listSessionSummaries();
-      const results = await Promise.all(lib.summaries.map(s => deleteSessionById(s.id)));
-      const cleared = results.every(Boolean);
+      const cleared = await clearAllSessions();
       await refreshProjectLibrary();
       if (cleared) {
         setSaveStatus("idle");

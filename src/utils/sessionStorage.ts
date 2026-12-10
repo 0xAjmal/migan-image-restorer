@@ -6,7 +6,9 @@ import {
 } from "../types/document";
 
 export const SESSION_DB_NAME = "kroma-studio-sessions";
+export const SESSION_DB_VERSION = 2;
 export const SESSION_STORE_NAME = "sessions";
+export const SESSION_SUMMARY_STORE_NAME = "session_summaries";
 export const ACTIVE_SESSION_KEY = "active-session";
 export const DEFAULT_STORAGE_BUDGET_BYTES = 50 * 1024 * 1024; // 50 MB default local budget
 const MIN_STORAGE_BUDGET_BYTES = 4 * 1024 * 1024; // 4 MB floor when quota estimate is tight
@@ -30,6 +32,10 @@ export interface SessionLibrarySnapshot {
   summaries: SessionSummary[];
   totalBytes: number;
   budgetBytes: number;
+}
+
+export interface StoredSessionSummary extends SessionSummary {
+  editStateCount: number;
 }
 
 export function generateProjectId(): string {
@@ -84,6 +90,45 @@ function getIdbFactory(override?: IDBFactory | null): IDBFactory | null {
   }
 }
 
+function isValidStoredSessionSummary(record: unknown): record is StoredSessionSummary {
+  if (!record || typeof record !== "object") return false;
+  const parsed = record as Partial<StoredSessionSummary>;
+  return (
+    typeof parsed.id === "string" &&
+    parsed.id.length > 0 &&
+    typeof parsed.fileName === "string" &&
+    typeof parsed.width === "number" &&
+    typeof parsed.height === "number" &&
+    typeof parsed.maskActionCount === "number" &&
+    typeof parsed.editCount === "number" &&
+    typeof parsed.savedAt === "number" &&
+    typeof parsed.workspace === "string" &&
+    typeof parsed.estimatedBytes === "number" &&
+    typeof parsed.editStateCount === "number"
+  );
+}
+
+function toStoredSessionSummary(session: PersistedSession): StoredSessionSummary {
+  return {
+    ...extractSessionSummary(session),
+    editStateCount: session.editStates.length
+  };
+}
+
+function toPublicSessionSummary(stored: StoredSessionSummary): SessionSummary {
+  const { editStateCount: _editStateCount, ...summary } = stored;
+  return summary;
+}
+
+function hasSummaryStore(db: IDBDatabase): boolean {
+  const names = db.objectStoreNames;
+  if (!names || typeof names.contains !== "function") return false;
+  if (!names.contains(SESSION_SUMMARY_STORE_NAME)) return false;
+  // Guard against minimal single-store test mocks whose `contains()` unconditionally returns true
+  if (names.contains("__kroma_missing_store_check__")) return false;
+  return true;
+}
+
 export function openSessionDb(overrideFactory?: IDBFactory | null): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const idb = getIdbFactory(overrideFactory);
@@ -96,7 +141,7 @@ export function openSessionDb(overrideFactory?: IDBFactory | null): Promise<IDBD
 
     let req: IDBOpenDBRequest;
     try {
-      req = idb.open(SESSION_DB_NAME, SESSION_SCHEMA_VERSION);
+      req = idb.open(SESSION_DB_NAME, SESSION_DB_VERSION);
     } catch (err) {
       reject(err);
       return;
@@ -104,8 +149,32 @@ export function openSessionDb(overrideFactory?: IDBFactory | null): Promise<IDBD
 
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(SESSION_STORE_NAME)) {
+      const hadSessionsStore = db.objectStoreNames.contains(SESSION_STORE_NAME);
+      if (!hadSessionsStore) {
         db.createObjectStore(SESSION_STORE_NAME, { keyPath: "id" });
+      }
+      const createdSummaryStore = !db.objectStoreNames.contains(SESSION_SUMMARY_STORE_NAME);
+      if (createdSummaryStore) {
+        db.createObjectStore(SESSION_SUMMARY_STORE_NAME, { keyPath: "id" });
+      }
+      if (hadSessionsStore && createdSummaryStore && req.transaction) {
+        try {
+          const sessionsStore = req.transaction.objectStore(SESSION_STORE_NAME);
+          const summaryStore = req.transaction.objectStore(SESSION_SUMMARY_STORE_NAME);
+          if (typeof sessionsStore.getAll === "function") {
+            const getAllReq = sessionsStore.getAll();
+            getAllReq.onsuccess = () => {
+              const raw = Array.isArray(getAllReq.result) ? getAllReq.result : [];
+              for (const record of raw) {
+                if (isValidPersistedSession(record)) {
+                  summaryStore.put(toStoredSessionSummary(record));
+                }
+              }
+            };
+          }
+        } catch {
+          // Ignore upgrade backfill errors; lazy backfill on first read can recover if needed
+        }
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -240,10 +309,14 @@ async function resolveStorageBudget(overrideBytes?: number): Promise<number> {
 }
 
 function putRecord(db: IDBDatabase, record: PersistedSession): Promise<void> {
+  const dualStore = hasSummaryStore(db);
   return new Promise((resolve, reject) => {
     let tx: IDBTransaction;
     try {
-      tx = db.transaction(SESSION_STORE_NAME, "readwrite");
+      tx = db.transaction(
+        dualStore ? [SESSION_STORE_NAME, SESSION_SUMMARY_STORE_NAME] : SESSION_STORE_NAME,
+        "readwrite"
+      );
     } catch (err) {
       reject(err);
       return;
@@ -266,9 +339,15 @@ function putRecord(db: IDBDatabase, record: PersistedSession): Promise<void> {
     tx.onabort = () => fail(tx.error ?? new Error("IndexedDB transaction aborted."));
 
     try {
-      const store = tx.objectStore(SESSION_STORE_NAME);
-      const req = store.put(record);
-      req.onerror = () => fail(req.error ?? new Error("IndexedDB put failed."));
+      const sessionStore = tx.objectStore(SESSION_STORE_NAME);
+      const sessionReq = sessionStore.put(record);
+      sessionReq.onerror = () => fail(sessionReq.error ?? new Error("IndexedDB put failed."));
+
+      if (dualStore) {
+        const summaryStore = tx.objectStore(SESSION_SUMMARY_STORE_NAME);
+        const summaryReq = summaryStore.put(toStoredSessionSummary(record));
+        summaryReq.onerror = () => fail(summaryReq.error ?? new Error("IndexedDB summary put failed."));
+      }
     } catch (err) {
       try {
         tx.abort();
@@ -301,6 +380,112 @@ function getAllRecords(db: IDBDatabase): Promise<PersistedSession[]> {
   });
 }
 
+function getStoreRecordCount(db: IDBDatabase, storeName: string): Promise<number> {
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(storeName, "readonly");
+      const store = tx.objectStore(storeName);
+      if (typeof store.count === "function") {
+        const req = store.count();
+        req.onsuccess = () => resolve(typeof req.result === "number" ? req.result : 0);
+        req.onerror = () => resolve(0);
+        return;
+      }
+      if (typeof store.getAllKeys === "function") {
+        const req = store.getAllKeys();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result.length : 0);
+        req.onerror = () => resolve(0);
+        return;
+      }
+      resolve(0);
+    } catch {
+      resolve(0);
+    }
+  });
+}
+
+function putSummaryRecords(db: IDBDatabase, summaries: StoredSessionSummary[]): Promise<void> {
+  if (summaries.length === 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let tx: IDBTransaction;
+    try {
+      tx = db.transaction(SESSION_SUMMARY_STORE_NAME, "readwrite");
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    tx.oncomplete = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    tx.onerror = () => fail(tx.error ?? new Error("Failed to write session summaries."));
+    tx.onabort = () => fail(tx.error ?? new Error("Write session summaries aborted."));
+
+    try {
+      const store = tx.objectStore(SESSION_SUMMARY_STORE_NAME);
+      for (const summary of summaries) {
+        const req = store.put(summary);
+        req.onerror = () => fail(req.error ?? new Error("Failed to put session summary."));
+      }
+    } catch (err) {
+      try {
+        tx.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      fail(err);
+    }
+  });
+}
+
+async function getAllSummaryRecords(db: IDBDatabase): Promise<StoredSessionSummary[]> {
+  const summaries = await new Promise<StoredSessionSummary[]>(resolve => {
+    try {
+      const tx = db.transaction(SESSION_SUMMARY_STORE_NAME, "readonly");
+      const store = tx.objectStore(SESSION_SUMMARY_STORE_NAME);
+      if (typeof store.getAll !== "function") {
+        resolve([]);
+        return;
+      }
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const raw = Array.isArray(req.result) ? req.result : [];
+        resolve(raw.filter(isValidStoredSessionSummary));
+      };
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+
+  // Lazy backfill on first read if `session_summaries` is empty while `sessions` still has records
+  if (summaries.length === 0) {
+    const sessionCount = await getStoreRecordCount(db, SESSION_STORE_NAME);
+    if (sessionCount > 0) {
+      const records = await getAllRecords(db);
+      const backfilled = records.map(toStoredSessionSummary);
+      try {
+        await putSummaryRecords(db, backfilled);
+      } catch {
+        // Return computed summaries even if backfill persistence fails
+      }
+      return backfilled;
+    }
+  }
+
+  return summaries;
+}
+
 function getRecordById(db: IDBDatabase, id: string): Promise<PersistedSession | null> {
   return new Promise((resolve, reject) => {
     try {
@@ -318,13 +503,57 @@ function getRecordById(db: IDBDatabase, id: string): Promise<PersistedSession | 
 }
 
 function deleteRecordById(db: IDBDatabase, id: string): Promise<void> {
+  const dualStore = hasSummaryStore(db);
   return new Promise((resolve, reject) => {
     try {
-      const tx = db.transaction(SESSION_STORE_NAME, "readwrite");
+      const tx = db.transaction(
+        dualStore ? [SESSION_STORE_NAME, SESSION_SUMMARY_STORE_NAME] : SESSION_STORE_NAME,
+        "readwrite"
+      );
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error("Failed to delete session."));
       tx.onabort = () => reject(tx.error ?? new Error("Delete session aborted."));
       tx.objectStore(SESSION_STORE_NAME).delete(id);
+      if (dualStore) {
+        tx.objectStore(SESSION_SUMMARY_STORE_NAME).delete(id);
+      }
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+async function clearAllRecords(db: IDBDatabase): Promise<void> {
+  const dualStore = hasSummaryStore(db);
+  let hasClear = true;
+  try {
+    const checkTx = db.transaction(SESSION_STORE_NAME, "readonly");
+    hasClear = typeof checkTx.objectStore(SESSION_STORE_NAME).clear === "function";
+  } catch {
+    hasClear = false;
+  }
+
+  if (!hasClear && !dualStore) {
+    const existing = await getAllRecords(db);
+    for (const record of existing) {
+      await deleteRecordById(db, record.id);
+    }
+    return;
+  }
+
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction(
+        dualStore ? [SESSION_STORE_NAME, SESSION_SUMMARY_STORE_NAME] : SESSION_STORE_NAME,
+        "readwrite"
+      );
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("Failed to clear sessions."));
+      tx.onabort = () => reject(tx.error ?? new Error("Clear sessions aborted."));
+      tx.objectStore(SESSION_STORE_NAME).clear();
+      if (dualStore) {
+        tx.objectStore(SESSION_SUMMARY_STORE_NAME).clear();
+      }
     } catch (err) {
       reject(err);
     }
@@ -355,37 +584,74 @@ export async function saveSessionRecord(
 
   try {
     const budget = await resolveStorageBudget(options?.budgetBytes);
-
-    // Load all other projects to enforce combined storage budget across the entire library
-    const existingRecords = await getAllRecords(db);
-    const inactiveRecords = existingRecords
-      .filter(r => r.id !== session.id)
-      .sort((a, b) => a.savedAt - b.savedAt); // Oldest inactive projects first
-
-    let inactiveBytes = inactiveRecords.reduce((sum, r) => sum + estimateSessionBytes(r), 0);
     const activeInitialBytes = estimateSessionBytes(session);
+    let inactiveBytes = 0;
     let trimmedInactiveHistoryCount = 0;
 
-    // Trim oldest edit history snapshots from inactive projects first while keeping each project's active image + mask
-    if (inactiveBytes + activeInitialBytes > budget) {
-      for (let i = 0; i < inactiveRecords.length && inactiveBytes + activeInitialBytes > budget; i++) {
-        const inactive = inactiveRecords[i];
-        if (inactive.editStates.length <= 1) continue;
-        const currentInactiveBytes = estimateSessionBytes(inactive);
-        const overflow = inactiveBytes + activeInitialBytes - budget;
-        const targetInactiveBytes = Math.max(0, currentInactiveBytes - overflow);
-        const { session: trimmedInactive, trimmedHistoryCount: trimmedCount } = trimSessionToBudget(
-          inactive,
-          targetInactiveBytes
-        );
-        if (trimmedCount > 0) {
-          try {
-            await putRecord(db, trimmedInactive);
-            const updatedBytes = estimateSessionBytes(trimmedInactive);
-            inactiveBytes = inactiveBytes - currentInactiveBytes + updatedBytes;
-            trimmedInactiveHistoryCount += trimmedCount;
-          } catch {
-            // Continue attempting to save active session even if inactive trim write fails
+    if (hasSummaryStore(db)) {
+      // Read lightweight summaries to enforce combined storage budget without scanning full project blobs
+      const existingSummaries = await getAllSummaryRecords(db);
+      const inactiveSummaries = existingSummaries
+        .filter(s => s.id !== session.id)
+        .sort((a, b) => a.savedAt - b.savedAt); // Oldest inactive projects first
+
+      inactiveBytes = inactiveSummaries.reduce((sum, s) => sum + s.estimatedBytes, 0);
+
+      // Load full inactive records lazily only when combined usage exceeds budget and history is trimmable
+      if (inactiveBytes + activeInitialBytes > budget) {
+        for (let i = 0; i < inactiveSummaries.length && inactiveBytes + activeInitialBytes > budget; i++) {
+          const inactiveSummary = inactiveSummaries[i];
+          if (inactiveSummary.editStateCount <= 1) continue;
+          const inactive = await getRecordById(db, inactiveSummary.id);
+          if (!inactive || inactive.editStates.length <= 1) continue;
+          const currentInactiveBytes = estimateSessionBytes(inactive);
+          const overflow = inactiveBytes + activeInitialBytes - budget;
+          const targetInactiveBytes = Math.max(0, currentInactiveBytes - overflow);
+          const { session: trimmedInactive, trimmedHistoryCount: trimmedCount } = trimSessionToBudget(
+            inactive,
+            targetInactiveBytes
+          );
+          if (trimmedCount > 0) {
+            try {
+              await putRecord(db, trimmedInactive);
+              const updatedBytes = estimateSessionBytes(trimmedInactive);
+              inactiveBytes = inactiveBytes - inactiveSummary.estimatedBytes + updatedBytes;
+              trimmedInactiveHistoryCount += trimmedCount;
+            } catch {
+              // Continue attempting to save active session even if inactive trim write fails
+            }
+          }
+        }
+      }
+    } else {
+      // Fallback for single-store databases or minimal mock IDBFactory implementations
+      const existingRecords = await getAllRecords(db);
+      const inactiveRecords = existingRecords
+        .filter(r => r.id !== session.id)
+        .sort((a, b) => a.savedAt - b.savedAt);
+
+      inactiveBytes = inactiveRecords.reduce((sum, r) => sum + estimateSessionBytes(r), 0);
+
+      if (inactiveBytes + activeInitialBytes > budget) {
+        for (let i = 0; i < inactiveRecords.length && inactiveBytes + activeInitialBytes > budget; i++) {
+          const inactive = inactiveRecords[i];
+          if (inactive.editStates.length <= 1) continue;
+          const currentInactiveBytes = estimateSessionBytes(inactive);
+          const overflow = inactiveBytes + activeInitialBytes - budget;
+          const targetInactiveBytes = Math.max(0, currentInactiveBytes - overflow);
+          const { session: trimmedInactive, trimmedHistoryCount: trimmedCount } = trimSessionToBudget(
+            inactive,
+            targetInactiveBytes
+          );
+          if (trimmedCount > 0) {
+            try {
+              await putRecord(db, trimmedInactive);
+              const updatedBytes = estimateSessionBytes(trimmedInactive);
+              inactiveBytes = inactiveBytes - currentInactiveBytes + updatedBytes;
+              trimmedInactiveHistoryCount += trimmedCount;
+            } catch {
+              // Continue attempting to save active session even if inactive trim write fails
+            }
           }
         }
       }
@@ -533,6 +799,27 @@ export async function deleteSessionById(
   }
 }
 
+export async function clearSessionRecord(overrideFactory?: IDBFactory | null): Promise<boolean> {
+  return deleteSessionById(ACTIVE_SESSION_KEY, overrideFactory);
+}
+
+export async function clearAllSessions(overrideFactory?: IDBFactory | null): Promise<boolean> {
+  let db: IDBDatabase;
+  try {
+    db = await openSessionDb(overrideFactory);
+  } catch {
+    return false;
+  }
+
+  try {
+    await clearAllRecords(db);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
 export async function listSessionRecords(
   overrideFactory?: IDBFactory | null
 ): Promise<PersistedSession[]> {
@@ -558,14 +845,45 @@ export async function listSessionSummaries(
   budgetOverrideBytes?: number
 ): Promise<SessionLibrarySnapshot> {
   const budgetBytes = await resolveStorageBudget(budgetOverrideBytes);
-  const records = await listSessionRecords(overrideFactory);
-  const summaries = records.map(extractSessionSummary);
-  const totalBytes = summaries.reduce((sum, s) => sum + s.estimatedBytes, 0);
-  return {
-    summaries,
-    totalBytes,
-    budgetBytes
-  };
+  let db: IDBDatabase;
+  try {
+    db = await openSessionDb(overrideFactory);
+  } catch {
+    return {
+      summaries: [],
+      totalBytes: 0,
+      budgetBytes
+    };
+  }
+
+  try {
+    let summaries: SessionSummary[];
+    if (hasSummaryStore(db)) {
+      const stored = await getAllSummaryRecords(db);
+      summaries = stored
+        .sort((a, b) => b.savedAt - a.savedAt)
+        .map(toPublicSessionSummary);
+    } else {
+      const records = await getAllRecords(db);
+      summaries = records
+        .sort((a, b) => b.savedAt - a.savedAt)
+        .map(extractSessionSummary);
+    }
+    const totalBytes = summaries.reduce((sum, s) => sum + s.estimatedBytes, 0);
+    return {
+      summaries,
+      totalBytes,
+      budgetBytes
+    };
+  } catch {
+    return {
+      summaries: [],
+      totalBytes: 0,
+      budgetBytes
+    };
+  } finally {
+    db.close();
+  }
 }
 
 /**
@@ -596,15 +914,24 @@ export async function migrateLegacyActiveSession(
       }
     };
 
+    const dualStore = hasSummaryStore(db);
     await new Promise<void>((resolve, reject) => {
       try {
-        const tx = db.transaction(SESSION_STORE_NAME, "readwrite");
+        const tx = db.transaction(
+          dualStore ? [SESSION_STORE_NAME, SESSION_SUMMARY_STORE_NAME] : SESSION_STORE_NAME,
+          "readwrite"
+        );
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error ?? new Error("Legacy session migration failed."));
         tx.onabort = () => reject(tx.error ?? new Error("Legacy session migration aborted."));
         const store = tx.objectStore(SESSION_STORE_NAME);
         store.put(migrated);
         store.delete(ACTIVE_SESSION_KEY);
+        if (dualStore) {
+          const summaryStore = tx.objectStore(SESSION_SUMMARY_STORE_NAME);
+          summaryStore.put(toStoredSessionSummary(migrated));
+          summaryStore.delete(ACTIVE_SESSION_KEY);
+        }
       } catch (err) {
         reject(err);
       }
