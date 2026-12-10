@@ -3,18 +3,21 @@ import { verifyIntegrity } from "../utils/sha256";
 
 const MODEL_CACHE_NAME = "migan-model-v2";
 const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
+export const MODEL_DOWNLOAD_TIMEOUT_MS = 120_000;
 
-interface ModelAsset {
+export interface ModelAsset {
   localFile: string;
   url: string;
   sha256: string;
+  maxBytes: number;
   label: string;
 }
 
-const MIGAN_MODEL: ModelAsset = {
+export const MIGAN_MODEL: ModelAsset = {
   localFile: "migan_pipeline_v2.onnx",
   url: "https://huggingface.co/edgetools/migan/resolve/9d6739f43236827151267aa44b71b930de5edf19/migan_pipeline_v2.onnx",
   sha256: "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+  maxBytes: 28_079_181,
   label: "MI-GAN model (~28 MB)"
 };
 
@@ -25,11 +28,12 @@ interface EnhanceModelSpec extends ModelAsset {
   padMultiple: number;
 }
 
-const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
+export const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
   span2x: {
     localFile: "2x-spanx2-ch48.onnx",
     url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/2x-spanx2-ch48.onnx",
     sha256: "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a",
+    maxBytes: 1_659_067,
     scale: 2,
     tile: 512,
     overlap: 16,
@@ -40,6 +44,7 @@ const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
     localFile: "4x-ClearRealityV1-fp32-opset17.onnx",
     url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx",
     sha256: "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce",
+    maxBytes: 1_718_947,
     scale: 4,
     tile: 320,
     overlap: 16,
@@ -79,38 +84,91 @@ let configured = false;
 let cachedSession: ort.InferenceSession | null = null;
 let cachedSessionKey: string | null = null;
 
-async function streamDownload(requestId: number, url: string, label: string): Promise<Uint8Array<ArrayBuffer>> {
-  const res = await fetch(url);
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
-  }
-  const ctype = res.headers.get("content-type") || "";
-  if (ctype.includes("text/html")) {
-    throw new Error("Received HTML instead of ONNX binary");
-  }
+export async function streamDownload(
+  requestId: number,
+  url: string,
+  label: string,
+  maxBytes: number,
+  timeoutMs: number = MODEL_DOWNLOAD_TIMEOUT_MS
+): Promise<Uint8Array<ArrayBuffer>> {
+  const controller = new AbortController();
+  let timedOut = false;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+    void activeReader?.cancel().catch(() => {});
+  }, timeoutMs);
 
-  const total = Number(res.headers.get("content-length")) || 0;
-  const reader = res.body?.getReader();
-  if (!reader) {
-    return new Uint8Array(await res.arrayBuffer());
-  }
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const ctype = res.headers.get("content-type") || "";
+    if (ctype.includes("text/html")) {
+      throw new Error("Received HTML instead of ONNX binary");
+    }
 
-  const chunks: Uint8Array[] = [];
-  let loaded = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    loaded += value.byteLength;
-    self.postMessage({ type: "progress", requestId, loaded, total, label });
+    const rawContentLength = res.headers.get("content-length");
+    const parsedContentLength =
+      rawContentLength !== null && rawContentLength.trim() !== "" ? Number(rawContentLength) : NaN;
+    if (Number.isFinite(parsedContentLength) && parsedContentLength > maxBytes) {
+      controller.abort();
+      void res.body?.cancel().catch(() => {});
+      throw new Error(`Model ${label} exceeds maximum allowed size (${parsedContentLength} > ${maxBytes} bytes)`);
+    }
+    const total = Number.isFinite(parsedContentLength) && parsedContentLength > 0 ? parsedContentLength : 0;
+
+    const reader = res.body?.getReader();
+    if (!reader) {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (timedOut) {
+        throw new Error(`Download timed out for ${label} after ${timeoutMs}ms`);
+      }
+      if (buf.byteLength > maxBytes) {
+        throw new Error(`Model ${label} exceeds maximum allowed size (${buf.byteLength} > ${maxBytes} bytes)`);
+      }
+      return buf;
+    }
+
+    activeReader = reader;
+    const chunks: Uint8Array[] = [];
+    let loaded = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (timedOut) {
+        throw new Error(`Download timed out for ${label} after ${timeoutMs}ms`);
+      }
+      if (done) break;
+      const nextLoaded = loaded + value.byteLength;
+      if (nextLoaded > maxBytes) {
+        controller.abort();
+        await reader.cancel().catch(() => {});
+        throw new Error(`Model ${label} exceeds maximum allowed size (> ${maxBytes} bytes)`);
+      }
+      chunks.push(value);
+      loaded = nextLoaded;
+      if (typeof self !== "undefined" && typeof self.postMessage === "function") {
+        self.postMessage({ type: "progress", requestId, loaded, total, label });
+      }
+    }
+    const merged = new Uint8Array(loaded);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Download timed out for ${label} after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    activeReader = null;
   }
-  const merged = new Uint8Array(loaded);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
 }
 
 async function fetchModelWithProgress(requestId: number, ortPath: string, asset: ModelAsset): Promise<Uint8Array<ArrayBuffer>> {
@@ -143,11 +201,11 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
 
   self.postMessage({ type: "status", requestId, message: `Downloading ${asset.label}…` });
   try {
-    const candidate = await streamDownload(requestId, sameOriginUrl, asset.label);
+    const candidate = await streamDownload(requestId, sameOriginUrl, asset.label, asset.maxBytes);
     await verifyIntegrity(candidate, asset.sha256, asset.label);
     merged = candidate;
   } catch {
-    merged = await streamDownload(requestId, asset.url, asset.label);
+    merged = await streamDownload(requestId, asset.url, asset.label, asset.maxBytes);
     self.postMessage({ type: "status", requestId, message: `Verifying ${asset.label} SHA-256…` });
     await verifyIntegrity(merged, asset.sha256, asset.label);
   }
@@ -459,16 +517,18 @@ async function handleEnhance(msg: EnhanceRequest) {
   );
 }
 
-self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-  const msg = event.data;
-  try {
-    if (msg.type === "run") {
-      await handleInpaint(msg);
-    } else if (msg.type === "enhance") {
-      await handleEnhance(msg);
+if (typeof self !== "undefined") {
+  self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
+    const msg = event.data;
+    try {
+      if (msg.type === "run") {
+        await handleInpaint(msg);
+      } else if (msg.type === "enhance") {
+        await handleEnhance(msg);
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      self.postMessage({ type: "error", requestId: msg.requestId, message: detail });
     }
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    self.postMessage({ type: "error", requestId: msg.requestId, message: detail });
-  }
-};
+  };
+}
