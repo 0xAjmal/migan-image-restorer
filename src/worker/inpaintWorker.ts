@@ -85,7 +85,7 @@ export async function streamDownload(
   label: string,
   maxBytes: number,
   timeoutMs: number = MODEL_DOWNLOAD_TIMEOUT_MS
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   const controller = new AbortController();
   let timedOut = false;
   let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -166,7 +166,7 @@ export async function streamDownload(
   }
 }
 
-async function fetchModelWithProgress(requestId: number, ortPath: string, asset: ModelAsset): Promise<Uint8Array> {
+async function fetchModelWithProgress(requestId: number, ortPath: string, asset: ModelAsset): Promise<Uint8Array<ArrayBuffer>> {
   if (typeof caches !== "undefined") {
     try {
       const keys = await caches.keys();
@@ -192,7 +192,7 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
 
   // Prefer same-origin hosted models (e.g. GitHub Pages ./models/) before falling back to Hugging Face.
   const sameOriginUrl = new URL(`../models/${asset.localFile}`, ortPath).href;
-  let merged: Uint8Array | null = null;
+  let merged: Uint8Array<ArrayBuffer> | null = null;
 
   self.postMessage({ type: "status", requestId, message: `Downloading ${asset.label}…` });
   try {

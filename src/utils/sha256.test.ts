@@ -63,6 +63,30 @@ describe("sha256Hex and verifyIntegrity", () => {
     expect(await verifyIntegrity(slice, expected, "test model")).toBe(true);
   });
 
+  it("passes ArrayBuffer-backed views directly to SubtleCrypto without cloning", async () => {
+    const realDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+    const seenSources: BufferSource[] = [];
+    Object.defineProperty(globalThis, "crypto", {
+      value: {
+        subtle: {
+          digest: async (algo: AlgorithmIdentifier, data: BufferSource) => {
+            seenSources.push(data);
+            return realDigest(algo, data);
+          }
+        }
+      },
+      configurable: true,
+      writable: true
+    });
+
+    const full = encoder.encode("prefix-hello world-suffix");
+    const slice = full.subarray(7, 18);
+    expect(await sha256Hex(full)).toBe(createHash("sha256").update(full).digest("hex"));
+    expect(await sha256Hex(slice)).toBe(createHash("sha256").update(slice).digest("hex"));
+    expect(seenSources[0]).toBe(full);
+    expect(seenSources[1]).toBe(slice);
+  });
+
   it("falls back to pure-JS SHA-256 when crypto.subtle is undefined", async () => {
     Object.defineProperty(globalThis, "crypto", {
       value: {},
