@@ -61,6 +61,7 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   const [exporting, setExporting] = useState(false);
   const [copying, setCopying] = useState(false);
   const [note, setNote] = useState("");
+  const [noteTone, setNoteTone] = useState<"info" | "error">("info");
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewResult, setPreviewResult] = useState<PrepareExportResult | null>(null);
   const [previewUpdating, setPreviewUpdating] = useState(true);
@@ -110,6 +111,7 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
     setPreviewResult(result);
     setEstimate(formatBytes(result.blob.size));
     setNote(result.note);
+    setNoteTone("info");
     setPreviewError(false);
     setPreviewUpdating(false);
   }
@@ -151,6 +153,7 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
           cachedExportRef.current = null;
           setEstimate("Unavailable");
           setNote("");
+          setNoteTone("info");
           setPreviewError(true);
           setPreviewUpdating(false);
         }
@@ -219,6 +222,11 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
       a.download = `${fileName.trim() || "migan-export"}.${ext}`;
       a.click();
       URL.revokeObjectURL(url);
+    } catch {
+      if (isMountedRef.current) {
+        setNoteTone("error");
+        setNote("Could not export image file. Try a different format or smaller dimensions.");
+      }
     } finally {
       if (isMountedRef.current) {
         setExporting(false);
@@ -229,6 +237,7 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   async function handleCopyPng() {
     setCopying(true);
     setNote("");
+    setNoteTone("info");
     try {
       const pngBg =
         bgMode === "transparent"
@@ -247,10 +256,12 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
       });
       await writeCanvasToClipboard(outCanvas);
       if (isMountedRef.current) {
+        setNoteTone("info");
         setNote(`Copied ${outCanvas.width} × ${outCanvas.height} PNG to clipboard.`);
       }
     } catch (error) {
       if (isMountedRef.current) {
+        setNoteTone("error");
         setNote(getClipboardErrorMessage(error, "Could not copy PNG to clipboard."));
       }
     } finally {
@@ -372,17 +383,38 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
         </div>
 
         <div className="modal-foot">
-          <div className="est-meta">
-            <span>Output: <b>{outWidth} × {outHeight} px</b> · Est. size: <b>{estimate}</b></span>
-            <small>Canvas export strips EXIF/ICC metadata.{note ? ` ${note}` : ""}</small>
+          <div className={note ? `export-feedback ${noteTone === "error" ? "error" : ""}` : "sr-only"}>
+            {note && <span className="export-feedback-dot" aria-hidden="true" />}
+            <span
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              className={note && noteTone !== "error" ? undefined : "sr-only"}
+            >
+              {note && noteTone !== "error" ? note : ""}
+            </span>
+            <span
+              role="alert"
+              aria-live="assertive"
+              aria-atomic="true"
+              className={note && noteTone === "error" ? undefined : "sr-only"}
+            >
+              {note && noteTone === "error" ? note : ""}
+            </span>
           </div>
-          <div className="row-inputs">
-            <button className="subtle" onClick={handleCopyPng} disabled={exporting || copying}>
-              {copying ? "Copying…" : "Copy PNG"}
-            </button>
-            <button className="primary" onClick={handleExport} disabled={exporting || copying}>
-              {exporting ? "Exporting…" : "↓ Download file"}
-            </button>
+          <div className="modal-foot-row">
+            <div className="est-meta">
+              <span>Output: <b>{outWidth} × {outHeight} px</b> · Est. size: <b>{estimate}</b></span>
+              <small>Canvas export strips EXIF/ICC metadata.</small>
+            </div>
+            <div className="row-inputs">
+              <button className="subtle" onClick={handleCopyPng} disabled={exporting || copying}>
+                {copying ? "Copying…" : "Copy PNG"}
+              </button>
+              <button className="primary" onClick={handleExport} disabled={exporting || copying}>
+                {exporting ? "Exporting…" : "↓ Download file"}
+              </button>
+            </div>
           </div>
         </div>
       </div>
