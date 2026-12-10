@@ -1024,8 +1024,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .models-popover-wrap{position:relative;display:inline-flex;align-items:center}
 .models-trigger-btn{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
 .models-trigger-btn.active{background:var(--accent-primary-soft);color:var(--accent-primary);border-color:var(--accent-primary)}
-.models-popover{position:absolute;top:calc(100% + 8px);right:0;width:320px;max-width:calc(100vw - 32px);background:var(--surface-panel);border:1px solid var(--border-control);border-radius:12px;box-shadow:var(--shadow-modal);z-index:40;overflow:hidden}
-.models-popover-head{padding:11px 13px;border-bottom:1px solid var(--border-decorative);display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.models-popover{position:absolute;top:calc(100% + 8px);right:0;width:320px;max-width:calc(100vw - 32px);max-height:calc(100vh - 72px);display:flex;flex-direction:column;background:var(--surface-panel);border:1px solid var(--border-control);border-radius:12px;box-shadow:var(--shadow-modal);z-index:40;overflow:hidden}
+.models-popover-head{padding:11px 13px;border-bottom:1px solid var(--border-decorative);display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-shrink:0}
 .models-popover-head strong{display:block;font:700 12px Manrope;color:var(--text-primary)}
 .models-popover-sub{display:block;margin-top:2px;font:10px 'DM Mono';color:var(--text-muted)}
 .models-popover-close{width:24px;height:24px;min-width:var(--target-min-size);min-height:var(--target-min-size);padding:0;border-radius:6px;background:transparent;color:var(--text-muted);display:grid;place-items:center;font-size:15px;line-height:1}
@@ -1036,8 +1036,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .models-runtime-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .models-runtime-field{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--text-secondary);min-width:0}
 .models-runtime-field select{width:100%;min-width:0;background:var(--surface-input);border:1px solid var(--border-control);color:var(--text-bright);border-radius:7px;padding:6px 8px;font:11px 'DM Mono'}
-.models-popover-list{padding:8px 10px;display:flex;flex-direction:column;gap:6px}
-.models-popover-row{padding:8px 10px;border-radius:9px;background:var(--surface-card);border:1px solid var(--border-decorative);display:flex;align-items:center;justify-content:space-between;gap:10px}
+.models-popover-list{padding:8px 10px;display:flex;flex-direction:column;gap:6px;max-height:min(340px,calc(100vh - 180px));overflow-y:auto;overscroll-behavior:contain;flex:1 1 auto;min-height:0}
+.models-popover-row{padding:8px 10px;border-radius:9px;background:var(--surface-card);border:1px solid var(--border-decorative);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-shrink:0}
 .models-row-meta{display:flex;flex-direction:column;gap:3px;min-width:0}
 .models-row-name{font:600 12px 'DM Sans',sans-serif;color:var(--text-bright);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .models-row-info{display:inline-flex;align-items:center;gap:6px;font:10px 'DM Mono';color:var(--text-muted)}
@@ -1045,7 +1045,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .models-status-pill.cached{background:var(--accent-primary-soft);color:var(--accent-primary);border:1px solid var(--border-accent-soft)}
 .models-status-pill.uncached{background:var(--surface-pill);color:var(--text-muted);border:1px solid var(--border-decorative)}
 .models-clear-btn{padding:5px 9px;font-size:10px;flex-shrink:0}
-.models-popover-foot{padding:9px 13px;border-top:1px solid var(--border-decorative);background:var(--surface-subbar);display:flex;align-items:center;justify-content:space-between;gap:10px}
+.models-popover-foot{padding:9px 13px;border-top:1px solid var(--border-decorative);background:var(--surface-subbar);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-shrink:0}
 .models-cache-name{font:10px 'DM Mono';color:var(--text-muted)}
 .models-clear-all-btn{padding:5px 10px;font-size:10px}
 

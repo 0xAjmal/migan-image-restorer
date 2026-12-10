@@ -842,6 +842,42 @@ describe("inpaintWorker LRU session cache integration", () => {
     const center = (32 * 64 + 32) * 4;
     expect(out[center]).toBeGreaterThan(40);
   });
+
+  it("reports modelKey='faceDetect' and resolved engine when YuNet detection fails", async () => {
+    await loadWorker({ webgpuAvailable: false, detectFace: true });
+    createMock.mockImplementationOnce(async () => {
+      throw new Error("HTTP 503");
+    });
+
+    await workerSelf.onmessage!({ data: makeFaceRestoreMsg(13, "webgpu") } as MessageEvent);
+
+    const errorMsg = postedMessages.find(m => m.requestId === 13 && m.type === "error");
+    expect(errorMsg).toBeDefined();
+    expect(errorMsg?.code).toBe("network_error");
+    expect(errorMsg?.operation).toBe("enhance");
+    expect(errorMsg?.modelKey).toBe("faceDetect");
+    expect(errorMsg?.engine).toBe("webgpu");
+  });
+
+  it("reports modelKey='faceRestore' and resolved engine='wasm' when CodeFormer fails after WebGPU fallback", async () => {
+    await loadWorker({ webgpuAvailable: false, detectFace: true });
+    const originalImpl = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, sessionOpts?: { executionProviders?: string[] }) => {
+      if (bytes[0] === 6) {
+        throw new Error("Integrity check failed for CodeFormer Face Restorer (SHA-256 mismatch)");
+      }
+      return originalImpl(bytes, sessionOpts);
+    });
+
+    await workerSelf.onmessage!({ data: makeFaceRestoreMsg(14, "webgpu") } as MessageEvent);
+
+    const errorMsg = postedMessages.find(m => m.requestId === 14 && m.type === "error");
+    expect(errorMsg).toBeDefined();
+    expect(errorMsg?.code).toBe("integrity_mismatch");
+    expect(errorMsg?.operation).toBe("enhance");
+    expect(errorMsg?.modelKey).toBe("faceRestore");
+    expect(errorMsg?.engine).toBe("wasm");
+  });
 });
 
 describe("classifyWorkerError", () => {

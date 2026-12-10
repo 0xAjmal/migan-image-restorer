@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WorkerInferenceError } from "../types/inference";
 import {
   isAbortError,
   RequestCancelledError,
@@ -200,6 +201,71 @@ describe("WorkerRequestController", () => {
     await expect(promise).rejects.toThrow(/timed out/i);
     expect(workers[0].terminated).toBe(true);
     expect(controller.hasWorker).toBe(false);
+  });
+
+  it("rejects with WorkerInferenceError preserving structured metadata and terminates worker on download_timeout", async () => {
+    const workers: MockWorker[] = [];
+    const controller = new WorkerRequestController({
+      createWorker: () => {
+        const w = new MockWorker();
+        workers.push(w);
+        return w;
+      }
+    });
+
+    const promise = controller.run<{ ok: boolean }>({ type: "faceRestore" }, [], {});
+    const reqId = workers[0].posted[0].message.requestId as number;
+    workers[0].emitMessage({
+      type: "error",
+      requestId: reqId,
+      code: "download_timeout",
+      operation: "enhance",
+      modelKey: "faceRestore",
+      engine: "webgpu",
+      message: "Download timed out for CodeFormer Face Restorer (~180 MB) after 120s."
+    });
+
+    const caught = await promise.catch(err => err);
+    expect(caught).toBeInstanceOf(WorkerInferenceError);
+    expect(caught.message).toMatch(/CodeFormer Face Restorer/);
+    expect(caught.code).toBe("download_timeout");
+    expect(caught.operation).toBe("enhance");
+    expect(caught.modelKey).toBe("faceRestore");
+    expect(caught.engine).toBe("webgpu");
+    expect(workers[0].terminated).toBe(true);
+    expect(controller.hasWorker).toBe(false);
+  });
+
+  it("preserves WorkerInferenceError metadata without terminating worker for non-timeout errors", async () => {
+    const workers: MockWorker[] = [];
+    const controller = new WorkerRequestController({
+      createWorker: () => {
+        const w = new MockWorker();
+        workers.push(w);
+        return w;
+      }
+    });
+
+    const promise = controller.run<{ ok: boolean }>({ type: "enhance" }, [], {});
+    const reqId = workers[0].posted[0].message.requestId as number;
+    workers[0].emitMessage({
+      type: "error",
+      requestId: reqId,
+      code: "webgpu_oom",
+      operation: "enhance",
+      modelKey: "denoise",
+      engine: "webgpu",
+      message: "GPUDevice lost: out of memory"
+    });
+
+    const caught = await promise.catch(err => err);
+    expect(caught).toBeInstanceOf(WorkerInferenceError);
+    expect(caught.code).toBe("webgpu_oom");
+    expect(caught.operation).toBe("enhance");
+    expect(caught.modelKey).toBe("denoise");
+    expect(caught.engine).toBe("webgpu");
+    expect(workers[0].terminated).toBe(false);
+    expect(controller.hasWorker).toBe(true);
   });
 
   it("uses cooperative cancel for external AbortSignal and rejects with custom error", async () => {

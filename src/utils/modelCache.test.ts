@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import modelManifest from "../models/manifest.json";
 import {
   clearAllCachedModels,
   deleteCachedModel,
   formatCacheSize,
   inspectModelCache,
   MODEL_CACHE_NAME,
-  MODEL_CATALOG
+  MODEL_CATALOG,
+  MODEL_CATALOG_LIST
 } from "./modelCache";
 
 describe("formatCacheSize", () => {
@@ -24,12 +26,40 @@ describe("modelCache Cache Storage helpers", () => {
     vi.restoreAllMocks();
   });
 
+  it("exposes all seven manifest models in MODEL_CATALOG_LIST", () => {
+    const expectedKeys = [
+      "migan",
+      "span2x",
+      "span4x",
+      "cutout",
+      "denoise",
+      "faceDetect",
+      "faceRestore"
+    ];
+    expect(MODEL_CATALOG_LIST.map(e => e.key)).toEqual(expectedKeys);
+    expect(MODEL_CATALOG_LIST.map(e => e.key).sort()).toEqual(Object.keys(modelManifest).sort());
+    for (const entry of MODEL_CATALOG_LIST) {
+      const manifestEntry = modelManifest[entry.key];
+      expect(entry.url).toBe(manifestEntry.url);
+      expect(entry.localFile).toBe(manifestEntry.localFile);
+      expect(entry.sha256).toBe(manifestEntry.sha256);
+    }
+  });
+
   it("returns supported=false when Cache Storage is unavailable", async () => {
     vi.stubGlobal("caches", undefined);
     const result = await inspectModelCache();
     expect(result.supported).toBe(false);
     expect(result.totalCachedBytes).toBe(0);
-    expect(result.entries.map(e => e.key)).toEqual(["migan", "span2x", "span4x", "cutout"]);
+    expect(result.entries.map(e => e.key)).toEqual([
+      "migan",
+      "span2x",
+      "span4x",
+      "cutout",
+      "denoise",
+      "faceDetect",
+      "faceRestore"
+    ]);
     expect(result.entries.every(e => !e.cached)).toBe(true);
   });
 
@@ -83,5 +113,34 @@ describe("modelCache Cache Storage helpers", () => {
     expect(clearedAll).toBe(true);
     expect(cachesDelete).toHaveBeenCalledWith(MODEL_CACHE_NAME);
     expect(cachesDelete).toHaveBeenCalledWith("migan-model-v1");
+  });
+
+  it("deletes denoise, faceDetect, and faceRestore entries individually", async () => {
+    const store = new Map<string, Response>();
+    for (const key of ["denoise", "faceDetect", "faceRestore"] as const) {
+      store.set(
+        MODEL_CATALOG[key].url,
+        new Response(new Uint8Array(256), { headers: { "content-length": "256" } })
+      );
+    }
+
+    const cacheDelete = vi.fn(async (url: string) => store.delete(url));
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => [MODEL_CACHE_NAME]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => store.get(url)),
+        delete: cacheDelete
+      }))
+    });
+
+    for (const key of ["denoise", "faceDetect", "faceRestore"] as const) {
+      expect(await deleteCachedModel(key)).toBe(true);
+      expect(cacheDelete).toHaveBeenCalledWith(MODEL_CATALOG[key].url);
+    }
+
+    const after = await inspectModelCache();
+    expect(after.totalCachedBytes).toBe(0);
+    expect(after.entries.every(e => !e.cached)).toBe(true);
   });
 });

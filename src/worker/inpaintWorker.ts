@@ -1,6 +1,5 @@
 import * as ort from "onnxruntime-web";
 import type { InferenceErrorCode, InferenceOperation } from "../types/inference";
-import modelManifest from "../models/manifest.json";
 import { applySharpenAndGrainChunked } from "../utils/compositing";
 import {
   hasTransparency,
@@ -106,13 +105,15 @@ interface EnhanceModelSpec extends ModelAsset {
 
 export const ENHANCE_MODELS: Record<"denoise" | "span2x" | "span4x", EnhanceModelSpec> = {
   denoise: {
-    ...modelManifest.denoise,
-    maxBytes: 29_874_321,
+    localFile: MODEL_CATALOG.denoise.localFile,
+    url: MODEL_CATALOG.denoise.url,
+    sha256: MODEL_CATALOG.denoise.sha256,
+    maxBytes: MODEL_CATALOG.denoise.maxBytes,
     scale: 1,
     tile: 384,
     overlap: 16,
     padMultiple: 8,
-    label: "1× AI Denoise RealPLKSR (~28.5 MB)"
+    label: MODEL_CATALOG.denoise.label
   },
   span2x: {
     localFile: MODEL_CATALOG.span2x.localFile,
@@ -139,15 +140,19 @@ export const ENHANCE_MODELS: Record<"denoise" | "span2x" | "span4x", EnhanceMode
 };
 
 export const FACE_DETECT_MODEL: ModelAsset = {
-  ...modelManifest.faceDetect,
-  maxBytes: 232_589,
-  label: "YuNet Face Detector (~0.2 MB)"
+  localFile: MODEL_CATALOG.faceDetect.localFile,
+  url: MODEL_CATALOG.faceDetect.url,
+  sha256: MODEL_CATALOG.faceDetect.sha256,
+  maxBytes: MODEL_CATALOG.faceDetect.maxBytes,
+  label: MODEL_CATALOG.faceDetect.label
 };
 
 export const FACE_RESTORE_MODEL: ModelAsset = {
-  ...modelManifest.faceRestore,
-  maxBytes: 188_577_164,
-  label: "CodeFormer Face Restorer (~180 MB)"
+  localFile: MODEL_CATALOG.faceRestore.localFile,
+  url: MODEL_CATALOG.faceRestore.url,
+  sha256: MODEL_CATALOG.faceRestore.sha256,
+  maxBytes: MODEL_CATALOG.faceRestore.maxBytes,
+  label: MODEL_CATALOG.faceRestore.label
 };
 
 const CUTOUT_INPUT_SIZE = 1024;
@@ -842,7 +847,11 @@ async function handleEnhance(msg: EnhanceRequest, onEngineResolved?: (engine: En
   );
 }
 
-async function handleFaceRestore(msg: FaceRestoreRequest) {
+async function handleFaceRestore(
+  msg: FaceRestoreRequest,
+  onEngineResolved?: (engine: Engine) => void,
+  onModelKeyChange?: (key: ModelKey) => void
+) {
   const { width: w, height: h, requestId, fidelityPct, blendPct } = msg;
   const pixels = w * h;
   if (pixels > MAX_OUTPUT_PIXELS) {
@@ -855,12 +864,14 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
   const maskRgba = msg.maskRgba ? new Uint8ClampedArray(msg.maskRgba) : undefined;
 
   // Stage 1: Local ONNX face detection (YuNet)
+  onModelKeyChange?.("faceDetect");
   let { session: detectSession, effectiveEngine: detectEngine } = await getSession(
     requestId,
     msg.ortPath,
     msg.engine,
     FACE_DETECT_MODEL
   );
+  onEngineResolved?.(detectEngine);
 
   self.postMessage({
     type: "status",
@@ -892,6 +903,7 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
         const fallback = await getSession(requestId, msg.ortPath, "wasm", FACE_DETECT_MODEL);
         detectSession = fallback.session;
         detectEngine = fallback.effectiveEngine;
+        onEngineResolved?.(detectEngine);
         detectOutputs = await runDetect(detectSession);
       } else {
         throw err;
@@ -934,12 +946,14 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
   }
 
   // Stage 2: Local ONNX 512x512 face restoration (CodeFormer)
+  onModelKeyChange?.("faceRestore");
   let { session: restoreSession, effectiveEngine: restoreEngine } = await getSession(
     requestId,
     msg.ortPath,
     detectEngine,
     FACE_RESTORE_MODEL
   );
+  onEngineResolved?.(restoreEngine);
 
   const outRgba = new Uint8ClampedArray(srcRgba);
   const clampedFidelity = Math.max(0, Math.min(1, fidelityPct / 100));
@@ -987,6 +1001,7 @@ async function handleFaceRestore(msg: FaceRestoreRequest) {
           const fallback = await getSession(requestId, msg.ortPath, "wasm", FACE_RESTORE_MODEL);
           restoreSession = fallback.session;
           restoreEngine = fallback.effectiveEngine;
+          onEngineResolved?.(restoreEngine);
           restoreOutputs = await restoreSession.run(buildFeeds(restoreSession));
         } else {
           throw err;
@@ -1215,7 +1230,7 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
   }
 
   let operation: InferenceOperation | undefined;
-  let modelKey: string | undefined;
+  let modelKey: ModelKey | undefined;
   let activeEngine: Engine = "wasm";
 
   if (msg.type === "run") {
@@ -1228,7 +1243,7 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     activeEngine = msg.engine;
   } else if (msg.type === "faceRestore") {
     operation = "enhance";
-    modelKey = "faceRestore";
+    modelKey = "faceDetect";
     activeEngine = msg.engine;
   } else if (msg.type === "sharpen") {
     operation = "enhance";
@@ -1242,6 +1257,9 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
   const onEngineResolved = (resolved: Engine) => {
     activeEngine = resolved;
   };
+  const onModelKeyChange = (nextKey: ModelKey) => {
+    modelKey = nextKey;
+  };
 
   inFlightRequestIds.add(msg.requestId);
   try {
@@ -1250,7 +1268,7 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     } else if (msg.type === "enhance") {
       await handleEnhance(msg, onEngineResolved);
     } else if (msg.type === "faceRestore") {
-      await handleFaceRestore(msg);
+      await handleFaceRestore(msg, onEngineResolved, onModelKeyChange);
     } else if (msg.type === "sharpen") {
       await handleSharpen(msg);
     } else if (msg.type === "cutout") {
