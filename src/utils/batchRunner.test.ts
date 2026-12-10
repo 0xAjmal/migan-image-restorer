@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   BatchCancelledError,
   BatchQueueRunner,
+  computeRecipeHash,
   DEFAULT_BATCH_RECIPE,
+  isBatchItemOutdated,
   type BatchItemUpdate,
   type BatchQueueItem,
   type BatchRecipe
@@ -232,7 +234,102 @@ describe("BatchQueueRunner", () => {
     expect(workerCallCount).toBe(2);
     expect(updates.get("1")?.status).toBe("done");
     expect(updates.get("1")?.outputBlob).toBeInstanceOf(Blob);
+    expect(updates.get("1")?.appliedRecipeHash).toBe(computeRecipeHash(recipe));
     expect(updates.get("2")?.status).toBe("cancelled");
     expect(updates.has("3")).toBe(false);
+  });
+});
+
+describe("computeRecipeHash & isBatchItemOutdated", () => {
+  it("produces deterministic hashes for identical recipes regardless of property insertion order", () => {
+    const hashA = computeRecipeHash(DEFAULT_BATCH_RECIPE);
+    const reordered: BatchRecipe = {
+      export: {
+        bgMode: DEFAULT_BATCH_RECIPE.export.bgMode,
+        suffix: DEFAULT_BATCH_RECIPE.export.suffix,
+        targetKb: DEFAULT_BATCH_RECIPE.export.targetKb,
+        quality: DEFAULT_BATCH_RECIPE.export.quality,
+        format: DEFAULT_BATCH_RECIPE.export.format
+      },
+      transform: {
+        flipV: DEFAULT_BATCH_RECIPE.transform.flipV,
+        flipH: DEFAULT_BATCH_RECIPE.transform.flipH,
+        rotateDeg: DEFAULT_BATCH_RECIPE.transform.rotateDeg,
+        mode: DEFAULT_BATCH_RECIPE.transform.mode,
+        height: DEFAULT_BATCH_RECIPE.transform.height,
+        width: DEFAULT_BATCH_RECIPE.transform.width,
+        resizeEnabled: DEFAULT_BATCH_RECIPE.transform.resizeEnabled,
+        enabled: DEFAULT_BATCH_RECIPE.transform.enabled
+      },
+      color: {
+        adjustments: { ...DEFAULT_BATCH_RECIPE.color.adjustments },
+        enabled: DEFAULT_BATCH_RECIPE.color.enabled
+      },
+      enhancement: {
+        grainAmount: DEFAULT_BATCH_RECIPE.enhancement.grainAmount,
+        detailAmount: DEFAULT_BATCH_RECIPE.enhancement.detailAmount,
+        mode: DEFAULT_BATCH_RECIPE.enhancement.mode,
+        enabled: DEFAULT_BATCH_RECIPE.enhancement.enabled
+      }
+    };
+
+    const hashB = computeRecipeHash(reordered);
+    expect(hashA).toMatch(/^[0-9a-f]{16}$/);
+    expect(hashB).toBe(hashA);
+  });
+
+  it("changes hash when any recipe section or export setting changes", () => {
+    const base = computeRecipeHash(DEFAULT_BATCH_RECIPE);
+
+    expect(
+      computeRecipeHash({
+        ...DEFAULT_BATCH_RECIPE,
+        color: {
+          enabled: true,
+          adjustments: { ...DEFAULT_BATCH_RECIPE.color.adjustments, grayscale: true }
+        }
+      })
+    ).not.toBe(base);
+
+    expect(
+      computeRecipeHash({
+        ...DEFAULT_BATCH_RECIPE,
+        transform: { ...DEFAULT_BATCH_RECIPE.transform, enabled: true, rotateDeg: 90 }
+      })
+    ).not.toBe(base);
+
+    expect(
+      computeRecipeHash({
+        ...DEFAULT_BATCH_RECIPE,
+        enhancement: { ...DEFAULT_BATCH_RECIPE.enhancement, enabled: true }
+      })
+    ).not.toBe(base);
+
+    expect(
+      computeRecipeHash({
+        ...DEFAULT_BATCH_RECIPE,
+        export: { ...DEFAULT_BATCH_RECIPE.export, suffix: "-v2" }
+      })
+    ).not.toBe(base);
+  });
+
+  it("flags completed items as outdated only when appliedRecipeHash differs from current hash", () => {
+    const originalHash = computeRecipeHash(DEFAULT_BATCH_RECIPE);
+    const updatedHash = computeRecipeHash({
+      ...DEFAULT_BATCH_RECIPE,
+      export: { ...DEFAULT_BATCH_RECIPE.export, format: "image/png" }
+    });
+
+    const doneItem: BatchQueueItem = {
+      ...makeQueueItem("1", "photo.png"),
+      status: "done",
+      outputBlob: new Blob([new Uint8Array([1])]),
+      appliedRecipeHash: originalHash
+    };
+    const queuedItem = makeQueueItem("2", "next.png");
+
+    expect(isBatchItemOutdated(doneItem, originalHash)).toBe(false);
+    expect(isBatchItemOutdated(doneItem, updatedHash)).toBe(true);
+    expect(isBatchItemOutdated(queuedItem, updatedHash)).toBe(false);
   });
 });

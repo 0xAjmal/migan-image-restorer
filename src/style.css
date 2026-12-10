@@ -287,6 +287,11 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-stage-foot{border-top:1px solid #1c2432}
 .batch-text-btn{background:transparent;color:#8fa0b5;padding:3px 6px;font:11px 'DM Sans';font-weight:500;text-transform:none;letter-spacing:0}
 .batch-text-btn:hover:not(:disabled){color:#e9edf5}
+.batch-confirm-group{display:inline-flex;align-items:center;gap:6px;text-transform:none;letter-spacing:0}
+.batch-confirm-btn,.confirm-danger-btn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.36);color:#fcd34d;border-radius:6px;padding:4px 10px;font:500 11px 'DM Sans';text-transform:none;letter-spacing:0;transition:background .15s,border-color .15s}
+.batch-confirm-btn:hover:not(:disabled),.confirm-danger-btn:hover:not(:disabled){background:rgba(245,158,11,.22);border-color:rgba(245,158,11,.55)}
+.batch-notice-bar{margin:12px 18px 0;padding:8px 14px;border-radius:8px;background:#23190b;border:1px solid rgba(245,158,11,.32);display:flex;align-items:center;gap:10px;font-size:12px;color:#fde68a;line-height:1.4}
+.batch-notice-dot{width:6px;height:6px;border-radius:50%;background:#fbbf24;flex-shrink:0}
 .batch-queue-list{flex:1;padding:16px 18px;display:flex;flex-direction:column;gap:10px;overflow-y:auto}
 .batch-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;border:1px dashed #2a3646;border-radius:12px;padding:40px 20px;color:#8390a2;font-size:12px;cursor:pointer;transition:.18s}
 .batch-empty:hover{border-color:#70dfb9;background:#111722}
@@ -304,7 +309,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-row-error-msg{font-size:11px;color:#ff9ba2;margin-top:4px;line-height:1.35}
 .batch-row-right{display:flex;align-items:center;gap:10px;flex-shrink:0}
 .batch-status{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:600;white-space:nowrap}
-.batch-status.done{color:#70dfb9}
+.batch-status.done{color:#6ee7b7;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.32);padding:3px 10px;border-radius:99px;font-weight:500}
+.batch-status.outdated{color:#fcd34d;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.34);padding:3px 10px;border-radius:99px;font-weight:500}
 .batch-status.processing{color:#70dfb9}
 .batch-status.queued,.batch-status.cancelled{color:#718095}
 .batch-status.error{color:#ff7e88}
@@ -320,7 +326,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-inspector{max-height:660px;display:flex;flex-direction:column;justify-content:space-between;gap:12px}
 .batch-recipe-scroll{display:flex;flex-direction:column;gap:11px;overflow-y:auto;padding-right:2px}
 .batch-recipe-heading{font:10px 'DM Mono';letter-spacing:1.2px;color:#718095;text-transform:uppercase;padding:0 2px}
-.batch-card{gap:8px}
+.batch-card{gap:8px;transition:opacity .15s}
+.batch-card-off{opacity:.65}
 .batch-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .batch-card-summary{margin:0;font:11px 'DM Mono';color:#8fa0b5;line-height:1.45}
 .batch-switch{width:34px;height:19px;padding:2px;border-radius:99px;background:#243040;display:inline-flex;align-items:center;justify-content:flex-start;transition:background .15s}
