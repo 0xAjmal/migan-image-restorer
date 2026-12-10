@@ -1,4 +1,5 @@
 import * as ort from "onnxruntime-web";
+import modelManifest from "../models/manifest.json";
 import {
   hasTransparency,
   resizeAlphaFloat32ToUint8,
@@ -6,6 +7,7 @@ import {
   sampleUpscaledAlpha
 } from "../utils/cutout";
 import { verifyIntegrity } from "../utils/sha256";
+import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache";
 
 const MODEL_CACHE_NAME = "migan-model-v2";
 const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
@@ -20,9 +22,7 @@ export interface ModelAsset {
 }
 
 export const MIGAN_MODEL: ModelAsset = {
-  localFile: "migan_pipeline_v2.onnx",
-  url: "https://huggingface.co/edgetools/migan/resolve/9d6739f43236827151267aa44b71b930de5edf19/migan_pipeline_v2.onnx",
-  sha256: "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+  ...modelManifest.migan,
   maxBytes: 28_079_181,
   label: "MI-GAN model (~28 MB)"
 };
@@ -36,9 +36,7 @@ interface EnhanceModelSpec extends ModelAsset {
 
 export const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
   span2x: {
-    localFile: "2x-spanx2-ch48.onnx",
-    url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/2x-spanx2-ch48.onnx",
-    sha256: "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a",
+    ...modelManifest.span2x,
     maxBytes: 1_659_067,
     scale: 2,
     tile: 512,
@@ -47,9 +45,7 @@ export const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
     label: "2x Upscale SPAN (~1.6 MB)"
   },
   span4x: {
-    localFile: "4x-ClearRealityV1-fp32-opset17.onnx",
-    url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx",
-    sha256: "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce",
+    ...modelManifest.span4x,
     maxBytes: 1_718_947,
     scale: 4,
     tile: 320,
@@ -62,9 +58,7 @@ export const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
 const CUTOUT_INPUT_SIZE = 1024;
 
 export const CUTOUT_MODEL: ModelAsset = {
-  localFile: "ormbg_quantized.onnx",
-  url: "https://huggingface.co/onnx-community/ormbg-ONNX/resolve/034e2d884afbab897e10e78fc5bb566b29533fd6/onnx/model_quantized.onnx",
-  sha256: "ffbcae62a7b675d616e64cb392ee028786c4cf74f83596590fba13733ef00171",
+  ...modelManifest.cutout,
   maxBytes: 44_315_205,
   label: "ORMBG Cutout (~42 MB)"
 };
@@ -107,8 +101,7 @@ interface CutoutRequest {
 type WorkerRequest = InpaintRequest | EnhanceRequest | CutoutRequest;
 
 let configured = false;
-let cachedSession: ort.InferenceSession | null = null;
-let cachedSessionKey: string | null = null;
+const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_CACHE_CAPACITY);
 
 export async function streamDownload(
   requestId: number,
@@ -116,7 +109,7 @@ export async function streamDownload(
   label: string,
   maxBytes: number,
   timeoutMs: number = MODEL_DOWNLOAD_TIMEOUT_MS
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   const controller = new AbortController();
   let timedOut = false;
   let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -197,7 +190,7 @@ export async function streamDownload(
   }
 }
 
-async function fetchModelWithProgress(requestId: number, ortPath: string, asset: ModelAsset): Promise<Uint8Array> {
+async function fetchModelWithProgress(requestId: number, ortPath: string, asset: ModelAsset): Promise<Uint8Array<ArrayBuffer>> {
   if (typeof caches !== "undefined") {
     try {
       const keys = await caches.keys();
@@ -223,7 +216,7 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
 
   // Prefer same-origin hosted models (e.g. GitHub Pages ./models/) before falling back to Hugging Face.
   const sameOriginUrl = new URL(`../models/${asset.localFile}`, ortPath).href;
-  let merged: Uint8Array | null = null;
+  let merged: Uint8Array<ArrayBuffer> | null = null;
 
   self.postMessage({ type: "status", requestId, message: `Downloading ${asset.label}…` });
   try {
@@ -249,14 +242,6 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
   }
 
   return merged;
-}
-
-async function releaseSession() {
-  if (cachedSession) {
-    await cachedSession.release();
-    cachedSession = null;
-    cachedSessionKey = null;
-  }
 }
 
 interface GpuAdapterLike {
@@ -306,11 +291,13 @@ async function getSession(
   }
 
   const { engine: effectiveEngine, gpuLabel } = await resolveEffectiveEngine(preferredEngine);
+  await sessionCache.evictOtherEngines(effectiveEngine);
+
   const key = `${effectiveEngine}:${asset.url}`;
-  if (cachedSession && cachedSessionKey === key) {
-    return { session: cachedSession, effectiveEngine, gpuLabel };
+  const warmSession = sessionCache.get(key);
+  if (warmSession) {
+    return { session: warmSession, effectiveEngine, gpuLabel };
   }
-  await releaseSession();
 
   const modelBytes = await fetchModelWithProgress(requestId, ortPath, asset);
   self.postMessage({
@@ -319,13 +306,24 @@ async function getSession(
     message: `Initializing ${effectiveEngine.toUpperCase()}${gpuLabel ? ` (${gpuLabel})` : ""} runtime…`
   });
 
+  const createOptions: ort.InferenceSession.SessionOptions = {
+    graphOptimizationLevel: "all",
+    executionProviders: effectiveEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"]
+  };
+
   try {
-    const session = await ort.InferenceSession.create(modelBytes, {
-      graphOptimizationLevel: "all",
-      executionProviders: effectiveEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"]
-    });
-    cachedSession = session;
-    cachedSessionKey = key;
+    let session: ort.InferenceSession;
+    try {
+      session = await ort.InferenceSession.create(modelBytes, createOptions);
+    } catch (err) {
+      if (sessionCache.size > 0) {
+        await sessionCache.clear();
+        session = await ort.InferenceSession.create(modelBytes, createOptions);
+      } else {
+        throw err;
+      }
+    }
+    await sessionCache.set(key, session);
     return { session, effectiveEngine, gpuLabel };
   } catch (err) {
     if (effectiveEngine === "webgpu") {
@@ -335,12 +333,12 @@ async function getSession(
         requestId,
         message: `WebGPU failed (${reason}); falling back to WASM…`
       });
+      await sessionCache.evictOtherEngines("wasm");
       const fallback = await ort.InferenceSession.create(modelBytes, {
         graphOptimizationLevel: "all",
         executionProviders: ["wasm"]
       });
-      cachedSession = fallback;
-      cachedSessionKey = `wasm:${asset.url}`;
+      await sessionCache.set(`wasm:${asset.url}`, fallback);
       return { session: fallback, effectiveEngine: "wasm", gpuLabel: "" };
     }
     throw err;
@@ -634,20 +632,22 @@ async function handleCutout(msg: CutoutRequest) {
   }
 }
 
-if (typeof self !== "undefined") {
-  self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-    const msg = event.data;
-    try {
-      if (msg.type === "run") {
-        await handleInpaint(msg);
-      } else if (msg.type === "enhance") {
-        await handleEnhance(msg);
-      } else if (msg.type === "cutout") {
-        await handleCutout(msg);
-      }
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      self.postMessage({ type: "error", requestId: msg.requestId, message: detail });
+async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
+  const msg = event.data;
+  try {
+    if (msg.type === "run") {
+      await handleInpaint(msg);
+    } else if (msg.type === "enhance") {
+      await handleEnhance(msg);
+    } else if (msg.type === "cutout") {
+      await handleCutout(msg);
     }
-  };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    self.postMessage({ type: "error", requestId: msg.requestId, message: detail });
+  }
+}
+
+if (typeof self !== "undefined") {
+  self.onmessage = handleWorkerMessage;
 }

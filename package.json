@@ -5,12 +5,14 @@
   "type": "module",
   "scripts": {
     "sync-ort": "node -e \"const fs=require('fs');fs.mkdirSync('public/ort',{recursive:true});for(const f of ['ort-wasm-simd-threaded.jsep.mjs','ort-wasm-simd-threaded.jsep.wasm'])fs.copyFileSync('node_modules/onnxruntime-web/dist/'+f,'public/ort/'+f);\"",
+    "fetch-models": "node scripts/fetch-models.mjs",
     "predev": "npm run sync-ort",
     "dev": "vite --host 127.0.0.1",
     "prebuild": "npm run sync-ort",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test": "vitest run"
+    "test": "vitest run",
+    "check:contrast": "node scripts/check-contrast.mjs"
   },
   "dependencies": {
     "@fontsource/dm-mono": "^5.3.1",

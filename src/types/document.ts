@@ -5,10 +5,15 @@ export interface Point {
   y: number;
 }
 
+export type SelectionMode = "add" | "subtract";
+export type MorphOp = "grow" | "shrink" | "smooth" | "fillHoles";
+
 export type MaskCommand =
   | { kind: "stroke"; eraser: boolean; brush: number; hardness: number; opacity: number; points: Point[] }
   | { kind: "box"; rect: Rect }
   | { kind: "lasso"; points: Point[] }
+  | { kind: "patch"; rect: Rect; data: Uint8Array; mode: SelectionMode }
+  | { kind: "morph"; op: MorphOp; radius: number }
   | { kind: "invert" }
   | { kind: "selectAll" }
   | { kind: "clear" };
@@ -18,6 +23,10 @@ export type EditOperation =
   | { id: string; kind: "restore"; label: string; regions: number }
   | { id: string; kind: "enhance"; label: string; scale: number }
   | { id: string; kind: "cutout"; label: string };
+
+export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout" | "batch";
+
+export const SESSION_SCHEMA_VERSION = 1;
 
 export interface ImageDocument {
   id: string;
@@ -43,3 +52,57 @@ export interface ImageDocument {
     height: number;
   };
 }
+
+export interface PersistedEditState {
+  imageBlob: Blob;
+  width: number;
+  height: number;
+  crop?: Rect;
+  op?: EditOperation;
+}
+
+export interface PersistedSession {
+  schemaVersion: number;
+  id: string;
+  savedAt: number;
+  workspace: WorkspaceTab;
+  document: {
+    id: string;
+    original: {
+      fileName: string;
+      width: number;
+      height: number;
+      format: string;
+    };
+    working: ImageDocument["working"];
+    operations: EditOperation[];
+    mask: {
+      commands: MaskCommand[];
+      commandIdx: number;
+      checkpointBlob?: Blob;
+    };
+  };
+  editStates: PersistedEditState[];
+  editStateIdx: number;
+  result?: {
+    blob: Blob;
+    width: number;
+    height: number;
+    showResult: boolean;
+  };
+  thumbnailBlob?: Blob;
+  imgInfo: string;
+}
+
+export interface SessionSummary {
+  fileName: string;
+  width: number;
+  height: number;
+  maskActionCount: number;
+  editCount: number;
+  savedAt: number;
+  workspace: WorkspaceTab;
+  thumbnailBlob?: Blob;
+}
+
+export type SessionSaveStatus = "idle" | "saving" | "saved" | "quota" | "unavailable";

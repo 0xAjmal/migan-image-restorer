@@ -121,19 +121,14 @@ export function sha256HexSync(bytes: Uint8Array): string {
  */
 export async function sha256Hex(bytes: Uint8Array): Promise<string> {
   if (typeof crypto !== "undefined" && typeof crypto.subtle?.digest === "function") {
-    let buffer: ArrayBuffer;
-    if (
-      bytes.buffer instanceof ArrayBuffer &&
-      bytes.byteOffset === 0 &&
-      bytes.byteLength === bytes.buffer.byteLength
-    ) {
-      buffer = bytes.buffer;
+    let source: Uint8Array<ArrayBuffer>;
+    if (bytes.buffer instanceof ArrayBuffer) {
+      source = bytes as Uint8Array<ArrayBuffer>;
     } else {
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      buffer = copy.buffer;
+      source = new Uint8Array(bytes.byteLength);
+      source.set(bytes);
     }
-    const digest = await crypto.subtle.digest("SHA-256", buffer);
+    const digest = await crypto.subtle.digest("SHA-256", source);
     return Array.from(new Uint8Array(digest))
       .map(b => b.toString(16).padStart(2, "0"))
       .join("");
