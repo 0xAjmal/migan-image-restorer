@@ -16,7 +16,7 @@ import { buildDeterministicOutputName, deduplicateFilenames } from "./zipPackage
 export const BATCH_MAX_SOURCE_PIXELS = 64_000_000;
 export const BATCH_MAX_OUTPUT_PIXELS = 64_000_000;
 
-export type BatchEnhanceMode = "span2x" | "span4x" | "sharpen" | "sharpen_grain";
+export type BatchEnhanceMode = "span2x" | "span4x" | "denoise" | "face_restore" | "sharpen" | "sharpen_grain";
 export type BatchItemStatus = "queued" | "processing" | "done" | "error" | "cancelled";
 export type BatchRotateDeg = 0 | 90 | 180 | 270;
 export type BatchBgMode = "transparent" | "white" | "black" | "custom";
@@ -40,6 +40,8 @@ export interface BatchRecipe {
     mode: BatchEnhanceMode;
     detailAmount: number;
     grainAmount: number;
+    blendAmount?: number;
+    fidelityAmount?: number;
   };
   color: {
     enabled: boolean;
@@ -84,7 +86,9 @@ export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
     enabled: false,
     mode: "span2x",
     detailAmount: 45,
-    grainAmount: 14
+    grainAmount: 14,
+    blendAmount: 85,
+    fidelityAmount: 70
   },
   color: {
     enabled: false,
@@ -165,6 +169,7 @@ export interface BatchEnhanceWorkerResult {
   rgba: ArrayBuffer;
   width: number;
   height: number;
+  facesDetected?: number;
 }
 
 export interface BatchCutoutWorkerResult {
@@ -176,10 +181,12 @@ export interface BatchCutoutWorkerResult {
 export interface BatchRunnerDeps {
   decodeFile: (file: File) => Promise<HTMLCanvasElement>;
   runEnhanceWorker: (params: {
-    modelKey: "span2x" | "span4x";
+    modelKey: "span2x" | "span4x" | "denoise" | "face_restore";
     width: number;
     height: number;
     imageRgba: ArrayBuffer;
+    blendPct?: number;
+    fidelityPct?: number;
     signal: AbortSignal;
     onProgress: (pct: number, label: string) => void;
   }) => Promise<BatchEnhanceWorkerResult>;
@@ -691,7 +698,8 @@ export class BatchQueueRunner {
           if (signal.aborted) throw new BatchCancelledError();
         }
 
-        // Step 3: Enhancement (CPU sharpen or AI Upscale via shared worker)
+        // Step 3: Enhancement (CPU sharpen or AI Upscale / 1x Denoise / 1x Face Restore via shared worker)
+        let completionLabel = "Done";
         if (recipe.enhancement.enabled) {
           const mode = recipe.enhancement.mode;
           if (mode === "sharpen" || mode === "sharpen_grain") {
@@ -723,7 +731,7 @@ export class BatchQueueRunner {
             if (next !== workingCanvas) releaseCanvas(workingCanvas);
             workingCanvas = next;
           } else {
-            const scale = mode === "span4x" ? 4 : 2;
+            const scale = mode === "span4x" ? 4 : mode === "span2x" ? 2 : 1;
             const outW = workingCanvas.width * scale;
             const outH = workingCanvas.height * scale;
             const outPixels = outW * outH;
@@ -733,7 +741,13 @@ export class BatchQueueRunner {
               );
             }
 
-            onItemUpdate(item.id, { progress: 40, stageLabel: `Upscaling ${scale}× · 0%` });
+            const defaultActionLabel =
+              mode === "denoise"
+                ? "Denoising 1×"
+                : mode === "face_restore"
+                ? "Restoring faces"
+                : `Upscaling ${scale}×`;
+            onItemUpdate(item.id, { progress: 40, stageLabel: `${defaultActionLabel} · 0%` });
             const rgbaBuf = extractRgbaBufferFn(workingCanvas);
             const w = workingCanvas.width;
             const h = workingCanvas.height;
@@ -743,21 +757,27 @@ export class BatchQueueRunner {
               width: w,
               height: h,
               imageRgba: rgbaBuf,
+              blendPct: recipe.enhancement.blendAmount ?? 85,
+              fidelityPct: recipe.enhancement.fidelityAmount ?? 70,
               signal,
               onProgress: (pct, label) => {
                 // Map worker 0..100% into item 40..78%
                 const mapped = 40 + Math.round((pct / 100) * 38);
                 onItemUpdate(item.id, {
                   progress: Math.min(78, mapped),
-                  stageLabel: label || `Upscaling ${scale}× · ${pct}%`
+                  stageLabel: label || `${defaultActionLabel} · ${pct}%`
                 });
               }
             });
             if (signal.aborted) throw new BatchCancelledError();
 
-            const next = createCanvasFromRgbaFn(enhanced.rgba, enhanced.width, enhanced.height);
-            releaseCanvas(workingCanvas);
-            workingCanvas = next;
+            if (mode === "face_restore" && enhanced.facesDetected === 0) {
+              completionLabel = "Done · No faces found";
+            } else {
+              const next = createCanvasFromRgbaFn(enhanced.rgba, enhanced.width, enhanced.height);
+              releaseCanvas(workingCanvas);
+              workingCanvas = next;
+            }
           }
           if (signal.aborted) throw new BatchCancelledError();
         }
@@ -792,7 +812,7 @@ export class BatchQueueRunner {
         onItemUpdate(item.id, {
           status: "done",
           progress: 100,
-          stageLabel: "Done",
+          stageLabel: completionLabel,
           error: undefined,
           outputBlob: encoded.blob,
           outputName,

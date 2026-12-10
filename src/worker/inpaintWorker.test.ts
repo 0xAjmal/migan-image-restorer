@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../utils/sha256";
-import { classifyWorkerError, CUTOUT_MODEL, ENHANCE_MODELS, MIGAN_MODEL, streamDownload } from "./inpaintWorker";
+import {
+  classifyWorkerError,
+  CUTOUT_MODEL,
+  ENHANCE_MODELS,
+  FACE_DETECT_MODEL,
+  FACE_RESTORE_MODEL,
+  MIGAN_MODEL,
+  streamDownload
+} from "./inpaintWorker";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache, type ReleasableSession } from "./sessionCache";
 
 function hexToBytes(hex: string): Uint8Array {
@@ -27,7 +35,56 @@ function makeMockSession(id: string) {
     }
     const input = Object.values(feeds)[0];
     const [, , h, w] = input.dims;
-    const scale = id.includes("span4x") ? 4 : 2;
+    if (id.includes("faceDetect")) {
+      const makeHead = (len: number, fill = 0) => ({
+        type: "float32",
+        dims: [1, len],
+        data: new Float32Array(len).fill(fill),
+        dispose: vi.fn()
+      });
+      const cls32 = makeHead(20 * 20);
+      const obj32 = makeHead(20 * 20);
+      const bbox32 = makeHead(20 * 20 * 4);
+      const kps32 = makeHead(20 * 20 * 10);
+      if (id.includes("withFace")) {
+        const idx = 10 * 20 + 10;
+        cls32.data[idx] = 0.9;
+        obj32.data[idx] = 0.9;
+        bbox32.data[idx * 4 + 2] = Math.log(8);
+        bbox32.data[idx * 4 + 3] = Math.log(8);
+      }
+      return {
+        cls_8: makeHead(80 * 80),
+        cls_16: makeHead(40 * 40),
+        cls_32: cls32,
+        obj_8: makeHead(80 * 80),
+        obj_16: makeHead(40 * 40),
+        obj_32: obj32,
+        bbox_8: makeHead(80 * 80 * 4),
+        bbox_16: makeHead(40 * 40 * 4),
+        bbox_32: bbox32,
+        kps_8: makeHead(80 * 80 * 10),
+        kps_16: makeHead(40 * 40 * 10),
+        kps_32: kps32
+      };
+    }
+    if (id.includes("faceRestore")) {
+      return {
+        y: {
+          type: "float32",
+          dims: [1, 3, 512, 512],
+          data: new Float32Array(3 * 512 * 512).fill(1.0),
+          dispose: vi.fn()
+        },
+        logits: {
+          type: "float32",
+          dims: [1, 256, 1024],
+          data: new Float32Array(1),
+          dispose: vi.fn()
+        }
+      };
+    }
+    const scale = id.includes("span4x") ? 4 : id.includes("denoise") ? 1 : 2;
     const outH = h * scale;
     const outW = w * scale;
     return {
@@ -42,8 +99,16 @@ function makeMockSession(id: string) {
 
   return {
     id,
-    inputNames: id.includes("migan") ? ["image", "mask"] : ["input"],
-    outputNames: id.includes("migan") ? ["result"] : ["output"],
+    inputNames: id.includes("migan")
+      ? ["image", "mask"]
+      : id.includes("faceRestore")
+      ? ["x", "w"]
+      : ["input"],
+    outputNames: id.includes("migan")
+      ? ["result"]
+      : id.includes("faceRestore")
+      ? ["y", "logits"]
+      : ["output"],
     run,
     release
   };
@@ -147,17 +212,29 @@ describe("inpaintWorker LRU session cache integration", () => {
     "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/2x-spanx2-ch48.onnx";
   const SPAN4X_URL =
     "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx";
+  const DENOISE_URL =
+    "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/1xDeNoise_realplksr_otf_fp32.onnx";
+  const FACE_DETECT_URL =
+    "https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx";
+  const FACE_RESTORE_URL =
+    "https://huggingface.co/Oil3/faster_codeformer_onnx/resolve/bdc482f87050fd09e5ce80f3c12dab6d4057b846/CodeFormerFP16.onnx";
 
   const EXPECTED_HASHES: Record<number, string> = {
     1: "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
     2: "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a",
-    3: "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce"
+    3: "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce",
+    4: "fa7a85412634b30e078299aafc9a9d4074358f1a5abcd8f17a8355715a258c51",
+    5: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+    6: "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f"
   };
 
   const MODEL_BYTES: Record<string, Uint8Array> = {
     [MIGAN_URL]: new Uint8Array([1, 0, 1, 2]),
     [SPAN2X_URL]: new Uint8Array([2, 0, 1, 2]),
-    [SPAN4X_URL]: new Uint8Array([3, 0, 1, 2])
+    [SPAN4X_URL]: new Uint8Array([3, 0, 1, 2]),
+    [DENOISE_URL]: new Uint8Array([4, 0, 1, 2]),
+    [FACE_DETECT_URL]: new Uint8Array([5, 0, 1, 2]),
+    [FACE_RESTORE_URL]: new Uint8Array([6, 0, 1, 2])
   };
 
   type CreateSessionFn = (
@@ -176,14 +253,27 @@ describe("inpaintWorker LRU session cache integration", () => {
     onmessage: ((event: MessageEvent) => Promise<void>) | null;
   };
 
-  async function loadWorker(options?: { webgpuAvailable?: boolean }) {
+  async function loadWorker(options?: { webgpuAvailable?: boolean; detectFace?: boolean }) {
     vi.resetModules();
     createdSessions = [];
     postedMessages = [];
 
     createMock = vi.fn(async (bytes: Uint8Array, sessionOpts?: { executionProviders?: string[] }) => {
       const tag = bytes[0];
-      const modelName = tag === 1 ? "migan" : tag === 2 ? "span2x" : "span4x";
+      const modelName =
+        tag === 1
+          ? "migan"
+          : tag === 2
+          ? "span2x"
+          : tag === 3
+          ? "span4x"
+          : tag === 4
+          ? "denoise"
+          : tag === 5
+          ? options?.detectFace
+            ? "faceDetect:withFace"
+            : "faceDetect:noFace"
+          : "faceRestore";
       const provider = sessionOpts?.executionProviders?.[0] ?? "wasm";
       const session = makeMockSession(`${provider}:${modelName}#${createdSessions.length + 1}`);
       createdSessions.push(session);
@@ -272,7 +362,12 @@ describe("inpaintWorker LRU session cache integration", () => {
     };
   }
 
-  function makeEnhanceMsg(requestId: number, modelKey: "span2x" | "span4x", engine: "webgpu" | "wasm" = "webgpu") {
+  function makeEnhanceMsg(
+    requestId: number,
+    modelKey: "denoise" | "span2x" | "span4x",
+    engine: "webgpu" | "wasm" = "webgpu",
+    extras?: { blendPct?: number; maskRgba?: ArrayBuffer; imageRgba?: ArrayBuffer }
+  ) {
     const w = 8;
     const h = 8;
     return {
@@ -283,7 +378,36 @@ describe("inpaintWorker LRU session cache integration", () => {
       modelKey,
       width: w,
       height: h,
-      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+      imageRgba: extras?.imageRgba ?? new Uint8ClampedArray(w * h * 4).buffer,
+      blendPct: extras?.blendPct,
+      maskRgba: extras?.maskRgba
+    };
+  }
+
+  function makeFaceRestoreMsg(
+    requestId: number,
+    engine: "webgpu" | "wasm" = "webgpu",
+    extras?: { fidelityPct?: number; blendPct?: number }
+  ) {
+    const w = 64;
+    const h = 64;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      rgba[i * 4] = 40;
+      rgba[i * 4 + 1] = 40;
+      rgba[i * 4 + 2] = 40;
+      rgba[i * 4 + 3] = 255;
+    }
+    return {
+      type: "faceRestore" as const,
+      requestId,
+      ortPath: "https://example.test/ort/",
+      engine,
+      width: w,
+      height: h,
+      fidelityPct: extras?.fidelityPct ?? 70,
+      blendPct: extras?.blendPct ?? 85,
+      imageRgba: rgba.buffer
     };
   }
 
@@ -646,6 +770,78 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(errMsg?.code).toBe("download_timeout");
     expect(String(errMsg?.message)).toMatch(/timed out/i);
   });
+
+  it("runs 1x AI denoise preserving dimensions, respecting blendPct, and supporting mask-only application", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    const src = new Uint8ClampedArray(8 * 8 * 4);
+    for (let i = 0; i < 64; i++) {
+      src[i * 4] = 20;
+      src[i * 4 + 1] = 20;
+      src[i * 4 + 2] = 20;
+      src[i * 4 + 3] = 200;
+    }
+    // Mask: pixel 0 masked in (0), pixel 1 masked out (255)
+    const mask = new Uint8ClampedArray(8 * 8 * 4).fill(255);
+    mask[0] = 0;
+    mask[1] = 0;
+    mask[2] = 0;
+
+    await dispatch(
+      makeEnhanceMsg(10, "denoise", "webgpu", {
+        blendPct: 50,
+        imageRgba: src.buffer.slice(0),
+        maskRgba: mask.buffer
+      })
+    );
+
+    const result = postedMessages.find(m => m.requestId === 10 && m.type === "result");
+    expect(result).toBeDefined();
+    expect(result?.width).toBe(8);
+    expect(result?.height).toBe(8);
+    const out = new Uint8ClampedArray(result!.rgba as ArrayBuffer);
+    // Mock denoise outputs 0.5 -> 128; 50% blend with 20 -> 74, alpha preserved as 200
+    expect(out[0]).toBe(74);
+    expect(out[3]).toBe(200);
+    // Pixel 1 masked out -> remains 20
+    expect(out[4]).toBe(20);
+    expect(out[7]).toBe(200);
+  });
+
+  it("reports facesDetected=0 without altering the image when YuNet finds no faces", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFace: false });
+
+    await dispatch(makeFaceRestoreMsg(11, "webgpu"));
+
+    const result = postedMessages.find(m => m.requestId === 11 && m.type === "result");
+    expect(result).toBeDefined();
+    expect(result?.facesDetected).toBe(0);
+    expect(result?.width).toBe(64);
+    expect(result?.height).toBe(64);
+    // Only faceDetect session should be loaded; faceRestore session should not be created
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("faceDetect");
+  });
+
+  it("runs two-stage face detection and restoration within bounded LRU session cache when a face is detected", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFace: true });
+
+    await dispatch(makeFaceRestoreMsg(12, "webgpu", { fidelityPct: 70, blendPct: 100 }));
+
+    const result = postedMessages.find(m => m.requestId === 12 && m.type === "result");
+    expect(result).toBeDefined();
+    expect(result?.facesDetected).toBe(1);
+    expect(createdSessions).toHaveLength(2);
+    expect(createdSessions[0].id).toContain("faceDetect");
+    expect(createdSessions[1].id).toContain("faceRestore");
+    // Both fit in LRU cache capacity 2 without premature eviction
+    expect(createdSessions[0].release).not.toHaveBeenCalled();
+    expect(createdSessions[1].release).not.toHaveBeenCalled();
+    // Face center pixel should be brightened by the mock restorer (+1.0 -> 255)
+    const out = new Uint8ClampedArray(result!.rgba as ArrayBuffer);
+    const center = (32 * 64 + 32) * 4;
+    expect(out[center]).toBeGreaterThan(40);
+  });
 });
 
 describe("classifyWorkerError", () => {
@@ -663,9 +859,12 @@ describe("classifyWorkerError", () => {
 describe("ModelAsset maxBytes definitions", () => {
   it("declares tight upper bounds for all pinned ONNX models", () => {
     expect(MIGAN_MODEL.maxBytes).toBe(28_079_181);
+    expect(ENHANCE_MODELS.denoise.maxBytes).toBe(29_874_321);
     expect(ENHANCE_MODELS.span2x.maxBytes).toBe(1_659_067);
     expect(ENHANCE_MODELS.span4x.maxBytes).toBe(1_718_947);
     expect(CUTOUT_MODEL.maxBytes).toBe(44_315_205);
+    expect(FACE_DETECT_MODEL.maxBytes).toBe(232_589);
+    expect(FACE_RESTORE_MODEL.maxBytes).toBe(188_577_164);
   });
 });
 

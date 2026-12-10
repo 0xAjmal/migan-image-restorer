@@ -799,11 +799,45 @@ export function BatchWorkspace({
                   onChange={e => updateRecipe("enhancement", { mode: e.target.value as BatchEnhanceMode })}
                   disabled={running}
                 >
+                  <option value="denoise">AI Denoise (1x)</option>
+                  <option value="face_restore">AI Face Restore (1x)</option>
                   <option value="span2x">2× AI Upscale (SPAN)</option>
                   <option value="span4x">4× AI Upscale (ClearReality)</option>
                   <option value="sharpen">Sharpen (CPU, No Grain)</option>
                   <option value="sharpen_grain">Sharpen + Grain (CPU)</option>
                 </select>
+                {(recipe.enhancement.mode === "denoise" || recipe.enhancement.mode === "face_restore") && (
+                  <div className="insp-sub">
+                    {recipe.enhancement.mode === "face_restore" && (
+                      <label className="slider-field">
+                        <span>
+                          Fidelity <b>{recipe.enhancement.fidelityAmount ?? 70}%</b>
+                        </span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          value={recipe.enhancement.fidelityAmount ?? 70}
+                          disabled={running}
+                          onChange={e => updateRecipe("enhancement", { fidelityAmount: Number(e.target.value) })}
+                        />
+                      </label>
+                    )}
+                    <label className="slider-field">
+                      <span>
+                        Blend <b>{recipe.enhancement.blendAmount ?? 85}%</b>
+                      </span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={recipe.enhancement.blendAmount ?? 85}
+                        disabled={running}
+                        onChange={e => updateRecipe("enhancement", { blendAmount: Number(e.target.value) })}
+                      />
+                    </label>
+                  </div>
+                )}
                 {(recipe.enhancement.mode === "sharpen" || recipe.enhancement.mode === "sharpen_grain") && (
                   <div className="insp-sub">
                     <label className="slider-field">

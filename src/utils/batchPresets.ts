@@ -100,7 +100,14 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
   }
 ];
 
-const VALID_ENHANCE_MODES = new Set<BatchEnhanceMode>(["span2x", "span4x", "sharpen", "sharpen_grain"]);
+const VALID_ENHANCE_MODES = new Set<BatchEnhanceMode>([
+  "span2x",
+  "span4x",
+  "sharpen",
+  "sharpen_grain",
+  "denoise",
+  "face_restore"
+]);
 const VALID_RESIZE_MODES = new Set<ResizeMode>(["fit", "fill", "stretch"]);
 const VALID_ROTATE_DEGS = new Set<BatchRotateDeg>([0, 90, 180, 270]);
 const VALID_EXPORT_FORMATS = new Set<ExportFormat>(["image/png", "image/jpeg", "image/webp"]);
@@ -203,7 +210,9 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
       enabled: asBool(enhRaw.enabled, DEFAULT_BATCH_RECIPE.enhancement.enabled),
       mode: enhanceMode,
       detailAmount: clampNumber(enhRaw.detailAmount, 0, 100, DEFAULT_BATCH_RECIPE.enhancement.detailAmount),
-      grainAmount: clampNumber(enhRaw.grainAmount, 0, 100, DEFAULT_BATCH_RECIPE.enhancement.grainAmount)
+      grainAmount: clampNumber(enhRaw.grainAmount, 0, 100, DEFAULT_BATCH_RECIPE.enhancement.grainAmount),
+      blendAmount: clampNumber(enhRaw.blendAmount, 0, 100, DEFAULT_BATCH_RECIPE.enhancement.blendAmount ?? 85),
+      fidelityAmount: clampNumber(enhRaw.fidelityAmount, 0, 100, DEFAULT_BATCH_RECIPE.enhancement.fidelityAmount ?? 70)
     },
     color: {
       enabled: asBool(colorRaw.enabled, DEFAULT_BATCH_RECIPE.color.enabled),
