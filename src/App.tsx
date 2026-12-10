@@ -7,7 +7,7 @@ import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
 import { ModelCachePopover } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
-import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
+import type { InferenceErrorState } from "./types/inference";
 import {
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
@@ -176,7 +176,11 @@ import {
   shouldStartStagePan,
   shouldUpdateCompareSplit
 } from "./utils/viewport";
-import { isAbortError, WorkerRequestController } from "./worker/requestController";
+import {
+  resolveInferenceError,
+  type ResolveInferenceErrorOptions
+} from "./utils/inferenceError";
+import { WorkerRequestController } from "./worker/requestController";
 import {
   computePinchTransform,
   getTouchMetrics,
@@ -4426,6 +4430,27 @@ export default function App() {
     scheduleAutosave(250);
   }
 
+  async function runSingleImageInference(
+    activeDocId: number,
+    options: ResolveInferenceErrorOptions,
+    task: () => Promise<void>
+  ): Promise<void> {
+    try {
+      await task();
+    } catch (err) {
+      if (docIdRef.current !== activeDocId) return;
+      const resolved = resolveInferenceError(err, options);
+      if (resolved.inferenceError) {
+        setInferenceError(resolved.inferenceError);
+      }
+      setStatus(resolved.status);
+      setProgress(resolved.progress);
+      setMessage(resolved.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function restore(overrides?: { engine?: Engine; procRes?: ProcRes }) {
     const image = imageCanvas.current;
     const mask = maskCanvas.current;
@@ -4457,103 +4482,91 @@ export default function App() {
 
     const ortPath = new URL("ort/", window.location.href).href;
 
-    try {
-      for (let i = 0; i < clusters.length; i++) {
-        if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
-        const { roi, inferW, inferH, downscaled } = clusters[i];
-        setMessage(
-          `Restoring region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`
-        );
-
-        const roiImgCanvas = document.createElement("canvas");
-        roiImgCanvas.width = inferW;
-        roiImgCanvas.height = inferH;
-        const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
-        roiImgCtx.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
-
-        const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
-        fillTransparentForInpaint(roiImgData, expandBg, expandSolid);
-
-        const roiMaskCanvas = document.createElement("canvas");
-        roiMaskCanvas.width = inferW;
-        roiMaskCanvas.height = inferH;
-        const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
-        rmCtx.imageSmoothingEnabled = false;
-        rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
-
-        const imgBuf = roiImgData.data.buffer;
-        const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
-
-        const res = await runWorkerTask(
-          { type: "run", ortPath, engine: activeEngine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
-          [imgBuf, maskBuf]
-        );
-        if (docIdRef.current !== activeDocId) return;
-
-        const rawRoi = document.createElement("canvas");
-        rawRoi.width = res.width;
-        rawRoi.height = res.height;
-        rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-
-        const roiScaled = document.createElement("canvas");
-        roiScaled.width = roi.w;
-        roiScaled.height = roi.h;
-        roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
-
-        const featherMaskCanvas = document.createElement("canvas");
-        featherMaskCanvas.width = roi.w;
-        featherMaskCanvas.height = roi.h;
-        const fmCtx = featherMaskCanvas.getContext("2d", { willReadFrequently: true })!;
-        if (featherPx > 0) fmCtx.filter = `blur(${featherPx}px)`;
-        fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
-        fmCtx.filter = "none";
-
-        const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
-        const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
-        const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
-        const maskRoi = fmCtx.getImageData(0, 0, roi.w, roi.h);
-        // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
-        for (let p = 0; p < maskRoi.data.length; p += 4) {
-          if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
-        }
-        const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
-        outCtx.putImageData(new ImageData(blended, roi.w, roi.h), roi.x, roi.y);
-      }
-
-      if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
-      setInferenceError(null);
-      setModelCacheRefreshToken(t => t + 1);
-      const cmpSrc: ComparisonSource = workspaceRef.current === "expand" ? "expand" : "restore";
-      await showComparison(
-        image,
-        outCanvas,
-        `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`,
-        cmpSrc
-      );
-    } catch (err) {
-      if (docIdRef.current !== activeDocId) return;
-      if (isAbortError(err)) {
-        setStatus("ready");
-        setProgress(null);
-        setMessage("Cancelled.");
-        return;
-      }
-      const detail = err instanceof Error ? err.message : String(err);
-      const workerErr = err instanceof WorkerInferenceError ? err : null;
-      setInferenceError({
-        code: workerErr?.code ?? "inference_error",
+    await runSingleImageInference(
+      activeDocId,
+      {
         operation: "restore",
-        modelKey: workerErr?.modelKey ?? "migan",
-        engine: workerErr?.engine ?? activeEngine,
+        defaultEngine: activeEngine,
+        defaultModelKey: "migan",
         procRes: activeProcRes,
-        rawMessage: detail
-      });
-      setStatus("error");
-      setProgress(null);
-      setMessage(`Inference failed: ${detail}. Try WASM if WebGPU ran out of memory, or lower ROI budget.`);
-    } finally {
-      setBusy(false);
-    }
+        formatFailureMessage: detail =>
+          `Inference failed: ${detail}. Try WASM if WebGPU ran out of memory, or lower ROI budget.`
+      },
+      async () => {
+        for (let i = 0; i < clusters.length; i++) {
+          if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
+          const { roi, inferW, inferH, downscaled } = clusters[i];
+          setMessage(
+            `Restoring region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`
+          );
+
+          const roiImgCanvas = document.createElement("canvas");
+          roiImgCanvas.width = inferW;
+          roiImgCanvas.height = inferH;
+          const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
+          roiImgCtx.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+
+          const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
+          fillTransparentForInpaint(roiImgData, expandBg, expandSolid);
+
+          const roiMaskCanvas = document.createElement("canvas");
+          roiMaskCanvas.width = inferW;
+          roiMaskCanvas.height = inferH;
+          const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+          rmCtx.imageSmoothingEnabled = false;
+          rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+
+          const imgBuf = roiImgData.data.buffer;
+          const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
+
+          const res = await runWorkerTask(
+            { type: "run", ortPath, engine: activeEngine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
+            [imgBuf, maskBuf]
+          );
+          if (docIdRef.current !== activeDocId) return;
+
+          const rawRoi = document.createElement("canvas");
+          rawRoi.width = res.width;
+          rawRoi.height = res.height;
+          rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+
+          const roiScaled = document.createElement("canvas");
+          roiScaled.width = roi.w;
+          roiScaled.height = roi.h;
+          roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
+
+          const featherMaskCanvas = document.createElement("canvas");
+          featherMaskCanvas.width = roi.w;
+          featherMaskCanvas.height = roi.h;
+          const fmCtx = featherMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+          if (featherPx > 0) fmCtx.filter = `blur(${featherPx}px)`;
+          fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
+          fmCtx.filter = "none";
+
+          const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
+          const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
+          const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
+          const maskRoi = fmCtx.getImageData(0, 0, roi.w, roi.h);
+          // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
+          for (let p = 0; p < maskRoi.data.length; p += 4) {
+            if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
+          }
+          const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
+          outCtx.putImageData(new ImageData(blended, roi.w, roi.h), roi.x, roi.y);
+        }
+
+        if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
+        setInferenceError(null);
+        setModelCacheRefreshToken(t => t + 1);
+        const cmpSrc: ComparisonSource = workspaceRef.current === "expand" ? "expand" : "restore";
+        await showComparison(
+          image,
+          outCanvas,
+          `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`,
+          cmpSrc
+        );
+      }
+    );
   }
 
   async function enhance(overrides?: { engine?: Engine }) {
@@ -4587,52 +4600,41 @@ export default function App() {
       }
       const grain = mode === "sharpen_grain" ? grainAmount : 0;
 
-      try {
-        const res = await runWorkerTask(
-          {
-            type: "sharpen",
-            width: w,
-            height: h,
-            detailPct: detailAmount,
-            grainPct: grain,
-            imageRgba: src.data.buffer,
-            maskRgba: maskBuf
-          },
-          transfer
-        );
-        if (docIdRef.current !== activeDocId) return;
-        const outCanvas = document.createElement("canvas");
-        outCanvas.width = res.width;
-        outCanvas.height = res.height;
-        outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-        setInferenceError(null);
-        await showComparison(
-          source,
-          outCanvas,
-          `${mode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`,
-          "enhance"
-        );
-      } catch (err) {
-        if (docIdRef.current !== activeDocId) return;
-        if (isAbortError(err)) {
-          setStatus("ready");
-          setProgress(null);
-          setMessage("Cancelled.");
-          return;
-        }
-        const detail = err instanceof Error ? err.message : String(err);
-        setInferenceError({
-          code: "inference_error",
+      await runSingleImageInference(
+        activeDocId,
+        {
           operation: "enhance",
-          engine: "wasm",
-          rawMessage: detail
-        });
-        setStatus("error");
-        setProgress(null);
-        setMessage(`Enhancement failed: ${detail}`);
-      } finally {
-        setBusy(false);
-      }
+          defaultEngine: "wasm",
+          unwrapWorkerError: false,
+          formatFailureMessage: detail => `Enhancement failed: ${detail}`
+        },
+        async () => {
+          const res = await runWorkerTask(
+            {
+              type: "sharpen",
+              width: w,
+              height: h,
+              detailPct: detailAmount,
+              grainPct: grain,
+              imageRgba: src.data.buffer,
+              maskRgba: maskBuf
+            },
+            transfer
+          );
+          if (docIdRef.current !== activeDocId) return;
+          const outCanvas = document.createElement("canvas");
+          outCanvas.width = res.width;
+          outCanvas.height = res.height;
+          outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+          setInferenceError(null);
+          await showComparison(
+            source,
+            outCanvas,
+            `${mode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`,
+            "enhance"
+          );
+        }
+      );
       return;
     }
 
@@ -4660,60 +4662,62 @@ export default function App() {
       }
       const ortPath = new URL("ort/", window.location.href).href;
 
-      try {
-        const res = await runWorkerTask(
-          mode === "denoise"
-            ? {
-                type: "enhance",
-                ortPath,
-                engine,
-                modelKey: "denoise",
-                width: w,
-                height: h,
-                blendPct: denoiseBlend,
-                imageRgba: imgBuf,
-                maskRgba: maskBuf
-              }
-            : {
-                type: "faceRestore",
-                ortPath,
-                engine,
-                width: w,
-                height: h,
-                fidelityPct: faceRestoreFidelity,
-                blendPct: faceRestoreBlend,
-                imageRgba: imgBuf,
-                maskRgba: maskBuf
-              },
-          transfer
-        );
-        if (docIdRef.current !== activeDocId) return;
+      await runSingleImageInference(
+        activeDocId,
+        {
+          operation: "enhance",
+          defaultEngine: activeEngine,
+          handleAbort: false,
+          reportBannerError: false,
+          formatFailureMessage: detail => `Enhancement failed: ${detail}`
+        },
+        async () => {
+          const res = await runWorkerTask(
+            mode === "denoise"
+              ? {
+                  type: "enhance",
+                  ortPath,
+                  engine,
+                  modelKey: "denoise",
+                  width: w,
+                  height: h,
+                  blendPct: denoiseBlend,
+                  imageRgba: imgBuf,
+                  maskRgba: maskBuf
+                }
+              : {
+                  type: "faceRestore",
+                  ortPath,
+                  engine,
+                  width: w,
+                  height: h,
+                  fidelityPct: faceRestoreFidelity,
+                  blendPct: faceRestoreBlend,
+                  imageRgba: imgBuf,
+                  maskRgba: maskBuf
+                },
+            transfer
+          );
+          if (docIdRef.current !== activeDocId) return;
 
-        if (mode === "face_restore" && res.facesDetected === 0) {
-          setStatus("ready");
-          setProgress(null);
-          setMessage("No faces detected in this image. Image was left unchanged.");
-          return;
+          if (mode === "face_restore" && res.facesDetected === 0) {
+            setStatus("ready");
+            setProgress(null);
+            setMessage("No faces detected in this image. Image was left unchanged.");
+            return;
+          }
+
+          const outCanvas = document.createElement("canvas");
+          outCanvas.width = res.width;
+          outCanvas.height = res.height;
+          outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+          const doneMsg =
+            mode === "denoise"
+              ? "AI Denoise (1x) complete. Compare or commit result."
+              : `Restored ${res.facesDetected ?? 1} ${(res.facesDetected ?? 1) === 1 ? "face" : "faces"} (1x). Compare or commit result.`;
+          await showComparison(source, outCanvas, doneMsg);
         }
-
-        const outCanvas = document.createElement("canvas");
-        outCanvas.width = res.width;
-        outCanvas.height = res.height;
-        outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-        const doneMsg =
-          mode === "denoise"
-            ? "AI Denoise (1x) complete. Compare or commit result."
-            : `Restored ${res.facesDetected ?? 1} ${(res.facesDetected ?? 1) === 1 ? "face" : "faces"} (1x). Compare or commit result.`;
-        await showComparison(source, outCanvas, doneMsg);
-      } catch (err) {
-        if (docIdRef.current !== activeDocId) return;
-        const detail = err instanceof Error ? err.message : String(err);
-        setStatus("error");
-        setProgress(null);
-        setMessage(`Enhancement failed: ${detail}`);
-      } finally {
-        setBusy(false);
-      }
+      );
       return;
     }
 
@@ -4729,42 +4733,29 @@ export default function App() {
     const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
     const ortPath = new URL("ort/", window.location.href).href;
 
-    try {
-      const res = await runWorkerTask(
-        { type: "enhance", ortPath, engine: activeEngine, modelKey: enhanceMode, width: w, height: h, imageRgba: imgBuf },
-        [imgBuf]
-      );
-      if (docIdRef.current !== activeDocId) return;
-      const outCanvas = document.createElement("canvas");
-      outCanvas.width = res.width;
-      outCanvas.height = res.height;
-      outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-      setInferenceError(null);
-      setModelCacheRefreshToken(t => t + 1);
-      await showComparison(source, outCanvas, "AI upscale complete. Compare or export.", "enhance");
-    } catch (err) {
-      if (docIdRef.current !== activeDocId) return;
-      if (isAbortError(err)) {
-        setStatus("ready");
-        setProgress(null);
-        setMessage("Cancelled.");
-        return;
-      }
-      const detail = err instanceof Error ? err.message : String(err);
-      const workerErr = err instanceof WorkerInferenceError ? err : null;
-      setInferenceError({
-        code: workerErr?.code ?? "inference_error",
+    await runSingleImageInference(
+      activeDocId,
+      {
         operation: "enhance",
-        modelKey: workerErr?.modelKey ?? enhanceMode,
-        engine: workerErr?.engine ?? activeEngine,
-        rawMessage: detail
-      });
-      setStatus("error");
-      setProgress(null);
-      setMessage(`Enhancement failed: ${detail}`);
-    } finally {
-      setBusy(false);
-    }
+        defaultEngine: activeEngine,
+        defaultModelKey: enhanceMode,
+        formatFailureMessage: detail => `Enhancement failed: ${detail}`
+      },
+      async () => {
+        const res = await runWorkerTask(
+          { type: "enhance", ortPath, engine: activeEngine, modelKey: enhanceMode, width: w, height: h, imageRgba: imgBuf },
+          [imgBuf]
+        );
+        if (docIdRef.current !== activeDocId) return;
+        const outCanvas = document.createElement("canvas");
+        outCanvas.width = res.width;
+        outCanvas.height = res.height;
+        outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+        setInferenceError(null);
+        setModelCacheRefreshToken(t => t + 1);
+        await showComparison(source, outCanvas, "AI upscale complete. Compare or export.", "enhance");
+      }
+    );
   }
 
   async function runCutout(overrides?: { engine?: Engine }) {
@@ -4796,60 +4787,47 @@ export default function App() {
     const imgBuf = srcImageData.data.buffer.slice(0);
     const ortPath = new URL("ort/", window.location.href).href;
 
-    try {
-      const res = await runCutoutTask(
-        { type: "cutout", ortPath, engine: activeEngine, width: w, height: h, imageRgba: imgBuf },
-        [imgBuf]
-      );
-      if (docIdRef.current !== activeDocId) return;
+    await runSingleImageInference(
+      activeDocId,
+      {
+        operation: "cutout",
+        defaultEngine: activeEngine,
+        defaultModelKey: "cutout",
+        formatFailureMessage: detail => `Cutout failed: ${detail}`
+      },
+      async () => {
+        const res = await runCutoutTask(
+          { type: "cutout", ortPath, engine: activeEngine, width: w, height: h, imageRgba: imgBuf },
+          [imgBuf]
+        );
+        if (docIdRef.current !== activeDocId) return;
 
-      cutoutSourceCanvasRef.current = srcSnapshot;
-      cutoutSourceRgbaRef.current = new Uint8ClampedArray(srcImageData.data);
-      cutoutRawAlphaRef.current = new Uint8ClampedArray(res.alpha);
+        cutoutSourceCanvasRef.current = srcSnapshot;
+        cutoutSourceRgbaRef.current = new Uint8ClampedArray(srcImageData.data);
+        cutoutRawAlphaRef.current = new Uint8ClampedArray(res.alpha);
 
-      const touchup = document.createElement("canvas");
-      touchup.width = w;
-      touchup.height = h;
-      cutoutTouchupCanvasRef.current = touchup;
-      cutoutPreviewCanvasRef.current = null;
-      cutoutHasTouchupRef.current = false;
-      cutoutFullResDirtyRef.current = true;
-      cutoutPreviewCtxRef.current?.invalidateTouchup();
+        const touchup = document.createElement("canvas");
+        touchup.width = w;
+        touchup.height = h;
+        cutoutTouchupCanvasRef.current = touchup;
+        cutoutPreviewCanvasRef.current = null;
+        cutoutHasTouchupRef.current = false;
+        cutoutFullResDirtyRef.current = true;
+        cutoutPreviewCtxRef.current?.invalidateTouchup();
 
-      setCutoutHasTouchup(false);
-      setShowResult(false);
-      setCutoutActive(true);
-      renderCutoutPreview(cutoutFeather, cutoutThreshold);
-      setInferenceError(null);
-      setModelCacheRefreshToken(t => t + 1);
-      setStatus("ready");
-      setProgress(null);
-      setMessage(
-        `Background removed (${res.engine === "webgpu" ? "WebGPU" : "WASM"}). Inspect edges or commit result.`
-      );
-    } catch (err) {
-      if (docIdRef.current !== activeDocId) return;
-      if (isAbortError(err)) {
+        setCutoutHasTouchup(false);
+        setShowResult(false);
+        setCutoutActive(true);
+        renderCutoutPreview(cutoutFeather, cutoutThreshold);
+        setInferenceError(null);
+        setModelCacheRefreshToken(t => t + 1);
         setStatus("ready");
         setProgress(null);
-        setMessage("Cancelled.");
-        return;
+        setMessage(
+          `Background removed (${res.engine === "webgpu" ? "WebGPU" : "WASM"}). Inspect edges or commit result.`
+        );
       }
-      const detail = err instanceof Error ? err.message : String(err);
-      const workerErr = err instanceof WorkerInferenceError ? err : null;
-      setInferenceError({
-        code: workerErr?.code ?? "inference_error",
-        operation: "cutout",
-        modelKey: workerErr?.modelKey ?? "cutout",
-        engine: workerErr?.engine ?? activeEngine,
-        rawMessage: detail
-      });
-      setStatus("error");
-      setProgress(null);
-      setMessage(`Cutout failed: ${detail}`);
-    } finally {
-      setBusy(false);
-    }
+    );
   }
 
   function retryFailedInference(overrides?: { engine?: Engine; procRes?: ProcRes }) {
