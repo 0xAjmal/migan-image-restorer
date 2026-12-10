@@ -51,7 +51,13 @@ import {
   type PreviewAdjustmentContext,
   type ResizeMode
 } from "./utils/imageOps";
-import { isEditableTarget, isInteractiveSpaceTarget } from "./utils/keyboardShortcuts";
+import {
+  getNextSliderValue,
+  getNextTabIndex,
+  isEditableTarget,
+  isInteractiveSpaceTarget,
+  resolveUndoTarget
+} from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 import {
   applyMaskPatchToCanvas,
@@ -300,6 +306,7 @@ export default function App() {
   const autosaveSeqRef = useRef<number>(0);
   const pendingAutosaveRef = useRef<boolean>(false);
   const workspaceRef = useRef<WorkspaceTab>("restore");
+  const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const showResultRef = useRef<boolean>(false);
   const imgInfoRef = useRef<string>("");
   const busyRef = useRef<boolean>(false);
@@ -1076,7 +1083,8 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const activeEl = document.activeElement;
       if (isEditableTarget(activeEl)) return;
-      if (e.code === "Space" && Boolean(fileName) && !showExport && !isInteractiveSpaceTarget(activeEl)) {
+      if (showExport) return;
+      if (e.code === "Space" && Boolean(fileName) && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
         if (!e.repeat) {
           setSpaceDown(true);
@@ -1084,12 +1092,36 @@ export default function App() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        if (e.shiftKey) redo(); else undo();
+        const direction = e.shiftKey ? "redo" : "undo";
+        const target = resolveUndoTarget({
+          workspace,
+          direction,
+          canUndoMask: commandIdxRef.current > 0,
+          canRedoMask: commandIdxRef.current < commandsRef.current.length,
+          canUndoEdit: docStateIdxRef.current > 0,
+          canRedoEdit: docStateIdxRef.current < docStatesRef.current.length - 1,
+          showResult
+        });
+        if (target === "mask") {
+          if (direction === "redo") redo(); else undo();
+        } else if (target === "edit") {
+          if (direction === "redo") redoEdit(); else undoEdit();
+        }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
         e.preventDefault();
-        redo();
+        const target = resolveUndoTarget({
+          workspace,
+          direction: "redo",
+          canUndoMask: commandIdxRef.current > 0,
+          canRedoMask: commandIdxRef.current < commandsRef.current.length,
+          canUndoEdit: docStateIdxRef.current > 0,
+          canRedoEdit: docStateIdxRef.current < docStatesRef.current.length - 1,
+          showResult
+        });
+        if (target === "mask") redo();
+        else if (target === "edit") redoEdit();
       } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "c") {
-        if (busy || !fileName || textActive || showExport || hasActiveTextSelection()) return;
+        if (busy || !fileName || textActive || hasActiveTextSelection()) return;
         e.preventDefault();
         void copyActiveImageRef.current();
       } else if (e.key === "?") {
@@ -1109,7 +1141,7 @@ export default function App() {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", resetSpacePan);
     };
-  }, [undo, redo, busy, fileName, textActive, showExport]);
+  }, [undo, redo, undoEdit, redoEdit, workspace, showResult, busy, fileName, textActive, showExport]);
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
@@ -2841,43 +2873,68 @@ export default function App() {
           <img src="./logo.svg" alt="Kroma Studio" className="brand-logo" />
           <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
         </div>
-        <nav className="nav-tabs" aria-label="Workspace modes">
-          {(["restore", "edit", "expand", "enhance", "cutout", "batch"] as WorkspaceTab[]).map(tab => (
-            <button
-              key={tab}
-              className={`nav-tab ${workspace === tab ? "active" : ""}`}
-              onClick={() => {
-                if (workspace === "cutout" && tab !== "cutout" && cutoutActive) {
-                  clearCutoutState(true);
-                  setShowResult(false);
-                }
-                workspaceRef.current = tab;
-                setWorkspace(tab);
-                if (tab !== "edit") {
-                  setCropMode(false);
-                  setCropRect(null);
-                  paintOverlay(null);
-                }
-                if (docRef.current) scheduleAutosave(400);
-              }}
-              disabled={anyBusy}
-            >
-              {tab === "restore"
-                ? "Restore"
-                : tab === "edit"
-                ? "Edit"
-                : tab === "expand"
-                ? "Outpaint"
-                : tab === "enhance"
-                ? "Enhance"
-                : tab === "cutout"
-                ? "Cutout"
-                : "Batch"}
-            </button>
-          ))}
+        <nav className="nav-tabs" aria-label="Workspace modes" role="tablist">
+          {(["restore", "edit", "expand", "enhance", "cutout", "batch"] as WorkspaceTab[]).map((tab, idx, allTabs) => {
+            const activateTab = (nextTab: WorkspaceTab) => {
+              if (workspace === "cutout" && nextTab !== "cutout" && cutoutActive) {
+                clearCutoutState(true);
+                setShowResult(false);
+              }
+              workspaceRef.current = nextTab;
+              setWorkspace(nextTab);
+              if (nextTab !== "edit") {
+                setCropMode(false);
+                setCropRect(null);
+                paintOverlay(null);
+              }
+              if (docRef.current) scheduleAutosave(400);
+            };
+            return (
+              <button
+                key={tab}
+                ref={el => { tabButtonRefs.current[idx] = el; }}
+                type="button"
+                role="tab"
+                aria-selected={workspace === tab}
+                tabIndex={workspace === tab ? 0 : -1}
+                className={`nav-tab ${workspace === tab ? "active" : ""}`}
+                onClick={() => activateTab(tab)}
+                onKeyDown={e => {
+                  if (anyBusy) return;
+                  const nextIdx = getNextTabIndex(idx, allTabs.length, e.key);
+                  if (nextIdx === null) return;
+                  e.preventDefault();
+                  activateTab(allTabs[nextIdx]);
+                  tabButtonRefs.current[nextIdx]?.focus();
+                }}
+                disabled={anyBusy}
+              >
+                {tab === "restore"
+                  ? "Restore"
+                  : tab === "edit"
+                  ? "Edit"
+                  : tab === "expand"
+                  ? "Outpaint"
+                  : tab === "enhance"
+                  ? "Enhance"
+                  : tab === "cutout"
+                  ? "Cutout"
+                  : "Batch"}
+              </button>
+            );
+          })}
         </nav>
         <div className="topbar-right">
-          <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
+          <button
+            type="button"
+            className="subtle small-btn"
+            onClick={() => setShowShortcuts(s => !s)}
+            title="Keyboard shortcuts (?)"
+            aria-label="Toggle keyboard shortcuts"
+            aria-expanded={showShortcuts}
+          >
+            ?
+          </button>
           {workspace === "batch" ? (
             <button
               className="primary small-btn"
@@ -2899,7 +2956,7 @@ export default function App() {
         <div className="shortcuts-bar">
           <span><b>Ctrl+V</b> Paste image</span>
           <span><b>Ctrl+C</b> Copy image as PNG</span>
-          <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
+          <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask or edit</span>
           <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
           <span><b>Scroll</b> Zoom toward cursor</span>
           <span><b>Space + Drag</b> Pan canvas</span>
@@ -3019,17 +3076,31 @@ export default function App() {
                     <button className="subtle small-btn" onClick={compareCutout} disabled={busy}>Compare</button>
                   )}
                   {showResult && (
-                    <div className="zoom-pill">
-                      <button className={compareLayout === "slider" ? "active-mini" : ""} onClick={() => setCompareLayout("slider")}>Slider</button>
-                      <button className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
+                    <div className="zoom-pill" role="group" aria-label="Comparison mode">
+                      <button
+                        type="button"
+                        className={compareLayout === "slider" ? "active-mini" : ""}
+                        aria-pressed={compareLayout === "slider"}
+                        onClick={() => setCompareLayout("slider")}
+                      >
+                        Slider
+                      </button>
+                      <button
+                        type="button"
+                        className={compareLayout === "side" ? "active-mini" : ""}
+                        aria-pressed={compareLayout === "side"}
+                        onClick={() => setCompareLayout("side")}
+                      >
+                        Side-by-side
+                      </button>
                     </div>
                   )}
-                  <div className="zoom-pill">
-                    <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
+                  <div className="zoom-pill" role="group" aria-label="Zoom controls">
+                    <button type="button" aria-label="Zoom out" onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName}>−</button>
                     <span>{Math.round(zoom * 100)}%</span>
-                    <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
-                    <button onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
-                    <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
+                    <button type="button" aria-label="Zoom in" onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName}>+</button>
+                    <button type="button" onClick={zoomToActualPixels} disabled={!fileName || showResult}>1:1</button>
+                    <button type="button" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName}>Fit</button>
                   </div>
                   <span>{dimensions}</span>
                 </div>
@@ -3091,6 +3162,7 @@ export default function App() {
                       <div className="text-drag-bar">⠿ Drag to move</div>
                       <textarea
                         className="oncanvas-textarea"
+                        aria-label="On-canvas text"
                         rows={1}
                         value={textInput}
                         onChange={e => setTextInput(e.target.value)}
@@ -3127,7 +3199,24 @@ export default function App() {
                         style={{ clipPath: `inset(0 0 0 ${split}%)` }}
                       />
                       <div className="compare-divider" style={{ left: `${split}%` }}>
-                        <div className="compare-handle">⇄</div>
+                        <div
+                          className="compare-handle"
+                          role="slider"
+                          tabIndex={0}
+                          aria-label="Before and after comparison split"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={Math.round(split)}
+                          aria-valuetext={`${Math.round(split)}% before`}
+                          onKeyDown={e => {
+                            const next = getNextSliderValue(split, e.key, { shiftKey: e.shiftKey });
+                            if (next === null) return;
+                            e.preventDefault();
+                            setSplit(next);
+                          }}
+                        >
+                          ⇄
+                        </div>
                       </div>
                       <span className="compare-tag left">BEFORE</span>
                       <span className="compare-tag right">AFTER</span>
@@ -3360,13 +3449,13 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Resize</div>
                   <div className="row-inputs">
-                    <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
+                    <input type="number" aria-label="Resize width in pixels" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
                       const w = Number(e.target.value) || 1;
                       setResizeW(w);
                       if (resizeLock && imageCanvas.current) setResizeH(Math.max(1, Math.round((w * imageCanvas.current.height) / imageCanvas.current.width)));
                     }} />
                     <span>×</span>
-                    <input type="number" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
+                    <input type="number" aria-label="Resize height in pixels" min={1} max={8192} value={resizeH} disabled={!fileName} onChange={e => {
                       const h = Number(e.target.value) || 1;
                       setResizeH(h);
                       if (resizeLock && imageCanvas.current) setResizeW(Math.max(1, Math.round((h * imageCanvas.current.width) / imageCanvas.current.height)));
@@ -3374,7 +3463,7 @@ export default function App() {
                   </div>
                   <div className="row-inputs">
                     <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>
-                    <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
+                    <select aria-label="Resize mode" value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
                       <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
                     </select>
                     <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>Apply</button>
@@ -3391,7 +3480,7 @@ export default function App() {
                     <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
                   </div>
                   <div className="row-inputs">
-                    <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
+                    <input type="number" aria-label="Straighten angle in degrees" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
                     <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
                   </div>
                 </div>
@@ -3455,21 +3544,21 @@ export default function App() {
                     )}
                   </div>
                   <div className="row-inputs">
-                    <select value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
+                    <select aria-label="Text font family" value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
                       {availableFonts.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
                     </select>
                     <button className="subtle small-btn" onClick={loadSystemFonts} title="Load all fonts installed on your computer">System fonts</button>
                   </div>
                   <div className="row-inputs">
                     <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
-                    <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
-                    <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
+                    <input type="color" aria-label="Text fill color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
+                    <input type="color" aria-label="Text outline color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
                   </div>
                   <div className="insp-title" style={{ marginTop: 6 }}>Frame</div>
                   <div className="row-inputs">
                     <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
                     <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
-                    <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
+                    <input type="color" aria-label="Frame color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
                     <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
                   </div>
                 </div>
@@ -3506,34 +3595,45 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Anchor & Context Fill</div>
                   <div className="row-inputs">
-                    <div className="anchor-grid">
-                      {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
-                        <button
-                          key={`${ax}-${ay}`}
-                          className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
-                          onClick={() => {
-                            const nx = ax as 0 | 1 | 2;
-                            const ny = ay as 0 | 1 | 2;
-                            setAnchorX(nx);
-                            setAnchorY(ny);
-                            const addW = expandLeft + expandRight;
-                            const addH = expandTop + expandBottom;
-                            const l = nx === 0 ? 0 : nx === 2 ? addW : Math.floor(addW / 2);
-                            const r = addW - l;
-                            const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
-                            const b = addH - t;
-                            setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
-                            previewOutpaint(l, r, t, b, nx, ny);
-                          }}
-                          title={`Anchor (${ax},${ay})`}
-                        />
-                      )))}
+                    <div className="anchor-grid" role="group" aria-label="Outpaint anchor position">
+                      {[0, 1, 2].map(ay => [0, 1, 2].map(ax => {
+                        const anchorLabel = [
+                          ["Top left", "Top center", "Top right"],
+                          ["Middle left", "Center", "Middle right"],
+                          ["Bottom left", "Bottom center", "Bottom right"]
+                        ][ay][ax];
+                        const isSelected = anchorX === ax && anchorY === ay;
+                        return (
+                          <button
+                            key={`${ax}-${ay}`}
+                            type="button"
+                            className={`anchor-cell ${isSelected ? "active" : ""}`}
+                            aria-label={`Anchor ${anchorLabel}`}
+                            aria-pressed={isSelected}
+                            onClick={() => {
+                              const nx = ax as 0 | 1 | 2;
+                              const ny = ay as 0 | 1 | 2;
+                              setAnchorX(nx);
+                              setAnchorY(ny);
+                              const addW = expandLeft + expandRight;
+                              const addH = expandTop + expandBottom;
+                              const l = nx === 0 ? 0 : nx === 2 ? addW : Math.floor(addW / 2);
+                              const r = addW - l;
+                              const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
+                              const b = addH - t;
+                              setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
+                              previewOutpaint(l, r, t, b, nx, ny);
+                            }}
+                            title={`Anchor ${anchorLabel}`}
+                          />
+                        );
+                      }))}
                     </div>
-                    <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
+                    <select aria-label="Outpaint context fill mode" value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
                       <option value="edge">Edge Extend</option>
                       <option value="solid">Solid Color</option>
                     </select>
-                    {expandBg === "solid" && <input type="color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
+                    {expandBg === "solid" && <input type="color" aria-label="Outpaint solid fill color" value={expandSolid} onChange={e => setExpandSolid(e.target.value)} />}
                   </div>
                   <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
                 </div>
@@ -3559,7 +3659,7 @@ export default function App() {
               <>
                 <div className="insp-section">
                   <div className="insp-title">Enhancement Mode</div>
-                  <select className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
+                  <select aria-label="Enhancement mode" className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
                     <option value="sharpen">Sharpen (CPU, No Grain)</option>
                     <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
                     <option value="span2x">2× AI Upscale (SPAN)</option>
@@ -3751,7 +3851,7 @@ export default function App() {
           </aside>
         </div>
 
-        <div className={`status-line ${status === "error" ? "error" : ""}`}>
+        <div className={`status-line ${status === "error" ? "error" : ""}`} role="status" aria-live="polite">
           <div className="status-text"><span className="status-dot" />{message}</div>
           {progress !== null && (
             <div className="progress-track"><div className="progress-fill" style={{ width: `${progress}%` }} /></div>

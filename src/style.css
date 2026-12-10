@@ -106,7 +106,7 @@ a:focus-visible,
 .toolbar { padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; border-bottom: 1px solid var(--border-decorative); }
 .tool-btn { background: var(--surface-tool); color: var(--text-secondary); border: 1px solid var(--border-control); padding: 7px 11px; font-size: 11px; }
 .tool-btn.active { background: var(--accent-primary-soft); color: var(--accent-primary); border-color: var(--accent-primary); }
-.small-btn { padding: 7px 10px; font-size: 11px; }
+.small-btn { min-width: var(--target-min-size); min-height: var(--target-min-size); padding: 7px 10px; font-size: 11px; }
 
 .zoom-pill { display: inline-flex; align-items: center; border: 1px solid var(--border-control); border-radius: 8px; background: var(--surface-pill); overflow: visible; }
 .zoom-pill button { display: inline-flex; align-items: center; justify-content: center; min-width: var(--target-min-size); min-height: var(--target-min-size); padding: 4px 8px; border-radius: 0; background: transparent; color: var(--text-control); font-size: 10px; line-height: 1; }
@@ -165,7 +165,7 @@ button:disabled { opacity: .4; cursor: not-allowed; }
 .compare-box { position: relative; display: inline-block; user-select: none; touch-action: none; cursor: ew-resize; }
 .compare-after { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .compare-divider { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--accent-primary); box-shadow: var(--shadow-divider); transform: translateX(-1px); pointer-events: none; }
-.compare-handle { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 28px; height: 28px; border-radius: 50%; background: var(--surface-panel); border: 2px solid var(--accent-primary); color: var(--accent-primary); display: grid; place-items: center; font-size: 12px; font-weight: 700; }
+.compare-handle { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 28px; height: 28px; border-radius: 50%; background: var(--surface-panel); border: 2px solid var(--accent-primary); color: var(--accent-primary); display: grid; place-items: center; font-size: 12px; font-weight: 700; pointer-events: auto; cursor: ew-resize; }
 .compare-tag { position: absolute; top: 10px; padding: 3px 7px; border-radius: 4px; background: var(--surface-overlay); border: 1px solid var(--border-decorative); color: var(--text-bright); font: 9px 'DM Mono'; letter-spacing: 1px; pointer-events: none; }
 .compare-tag.left { left: 10px; }
 .compare-tag.right { right: 10px; }
@@ -183,8 +183,8 @@ button:disabled { opacity: .4; cursor: not-allowed; }
 .progress-fill { height: 100%; background: var(--accent-primary); transition: width .15s; }
 footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); padding-top: 16px; color: var(--text-muted); font-size: 10px; text-align: center; }
 
-.modal-backdrop { position: fixed; inset: 0; background: var(--surface-backdrop); display: grid; place-items: center; z-index: 50; padding: 16px; }
-.modal-card { width: min(920px, 100%); max-height: calc(100vh - 32px); overflow-y: auto; background: var(--surface-panel); border: 1px solid var(--border-decorative); border-radius: 14px; padding: 18px; box-shadow: var(--shadow-modal); }
+.modal-backdrop { position: fixed; inset: 0; background: var(--surface-backdrop); display: grid; place-items: center; z-index: 50; padding: 16px; overflow-y: auto; }
+.modal-card { width: min(920px, 100%); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow-y: auto; background: var(--surface-panel); border: 1px solid var(--border-decorative); border-radius: 14px; padding: 18px; box-shadow: var(--shadow-modal); }
 .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
 .modal-head strong { font: 700 15px Manrope; }
 .modal-body { display: grid; grid-template-columns: minmax(260px, 5fr) minmax(0, 7fr); gap: 20px; align-items: start; }
@@ -285,7 +285,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-stage-head,.batch-stage-foot{padding:11px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;font:10px 'DM Mono';color:#718095}
 .batch-stage-head{border-bottom:1px solid #1c2432;letter-spacing:1.1px;text-transform:uppercase}
 .batch-stage-foot{border-top:1px solid #1c2432}
-.batch-text-btn{background:transparent;color:#8fa0b5;padding:3px 6px;font:11px 'DM Sans';font-weight:500;text-transform:none;letter-spacing:0}
+.batch-text-btn{display:inline-flex;align-items:center;justify-content:center;min-width:var(--target-min-size);min-height:var(--target-min-size);background:transparent;color:#8fa0b5;padding:4px 8px;font:11px 'DM Sans';font-weight:500;text-transform:none;letter-spacing:0}
 .batch-text-btn:hover:not(:disabled){color:#e9edf5}
 .batch-queue-list{flex:1;padding:16px 18px;display:flex;flex-direction:column;gap:10px;overflow-y:auto}
 .batch-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;border:1px dashed #2a3646;border-radius:12px;padding:40px 20px;color:#8390a2;font-size:12px;cursor:pointer;transition:.18s}
@@ -314,8 +314,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-progress-wrap{width:168px;display:flex;flex-direction:column;align-items:flex-end;gap:5px}
 .batch-progress-track{width:100%;height:5px;border-radius:99px;background:#1b2832;overflow:hidden}
 .batch-progress-fill{height:100%;background:#70dfb9;border-radius:99px;transition:width .15s}
-.batch-retry-btn{padding:4px 9px;font-size:11px}
-.batch-remove-btn{width:24px;height:24px;padding:0;border-radius:6px;background:transparent;color:#718095;display:grid;place-items:center;font-size:15px;line-height:1}
+.batch-retry-btn{display:inline-flex;align-items:center;justify-content:center;min-width:var(--target-min-size);min-height:var(--target-min-size);padding:4px 10px;font-size:11px}
+.batch-remove-btn{width:var(--target-min-size);height:var(--target-min-size);min-width:var(--target-min-size);min-height:var(--target-min-size);padding:0;border-radius:6px;background:transparent;color:#718095;display:grid;place-items:center;font-size:15px;line-height:1}
 .batch-remove-btn:hover:not(:disabled){color:#e9edf5;background:#1b2332}
 .batch-inspector{max-height:660px;display:flex;flex-direction:column;justify-content:space-between;gap:12px}
 .batch-recipe-scroll{display:flex;flex-direction:column;gap:11px;overflow-y:auto;padding-right:2px}
@@ -323,9 +323,9 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-card{gap:8px}
 .batch-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .batch-card-summary{margin:0;font:11px 'DM Mono';color:#8fa0b5;line-height:1.45}
-.batch-switch{width:34px;height:19px;padding:2px;border-radius:99px;background:#243040;display:inline-flex;align-items:center;justify-content:flex-start;transition:background .15s}
+.batch-switch{width:40px;min-width:40px;height:var(--target-min-size);min-height:var(--target-min-size);padding:3px;border-radius:99px;background:#243040;display:inline-flex;align-items:center;justify-content:flex-start;transition:background .15s}
 .batch-switch.on{background:#70dfb9;justify-content:flex-end}
-.batch-switch-knob{width:15px;height:15px;border-radius:50%;background:#dce6f1;display:block}
+.batch-switch-knob{width:18px;height:18px;border-radius:50%;background:#dce6f1;display:block}
 .batch-switch.on .batch-switch-knob{background:#082018}
 .batch-kv-list{display:flex;flex-direction:column;gap:6px;font-size:11px}
 .batch-kv{display:flex;align-items:center;justify-content:space-between;gap:8px}
@@ -336,7 +336,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-cancel-btn{border-color:#713c43;color:#ff9ba2}
 @media(max-width:960px){.batch-body{grid-template-columns:1fr}.batch-stage{min-height:360px;max-height:none}.batch-inspector{max-height:none}}
 .cutout-backdrop-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:5px}
-.cutout-backdrop-grid .tool-btn{padding:6px 4px;font-size:10px;text-align:center}
+.cutout-backdrop-grid .tool-btn{min-height:var(--target-min-size);padding:6px 4px;font-size:10px;text-align:center}
 .cutout-brush-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
 .cutout-brush-grid .tool-btn{padding:7px 8px;font-size:11px;text-align:center}
 .cutout-color-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px;font:10px 'DM Mono';color:var(--text-secondary)}

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
 import { type ResizeMode } from "../utils/imageOps";
 import { createExportCache, type ExportCache } from "../utils/exportCache";
+import { useDialogAccessibility } from "../utils/keyboardShortcuts";
 import {
   formatBytes,
   prepareExportBlob,
@@ -69,6 +70,9 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   const previewUrlRef = useRef<string | null>(null);
   const cachedExportRef = useRef<CachedExport | null>(null);
   const isMountedRef = useRef(true);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useDialogAccessibility(dialogRef, onClose);
 
   const aspect = useMemo(() => sourceCanvas.width / Math.max(1, sourceCanvas.height), [sourceCanvas]);
   const effectiveBg =
@@ -269,10 +273,18 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+      <div
+        ref={dialogRef}
+        className="modal-card"
+        onClick={e => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="export-modal-title"
+        tabIndex={-1}
+      >
         <div className="modal-head">
           <strong id="export-modal-title">Export Image</strong>
-          <button className="subtle small-btn" onClick={onClose} aria-label="Close export modal">✕</button>
+          <button type="button" className="subtle small-btn" onClick={onClose} aria-label="Close export dialog">✕</button>
         </div>
 
         <div className="modal-body">
@@ -377,10 +389,10 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
             <small>Canvas export strips EXIF/ICC metadata.{note ? ` ${note}` : ""}</small>
           </div>
           <div className="row-inputs">
-            <button className="subtle" onClick={handleCopyPng} disabled={exporting || copying}>
+            <button type="button" className="subtle" onClick={handleCopyPng} disabled={exporting || copying}>
               {copying ? "Copying…" : "Copy PNG"}
             </button>
-            <button className="primary" onClick={handleExport} disabled={exporting || copying}>
+            <button type="button" className="primary" onClick={handleExport} disabled={exporting || copying}>
               {exporting ? "Exporting…" : "↓ Download file"}
             </button>
           </div>
