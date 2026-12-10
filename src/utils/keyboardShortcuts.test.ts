@@ -273,14 +273,32 @@ describe("resolveUndoRedoAction", () => {
     ).toBe("redo-mask");
   });
 
-  it("falls back to document edit undo/redo in Restore when mask stack is exhausted", () => {
+  it("does not fall through to document edit undo/redo in Restore when mask stack is exhausted", () => {
     expect(
       resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", commandIdx: 0, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
-    ).toBe("undo-edit");
+    ).toBe("none");
 
     expect(
       resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", commandIdx: 2, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
+    ).toBe("none");
+  });
+
+  it("routes Ctrl+Alt+Z and Ctrl+Alt+Y to document edits in Restore even when mask steps exist", () => {
+    expect(
+      resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", altKey: true, commandIdx: 2, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+    ).toBe("undo-edit");
+
+    expect(
+      resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", altKey: true, commandIdx: 0, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
     ).toBe("redo-edit");
+
+    expect(
+      resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", altKey: true, commandIdx: 2, commandCount: 2, docStateIdx: 0, docStateCount: 1 }))
+    ).toBe("none");
+
+    expect(
+      resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", altKey: true, commandIdx: 0, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+    ).toBe("none");
   });
 
   it("routes undo and redo directly to document edits in Edit, Outpaint, Enhance, and Cutout", () => {
@@ -292,6 +310,14 @@ describe("resolveUndoRedoAction", () => {
       expect(
         resolveUndoRedoAction("redo", createRoutingContext({ workspace, commandIdx: 0, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
       ).toBe("redo-edit");
+
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace, altKey: true, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("none");
+
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace, altKey: true, docStateIdx: 0, docStateCount: 2 }))
+      ).toBe("none");
     }
   });
 
@@ -301,10 +327,14 @@ describe("resolveUndoRedoAction", () => {
     expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeStacks, workspace: "batch" }))).toBe("none");
     expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeStacks, busy: true }))).toBe("none");
     expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeStacks, busy: true }))).toBe("none");
+    expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeStacks, altKey: true, busy: true }))).toBe("none");
+    expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeStacks, altKey: true, busy: true }))).toBe("none");
     expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeStacks, showExport: true }))).toBe("none");
     expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeStacks, showExport: true }))).toBe("none");
+    expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeStacks, altKey: true, showExport: true }))).toBe("none");
     expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeStacks, showResult: true }))).toBe("none");
     expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeStacks, showResult: true }))).toBe("none");
+    expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeStacks, altKey: true, showResult: true }))).toBe("none");
   });
 
   it("returns none when neither mask nor document history has a step available", () => {
@@ -393,14 +423,22 @@ describe("resolveUndoRedoAction", () => {
 });
 
 describe("formatEditHistoryTooltip", () => {
-  it("formats undo and redo tooltips with edit labels and keyboard shortcuts", () => {
+  it("formats undo and redo tooltips with edit labels and workspace-aware keyboard shortcuts", () => {
     expect(formatEditHistoryTooltip("undo", "Crop (800×600)")).toBe("Undo edit: Crop (800×600) (Ctrl+Z)");
     expect(formatEditHistoryTooltip("redo", "Rotate 90°")).toBe("Redo edit: Rotate 90° (Ctrl+Y)");
+    expect(formatEditHistoryTooltip("undo", "Rotate 90°", "restore")).toBe("Undo edit: Rotate 90° (Ctrl+Alt+Z)");
+    expect(formatEditHistoryTooltip("redo", "Rotate 90°", "restore")).toBe("Redo edit: Rotate 90° (Ctrl+Alt+Y)");
+    for (const workspace of ["edit", "expand", "enhance", "cutout"] as const) {
+      expect(formatEditHistoryTooltip("undo", "Crop (800×600)", workspace)).toBe("Undo edit: Crop (800×600) (Ctrl+Z)");
+      expect(formatEditHistoryTooltip("redo", "Rotate 90°", workspace)).toBe("Redo edit: Rotate 90° (Ctrl+Y)");
+    }
   });
 
   it("falls back to generic tooltips when no edit label is available", () => {
     expect(formatEditHistoryTooltip("undo", null)).toBe("Undo edit (Ctrl+Z)");
     expect(formatEditHistoryTooltip("redo", undefined)).toBe("Redo edit (Ctrl+Y)");
     expect(formatEditHistoryTooltip("undo", "   ")).toBe("Undo edit (Ctrl+Z)");
+    expect(formatEditHistoryTooltip("undo", null, "restore")).toBe("Undo edit (Ctrl+Alt+Z)");
+    expect(formatEditHistoryTooltip("redo", undefined, "restore")).toBe("Redo edit (Ctrl+Alt+Y)");
   });
 });
