@@ -26,6 +26,11 @@ import {
   type BatchRecipe
 } from "./utils/batchRunner";
 import {
+  computeBrushCursorDiameter,
+  isBrushCursorClamped,
+  shouldShowBrushCursor
+} from "./utils/brushCursor";
+import {
   extractImageFromClipboardEvent,
   getClipboardErrorMessage,
   readImageFromClipboard,
@@ -254,6 +259,14 @@ export default function App() {
   const maskCanvas = useRef<HTMLCanvasElement>(null);
   const overlayCanvas = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const brushCursorRef = useRef<HTMLDivElement>(null);
+  const brushCursorHoverRef = useRef<{ active: boolean; clientX: number; clientY: number; pointerType: string }>({
+    active: false,
+    clientX: 0,
+    clientY: 0,
+    pointerType: "mouse"
+  });
+  const syncBrushCursorRef = useRef<() => void>(() => {});
   const fileRef = useRef<HTMLInputElement>(null);
   const batchFileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
@@ -1393,6 +1406,94 @@ export default function App() {
   const canPaint = workspace === "restore" || canPaintCutout;
   const canCrop = workspace === "edit" && cropMode && !showResult;
 
+  const brushCursorEnabled = shouldShowBrushCursor({
+    workspace,
+    tool,
+    hasImage: Boolean(fileName),
+    busy,
+    showResult,
+    spaceDown,
+    isPanning: false
+  });
+
+  const hideBrushCursor = useCallback(() => {
+    const ring = brushCursorRef.current;
+    if (ring) ring.style.display = "none";
+  }, []);
+
+  const syncBrushCursor = useCallback(() => {
+    const ring = brushCursorRef.current;
+    const stage = stageRef.current;
+    const canvas = overlayCanvas.current;
+    const hover = brushCursorHoverRef.current;
+    if (!ring || !stage || !canvas || !hover.active) {
+      if (ring) ring.style.display = "none";
+      return;
+    }
+
+    const visible = shouldShowBrushCursor({
+      workspace,
+      tool,
+      hasImage: Boolean(fileName),
+      busy,
+      showResult,
+      spaceDown,
+      isPanning: panningRef.current,
+      pointerType: hover.pointerType
+    });
+    if (!visible) {
+      ring.style.display = "none";
+      return;
+    }
+
+    const canvasRect = canvas.getBoundingClientRect();
+    const diameter = computeBrushCursorDiameter(brush, canvas.width, canvasRect.width);
+    if (diameter <= 0) {
+      ring.style.display = "none";
+      return;
+    }
+
+    const stageRect = stage.getBoundingClientRect();
+    const x = hover.clientX - stageRect.left;
+    const y = hover.clientY - stageRect.top;
+    ring.classList.toggle("is-clamped", isBrushCursorClamped(brush, canvas.width, canvasRect.width));
+    ring.style.width = `${diameter}px`;
+    ring.style.height = `${diameter}px`;
+    ring.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
+    ring.style.display = "block";
+  }, [brush, busy, fileName, showResult, spaceDown, tool, workspace]);
+
+  syncBrushCursorRef.current = syncBrushCursor;
+
+  useEffect(() => {
+    syncBrushCursor();
+  }, [syncBrushCursor, zoom, pan, dimensions]);
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      syncBrushCursorRef.current();
+    });
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, []);
+
+  function handleOverlayPointerEnter(e: React.PointerEvent<HTMLCanvasElement>) {
+    brushCursorHoverRef.current = {
+      active: e.pointerType !== "touch",
+      clientX: e.clientX,
+      clientY: e.clientY,
+      pointerType: e.pointerType
+    };
+    syncBrushCursor();
+  }
+
+  function handleOverlayPointerLeave() {
+    brushCursorHoverRef.current.active = false;
+    hideBrushCursor();
+  }
+
   function drawCutoutTouchupStroke(pts: Point[]) {
     const tCanvas = cutoutTouchupCanvasRef.current;
     if (!tCanvas || pts.length === 0) return;
@@ -1642,11 +1743,24 @@ export default function App() {
   }
 
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
+    if (e.pointerType === "touch") {
+      brushCursorHoverRef.current.active = false;
+      brushCursorHoverRef.current.pointerType = "touch";
+      hideBrushCursor();
+    } else {
+      brushCursorHoverRef.current = {
+        active: true,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        pointerType: e.pointerType
+      };
+    }
     if (!maskCanvas.current || busy) return;
     if (spaceDown || e.button === 1 || (!canPaint && !canCrop)) {
       panningRef.current = true;
       panStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
       e.currentTarget.setPointerCapture(e.pointerId);
+      syncBrushCursor();
       return;
     }
 
@@ -1690,6 +1804,13 @@ export default function App() {
   }
 
   function movePointer(e: React.PointerEvent<HTMLCanvasElement>) {
+    brushCursorHoverRef.current = {
+      active: e.pointerType !== "touch",
+      clientX: e.clientX,
+      clientY: e.clientY,
+      pointerType: e.pointerType
+    };
+    syncBrushCursor();
     if (panningRef.current) {
       setPan({ x: e.clientX - panStartRef.current.x, y: e.clientY - panStartRef.current.y });
       return;
@@ -1770,6 +1891,7 @@ export default function App() {
   function endPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (panningRef.current) {
       panningRef.current = false;
+      syncBrushCursor();
       return;
     }
     if (!drawingRef.current || !maskCanvas.current) return;
@@ -3056,16 +3178,24 @@ export default function App() {
                   />
                   <canvas
                     ref={overlayCanvas}
-                    className={`overlay-canvas ${spaceDown || (!canPaint && !canCrop) ? "panning" : ""}`}
+                    className={`overlay-canvas ${
+                      spaceDown || (!canPaint && !canCrop)
+                        ? "panning"
+                        : brushCursorEnabled
+                          ? "brush-cursor-active"
+                          : ""
+                    }`}
                     style={{
                       display: fileName && !showResult ? "block" : "none",
                       opacity: workspace === "cutout" ? 0 : showMask || Boolean(cropRect) ? 1 : 0
                     }}
+                    onPointerEnter={handleOverlayPointerEnter}
                     onPointerDown={startPointer}
                     onPointerMove={movePointer}
                     onPointerUp={endPointer}
                     onPointerCancel={endPointer}
                     onLostPointerCapture={endPointer}
+                    onPointerLeave={handleOverlayPointerLeave}
                   />
                   {textActive && fileName && !showResult && (
                     <div
@@ -3140,6 +3270,12 @@ export default function App() {
                     </div>
                   )}
                 </div>
+                <div
+                  ref={brushCursorRef}
+                  className={`brush-cursor-ring ${tool === "eraser" ? "eraser" : "brush"}`}
+                  aria-hidden="true"
+                  style={{ display: "none" }}
+                />
                 {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image here</strong><span>Paste with Ctrl+V or click Open image above</span></div>}
               </div>
 
