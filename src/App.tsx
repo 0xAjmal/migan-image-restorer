@@ -32,7 +32,16 @@ import {
   writeCanvasToClipboard
 } from "./utils/clipboard";
 import { compositeMaskedRegion } from "./utils/compositing";
-import { applyAlphaMatteToRgba, refineAlphaMatte } from "./utils/cutout";
+import {
+  blurRgba,
+  compositeCutoutRgba,
+  matteToMaskCanvasRgba,
+  refineAlphaMatte,
+  type CutoutBackdropMode,
+  type CutoutCompositeOptions,
+  type CutoutGradientType,
+  type MaskHandoffSelection
+} from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
 import {
   applyCanvasAdjustments,
@@ -73,8 +82,8 @@ import {
 import { createZipBlob } from "./utils/zipPackager";
 type Engine = "webgpu" | "wasm";
 type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
-type CutoutBackdrop = "transparent" | "white" | "black" | "custom";
 type CutoutBrushMode = "keep" | "remove";
+type CutoutMaskTarget = "edit" | "restore" | "enhance";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
 type Tool = "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange";
 type ProcRes = "2048" | "1024" | "4096";
@@ -257,6 +266,7 @@ export default function App() {
   const fileRef = useRef<HTMLInputElement>(null);
   const batchFileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
+  const cutoutBgFileRef = useRef<HTMLInputElement>(null);
   const workerRef = useRef<Worker | null>(null);
   const maskWorkerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
@@ -287,6 +297,9 @@ export default function App() {
   const cutoutRawAlphaRef = useRef<Uint8ClampedArray | null>(null);
   const cutoutTouchupCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cutoutPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cutoutBgSourceRef = useRef<HTMLCanvasElement | null>(null);
+  const cutoutBgScaledRef = useRef<{ source: HTMLCanvasElement; w: number; h: number; rgba: Uint8ClampedArray } | null>(null);
+  const cutoutBlurCacheRef = useRef<{ source: Uint8ClampedArray; radius: number; rgba: Uint8ClampedArray } | null>(null);
   const cutoutLastPtRef = useRef<Point | null>(null);
   const cutoutRafRef = useRef<number | null>(null);
 
@@ -383,14 +396,51 @@ export default function App() {
   const [grainAmount, setGrainAmount] = useState(14);
 
   // Cutout workspace states
-  const [cutoutBackdrop, setCutoutBackdrop] = useState<CutoutBackdrop>("transparent");
-  const [cutoutCustomBg, setCutoutCustomBg] = useState("#1e293b");
+  const [cutoutBackdrop, setCutoutBackdrop] = useState<CutoutBackdropMode>("transparent");
+  const [cutoutSolidColor, setCutoutSolidColor] = useState("#ffffff");
+  const [cutoutGradientType, setCutoutGradientType] = useState<CutoutGradientType>("linear");
+  const [cutoutGradientStart, setCutoutGradientStart] = useState("#fdf3e7");
+  const [cutoutGradientEnd, setCutoutGradientEnd] = useState("#e0916d");
+  const [cutoutGradientAngle, setCutoutGradientAngle] = useState(135);
+  const [cutoutBlurRadius, setCutoutBlurRadius] = useState(14);
+  const [cutoutBgName, setCutoutBgName] = useState("");
+  const [cutoutBgVersion, setCutoutBgVersion] = useState(0);
+  const [cutoutShadowEnabled, setCutoutShadowEnabled] = useState(false);
+  const [cutoutShadowBlur, setCutoutShadowBlur] = useState(16);
+  const [cutoutShadowOpacity, setCutoutShadowOpacity] = useState(35);
+  const [cutoutShadowOffsetX, setCutoutShadowOffsetX] = useState(0);
+  const [cutoutShadowOffsetY, setCutoutShadowOffsetY] = useState(12);
+  const [cutoutMaskTarget, setCutoutMaskTarget] = useState<CutoutMaskTarget>("edit");
   const [cutoutFeather, setCutoutFeather] = useState(2);
   const [cutoutThreshold, setCutoutThreshold] = useState(50);
   const [cutoutBrushMode, setCutoutBrushMode] = useState<CutoutBrushMode>("keep");
   const [cutoutBrushSize, setCutoutBrushSize] = useState(24);
   const [cutoutActive, setCutoutActive] = useState(false);
   const [cutoutHasTouchup, setCutoutHasTouchup] = useState(false);
+
+  const cutoutOptionsRef = useRef<CutoutCompositeOptions>({
+    backdrop: { mode: "transparent" },
+    shadow: { enabled: false, opacity: 35, blur: 16, offsetX: 0, offsetY: 12, color: "#000000" }
+  });
+  cutoutOptionsRef.current = {
+    backdrop: {
+      mode: cutoutBackdrop,
+      solidColor: cutoutSolidColor,
+      gradientType: cutoutGradientType,
+      gradientStart: cutoutGradientStart,
+      gradientEnd: cutoutGradientEnd,
+      gradientAngle: cutoutGradientAngle,
+      blurRadius: cutoutBlurRadius
+    },
+    shadow: {
+      enabled: cutoutShadowEnabled,
+      opacity: cutoutShadowOpacity,
+      blur: cutoutShadowBlur,
+      offsetX: cutoutShadowOffsetX,
+      offsetY: cutoutShadowOffsetY,
+      color: "#000000"
+    }
+  };
 
   const [webGpuSupported, setWebGpuSupported] = useState(false);
   const [engine, setEngine] = useState<Engine>("wasm");
@@ -766,6 +816,7 @@ export default function App() {
       cutoutRawAlphaRef.current = null;
       cutoutTouchupCanvasRef.current = null;
       cutoutPreviewCanvasRef.current = null;
+      cutoutBlurCacheRef.current = null;
       setCutoutActive(false);
       setCutoutHasTouchup(false);
       paintOverlay(null);
@@ -936,6 +987,7 @@ export default function App() {
       cutoutRawAlphaRef.current = null;
       cutoutTouchupCanvasRef.current = null;
       cutoutPreviewCanvasRef.current = null;
+      cutoutBlurCacheRef.current = null;
       cutoutLastPtRef.current = null;
       setCutoutActive(false);
       setCutoutHasTouchup(false);
@@ -970,7 +1022,46 @@ export default function App() {
       : undefined;
 
     const refinedMatte = refineAlphaMatte(rawAlpha, w, h, thresholdVal, featherVal, touchupRgba);
-    const outRgba = applyAlphaMatteToRgba(srcRgba, refinedMatte);
+    const currentOptions = cutoutOptionsRef.current;
+    let backgroundRgba: Uint8ClampedArray | undefined;
+
+    if (currentOptions.backdrop.mode === "blur") {
+      const blurRadius = currentOptions.backdrop.blurRadius ?? 14;
+      const cached = cutoutBlurCacheRef.current;
+      if (cached && cached.source === srcRgba && cached.radius === blurRadius) {
+        backgroundRgba = cached.rgba;
+      } else {
+        backgroundRgba = blurRgba(srcRgba, w, h, blurRadius);
+        cutoutBlurCacheRef.current = { source: srcRgba, radius: blurRadius, rgba: backgroundRgba };
+      }
+    } else if (currentOptions.backdrop.mode === "image" && cutoutBgSourceRef.current) {
+      const bgSrc = cutoutBgSourceRef.current;
+      const cached = cutoutBgScaledRef.current;
+      if (cached && cached.source === bgSrc && cached.w === w && cached.h === h) {
+        backgroundRgba = cached.rgba;
+      } else {
+        const scaled = document.createElement("canvas");
+        scaled.width = w;
+        scaled.height = h;
+        const sctx = scaled.getContext("2d", { willReadFrequently: true })!;
+        // Cover-fit uploaded background image to working canvas dimensions
+        const scale = Math.max(w / Math.max(1, bgSrc.width), h / Math.max(1, bgSrc.height));
+        const drawW = bgSrc.width * scale;
+        const drawH = bgSrc.height * scale;
+        const dx = (w - drawW) / 2;
+        const dy = (h - drawH) / 2;
+        sctx.imageSmoothingEnabled = true;
+        sctx.imageSmoothingQuality = "high";
+        sctx.drawImage(bgSrc, dx, dy, drawW, drawH);
+        backgroundRgba = new Uint8ClampedArray(sctx.getImageData(0, 0, w, h).data);
+        cutoutBgScaledRef.current = { source: bgSrc, w, h, rgba: backgroundRgba };
+      }
+    }
+
+    const outRgba = compositeCutoutRgba(srcRgba, refinedMatte, w, h, {
+      backdrop: { ...currentOptions.backdrop, backgroundRgba },
+      shadow: currentOptions.shadow
+    });
     const imgData = new ImageData(new Uint8ClampedArray(outRgba), w, h);
 
     if (!cutoutPreviewCanvasRef.current || cutoutPreviewCanvasRef.current.width !== w || cutoutPreviewCanvasRef.current.height !== h) {
@@ -984,7 +1075,7 @@ export default function App() {
     resultCanvasRef.current = cutoutPreviewCanvasRef.current;
   }, []);
 
-  // Live update Cutout edge feather & alpha threshold sliders
+  // Live update Cutout compositor preview on backdrop, drop shadow, or edge refinement changes
   useEffect(() => {
     if (workspace !== "cutout" || !cutoutActive) return;
     const timer = setTimeout(() => {
@@ -998,9 +1089,29 @@ export default function App() {
           })
           .catch(() => {});
       }
-    }, 25);
+    }, 30);
     return () => clearTimeout(timer);
-  }, [cutoutFeather, cutoutThreshold, workspace, cutoutActive, showResult, renderCutoutPreview]);
+  }, [
+    cutoutFeather,
+    cutoutThreshold,
+    cutoutBackdrop,
+    cutoutSolidColor,
+    cutoutGradientType,
+    cutoutGradientStart,
+    cutoutGradientEnd,
+    cutoutGradientAngle,
+    cutoutBlurRadius,
+    cutoutBgVersion,
+    cutoutShadowEnabled,
+    cutoutShadowBlur,
+    cutoutShadowOpacity,
+    cutoutShadowOffsetX,
+    cutoutShadowOffsetY,
+    workspace,
+    cutoutActive,
+    showResult,
+    renderCutoutPreview
+  ]);
 
   useEffect(() => {
     busyRef.current = busy;
@@ -1345,7 +1456,12 @@ export default function App() {
 
   async function copyActiveImage(sourceLabel?: string) {
     if (busy || !fileName) return;
-    const targetCanvas = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+    const targetCanvas =
+      workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current
+        ? cutoutPreviewCanvasRef.current
+        : showResult && resultCanvasRef.current
+        ? resultCanvasRef.current
+        : imageCanvas.current;
     if (!targetCanvas) return;
     try {
       await writeCanvasToClipboard(targetCanvas);
@@ -2762,6 +2878,124 @@ export default function App() {
     renderCutoutPreview(cutoutFeather, cutoutThreshold);
   }
 
+  function handleUploadCutoutBg(file?: File) {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setStatus("error");
+      setMessage("Please choose a supported background image file.");
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      if (img.naturalWidth * img.naturalHeight > MAX_SOURCE_PIXELS) {
+        setStatus("error");
+        setMessage(
+          `Background image (${img.naturalWidth.toLocaleString()} × ${img.naturalHeight.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP memory limit.`
+        );
+        return;
+      }
+      // Downscale immediately if larger than working canvas to preserve memory bounds
+      const workingW = imageCanvas.current?.width || img.naturalWidth;
+      const workingH = imageCanvas.current?.height || img.naturalHeight;
+      const scale = Math.min(1, Math.max(workingW / Math.max(1, img.naturalWidth), workingH / Math.max(1, img.naturalHeight)));
+      const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
+      const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
+      const bgCanvas = document.createElement("canvas");
+      bgCanvas.width = targetW;
+      bgCanvas.height = targetH;
+      const ctx = bgCanvas.getContext("2d", { willReadFrequently: true })!;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+
+      cutoutBgSourceRef.current = bgCanvas;
+      cutoutBgScaledRef.current = null;
+      setCutoutBgName(file.name);
+      setCutoutBackdrop("image");
+      setCutoutBgVersion(v => v + 1);
+      setStatus("ready");
+      setMessage(`Loaded background image: ${file.name}.`);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      setStatus("error");
+      setMessage("Could not decode background image file.");
+    };
+    img.src = url;
+  }
+
+  function clearCutoutBgImage() {
+    cutoutBgSourceRef.current = null;
+    cutoutBgScaledRef.current = null;
+    setCutoutBgName("");
+    setCutoutBgVersion(v => v + 1);
+  }
+
+  function handoffCutoutMask(selection: MaskHandoffSelection) {
+    const rawAlpha = cutoutRawAlphaRef.current;
+    const srcCanvas = cutoutSourceCanvasRef.current;
+    const mask = maskCanvas.current;
+    if (!rawAlpha || !srcCanvas || !mask || busy) return;
+
+    const w = srcCanvas.width;
+    const h = srcCanvas.height;
+    const touchupCanvas = cutoutTouchupCanvasRef.current;
+    const touchupRgba = touchupCanvas
+      ? touchupCanvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data
+      : undefined;
+
+    const refinedMatte = refineAlphaMatte(rawAlpha, w, h, cutoutThreshold, cutoutFeather, touchupRgba);
+    const maskRgba = matteToMaskCanvasRgba(refinedMatte, selection);
+
+    clearActiveSeed();
+    mask.width = w;
+    mask.height = h;
+    mask.getContext("2d", { willReadFrequently: true })!.putImageData(
+      new ImageData(new Uint8ClampedArray(maskRgba), w, h),
+      0,
+      0
+    );
+
+    const cp = document.createElement("canvas");
+    cp.width = w;
+    cp.height = h;
+    cp.getContext("2d")!.drawImage(mask, 0, 0);
+    checkpointMaskRef.current = cp;
+    commandsRef.current = [];
+    commandIdxRef.current = 0;
+    if (docRef.current) docRef.current.mask.commands = [];
+
+    recomputeBoundsFromMask();
+    invalidateMaskProxy();
+    showMaskRef.current = true;
+    setShowMask(true);
+    paintOverlay(null);
+    syncHistoryFlags();
+
+    // Restore base image before switching away from Cutout
+    clearCutoutState(true);
+    showResultRef.current = false;
+    setShowResult(false);
+
+    const target = cutoutMaskTarget;
+    if (maskBoundsRef.current) {
+      if (target === "edit") setAdjMaskOnly(true);
+      if (target === "enhance") setEnhanceMaskOnly(true);
+    }
+
+    workspaceRef.current = target;
+    setWorkspace(target);
+    if (docRef.current) scheduleAutosave(250);
+
+    const targetLabel = target === "edit" ? "Edit" : target === "enhance" ? "Enhance" : "Restore";
+    setStatus("ready");
+    setMessage(
+      `Transferred ${selection} matte to mask in ${targetLabel} workspace. Original image restored.`
+    );
+  }
+
   function useResultAsInput() {
     const res = workspace === "cutout" && cutoutPreviewCanvasRef.current ? cutoutPreviewCanvasRef.current : resultCanvasRef.current;
     if (!res) return;
@@ -2797,16 +3031,12 @@ export default function App() {
       ? resultCanvasRef.current
       : imageCanvas.current;
 
-  const cutoutBackdropColor =
-    workspace === "cutout" && (cutoutActive || showResult)
-      ? cutoutBackdrop === "white"
-        ? "#ffffff"
-        : cutoutBackdrop === "black"
-        ? "#000000"
-        : cutoutBackdrop === "custom"
-        ? cutoutCustomBg
-        : undefined
-      : undefined;
+  const cutoutIsTransparent =
+    cutoutBackdrop === "transparent" ||
+    (cutoutBackdrop === "image" && !cutoutBgSourceRef.current);
+
+  const exportSourceHasTransparency =
+    workspace === "cutout" && cutoutActive ? cutoutIsTransparent : true;
 
   const anyBusy = busy || batchRunning;
   const batchCompletedCount = batchItems.filter(i => i.status === "done" && i.outputBlob).length;
@@ -3050,8 +3280,7 @@ export default function App() {
                     ref={imageCanvas}
                     className="base-canvas"
                     style={{
-                      display: fileName && !showResult ? "block" : "none",
-                      backgroundColor: cutoutBackdropColor
+                      display: fileName && !showResult ? "block" : "none"
                     }}
                   />
                   <canvas
@@ -3106,7 +3335,6 @@ export default function App() {
                   {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
                     <div
                       className="compare-box"
-                      style={{ backgroundColor: cutoutBackdropColor }}
                       onPointerDown={e => { slidingRef.current = true; e.currentTarget.setPointerCapture(e.pointerId); updateSplit(e.clientX, e.currentTarget); }}
                       onPointerMove={e => { if (slidingRef.current) updateSplit(e.clientX, e.currentTarget); }}
                       onPointerUp={() => { slidingRef.current = false; }}
@@ -3136,7 +3364,7 @@ export default function App() {
                   {showResult && beforeUrl && afterUrl && compareLayout === "side" && (
                     <div className="side-by-side">
                       <div><img className="result-image" src={beforeUrl} alt="Before" draggable={false} /><span>BEFORE</span></div>
-                      <div style={{ backgroundColor: cutoutBackdropColor }}><img className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
+                      <div><img className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
                     </div>
                   )}
                 </div>
@@ -3619,35 +3847,255 @@ export default function App() {
             {workspace === "cutout" && (
               <>
                 <div className="insp-section">
-                  <div className="insp-title">Backdrop Preview</div>
+                  <div className="insp-title">Backdrop</div>
                   <div className="cutout-backdrop-grid">
-                    {(["transparent", "white", "black", "custom"] as CutoutBackdrop[]).map(mode => (
+                    {(["transparent", "solid", "gradient", "image", "blur"] as CutoutBackdropMode[]).map(mode => (
                       <button
                         key={mode}
+                        type="button"
                         className={`tool-btn ${cutoutBackdrop === mode ? "active" : ""}`}
                         onClick={() => setCutoutBackdrop(mode)}
                         disabled={!fileName || busy}
+                        title={mode === "blur" ? "Blur Original (Bokeh)" : undefined}
                       >
                         {mode === "transparent"
                           ? "Transparent"
-                          : mode === "white"
-                          ? "White"
-                          : mode === "black"
-                          ? "Black"
-                          : "Custom"}
+                          : mode === "solid"
+                          ? "Solid"
+                          : mode === "gradient"
+                          ? "Gradient"
+                          : mode === "image"
+                          ? "Image"
+                          : "Blur"}
                       </button>
                     ))}
                   </div>
-                  {cutoutBackdrop === "custom" && (
-                    <label className="cutout-color-row">
-                      <span>Backdrop color ({cutoutCustomBg})</span>
+
+                  {cutoutBackdrop === "solid" && (
+                    <div className="cutout-mode-panel">
+                      <div className="cutout-solid-presets">
+                        <button
+                          type="button"
+                          className={`tool-btn ${cutoutSolidColor.toLowerCase() === "#ffffff" ? "active" : ""}`}
+                          onClick={() => setCutoutSolidColor("#ffffff")}
+                          disabled={!fileName || busy}
+                        >
+                          White
+                        </button>
+                        <button
+                          type="button"
+                          className={`tool-btn ${cutoutSolidColor.toLowerCase() === "#000000" ? "active" : ""}`}
+                          onClick={() => setCutoutSolidColor("#000000")}
+                          disabled={!fileName || busy}
+                        >
+                          Black
+                        </button>
+                        <label className="cutout-swatch-field" title="Custom solid backdrop color">
+                          <span>Color</span>
+                          <span className="cutout-swatch-val">
+                            <code>{cutoutSolidColor.toUpperCase()}</code>
+                            <input
+                              type="color"
+                              aria-label="Custom solid backdrop color"
+                              value={cutoutSolidColor}
+                              onChange={e => setCutoutSolidColor(e.target.value)}
+                              disabled={!fileName || busy}
+                            />
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+                  )}
+
+                  {cutoutBackdrop === "gradient" && (
+                    <div className="cutout-mode-panel">
+                      <div className="cutout-swatch-grid">
+                        <label className="cutout-swatch-field">
+                          <span>Start</span>
+                          <span className="cutout-swatch-val">
+                            <code>{cutoutGradientStart.toUpperCase()}</code>
+                            <input
+                              type="color"
+                              aria-label="Gradient start color"
+                              value={cutoutGradientStart}
+                              onChange={e => setCutoutGradientStart(e.target.value)}
+                              disabled={!fileName || busy}
+                            />
+                          </span>
+                        </label>
+                        <label className="cutout-swatch-field">
+                          <span>End</span>
+                          <span className="cutout-swatch-val">
+                            <code>{cutoutGradientEnd.toUpperCase()}</code>
+                            <input
+                              type="color"
+                              aria-label="Gradient end color"
+                              value={cutoutGradientEnd}
+                              onChange={e => setCutoutGradientEnd(e.target.value)}
+                              disabled={!fileName || busy}
+                            />
+                          </span>
+                        </label>
+                      </div>
+                      <div className="cutout-brush-grid">
+                        <button
+                          type="button"
+                          className={`tool-btn ${cutoutGradientType === "linear" ? "active" : ""}`}
+                          onClick={() => setCutoutGradientType("linear")}
+                          disabled={!fileName || busy}
+                        >
+                          Linear
+                        </button>
+                        <button
+                          type="button"
+                          className={`tool-btn ${cutoutGradientType === "radial" ? "active" : ""}`}
+                          onClick={() => setCutoutGradientType("radial")}
+                          disabled={!fileName || busy}
+                        >
+                          Radial
+                        </button>
+                      </div>
+                      {cutoutGradientType === "linear" && (
+                        <label className="slider-field">
+                          <span>Angle <b>{cutoutGradientAngle}°</b></span>
+                          <input
+                            type="range"
+                            aria-label="Gradient angle"
+                            min={0}
+                            max={360}
+                            value={cutoutGradientAngle}
+                            onChange={e => setCutoutGradientAngle(Number(e.target.value))}
+                            disabled={!fileName || busy}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  )}
+
+                  {cutoutBackdrop === "image" && (
+                    <div className="cutout-mode-panel">
                       <input
-                        type="color"
-                        aria-label="Custom backdrop color"
-                        value={cutoutCustomBg}
-                        onChange={e => setCutoutCustomBg(e.target.value)}
+                        ref={cutoutBgFileRef}
+                        type="file"
+                        accept="image/*"
+                        hidden
+                        onChange={e => {
+                          handleUploadCutoutBg(e.target.files?.[0]);
+                          e.target.value = "";
+                        }}
                       />
-                    </label>
+                      <div className="cutout-bg-upload-row">
+                        <button
+                          type="button"
+                          className="subtle small-btn"
+                          onClick={() => cutoutBgFileRef.current?.click()}
+                          disabled={!fileName || busy}
+                        >
+                          {cutoutBgName ? "Replace image" : "Upload background"}
+                        </button>
+                        {cutoutBgName && (
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={clearCutoutBgImage}
+                            disabled={busy}
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                      <small className="hint-text">
+                        {cutoutBgName ? `Active: ${cutoutBgName}` : "Upload an image to composite behind the subject."}
+                      </small>
+                    </div>
+                  )}
+
+                  {cutoutBackdrop === "blur" && (
+                    <div className="cutout-mode-panel">
+                      <label className="slider-field">
+                        <span>Bokeh blur <b>{cutoutBlurRadius}px</b></span>
+                        <input
+                          type="range"
+                          aria-label="Blur original radius"
+                          min={2}
+                          max={40}
+                          value={cutoutBlurRadius}
+                          onChange={e => setCutoutBlurRadius(Number(e.target.value))}
+                          disabled={!fileName || busy}
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                <div className="insp-section">
+                  <div className="cutout-card-head">
+                    <div className="insp-title">Drop Shadow</div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={cutoutShadowEnabled}
+                      aria-label="Toggle Drop Shadow"
+                      className={`batch-switch ${cutoutShadowEnabled ? "on" : ""}`}
+                      onClick={() => setCutoutShadowEnabled(v => !v)}
+                      disabled={!fileName || busy}
+                    >
+                      <span className="batch-switch-knob" />
+                    </button>
+                  </div>
+                  {cutoutShadowEnabled && (
+                    <div className="cutout-mode-panel">
+                      <label className="slider-field">
+                        <span>Blur <b>{cutoutShadowBlur}px</b></span>
+                        <input
+                          type="range"
+                          aria-label="Drop shadow blur"
+                          min={0}
+                          max={48}
+                          value={cutoutShadowBlur}
+                          onChange={e => setCutoutShadowBlur(Number(e.target.value))}
+                          disabled={!fileName || busy}
+                        />
+                      </label>
+                      <label className="slider-field">
+                        <span>Opacity <b>{cutoutShadowOpacity}%</b></span>
+                        <input
+                          type="range"
+                          aria-label="Drop shadow opacity"
+                          min={0}
+                          max={100}
+                          value={cutoutShadowOpacity}
+                          onChange={e => setCutoutShadowOpacity(Number(e.target.value))}
+                          disabled={!fileName || busy}
+                        />
+                      </label>
+                      <div className="cutout-offset-grid">
+                        <label className="slider-field">
+                          <span>Offset X <b>{cutoutShadowOffsetX}px</b></span>
+                          <input
+                            type="range"
+                            aria-label="Drop shadow X offset"
+                            min={-48}
+                            max={48}
+                            value={cutoutShadowOffsetX}
+                            onChange={e => setCutoutShadowOffsetX(Number(e.target.value))}
+                            disabled={!fileName || busy}
+                          />
+                        </label>
+                        <label className="slider-field">
+                          <span>Offset Y <b>{cutoutShadowOffsetY}px</b></span>
+                          <input
+                            type="range"
+                            aria-label="Drop shadow Y offset"
+                            min={-48}
+                            max={48}
+                            value={cutoutShadowOffsetY}
+                            onChange={e => setCutoutShadowOffsetY(Number(e.target.value))}
+                            disabled={!fileName || busy}
+                          />
+                        </label>
+                      </div>
+                    </div>
                   )}
                 </div>
 
@@ -3683,6 +4131,7 @@ export default function App() {
                   <div className="insp-title">Touch-up Brush</div>
                   <div className="cutout-brush-grid">
                     <button
+                      type="button"
                       className={`tool-btn ${cutoutBrushMode === "keep" ? "active" : ""}`}
                       onClick={() => setCutoutBrushMode("keep")}
                       disabled={!fileName || busy}
@@ -3690,6 +4139,7 @@ export default function App() {
                       Keep
                     </button>
                     <button
+                      type="button"
                       className={`tool-btn ${cutoutBrushMode === "remove" ? "active" : ""}`}
                       onClick={() => setCutoutBrushMode("remove")}
                       disabled={!fileName || busy}
@@ -3710,9 +4160,47 @@ export default function App() {
                     />
                   </label>
                   {cutoutHasTouchup && (
-                    <button className="link-btn" onClick={clearCutoutTouchups} disabled={busy}>
+                    <button type="button" className="link-btn" onClick={clearCutoutTouchups} disabled={busy}>
                       Reset touch-up strokes
                     </button>
+                  )}
+                </div>
+
+                <div className="insp-section">
+                  <div className="cutout-card-head">
+                    <div className="insp-title">Use as Mask</div>
+                    <select
+                      className="cutout-target-select"
+                      aria-label="Mask handoff destination workspace"
+                      value={cutoutMaskTarget}
+                      onChange={e => setCutoutMaskTarget(e.target.value as CutoutMaskTarget)}
+                      disabled={busy}
+                    >
+                      <option value="edit">Send to Edit</option>
+                      <option value="restore">Send to Restore</option>
+                      <option value="enhance">Send to Enhance</option>
+                    </select>
+                  </div>
+                  <div className="cutout-action-row">
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={() => handoffCutoutMask("subject")}
+                      disabled={!cutoutActive || busy}
+                    >
+                      Subject mask
+                    </button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={() => handoffCutoutMask("background")}
+                      disabled={!cutoutActive || busy}
+                    >
+                      Background mask
+                    </button>
+                  </div>
+                  {!cutoutActive && (
+                    <small className="hint-text">Run Remove background first to send the matte as a mask.</small>
                   )}
                 </div>
 
@@ -3720,6 +4208,7 @@ export default function App() {
                   {(cutoutActive || showResult) && (
                     <div className="cutout-action-row">
                       <button
+                        type="button"
                         className="subtle small-btn"
                         onClick={() => {
                           if (showResult) {
@@ -3733,15 +4222,15 @@ export default function App() {
                       >
                         Back to editor
                       </button>
-                      <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>
+                      <button type="button" className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>
                         Commit result
                       </button>
                     </div>
                   )}
                   {busy ? (
-                    <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                    <button type="button" className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
-                    <button className="primary full-btn" onClick={runCutout} disabled={!fileName}>
+                    <button type="button" className="primary full-btn" onClick={runCutout} disabled={!fileName}>
                       ✦ Remove background
                     </button>
                   )}
@@ -3765,6 +4254,7 @@ export default function App() {
         <ExportModal
           sourceCanvas={exportSource}
           defaultName={fileName}
+          sourceHasTransparency={exportSourceHasTransparency}
           onClose={() => setShowExport(false)}
         />
       )}
