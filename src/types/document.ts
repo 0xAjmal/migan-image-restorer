@@ -108,4 +108,4 @@ export interface SessionSummary {
   thumbnailBlob?: Blob;
 }
 
-export type SessionSaveStatus = "idle" | "saving" | "saved" | "quota" | "unavailable";
+export type SessionSaveStatus = "idle" | "saving" | "saved" | "paused" | "quota" | "unavailable";

@@ -459,6 +459,13 @@ export default function App() {
     budgetBytes: DEFAULT_STORAGE_BUDGET_BYTES
   });
   const [showProjectsDrawer, setShowProjectsDrawer] = useState(false);
+  const projectsToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const closeProjectsDrawer = useCallback(() => {
+    setShowProjectsDrawer(false);
+    requestAnimationFrame(() => {
+      projectsToggleBtnRef.current?.focus();
+    });
+  }, []);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projectBusyId, setProjectBusyId] = useState<string | null>(null);
   const [importingArchive, setImportingArchive] = useState(false);
@@ -868,6 +875,7 @@ export default function App() {
       pendingAutosaveRef.current = false;
 
       if (res.ok) {
+        setActiveProjectId(doc.id);
         setSaveStatus("saved");
         await refreshProjectLibrary();
         if (res.trimmedHistoryCount > 0) {
@@ -1645,7 +1653,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const activeEl = document.activeElement;
       if (e.key === "Escape") {
-        if (showExport) return;
+        if (showExport || showProjectsDrawer) return;
         if (textActive) {
           e.preventDefault();
           setTextActive(false);
@@ -1806,6 +1814,7 @@ export default function App() {
     fileName,
     textActive,
     showExport,
+    showProjectsDrawer,
     showShortcuts,
     cropMode,
     cropRect,
@@ -2231,7 +2240,8 @@ export default function App() {
     if (busy || projectBusyId) return;
     setProjectBusyId(id);
     try {
-      if (id === docRef.current?.id) {
+      const deletingActive = id === docRef.current?.id;
+      if (deletingActive) {
         if (autosaveTimerRef.current) {
           clearTimeout(autosaveTimerRef.current);
           autosaveTimerRef.current = null;
@@ -2240,12 +2250,16 @@ export default function App() {
         pendingAutosaveRef.current = false;
         deletedActiveProjectRef.current = true;
         setActiveProjectId(null);
-        setSaveStatus("idle");
+        setSaveStatus("paused");
       }
       await deleteSessionById(id);
       await refreshProjectLibrary();
       setStatus("ready");
-      setMessage("Deleted saved project from local storage.");
+      setMessage(
+        deletingActive
+          ? "Deleted active project from local storage. Open document stays in memory; autosave is paused until your next edit."
+          : "Deleted saved project from local storage."
+      );
     } finally {
       setProjectBusyId(null);
     }
@@ -5101,6 +5115,8 @@ export default function App() {
       ? "Saving…"
       : saveStatus === "saved"
       ? "Saved locally"
+      : saveStatus === "paused"
+      ? "Autosave paused"
       : saveStatus === "quota"
       ? "Storage full"
       : saveStatus === "unavailable"
@@ -5249,6 +5265,7 @@ export default function App() {
               <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
               <button className="subtle" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
               <button
+                ref={projectsToggleBtnRef}
                 type="button"
                 className={`projects-toggle-btn${showProjectsDrawer ? " active" : ""}`}
                 aria-pressed={showProjectsDrawer}
@@ -5306,6 +5323,8 @@ export default function App() {
                       ? "saving"
                       : saveStatus === "saved"
                       ? "saved"
+                      : saveStatus === "paused"
+                      ? "paused"
                       : saveStatus === "quota" || saveStatus === "unavailable"
                       ? "warning"
                       : "idle"
@@ -7182,25 +7201,26 @@ export default function App() {
             )}
           </aside>
           )}
-          <ProjectsDrawer
-            open={showProjectsDrawer}
-            projects={projectSummaries}
-            activeProjectId={activeProjectId}
-            totalBytes={storageUsage.totalBytes}
-            budgetBytes={storageUsage.budgetBytes}
-            busyProjectId={projectBusyId}
-            importing={importingArchive}
-            disabled={busy}
-            onClose={() => setShowProjectsDrawer(false)}
-            onOpenProject={id => { void openSavedProject(id); }}
-            onExportProject={id => { void exportProjectArchiveById(id); }}
-            onDeleteProject={id => { void deleteSavedProject(id); }}
-            onImportClick={() => kromaFileRef.current?.click()}
-          />
         </div>
       </section>
 
       <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
+
+      <ProjectsDrawer
+        open={showProjectsDrawer}
+        projects={projectSummaries}
+        activeProjectId={activeProjectId}
+        totalBytes={storageUsage.totalBytes}
+        budgetBytes={storageUsage.budgetBytes}
+        busyProjectId={projectBusyId}
+        importing={importingArchive}
+        disabled={busy}
+        onClose={closeProjectsDrawer}
+        onOpenProject={id => { void openSavedProject(id); }}
+        onExportProject={id => { void exportProjectArchiveById(id); }}
+        onDeleteProject={id => { void deleteSavedProject(id); }}
+        onImportClick={() => kromaFileRef.current?.click()}
+      />
 
       {showExport && exportSource && (
         <ExportModal
