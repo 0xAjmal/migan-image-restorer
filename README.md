@@ -1,4 +1,4 @@
-# MI-GAN Studio
+# Kroma Studio
 
 A local-first browser image editor and AI restoration studio powered by MI-GAN, SPAN, and ONNX Runtime Web.
 
@@ -19,6 +19,8 @@ npm test
 npm run build
 npm run preview
 ```
+
+By default, `npm run dev` and `npm run preview` bind to `127.0.0.1` (loopback). To expose the server on your local network when needed, pass `-- --host 0.0.0.0` (for example, `npm run preview -- --host 0.0.0.0`).
 
 ## Privacy & Limitations
 - All image editing and AI inference run locally in your browser; no images are uploaded to any server.
