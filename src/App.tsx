@@ -17,6 +17,7 @@ import {
   type ExpandBgMode,
   type ResizeMode
 } from "./utils/imageOps";
+import { isEditableTarget, isInteractiveSpaceTarget } from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 
 type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout";
@@ -25,7 +26,7 @@ type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
 type CutoutBackdrop = "transparent" | "white" | "black" | "custom";
 type CutoutBrushMode = "keep" | "remove";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
-type Tool = "brush" | "eraser" | "box" | "lasso" | "crop";
+type Tool = "brush" | "eraser" | "box" | "lasso";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 
@@ -226,6 +227,8 @@ export default function App() {
   const [canUndoEdit, setCanUndoEdit] = useState(false);
   const [canRedoEdit, setCanRedoEdit] = useState(false);
   const [hasCrop, setHasCrop] = useState(false);
+  const [hasMask, setHasMask] = useState(false);
+  const [cropMode, setCropMode] = useState(false);
 
   const [fileName, setFileName] = useState("");
   const [dimensions, setDimensions] = useState("");
@@ -306,6 +309,10 @@ export default function App() {
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
   const [spaceDown, setSpaceDown] = useState(false);
   const [cropRect, setCropRect] = useState<Rect | null>(null);
+  const showMaskRef = useRef(showMask);
+  showMaskRef.current = showMask;
+  const cropRectRef = useRef<Rect | null>(null);
+  cropRectRef.current = cropRect;
 
   const drawingRef = useRef(false);
   const panningRef = useRef(false);
@@ -328,6 +335,16 @@ export default function App() {
     previewUrlsRef.current = { before: "", after: "" };
   }, []);
 
+  const setMaskBounds = useCallback((next: Rect | null) => {
+    maskBoundsRef.current = next;
+    const active = Boolean(next);
+    setHasMask(active);
+    if (!active) {
+      setAdjMaskOnly(false);
+      setEnhanceMaskOnly(false);
+    }
+  }, []);
+
   const paintOverlay = useCallback(
     (dirty?: Rect | null, preview?: (ctx: CanvasRenderingContext2D, w: number, h: number) => void) => {
       const mask = maskCanvas.current;
@@ -340,18 +357,22 @@ export default function App() {
       const { width, height } = mask;
       const region = dirty ? clampRect(dirty, width, height) : { x: 0, y: 0, w: width, h: height };
       if (region) {
-        const src = mctx.getImageData(region.x, region.y, region.w, region.h);
-        const out = ctx.createImageData(region.w, region.h);
-        for (let i = 0; i < src.data.length; i += 4) {
-          const strength = 255 - src.data[i];
-          if (strength > 2) {
-            out.data[i] = 255;
-            out.data[i + 1] = 65;
-            out.data[i + 2] = 75;
-            out.data[i + 3] = Math.round((strength / 255) * 125);
+        if (!showMaskRef.current) {
+          ctx.clearRect(region.x, region.y, region.w, region.h);
+        } else {
+          const src = mctx.getImageData(region.x, region.y, region.w, region.h);
+          const out = ctx.createImageData(region.w, region.h);
+          for (let i = 0; i < src.data.length; i += 4) {
+            const strength = 255 - src.data[i];
+            if (strength > 2) {
+              out.data[i] = 255;
+              out.data[i + 1] = 65;
+              out.data[i + 2] = 75;
+              out.data[i + 3] = Math.round((strength / 255) * 125);
+            }
           }
+          ctx.putImageData(out, region.x, region.y);
         }
-        ctx.putImageData(out, region.x, region.y);
       }
       if (preview) preview(ctx, width, height);
     },
@@ -375,9 +396,10 @@ export default function App() {
         }
       }
     }
-    maskBoundsRef.current =
-      maxX >= minX && maxY >= minY ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 } : null;
-  }, []);
+    setMaskBounds(
+      maxX >= minX && maxY >= minY ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 } : null
+    );
+  }, [setMaskBounds]);
 
   const replayMask = useCallback(
     (count: number) => {
@@ -458,7 +480,7 @@ export default function App() {
       } else {
         mctx.fillStyle = "white";
         mctx.fillRect(0, 0, source.width, source.height);
-        maskBoundsRef.current = null;
+        setMaskBounds(null);
       }
 
       checkpointMaskRef.current = null;
@@ -474,6 +496,7 @@ export default function App() {
       paintOverlay(null);
       setShowResult(false);
       setCropRect(null);
+      setCropMode(false);
       setZoom(1);
       setPan({ x: 0, y: 0 });
       setHasCrop(Boolean(crop));
@@ -485,7 +508,7 @@ export default function App() {
       }
       syncHistoryFlags();
     },
-    [paintOverlay, recomputeBoundsFromMask, syncHistoryFlags]
+    [paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
@@ -548,7 +571,7 @@ export default function App() {
       return;
     }
     const timer = setTimeout(() => {
-      const preview = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
+      const preview = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null);
       base.getContext("2d", { willReadFrequently: true })!.drawImage(preview, 0, 0);
     }, 35);
     return () => clearTimeout(timer);
@@ -632,6 +655,16 @@ export default function App() {
   }, [cutoutFeather, cutoutThreshold, workspace, cutoutActive, showResult, renderCutoutPreview]);
 
   useEffect(() => {
+    if (!fileName) return;
+    const activeCrop = cropRectRef.current;
+    if (activeCrop) {
+      paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, activeCrop));
+    } else {
+      paintOverlay(null);
+    }
+  }, [showMask, fileName, paintOverlay]);
+
+  useEffect(() => {
     return () => {
       if (cutoutRafRef.current !== null) cancelAnimationFrame(cutoutRafRef.current);
       workerRef.current?.terminate();
@@ -640,12 +673,18 @@ export default function App() {
   }, [revokePreviewUrls]);
 
   useEffect(() => {
+    const resetSpacePan = () => {
+      setSpaceDown(false);
+      panningRef.current = false;
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = document.activeElement?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.code === "Space" && !e.repeat) {
+      const activeEl = document.activeElement;
+      if (isEditableTarget(activeEl)) return;
+      if (e.code === "Space" && Boolean(fileName) && !showExport && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
-        setSpaceDown(true);
+        if (!e.repeat) {
+          setSpaceDown(true);
+        }
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
@@ -659,17 +698,18 @@ export default function App() {
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === "Space") {
-        setSpaceDown(false);
-        panningRef.current = false;
+        resetSpacePan();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", resetSpacePan);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", resetSpacePan);
     };
-  }, [undo, redo]);
+  }, [undo, redo, fileName, showExport]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -781,6 +821,7 @@ export default function App() {
 
   const canPaintCutout = workspace === "cutout" && cutoutActive && !showResult;
   const canPaint = workspace === "restore" || canPaintCutout;
+  const canCrop = workspace === "edit" && cropMode && !showResult;
 
   function drawCutoutTouchupStroke(pts: Point[]) {
     const tCanvas = cutoutTouchupCanvasRef.current;
@@ -799,7 +840,7 @@ export default function App() {
 
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (!maskCanvas.current || busy) return;
-    if (spaceDown || e.button === 1 || !canPaint) {
+    if (spaceDown || e.button === 1 || (!canPaint && !canCrop)) {
       panningRef.current = true;
       panStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -816,6 +857,11 @@ export default function App() {
       return;
     }
 
+    if (canCrop) {
+      shapeStartRef.current = p;
+      return;
+    }
+
     if (tool === "brush" || tool === "eraser") {
       lastPtRef.current = p;
       activeStrokeRef.current = [p];
@@ -823,9 +869,9 @@ export default function App() {
       drawDab(ctx, p.x, p.y, brush / 2, tool === "eraser", hardness, opacity);
       const r = Math.ceil(brush / 2) + 2;
       const dirty: Rect = { x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 };
-      if (tool === "brush") maskBoundsRef.current = mergeBounds(maskBoundsRef.current, dirty);
+      if (tool === "brush") setMaskBounds(mergeBounds(maskBoundsRef.current, dirty));
       paintOverlay(dirty);
-    } else if (tool === "box" || tool === "crop") {
+    } else if (tool === "box") {
       shapeStartRef.current = p;
     } else if (tool === "lasso") {
       lassoPtsRef.current = [p];
@@ -850,6 +896,15 @@ export default function App() {
       return;
     }
 
+    if (canCrop) {
+      if (shapeStartRef.current) {
+        const r = normalizeRect(shapeStartRef.current, p);
+        setCropRect(r);
+        paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
+      }
+      return;
+    }
+
     if (tool === "brush" || tool === "eraser") {
       const prev = lastPtRef.current || p;
       const dx = p.x - prev.x;
@@ -867,7 +922,7 @@ export default function App() {
       const maxX = Math.max(prev.x, p.x) + pad;
       const maxY = Math.max(prev.y, p.y) + pad;
       const dirty: Rect = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
-      if (tool === "brush") maskBoundsRef.current = mergeBounds(maskBoundsRef.current, dirty);
+      if (tool === "brush") setMaskBounds(mergeBounds(maskBoundsRef.current, dirty));
       paintOverlay(dirty);
     } else if (tool === "box" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
@@ -880,10 +935,6 @@ export default function App() {
         ctx.strokeRect(r.x, r.y, r.w, r.h);
         ctx.restore();
       });
-    } else if (tool === "crop" && shapeStartRef.current) {
-      const r = normalizeRect(shapeStartRef.current, p);
-      setCropRect(r);
-      paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
     } else if (tool === "lasso") {
       const pts = lassoPtsRef.current;
       const last = pts[pts.length - 1];
@@ -926,6 +977,22 @@ export default function App() {
 
     const mctx = maskCanvas.current.getContext("2d")!;
 
+    if (canCrop) {
+      if (shapeStartRef.current) {
+        const r = normalizeRect(shapeStartRef.current, p);
+        shapeStartRef.current = null;
+        if (r.w >= 16 && r.h >= 16) {
+          setCropRect(r);
+          paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
+          setMessage(`Crop region: ${r.w} × ${r.h} px. Click Apply crop or Cancel.`);
+        } else {
+          setCropRect(null);
+          paintOverlay(null);
+        }
+      }
+      return;
+    }
+
     if (tool === "brush" || tool === "eraser") {
       lastPtRef.current = null;
       const pts = activeStrokeRef.current;
@@ -940,7 +1007,7 @@ export default function App() {
       if (r.w > 1 && r.h > 1) {
         mctx.fillStyle = "black";
         mctx.fillRect(r.x, r.y, r.w, r.h);
-        maskBoundsRef.current = mergeBounds(maskBoundsRef.current, r);
+        setMaskBounds(mergeBounds(maskBoundsRef.current, r));
         pushCommand({ kind: "box", rect: r });
         paintOverlay(r);
       } else {
@@ -964,21 +1031,10 @@ export default function App() {
         mctx.closePath();
         mctx.fill();
         const bounds = { x: Math.floor(minX), y: Math.floor(minY), w: Math.ceil(maxX - minX) + 1, h: Math.ceil(maxY - minY) + 1 };
-        maskBoundsRef.current = mergeBounds(maskBoundsRef.current, bounds);
+        setMaskBounds(mergeBounds(maskBoundsRef.current, bounds));
         pushCommand({ kind: "lasso", points: pts });
         paintOverlay(bounds);
       } else {
-        paintOverlay(null);
-      }
-    } else if (tool === "crop" && shapeStartRef.current) {
-      const r = normalizeRect(shapeStartRef.current, p);
-      shapeStartRef.current = null;
-      if (r.w >= 16 && r.h >= 16) {
-        setCropRect(r);
-        paintOverlay(null, (ctx, cw, ch) => drawCropPreview(ctx, cw, ch, r));
-        setMessage(`Crop region: ${r.w} × ${r.h} px. Click Apply crop or Cancel.`);
-      } else {
-        setCropRect(null);
         paintOverlay(null);
       }
     }
@@ -992,7 +1048,7 @@ export default function App() {
     cropped.height = cropRect.h;
     cropped.getContext("2d")!.drawImage(base, cropRect.x, cropRect.y, cropRect.w, cropRect.h, 0, 0, cropRect.w, cropRect.h);
     pushDocumentState(cropped, { id: String(Date.now()), kind: "crop", label: `Crop (${cropRect.w}×${cropRect.h})`, crop: cropRect }, cropRect);
-    setTool("brush");
+    setCropMode(false);
     setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
   }
 
@@ -1001,14 +1057,23 @@ export default function App() {
     docStateIdxRef.current = 0;
     const orig = docStatesRef.current[0];
     loadWorkingCanvas(orig.canvas, orig.crop);
-    setTool("brush");
+    setCropMode(false);
     setMessage("Reset to original working document.");
   }
 
   function cancelCrop() {
     setCropRect(null);
-    setTool("brush");
+    setCropMode(false);
     paintOverlay(null);
+  }
+
+  function goToPaintMask() {
+    setCropMode(false);
+    setCropRect(null);
+    paintOverlay(null);
+    setTool("brush");
+    setShowResult(false);
+    setWorkspace("restore");
   }
 
   function clearMask() {
@@ -1017,7 +1082,7 @@ export default function App() {
     const ctx = mask.getContext("2d")!;
     ctx.fillStyle = "white";
     ctx.fillRect(0, 0, mask.width, mask.height);
-    maskBoundsRef.current = null;
+    setMaskBounds(null);
     pushCommand({ kind: "clear" });
     paintOverlay(null);
     setMessage("Mask cleared.");
@@ -1037,7 +1102,7 @@ export default function App() {
     const mask = maskCanvas.current;
     if (!mask) return;
     drawCommand(mask.getContext("2d")!, { kind: "selectAll" }, mask.width, mask.height);
-    maskBoundsRef.current = { x: 0, y: 0, w: mask.width, h: mask.height };
+    setMaskBounds({ x: 0, y: 0, w: mask.width, h: mask.height });
     pushCommand({ kind: "selectAll" });
     paintOverlay(null);
     setMessage("Entire image selected.");
@@ -1102,6 +1167,11 @@ export default function App() {
   function applyAdjustments() {
     const base = imageCanvas.current;
     if (!base) return;
+    if (adjMaskOnly && !maskBoundsRef.current) {
+      setStatus("error");
+      setMessage("Paint a mask in Restore before applying mask-only adjustments.");
+      return;
+    }
     const out = applyCanvasAdjustments(base, adj, adjMaskOnly ? maskCanvas.current : null);
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
     setAdj(DEFAULT_ADJUSTMENTS);
@@ -1443,6 +1513,11 @@ export default function App() {
     if (!source || !fileName || busy) return;
 
     if (enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") {
+      if (enhanceMaskOnly && !maskBoundsRef.current) {
+        setStatus("error");
+        setMessage("Paint a mask in Restore before applying mask-only enhancement.");
+        return;
+      }
       const w = source.width;
       const h = source.height;
       const src = source.getContext("2d")!.getImageData(0, 0, w, h);
@@ -1640,7 +1715,11 @@ export default function App() {
                   setShowResult(false);
                 }
                 setWorkspace(tab);
-                if (tab !== "restore") setCropRect(null);
+                if (tab !== "edit") {
+                  setCropMode(false);
+                  setCropRect(null);
+                  paintOverlay(null);
+                }
               }}
               disabled={busy}
             >
@@ -1709,7 +1788,7 @@ export default function App() {
                     ? "COMPARISON"
                     : workspace === "cutout"
                     ? "CUTOUT · PREVIEW"
-                    : `${workspace.toUpperCase()} · ${canPaint ? tool.toUpperCase() : "PREVIEW"}`}
+                    : `${workspace.toUpperCase()} · ${canPaint ? tool.toUpperCase() : canCrop ? "CROP" : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
                   {workspace === "cutout" && cutoutActive && !showResult && (
@@ -1753,10 +1832,10 @@ export default function App() {
                   />
                   <canvas
                     ref={overlayCanvas}
-                    className={`overlay-canvas ${spaceDown || !canPaint ? "panning" : ""}`}
+                    className={`overlay-canvas ${spaceDown || (!canPaint && !canCrop) ? "panning" : ""}`}
                     style={{
                       display: fileName && !showResult ? "block" : "none",
-                      opacity: workspace === "cutout" ? 0 : showMask ? 1 : 0
+                      opacity: workspace === "cutout" ? 0 : showMask || Boolean(cropRect) ? 1 : 0
                     }}
                     onPointerDown={startPointer}
                     onPointerMove={movePointer}
@@ -1853,27 +1932,18 @@ export default function App() {
               <>
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
-                  <div className="tool-pills">
-                    {(["brush", "eraser", "box", "lasso", "crop"] as Tool[]).map(t => (
+                  <div className="tool-pills tool-pills-2">
+                    {(["brush", "eraser", "box", "lasso"] as Tool[]).map(t => (
                       <button
                         key={t}
                         className={`tool-btn ${tool === t ? "active" : ""}`}
-                        onClick={() => { setTool(t); if (t !== "crop") { setCropRect(null); paintOverlay(null); } }}
+                        onClick={() => setTool(t)}
                         disabled={!fileName || busy || showResult}
                       >
-                        {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : t === "lasso" ? "Lasso" : "Crop"}
+                        {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : "Lasso"}
                       </button>
                     ))}
                   </div>
-                  {cropRect && tool === "crop" && (
-                    <div className="row-inputs">
-                      <button className="primary small-btn" onClick={applyCrop}>Apply crop</button>
-                      <button className="subtle small-btn" onClick={cancelCrop}>Cancel</button>
-                    </div>
-                  )}
-                  {hasCrop && !showResult && (
-                    <button className="subtle small-btn" onClick={resetCrop} disabled={busy}>Reset crop</button>
-                  )}
                 </div>
 
                 <div className="insp-section">
@@ -1934,6 +2004,54 @@ export default function App() {
             {workspace === "edit" && (
               <>
                 <div className="insp-section">
+                  <div className="insp-title">Crop</div>
+                  <div className="crop-bar">
+                    <button
+                      type="button"
+                      className={`tool-btn ${cropMode ? "active" : ""}`}
+                      onClick={() => {
+                        if (cropMode) {
+                          cancelCrop();
+                        } else {
+                          setCropMode(true);
+                          setCropRect(null);
+                          paintOverlay(null);
+                          setMessage("Drag on the canvas to select a crop region.");
+                        }
+                      }}
+                      disabled={!fileName || busy || showResult}
+                    >
+                      Crop image
+                    </button>
+                    <span className={cropRect ? "crop-dims" : "hint-text"}>
+                      {cropRect ? `${cropRect.w} × ${cropRect.h} px` : "Drag on canvas to crop"}
+                    </span>
+                  </div>
+                  {(cropRect || cropMode) && (
+                    <div className="row-inputs">
+                      {cropRect && (
+                        <button
+                          type="button"
+                          className="primary small-btn"
+                          onClick={applyCrop}
+                          disabled={busy || cropRect.w < 16 || cropRect.h < 16}
+                        >
+                          Apply crop
+                        </button>
+                      )}
+                      <button type="button" className="subtle small-btn" onClick={cancelCrop} disabled={busy}>
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                  {hasCrop && !showResult && (
+                    <button type="button" className="subtle small-btn" onClick={resetCrop} disabled={busy}>
+                      Reset crop
+                    </button>
+                  )}
+                </div>
+
+                <div className="insp-section">
                   <div className="insp-title">Resize</div>
                   <div className="row-inputs">
                     <input type="number" min={1} max={8192} value={resizeW} disabled={!fileName} onChange={e => {
@@ -1982,8 +2100,29 @@ export default function App() {
                   </div>
                   <div className="row-inputs">
                     <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
-                    <label className="check-pill"><input type="checkbox" checked={adjMaskOnly} onChange={e => setAdjMaskOnly(e.target.checked)} />Mask only</label>
+                    <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>
+                      <input type="checkbox" checked={adjMaskOnly} disabled={!hasMask} onChange={e => setAdjMaskOnly(e.target.checked)} />
+                      Mask only
+                    </label>
+                    {hasMask && (
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={() => setShowMask(v => !v)}
+                        disabled={!fileName || showResult}
+                      >
+                        {showMask ? "Hide mask" : "Show mask"}
+                      </button>
+                    )}
                   </div>
+                  {!hasMask && (
+                    <div className="mask-hint-row">
+                      <span className="hint-text">No mask</span>
+                      <button type="button" className="link-btn" onClick={goToPaintMask} disabled={busy}>
+                        Paint in Restore →
+                      </button>
+                    </div>
+                  )}
                   <div className="adj-sliders">
                     <label>Brightness <b>{adj.brightness}</b><input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} /></label>
                     <label>Contrast <b>{adj.contrast}</b><input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} /></label>
@@ -2125,7 +2264,30 @@ export default function App() {
                       {enhanceMode === "sharpen_grain" && (
                         <label className="slider-field"><span>Grain <b>{grainAmount}%</b></span><input type="range" min={0} max={100} value={grainAmount} onChange={e => setGrainAmount(Number(e.target.value))} /></label>
                       )}
-                      <label className="check-pill"><input type="checkbox" checked={enhanceMaskOnly} onChange={e => setEnhanceMaskOnly(e.target.checked)} />Apply to mask only</label>
+                      <div className="row-inputs">
+                        <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>
+                          <input type="checkbox" checked={enhanceMaskOnly} disabled={!hasMask} onChange={e => setEnhanceMaskOnly(e.target.checked)} />
+                          Apply to mask only
+                        </label>
+                        {hasMask && (
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            onClick={() => setShowMask(v => !v)}
+                            disabled={!fileName || showResult}
+                          >
+                            {showMask ? "Hide mask" : "Show mask"}
+                          </button>
+                        )}
+                      </div>
+                      {!hasMask && (
+                        <div className="mask-hint-row">
+                          <span className="hint-text">No mask</span>
+                          <button type="button" className="link-btn" onClick={goToPaintMask} disabled={busy}>
+                            Paint in Restore →
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
