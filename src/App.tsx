@@ -395,14 +395,17 @@ export default function App() {
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
   const [adjMaskOnly, setAdjMaskOnly] = useState(false);
   const [textActive, setTextActive] = useState(false);
-  const [textInput, setTextInput] = useState("Double-click or type here");
+  const [textInput, setTextInput] = useState("Type text here");
   const [textFont, setTextFont] = useState("Manrope");
   const [availableFonts, setAvailableFonts] = useState<string[]>(BASE_FONTS);
   const [textSize, setTextSize] = useState(48);
   const [textColor, setTextColor] = useState("#ffffff");
   const [textStroke, setTextStroke] = useState("#000000");
+  const [textStrokeEnabled, setTextStrokeEnabled] = useState(true);
   const [textX, setTextX] = useState(50);
   const [textY, setTextY] = useState(50);
+  const [canvasDisplayScale, setCanvasDisplayScale] = useState(1);
+  const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const textDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const [framePad, setFramePad] = useState(24);
   const [frameRadius, setFrameRadius] = useState(0);
@@ -1299,6 +1302,34 @@ export default function App() {
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
   }, [busy, textActive, showExport]);
+
+  useEffect(() => {
+    const canvas = imageCanvas.current;
+    const updateDisplayScale = () => {
+      const el = imageCanvas.current;
+      if (!el || el.width <= 0 || el.clientWidth <= 0) {
+        setCanvasDisplayScale(1);
+        return;
+      }
+      setCanvasDisplayScale(el.clientWidth / el.width);
+    };
+
+    updateDisplayScale();
+    if (!canvas || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      updateDisplayScale();
+    });
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [fileName, dimensions, showResult, workspace, textActive]);
+
+  useEffect(() => {
+    if (!textActive) return;
+    const el = textAreaRef.current;
+    if (!el) return;
+    el.focus();
+    el.select();
+  }, [textActive]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -2437,7 +2468,7 @@ export default function App() {
       fontSize: textSize,
       fontFamily: textFont,
       color: textColor,
-      strokeColor: textStroke,
+      strokeColor: textStrokeEnabled ? textStroke : "none",
       align: "center"
     });
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: `Text "${textInput.slice(0, 12)}"`, scale: 1 });
@@ -3690,42 +3721,55 @@ export default function App() {
                     onLostPointerCapture={endPointer}
                     onPointerLeave={handleOverlayPointerLeave}
                   />
-                  {workspace === "edit" && textActive && fileName && !showResult && (
-                    <div
-                      className="oncanvas-text-wrap"
-                      style={{ left: `${textX}%`, top: `${textY}%` }}
-                      onPointerDown={e => {
-                        if ((e.target as HTMLElement).tagName === "TEXTAREA") return;
-                        e.stopPropagation();
-                        textDragRef.current = { startX: e.clientX, startY: e.clientY, origX: textX, origY: textY };
-                        e.currentTarget.setPointerCapture(e.pointerId);
-                      }}
-                      onPointerMove={e => {
-                        if (!textDragRef.current || !imageCanvas.current) return;
-                        const rect = imageCanvas.current.getBoundingClientRect();
-                        if (rect.width <= 0 || rect.height <= 0) return;
-                        const dxPct = ((e.clientX - textDragRef.current.startX) / rect.width) * 100;
-                        const dyPct = ((e.clientY - textDragRef.current.startY) / rect.height) * 100;
-                        setTextX(Math.max(2, Math.min(98, textDragRef.current.origX + dxPct)));
-                        setTextY(Math.max(2, Math.min(98, textDragRef.current.origY + dyPct)));
-                      }}
-                      onPointerUp={() => { textDragRef.current = null; }}
-                    >
-                      <div className="text-drag-bar">⠿ Drag to move</div>
-                      <textarea
-                        className="oncanvas-textarea"
-                        rows={1}
-                        value={textInput}
-                        onChange={e => setTextInput(e.target.value)}
-                        style={{
-                          fontFamily: `"${textFont}", sans-serif`,
-                          fontSize: `${Math.max(12, Math.round((textSize * (imageCanvas.current?.getBoundingClientRect().width || 400)) / (imageCanvas.current?.width || 400)))}px`,
-                          color: textColor,
-                          textShadow: textStroke !== "none" ? `0 0 3px ${textStroke}, 0 0 6px ${textStroke}` : "none"
+                  {workspace === "edit" && textActive && fileName && !showResult && (() => {
+                    const effectiveTextStroke = textStrokeEnabled ? textStroke : "none";
+                    const safeTextSize = Number.isFinite(textSize) ? textSize : 12;
+                    const previewFontSize = Math.max(1, safeTextSize * canvasDisplayScale);
+                    const textLines = textInput.split(/\r?\n/);
+                    const maxLineChars = Math.max(12, ...textLines.map(line => line.length + 2));
+                    const shadowBlurSm = Math.max(0.5, 3 * canvasDisplayScale);
+                    const shadowBlurLg = Math.max(1, 6 * canvasDisplayScale);
+                    return (
+                      <div
+                        className="oncanvas-text-wrap"
+                        style={{ left: `${textX}%`, top: `${textY}%` }}
+                        onPointerDown={e => {
+                          if ((e.target as HTMLElement).tagName === "TEXTAREA") return;
+                          e.stopPropagation();
+                          textDragRef.current = { startX: e.clientX, startY: e.clientY, origX: textX, origY: textY };
+                          e.currentTarget.setPointerCapture(e.pointerId);
                         }}
-                      />
-                    </div>
-                  )}
+                        onPointerMove={e => {
+                          if (!textDragRef.current || !imageCanvas.current) return;
+                          const rect = imageCanvas.current.getBoundingClientRect();
+                          if (rect.width <= 0 || rect.height <= 0) return;
+                          const dxPct = ((e.clientX - textDragRef.current.startX) / rect.width) * 100;
+                          const dyPct = ((e.clientY - textDragRef.current.startY) / rect.height) * 100;
+                          setTextX(Math.max(2, Math.min(98, textDragRef.current.origX + dxPct)));
+                          setTextY(Math.max(2, Math.min(98, textDragRef.current.origY + dyPct)));
+                        }}
+                        onPointerUp={() => { textDragRef.current = null; }}
+                      >
+                        <div className="text-drag-bar">⠿ Drag to move</div>
+                        <textarea
+                          ref={textAreaRef}
+                          className="oncanvas-textarea"
+                          rows={Math.max(1, textLines.length)}
+                          cols={maxLineChars}
+                          value={textInput}
+                          onChange={e => setTextInput(e.target.value)}
+                          style={{
+                            fontFamily: `"${textFont}", 'DM Sans', sans-serif`,
+                            fontSize: `${previewFontSize}px`,
+                            color: textColor,
+                            textShadow: effectiveTextStroke !== "none"
+                              ? `0 0 ${shadowBlurSm}px ${effectiveTextStroke}, 0 0 ${shadowBlurLg}px ${effectiveTextStroke}`
+                              : "none"
+                          }}
+                        />
+                      </div>
+                    );
+                  })()}
                   {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
                     <div
                       className="compare-box"
@@ -4245,7 +4289,13 @@ export default function App() {
                       <div className="row-inputs">
                         <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
                         <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
-                        <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
+                        <span className="row-inputs" style={{ gap: 6, flexWrap: "nowrap" }}>
+                          <label className="check-pill">
+                            <input type="checkbox" checked={textStrokeEnabled} onChange={e => setTextStrokeEnabled(e.target.checked)} />
+                            Outline
+                          </label>
+                          <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} disabled={!textStrokeEnabled} title="Outline color" />
+                        </span>
                       </div>
                     </div>
                   )}
