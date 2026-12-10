@@ -7,6 +7,9 @@ import {
   drawTextOnCanvas,
   flipCanvas,
   isDefaultAdjustments as isDefaultImageAdjustments,
+  isDefaultCurves,
+  isDefaultHsl,
+  isDefaultLevels,
   resizeCanvas,
   rotateCanvas,
   type AdjustmentValues,
@@ -257,7 +260,10 @@ export function computeRecipeHash(recipe: BatchRecipe): string {
       recipe.color.adjustments.grayscale,
       recipe.color.adjustments.vignette,
       recipe.color.adjustments.blur,
-      recipe.color.adjustments.pixelate
+      recipe.color.adjustments.pixelate,
+      ...(!isDefaultLevels(recipe.color.adjustments.levels) ? [recipe.color.adjustments.levels] : []),
+      ...(!isDefaultCurves(recipe.color.adjustments.curves) ? [recipe.color.adjustments.curves] : []),
+      ...(!isDefaultHsl(recipe.color.adjustments.hsl) ? [recipe.color.adjustments.hsl] : [])
     ],
     [
       recipe.transform.enabled,

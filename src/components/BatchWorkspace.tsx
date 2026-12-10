@@ -19,8 +19,15 @@ import {
   normalizeExportOptionsForFormat,
   parseDimensionDraft
 } from "../utils/exportValidation";
-import { findMatchingPresetId, type ColorPreset } from "../utils/colorPresets";
-import { DEFAULT_ADJUSTMENTS, type AdjustmentValues, type ResizeMode } from "../utils/imageOps";
+import { findMatchingPresetId, sanitizeAdjustments, type ColorPreset } from "../utils/colorPresets";
+import {
+  DEFAULT_ADJUSTMENTS,
+  isDefaultCurves,
+  isDefaultHsl,
+  isDefaultLevels,
+  type AdjustmentValues,
+  type ResizeMode
+} from "../utils/imageOps";
 
 interface BatchWorkspaceProps {
   items: BatchQueueItem[];
@@ -64,6 +71,9 @@ function summarizeAdjustments(adj: AdjustmentValues): string {
   if (adj.vignette > 0) parts.push(`Vignette ${adj.vignette}%`);
   if (adj.blur > 0) parts.push(`Blur ${adj.blur}px`);
   if (adj.pixelate > 1) parts.push(`Pixelate ${adj.pixelate}px`);
+  if (!isDefaultLevels(adj.levels)) parts.push("Levels");
+  if (!isDefaultCurves(adj.curves)) parts.push("Curves");
+  if (!isDefaultHsl(adj.hsl)) parts.push("HSL");
   return parts.join(" · ");
 }
 
@@ -917,7 +927,7 @@ export function BatchWorkspace({
                   if (preset) {
                     updateRecipe("color", {
                       enabled: true,
-                      adjustments: { ...preset.adjustments }
+                      adjustments: sanitizeAdjustments(preset.adjustments)
                     });
                   }
                 }}

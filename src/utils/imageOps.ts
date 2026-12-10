@@ -1,6 +1,187 @@
 export type ResizeMode = "fit" | "fill" | "stretch";
 export type ExpandBgMode = "edge" | "solid";
 
+export type ChannelKey = "rgb" | "r" | "g" | "b";
+
+export interface ChannelLevels {
+  inBlack: number; // 0..253
+  gamma: number; // 0.1..9.99
+  inWhite: number; // 2..255
+  outBlack: number; // 0..255
+  outWhite: number; // 0..255
+}
+
+export interface LevelsAdjustment {
+  rgb: ChannelLevels;
+  r: ChannelLevels;
+  g: ChannelLevels;
+  b: ChannelLevels;
+}
+
+export interface CurvePoint {
+  x: number; // 0..255
+  y: number; // 0..255
+}
+
+export interface CurvesAdjustment {
+  rgb: CurvePoint[];
+  r: CurvePoint[];
+  g: CurvePoint[];
+  b: CurvePoint[];
+}
+
+export type HslBandKey =
+  | "red"
+  | "orange"
+  | "yellow"
+  | "green"
+  | "aqua"
+  | "blue"
+  | "purple"
+  | "magenta";
+
+export const HSL_BAND_KEYS: readonly HslBandKey[] = [
+  "red",
+  "orange",
+  "yellow",
+  "green",
+  "aqua",
+  "blue",
+  "purple",
+  "magenta"
+] as const;
+
+export const HSL_BAND_CENTERS: Readonly<Record<HslBandKey, number>> = {
+  red: 0,
+  orange: 30,
+  yellow: 60,
+  green: 120,
+  aqua: 180,
+  blue: 240,
+  purple: 280,
+  magenta: 320
+};
+
+export interface HslBandAdjustment {
+  h: number; // -100..100
+  s: number; // -100..100
+  l: number; // -100..100
+}
+
+export type HslAdjustment = Record<HslBandKey, HslBandAdjustment>;
+
+export const DEFAULT_CHANNEL_LEVELS: Readonly<ChannelLevels> = {
+  inBlack: 0,
+  gamma: 1,
+  inWhite: 255,
+  outBlack: 0,
+  outWhite: 255
+};
+
+export function createDefaultLevels(): LevelsAdjustment {
+  return {
+    rgb: { ...DEFAULT_CHANNEL_LEVELS },
+    r: { ...DEFAULT_CHANNEL_LEVELS },
+    g: { ...DEFAULT_CHANNEL_LEVELS },
+    b: { ...DEFAULT_CHANNEL_LEVELS }
+  };
+}
+
+export const DEFAULT_LEVELS: LevelsAdjustment = createDefaultLevels();
+
+export function createDefaultCurvePoints(): CurvePoint[] {
+  return [
+    { x: 0, y: 0 },
+    { x: 255, y: 255 }
+  ];
+}
+
+export function createDefaultCurves(): CurvesAdjustment {
+  return {
+    rgb: createDefaultCurvePoints(),
+    r: createDefaultCurvePoints(),
+    g: createDefaultCurvePoints(),
+    b: createDefaultCurvePoints()
+  };
+}
+
+export const DEFAULT_CURVES: CurvesAdjustment = createDefaultCurves();
+
+export const DEFAULT_HSL_BAND: Readonly<HslBandAdjustment> = { h: 0, s: 0, l: 0 };
+
+export function createDefaultHsl(): HslAdjustment {
+  return {
+    red: { ...DEFAULT_HSL_BAND },
+    orange: { ...DEFAULT_HSL_BAND },
+    yellow: { ...DEFAULT_HSL_BAND },
+    green: { ...DEFAULT_HSL_BAND },
+    aqua: { ...DEFAULT_HSL_BAND },
+    blue: { ...DEFAULT_HSL_BAND },
+    purple: { ...DEFAULT_HSL_BAND },
+    magenta: { ...DEFAULT_HSL_BAND }
+  };
+}
+
+export const DEFAULT_HSL: HslAdjustment = createDefaultHsl();
+
+export function isDefaultChannelLevels(ch?: ChannelLevels | null): boolean {
+  if (!ch) return true;
+  return (
+    ch.inBlack === 0 &&
+    Math.abs(ch.gamma - 1) < 1e-4 &&
+    ch.inWhite === 255 &&
+    ch.outBlack === 0 &&
+    ch.outWhite === 255
+  );
+}
+
+export function isDefaultLevels(levels?: LevelsAdjustment | null): boolean {
+  if (!levels) return true;
+  return (
+    isDefaultChannelLevels(levels.rgb) &&
+    isDefaultChannelLevels(levels.r) &&
+    isDefaultChannelLevels(levels.g) &&
+    isDefaultChannelLevels(levels.b)
+  );
+}
+
+export function isDefaultCurvePoints(points?: CurvePoint[] | null): boolean {
+  if (!points || points.length === 0) return true;
+  if (points.length === 2) {
+    return (
+      points[0].x === 0 &&
+      points[0].y === 0 &&
+      points[1].x === 255 &&
+      points[1].y === 255
+    );
+  }
+  for (let i = 0; i < points.length; i++) {
+    if (Math.abs(points[i].x - points[i].y) > 1e-4) return false;
+  }
+  return points[0].x === 0 && points[points.length - 1].x === 255;
+}
+
+export function isDefaultCurves(curves?: CurvesAdjustment | null): boolean {
+  if (!curves) return true;
+  return (
+    isDefaultCurvePoints(curves.rgb) &&
+    isDefaultCurvePoints(curves.r) &&
+    isDefaultCurvePoints(curves.g) &&
+    isDefaultCurvePoints(curves.b)
+  );
+}
+
+export function isDefaultHsl(hsl?: HslAdjustment | null): boolean {
+  if (!hsl) return true;
+  for (const key of HSL_BAND_KEYS) {
+    const band = hsl[key];
+    if (band && (band.h !== 0 || band.s !== 0 || band.l !== 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export interface AdjustmentValues {
   shadows: number; // -100..100
   highlights: number; // -100..100
@@ -17,6 +198,9 @@ export interface AdjustmentValues {
   vignette: number; // 0..100
   blur: number; // 0..20
   pixelate: number; // 1..40
+  levels?: LevelsAdjustment;
+  curves?: CurvesAdjustment;
+  hsl?: HslAdjustment;
 }
 
 export const DEFAULT_ADJUSTMENTS: AdjustmentValues = {
@@ -53,7 +237,10 @@ export function isDefaultAdjustments(a: AdjustmentValues): boolean {
     !a.grayscale &&
     a.vignette === 0 &&
     a.blur === 0 &&
-    a.pixelate === 1
+    a.pixelate === 1 &&
+    isDefaultLevels(a.levels) &&
+    isDefaultCurves(a.curves) &&
+    isDefaultHsl(a.hsl)
   );
 }
 
@@ -135,6 +322,86 @@ export function computeWhiteBalanceFromSample(
   const temperature = clampSlider((b - r) / 1.4);
   const tint = clampSlider((g - (r + b) / 2) / 0.6);
   return { temperature, tint };
+}
+
+function histogramPercentile(bins: Uint32Array, total: number, pct: number): number {
+  if (total <= 0) return 0;
+  const target = total * Math.max(0, Math.min(1, pct));
+  let acc = 0;
+  for (let i = 0; i < 256; i++) {
+    acc += bins[i];
+    if (acc >= target) return i;
+  }
+  return 255;
+}
+
+function trimmedChannelMean(bins: Uint32Array, total: number, lowPct = 0.01, highPct = 0.99): number {
+  if (total <= 0) return 128;
+  const lo = histogramPercentile(bins, total, lowPct);
+  const hi = histogramPercentile(bins, total, highPct);
+  let sum = 0;
+  let count = 0;
+  for (let i = lo; i <= hi; i++) {
+    sum += i * bins[i];
+    count += bins[i];
+  }
+  return count > 0 ? sum / count : 128;
+}
+
+export function computeAutoWhiteBalance(hist: HistogramData): { temperature: number; tint: number } {
+  if (!hist || hist.totalPixels === 0) {
+    return { temperature: 0, tint: 0 };
+  }
+  const meanR = trimmedChannelMean(hist.r, hist.totalPixels, 0.02, 0.98);
+  const meanG = trimmedChannelMean(hist.g, hist.totalPixels, 0.02, 0.98);
+  const meanB = trimmedChannelMean(hist.b, hist.totalPixels, 0.02, 0.98);
+  const raw = computeWhiteBalanceFromSample(meanR, meanG, meanB);
+  const clamp = (v: number) => Math.max(-55, Math.min(55, Math.round(v)));
+  return {
+    temperature: clamp(raw.temperature),
+    tint: clamp(raw.tint)
+  };
+}
+
+export function computeAutoTone(hist: HistogramData): {
+  levels: LevelsAdjustment;
+  temperature: number;
+  tint: number;
+} {
+  const levels = createDefaultLevels();
+  if (!hist || hist.totalPixels === 0) {
+    return { levels, temperature: 0, tint: 0 };
+  }
+
+  const low = histogramPercentile(hist.luma, hist.totalPixels, 0.005);
+  const high = histogramPercentile(hist.luma, hist.totalPixels, 0.995);
+  const median = histogramPercentile(hist.luma, hist.totalPixels, 0.5);
+
+  const inBlack = Math.max(0, Math.min(250, low));
+  const inWhite = Math.max(inBlack + 2, Math.min(255, high));
+
+  // Compute gentle midtone gamma toward neutral 0.5 if tonal range is non-degenerate
+  const span = Math.max(1, inWhite - inBlack);
+  const normMedian = Math.max(0.08, Math.min(0.92, (median - inBlack) / span));
+  // Solve normMedian^(1/gamma) = 0.5  =>  gamma = ln(normMedian) / ln(0.5), damped 50%
+  const rawGamma = Math.log(normMedian) / Math.log(0.5);
+  const dampedGamma = 1 + (rawGamma - 1) * 0.5;
+  const gamma = Math.max(0.75, Math.min(1.35, Math.round(dampedGamma * 100) / 100));
+
+  levels.rgb = {
+    inBlack,
+    gamma,
+    inWhite,
+    outBlack: 0,
+    outWhite: 255
+  };
+
+  const wb = computeAutoWhiteBalance(hist);
+  return {
+    levels,
+    temperature: wb.temperature,
+    tint: wb.tint
+  };
 }
 
 export interface TextOverlayOptions {
@@ -301,6 +568,248 @@ export function scaleAdjustmentsForProxy(adj: AdjustmentValues, scale: number): 
 // Reusable 256-entry tonal recovery lookup table to avoid per-tick allocations
 const tonalDeltaLut = new Float32Array(256);
 
+// Reusable 1D channel LUTs for Levels & Curves composition
+const channelLutR = new Uint8Array(256);
+const channelLutG = new Uint8Array(256);
+const channelLutB = new Uint8Array(256);
+const scratchLutA = new Uint8Array(256);
+const scratchLutB = new Uint8Array(256);
+
+// Reusable 360-entry 1-degree HSL hue-band delta tables
+const hslHueDeltaLut = new Float32Array(360);
+const hslSatDeltaLut = new Float32Array(360);
+const hslLumDeltaLut = new Float32Array(360);
+
+export function buildLevelsLut(ch: ChannelLevels, out?: Uint8Array): Uint8Array {
+  const lut = out ?? new Uint8Array(256);
+  const inBlack = Math.max(0, Math.min(253, ch.inBlack));
+  const inWhite = Math.max(inBlack + 1, Math.min(255, ch.inWhite));
+  const span = Math.max(1, inWhite - inBlack);
+  const gamma = Math.max(0.1, Math.min(9.99, Number.isFinite(ch.gamma) ? ch.gamma : 1));
+  const invGamma = 1 / gamma;
+  const outBlack = Math.max(0, Math.min(255, ch.outBlack));
+  const outWhite = Math.max(0, Math.min(255, ch.outWhite));
+  const outSpan = outWhite - outBlack;
+
+  for (let i = 0; i < 256; i++) {
+    const t = i <= inBlack ? 0 : i >= inWhite ? 1 : (i - inBlack) / span;
+    const curved = t === 0 ? 0 : t === 1 ? 1 : Math.pow(t, invGamma);
+    const mapped = outBlack + curved * outSpan;
+    lut[i] = mapped <= 0 ? 0 : mapped >= 255 ? 255 : Math.round(mapped);
+  }
+  return lut;
+}
+
+export function normalizeCurvePoints(points?: CurvePoint[] | null): CurvePoint[] {
+  if (!points || points.length < 2) {
+    return createDefaultCurvePoints();
+  }
+  const sorted = points
+    .filter(p => p && Number.isFinite(p.x) && Number.isFinite(p.y))
+    .map(p => ({
+      x: Math.max(0, Math.min(255, Math.round(p.x))),
+      y: Math.max(0, Math.min(255, Math.round(p.y)))
+    }))
+    .sort((a, b) => a.x - b.x);
+
+  const deduped: CurvePoint[] = [];
+  for (const pt of sorted) {
+    if (deduped.length > 0 && deduped[deduped.length - 1].x === pt.x) {
+      deduped[deduped.length - 1] = pt;
+    } else {
+      deduped.push(pt);
+    }
+  }
+  if (deduped.length < 2) {
+    return createDefaultCurvePoints();
+  }
+  return deduped;
+}
+
+interface MonotoneSpline {
+  xs: number[];
+  ys: number[];
+  ms: number[];
+}
+
+function buildMonotoneSpline(points: CurvePoint[]): MonotoneSpline {
+  const pts = normalizeCurvePoints(points);
+  const n = pts.length;
+  const xs = new Array<number>(n);
+  const ys = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    xs[i] = pts[i].x;
+    ys[i] = pts[i].y;
+  }
+
+  const h = new Array<number>(n - 1);
+  const delta = new Array<number>(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    h[i] = Math.max(1e-6, xs[i + 1] - xs[i]);
+    delta[i] = (ys[i + 1] - ys[i]) / h[i];
+  }
+
+  // Fritsch-Carlson monotone cubic Hermite tangents
+  const ms = new Array<number>(n);
+  ms[0] = delta[0];
+  ms[n - 1] = delta[n - 2];
+
+  for (let i = 1; i < n - 1; i++) {
+    if (delta[i - 1] * delta[i] <= 0) {
+      ms[i] = 0;
+    } else {
+      const w1 = 2 * h[i] + h[i - 1];
+      const w2 = h[i] + 2 * h[i - 1];
+      ms[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
+    }
+  }
+
+  // Enforce monotonicity constraint (alpha^2 + beta^2 <= 9)
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(delta[i]) < 1e-8) {
+      ms[i] = 0;
+      ms[i + 1] = 0;
+    } else {
+      const alpha = ms[i] / delta[i];
+      const beta = ms[i + 1] / delta[i];
+      const sq = alpha * alpha + beta * beta;
+      if (sq > 9) {
+        const tau = 3 / Math.sqrt(sq);
+        ms[i] = tau * alpha * delta[i];
+        ms[i + 1] = tau * beta * delta[i];
+      }
+    }
+  }
+
+  return { xs, ys, ms };
+}
+
+function evalSpline(spline: MonotoneSpline, x: number): number {
+  const { xs, ys, ms } = spline;
+  const n = xs.length;
+  if (x <= xs[0]) return ys[0];
+  if (x >= xs[n - 1]) return ys[n - 1];
+
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] <= x) lo = mid;
+    else hi = mid;
+  }
+
+  const dx = xs[lo + 1] - xs[lo];
+  const t = (x - xs[lo]) / dx;
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const h00 = 2 * t3 - 3 * t2 + 1;
+  const h10 = t3 - 2 * t2 + t;
+  const h01 = -2 * t3 + 3 * t2;
+  const h11 = t3 - t2;
+
+  const y = h00 * ys[lo] + h10 * dx * ms[lo] + h01 * ys[lo + 1] + h11 * dx * ms[lo + 1];
+  return Math.max(0, Math.min(255, y));
+}
+
+export function evaluateMonotoneCurve(points: CurvePoint[], x: number): number {
+  const spline = buildMonotoneSpline(points);
+  return evalSpline(spline, Math.max(0, Math.min(255, x)));
+}
+
+export function buildCurveLut(points: CurvePoint[], out?: Uint8Array): Uint8Array {
+  const lut = out ?? new Uint8Array(256);
+  if (isDefaultCurvePoints(points)) {
+    for (let i = 0; i < 256; i++) lut[i] = i;
+    return lut;
+  }
+  const spline = buildMonotoneSpline(points);
+  for (let i = 0; i < 256; i++) {
+    lut[i] = Math.round(evalSpline(spline, i));
+  }
+  return lut;
+}
+
+function composeChannelLut(
+  target: Uint8Array,
+  chKey: "r" | "g" | "b",
+  levels?: LevelsAdjustment,
+  curves?: CurvesAdjustment
+): void {
+  for (let i = 0; i < 256; i++) target[i] = i;
+
+  if (levels) {
+    const chLev = levels[chKey];
+    if (!isDefaultChannelLevels(chLev)) {
+      buildLevelsLut(chLev, scratchLutA);
+      for (let i = 0; i < 256; i++) target[i] = scratchLutA[target[i]];
+    }
+    if (!isDefaultChannelLevels(levels.rgb)) {
+      buildLevelsLut(levels.rgb, scratchLutB);
+      for (let i = 0; i < 256; i++) target[i] = scratchLutB[target[i]];
+    }
+  }
+
+  if (curves) {
+    const chCurve = curves[chKey];
+    if (!isDefaultCurvePoints(chCurve)) {
+      buildCurveLut(chCurve, scratchLutA);
+      for (let i = 0; i < 256; i++) target[i] = scratchLutA[target[i]];
+    }
+    if (!isDefaultCurvePoints(curves.rgb)) {
+      buildCurveLut(curves.rgb, scratchLutB);
+      for (let i = 0; i < 256; i++) target[i] = scratchLutB[target[i]];
+    }
+  }
+}
+
+const HSL_RING_CENTERS = HSL_BAND_KEYS.map(k => HSL_BAND_CENTERS[k]);
+
+function populateHslDeltaLuts(hsl: HslAdjustment): void {
+  const n = HSL_BAND_KEYS.length;
+  for (let deg = 0; deg < 360; deg++) {
+    // Find bracketing band centers around the 360° circle
+    let prevIdx = n - 1;
+    let nextIdx = 0;
+    let prevCenter = HSL_RING_CENTERS[n - 1] - 360; // -40° for magenta
+    let nextCenter = HSL_RING_CENTERS[0]; // 0° for red
+
+    for (let i = 0; i < n; i++) {
+      const c0 = HSL_RING_CENTERS[i];
+      const c1 = i + 1 < n ? HSL_RING_CENTERS[i + 1] : HSL_RING_CENTERS[0] + 360;
+      if (deg >= c0 && deg < c1) {
+        prevIdx = i;
+        nextIdx = (i + 1) % n;
+        prevCenter = c0;
+        nextCenter = c1;
+        break;
+      }
+    }
+
+    const span = Math.max(1, nextCenter - prevCenter);
+    const t = (deg - prevCenter) / span;
+    // Smooth raised-cosine weight eliminates hard hue banding
+    const wNext = 0.5 - 0.5 * Math.cos(Math.PI * t);
+    const wPrev = 1 - wNext;
+
+    const prevBand = hsl[HSL_BAND_KEYS[prevIdx]] ?? DEFAULT_HSL_BAND;
+    const nextBand = hsl[HSL_BAND_KEYS[nextIdx]] ?? DEFAULT_HSL_BAND;
+
+    hslHueDeltaLut[deg] = (prevBand.h * wPrev + nextBand.h * wNext) * 0.3;
+    hslSatDeltaLut[deg] = (prevBand.s * wPrev + nextBand.s * wNext) / 100;
+    hslLumDeltaLut[deg] = (prevBand.l * wPrev + nextBand.l * wNext) / 100;
+  }
+}
+
+function hueToRgbChannel(p: number, q: number, tIn: number): number {
+  let t = tIn;
+  if (t < 0) t += 1;
+  if (t > 1) t -= 1;
+  if (t < 1 / 6) return p + (q - p) * 6 * t;
+  if (t < 0.5) return q;
+  if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+  return p;
+}
+
 function populateTonalDeltaLut(
   shadows: number,
   highlights: number,
@@ -347,6 +856,21 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
   if (hasTonalRecovery) {
     populateTonalDeltaLut(adj.shadows, adj.highlights, adj.whites, adj.blacks);
   }
+
+  const hasLevels = !isDefaultLevels(adj.levels);
+  const hasCurves = !isDefaultCurves(adj.curves);
+  const hasLut = hasLevels || hasCurves;
+  if (hasLut) {
+    composeChannelLut(channelLutR, "r", hasLevels ? adj.levels : undefined, hasCurves ? adj.curves : undefined);
+    composeChannelLut(channelLutG, "g", hasLevels ? adj.levels : undefined, hasCurves ? adj.curves : undefined);
+    composeChannelLut(channelLutB, "b", hasLevels ? adj.levels : undefined, hasCurves ? adj.curves : undefined);
+  }
+
+  const hasHsl = !adj.grayscale && !isDefaultHsl(adj.hsl);
+  if (hasHsl && adj.hsl) {
+    populateHslDeltaLuts(adj.hsl);
+  }
+
   const cx = w / 2;
   const cy = h / 2;
   const maxDist = Math.hypot(cx, cy) || 1;
@@ -384,6 +908,15 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
       g = contrastFactor * (g - 128) + 128;
       b = contrastFactor * (b - 128) + 128;
 
+      if (hasLut) {
+        const ri = r <= 0 ? 0 : r >= 255 ? 255 : (r + 0.5) | 0;
+        const gi = g <= 0 ? 0 : g >= 255 ? 255 : (g + 0.5) | 0;
+        const bi = b <= 0 ? 0 : b >= 255 ? 255 : (b + 0.5) | 0;
+        r = channelLutR[ri];
+        g = channelLutG[gi];
+        b = channelLutB[bi];
+      }
+
       const gray = 0.299 * r + 0.587 * g + 0.114 * b;
       if (adj.grayscale) {
         r = g = b = gray;
@@ -403,6 +936,51 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
           r = vGray + (r - vGray) * vibFactor;
           g = vGray + (g - vGray) * vibFactor;
           b = vGray + (b - vGray) * vibFactor;
+        }
+        if (hasHsl) {
+          const rn = r <= 0 ? 0 : r >= 255 ? 1 : r / 255;
+          const gn = g <= 0 ? 0 : g >= 255 ? 1 : g / 255;
+          const bn = b <= 0 ? 0 : b >= 255 ? 1 : b / 255;
+          const maxN = rn > gn ? (rn > bn ? rn : bn) : gn > bn ? gn : bn;
+          const minN = rn < gn ? (rn < bn ? rn : bn) : gn < bn ? gn : bn;
+          const d = maxN - minN;
+          if (d > 0.002) {
+            const l = (maxN + minN) * 0.5;
+            const s = l > 0.5 ? d / (2 - maxN - minN) : d / (maxN + minN);
+            let hDeg = 0;
+            if (maxN === rn) {
+              hDeg = ((gn - bn) / d + (gn < bn ? 6 : 0)) * 60;
+            } else if (maxN === gn) {
+              hDeg = ((bn - rn) / d + 2) * 60;
+            } else {
+              hDeg = ((rn - gn) / d + 4) * 60;
+            }
+            const degIdx = ((Math.round(hDeg) % 360) + 360) % 360;
+            const dh = hslHueDeltaLut[degIdx];
+            const ds = hslSatDeltaLut[degIdx];
+            const dl = hslLumDeltaLut[degIdx];
+            if (dh !== 0 || ds !== 0 || dl !== 0) {
+              const chromaMask = s < 0.2 ? s * 5 : 1;
+              const hNext = (((hDeg + dh) % 360) + 360) % 360;
+              const sNext = Math.max(
+                0,
+                Math.min(1, ds >= 0 ? s + (1 - s) * ds * 0.85 : s * (1 + ds))
+              );
+              const lWeight = 1 - Math.abs(2 * l - 1) * 0.5;
+              const lNext = Math.max(0, Math.min(1, l + dl * 0.35 * chromaMask * lWeight));
+
+              if (sNext <= 0.0001) {
+                r = g = b = lNext * 255;
+              } else {
+                const q = lNext < 0.5 ? lNext * (1 + sNext) : lNext + sNext - lNext * sNext;
+                const p = 2 * lNext - q;
+                const hk = hNext / 360;
+                r = hueToRgbChannel(p, q, hk + 1 / 3) * 255;
+                g = hueToRgbChannel(p, q, hk) * 255;
+                b = hueToRgbChannel(p, q, hk - 1 / 3) * 255;
+              }
+            }
+          }
         }
       }
 
