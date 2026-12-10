@@ -2,8 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
 import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
 import { ExportModal } from "./components/ExportModal";
+import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
+import { ModelCachePopover } from "./components/ModelCachePopover";
 import { RecoveryBanner } from "./components/RecoveryBanner";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
+import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
 import {
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -75,6 +78,12 @@ import {
   type UndoRedoDirection
 } from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
+import {
+  clearAllCachedModels,
+  deleteCachedModel,
+  MODEL_CATALOG,
+  type ModelKey
+} from "./utils/modelCache";
 import {
   applyMaskPatchToCanvas,
   applyMorphToCanvas,
@@ -444,6 +453,8 @@ export default function App() {
   const [message, setMessage] = useState("Open an image to begin.");
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
+  const [inferenceError, setInferenceError] = useState<InferenceErrorState | null>(null);
+  const [modelCacheRefreshToken, setModelCacheRefreshToken] = useState(0);
 
   const [showResult, setShowResult] = useState(false);
   const [comparisonSource, setComparisonSource] = useState<ComparisonSource>(null);
@@ -1372,6 +1383,7 @@ export default function App() {
       }
       docIdRef.current += 1;
       reqIdRef.current += 1;
+      setInferenceError(null);
       disposePreviewContext();
       revokePreviewUrls();
       setBeforeUrl("");
@@ -2576,8 +2588,56 @@ export default function App() {
     workerRef.current = null;
     setBusy(false);
     setProgress(null);
+    setInferenceError(null);
     setStatus("ready");
     setMessage("Cancelled. Worker reset.");
+  }
+
+  async function clearModelCache(modelKey?: ModelKey, announce = false): Promise<void> {
+    if (modelKey) {
+      await deleteCachedModel(modelKey);
+    } else {
+      await clearAllCachedModels();
+    }
+
+    const activeWorker = workerRef.current;
+    if (activeWorker) {
+      await new Promise<void>(resolve => {
+        const requestId = ++reqIdRef.current;
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          workerRef.current?.terminate();
+          workerRef.current = null;
+          finish();
+        }, 2000);
+
+        activeWorker.onmessage = (event: MessageEvent) => {
+          const msg = event.data;
+          if (msg.requestId !== requestId) return;
+          if (msg.type === "cacheCleared" || msg.type === "error") {
+            finish();
+          }
+        };
+        activeWorker.onerror = () => {
+          workerRef.current?.terminate();
+          workerRef.current = null;
+          finish();
+        };
+        activeWorker.postMessage({ type: "clearCache", requestId, modelKey });
+      });
+    }
+
+    setModelCacheRefreshToken(t => t + 1);
+    if (announce) {
+      const label = modelKey ? MODEL_CATALOG[modelKey]?.name ?? modelKey : "All cached AI models";
+      setMessage(modelKey ? `Cleared ${label} from local model cache.` : `${label} cleared from local cache.`);
+    }
   }
 
   function runWorkerTask(
@@ -2662,7 +2722,15 @@ export default function App() {
         } else if (msg.type === "error") {
           settled = true;
           cleanupAbort();
-          reject(new Error(msg.message));
+          reject(
+            new WorkerInferenceError({
+              message: msg.message,
+              code: msg.code ?? "inference_error",
+              operation: msg.operation,
+              modelKey: msg.modelKey,
+              engine: msg.engine
+            })
+          );
         }
       };
 
@@ -2708,7 +2776,15 @@ export default function App() {
         } else if (msg.type === "cutoutResult") {
           resolve({ alpha: msg.alpha, width: msg.width, height: msg.height, engine: msg.engine });
         } else if (msg.type === "error") {
-          reject(new Error(msg.message));
+          reject(
+            new WorkerInferenceError({
+              message: msg.message,
+              code: msg.code ?? "inference_error",
+              operation: msg.operation,
+              modelKey: msg.modelKey,
+              engine: msg.engine
+            })
+          );
         }
       };
 
@@ -2954,13 +3030,16 @@ export default function App() {
     scheduleAutosave(250);
   }
 
-  async function restore() {
+  async function restore(overrides?: { engine?: Engine; procRes?: ProcRes }) {
     const image = imageCanvas.current;
     const mask = maskCanvas.current;
     if (!image || !mask || !fileName || busy) return;
 
+    const activeEngine = overrides?.engine ?? engine;
+    const activeProcRes = overrides?.procRes ?? procRes;
+
     const bounds = maskBoundsRef.current ? clampRect(maskBoundsRef.current, mask.width, mask.height) : null;
-    const clusters = bounds ? extractRoiClusters(mask, bounds, Number(procRes)) : [];
+    const clusters = bounds ? extractRoiClusters(mask, bounds, Number(activeProcRes)) : [];
     if (clusters.length === 0) {
       setStatus("error");
       setMessage("Paint a repair mask over the area you want to restore first.");
@@ -2968,6 +3047,7 @@ export default function App() {
     }
 
     const activeDocId = docIdRef.current;
+    setInferenceError(null);
     setBusy(true);
     setStatus("loading");
     setProgress(null);
@@ -3008,7 +3088,7 @@ export default function App() {
         const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
 
         const res = await runWorkerTask(
-          { type: "run", ortPath, engine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
+          { type: "run", ortPath, engine: activeEngine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
           [imgBuf, maskBuf]
         );
         if (docIdRef.current !== activeDocId) return;
@@ -3044,6 +3124,8 @@ export default function App() {
       }
 
       if (docIdRef.current !== activeDocId) return;
+      setInferenceError(null);
+      setModelCacheRefreshToken(t => t + 1);
       const cmpSrc: ComparisonSource = workspaceRef.current === "expand" ? "expand" : "restore";
       await showComparison(
         image,
@@ -3054,6 +3136,15 @@ export default function App() {
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
+      const workerErr = err instanceof WorkerInferenceError ? err : null;
+      setInferenceError({
+        code: workerErr?.code ?? "inference_error",
+        operation: "restore",
+        modelKey: workerErr?.modelKey ?? "migan",
+        engine: workerErr?.engine ?? activeEngine,
+        procRes: activeProcRes,
+        rawMessage: detail
+      });
       setStatus("error");
       setProgress(null);
       setMessage(`Inference failed: ${detail}. Try WASM if WebGPU ran out of memory, or lower ROI budget.`);
@@ -3062,9 +3153,11 @@ export default function App() {
     }
   }
 
-  async function enhance() {
+  async function enhance(overrides?: { engine?: Engine }) {
     const source = getCommittedCanvas();
     if (!source || !fileName || busy) return;
+
+    const activeEngine = overrides?.engine ?? engine;
 
     if (enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") {
       if (enhanceMaskOnly && !maskBoundsRef.current) {
@@ -3074,6 +3167,7 @@ export default function App() {
       }
       const activeDocId = docIdRef.current;
       const mode = enhanceMode;
+      setInferenceError(null);
       setBusy(true);
       setStatus("running");
       setProgress(null);
@@ -3108,6 +3202,7 @@ export default function App() {
         outCanvas.width = res.width;
         outCanvas.height = res.height;
         outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+        setInferenceError(null);
         await showComparison(
           source,
           outCanvas,
@@ -3117,6 +3212,12 @@ export default function App() {
       } catch (err) {
         if (docIdRef.current !== activeDocId) return;
         const detail = err instanceof Error ? err.message : String(err);
+        setInferenceError({
+          code: "inference_error",
+          operation: "enhance",
+          engine: "wasm",
+          rawMessage: detail
+        });
         setStatus("error");
         setProgress(null);
         setMessage(`Enhancement failed: ${detail}`);
@@ -3127,6 +3228,7 @@ export default function App() {
     }
 
     const activeDocId = docIdRef.current;
+    setInferenceError(null);
     setBusy(true);
     setStatus("loading");
     setProgress(null);
@@ -3139,7 +3241,7 @@ export default function App() {
 
     try {
       const res = await runWorkerTask(
-        { type: "enhance", ortPath, engine, modelKey: enhanceMode, width: w, height: h, imageRgba: imgBuf },
+        { type: "enhance", ortPath, engine: activeEngine, modelKey: enhanceMode, width: w, height: h, imageRgba: imgBuf },
         [imgBuf]
       );
       if (docIdRef.current !== activeDocId) return;
@@ -3147,10 +3249,20 @@ export default function App() {
       outCanvas.width = res.width;
       outCanvas.height = res.height;
       outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+      setInferenceError(null);
+      setModelCacheRefreshToken(t => t + 1);
       await showComparison(source, outCanvas, "AI upscale complete. Compare or export.", "enhance");
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
+      const workerErr = err instanceof WorkerInferenceError ? err : null;
+      setInferenceError({
+        code: workerErr?.code ?? "inference_error",
+        operation: "enhance",
+        modelKey: workerErr?.modelKey ?? enhanceMode,
+        engine: workerErr?.engine ?? activeEngine,
+        rawMessage: detail
+      });
       setStatus("error");
       setProgress(null);
       setMessage(`Enhancement failed: ${detail}`);
@@ -3159,10 +3271,11 @@ export default function App() {
     }
   }
 
-  async function runCutout() {
+  async function runCutout(overrides?: { engine?: Engine }) {
     const committed = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
     if (!committed || !fileName || busy) return;
 
+    const activeEngine = overrides?.engine ?? engine;
     const w = committed.width;
     const h = committed.height;
     if (w * h > MAX_SOURCE_PIXELS) {
@@ -3172,6 +3285,7 @@ export default function App() {
     }
 
     const activeDocId = docIdRef.current;
+    setInferenceError(null);
     setBusy(true);
     setStatus("loading");
     setProgress(null);
@@ -3188,7 +3302,7 @@ export default function App() {
 
     try {
       const res = await runCutoutTask(
-        { type: "cutout", ortPath, engine, width: w, height: h, imageRgba: imgBuf },
+        { type: "cutout", ortPath, engine: activeEngine, width: w, height: h, imageRgba: imgBuf },
         [imgBuf]
       );
       if (docIdRef.current !== activeDocId) return;
@@ -3206,6 +3320,8 @@ export default function App() {
       setShowResult(false);
       setCutoutActive(true);
       renderCutoutPreview(cutoutFeather, cutoutThreshold);
+      setInferenceError(null);
+      setModelCacheRefreshToken(t => t + 1);
       setStatus("ready");
       setProgress(null);
       setMessage(
@@ -3214,11 +3330,53 @@ export default function App() {
     } catch (err) {
       if (docIdRef.current !== activeDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
+      const workerErr = err instanceof WorkerInferenceError ? err : null;
+      setInferenceError({
+        code: workerErr?.code ?? "inference_error",
+        operation: "cutout",
+        modelKey: workerErr?.modelKey ?? "cutout",
+        engine: workerErr?.engine ?? activeEngine,
+        rawMessage: detail
+      });
       setStatus("error");
       setProgress(null);
       setMessage(`Cutout failed: ${detail}`);
     } finally {
       setBusy(false);
+    }
+  }
+
+  function retryFailedInference(overrides?: { engine?: Engine; procRes?: ProcRes }) {
+    if (!inferenceError || busy) return;
+    if (inferenceError.operation === "restore") {
+      void restore(overrides);
+    } else if (inferenceError.operation === "enhance") {
+      void enhance({ engine: overrides?.engine });
+    } else if (inferenceError.operation === "cutout") {
+      void runCutout({ engine: overrides?.engine });
+    }
+  }
+
+  function handleSwitchToWasmAndRetry() {
+    setEngine("wasm");
+    retryFailedInference({ engine: "wasm" });
+  }
+
+  function handleLowerRoiAndRetry() {
+    setProcRes("1024");
+    retryFailedInference({ procRes: "1024" });
+  }
+
+  async function handleClearCacheAndRetry() {
+    if (!inferenceError || busy) return;
+    const failedError = inferenceError;
+    await clearModelCache(failedError.modelKey, false);
+    if (failedError.operation === "restore") {
+      void restore();
+    } else if (failedError.operation === "enhance") {
+      void enhance();
+    } else if (failedError.operation === "cutout") {
+      void runCutout();
     }
   }
 
@@ -3506,6 +3664,12 @@ export default function App() {
                 </select>
               </label>
             )}
+            <ModelCachePopover
+              busy={anyBusy}
+              refreshToken={modelCacheRefreshToken}
+              onClearModel={key => clearModelCache(key, true)}
+              onClearAll={() => clearModelCache(undefined, true)}
+            />
           </div>
         </div>
 
@@ -3589,6 +3753,18 @@ export default function App() {
             restoring={restoringSession}
             onResume={resumeSession}
             onDiscard={discardSession}
+          />
+        )}
+
+        {inferenceError && workspace !== "batch" && (
+          <InferenceErrorBanner
+            error={inferenceError}
+            busy={busy}
+            onRetry={() => retryFailedInference()}
+            onSwitchToWasmAndRetry={handleSwitchToWasmAndRetry}
+            onLowerRoiAndRetry={handleLowerRoiAndRetry}
+            onClearCacheAndRetry={() => { void handleClearCacheAndRetry(); }}
+            onDismiss={() => setInferenceError(null)}
           />
         )}
 
@@ -4038,7 +4214,7 @@ export default function App() {
                       {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
                       <button
                         className={`${showResult ? "subtle" : "primary"} full-btn`}
-                        onClick={restore}
+                        onClick={() => void restore()}
                         disabled={!fileName || !hasMask}
                       >
                         {showResult ? "Re-run Restore" : "✦ Restore selection"}
@@ -4397,7 +4573,7 @@ export default function App() {
                       {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
                       <button
                         className={`${showResult ? "subtle" : "primary"} full-btn`}
-                        onClick={restore}
+                        onClick={() => void restore()}
                         disabled={!fileName || (expandLeft + expandRight + expandTop + expandBottom === 0)}
                       >
                         {showResult ? "Re-run Outpaint" : "✦ Generate Outpaint"}
@@ -4462,7 +4638,7 @@ export default function App() {
                       {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
                       <button
                         className={`${showResult ? "subtle" : "primary"} full-btn`}
-                        onClick={enhance}
+                        onClick={() => void enhance()}
                         disabled={!fileName}
                       >
                         {showResult ? "Re-run Enhance" : "✨ Run Enhance"}
@@ -4600,7 +4776,7 @@ export default function App() {
                       {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
                       <button
                         className={`${showResult ? "subtle" : "primary"} full-btn`}
-                        onClick={runCutout}
+                        onClick={() => void runCutout()}
                         disabled={!fileName}
                       >
                         {showResult ? "Re-run Remove background" : "✦ Remove background"}

@@ -1,0 +1,87 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  clearAllCachedModels,
+  deleteCachedModel,
+  formatCacheSize,
+  inspectModelCache,
+  MODEL_CACHE_NAME,
+  MODEL_CATALOG
+} from "./modelCache";
+
+describe("formatCacheSize", () => {
+  it("formats byte sizes cleanly", () => {
+    expect(formatCacheSize(0)).toBe("0 B");
+    expect(formatCacheSize(512)).toBe("512 B");
+    expect(formatCacheSize(2048)).toBe("2.0 KB");
+    expect(formatCacheSize(1_659_067)).toBe("1.6 MB");
+    expect(formatCacheSize(28_079_181)).toBe("26.8 MB");
+  });
+});
+
+describe("modelCache Cache Storage helpers", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("returns supported=false when Cache Storage is unavailable", async () => {
+    vi.stubGlobal("caches", undefined);
+    const result = await inspectModelCache();
+    expect(result.supported).toBe(false);
+    expect(result.totalCachedBytes).toBe(0);
+    expect(result.entries.map(e => e.key)).toEqual(["migan", "span2x", "span4x", "cutout"]);
+    expect(result.entries.every(e => !e.cached)).toBe(true);
+  });
+
+  it("inspects cached entries, computes total size, and deletes single or all entries", async () => {
+    const store = new Map<string, Response>();
+    store.set(
+      MODEL_CATALOG.migan.url,
+      new Response(new Uint8Array(1024 * 1024), {
+        headers: { "content-length": String(1024 * 1024) }
+      })
+    );
+    store.set(
+      MODEL_CATALOG.span2x.url,
+      new Response(new Uint8Array(512 * 1024))
+    );
+
+    const cacheDelete = vi.fn(async (url: string) => store.delete(url));
+    const cachesDelete = vi.fn(async (name: string) => {
+      if (name === MODEL_CACHE_NAME) {
+        store.clear();
+        return true;
+      }
+      return true;
+    });
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => [MODEL_CACHE_NAME, "migan-model-v1"]),
+      delete: cachesDelete,
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => store.get(url)),
+        delete: cacheDelete
+      }))
+    });
+
+    const initial = await inspectModelCache();
+    expect(initial.supported).toBe(true);
+    expect(initial.totalCachedBytes).toBe(1024 * 1024 + 512 * 1024);
+    expect(initial.entries.find(e => e.key === "migan")?.cached).toBe(true);
+    expect(initial.entries.find(e => e.key === "span2x")?.cached).toBe(true);
+    expect(initial.entries.find(e => e.key === "span4x")?.cached).toBe(false);
+
+    const deletedOne = await deleteCachedModel("span2x");
+    expect(deletedOne).toBe(true);
+    expect(cacheDelete).toHaveBeenCalledWith(MODEL_CATALOG.span2x.url);
+
+    const afterSingleDelete = await inspectModelCache();
+    expect(afterSingleDelete.entries.find(e => e.key === "span2x")?.cached).toBe(false);
+    expect(afterSingleDelete.entries.find(e => e.key === "migan")?.cached).toBe(true);
+
+    const clearedAll = await clearAllCachedModels();
+    expect(clearedAll).toBe(true);
+    expect(cachesDelete).toHaveBeenCalledWith(MODEL_CACHE_NAME);
+    expect(cachesDelete).toHaveBeenCalledWith("migan-model-v1");
+  });
+});
