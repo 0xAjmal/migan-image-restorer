@@ -28,6 +28,14 @@ import {
   type YuNetRawOutputs
 } from "../utils/faceRestore";
 import { verifyIntegrity } from "../utils/sha256";
+import {
+  decodeSamLogitsToMaskPatch,
+  preprocessRgbaForSam,
+  SAM_IMAGE_SIZE,
+  scalePromptPointsForSam,
+  selectBestMaskIndex,
+  type SegmentPromptPoint
+} from "../utils/segmentMask";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache";
 
 const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
@@ -160,6 +168,22 @@ export const CUTOUT_MODEL: ModelAsset = {
   label: MODEL_CATALOG.cutout.label
 };
 
+export const SAM_ENCODER_MODEL: ModelAsset = {
+  localFile: MODEL_CATALOG.samEncoder.localFile,
+  url: MODEL_CATALOG.samEncoder.url,
+  sha256: MODEL_CATALOG.samEncoder.sha256,
+  maxBytes: MODEL_CATALOG.samEncoder.maxBytes,
+  label: MODEL_CATALOG.samEncoder.label
+};
+
+export const SAM_DECODER_MODEL: ModelAsset = {
+  localFile: MODEL_CATALOG.samDecoder.localFile,
+  url: MODEL_CATALOG.samDecoder.url,
+  sha256: MODEL_CATALOG.samDecoder.sha256,
+  maxBytes: MODEL_CATALOG.samDecoder.maxBytes,
+  label: MODEL_CATALOG.samDecoder.label
+};
+
 type Engine = "webgpu" | "wasm";
 type EnhanceModelKey = keyof typeof ENHANCE_MODELS;
 
@@ -228,6 +252,35 @@ interface CutoutRequest {
   inferenceTimeoutMs?: number;
 }
 
+interface SegmentEncodeRequest {
+  type: "segmentEncode";
+  requestId: number;
+  ortPath: string;
+  engine: Engine;
+  imageVersion: number;
+  width: number;
+  height: number;
+  imageRgba: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
+}
+
+interface SegmentDecodeRequest {
+  type: "segmentDecode";
+  requestId: number;
+  ortPath: string;
+  engine: Engine;
+  imageVersion: number;
+  points: SegmentPromptPoint[];
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
+}
+
+interface ClearSegmentEmbeddingRequest {
+  type: "clearSegmentEmbedding";
+  requestId: number;
+}
+
 interface ClearCacheRequest {
   type: "clearCache";
   requestId: number;
@@ -245,6 +298,9 @@ type WorkerRequest =
   | FaceRestoreRequest
   | SharpenRequest
   | CutoutRequest
+  | SegmentEncodeRequest
+  | SegmentDecodeRequest
+  | ClearSegmentEmbeddingRequest
   | ClearCacheRequest
   | CancelRequest;
 
@@ -276,6 +332,33 @@ const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_C
 const inFlightRequestIds = new Set<number>();
 const cancelledRequestIds = new Set<number>();
 const activeDownloadControllers = new Map<number, AbortController>();
+
+interface CachedSegmentEmbedding {
+  imageVersion: number;
+  width: number;
+  height: number;
+  resizedW: number;
+  resizedH: number;
+  imageEmbeddings: ort.Tensor;
+  imagePositionalEmbeddings: ort.Tensor;
+}
+
+let cachedSegmentEmbedding: CachedSegmentEmbedding | null = null;
+
+function disposeSegmentEmbedding(): void {
+  if (!cachedSegmentEmbedding) return;
+  try {
+    cachedSegmentEmbedding.imageEmbeddings.dispose();
+  } catch {
+    // Ignore already-disposed tensors.
+  }
+  try {
+    cachedSegmentEmbedding.imagePositionalEmbeddings.dispose();
+  } catch {
+    // Ignore already-disposed tensors.
+  }
+  cachedSegmentEmbedding = null;
+}
 
 function isCancelled(requestId: number): boolean {
   return cancelledRequestIds.has(requestId);
@@ -1184,6 +1267,332 @@ async function handleCutout(msg: CutoutRequest, onEngineResolved?: (engine: Engi
   }
 }
 
+async function handleSegmentEncode(
+  msg: SegmentEncodeRequest,
+  onEngineResolved?: (engine: Engine) => void
+) {
+  const { width: w, height: h, requestId, imageVersion } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
+
+  throwIfCancelled(requestId);
+  if (
+    cachedSegmentEmbedding &&
+    cachedSegmentEmbedding.imageVersion === imageVersion &&
+    cachedSegmentEmbedding.width === w &&
+    cachedSegmentEmbedding.height === h
+  ) {
+    self.postMessage({
+      type: "segmentEncoded",
+      requestId,
+      imageVersion,
+      width: w,
+      height: h,
+      engine: msg.engine,
+      cached: true
+    });
+    return;
+  }
+
+  let { session, effectiveEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    SAM_ENCODER_MODEL,
+    sessionCreateTimeoutMs
+  );
+  onEngineResolved?.(effectiveEngine);
+  throwIfCancelled(requestId);
+
+  if (session.inputNames.length < 1 || session.outputNames.length < 2) {
+    throw new Error(`Invalid ONNX model I/O contract for ${SAM_ENCODER_MODEL.label}`);
+  }
+
+  self.postMessage({
+    type: "status",
+    requestId,
+    message: `Preparing ${w.toLocaleString()} × ${h.toLocaleString()} image for object selection…`
+  });
+
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+  const { pixelValues, resizedW, resizedH } = preprocessRgbaForSam(srcRgba, w, h, SAM_IMAGE_SIZE);
+  const inTensor = new ort.Tensor("float32", pixelValues, [1, 3, SAM_IMAGE_SIZE, SAM_IMAGE_SIZE]);
+  let outMap: Record<string, ort.Tensor> | undefined;
+  let stored = false;
+
+  try {
+    const runEncode = async (activeSession: ort.InferenceSession, eng: Engine) => {
+      throwIfCancelled(requestId);
+      const inputName = activeSession.inputNames[0];
+      self.postMessage({
+        type: "status",
+        requestId,
+        message: `Encoding image embedding (${eng.toUpperCase()})…`
+      });
+      const result = await runWithTimeout(
+        activeSession.run({ [inputName]: inTensor }),
+        inferenceTimeoutMs,
+        `SlimSAM image encoding (${eng.toUpperCase()})`
+      );
+      return result;
+    };
+
+    try {
+      outMap = await runEncode(session, effectiveEngine);
+    } catch (err) {
+      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
+        throw err;
+      }
+      if (effectiveEngine === "webgpu") {
+        const reason = err instanceof Error ? err.message : String(err);
+        self.postMessage({
+          type: "status",
+          requestId,
+          message: `WebGPU execution failed (${reason}); falling back to WASM…`
+        });
+        const fallback = await getSession(
+          requestId,
+          msg.ortPath,
+          "wasm",
+          SAM_ENCODER_MODEL,
+          sessionCreateTimeoutMs
+        );
+        session = fallback.session;
+        effectiveEngine = fallback.effectiveEngine;
+        onEngineResolved?.(effectiveEngine);
+        outMap = await runEncode(session, effectiveEngine);
+      } else {
+        throw err;
+      }
+    }
+
+    throwIfCancelled(requestId);
+
+    const embName = session.outputNames.includes("image_embeddings")
+      ? "image_embeddings"
+      : session.outputNames[0];
+    const posName = session.outputNames.includes("image_positional_embeddings")
+      ? "image_positional_embeddings"
+      : session.outputNames[1];
+    const imageEmbeddings = outMap[embName];
+    const imagePositionalEmbeddings = outMap[posName];
+
+    if (!imageEmbeddings || !imagePositionalEmbeddings) {
+      throw new Error(`SlimSAM encoder returned incomplete embeddings (${Object.keys(outMap).join(", ")})`);
+    }
+
+    for (const [k, tensor] of Object.entries(outMap)) {
+      if (k !== embName && k !== posName) {
+        tensor?.dispose();
+      }
+    }
+
+    disposeSegmentEmbedding();
+    cachedSegmentEmbedding = {
+      imageVersion,
+      width: w,
+      height: h,
+      resizedW,
+      resizedH,
+      imageEmbeddings,
+      imagePositionalEmbeddings
+    };
+    stored = true;
+
+    self.postMessage({
+      type: "segmentEncoded",
+      requestId,
+      imageVersion,
+      width: w,
+      height: h,
+      engine: effectiveEngine,
+      cached: false
+    });
+  } finally {
+    inTensor.dispose();
+    if (!stored && outMap) {
+      for (const tensor of Object.values(outMap)) {
+        try {
+          tensor?.dispose();
+        } catch {
+          // Ignore disposal errors.
+        }
+      }
+    }
+  }
+}
+
+async function handleSegmentDecode(
+  msg: SegmentDecodeRequest,
+  onEngineResolved?: (engine: Engine) => void
+) {
+  const { requestId, imageVersion, points } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+
+  throwIfCancelled(requestId);
+  const cached = cachedSegmentEmbedding;
+  if (!cached || cached.imageVersion !== imageVersion) {
+    throw new Error("Cached SAM image embedding is missing or stale for this image.");
+  }
+
+  if (!points || points.length === 0) {
+    self.postMessage({
+      type: "segmentDecoded",
+      requestId,
+      imageVersion,
+      patch: null,
+      iouScore: 0,
+      engine: msg.engine
+    });
+    return;
+  }
+
+  let { session, effectiveEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    SAM_DECODER_MODEL,
+    sessionCreateTimeoutMs
+  );
+  onEngineResolved?.(effectiveEngine);
+  throwIfCancelled(requestId);
+
+  const { coords, labels } = scalePromptPointsForSam(
+    points,
+    cached.width,
+    cached.height,
+    cached.resizedW,
+    cached.resizedH
+  );
+  const n = points.length;
+  const pointsTensor = new ort.Tensor("float32", coords, [1, 1, n, 2]);
+  const labelsTensor = new ort.Tensor("int64", labels, [1, 1, n]);
+  let outMap: Record<string, ort.Tensor> | undefined;
+
+  try {
+    const runDecode = async (activeSession: ort.InferenceSession, eng: Engine) => {
+      throwIfCancelled(requestId);
+      const feeds: Record<string, ort.Tensor> = {
+        input_points: pointsTensor,
+        input_labels: labelsTensor,
+        image_embeddings: cached.imageEmbeddings,
+        image_positional_embeddings: cached.imagePositionalEmbeddings
+      };
+      const result = await runWithTimeout(
+        activeSession.run(feeds),
+        inferenceTimeoutMs,
+        `SlimSAM mask decode (${eng.toUpperCase()})`
+      );
+      throwIfCancelled(requestId);
+      return result;
+    };
+
+    try {
+      outMap = await runDecode(session, effectiveEngine);
+    } catch (err) {
+      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
+        throw err;
+      }
+      if (effectiveEngine === "webgpu") {
+        const reason = err instanceof Error ? err.message : String(err);
+        self.postMessage({
+          type: "status",
+          requestId,
+          message: `WebGPU execution failed (${reason}); falling back to WASM…`
+        });
+        const fallback = await getSession(
+          requestId,
+          msg.ortPath,
+          "wasm",
+          SAM_DECODER_MODEL,
+          sessionCreateTimeoutMs
+        );
+        session = fallback.session;
+        effectiveEngine = fallback.effectiveEngine;
+        onEngineResolved?.(effectiveEngine);
+        outMap = await runDecode(session, effectiveEngine);
+      } else {
+        throw err;
+      }
+    }
+
+    const iouName = session.outputNames.includes("iou_scores") ? "iou_scores" : session.outputNames[0];
+    const maskName = session.outputNames.includes("pred_masks") ? "pred_masks" : session.outputNames[1];
+    const iouTensor = outMap[iouName];
+    const maskTensor = outMap[maskName];
+
+    if (!iouTensor || !maskTensor || maskTensor.dims.length < 4) {
+      throw new Error(
+        `Unexpected SlimSAM decoder output shape: ${maskTensor?.type ?? "none"} [${maskTensor?.dims?.join(", ") ?? "none"}]`
+      );
+    }
+
+    const iouScores = iouTensor.data as Float32Array;
+    const bestIdx = selectBestMaskIndex(iouScores);
+    const iouScore = Number(iouScores[bestIdx] ?? 0);
+    const dims = maskTensor.dims;
+    const maskH = Number(dims[dims.length - 2]);
+    const maskW = Number(dims[dims.length - 1]);
+    const predMasks = maskTensor.data as Float32Array;
+
+    const patch = decodeSamLogitsToMaskPatch(
+      predMasks,
+      bestIdx,
+      maskW,
+      maskH,
+      cached.resizedW,
+      cached.resizedH,
+      cached.width,
+      cached.height,
+      0,
+      SAM_IMAGE_SIZE
+    );
+
+    throwIfCancelled(requestId);
+    if (patch) {
+      self.postMessage(
+        {
+          type: "segmentDecoded",
+          requestId,
+          imageVersion,
+          patch: { rect: patch.rect, data: patch.data.buffer },
+          iouScore,
+          engine: effectiveEngine
+        },
+        { transfer: [patch.data.buffer] }
+      );
+    } else {
+      self.postMessage({
+        type: "segmentDecoded",
+        requestId,
+        imageVersion,
+        patch: null,
+        iouScore,
+        engine: effectiveEngine
+      });
+    }
+  } finally {
+    pointsTensor.dispose();
+    labelsTensor.dispose();
+    if (outMap) {
+      for (const tensor of Object.values(outMap)) {
+        try {
+          tensor?.dispose();
+        } catch {
+          // Ignore disposal errors.
+        }
+      }
+    }
+  }
+}
+
 async function handleClearCache(msg: ClearCacheRequest) {
   if (msg.modelKey) {
     const entry = MODEL_CATALOG[msg.modelKey];
@@ -1191,7 +1600,11 @@ async function handleClearCache(msg: ClearCacheRequest) {
       await sessionCache.deleteByPredicate(key => key.endsWith(`:${entry.url}`));
       await deleteCachedModel(msg.modelKey);
     }
+    if (msg.modelKey === "samEncoder" || msg.modelKey === "samDecoder") {
+      disposeSegmentEmbedding();
+    }
   } else {
+    disposeSegmentEmbedding();
     await sessionCache.clear();
     await clearAllCachedModels();
   }
@@ -1210,6 +1623,14 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       activeDownloadControllers.get(msg.requestId)?.abort();
     } else {
       self.postMessage({ type: "cancelled", requestId: msg.requestId });
+    }
+    return;
+  }
+
+  if (msg.type === "clearSegmentEmbedding") {
+    disposeSegmentEmbedding();
+    if (msg.requestId > 0) {
+      self.postMessage({ type: "segmentEmbeddingCleared", requestId: msg.requestId });
     }
     return;
   }
@@ -1237,6 +1658,14 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     operation = "cutout";
     modelKey = "cutout";
     activeEngine = msg.engine;
+  } else if (msg.type === "segmentEncode") {
+    operation = "segment";
+    modelKey = "samEncoder";
+    activeEngine = msg.engine;
+  } else if (msg.type === "segmentDecode") {
+    operation = "segment";
+    modelKey = "samDecoder";
+    activeEngine = msg.engine;
   }
 
   const onEngineResolved = (resolved: Engine) => {
@@ -1255,6 +1684,10 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleSharpen(msg);
     } else if (msg.type === "cutout") {
       await handleCutout(msg, onEngineResolved);
+    } else if (msg.type === "segmentEncode") {
+      await handleSegmentEncode(msg, onEngineResolved);
+    } else if (msg.type === "segmentDecode") {
+      await handleSegmentDecode(msg, onEngineResolved);
     } else if (msg.type === "clearCache") {
       await handleClearCache(msg);
     }

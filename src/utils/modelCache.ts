@@ -2,7 +2,7 @@ import modelManifest from "../models/manifest.json";
 
 export const MODEL_CACHE_NAME = "migan-model-v2";
 
-export type ModelKey = "migan" | "span2x" | "span4x" | "cutout";
+export type ModelKey = "migan" | "span2x" | "span4x" | "cutout" | "samEncoder" | "samDecoder";
 
 export interface ModelCatalogEntry {
   key: ModelKey;
@@ -47,6 +47,22 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     label: "ORMBG Cutout (~42 MB)",
     ...modelManifest.cutout,
     maxBytes: 44_315_205
+  },
+  samEncoder: {
+    key: "samEncoder",
+    name: "SlimSAM Encoder",
+    approxSize: "~8.5 MB",
+    label: "SlimSAM Encoder (~8.5 MB)",
+    ...modelManifest.samEncoder,
+    maxBytes: 8_882_165
+  },
+  samDecoder: {
+    key: "samDecoder",
+    name: "SlimSAM Decoder",
+    approxSize: "~4.7 MB",
+    label: "SlimSAM Decoder (~4.7 MB)",
+    ...modelManifest.samDecoder,
+    maxBytes: 4_903_810
   }
 };
 
@@ -54,7 +70,9 @@ export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.migan,
   MODEL_CATALOG.span2x,
   MODEL_CATALOG.span4x,
-  MODEL_CATALOG.cutout
+  MODEL_CATALOG.cutout,
+  MODEL_CATALOG.samEncoder,
+  MODEL_CATALOG.samDecoder
 ];
 
 export interface ModelCacheEntryStatus {

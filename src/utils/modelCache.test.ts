@@ -29,8 +29,16 @@ describe("modelCache Cache Storage helpers", () => {
     const result = await inspectModelCache();
     expect(result.supported).toBe(false);
     expect(result.totalCachedBytes).toBe(0);
-    expect(result.entries.map(e => e.key)).toEqual(["migan", "span2x", "span4x", "cutout"]);
+    expect(result.entries.map(e => e.key)).toEqual([
+      "migan",
+      "span2x",
+      "span4x",
+      "cutout",
+      "samEncoder",
+      "samDecoder"
+    ]);
     expect(result.entries.every(e => !e.cached)).toBe(true);
+    expect(MODEL_CATALOG.samEncoder.maxBytes + MODEL_CATALOG.samDecoder.maxBytes).toBeLessThan(45 * 1024 * 1024);
   });
 
   it("inspects cached entries, computes total size, and deletes single or all entries", async () => {

@@ -142,6 +142,9 @@ export class WorkerRequestController {
       type === "cancelled" ||
       type === "result" ||
       type === "cutoutResult" ||
+      type === "segmentEncoded" ||
+      type === "segmentDecoded" ||
+      type === "segmentEmbeddingCleared" ||
       type === "error"
     ) {
       if (this.pendingCancelIds.has(requestId)) {
@@ -272,6 +275,19 @@ export class WorkerRequestController {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  /**
+   * Sends a fire-and-forget notification to an already-running worker without
+   * spawning a new worker or interrupting an active request.
+   */
+  postNotification(payload: Record<string, unknown>): void {
+    if (!this.worker) return;
+    try {
+      this.worker.postMessage({ ...payload, requestId: 0 });
+    } catch {
+      // Ignore notification errors on closed workers.
+    }
   }
 
   /**

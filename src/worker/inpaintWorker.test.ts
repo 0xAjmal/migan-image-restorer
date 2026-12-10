@@ -7,6 +7,8 @@ import {
   FACE_DETECT_MODEL,
   FACE_RESTORE_MODEL,
   MIGAN_MODEL,
+  SAM_DECODER_MODEL,
+  SAM_ENCODER_MODEL,
   streamDownload
 } from "./inpaintWorker";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache, type ReleasableSession } from "./sessionCache";
@@ -84,6 +86,50 @@ function makeMockSession(id: string) {
         }
       };
     }
+    if (id.includes("samEncoder")) {
+      return {
+        image_embeddings: {
+          type: "float32",
+          dims: [1, 256, 64, 64],
+          data: new Float32Array(256 * 64 * 64).fill(0.25),
+          dispose: vi.fn()
+        },
+        image_positional_embeddings: {
+          type: "float32",
+          dims: [1, 256, 64, 64],
+          data: new Float32Array(256 * 64 * 64).fill(0.5),
+          dispose: vi.fn()
+        }
+      };
+    }
+    if (id.includes("samDecoder")) {
+      const maskSize = 256;
+      const predMasks = new Float32Array(3 * maskSize * maskSize).fill(-4);
+      const bestOffset = 1 * maskSize * maskSize;
+      const hasNegative =
+        "input_labels" in feeds &&
+        Array.from((feeds.input_labels as unknown as { data: BigInt64Array }).data).some(v => v === 0n);
+      const yEnd = hasNegative ? 120 : 180;
+      for (let y = 64; y < yEnd; y++) {
+        for (let x = 64; x < 180; x++) {
+          predMasks[bestOffset + y * maskSize + x] = 5;
+        }
+      }
+      return {
+        iou_scores: {
+          type: "float32",
+          dims: [1, 1, 3],
+          data: new Float32Array([0.65, 0.94, 0.72]),
+          dispose: vi.fn()
+        },
+        pred_masks: {
+          type: "float32",
+          dims: [1, 1, 3, maskSize, maskSize],
+          data: predMasks,
+          dispose: vi.fn()
+        }
+      };
+    }
     const scale = id.includes("span4x") ? 4 : id.includes("denoise") ? 1 : 2;
     const outH = h * scale;
     const outW = w * scale;
@@ -103,11 +149,19 @@ function makeMockSession(id: string) {
       ? ["image", "mask"]
       : id.includes("faceRestore")
       ? ["x", "w"]
+      : id.includes("samEncoder")
+      ? ["pixel_values"]
+      : id.includes("samDecoder")
+      ? ["input_points", "input_labels", "image_embeddings", "image_positional_embeddings"]
       : ["input"],
     outputNames: id.includes("migan")
       ? ["result"]
       : id.includes("faceRestore")
       ? ["y", "logits"]
+      : id.includes("samEncoder")
+      ? ["image_embeddings", "image_positional_embeddings"]
+      : id.includes("samDecoder")
+      ? ["iou_scores", "pred_masks"]
       : ["output"],
     run,
     release
@@ -218,6 +272,10 @@ describe("inpaintWorker LRU session cache integration", () => {
     "https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx";
   const FACE_RESTORE_URL =
     "https://huggingface.co/Oil3/faster_codeformer_onnx/resolve/bdc482f87050fd09e5ce80f3c12dab6d4057b846/CodeFormerFP16.onnx";
+  const SAM_ENCODER_URL =
+    "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/5850ab45f587c112167512ffef949107115e26a0/onnx/vision_encoder_quantized.onnx";
+  const SAM_DECODER_URL =
+    "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/5850ab45f587c112167512ffef949107115e26a0/onnx/prompt_encoder_mask_decoder_quantized.onnx";
 
   const EXPECTED_HASHES: Record<number, string> = {
     1: "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
@@ -225,7 +283,9 @@ describe("inpaintWorker LRU session cache integration", () => {
     3: "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce",
     4: "fa7a85412634b30e078299aafc9a9d4074358f1a5abcd8f17a8355715a258c51",
     5: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
-    6: "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f"
+    6: "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f",
+    7: "cce23c7b2e5d4f330932738fb67ba518e04b0d99ccdd1cccd22a7da4e01f2971",
+    8: "cb90b279f549d2cab7fd6e20c38522438c65d84bdcca3d2a764cff7d857fdce2"
   };
 
   const MODEL_BYTES: Record<string, Uint8Array> = {
@@ -234,7 +294,9 @@ describe("inpaintWorker LRU session cache integration", () => {
     [SPAN4X_URL]: new Uint8Array([3, 0, 1, 2]),
     [DENOISE_URL]: new Uint8Array([4, 0, 1, 2]),
     [FACE_DETECT_URL]: new Uint8Array([5, 0, 1, 2]),
-    [FACE_RESTORE_URL]: new Uint8Array([6, 0, 1, 2])
+    [FACE_RESTORE_URL]: new Uint8Array([6, 0, 1, 2]),
+    [SAM_ENCODER_URL]: new Uint8Array([7, 0, 1, 2]),
+    [SAM_DECODER_URL]: new Uint8Array([8, 0, 1, 2])
   };
 
   type CreateSessionFn = (
@@ -273,7 +335,11 @@ describe("inpaintWorker LRU session cache integration", () => {
           ? options?.detectFace
             ? "faceDetect:withFace"
             : "faceDetect:noFace"
-          : "faceRestore";
+          : tag === 6
+          ? "faceRestore"
+          : tag === 7
+          ? "samEncoder"
+          : "samDecoder";
       const provider = sessionOpts?.executionProviders?.[0] ?? "wasm";
       const session = makeMockSession(`${provider}:${modelName}#${createdSessions.length + 1}`);
       createdSessions.push(session);
@@ -842,6 +908,169 @@ describe("inpaintWorker LRU session cache integration", () => {
     const center = (32 * 64 + 32) * 4;
     expect(out[center]).toBeGreaterThan(40);
   });
+
+  it("caches SlimSAM image embeddings by imageVersion and decodes include/exclude refinements without re-encoding", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const w = 128;
+    const h = 128;
+
+    await dispatch({
+      type: "segmentEncode",
+      requestId: 101,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 1,
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+
+    const encMsg1 = postedMessages.find(m => m.requestId === 101 && m.type === "segmentEncoded");
+    expect(encMsg1).toBeDefined();
+    expect(encMsg1!.cached).toBe(false);
+    const encSession = createdSessions.find(s => s.id.includes("samEncoder"))!;
+    expect(encSession.run).toHaveBeenCalledTimes(1);
+
+    // Repeating segmentEncode for the same imageVersion must reuse cached embedding without running encoder
+    await dispatch({
+      type: "segmentEncode",
+      requestId: 102,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 1,
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+    const encMsg2 = postedMessages.find(m => m.requestId === 102 && m.type === "segmentEncoded");
+    expect(encMsg2!.cached).toBe(true);
+    expect(encSession.run).toHaveBeenCalledTimes(1);
+
+    // Decode with a positive include point
+    await dispatch({
+      type: "segmentDecode",
+      requestId: 103,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 1,
+      points: [{ x: 64, y: 64, label: 1 }]
+    });
+    const decMsg1 = postedMessages.find(m => m.requestId === 103 && m.type === "segmentDecoded");
+    expect(decMsg1).toBeDefined();
+    const patch1 = decMsg1!.patch as { rect: { x: number; y: number; w: number; h: number }; data: ArrayBuffer };
+    expect(patch1.rect.h).toBeGreaterThan(40);
+    expect(encSession.run).toHaveBeenCalledTimes(1);
+
+    // Refine with a negative exclude point — still uses cached embedding without re-encoding
+    await dispatch({
+      type: "segmentDecode",
+      requestId: 104,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 1,
+      points: [
+        { x: 64, y: 64, label: 1 },
+        { x: 64, y: 100, label: 0 }
+      ]
+    });
+    const decMsg2 = postedMessages.find(m => m.requestId === 104 && m.type === "segmentDecoded");
+    const patch2 = decMsg2!.patch as { rect: { x: number; y: number; w: number; h: number }; data: ArrayBuffer };
+    expect(patch2.rect.h).toBeLessThan(patch1.rect.h);
+    expect(encSession.run).toHaveBeenCalledTimes(1);
+
+    // Clearing embedding invalidates cached tensors and causes stale decode to fail cleanly
+    await dispatch({ type: "clearSegmentEmbedding", requestId: 105 });
+    expect(postedMessages.some(m => m.requestId === 105 && m.type === "segmentEmbeddingCleared")).toBe(true);
+
+    await workerSelf.onmessage!({
+      data: {
+        type: "segmentDecode",
+        requestId: 106,
+        ortPath: "https://example.test/ort/",
+        engine: "webgpu",
+        imageVersion: 1,
+        points: [{ x: 64, y: 64, label: 1 }]
+      }
+    } as MessageEvent);
+    expect(postedMessages.some(m => m.requestId === 106 && m.type === "error")).toBe(true);
+  });
+
+  it("disposes ONNX tensors cleanly when an in-flight segmentEncode is cancelled", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const w = 64;
+    const h = 64;
+
+    // Warm up encoder session so we can intercept run()
+    await dispatch({
+      type: "segmentEncode",
+      requestId: 200,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 1,
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+
+    const encSession = createdSessions.find(s => s.id.includes("samEncoder"))!;
+    const embDispose = vi.fn();
+    const posDispose = vi.fn();
+    let resolveStarted!: () => void;
+    const started = new Promise<void>(r => { resolveStarted = r; });
+    let releaseRun!: () => void;
+    const gate = new Promise<void>(r => { releaseRun = r; });
+
+    encSession.run.mockImplementationOnce(async () => {
+      resolveStarted();
+      await gate;
+      return {
+        image_embeddings: { type: "float32", dims: [1, 256, 64, 64], data: new Float32Array(1), dispose: embDispose },
+        image_positional_embeddings: { type: "float32", dims: [1, 256, 64, 64], data: new Float32Array(1), dispose: posDispose }
+      };
+    });
+
+    const encodePromise = workerSelf.onmessage!({
+      data: {
+        type: "segmentEncode",
+        requestId: 201,
+        ortPath: "https://example.test/ort/",
+        engine: "webgpu",
+        imageVersion: 2,
+        width: w,
+        height: h,
+        imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+      }
+    } as MessageEvent);
+
+    await started;
+    await workerSelf.onmessage!({ data: { type: "cancel", requestId: 201 } } as MessageEvent);
+    releaseRun();
+    await encodePromise;
+
+    expect(postedMessages.some(m => m.requestId === 201 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 201 && m.type === "segmentEncoded")).toBe(false);
+    expect(embDispose).toHaveBeenCalledTimes(1);
+    expect(posDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces MAX_OUTPUT_PIXELS memory guard in segmentEncode", async () => {
+    await loadWorker({ webgpuAvailable: false });
+    await workerSelf.onmessage!({
+      data: {
+        type: "segmentEncode",
+        requestId: 202,
+        ortPath: "https://example.test/ort/",
+        engine: "wasm",
+        imageVersion: 3,
+        width: 10000,
+        height: 10000,
+        imageRgba: new ArrayBuffer(0)
+      }
+    } as MessageEvent);
+    const errMsg = postedMessages.find(m => m.requestId === 202 && m.type === "error");
+    expect(errMsg).toBeDefined();
+    expect(errMsg!.code).toBe("memory_guard");
+  });
 });
 
 describe("classifyWorkerError", () => {
@@ -865,6 +1094,8 @@ describe("ModelAsset maxBytes definitions", () => {
     expect(CUTOUT_MODEL.maxBytes).toBe(44_315_205);
     expect(FACE_DETECT_MODEL.maxBytes).toBe(232_589);
     expect(FACE_RESTORE_MODEL.maxBytes).toBe(188_577_164);
+    expect(SAM_ENCODER_MODEL.maxBytes).toBe(8_882_165);
+    expect(SAM_DECODER_MODEL.maxBytes).toBe(4_903_810);
   });
 });
 

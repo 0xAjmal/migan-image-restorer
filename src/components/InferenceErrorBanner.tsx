@@ -22,6 +22,7 @@ function getModelDisplayName(error: InferenceErrorState): string {
 function getOperationLabel(operation: InferenceErrorState["operation"]): string {
   if (operation === "enhance") return "Enhance";
   if (operation === "cutout") return "Cutout";
+  if (operation === "segment") return "Object selection";
   return "Restore";
 }
 
