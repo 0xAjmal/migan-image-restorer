@@ -40,6 +40,7 @@ const PRESETS: ExportPreset[] = [
 interface ExportModalProps {
   sourceCanvas: HTMLCanvasElement;
   defaultName: string;
+  sourceHasTransparency?: boolean;
   onClose: () => void;
   onSaveProjectArchive?: () => Promise<void>;
 }
@@ -59,6 +60,7 @@ function formatLabel(format: ExportFormat): string {
 export function ExportModal({
   sourceCanvas,
   defaultName,
+  sourceHasTransparency = true,
   onClose,
   onSaveProjectArchive
 }: ExportModalProps) {
@@ -512,7 +514,9 @@ export function ExportModal({
 
             <label className="field">Background / Alpha
               <select value={bgMode} onChange={e => setBgMode(e.target.value as ExportBgMode)}>
-                <option value="transparent" disabled={!transparencySupported}>Preserve transparency</option>
+                <option value="transparent" disabled={!transparencySupported}>
+                  {sourceHasTransparency ? "Preserve transparency" : "Keep rendered backdrop"}
+                </option>
                 <option value="white">White</option>
                 <option value="black">Black</option>
                 <option value="custom">Custom color</option>

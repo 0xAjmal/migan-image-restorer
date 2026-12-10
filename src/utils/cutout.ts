@@ -301,10 +301,6 @@ export function applyAlphaMatteToRgbaInto<T extends Uint8ClampedArray>(
   return out;
 }
 
-/**
- * Applies a refined [0..255] alpha matte to source RGBA pixels without mutating RGB channels.
- * Returns an exclusively owned ArrayBuffer-backed array for zero-copy ImageData wrapping.
- */
 export function applyAlphaMatteToRgba(
   srcRgba: Uint8ClampedArray,
   matte: Uint8ClampedArray
@@ -370,6 +366,200 @@ export function resizeAlphaUint8(
         alpha[row1 + x1] * fx * fy;
 
       out[dstRow + dx] = Math.max(0, Math.min(255, Math.round(v)));
+    }
+  }
+  return out;
+}
+
+export type CutoutBackdropMode = "transparent" | "solid" | "gradient" | "image" | "blur";
+export type CutoutGradientType = "linear" | "radial";
+export type MaskHandoffSelection = "subject" | "background";
+
+export interface CutoutDropShadowOptions {
+  enabled: boolean;
+  opacity: number;
+  blur: number;
+  offsetX: number;
+  offsetY: number;
+  color?: string;
+}
+
+export interface CutoutBackdropOptions {
+  mode: CutoutBackdropMode;
+  solidColor?: string;
+  gradientType?: CutoutGradientType;
+  gradientStart?: string;
+  gradientEnd?: string;
+  gradientAngle?: number;
+  blurRadius?: number;
+  backgroundRgba?: Uint8ClampedArray;
+}
+
+export interface CutoutCompositeOptions {
+  backdrop: CutoutBackdropOptions;
+  shadow?: CutoutDropShadowOptions;
+}
+
+/**
+ * Parses a 3-digit or 6-digit hex color string into [R, G, B] in [0..255].
+ */
+export function parseHexColor(hex: string, fallback: [number, number, number] = [0, 0, 0]): [number, number, number] {
+  const clean = hex.trim().replace(/^#/, "");
+  if (/^[0-9a-f]{3}$/i.test(clean)) {
+    return [
+      parseInt(clean[0] + clean[0], 16),
+      parseInt(clean[1] + clean[1], 16),
+      parseInt(clean[2] + clean[2], 16)
+    ];
+  }
+  if (/^[0-9a-f]{6}$/i.test(clean)) {
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16)
+    ];
+  }
+  return fallback;
+}
+
+/**
+ * Fast O(w*h) single-pass separable box blur on RGBA pixels.
+ */
+function boxBlurRgbaPass(src: Uint8ClampedArray, w: number, h: number, radius: number): Uint8ClampedArray {
+  if (radius <= 0 || w <= 0 || h <= 0) return new Uint8ClampedArray(src);
+  const r = Math.max(1, Math.round(radius));
+  const tmp = new Uint8ClampedArray(w * h * 4);
+  const dst = new Uint8ClampedArray(w * h * 4);
+  const windowSize = r * 2 + 1;
+
+  // Horizontal pass
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    let sumA = 0;
+    for (let k = -r; k <= r; k++) {
+      const idx = (row + Math.max(0, Math.min(w - 1, k))) * 4;
+      sumR += src[idx];
+      sumG += src[idx + 1];
+      sumB += src[idx + 2];
+      sumA += src[idx + 3];
+    }
+    for (let x = 0; x < w; x++) {
+      const outIdx = (row + x) * 4;
+      tmp[outIdx] = Math.round(sumR / windowSize);
+      tmp[outIdx + 1] = Math.round(sumG / windowSize);
+      tmp[outIdx + 2] = Math.round(sumB / windowSize);
+      tmp[outIdx + 3] = Math.round(sumA / windowSize);
+
+      const remIdx = (row + Math.max(0, Math.min(w - 1, x - r))) * 4;
+      const addIdx = (row + Math.max(0, Math.min(w - 1, x + r + 1))) * 4;
+      sumR += src[addIdx] - src[remIdx];
+      sumG += src[addIdx + 1] - src[remIdx + 1];
+      sumB += src[addIdx + 2] - src[remIdx + 2];
+      sumA += src[addIdx + 3] - src[remIdx + 3];
+    }
+  }
+
+  // Vertical pass
+  for (let x = 0; x < w; x++) {
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    let sumA = 0;
+    for (let k = -r; k <= r; k++) {
+      const idx = (Math.max(0, Math.min(h - 1, k)) * w + x) * 4;
+      sumR += tmp[idx];
+      sumG += tmp[idx + 1];
+      sumB += tmp[idx + 2];
+      sumA += tmp[idx + 3];
+    }
+    for (let y = 0; y < h; y++) {
+      const outIdx = (y * w + x) * 4;
+      dst[outIdx] = Math.round(sumR / windowSize);
+      dst[outIdx + 1] = Math.round(sumG / windowSize);
+      dst[outIdx + 2] = Math.round(sumB / windowSize);
+      dst[outIdx + 3] = Math.round(sumA / windowSize);
+
+      const remIdx = (Math.max(0, Math.min(h - 1, y - r)) * w + x) * 4;
+      const addIdx = (Math.max(0, Math.min(h - 1, y + r + 1)) * w + x) * 4;
+      sumR += tmp[addIdx] - tmp[remIdx];
+      sumG += tmp[addIdx + 1] - tmp[remIdx + 1];
+      sumB += tmp[addIdx + 2] - tmp[remIdx + 2];
+      sumA += tmp[addIdx + 3] - tmp[remIdx + 3];
+    }
+  }
+
+  return dst;
+}
+
+/**
+ * Pure 2-pass separable box blur approximating a smooth bokeh blur on RGBA pixels.
+ */
+export function blurRgba(srcRgba: Uint8ClampedArray, w: number, h: number, radius: number): Uint8ClampedArray {
+  if (radius <= 0 || w <= 0 || h <= 0) return new Uint8ClampedArray(srcRgba);
+  const passRadius = Math.max(1, Math.round(radius * 0.65));
+  return boxBlurRgbaPass(boxBlurRgbaPass(srcRgba, w, h, passRadius), w, h, passRadius);
+}
+
+/**
+ * Generates an opaque linear or radial gradient backdrop RGBA buffer.
+ * Linear angles follow the CSS linear-gradient convention (0deg = bottom-to-top, 90deg = left-to-right, 135deg = top-left to bottom-right).
+ */
+export function generateGradientBackdrop(
+  w: number,
+  h: number,
+  startColor: string,
+  endColor: string,
+  type: CutoutGradientType = "linear",
+  angleDeg: number = 135
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(w * h * 4);
+  const [sr, sg, sb] = parseHexColor(startColor, [253, 243, 231]);
+  const [er, eg, eb] = parseHexColor(endColor, [224, 145, 109]);
+  const dr = er - sr;
+  const dg = eg - sg;
+  const db = eb - sb;
+
+  if (type === "radial") {
+    const cx = (w - 1) / 2;
+    const cy = (h - 1) / 2;
+    const maxDist = Math.max(1e-6, Math.hypot(cx, cy));
+    for (let y = 0; y < h; y++) {
+      const dy = y - cy;
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const t = Math.min(1, Math.hypot(x - cx, dy) / maxDist);
+        const idx = (row + x) * 4;
+        out[idx] = Math.round(sr + dr * t);
+        out[idx + 1] = Math.round(sg + dg * t);
+        out[idx + 2] = Math.round(sb + db * t);
+        out[idx + 3] = 255;
+      }
+    }
+    return out;
+  }
+
+  const rad = (angleDeg * Math.PI) / 180;
+  const dirX = Math.sin(rad);
+  const dirY = -Math.cos(rad);
+  const halfExtent = Math.max(1e-6, 0.5 * (Math.abs(dirX) + Math.abs(dirY)));
+  const invW = w > 1 ? 1 / (w - 1) : 0;
+  const invH = h > 1 ? 1 / (h - 1) : 0;
+
+  for (let y = 0; y < h; y++) {
+    const ny = h > 1 ? y * invH - 0.5 : 0;
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const nx = w > 1 ? x * invW - 0.5 : 0;
+      const proj = nx * dirX + ny * dirY;
+      const t = Math.max(0, Math.min(1, (proj + halfExtent) / (2 * halfExtent)));
+      const idx = (row + x) * 4;
+      out[idx] = Math.round(sr + dr * t);
+      out[idx + 1] = Math.round(sg + dg * t);
+      out[idx + 2] = Math.round(sb + db * t);
+      out[idx + 3] = 255;
     }
   }
 
@@ -642,4 +832,184 @@ export function createCutoutPreviewContext(
     render,
     dispose
   };
+}
+
+/**
+ * Generates an offset, blurred single-channel [0..255] drop shadow alpha buffer from a refined subject matte.
+ */
+export function createDropShadowAlpha(
+  matte: Uint8ClampedArray,
+  w: number,
+  h: number,
+  shadow: CutoutDropShadowOptions
+): Uint8ClampedArray {
+  const total = w * h;
+  const opacityScale = Math.max(0, Math.min(100, shadow.opacity)) / 100;
+  if (!shadow.enabled || opacityScale <= 0 || total <= 0) {
+    return new Uint8ClampedArray(total);
+  }
+
+  const ox = Math.round(shadow.offsetX);
+  const oy = Math.round(shadow.offsetY);
+  let alpha = new Uint8ClampedArray(total);
+
+  for (let y = 0; y < h; y++) {
+    const sy = y - oy;
+    if (sy < 0 || sy >= h) continue;
+    const dstRow = y * w;
+    const srcRow = sy * w;
+    for (let x = 0; x < w; x++) {
+      const sx = x - ox;
+      if (sx < 0 || sx >= w) continue;
+      alpha[dstRow + x] = matte[srcRow + sx];
+    }
+  }
+
+  const blurPx = Math.max(0, shadow.blur);
+  if (blurPx > 0) {
+    const passRadius = Math.max(1, Math.round(blurPx * 0.65));
+    const tmp = new Uint8ClampedArray(total);
+    const pass1 = new Uint8ClampedArray(total);
+    boxBlurAlphaInto(alpha, tmp, pass1, w, h, passRadius);
+    boxBlurAlphaInto(pass1, tmp, alpha, w, h, passRadius);
+  }
+
+  if (opacityScale < 1) {
+    for (let i = 0; i < total; i++) {
+      alpha[i] = Math.round(alpha[i] * opacityScale);
+    }
+  }
+
+  return alpha;
+}
+
+/**
+ * Composites source RGBA and refined alpha matte over the configured backdrop and optional drop shadow.
+ * When backdrop mode is "transparent" and drop shadow is inactive, returns the exact output of applyAlphaMatteToRgba.
+ */
+export function compositeCutoutRgba(
+  srcRgba: Uint8ClampedArray,
+  matte: Uint8ClampedArray,
+  w: number,
+  h: number,
+  options: CutoutCompositeOptions
+): Uint8ClampedArray {
+  const { backdrop, shadow } = options;
+  const shadowActive = Boolean(shadow && shadow.enabled && shadow.opacity > 0);
+
+  if (backdrop.mode === "transparent" && !shadowActive) {
+    return applyAlphaMatteToRgba(srcRgba, matte);
+  }
+
+  const total = w * h;
+  const out = new Uint8ClampedArray(total * 4);
+
+  let solidRgb: [number, number, number] | null = null;
+  let backdropRgba: Uint8ClampedArray | null = null;
+
+  if (backdrop.mode === "solid") {
+    solidRgb = parseHexColor(backdrop.solidColor ?? "#ffffff", [255, 255, 255]);
+  } else if (backdrop.mode === "gradient") {
+    backdropRgba = generateGradientBackdrop(
+      w,
+      h,
+      backdrop.gradientStart ?? "#fdf3e7",
+      backdrop.gradientEnd ?? "#e0916d",
+      backdrop.gradientType ?? "linear",
+      backdrop.gradientAngle ?? 135
+    );
+  } else if (backdrop.mode === "blur") {
+    backdropRgba =
+      backdrop.backgroundRgba && backdrop.backgroundRgba.length >= total * 4
+        ? backdrop.backgroundRgba
+        : blurRgba(srcRgba, w, h, backdrop.blurRadius ?? 14);
+  } else if (backdrop.mode === "image") {
+    if (backdrop.backgroundRgba && backdrop.backgroundRgba.length >= total * 4) {
+      backdropRgba = backdrop.backgroundRgba;
+    }
+  }
+
+  const shadowAlpha = shadowActive && shadow ? createDropShadowAlpha(matte, w, h, shadow) : null;
+  const [shR, shG, shB] = shadowActive && shadow ? parseHexColor(shadow.color ?? "#000000", [0, 0, 0]) : [0, 0, 0];
+
+  for (let p = 0; p < total; p++) {
+    const idx = p * 4;
+
+    // 1. Resolve backdrop pixel (straight alpha)
+    let dr = 0;
+    let dg = 0;
+    let db = 0;
+    let da = 0;
+
+    if (solidRgb) {
+      dr = solidRgb[0];
+      dg = solidRgb[1];
+      db = solidRgb[2];
+      da = 1;
+    } else if (backdropRgba) {
+      dr = backdropRgba[idx];
+      dg = backdropRgba[idx + 1];
+      db = backdropRgba[idx + 2];
+      da = backdropRgba[idx + 3] / 255;
+    }
+
+    // 2. Composite drop shadow over backdrop (Porter-Duff Source-Over)
+    if (shadowAlpha) {
+      const sa = shadowAlpha[p] / 255;
+      if (sa > 0) {
+        const invSa = 1 - sa;
+        const nextA = sa + da * invSa;
+        if (nextA > 0) {
+          dr = (shR * sa + dr * da * invSa) / nextA;
+          dg = (shG * sa + dg * da * invSa) / nextA;
+          db = (shB * sa + db * da * invSa) / nextA;
+          da = nextA;
+        }
+      }
+    }
+
+    // 3. Composite foreground subject over backdrop+shadow (Porter-Duff Source-Over)
+    const fa = Math.round((srcRgba[idx + 3] * matte[p]) / 255) / 255;
+    if (fa <= 0) {
+      out[idx] = Math.round(dr);
+      out[idx + 1] = Math.round(dg);
+      out[idx + 2] = Math.round(db);
+      out[idx + 3] = Math.round(da * 255);
+    } else if (fa >= 1 || da <= 0) {
+      out[idx] = srcRgba[idx];
+      out[idx + 1] = srcRgba[idx + 1];
+      out[idx + 2] = srcRgba[idx + 2];
+      out[idx + 3] = Math.round(fa * 255);
+    } else {
+      const invFa = 1 - fa;
+      const finalA = fa + da * invFa;
+      out[idx] = Math.round((srcRgba[idx] * fa + dr * da * invFa) / finalA);
+      out[idx + 1] = Math.round((srcRgba[idx + 1] * fa + dg * da * invFa) / finalA);
+      out[idx + 2] = Math.round((srcRgba[idx + 2] * fa + db * da * invFa) / finalA);
+      out[idx + 3] = Math.round(finalA * 255);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Converts a refined [0..255] Cutout alpha matte (255 = subject, 0 = background) into the
+ * maskCanvas RGBA convention (0 = black/selected, 255 = white/unselected, alpha = 255).
+ */
+export function matteToMaskCanvasRgba(
+  matte: Uint8ClampedArray,
+  selection: MaskHandoffSelection
+): Uint8ClampedArray {
+  const pixels = matte.length;
+  const out = new Uint8ClampedArray(pixels * 4);
+  for (let p = 0; p < pixels; p++) {
+    const val = selection === "subject" ? 255 - matte[p] : matte[p];
+    const idx = p * 4;
+    out[idx] = val;
+    out[idx + 1] = val;
+    out[idx + 2] = val;
+    out[idx + 3] = 255;
+  }
+  return out;
 }

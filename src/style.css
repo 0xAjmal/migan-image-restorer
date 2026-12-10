@@ -846,8 +846,20 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-actions{padding:8px 0 0;border-top:1px solid var(--border-decorative-subtle)}
 .batch-cancel-btn{border-color:var(--status-error-border);color:var(--status-error-text)}
 @media(max-width:960px){.batch-body{grid-template-columns:1fr}.batch-stage{min-height:360px;max-height:none}.batch-inspector{max-height:none}}
-.cutout-backdrop-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:5px}
-.cutout-backdrop-grid .tool-btn{padding:6px 4px;font-size:10px;text-align:center}
+.cutout-backdrop-grid{display:flex;gap:3px}
+.cutout-backdrop-grid .tool-btn{flex:1 0 auto;padding:6px 4px;font-size:9.5px;text-align:center;white-space:nowrap}
+.cutout-mode-panel{display:flex;flex-direction:column;gap:8px;padding-top:2px}
+.cutout-solid-presets{display:grid;grid-template-columns:auto auto 1fr;gap:6px;align-items:center}
+.cutout-solid-presets .tool-btn{padding:6px 8px;font-size:10px}
+.cutout-swatch-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.cutout-swatch-field{display:flex;align-items:center;justify-content:space-between;gap:6px;background:var(--surface-input);border:1px solid var(--border-control);border-radius:7px;padding:4px 7px;font-size:10px;color:var(--text-secondary);cursor:pointer;min-width:0}
+.cutout-swatch-val{display:inline-flex;align-items:center;gap:5px;min-width:0}
+.cutout-swatch-val code{font:10px 'DM Mono';color:var(--text-bright);white-space:nowrap}
+.cutout-swatch-val input[type=color]{width:18px;height:18px;border:1px solid var(--border-control);border-radius:4px;background:transparent;padding:0;cursor:pointer;flex-shrink:0}
+.cutout-bg-upload-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.cutout-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.cutout-offset-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.cutout-target-select{background:var(--surface-input);border:1px solid var(--border-control);color:var(--text-bright);border-radius:6px;padding:3px 7px;font:10px 'DM Mono';cursor:pointer}
 .cutout-brush-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
 .cutout-brush-grid .tool-btn{padding:7px 8px;font-size:11px;text-align:center}
 .cutout-color-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px;font:10px 'DM Mono';color:var(--text-secondary)}
