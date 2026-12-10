@@ -126,7 +126,7 @@ describe("sha256Hex", () => {
 
     expect(digestSpy).toHaveBeenCalledTimes(1);
     expect(digestSpy.mock.calls[0][0]).toBe("SHA-256");
-    expect(digestSpy.mock.calls[0][1]).toBe(bytes.buffer);
+    expect(digestSpy.mock.calls[0][1]).toBe(bytes);
     expect(hex).toMatch(/^[0-9a-f]{64}$/);
   });
 
