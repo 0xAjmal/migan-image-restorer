@@ -459,6 +459,9 @@ export default function App() {
     budgetBytes: DEFAULT_STORAGE_BUDGET_BYTES
   });
   const [showProjectsDrawer, setShowProjectsDrawer] = useState(false);
+  const [mobileToolbarMenuOpen, setMobileToolbarMenuOpen] = useState(false);
+  const mobileToolbarMenuRef = useRef<HTMLDivElement>(null);
+  const mobileToolbarTriggerRef = useRef<HTMLButtonElement>(null);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projectBusyId, setProjectBusyId] = useState<string | null>(null);
   const [importingArchive, setImportingArchive] = useState(false);
@@ -5135,8 +5138,30 @@ export default function App() {
   };
 
   const showUndoRedoActions = workspace !== "batch" && Boolean(fileName);
-  const showRoiBudget = workspace === "restore" || workspace === "expand";
-  const showEngineSelect = workspace !== "edit";
+  const showStatusLine = anyBusy || progress !== null || status === "error";
+  const compactSaveStatusLabel = saveStatus === "saved" ? "Saved" : saveStatusLabel;
+
+  useEffect(() => {
+    if (!mobileToolbarMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (mobileToolbarMenuRef.current && !mobileToolbarMenuRef.current.contains(event.target as Node)) {
+        setMobileToolbarMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMobileToolbarMenuOpen(false);
+        mobileToolbarTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mobileToolbarMenuOpen]);
 
   return (
     <main className="app-shell">
@@ -5246,11 +5271,11 @@ export default function App() {
             </div>
           ) : (
             <div className="file-control">
-              <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
-              <button className="subtle" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
+              <button className="primary toolbar-open-btn" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
+              <button className="subtle toolbar-desktop-only" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
               <button
                 type="button"
-                className={`projects-toggle-btn${showProjectsDrawer ? " active" : ""}`}
+                className={`projects-toggle-btn toolbar-desktop-only${showProjectsDrawer ? " active" : ""}`}
                 aria-pressed={showProjectsDrawer}
                 onClick={() => {
                   if (!showProjectsDrawer) {
@@ -5298,7 +5323,10 @@ export default function App() {
                   e.target.value = "";
                 }}
               />
-              <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span></div>
+              <div className="file-meta">
+                <strong title={fileName || undefined}>{fileName || "No image selected"}</strong>
+                <span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span>
+              </div>
               {saveStatusLabel && (fileName || saveStatus === "quota" || saveStatus === "unavailable") && (
                 <span
                   className={`save-status-badge ${
@@ -5313,9 +5341,10 @@ export default function App() {
                   role="status"
                   aria-live="polite"
                   aria-atomic="true"
+                  title={saveStatusLabel}
                 >
                   <span className="save-dot" aria-hidden="true" />
-                  {saveStatusLabel}
+                  {compactSaveStatusLabel}
                 </span>
               )}
             </div>
@@ -5324,52 +5353,121 @@ export default function App() {
             {showUndoRedoActions && (
               <>
                 <button
-                  className="subtle small-btn"
+                  className="subtle small-btn toolbar-desktop-only"
                   onClick={undoEdit}
                   disabled={!canUndoEdit || anyBusy}
                   title={formatEditHistoryTooltip("undo", undoEditLabel)}
+                  aria-label={formatEditHistoryTooltip("undo", undoEditLabel)}
                 >
-                  ↶ Undo edit
+                  ↶ Undo
                 </button>
                 <button
-                  className="subtle small-btn"
+                  className="subtle small-btn toolbar-desktop-only"
                   onClick={redoEdit}
                   disabled={!canRedoEdit || anyBusy}
                   title={formatEditHistoryTooltip("redo", redoEditLabel)}
+                  aria-label={formatEditHistoryTooltip("redo", redoEditLabel)}
                 >
-                  ↷ Redo edit
+                  ↷ Redo
                 </button>
               </>
-            )}
-            {showRoiBudget && (
-              <label className="engine-select" title="Caps per-ROI inference dimensions">ROI budget
-                <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={anyBusy}>
-                  <option value="2048">Max 2048px</option>
-                  <option value="1024">Max 1024px</option>
-                  <option value="4096">Max 4096px</option>
-                </select>
-              </label>
-            )}
-            {showEngineSelect && (
-              <label className="engine-select">Engine
-                <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={anyBusy}>
-                  <option value="webgpu" disabled={!webGpuSupported}>
-                    {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
-                  </option>
-                  <option value="wasm">WASM (CPU)</option>
-                </select>
-              </label>
             )}
             <ModelCachePopover
               busy={anyBusy}
               refreshToken={modelCacheRefreshToken}
+              engine={engine}
+              webGpuSupported={webGpuSupported}
+              onEngineChange={setEngine}
+              procRes={procRes}
+              onProcResChange={setProcRes}
               onClearModel={key => clearModelCache(key, true)}
               onClearAll={() => clearModelCache(undefined, true)}
             />
+            {workspace !== "batch" && (
+              <div className="toolbar-overflow-wrap" ref={mobileToolbarMenuRef}>
+                <button
+                  ref={mobileToolbarTriggerRef}
+                  type="button"
+                  className={`subtle small-btn toolbar-overflow-btn ${mobileToolbarMenuOpen ? "active" : ""}`}
+                  aria-haspopup="menu"
+                  aria-expanded={mobileToolbarMenuOpen}
+                  aria-controls="mobile-toolbar-overflow-menu"
+                  aria-label="More toolbar actions"
+                  title="More toolbar actions"
+                  onClick={() => setMobileToolbarMenuOpen(open => !open)}
+                >
+                  ⋯
+                </button>
+                {mobileToolbarMenuOpen && (
+                  <div
+                    id="mobile-toolbar-overflow-menu"
+                    className="toolbar-overflow-menu"
+                    role="menu"
+                    aria-label="More toolbar actions"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="toolbar-overflow-item"
+                      disabled={busy}
+                      onClick={() => {
+                        setMobileToolbarMenuOpen(false);
+                        void handlePasteImage();
+                      }}
+                    >
+                      Paste image
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="toolbar-overflow-item"
+                      onClick={() => {
+                        setMobileToolbarMenuOpen(false);
+                        if (!showProjectsDrawer) {
+                          void refreshProjectLibrary();
+                        }
+                        setShowProjectsDrawer(open => !open);
+                      }}
+                    >
+                      {projectSummaries.length > 0 ? `Projects (${projectSummaries.length})` : "Projects"}
+                    </button>
+                    {showUndoRedoActions && (
+                      <>
+                        <div className="toolbar-overflow-sep" role="separator" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={!canUndoEdit || anyBusy}
+                          onClick={() => {
+                            setMobileToolbarMenuOpen(false);
+                            undoEdit();
+                          }}
+                        >
+                          ↶ Undo edit
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={!canRedoEdit || anyBusy}
+                          onClick={() => {
+                            setMobileToolbarMenuOpen(false);
+                            redoEdit();
+                          }}
+                        >
+                          ↷ Redo edit
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
-        <div className={`status-line ${status === "error" ? "error" : ""}`}>
+        <div className={showStatusLine ? `status-line ${status === "error" ? "error" : ""}` : "sr-only"}>
           <div className="status-text">
             <span className="status-dot" aria-hidden="true" />
             <span
@@ -5843,12 +5941,14 @@ export default function App() {
                       ? "Scroll to zoom toward cursor · Space + drag to pan · Hold Tab for original"
                       : "Scroll to zoom toward cursor · Space + drag to pan"}
                 </span>
-                <span>
+                <span className="canvas-foot-status">
                   {showResult
                     ? compareLayout === "slider"
                       ? "Drag divider to compare · Viewport preserved on commit"
                       : "Space + drag to pan both views · Viewport preserved on commit"
-                    : "Working dimensions preserved"}
+                    : fileName && saveStatusLabel
+                      ? `${saveStatusLabel} · Working dimensions preserved`
+                      : "Working dimensions preserved"}
                 </span>
               </div>
             </div>

@@ -7,9 +7,17 @@ import {
   type ModelKey
 } from "../utils/modelCache";
 
+export type RuntimeEngine = "webgpu" | "wasm";
+export type RuntimeProcRes = "2048" | "1024" | "4096";
+
 interface ModelCachePopoverProps {
   busy: boolean;
   refreshToken: number;
+  engine: RuntimeEngine;
+  webGpuSupported: boolean;
+  onEngineChange: (engine: RuntimeEngine) => void;
+  procRes: RuntimeProcRes;
+  onProcResChange: (procRes: RuntimeProcRes) => void;
   onClearModel: (key: ModelKey) => Promise<void>;
   onClearAll: () => Promise<void>;
 }
@@ -17,6 +25,11 @@ interface ModelCachePopoverProps {
 export function ModelCachePopover({
   busy,
   refreshToken,
+  engine,
+  webGpuSupported,
+  onEngineChange,
+  procRes,
+  onProcResChange,
   onClearModel,
   onClearAll
 }: ModelCachePopoverProps) {
@@ -96,7 +109,7 @@ export function ModelCachePopover({
         aria-haspopup="dialog"
         aria-controls="models-cache-popover"
         onClick={() => setOpen(v => !v)}
-        title="Inspect and manage locally cached AI models"
+        title="Configure inference engine, ROI budget, and locally cached AI models"
       >
         <svg
           width="14"
@@ -111,7 +124,7 @@ export function ModelCachePopover({
         >
           <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
         </svg>
-        <span>Models</span>
+        <span className="models-trigger-label">Engine &amp; Models</span>
       </button>
 
       {open && (
@@ -119,11 +132,11 @@ export function ModelCachePopover({
           id="models-cache-popover"
           className="models-popover"
           role="dialog"
-          aria-label="Cached AI models"
+          aria-label="Engine and AI models"
         >
           <div className="models-popover-head">
             <div>
-              <strong>AI Model Cache</strong>
+              <strong>Engine &amp; Models</strong>
               <span className="models-popover-sub">
                 {!inspection || loading
                   ? "Checking Cache Storage…"
@@ -141,11 +154,46 @@ export function ModelCachePopover({
                 setOpen(false);
                 triggerRef.current?.focus();
               }}
-              aria-label="Close models popover"
+              aria-label="Close engine and models popover"
               title="Close"
             >
               ×
             </button>
+          </div>
+
+          <div className="models-runtime-section">
+            <div className="models-section-label">Runtime settings</div>
+            <div className="models-runtime-grid">
+              <label className="models-runtime-field">
+                <span>Engine</span>
+                <select
+                  value={engine}
+                  onChange={e => onEngineChange(e.target.value as RuntimeEngine)}
+                  disabled={busy}
+                >
+                  <option value="webgpu" disabled={!webGpuSupported}>
+                    {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
+                  </option>
+                  <option value="wasm">WASM (CPU)</option>
+                </select>
+              </label>
+              <label className="models-runtime-field" title="Caps per-ROI inference dimensions">
+                <span>ROI budget</span>
+                <select
+                  value={procRes}
+                  onChange={e => onProcResChange(e.target.value as RuntimeProcRes)}
+                  disabled={busy}
+                >
+                  <option value="2048">Max 2048px</option>
+                  <option value="1024">Max 1024px</option>
+                  <option value="4096">Max 4096px</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div className="models-section-head">
+            <span className="models-section-label">AI Model Cache</span>
           </div>
 
           <div className="models-popover-list">
