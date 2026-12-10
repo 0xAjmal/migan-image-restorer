@@ -1,5 +1,7 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+  computeRecipeHash,
+  isBatchItemOutdated,
   isDefaultAdjustments,
   type BatchBgMode,
   type BatchEnhanceMode,
@@ -69,11 +71,27 @@ export function BatchWorkspace({
   const [showColorSliders, setShowColorSliders] = useState(false);
   const [showTransformControls, setShowTransformControls] = useState(false);
   const [showExportControls, setShowExportControls] = useState(false);
+  const [confirmingClear, setConfirmingClear] = useState(false);
 
+  useEffect(() => {
+    if (!confirmingClear) return;
+    const timer = setTimeout(() => setConfirmingClear(false), 5000);
+    return () => clearTimeout(timer);
+  }, [confirmingClear]);
+
+  useEffect(() => {
+    if (running || items.length === 0) setConfirmingClear(false);
+  }, [running, items.length]);
+
+  const currentRecipeHash = useMemo(() => computeRecipeHash(recipe), [recipe]);
   const completedCount = items.filter(i => i.status === "done" && i.outputBlob).length;
+  const outdatedCount = items.filter(i => isBatchItemOutdated(i, currentRecipeHash)).length;
   const failedCount = items.filter(i => i.status === "error").length;
-  const pendingCount = items.filter(i => i.status !== "done").length;
+  const pendingCount = items.filter(
+    i => i.status !== "done" || isBatchItemOutdated(i, currentRecipeHash)
+  ).length;
   const runCount = pendingCount > 0 ? pendingCount : items.length;
+  const allReadyForZip = items.length > 0 && completedCount === items.length && outdatedCount === 0 && !running;
 
   function updateRecipe<K extends keyof BatchRecipe>(key: K, patch: Partial<BatchRecipe[K]>) {
     onRecipeChange({
@@ -87,7 +105,19 @@ export function BatchWorkspace({
       ...recipe,
       color: {
         ...recipe.color,
+        enabled: true,
         adjustments: { ...recipe.color.adjustments, ...patch }
+      }
+    });
+  }
+
+  function updateTransform(patch: Partial<BatchRecipe["transform"]>) {
+    onRecipeChange({
+      ...recipe,
+      transform: {
+        ...recipe.transform,
+        enabled: true,
+        ...patch
       }
     });
   }
@@ -131,15 +161,48 @@ export function BatchWorkspace({
           <span>
             BATCH QUEUE · {items.length} {items.length === 1 ? "ITEM" : "ITEMS"}
           </span>
-          <button
-            type="button"
-            className="batch-text-btn"
-            onClick={onClearQueue}
-            disabled={running || items.length === 0}
-          >
-            Clear queue
-          </button>
+          {confirmingClear ? (
+            <div className="batch-confirm-group">
+              <button
+                type="button"
+                className="batch-confirm-btn"
+                onClick={() => {
+                  setConfirmingClear(false);
+                  onClearQueue();
+                }}
+                disabled={running}
+              >
+                Confirm clear
+              </button>
+              <button
+                type="button"
+                className="batch-text-btn"
+                onClick={() => setConfirmingClear(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="batch-text-btn"
+              onClick={() => setConfirmingClear(true)}
+              disabled={running || items.length === 0}
+            >
+              Clear queue
+            </button>
+          )}
         </div>
+
+        {outdatedCount > 0 && (
+          <div className="batch-notice-bar" role="status">
+            <span className="batch-notice-dot" aria-hidden="true" />
+            <span>
+              Recipe changed. {outdatedCount} completed{" "}
+              {outdatedCount === 1 ? "image is" : "images are"} outdated. Re-run batch to export a consistent ZIP.
+            </span>
+          </div>
+        )}
 
         <div className="batch-queue-list">
           {items.length === 0 ? (
@@ -152,6 +215,7 @@ export function BatchWorkspace({
             items.map(item => {
               const isProcessing = item.status === "processing";
               const isDone = item.status === "done";
+              const isOutdated = isBatchItemOutdated(item, currentRecipeHash);
               const isError = item.status === "error";
               const isCancelled = item.status === "cancelled";
 
@@ -190,9 +254,14 @@ export function BatchWorkspace({
                   </div>
 
                   <div className="batch-row-right">
-                    {isDone && (
+                    {isDone && isOutdated && (
+                      <span className="batch-status outdated">
+                        Outdated · {item.outputWidth}×{item.outputHeight}
+                      </span>
+                    )}
+
+                    {isDone && !isOutdated && (
                       <span className="batch-status done">
-                        <span className="batch-dot done" />
                         Done · {item.outputWidth}×{item.outputHeight}
                       </span>
                     )}
@@ -259,6 +328,7 @@ export function BatchWorkspace({
           <span>Processing locally · {engine === "webgpu" ? "WebGPU" : "WebAssembly"}</span>
           <span>
             {completedCount} of {items.length} completed
+            {outdatedCount > 0 ? ` · ${outdatedCount} outdated` : ""}
             {failedCount > 0 ? ` · ${failedCount} failed` : ""}
           </span>
         </div>
@@ -270,7 +340,7 @@ export function BatchWorkspace({
           <div className="batch-recipe-heading">BATCH RECIPE</div>
 
           {/* Card 1: Enhancement */}
-          <div className="insp-section batch-card">
+          <div className={`insp-section batch-card ${!recipe.enhancement.enabled ? "batch-card-off" : ""}`}>
             <div className="batch-card-head">
               <span className="insp-title">Enhancement</span>
               <button
@@ -285,55 +355,60 @@ export function BatchWorkspace({
                 <span className="batch-switch-knob" />
               </button>
             </div>
-            <select
-              aria-label="Enhancement model"
-              className="full-select"
-              value={recipe.enhancement.mode}
-              onChange={e => updateRecipe("enhancement", { mode: e.target.value as BatchEnhanceMode })}
-              disabled={running || !recipe.enhancement.enabled}
-            >
-              <option value="span2x">2× AI Upscale (SPAN)</option>
-              <option value="span4x">4× AI Upscale (ClearReality)</option>
-              <option value="sharpen">Sharpen (CPU, No Grain)</option>
-              <option value="sharpen_grain">Sharpen + Grain (CPU)</option>
-            </select>
-            {recipe.enhancement.enabled &&
-              (recipe.enhancement.mode === "sharpen" || recipe.enhancement.mode === "sharpen_grain") && (
-                <div className="insp-sub">
-                  <label className="slider-field">
-                    <span>
-                      Strength <b>{recipe.enhancement.detailAmount}%</b>
-                    </span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={recipe.enhancement.detailAmount}
-                      disabled={running}
-                      onChange={e => updateRecipe("enhancement", { detailAmount: Number(e.target.value) })}
-                    />
-                  </label>
-                  {recipe.enhancement.mode === "sharpen_grain" && (
+            {!recipe.enhancement.enabled ? (
+              <p className="batch-card-summary">Off · skipped on run</p>
+            ) : (
+              <>
+                <select
+                  aria-label="Enhancement model"
+                  className="full-select"
+                  value={recipe.enhancement.mode}
+                  onChange={e => updateRecipe("enhancement", { mode: e.target.value as BatchEnhanceMode })}
+                  disabled={running}
+                >
+                  <option value="span2x">2× AI Upscale (SPAN)</option>
+                  <option value="span4x">4× AI Upscale (ClearReality)</option>
+                  <option value="sharpen">Sharpen (CPU, No Grain)</option>
+                  <option value="sharpen_grain">Sharpen + Grain (CPU)</option>
+                </select>
+                {(recipe.enhancement.mode === "sharpen" || recipe.enhancement.mode === "sharpen_grain") && (
+                  <div className="insp-sub">
                     <label className="slider-field">
                       <span>
-                        Grain <b>{recipe.enhancement.grainAmount}%</b>
+                        Strength <b>{recipe.enhancement.detailAmount}%</b>
                       </span>
                       <input
                         type="range"
                         min={0}
                         max={100}
-                        value={recipe.enhancement.grainAmount}
+                        value={recipe.enhancement.detailAmount}
                         disabled={running}
-                        onChange={e => updateRecipe("enhancement", { grainAmount: Number(e.target.value) })}
+                        onChange={e => updateRecipe("enhancement", { detailAmount: Number(e.target.value) })}
                       />
                     </label>
-                  )}
-                </div>
-              )}
+                    {recipe.enhancement.mode === "sharpen_grain" && (
+                      <label className="slider-field">
+                        <span>
+                          Grain <b>{recipe.enhancement.grainAmount}%</b>
+                        </span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          value={recipe.enhancement.grainAmount}
+                          disabled={running}
+                          onChange={e => updateRecipe("enhancement", { grainAmount: Number(e.target.value) })}
+                        />
+                      </label>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
           </div>
 
           {/* Card 2: Color & Tone */}
-          <div className="insp-section batch-card">
+          <div className={`insp-section batch-card ${!recipe.color.enabled ? "batch-card-off" : ""}`}>
             <div className="batch-card-head">
               <span className="insp-title">Color &amp; Tone</span>
               <button
@@ -348,7 +423,9 @@ export function BatchWorkspace({
                 <span className="batch-switch-knob" />
               </button>
             </div>
-            <p className="batch-card-summary">{summarizeAdjustments(recipe.color.adjustments)}</p>
+            <p className="batch-card-summary">
+              {recipe.color.enabled ? summarizeAdjustments(recipe.color.adjustments) : "Off · skipped on run"}
+            </p>
             <button
               type="button"
               className="link-btn"
@@ -421,7 +498,7 @@ export function BatchWorkspace({
           </div>
 
           {/* Card 3: Resize & Rotate */}
-          <div className="insp-section batch-card">
+          <div className={`insp-section batch-card ${!recipe.transform.enabled ? "batch-card-off" : ""}`}>
             <div className="batch-card-head">
               <span className="insp-title">Resize &amp; Rotate</span>
               <button
@@ -436,7 +513,9 @@ export function BatchWorkspace({
                 <span className="batch-switch-knob" />
               </button>
             </div>
-            <p className="batch-card-summary">{transformSummary}</p>
+            <p className="batch-card-summary">
+              {recipe.transform.enabled ? transformSummary : "Off · skipped on run"}
+            </p>
             <button
               type="button"
               className="link-btn"
@@ -452,7 +531,7 @@ export function BatchWorkspace({
                     type="checkbox"
                     checked={recipe.transform.resizeEnabled}
                     disabled={running}
-                    onChange={e => updateRecipe("transform", { resizeEnabled: e.target.checked })}
+                    onChange={e => updateTransform({ resizeEnabled: e.target.checked })}
                   />
                   Resize output
                 </label>
@@ -466,7 +545,7 @@ export function BatchWorkspace({
                         max={8192}
                         value={recipe.transform.width}
                         disabled={running}
-                        onChange={e => updateRecipe("transform", { width: Math.max(1, Number(e.target.value) || 1) })}
+                        onChange={e => updateTransform({ width: Math.max(1, Number(e.target.value) || 1) })}
                       />
                       <span>×</span>
                       <input
@@ -476,7 +555,7 @@ export function BatchWorkspace({
                         max={8192}
                         value={recipe.transform.height}
                         disabled={running}
-                        onChange={e => updateRecipe("transform", { height: Math.max(1, Number(e.target.value) || 1) })}
+                        onChange={e => updateTransform({ height: Math.max(1, Number(e.target.value) || 1) })}
                       />
                     </div>
                     <select
@@ -484,7 +563,7 @@ export function BatchWorkspace({
                       className="full-select"
                       value={recipe.transform.mode}
                       disabled={running}
-                      onChange={e => updateRecipe("transform", { mode: e.target.value as ResizeMode })}
+                      onChange={e => updateTransform({ mode: e.target.value as ResizeMode })}
                     >
                       <option value="fit">Fit (preserve aspect)</option>
                       <option value="fill">Fill (cover &amp; crop)</option>
@@ -497,7 +576,7 @@ export function BatchWorkspace({
                     aria-label="Rotation angle"
                     value={recipe.transform.rotateDeg}
                     disabled={running}
-                    onChange={e => updateRecipe("transform", { rotateDeg: Number(e.target.value) as BatchRotateDeg })}
+                    onChange={e => updateTransform({ rotateDeg: Number(e.target.value) as BatchRotateDeg })}
                   >
                     <option value={0}>Rotate 0°</option>
                     <option value={90}>Rotate 90°</option>
@@ -509,7 +588,7 @@ export function BatchWorkspace({
                       type="checkbox"
                       checked={recipe.transform.flipH}
                       disabled={running}
-                      onChange={e => updateRecipe("transform", { flipH: e.target.checked })}
+                      onChange={e => updateTransform({ flipH: e.target.checked })}
                     />
                     Flip H
                   </label>
@@ -518,7 +597,7 @@ export function BatchWorkspace({
                       type="checkbox"
                       checked={recipe.transform.flipV}
                       disabled={running}
-                      onChange={e => updateRecipe("transform", { flipV: e.target.checked })}
+                      onChange={e => updateTransform({ flipV: e.target.checked })}
                     />
                     Flip V
                   </label>
@@ -651,7 +730,7 @@ export function BatchWorkspace({
           ) : (
             <button
               type="button"
-              className="primary full-btn"
+              className={`${allReadyForZip ? "subtle" : "primary"} full-btn`}
               onClick={onRunBatch}
               disabled={items.length === 0}
             >
@@ -662,11 +741,15 @@ export function BatchWorkspace({
           )}
           <button
             type="button"
-            className="subtle full-btn"
+            className={`${allReadyForZip ? "primary" : "subtle"} full-btn`}
             onClick={onDownloadZip}
-            disabled={completedCount === 0 || zipping}
+            disabled={completedCount === 0 || outdatedCount > 0 || zipping || running}
           >
-            {zipping ? "Building ZIP…" : `Download ZIP (${completedCount} ready)`}
+            {zipping
+              ? "Building ZIP…"
+              : outdatedCount > 0
+              ? "Download ZIP (re-run outdated first)"
+              : `Download ZIP (${completedCount} ready)`}
           </button>
         </div>
       </aside>

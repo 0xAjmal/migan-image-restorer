@@ -18,9 +18,11 @@ import {
 import {
   BatchCancelledError,
   BatchQueueRunner,
+  computeRecipeHash,
   DEFAULT_BATCH_RECIPE,
   decodeFileToCanvas,
   inspectFileForQueue,
+  isBatchItemOutdated,
   type BatchItemUpdate,
   type BatchQueueItem,
   type BatchRecipe
@@ -2714,7 +2716,10 @@ export default function App() {
   function runBatch() {
     const current = batchItemsRef.current;
     if (current.length === 0) return;
-    const pending = current.filter(i => i.status !== "done");
+    const currentHash = computeRecipeHash(batchRecipe);
+    const pending = current.filter(
+      i => i.status !== "done" || isBatchItemOutdated(i, currentHash)
+    );
     if (pending.length > 0) {
       void executeBatchRun(pending, current);
     } else {
@@ -2723,7 +2728,8 @@ export default function App() {
         status: "queued" as const,
         progress: 0,
         stageLabel: "Queued",
-        error: undefined
+        error: undefined,
+        appliedRecipeHash: undefined
       }));
       setBatchItems(reset);
       void executeBatchRun(reset, reset);
@@ -2739,7 +2745,8 @@ export default function App() {
       status: "queued",
       progress: 0,
       stageLabel: "Queued",
-      error: undefined
+      error: undefined,
+      appliedRecipeHash: undefined
     };
     const nextQueue = current.map(i => (i.id === id ? resetTarget : i));
     setBatchItems(nextQueue);
@@ -2751,6 +2758,13 @@ export default function App() {
   }
 
   async function downloadBatchZip() {
+    const currentHash = computeRecipeHash(batchRecipe);
+    const hasOutdated = batchItemsRef.current.some(i => isBatchItemOutdated(i, currentHash));
+    if (hasOutdated) {
+      setStatus("error");
+      setMessage("Recipe changed since the last run. Re-run outdated items before downloading ZIP.");
+      return;
+    }
     const ready = batchItemsRef.current.filter(
       (i): i is BatchQueueItem & { outputBlob: Blob } => i.status === "done" && Boolean(i.outputBlob)
     );
@@ -3143,7 +3157,6 @@ export default function App() {
       : undefined;
 
   const anyBusy = busy || batchRunning;
-  const batchCompletedCount = batchItems.filter(i => i.status === "done" && i.outputBlob).length;
   const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
 
   const recoverySummary = useMemo(
@@ -3216,15 +3229,7 @@ export default function App() {
         </nav>
         <div className="topbar-right">
           <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
-          {workspace === "batch" ? (
-            <button
-              className="primary small-btn"
-              onClick={downloadBatchZip}
-              disabled={batchCompletedCount === 0 || batchZipping}
-            >
-              ↓ Export
-            </button>
-          ) : (
+          {workspace !== "batch" && (
             <>
               <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title="Copy image as PNG (Ctrl+C)">Copy</button>
               <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>

@@ -96,6 +96,7 @@ export interface BatchQueueItem {
   outputWidth?: number;
   outputHeight?: number;
   outputSize?: number;
+  appliedRecipeHash?: string;
 }
 
 export class BatchCancelledError extends Error {
@@ -115,6 +116,7 @@ export interface BatchItemUpdate {
   outputWidth?: number;
   outputHeight?: number;
   outputSize?: number;
+  appliedRecipeHash?: string;
 }
 
 export interface BatchEnhanceWorkerResult {
@@ -165,6 +167,66 @@ export function isDefaultAdjustments(a: AdjustmentValues): boolean {
     a.blur === 0 &&
     a.pixelate === 1
   );
+}
+
+/**
+ * Synchronous, deterministic, dependency-free hash of a BatchRecipe.
+ * Serializes all recipe fields in a fixed canonical order and produces a 16-char hex digest.
+ */
+export function computeRecipeHash(recipe: BatchRecipe): string {
+  const canonical = JSON.stringify([
+    [
+      recipe.enhancement.enabled,
+      recipe.enhancement.mode,
+      recipe.enhancement.detailAmount,
+      recipe.enhancement.grainAmount
+    ],
+    [
+      recipe.color.enabled,
+      recipe.color.adjustments.brightness,
+      recipe.color.adjustments.contrast,
+      recipe.color.adjustments.saturation,
+      recipe.color.adjustments.exposure,
+      recipe.color.adjustments.temperature,
+      recipe.color.adjustments.tint,
+      recipe.color.adjustments.grayscale,
+      recipe.color.adjustments.vignette,
+      recipe.color.adjustments.blur,
+      recipe.color.adjustments.pixelate
+    ],
+    [
+      recipe.transform.enabled,
+      recipe.transform.resizeEnabled,
+      recipe.transform.width,
+      recipe.transform.height,
+      recipe.transform.mode,
+      recipe.transform.rotateDeg,
+      recipe.transform.flipH,
+      recipe.transform.flipV
+    ],
+    [
+      recipe.export.format,
+      recipe.export.quality,
+      recipe.export.targetKb,
+      recipe.export.suffix,
+      recipe.export.bgMode
+    ]
+  ]);
+
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < canonical.length; i++) {
+    const ch = canonical.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((i & 0xff) << 1);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+export function isBatchItemOutdated(item: BatchQueueItem, currentRecipeHash: string): boolean {
+  return item.status === "done" && item.appliedRecipeHash !== currentRecipeHash;
 }
 
 export function releaseCanvas(canvas: HTMLCanvasElement | null | undefined): void {
@@ -354,6 +416,7 @@ export class BatchQueueRunner {
     allQueueItems?: BatchQueueItem[]
   ): Promise<{ completed: number; failed: number; cancelled: boolean }> {
     const effectiveBg = resolveEffectiveBg(recipe.export.format, recipe.export.bgMode);
+    const recipeHash = computeRecipeHash(recipe);
     const applyColorFn = this.deps.applyColor ?? ((c, adj) => applyCanvasAdjustments(c, adj));
     const applySharpenFn = this.deps.applySharpen ?? defaultApplySharpen;
     const applyTransformFn = this.deps.applyTransform ?? defaultApplyTransform;
@@ -519,7 +582,8 @@ export class BatchQueueRunner {
           outputName,
           outputWidth: encoded.width,
           outputHeight: encoded.height,
-          outputSize: encoded.blob.size
+          outputSize: encoded.blob.size,
+          appliedRecipeHash: recipeHash
         });
         completed += 1;
       } catch (err) {

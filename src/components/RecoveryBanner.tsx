@@ -17,6 +17,7 @@ export function RecoveryBanner({
 }: RecoveryBannerProps) {
   const [thumbUrl, setThumbUrl] = useState<string>("");
   const [now, setNow] = useState<number>(() => Date.now());
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
 
   useEffect(() => {
     if (!summary.thumbnailBlob) {
@@ -32,6 +33,16 @@ export function RecoveryBanner({
     const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (!confirmingDiscard) return;
+    const timer = setTimeout(() => setConfirmingDiscard(false), 5000);
+    return () => clearTimeout(timer);
+  }, [confirmingDiscard]);
+
+  useEffect(() => {
+    if (restoring) setConfirmingDiscard(false);
+  }, [restoring]);
 
   const strokeLabel =
     summary.maskActionCount === 1
@@ -66,14 +77,38 @@ export function RecoveryBanner({
         </div>
       </div>
       <div className="recovery-actions">
-        <button
-          type="button"
-          className="subtle small-btn"
-          onClick={onDiscard}
-          disabled={restoring}
-        >
-          Discard
-        </button>
+        {confirmingDiscard ? (
+          <div className="batch-confirm-group">
+            <button
+              type="button"
+              className="small-btn confirm-danger-btn"
+              onClick={() => {
+                setConfirmingDiscard(false);
+                onDiscard();
+              }}
+              disabled={restoring}
+            >
+              Confirm discard
+            </button>
+            <button
+              type="button"
+              className="subtle small-btn"
+              onClick={() => setConfirmingDiscard(false)}
+              disabled={restoring}
+            >
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="subtle small-btn"
+            onClick={() => setConfirmingDiscard(true)}
+            disabled={restoring}
+          >
+            Discard
+          </button>
+        )}
         <button
           type="button"
           className="primary small-btn"
