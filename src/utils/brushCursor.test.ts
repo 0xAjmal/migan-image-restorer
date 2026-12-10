@@ -73,9 +73,13 @@ describe("shouldShowBrushCursor", () => {
     pointerType: "mouse"
   };
 
-  it("returns true for Restore workspace with brush or eraser and non-touch pointer", () => {
+  it("returns true for Restore workspace with brush, eraser, clone, or heal and non-touch pointer", () => {
     expect(shouldShowBrushCursor(baseState)).toBe(true);
     expect(shouldShowBrushCursor({ ...baseState, tool: "eraser" })).toBe(true);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "clone" })).toBe(true);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "heal" })).toBe(true);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "clone", pickingSource: true })).toBe(false);
+    expect(shouldShowBrushCursor({ ...baseState, tool: "heal", altDown: true })).toBe(false);
     expect(shouldShowBrushCursor({ ...baseState, pointerType: "pen" })).toBe(true);
     expect(shouldShowBrushCursor({ ...baseState, pointerType: undefined })).toBe(true);
   });

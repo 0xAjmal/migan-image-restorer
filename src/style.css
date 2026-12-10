@@ -401,6 +401,12 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .link-btn:hover { text-decoration: underline; }
 .insp-pinned-head { flex-shrink: 0; padding: 10px 14px; border-bottom: 1px solid var(--border-decorative-subtle); background: var(--surface-subbar); }
 .insp-actions { flex-shrink: 0; padding: 12px 14px 14px; border-top: 1px solid var(--border-decorative-subtle); background: var(--surface-subbar); display: flex; flex-direction: column; gap: 8px; }
+.retouch-source-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: nowrap; }
+.retouch-source-coords { font: 11px 'DM Mono'; color: var(--text-muted); white-space: nowrap; }
+.retouch-source-coords b { color: var(--text-heading); font-weight: 600; }
+.retouch-pick-btn { padding: 4px 8px; font-size: 11px; white-space: nowrap; }
+.retouch-pick-btn.active { border-color: var(--accent-primary); background: var(--accent-primary-soft); color: var(--accent-primary); }
+.retouch-footer-note { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border-decorative-subtle); background: var(--surface-panel); color: var(--text-muted); font-size: 11px; text-align: center; line-height: 1.35; }
 .edit-insp-actions { padding: 10px 14px 12px; gap: 7px; }
 .edit-unsaved-status { display: flex; align-items: center; gap: 6px; font: 11px 'DM Mono', monospace; color: var(--accent-primary); }
 .edit-unsaved-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent-primary); flex-shrink: 0; }

@@ -154,7 +154,7 @@ describe("hasShortcutModifier", () => {
 });
 
 describe("resolveToolShortcut", () => {
-  it("maps unmodified W, B, E, M, L, C, H keys case-insensitively to editor tools", () => {
+  it("maps unmodified W, B, E, M, L, C, H, S, J keys case-insensitively to editor tools", () => {
     expect(resolveToolShortcut({ key: "w" })).toBe("wand");
     expect(resolveToolShortcut({ key: "W" })).toBe("wand");
     expect(resolveToolShortcut({ key: "b" })).toBe("brush");
@@ -169,6 +169,10 @@ describe("resolveToolShortcut", () => {
     expect(resolveToolShortcut({ key: "C" })).toBe("colorRange");
     expect(resolveToolShortcut({ key: "h" })).toBe("hand");
     expect(resolveToolShortcut({ key: "H" })).toBe("hand");
+    expect(resolveToolShortcut({ key: "s" })).toBe("clone");
+    expect(resolveToolShortcut({ key: "S" })).toBe("clone");
+    expect(resolveToolShortcut({ key: "j" })).toBe("heal");
+    expect(resolveToolShortcut({ key: "J" })).toBe("heal");
     expect(TOOL_SHORTCUT_KEYS).toEqual({
       wand: "W",
       brush: "B",
@@ -176,7 +180,9 @@ describe("resolveToolShortcut", () => {
       box: "M",
       lasso: "L",
       colorRange: "C",
-      hand: "H"
+      hand: "H",
+      clone: "S",
+      heal: "J"
     });
   });
 

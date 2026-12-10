@@ -733,6 +733,57 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(miganSession.release).not.toHaveBeenCalled();
   });
 
+  it("handles heal requests on CPU without loading ONNX sessions", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const w = 24;
+    const h = 24;
+    const target = new Uint8ClampedArray(w * h * 4);
+    const source = new Uint8ClampedArray(w * h * 4);
+    const maskAlpha = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      target[i * 4] = 200;
+      target[i * 4 + 1] = 190;
+      target[i * 4 + 2] = 180;
+      target[i * 4 + 3] = 255;
+
+      source[i * 4] = 90;
+      source[i * 4 + 1] = 90;
+      source[i * 4 + 2] = 90;
+      source[i * 4 + 3] = 255;
+    }
+    for (let y = 8; y <= 16; y++) {
+      for (let x = 8; x <= 16; x++) {
+        const off = (y * w + x) * 4;
+        target[off] = 30;
+        target[off + 1] = 30;
+        target[off + 2] = 30;
+        maskAlpha[y * w + x] = 255;
+      }
+    }
+
+    await workerSelf.onmessage!({
+      data: {
+        type: "heal",
+        requestId: 30,
+        width: w,
+        height: h,
+        blendMode: "normal",
+        targetRgba: target.buffer,
+        sourceRgba: source.buffer,
+        maskAlpha: maskAlpha.buffer,
+        maxIterations: 200
+      }
+    } as MessageEvent);
+
+    const resultMsg = postedMessages.find(m => m.requestId === 30 && m.type === "result");
+    expect(resultMsg).toBeDefined();
+    expect(createMock).not.toHaveBeenCalled();
+    const outRgba = new Uint8ClampedArray(resultMsg!.rgba as ArrayBuffer);
+    const centerOff = (12 * w + 12) * 4;
+    expect(outRgba[centerOff]).toBeGreaterThan(165);
+    expect(outRgba[centerOff + 3]).toBe(255);
+  });
+
   it("reports a timeout error code when InferenceSession.create hangs past sessionCreateTimeoutMs", async () => {
     await loadWorker({ webgpuAvailable: true });
 
