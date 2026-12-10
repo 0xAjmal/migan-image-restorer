@@ -8,6 +8,18 @@ export interface MaskPatch {
 }
 
 /**
+ * Computes the union bounding box of an optional existing bounds rect and a new rect.
+ */
+export function mergeBounds(a: Rect | null, b: Rect): Rect {
+  if (!a) return b;
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+  const x2 = Math.max(a.x + a.w, b.x + b.w);
+  const y2 = Math.max(a.y + a.h, b.y + b.h);
+  return { x, y, w: x2 - x, h: y2 - y };
+}
+
+/**
  * Fast perceptual color distance check (redmean-weighted RGB + alpha gate).
  * `tolerance` is in [0, 100]; 0 matches exact RGBA, 100 matches all colors.
  */

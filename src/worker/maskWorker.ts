@@ -6,13 +6,21 @@ import {
   computeFloodFillMask
 } from "../utils/maskSelection";
 
-type MaskWorkerRequest =
+export type MaskWorkerRequest =
   | {
-      type: "floodFill";
-      requestId: number;
+      type: "setSourceImage";
+      imageVersion: number;
       imageRgba: ArrayBuffer;
       width: number;
       height: number;
+    }
+  | {
+      type: "clearSourceImage";
+    }
+  | {
+      type: "floodFill";
+      requestId: number;
+      imageVersion: number;
       seedX: number;
       seedY: number;
       tolerance: number;
@@ -20,9 +28,7 @@ type MaskWorkerRequest =
   | {
       type: "colorRange";
       requestId: number;
-      imageRgba: ArrayBuffer;
-      width: number;
-      height: number;
+      imageVersion: number;
       seedX: number;
       seedY: number;
       tolerance: number;
@@ -38,43 +44,128 @@ type MaskWorkerRequest =
       bounds?: Rect | null;
     };
 
-self.onmessage = (event: MessageEvent<MaskWorkerRequest>) => {
-  const msg = event.data;
-  try {
-    if (msg.type === "floodFill" || msg.type === "colorRange") {
-      const rgba = new Uint8ClampedArray(msg.imageRgba);
-      const patch =
-        msg.type === "floodFill"
-          ? computeFloodFillMask(rgba, msg.width, msg.height, msg.seedX, msg.seedY, msg.tolerance)
-          : computeColorRangeMask(rgba, msg.width, msg.height, msg.seedX, msg.seedY, msg.tolerance);
-      if (patch) {
-        self.postMessage(
-          { type: "patchResult", requestId: msg.requestId, rect: patch.rect, data: patch.data.buffer },
-          { transfer: [patch.data.buffer] }
-        );
-      } else {
-        self.postMessage({ type: "patchResult", requestId: msg.requestId, rect: null, data: null });
-      }
-    } else if (msg.type === "morph") {
-      const maskRgba = new Uint8ClampedArray(msg.maskRgba);
-      const { rgba, dirtyRect } = applyMorphToMaskRgba(
-        maskRgba,
-        msg.width,
-        msg.height,
-        msg.op,
-        msg.radius,
-        msg.bounds
-      );
-      self.postMessage(
-        { type: "morphResult", requestId: msg.requestId, rgba: rgba.buffer, dirtyRect },
-        { transfer: [rgba.buffer] }
-      );
+export type MaskWorkerResponse =
+  | {
+      type: "patchResult";
+      requestId: number;
+      rect: Rect | null;
+      data: ArrayBuffer | null;
     }
-  } catch (err) {
-    self.postMessage({
-      type: "error",
-      requestId: msg.requestId,
-      message: err instanceof Error ? err.message : String(err)
-    });
-  }
-};
+  | {
+      type: "morphResult";
+      requestId: number;
+      rgba: ArrayBuffer;
+      dirtyRect: Rect | null;
+    }
+  | {
+      type: "error";
+      requestId: number;
+      message: string;
+      code?: "IMAGE_VERSION_MISMATCH";
+    };
+
+interface CachedSourceImage {
+  imageVersion: number;
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+}
+
+export type MaskWorkerPostMessage = (msg: MaskWorkerResponse, transfer?: Transferable[]) => void;
+
+export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
+  let cachedImage: CachedSourceImage | null = null;
+
+  return (event: MessageEvent<MaskWorkerRequest>) => {
+    const msg = event.data;
+    try {
+      if (msg.type === "setSourceImage") {
+        cachedImage = {
+          imageVersion: msg.imageVersion,
+          rgba: new Uint8ClampedArray(msg.imageRgba),
+          width: msg.width,
+          height: msg.height
+        };
+        return;
+      }
+
+      if (msg.type === "clearSourceImage") {
+        cachedImage = null;
+        return;
+      }
+
+      if (msg.type === "floodFill" || msg.type === "colorRange") {
+        if (!cachedImage || cachedImage.imageVersion !== msg.imageVersion) {
+          postMessage({
+            type: "error",
+            requestId: msg.requestId,
+            code: "IMAGE_VERSION_MISMATCH",
+            message: cachedImage
+              ? `Mask worker image version mismatch (requested ${msg.imageVersion}, cached ${cachedImage.imageVersion}).`
+              : `Mask worker has no cached source image for version ${msg.imageVersion}.`
+          });
+          return;
+        }
+
+        const patch =
+          msg.type === "floodFill"
+            ? computeFloodFillMask(
+                cachedImage.rgba,
+                cachedImage.width,
+                cachedImage.height,
+                msg.seedX,
+                msg.seedY,
+                msg.tolerance
+              )
+            : computeColorRangeMask(
+                cachedImage.rgba,
+                cachedImage.width,
+                cachedImage.height,
+                msg.seedX,
+                msg.seedY,
+                msg.tolerance
+              );
+        if (patch) {
+          postMessage(
+            { type: "patchResult", requestId: msg.requestId, rect: patch.rect, data: patch.data.buffer },
+            [patch.data.buffer]
+          );
+        } else {
+          postMessage({ type: "patchResult", requestId: msg.requestId, rect: null, data: null });
+        }
+      } else if (msg.type === "morph") {
+        const maskRgba = new Uint8ClampedArray(msg.maskRgba);
+        const { rgba, dirtyRect } = applyMorphToMaskRgba(
+          maskRgba,
+          msg.width,
+          msg.height,
+          msg.op,
+          msg.radius,
+          msg.bounds
+        );
+        postMessage(
+          { type: "morphResult", requestId: msg.requestId, rgba: rgba.buffer, dirtyRect },
+          [rgba.buffer]
+        );
+      }
+    } catch (err) {
+      if ("requestId" in msg) {
+        postMessage({
+          type: "error",
+          requestId: msg.requestId,
+          message: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
+  };
+}
+
+if (typeof self !== "undefined" && typeof self.postMessage === "function") {
+  self.onmessage = createMaskWorkerHandler((msg, transfer) => {
+    if (transfer && transfer.length > 0) {
+      self.postMessage(msg, { transfer });
+    } else {
+      self.postMessage(msg);
+    }
+  });
+}
