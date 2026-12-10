@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
 import { resizeCanvas, type ResizeMode } from "../utils/imageOps";
 import { StatusRegion } from "./a11y/StatusRegion";
+import { createExportCache, encodeCanvas, type ExportCache, type ExportFormat } from "../utils/exportCache";
 
-export type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
+export type { ExportFormat };
 
 interface ExportPreset {
   label: string;
@@ -27,16 +29,6 @@ interface ExportModalProps {
   onClose: () => void;
 }
 
-function encodeCanvas(canvas: HTMLCanvasElement, format: ExportFormat, quality?: number): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      blob => (blob ? resolve(blob) : reject(new Error("Canvas export failed"))),
-      format,
-      quality
-    );
-  });
-}
-
 function formatBytes(bytes: number): string {
   if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(2)} MB`;
   return `${Math.round(bytes / 1024)} KB`;
@@ -55,6 +47,7 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   const [fileName, setFileName] = useState(defaultName.replace(/\.[^.]+$/, "") || "migan-export");
   const [estimate, setEstimate] = useState<string>("Calculating…");
   const [exporting, setExporting] = useState(false);
+  const [copying, setCopying] = useState(false);
   const [note, setNote] = useState("");
 
   const aspect = useMemo(() => sourceCanvas.width / Math.max(1, sourceCanvas.height), [sourceCanvas]);
@@ -69,12 +62,31 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
       ? "#000000"
       : customBg;
 
+  const exportCacheRef = useRef<ExportCache | null>(null);
+  if (!exportCacheRef.current) {
+    exportCacheRef.current = createExportCache();
+  }
+
+  useEffect(() => {
+    const cache = exportCacheRef.current;
+    return () => {
+      cache?.clear();
+    };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
-        const prepared = resizeCanvas(sourceCanvas, width, height, resizeMode, effectiveBg);
-        const blob = await encodeCanvas(prepared, format, format === "image/png" ? undefined : quality / 100);
+        const blob = await exportCacheRef.current!.getEncodedBlob({
+          sourceCanvas,
+          width,
+          height,
+          resizeMode,
+          effectiveBg,
+          format,
+          quality
+        });
         if (!cancelled) setEstimate(formatBytes(blob.size));
       } catch {
         if (!cancelled) setEstimate("Unavailable");
@@ -115,8 +127,17 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
     setNote("");
     try {
       const targetBytes = Number(targetKb) > 0 ? Number(targetKb) * 1024 : 0;
-      let outCanvas = resizeCanvas(sourceCanvas, width, height, resizeMode, effectiveBg);
-      let blob = await encodeCanvas(outCanvas, format, format === "image/png" ? undefined : quality / 100);
+      const exportParams = {
+        sourceCanvas,
+        width,
+        height,
+        resizeMode,
+        effectiveBg,
+        format,
+        quality
+      };
+      let outCanvas = exportCacheRef.current!.getPreparedCanvas(exportParams);
+      let blob = await exportCacheRef.current!.getEncodedBlob(exportParams);
 
       if (targetBytes > 0 && blob.size > targetBytes) {
         if (format === "image/png") {
@@ -168,6 +189,34 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
       URL.revokeObjectURL(url);
     } finally {
       setExporting(false);
+    }
+  }
+
+  async function handleCopyPng() {
+    setCopying(true);
+    setNote("");
+    try {
+      const pngBg =
+        bgMode === "transparent"
+          ? "transparent"
+          : bgMode === "white"
+          ? "#ffffff"
+          : bgMode === "black"
+          ? "#000000"
+          : customBg;
+      const outCanvas = exportCacheRef.current!.getPreparedCanvas({
+        sourceCanvas,
+        width,
+        height,
+        resizeMode,
+        effectiveBg: pngBg
+      });
+      await writeCanvasToClipboard(outCanvas);
+      setNote(`Copied ${outCanvas.width} × ${outCanvas.height} PNG to clipboard.`);
+    } catch (error) {
+      setNote(getClipboardErrorMessage(error, "Could not copy PNG to clipboard."));
+    } finally {
+      setCopying(false);
     }
   }
 
@@ -255,9 +304,14 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
             <span>Output: <b>{width} × {height} px</b> · Est. size: <b>{estimate}</b></span>
             <small>Canvas export strips EXIF/ICC metadata.{note ? ` ${note}` : ""}</small>
           </StatusRegion>
-          <button className="primary" onClick={handleExport} disabled={exporting}>
-            {exporting ? "Exporting…" : "↓ Download file"}
-          </button>
+          <div className="row-inputs">
+            <button className="subtle" onClick={handleCopyPng} disabled={exporting || copying}>
+              {copying ? "Copying…" : "Copy PNG"}
+            </button>
+            <button className="primary" onClick={handleExport} disabled={exporting || copying}>
+              {exporting ? "Exporting…" : "↓ Download file"}
+            </button>
+          </div>
         </div>
       </div>
     </div>
