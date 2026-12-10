@@ -18,6 +18,7 @@ export interface PrepareExportOptions {
   format: ExportFormat;
   quality: number;
   targetKb?: number;
+  signal?: AbortSignal;
 }
 
 export interface PrepareExportResult {
@@ -34,6 +35,20 @@ export interface PrepareExportDeps {
   cache?: ExportCache;
 }
 
+function createAbortError(): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+}
 export async function prepareExportBlob(
   options: PrepareExportOptions,
   deps: PrepareExportDeps = {}
@@ -46,8 +61,11 @@ export async function prepareExportBlob(
     bgColor,
     format,
     quality,
-    targetKb = 0
+    targetKb = 0,
+    signal
   } = options;
+  throwIfAborted(signal);
+
   const resize = deps.resize ?? resizeCanvas;
   const encode = deps.encode ?? encodeCanvas;
   const cache = deps.cache;
@@ -79,9 +97,11 @@ export async function prepareExportBlob(
       effectiveQuality === null ? undefined : effectiveQuality / 100
     );
   }
-  let note = "";
+  throwIfAborted(signal);
+
   let outWidth = outCanvas.width;
   let outHeight = outCanvas.height;
+  let note = "";
 
   if (targetBytes > 0 && blob.size > targetBytes) {
     if (format === "image/png") {
@@ -98,8 +118,16 @@ export async function prepareExportBlob(
         baseHeight: height,
         resizeMode,
         effectiveBg: bgColor,
-        encode,
-        resize
+        encode: async (c, f, q) => {
+          throwIfAborted(signal);
+          const encoded = await encode(c, f, q);
+          throwIfAborted(signal);
+          return encoded;
+        },
+        resize: (src, w, h, m, bg) => {
+          throwIfAborted(signal);
+          return resize(src, w, h, m, bg);
+        }
       });
       try {
         if (fit.fitted && fit.effectiveQuality !== null) {
