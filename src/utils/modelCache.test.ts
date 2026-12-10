@@ -63,7 +63,7 @@ describe("modelCache Cache Storage helpers", () => {
     expect(result.entries.every(e => !e.cached)).toBe(true);
   });
 
-  it("inspects cached entries, computes total size, and deletes single or all entries", async () => {
+  it("inspects cached entries, computes total size, and deletes single or all entries including denoise, faceDetect, and faceRestore", async () => {
     const store = new Map<string, Response>();
     store.set(
       MODEL_CATALOG.migan.url,
@@ -74,6 +74,24 @@ describe("modelCache Cache Storage helpers", () => {
     store.set(
       MODEL_CATALOG.span2x.url,
       new Response(new Uint8Array(512 * 1024))
+    );
+    store.set(
+      MODEL_CATALOG.denoise.url,
+      new Response(new Uint8Array(256 * 1024), {
+        headers: { "content-length": String(256 * 1024) }
+      })
+    );
+    store.set(
+      MODEL_CATALOG.faceDetect.url,
+      new Response(new Uint8Array(64 * 1024), {
+        headers: { "content-length": String(64 * 1024) }
+      })
+    );
+    store.set(
+      MODEL_CATALOG.faceRestore.url,
+      new Response(new Uint8Array(2 * 1024 * 1024), {
+        headers: { "content-length": String(2 * 1024 * 1024) }
+      })
     );
 
     const cacheDelete = vi.fn(async (url: string) => store.delete(url));
@@ -96,18 +114,29 @@ describe("modelCache Cache Storage helpers", () => {
 
     const initial = await inspectModelCache();
     expect(initial.supported).toBe(true);
-    expect(initial.totalCachedBytes).toBe(1024 * 1024 + 512 * 1024);
+    expect(initial.entries).toHaveLength(7);
+    expect(initial.totalCachedBytes).toBe(
+      1024 * 1024 + 512 * 1024 + 256 * 1024 + 64 * 1024 + 2 * 1024 * 1024
+    );
     expect(initial.entries.find(e => e.key === "migan")?.cached).toBe(true);
     expect(initial.entries.find(e => e.key === "span2x")?.cached).toBe(true);
     expect(initial.entries.find(e => e.key === "span4x")?.cached).toBe(false);
+    expect(initial.entries.find(e => e.key === "denoise")?.cached).toBe(true);
+    expect(initial.entries.find(e => e.key === "faceDetect")?.cached).toBe(true);
+    expect(initial.entries.find(e => e.key === "faceRestore")?.cached).toBe(true);
 
-    const deletedOne = await deleteCachedModel("span2x");
-    expect(deletedOne).toBe(true);
-    expect(cacheDelete).toHaveBeenCalledWith(MODEL_CATALOG.span2x.url);
+    for (const key of ["span2x", "denoise", "faceDetect", "faceRestore"] as const) {
+      const deleted = await deleteCachedModel(key);
+      expect(deleted).toBe(true);
+      expect(cacheDelete).toHaveBeenCalledWith(MODEL_CATALOG[key].url);
+    }
 
-    const afterSingleDelete = await inspectModelCache();
-    expect(afterSingleDelete.entries.find(e => e.key === "span2x")?.cached).toBe(false);
-    expect(afterSingleDelete.entries.find(e => e.key === "migan")?.cached).toBe(true);
+    const afterSingleDeletes = await inspectModelCache();
+    expect(afterSingleDeletes.entries.find(e => e.key === "span2x")?.cached).toBe(false);
+    expect(afterSingleDeletes.entries.find(e => e.key === "denoise")?.cached).toBe(false);
+    expect(afterSingleDeletes.entries.find(e => e.key === "faceDetect")?.cached).toBe(false);
+    expect(afterSingleDeletes.entries.find(e => e.key === "faceRestore")?.cached).toBe(false);
+    expect(afterSingleDeletes.entries.find(e => e.key === "migan")?.cached).toBe(true);
 
     const clearedAll = await clearAllCachedModels();
     expect(clearedAll).toBe(true);

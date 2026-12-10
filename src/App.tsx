@@ -5,7 +5,7 @@ import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
 import { ExportModal } from "./components/ExportModal";
 import { HistogramView } from "./components/HistogramView";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
-import { ModelCachePopover } from "./components/ModelCachePopover";
+import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
 import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
@@ -728,6 +728,7 @@ export default function App() {
   const [progress, setProgress] = useState<number | null>(null);
   const [inferenceError, setInferenceError] = useState<InferenceErrorState | null>(null);
   const [modelCacheRefreshToken, setModelCacheRefreshToken] = useState(0);
+  const [prefetchingModel, setPrefetchingModel] = useState(false);
 
   const [showResult, setShowResult] = useState(false);
   const [comparisonSource, setComparisonSource] = useState<ComparisonSource>(null);
@@ -4584,6 +4585,50 @@ export default function App() {
     }
   }
 
+  async function downloadModel(
+    modelKey: ModelKey,
+    onProgress?: (info: ModelDownloadProgress) => void
+  ): Promise<void> {
+    const ortPath = new URL("ort/", window.location.href).href;
+    setPrefetchingModel(true);
+    try {
+      await getRequestController().run<boolean>(
+        { type: "prefetchModel", ortPath, modelKey },
+        [],
+        {
+          onMessage: msg => {
+            if (msg.type === "progress") {
+              onProgress?.({
+                loaded: Number(msg.loaded) || 0,
+                total: Number(msg.total) || 0
+              });
+              return undefined;
+            }
+            if (msg.type === "status" && typeof msg.message === "string") {
+              onProgress?.({
+                loaded: -1,
+                total: -1,
+                statusText: msg.message
+              });
+              return undefined;
+            }
+            if (msg.type === "modelPrefetched") {
+              return true;
+            }
+            return undefined;
+          }
+        }
+      );
+      setModelCacheRefreshToken(t => t + 1);
+    } finally {
+      setPrefetchingModel(false);
+    }
+  }
+
+  function cancelModelDownload(): void {
+    requestControllerRef.current?.cancel("Model download cancelled.");
+  }
+
   function runWorkerTask(
     payload: Record<string, unknown>,
     transfer: Transferable[],
@@ -5956,7 +6001,7 @@ export default function App() {
 
   const cutoutControlsDisabled = !fileName || !cutoutActive || busy;
 
-  const anyBusy = busy || batchRunning;
+  const anyBusy = busy || batchRunning || prefetchingModel;
   const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
 
   const saveStatusLabel =
@@ -6232,7 +6277,7 @@ export default function App() {
               </>
             )}
             <ModelCachePopover
-              busy={anyBusy}
+              busy={busy || batchRunning}
               refreshToken={modelCacheRefreshToken}
               engine={engine}
               webGpuSupported={webGpuSupported}
@@ -6241,6 +6286,8 @@ export default function App() {
               onProcResChange={setProcRes}
               onClearModel={key => clearModelCache(key, true)}
               onClearAll={() => clearModelCache(undefined, true)}
+              onDownloadModel={downloadModel}
+              onCancelDownload={cancelModelDownload}
             />
             {workspace !== "batch" && (
               <div className="toolbar-overflow-wrap" ref={mobileToolbarMenuRef}>

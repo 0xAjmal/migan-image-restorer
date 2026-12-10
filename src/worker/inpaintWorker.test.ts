@@ -1149,3 +1149,204 @@ describe("streamDownload", () => {
     expect(cancelled).toBe(true);
   });
 });
+
+describe("inpaintWorker prefetchModel and catalog metadata", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.doUnmock("onnxruntime-web");
+  });
+
+  it("reads denoise, faceDetect, and faceRestore metadata from MODEL_CATALOG", async () => {
+    const { MODEL_CATALOG } = await import("../utils/modelCache");
+    expect(ENHANCE_MODELS.denoise.url).toBe(MODEL_CATALOG.denoise.url);
+    expect(ENHANCE_MODELS.denoise.maxBytes).toBe(MODEL_CATALOG.denoise.maxBytes);
+    expect(ENHANCE_MODELS.denoise.label).toBe(MODEL_CATALOG.denoise.label);
+
+    expect(FACE_DETECT_MODEL.url).toBe(MODEL_CATALOG.faceDetect.url);
+    expect(FACE_DETECT_MODEL.maxBytes).toBe(MODEL_CATALOG.faceDetect.maxBytes);
+    expect(FACE_DETECT_MODEL.label).toBe(MODEL_CATALOG.faceDetect.label);
+
+    expect(FACE_RESTORE_MODEL.url).toBe(MODEL_CATALOG.faceRestore.url);
+    expect(FACE_RESTORE_MODEL.maxBytes).toBe(MODEL_CATALOG.faceRestore.maxBytes);
+    expect(FACE_RESTORE_MODEL.label).toBe(MODEL_CATALOG.faceRestore.label);
+  });
+
+  it("prefetches a model with progress and SHA-256 verification into Cache Storage without creating an ONNX session", async () => {
+    vi.resetModules();
+    const createMock = vi.fn();
+    vi.doMock("onnxruntime-web", () => ({
+      env: { wasm: { wasmPaths: "", numThreads: 1, proxy: false } },
+      InferenceSession: { create: createMock },
+      Tensor: class {}
+    }));
+
+    const { MODEL_CATALOG } = await import("../utils/modelCache");
+    const payload = new Uint8Array([4, 1, 2, 3, 4, 5, 6, 7]);
+    const cacheStore = new Map<string, Response>();
+    const cachePut = vi.fn(async (url: string, res: Response) => {
+      cacheStore.set(url, res);
+    });
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => ["migan-model-v2"]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => cacheStore.get(url)),
+        put: cachePut,
+        delete: vi.fn(async (url: string) => cacheStore.delete(url))
+      }))
+    });
+
+    vi.spyOn(crypto.subtle, "digest").mockImplementation(async () => {
+      return hexToBytes(MODEL_CATALOG.denoise.sha256).buffer;
+    });
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes("/models/")) {
+        return Promise.resolve(new Response("Not found", { status: 404 }));
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(payload.subarray(0, 4));
+          controller.enqueue(payload.subarray(4));
+          controller.close();
+        }
+      });
+      return Promise.resolve(
+        new Response(stream, {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(payload.byteLength)
+          }
+        })
+      );
+    });
+
+    const posted: Array<Record<string, unknown>> = [];
+    const workerSelf: {
+      crossOriginIsolated: boolean;
+      postMessage: ReturnType<typeof vi.fn>;
+      onmessage: ((event: MessageEvent) => Promise<void>) | null;
+    } = {
+      crossOriginIsolated: false,
+      postMessage: vi.fn((msg: Record<string, unknown>) => posted.push(msg)),
+      onmessage: null
+    };
+    vi.stubGlobal("self", workerSelf);
+
+    await import("./inpaintWorker");
+    await workerSelf.onmessage!({
+      data: {
+        type: "prefetchModel",
+        requestId: 101,
+        ortPath: "https://example.test/ort/",
+        modelKey: "denoise"
+      }
+    } as MessageEvent);
+
+    expect(createMock).not.toHaveBeenCalled();
+    expect(cachePut).toHaveBeenCalledTimes(1);
+    expect(cachePut.mock.calls[0][0]).toBe(MODEL_CATALOG.denoise.url);
+    expect(cacheStore.has(MODEL_CATALOG.denoise.url)).toBe(true);
+    expect(posted.some(m => m.type === "progress" && m.requestId === 101)).toBe(true);
+    expect(posted).toContainEqual({
+      type: "modelPrefetched",
+      requestId: 101,
+      modelKey: "denoise",
+      sizeBytes: payload.byteLength
+    });
+  });
+
+  it("aborts an in-flight prefetchModel on cancel and writes no partial entry to Cache Storage", async () => {
+    vi.resetModules();
+    vi.doMock("onnxruntime-web", () => ({
+      env: { wasm: { wasmPaths: "", numThreads: 1, proxy: false } },
+      InferenceSession: { create: vi.fn() },
+      Tensor: class {}
+    }));
+
+    const cacheStore = new Map<string, Response>();
+    const cachePut = vi.fn(async (url: string, res: Response) => {
+      cacheStore.set(url, res);
+    });
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => ["migan-model-v2"]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => cacheStore.get(url)),
+        put: cachePut,
+        delete: vi.fn(async (url: string) => cacheStore.delete(url))
+      }))
+    });
+
+    let capturedSignal: AbortSignal | undefined;
+    let firstChunkSent!: () => void;
+    const firstChunkReady = new Promise<void>(resolve => {
+      firstChunkSent = resolve;
+    });
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes("/models/")) {
+        return Promise.resolve(new Response("Not found", { status: 404 }));
+      }
+      capturedSignal = init?.signal ?? undefined;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(64));
+          firstChunkSent();
+        },
+        pull() {
+          return new Promise<void>(() => {});
+        }
+      });
+      return Promise.resolve(
+        new Response(stream, {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": "1024"
+          }
+        })
+      );
+    });
+
+    const posted: Array<Record<string, unknown>> = [];
+    const workerSelf: {
+      crossOriginIsolated: boolean;
+      postMessage: ReturnType<typeof vi.fn>;
+      onmessage: ((event: MessageEvent) => Promise<void>) | null;
+    } = {
+      crossOriginIsolated: false,
+      postMessage: vi.fn((msg: Record<string, unknown>) => posted.push(msg)),
+      onmessage: null
+    };
+    vi.stubGlobal("self", workerSelf);
+
+    await import("./inpaintWorker");
+    const prefetchPromise = workerSelf.onmessage!({
+      data: {
+        type: "prefetchModel",
+        requestId: 202,
+        ortPath: "https://example.test/ort/",
+        modelKey: "faceRestore"
+      }
+    } as MessageEvent);
+
+    await firstChunkReady;
+    await workerSelf.onmessage!({
+      data: { type: "cancel", requestId: 202 }
+    } as MessageEvent);
+    await prefetchPromise;
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(cachePut).not.toHaveBeenCalled();
+    expect(cacheStore.size).toBe(0);
+    expect(posted).toContainEqual({ type: "cancelled", requestId: 202 });
+  });
+});

@@ -239,6 +239,13 @@ interface ClearCacheRequest {
   modelKey?: ModelKey;
 }
 
+interface PrefetchModelRequest {
+  type: "prefetchModel";
+  requestId: number;
+  ortPath: string;
+  modelKey: ModelKey;
+}
+
 interface CancelRequest {
   type: "cancel";
   requestId: number;
@@ -251,6 +258,7 @@ type WorkerRequest =
   | SharpenRequest
   | CutoutRequest
   | ClearCacheRequest
+  | PrefetchModelRequest
   | CancelRequest;
 
 export function classifyWorkerError(err: unknown, engine: Engine): InferenceErrorCode {
@@ -438,6 +446,8 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
     self.postMessage({ type: "status", requestId, message: `Verifying ${asset.label} SHA-256…` });
     await verifyIntegrity(merged, asset.sha256, asset.label);
   }
+
+  throwIfCancelled(requestId);
 
   if (typeof caches !== "undefined") {
     try {
@@ -1217,6 +1227,28 @@ async function handleClearCache(msg: ClearCacheRequest) {
   });
 }
 
+async function handlePrefetchModel(msg: PrefetchModelRequest) {
+  const entry = MODEL_CATALOG[msg.modelKey];
+  if (!entry) {
+    throw new Error(`Unknown model key: ${String(msg.modelKey)}`);
+  }
+  throwIfCancelled(msg.requestId);
+  const bytes = await fetchModelWithProgress(msg.requestId, msg.ortPath, {
+    localFile: entry.localFile,
+    url: entry.url,
+    sha256: entry.sha256,
+    maxBytes: entry.maxBytes,
+    label: entry.label
+  });
+  throwIfCancelled(msg.requestId);
+  self.postMessage({
+    type: "modelPrefetched",
+    requestId: msg.requestId,
+    modelKey: msg.modelKey,
+    sizeBytes: bytes.byteLength
+  });
+}
+
 async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
   const msg = event.data;
   if (msg.type === "cancel") {
@@ -1252,6 +1284,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     operation = "cutout";
     modelKey = "cutout";
     activeEngine = msg.engine;
+  } else if (msg.type === "prefetchModel") {
+    modelKey = msg.modelKey;
   }
 
   const onEngineResolved = (resolved: Engine) => {
@@ -1275,6 +1309,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleCutout(msg, onEngineResolved);
     } else if (msg.type === "clearCache") {
       await handleClearCache(msg);
+    } else if (msg.type === "prefetchModel") {
+      await handlePrefetchModel(msg);
     }
   } catch (err) {
     if (err instanceof WorkerCancelledError || isCancelled(msg.requestId)) {
