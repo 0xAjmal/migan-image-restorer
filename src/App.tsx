@@ -1460,7 +1460,9 @@ export default function App() {
     const preview = cutoutPreviewCtxRef.current.render(
       featherVal,
       thresholdVal,
-      cutoutHasTouchupRef.current ? cutoutTouchupCanvasRef.current : null
+      cutoutHasTouchupRef.current ? cutoutTouchupCanvasRef.current : null,
+      cutoutOptionsRef.current,
+      cutoutBgSourceRef.current
     );
     if (!preview) return;
 
