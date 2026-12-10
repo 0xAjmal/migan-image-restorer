@@ -36,7 +36,6 @@ import {
   BatchCancelledError,
   BatchQueueRunner,
   computeRecipeHash,
-  DEFAULT_BATCH_RECIPE,
   decodeFileToCanvas,
   inspectFileForQueue,
   isBatchItemOutdated,
@@ -75,7 +74,6 @@ import {
   type CropHandle
 } from "./utils/cropGeometry";
 import {
-  applyAlphaMatteToRgba,
   blurRgba,
   compositeCutoutRgba,
   createCutoutPreviewContext,
@@ -765,18 +763,6 @@ export default function App() {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
     }
   }, []);
-
-  const restoreCommittedCanvas = useCallback(() => {
-    const state = docStatesRef.current[docStateIdxRef.current];
-    const base = imageCanvas.current;
-    if (!state || !base) return;
-    if (base.width !== state.canvas.width || base.height !== state.canvas.height) return;
-    const baseCtx = base.getContext("2d", { willReadFrequently: true });
-    if (!baseCtx) return;
-    baseCtx.clearRect(0, 0, base.width, base.height);
-    baseCtx.drawImage(state.canvas, 0, 0);
-    invalidateSourceImageCache();
-  }, [invalidateSourceImageCache]);
 
   const persistActiveSession = useCallback(async (seq: number) => {
     if (seq !== autosaveSeqRef.current) return;
