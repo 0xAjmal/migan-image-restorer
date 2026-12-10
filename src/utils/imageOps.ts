@@ -37,24 +37,28 @@ export const DEFAULT_ADJUSTMENTS: AdjustmentValues = {
   pixelate: 1
 };
 
+export function countModifiedAdjustments(a: AdjustmentValues): number {
+  let count = 0;
+  if (a.shadows !== 0) count += 1;
+  if (a.highlights !== 0) count += 1;
+  if (a.whites !== 0) count += 1;
+  if (a.blacks !== 0) count += 1;
+  if (a.vibrance !== 0) count += 1;
+  if (a.brightness !== 0) count += 1;
+  if (a.contrast !== 0) count += 1;
+  if (a.saturation !== 0) count += 1;
+  if (a.exposure !== 0) count += 1;
+  if (a.temperature !== 0) count += 1;
+  if (a.tint !== 0) count += 1;
+  if (a.grayscale) count += 1;
+  if (a.vignette !== 0) count += 1;
+  if (a.blur !== 0) count += 1;
+  if (a.pixelate !== 1) count += 1;
+  return count;
+}
+
 export function isDefaultAdjustments(a: AdjustmentValues): boolean {
-  return (
-    a.shadows === 0 &&
-    a.highlights === 0 &&
-    a.whites === 0 &&
-    a.blacks === 0 &&
-    a.vibrance === 0 &&
-    a.brightness === 0 &&
-    a.contrast === 0 &&
-    a.saturation === 0 &&
-    a.exposure === 0 &&
-    a.temperature === 0 &&
-    a.tint === 0 &&
-    !a.grayscale &&
-    a.vignette === 0 &&
-    a.blur === 0 &&
-    a.pixelate === 1
-  );
+  return countModifiedAdjustments(a) === 0;
 }
 
 export interface HistogramData {
