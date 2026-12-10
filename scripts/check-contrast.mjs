@@ -6,17 +6,56 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cssPath = path.resolve(__dirname, "../src/style.css");
 const css = fs.readFileSync(cssPath, "utf8");
 
+function stripComments(source) {
+  return source.replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, " "));
+}
+
 function parseRootTokens(source) {
-  const rootMatch = source.match(/:root\s*\{([\s\S]*?)\}/);
-  if (!rootMatch) {
+  const cleaned = stripComments(source);
+  const rootBlocks = [...cleaned.matchAll(/:root\s*\{([\s\S]*?)\}/g)];
+  if (rootBlocks.length === 0) {
     throw new Error("Could not find :root block in src/style.css");
   }
   const tokens = {};
   const propRegex = /(--[a-z0-9-]+)\s*:\s*([^;]+);/gi;
-  for (const match of rootMatch[1].matchAll(propRegex)) {
-    tokens[match[1].trim()] = match[2].trim();
+  for (const rootMatch of rootBlocks) {
+    for (const match of rootMatch[1].matchAll(propRegex)) {
+      tokens[match[1].trim()] = match[2].trim();
+    }
   }
   return tokens;
+}
+
+function findUndefinedTokenRefs(source, definedTokens) {
+  const cleaned = stripComments(source);
+  const lines = cleaned.split("\n");
+  const missing = [];
+  const varRegex = /var\(\s*(--[a-z0-9-]+)\b/gi;
+  for (let i = 0; i < lines.length; i++) {
+    for (const match of lines[i].matchAll(varRegex)) {
+      const tokenName = match[1];
+      if (!(tokenName in definedTokens)) {
+        missing.push({ line: i + 1, token: tokenName });
+      }
+    }
+  }
+  return missing;
+}
+
+function findRawHexOutsideRoot(source) {
+  const cleaned = stripComments(source);
+  const withoutRoot = cleaned.replace(/:root\s*\{[\s\S]*?\}/g, (match) =>
+    match.replace(/[^\n]/g, " ")
+  );
+  const lines = withoutRoot.split("\n");
+  const findings = [];
+  const hexRegex = /#[0-9a-f]{3,8}\b/gi;
+  for (let i = 0; i < lines.length; i++) {
+    for (const match of lines[i].matchAll(hexRegex)) {
+      findings.push({ line: i + 1, value: match[0] });
+    }
+  }
+  return findings;
 }
 
 function hexToRgb(hex) {
@@ -29,6 +68,21 @@ function hexToRgb(hex) {
     parseInt(clean.slice(2, 4), 16),
     parseInt(clean.slice(4, 6), 16),
   ];
+}
+
+function compositeHexOver(fgHex, bgHex) {
+  const clean = fgHex.replace(/^#/, "");
+  if (/^[0-9a-f]{6}$/i.test(clean)) return `#${clean}`;
+  if (!/^[0-9a-f]{8}$/i.test(clean)) {
+    throw new Error(`Expected 6- or 8-digit hex color, got "${fgHex}"`);
+  }
+  const [fr, fg, fb] = hexToRgb(`#${clean.slice(0, 6)}`);
+  const alpha = parseInt(clean.slice(6, 8), 16) / 255;
+  const [br, bg, bb] = hexToRgb(bgHex);
+  const r = Math.round(fr * alpha + br * (1 - alpha));
+  const g = Math.round(fg * alpha + bg * (1 - alpha));
+  const b = Math.round(fb * alpha + bb * (1 - alpha));
+  return `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
 }
 
 function relativeLuminance(hex) {
@@ -68,14 +122,37 @@ const checks = [
   { label: "primary button hover (--text-on-accent on --accent-primary-hover)", fg: "--text-on-accent", bg: "--accent-primary-hover", min: 4.5 },
   { label: "error text (--status-error-text on --surface-status)", fg: "--status-error-text", bg: "--surface-status", min: 4.5 },
 
+  // .seg-toggle, .save-status-badge, .recovery-banner, and Batch Workspace text (>= 4.5:1)
+  { label: ".seg-toggle button (--text-muted on --surface-panel)", fg: "--text-muted", bg: "--surface-panel", min: 4.5 },
+  { label: ".seg-toggle button.active (--accent-primary on --accent-primary-soft over --surface-panel)", fg: "--accent-primary", bg: "--accent-primary-soft", bgBase: "--surface-panel", min: 4.5 },
+  { label: ".save-status-badge (--text-secondary on --surface-pill)", fg: "--text-secondary", bg: "--surface-pill", min: 4.5 },
+  { label: ".save-status-badge.saving (--status-saving-text on --surface-pill)", fg: "--status-saving-text", bg: "--surface-pill", min: 4.5 },
+  { label: ".save-status-badge.saved (--status-saved-text on --surface-pill)", fg: "--status-saved-text", bg: "--surface-pill", min: 4.5 },
+  { label: ".save-status-badge.warning (--status-warning-text on --status-warning-bg)", fg: "--status-warning-text", bg: "--status-warning-bg", min: 4.5 },
+  { label: ".recovery-title (--text-primary on --surface-panel)", fg: "--text-primary", bg: "--surface-panel", min: 4.5 },
+  { label: ".recovery-details (--text-muted on --surface-panel)", fg: "--text-muted", bg: "--surface-panel", min: 4.5 },
+  { label: ".batch-stage-head/.batch-empty (--text-muted on --surface-canvas)", fg: "--text-muted", bg: "--surface-canvas", min: 4.5 },
+  { label: ".batch-thumb-placeholder (--text-muted on --surface-stage)", fg: "--text-muted", bg: "--surface-stage", min: 4.5 },
+  { label: ".batch-row-dims/.batch-status.queued/.batch-remove-btn (--text-muted on --surface-panel)", fg: "--text-muted", bg: "--surface-panel", min: 4.5 },
+  { label: ".batch-row-name (--text-primary on --surface-panel)", fg: "--text-primary", bg: "--surface-panel", min: 4.5 },
+  { label: ".batch-row.active status (--accent-primary on --surface-batch-active)", fg: "--accent-primary", bg: "--surface-batch-active", min: 4.5 },
+  { label: ".batch-row.error status (--status-error-text on --surface-batch-error)", fg: "--status-error-text", bg: "--surface-batch-error", min: 4.5 },
+  { label: ".batch-recipe-heading (--text-muted on --surface-subbar)", fg: "--text-muted", bg: "--surface-subbar", min: 4.5 },
+  { label: ".batch-kv span/.batch-card-summary (--text-muted on --surface-card)", fg: "--text-muted", bg: "--surface-card", min: 4.5 },
+  { label: ".batch-kv b (--text-heading on --surface-card)", fg: "--text-heading", bg: "--surface-card", min: 4.5 },
+
   // WCAG 1.4.11 Non-text Contrast — Interactive control borders >= 3.0:1
   { label: "inputs/selects (--border-control vs --surface-input)", fg: "--border-control", bg: "--surface-input", min: 3.0 },
   { label: "cards (--border-control vs --surface-card)", fg: "--border-control", bg: "--surface-card", min: 3.0 },
-  { label: "modal/panel (--border-control vs --surface-panel)", fg: "--border-control", bg: "--surface-panel", min: 3.0 },
+  { label: "modal/panel/.seg-toggle (--border-control vs --surface-panel)", fg: "--border-control", bg: "--surface-panel", min: 3.0 },
   { label: ".tool-btn (--border-control vs --surface-tool)", fg: "--border-control", bg: "--surface-tool", min: 3.0 },
   { label: ".zoom-pill/.check-pill (--border-control vs --surface-pill)", fg: "--border-control", bg: "--surface-pill", min: 3.0 },
   { label: ".subtle/.anchor-cell (--border-control vs --surface-subtle)", fg: "--border-control", bg: "--surface-subtle", min: 3.0 },
   { label: ".subtle:hover (--border-control vs --surface-subtle-hover)", fg: "--border-control", bg: "--surface-subtle-hover", min: 3.0 },
+  { label: ".batch-empty border (--border-control vs --surface-canvas)", fg: "--border-control", bg: "--surface-canvas", min: 3.0 },
+  { label: ".batch-switch off border (--border-control vs --surface-card)", fg: "--border-control", bg: "--surface-card", min: 3.0 },
+  { label: ".batch-switch-knob off (--text-heading vs --surface-pill-active)", fg: "--text-heading", bg: "--surface-pill-active", min: 3.0 },
+  { label: ".batch-switch-knob on (--text-on-accent vs --accent-primary)", fg: "--text-on-accent", bg: "--accent-primary", min: 3.0 },
 
   // WCAG 2.4.7 / 1.4.11 Focus Visible — Two-color focus ring >= 3.0:1
   { label: "focus ring on offset (--focus-ring vs --focus-offset-bg)", fg: "--focus-ring", bg: "--focus-offset-bg", min: 3.0 },
@@ -86,13 +163,45 @@ const checks = [
 
 let failures = 0;
 
+// 1. Audit undefined var(--...) references across src/style.css
+const undefinedRefs = findUndefinedTokenRefs(css, tokens);
+if (undefinedRefs.length > 0) {
+  for (const ref of undefinedRefs) {
+    console.error(`FAIL  src/style.css:${ref.line} references undefined CSS token "${ref.token}"`);
+    failures++;
+  }
+} else {
+  console.log("PASS  All CSS var(--...) references resolve to :root tokens.");
+}
+
+// 2. Audit raw hex color literals outside :root blocks
+const rawHexes = findRawHexOutsideRoot(css);
+if (rawHexes.length > 0) {
+  for (const finding of rawHexes) {
+    console.error(`FAIL  src/style.css:${finding.line} contains raw hex literal "${finding.value}" outside :root`);
+    failures++;
+  }
+} else {
+  console.log("PASS  Zero raw hex color literals outside :root.");
+}
+
+// 3. Audit WCAG contrast ratios for token pairs
 for (const check of checks) {
   const fgHex = tokens[check.fg];
-  const bgHex = tokens[check.bg];
+  let bgHex = tokens[check.bg];
   if (!fgHex || !bgHex) {
     console.error(`FAIL  Missing token(s) for ${check.label}: ${check.fg}=${fgHex}, ${check.bg}=${bgHex}`);
     failures++;
     continue;
+  }
+  if (check.bgBase) {
+    const baseHex = tokens[check.bgBase];
+    if (!baseHex) {
+      console.error(`FAIL  Missing base token for ${check.label}: ${check.bgBase}=${baseHex}`);
+      failures++;
+      continue;
+    }
+    bgHex = compositeHexOver(bgHex, baseHex);
   }
   const ratio = contrastRatio(fgHex, bgHex);
   const passed = ratio >= check.min;
@@ -106,4 +215,4 @@ if (failures > 0) {
   process.exit(1);
 }
 
-console.log(`\nAll ${checks.length} WCAG contrast checks passed.`);
+console.log(`\nAll ${checks.length} WCAG contrast checks and token integrity audits passed.`);
