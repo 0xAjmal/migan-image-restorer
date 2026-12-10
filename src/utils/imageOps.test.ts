@@ -2,20 +2,37 @@ import { describe, expect, it, vi } from "vitest";
 import {
   applyCanvasAdjustments,
   applyPixelAdjustments,
+  buildCurveLut,
+  buildLevelsLut,
+  computeAutoTone,
+  computeAutoWhiteBalance,
   computeHistogram,
   computePreviewProxyDimensions,
   computeTextLinePositions,
   computeWhiteBalanceFromSample,
   countModifiedAdjustments,
+  createDefaultCurves,
+  createDefaultHsl,
+  createDefaultLevels,
   createPreviewAdjustmentContext,
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
+  evaluateMonotoneCurve,
   isDefaultAdjustments,
   MAX_PREVIEW_PROXY_EDGE,
   rgbToHex,
   scaleAdjustmentsForProxy,
   TEXT_LINE_HEIGHT_MULTIPLIER
 } from "./imageOps";
+import {
+  adjustmentsEqual,
+  createCustomPreset,
+  findMatchingPresetId,
+  loadCustomPresets,
+  sanitizeAdjustments,
+  saveCustomPresets,
+  type StorageLike
+} from "./colorPresets";
 
 interface MockCanvasMetrics {
   canvasesCreated: number;
@@ -710,5 +727,233 @@ describe("tonal recovery, vibrance, histogram, and eyedropper helpers", () => {
         pixelate: 4
       })
     ).toBe(4);
+  });
+});
+
+describe("Unified CPU LUT pipeline: Levels, Curves, HSL, Auto Tone & Presets", () => {
+  it("evaluates monotone cubic Hermite curves without overshoot and respects bounds", () => {
+    // Identity curve
+    const linearLut = buildCurveLut([
+      { x: 0, y: 0 },
+      { x: 255, y: 255 }
+    ]);
+    for (let i = 0; i < 256; i++) {
+      expect(linearLut[i]).toBe(i);
+    }
+
+    // Steep monotonic step should never overshoot beyond adjacent knot y values
+    const steepPoints = [
+      { x: 0, y: 0 },
+      { x: 60, y: 40 },
+      { x: 70, y: 210 },
+      { x: 255, y: 255 }
+    ];
+    const steepLut = buildCurveLut(steepPoints);
+    for (let i = 1; i < 256; i++) {
+      expect(steepLut[i]).toBeGreaterThanOrEqual(steepLut[i - 1]);
+      expect(steepLut[i]).toBeGreaterThanOrEqual(0);
+      expect(steepLut[i]).toBeLessThanOrEqual(255);
+    }
+    // Check knot exactness and no overshoot on flat/steep transitions
+    expect(Math.round(evaluateMonotoneCurve(steepPoints, 60))).toBe(40);
+    expect(Math.round(evaluateMonotoneCurve(steepPoints, 70))).toBe(210);
+    expect(steepLut[65]).toBeGreaterThanOrEqual(40);
+    expect(steepLut[65]).toBeLessThanOrEqual(210);
+
+    // Matte curve lifts blacks and lowers whites
+    const matteLut = buildCurveLut([
+      { x: 0, y: 26 },
+      { x: 64, y: 68 },
+      { x: 192, y: 196 },
+      { x: 255, y: 238 }
+    ]);
+    expect(matteLut[0]).toBe(26);
+    expect(matteLut[255]).toBe(238);
+  });
+
+  it("builds Levels LUTs within bounds and isolates per-channel remapping", () => {
+    const lut = buildLevelsLut({
+      inBlack: 40,
+      gamma: 1,
+      inWhite: 200,
+      outBlack: 10,
+      outWhite: 240
+    });
+    expect(lut[0]).toBe(10);
+    expect(lut[40]).toBe(10);
+    expect(lut[200]).toBe(240);
+    expect(lut[255]).toBe(240);
+    expect(lut[120]).toBe(125); // midpoint of [40,200] -> midpoint of [10,240]
+
+    // Gamma > 1 brightens midtone; gamma < 1 darkens midtone
+    const brightMid = buildLevelsLut({ inBlack: 0, gamma: 1.5, inWhite: 255, outBlack: 0, outWhite: 255 });
+    const darkMid = buildLevelsLut({ inBlack: 0, gamma: 0.6, inWhite: 255, outBlack: 0, outWhite: 255 });
+    expect(brightMid[128]).toBeGreaterThan(128);
+    expect(darkMid[128]).toBeLessThan(128);
+
+    // Per-channel red adjustment only shifts red channel
+    const levels = createDefaultLevels();
+    levels.r.inBlack = 50;
+    levels.r.inWhite = 200;
+    const src = new Uint8ClampedArray([125, 125, 125, 255]);
+    const out = applyPixelAdjustments(src, 1, 1, { ...DEFAULT_ADJUSTMENTS, levels });
+    expect(out[0]).toBe(128);
+    expect(out[1]).toBe(125);
+    expect(out[2]).toBe(125);
+  });
+
+  it("wraps HSL hue smoothly across the 0/360 Red boundary and isolates hue bands", () => {
+    // 4 pixels: pure red (0°), magenta-red (~350°), pure magenta (300°), pure green (120°), neutral gray
+    const src = new Uint8ClampedArray([
+      220, 40, 40, 255,   // ~0° red
+      220, 40, 70, 255,   // ~350° red-magenta (wraps near 0°/360°)
+      220, 40, 220, 255,  // 300° magenta/purple
+      40, 200, 40, 255,   // 120° green
+      128, 128, 128, 255  // neutral gray
+    ]);
+
+    // Desaturate Red band only
+    const hslRed = createDefaultHsl();
+    hslRed.red.s = -100;
+    const outRed = applyPixelAdjustments(src, 5, 1, { ...DEFAULT_ADJUSTMENTS, hsl: hslRed });
+
+    // Pure red (0°) should become fully desaturated (R == G == B)
+    expect(Math.abs(outRed[0] - outRed[1])).toBeLessThanOrEqual(2);
+    expect(Math.abs(outRed[1] - outRed[2])).toBeLessThanOrEqual(2);
+    // ~350° red-magenta should also lose substantial saturation due to 360° wrapping
+    const origRedMagChroma = src[4] - src[5];
+    const nextRedMagChroma = outRed[4] - outRed[5];
+    expect(nextRedMagChroma).toBeLessThan(origRedMagChroma * 0.5);
+    // Pure green (120°) and neutral gray remain untouched
+    expect(Array.from(outRed.slice(12, 16))).toEqual([40, 200, 40, 255]);
+    expect(Array.from(outRed.slice(16, 20))).toEqual([128, 128, 128, 255]);
+  });
+
+  it("computes deterministic Auto Tone and Auto White Balance from histograms", () => {
+    // Faded vintage image with yellow cast: R in 100..210, G in 95..200, B in 60..160
+    const pixels = new Uint8ClampedArray(200 * 4);
+    for (let i = 0; i < 200; i++) {
+      const t = i / 199;
+      pixels[i * 4] = Math.round(100 + t * 110);
+      pixels[i * 4 + 1] = Math.round(95 + t * 105);
+      pixels[i * 4 + 2] = Math.round(60 + t * 100);
+      pixels[i * 4 + 3] = 255;
+    }
+    const hist = computeHistogram(pixels);
+    const wb = computeAutoWhiteBalance(hist);
+    expect(wb.temperature).toBeLessThan(0); // cools down yellow cast
+
+    const auto = computeAutoTone(hist);
+    expect(auto.levels.rgb.inBlack).toBeGreaterThan(60);
+    expect(auto.levels.rgb.inWhite).toBeLessThan(215);
+    expect(auto.levels.rgb.inWhite).toBeGreaterThan(auto.levels.rgb.inBlack + 2);
+    expect(auto.temperature).toBe(wb.temperature);
+    expect(auto.tint).toBe(wb.tint);
+
+    // Empty histogram produces identity defaults
+    const emptyHist = computeHistogram(new Uint8ClampedArray(0));
+    const emptyAuto = computeAutoTone(emptyHist);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, ...emptyAuto })).toBe(true);
+  });
+
+  it("respects mask-only blending and detects non-default Levels, Curves, and HSL", () => {
+    const levels = createDefaultLevels();
+    levels.rgb.inBlack = 30;
+    const curves = createDefaultCurves();
+    curves.rgb = [
+      { x: 0, y: 0 },
+      { x: 128, y: 160 },
+      { x: 255, y: 255 }
+    ];
+    const hsl = createDefaultHsl();
+    hsl.blue.s = 50;
+
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, levels: createDefaultLevels() })).toBe(true);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, curves: createDefaultCurves() })).toBe(true);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, hsl: createDefaultHsl() })).toBe(true);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, levels })).toBe(false);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, curves })).toBe(false);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, hsl })).toBe(false);
+
+    const src = new Uint8ClampedArray([
+      100, 120, 200, 255, // unmasked (mask = 255)
+      100, 120, 200, 255  // masked (mask = 0)
+    ]);
+    const mask = new Uint8ClampedArray([
+      255, 255, 255, 255,
+      0, 0, 0, 255
+    ]);
+    const out = applyPixelAdjustments(src, 2, 1, { ...DEFAULT_ADJUSTMENTS, levels, curves, hsl }, mask);
+    expect(Array.from(out.slice(0, 4))).toEqual([100, 120, 200, 255]);
+    expect(Array.from(out.slice(4, 8))).not.toEqual([100, 120, 200, 255]);
+  });
+
+  it("sanitizes legacy presets safely and persists Levels, Curves, and HSL presets", () => {
+    // Legacy kroma_color_presets_v1 payload without levels/curves/hsl
+    const legacyRaw = {
+      shadows: 15,
+      highlights: -10,
+      contrast: 8,
+      grayscale: false
+    };
+    const hydrated = sanitizeAdjustments(legacyRaw);
+    expect(hydrated.shadows).toBe(15);
+    expect(hydrated.highlights).toBe(-10);
+    expect(hydrated.levels).toBeUndefined();
+    expect(hydrated.curves).toBeUndefined();
+    expect(hydrated.hsl).toBeUndefined();
+    expect(
+      adjustmentsEqual(hydrated, {
+        ...hydrated,
+        levels: createDefaultLevels(),
+        curves: createDefaultCurves(),
+        hsl: createDefaultHsl()
+      })
+    ).toBe(true);
+
+    // Full custom preset round-trip through StorageLike
+    const levels = createDefaultLevels();
+    levels.b.inBlack = 18;
+    levels.rgb.gamma = 1.15;
+    const curves = createDefaultCurves();
+    curves.rgb = [
+      { x: 0, y: 12 },
+      { x: 128, y: 142 },
+      { x: 255, y: 248 }
+    ];
+    const hsl = createDefaultHsl();
+    hsl.magenta.s = -60;
+    hsl.orange.l = 12;
+
+    const advancedAdj = {
+      ...DEFAULT_ADJUSTMENTS,
+      temperature: -8,
+      levels,
+      curves,
+      hsl
+    };
+
+    const memory = new Map<string, string>();
+    const store: StorageLike = {
+      getItem: k => memory.get(k) ?? null,
+      setItem: (k, v) => {
+        memory.set(k, v);
+      }
+    };
+
+    const preset = createCustomPreset("Vintage Scan Fix", advancedAdj);
+    expect(saveCustomPresets([preset], store)).toBe(true);
+
+    const reloaded = loadCustomPresets(store);
+    expect(reloaded).toHaveLength(1);
+    expect(reloaded[0].name).toBe("Vintage Scan Fix");
+    expect(adjustmentsEqual(reloaded[0].adjustments, advancedAdj)).toBe(true);
+    expect(findMatchingPresetId(advancedAdj, reloaded)).toBe(preset.id);
+
+    // Mutating a single HSL band breaks equality
+    const tweakedHsl = createDefaultHsl();
+    tweakedHsl.magenta.s = -55;
+    tweakedHsl.orange.l = 12;
+    expect(adjustmentsEqual(reloaded[0].adjustments, { ...advancedAdj, hsl: tweakedHsl })).toBe(false);
   });
 });

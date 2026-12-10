@@ -12,8 +12,9 @@ import {
   type BatchWatermarkLayout,
   type BatchWatermarkPosition
 } from "./batchRunner";
+import { sanitizeAdjustments } from "./colorPresets";
 import { type ExportFormat } from "./exportImage";
-import { DEFAULT_ADJUSTMENTS, type AdjustmentValues, type ResizeMode } from "./imageOps";
+import { DEFAULT_ADJUSTMENTS, type ResizeMode } from "./imageOps";
 
 export const ACTIVE_RECIPE_STORAGE_KEY = "kroma:batch:active-recipe:v1";
 export const USER_PRESETS_STORAGE_KEY = "kroma:batch:user-presets:v1";
@@ -156,27 +157,6 @@ function asString(value: unknown, fallback: string, maxLen = 120): string {
   return typeof value === "string" ? value.slice(0, maxLen) : fallback;
 }
 
-function sanitizeAdjustments(raw: unknown): AdjustmentValues {
-  if (!isRecord(raw)) return { ...DEFAULT_ADJUSTMENTS };
-  return {
-    brightness: clampNumber(raw.brightness, -100, 100, DEFAULT_ADJUSTMENTS.brightness),
-    contrast: clampNumber(raw.contrast, -100, 100, DEFAULT_ADJUSTMENTS.contrast),
-    saturation: clampNumber(raw.saturation, -100, 100, DEFAULT_ADJUSTMENTS.saturation),
-    exposure: clampNumber(raw.exposure, -100, 100, DEFAULT_ADJUSTMENTS.exposure),
-    temperature: clampNumber(raw.temperature, -100, 100, DEFAULT_ADJUSTMENTS.temperature),
-    tint: clampNumber(raw.tint, -100, 100, DEFAULT_ADJUSTMENTS.tint),
-    shadows: clampNumber(raw.shadows, -100, 100, DEFAULT_ADJUSTMENTS.shadows),
-    highlights: clampNumber(raw.highlights, -100, 100, DEFAULT_ADJUSTMENTS.highlights),
-    whites: clampNumber(raw.whites, -100, 100, DEFAULT_ADJUSTMENTS.whites),
-    blacks: clampNumber(raw.blacks, -100, 100, DEFAULT_ADJUSTMENTS.blacks),
-    vibrance: clampNumber(raw.vibrance, -100, 100, DEFAULT_ADJUSTMENTS.vibrance),
-    grayscale: asBool(raw.grayscale, DEFAULT_ADJUSTMENTS.grayscale),
-    vignette: clampNumber(raw.vignette, 0, 100, DEFAULT_ADJUSTMENTS.vignette),
-    blur: clampNumber(raw.blur, 0, 20, DEFAULT_ADJUSTMENTS.blur),
-    pixelate: clampNumber(raw.pixelate, 1, 40, DEFAULT_ADJUSTMENTS.pixelate)
-  };
-}
-
 function sanitizeEnhanceSteps(enhRaw: Record<string, unknown>): BatchEnhanceStep[] {
   const defaultStep = DEFAULT_BATCH_RECIPE.enhancement.steps[0];
   if (Array.isArray(enhRaw.steps)) {
@@ -230,7 +210,6 @@ function sanitizeLogoDataUrl(value: unknown): string {
   if (!VALID_LOGO_DATA_URL_PREFIX.test(trimmed)) return "";
   return trimmed;
 }
-
 /**
  * Validates and normalizes an untrusted JSON object against DEFAULT_BATCH_RECIPE.
  */
