@@ -3,10 +3,13 @@ import {
   applyCanvasAdjustments,
   applyPixelAdjustments,
   computePreviewProxyDimensions,
+  computeTextLinePositions,
   createPreviewAdjustmentContext,
   DEFAULT_ADJUSTMENTS,
+  drawTextOnCanvas,
   MAX_PREVIEW_PROXY_EDGE,
-  scaleAdjustmentsForProxy
+  scaleAdjustmentsForProxy,
+  TEXT_LINE_HEIGHT_MULTIPLIER
 } from "./imageOps";
 
 interface MockCanvasMetrics {
@@ -387,5 +390,193 @@ describe("createPreviewAdjustmentContext", () => {
     expect(metrics.getImageDataCalls).toBe(readsBefore + 1);
     const expectedAfterInvalidation = applyPixelAdjustments(srcPixels, 2, 1, adj, maskPixels);
     expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expectedAfterInvalidation));
+  });
+});
+
+describe("computeTextLinePositions", () => {
+  it("centers a single line directly on centerY", () => {
+    const lines = computeTextLinePositions("Hello", 300, 48);
+    expect(lines).toEqual([{ text: "Hello", y: 300 }]);
+  });
+
+  it("centers multiline LF and CRLF text symmetrically around centerY using 1.15x lineHeight", () => {
+    const lineHeight = 48 * TEXT_LINE_HEIGHT_MULTIPLIER;
+    const lfLines = computeTextLinePositions("Line 1\nLine 2\nLine 3", 300, 48);
+    expect(lfLines).toHaveLength(3);
+    expect(lfLines[0].text).toBe("Line 1");
+    expect(lfLines[0].y).toBeCloseTo(300 - lineHeight, 6);
+    expect(lfLines[1].text).toBe("Line 2");
+    expect(lfLines[1].y).toBeCloseTo(300, 6);
+    expect(lfLines[2].text).toBe("Line 3");
+    expect(lfLines[2].y).toBeCloseTo(300 + lineHeight, 6);
+
+    const crlfLines = computeTextLinePositions("First\r\nSecond", 200, 40);
+    const halfStep = (40 * TEXT_LINE_HEIGHT_MULTIPLIER) / 2;
+    expect(crlfLines).toHaveLength(2);
+    expect(crlfLines[0].text).toBe("First");
+    expect(crlfLines[0].y).toBeCloseTo(200 - halfStep, 6);
+    expect(crlfLines[1].text).toBe("Second");
+    expect(crlfLines[1].y).toBeCloseTo(200 + halfStep, 6);
+  });
+
+  it("preserves empty trailing lines in vertical centering calculation", () => {
+    const lines = computeTextLinePositions("Top line\n", 300, 40);
+    const halfStep = (40 * TEXT_LINE_HEIGHT_MULTIPLIER) / 2;
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toEqual({ text: "Top line", y: 300 - halfStep });
+    expect(lines[1]).toEqual({ text: "", y: 300 + halfStep });
+  });
+});
+
+describe("drawTextOnCanvas", () => {
+  function setupMockDrawCanvas() {
+    const strokeCalls: Array<{ text: string; x: number; y: number }> = [];
+    const fillCalls: Array<{ text: string; x: number; y: number }> = [];
+    const ctx = {
+      font: "",
+      textAlign: "left" as CanvasTextAlign,
+      textBaseline: "alphabetic" as CanvasTextBaseline,
+      lineJoin: "miter" as CanvasLineJoin,
+      strokeStyle: "",
+      fillStyle: "",
+      lineWidth: 1,
+      drawImage: vi.fn(),
+      strokeText: vi.fn((text: string, x: number, y: number) => {
+        strokeCalls.push({ text, x, y });
+      }),
+      fillText: vi.fn((text: string, x: number, y: number) => {
+        fillCalls.push({ text, x, y });
+      })
+    };
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ctx)
+    };
+    vi.stubGlobal("document", {
+      createElement: vi.fn(() => fakeCanvas)
+    });
+    const src = { width: 800, height: 600 } as unknown as HTMLCanvasElement;
+    return { src, ctx, strokeCalls, fillCalls };
+  }
+
+  it("draws single-line text centered at xPct and yPct with outline", () => {
+    const { src, ctx, strokeCalls, fillCalls } = setupMockDrawCanvas();
+    try {
+      drawTextOnCanvas(src, {
+        text: "Hello",
+        xPct: 50,
+        yPct: 50,
+        fontSize: 48,
+        fontFamily: "Manrope",
+        color: "#ffffff",
+        strokeColor: "#000000",
+        align: "center"
+      });
+      expect(ctx.textBaseline).toBe("middle");
+      expect(ctx.textAlign).toBe("center");
+      expect(strokeCalls).toEqual([{ text: "Hello", x: 400, y: 300 }]);
+      expect(fillCalls).toEqual([{ text: "Hello", x: 400, y: 300 }]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("draws multiline LF and CRLF text centered around yPct", () => {
+    const { src, strokeCalls, fillCalls } = setupMockDrawCanvas();
+    try {
+      const fontSize = 40;
+      const lineHeight = fontSize * TEXT_LINE_HEIGHT_MULTIPLIER;
+      drawTextOnCanvas(src, {
+        text: "Alpha\r\nBeta\nGamma",
+        xPct: 25,
+        yPct: 50,
+        fontSize,
+        fontFamily: "Manrope",
+        color: "#ffffff",
+        strokeColor: "#111111",
+        align: "center"
+      });
+
+      expect(strokeCalls).toHaveLength(3);
+      expect(fillCalls).toHaveLength(3);
+      expect(fillCalls.map(c => c.text)).toEqual(["Alpha", "Beta", "Gamma"]);
+      expect(fillCalls[0].x).toBe(200);
+      expect(fillCalls[0].y).toBeCloseTo(300 - lineHeight, 6);
+      expect(fillCalls[1].y).toBeCloseTo(300, 6);
+      expect(fillCalls[2].y).toBeCloseTo(300 + lineHeight, 6);
+      expect(strokeCalls).toEqual(fillCalls);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps empty trailing lines centered consistently with the textarea preview", () => {
+    const { src, fillCalls } = setupMockDrawCanvas();
+    try {
+      const fontSize = 50;
+      const halfStep = (fontSize * TEXT_LINE_HEIGHT_MULTIPLIER) / 2;
+      drawTextOnCanvas(src, {
+        text: "Line 1\n",
+        xPct: 50,
+        yPct: 50,
+        fontSize,
+        fontFamily: "Manrope",
+        color: "#ffffff",
+        strokeColor: "#000000",
+        align: "center"
+      });
+
+      expect(fillCalls).toHaveLength(2);
+      expect(fillCalls[0].text).toBe("Line 1");
+      expect(fillCalls[0].y).toBeCloseTo(300 - halfStep, 6);
+      expect(fillCalls[1].text).toBe("");
+      expect(fillCalls[1].y).toBeCloseTo(300 + halfStep, 6);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("suppresses strokeText when strokeColor is 'none'", () => {
+    const { src, strokeCalls, fillCalls } = setupMockDrawCanvas();
+    try {
+      drawTextOnCanvas(src, {
+        text: "No Outline\nSecond Line",
+        xPct: 50,
+        yPct: 50,
+        fontSize: 48,
+        fontFamily: "Manrope",
+        color: "#ffffff",
+        strokeColor: "none",
+        align: "center"
+      });
+
+      expect(strokeCalls).toHaveLength(0);
+      expect(fillCalls).toHaveLength(2);
+      expect(fillCalls.map(c => c.text)).toEqual(["No Outline", "Second Line"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("treats whitespace-only multiline strings as empty on commit", () => {
+    const { src, strokeCalls, fillCalls } = setupMockDrawCanvas();
+    try {
+      drawTextOnCanvas(src, {
+        text: "   \n\t \r\n  ",
+        xPct: 50,
+        yPct: 50,
+        fontSize: 48,
+        fontFamily: "Manrope",
+        color: "#ffffff",
+        strokeColor: "#000000",
+        align: "center"
+      });
+
+      expect(strokeCalls).toHaveLength(0);
+      expect(fillCalls).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

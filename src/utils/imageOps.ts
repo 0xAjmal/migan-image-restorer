@@ -629,6 +629,28 @@ export function fillTransparentForInpaint(
   }
 }
 
+export interface PositionedTextLine {
+  text: string;
+  y: number;
+}
+
+export const TEXT_LINE_HEIGHT_MULTIPLIER = 1.15;
+
+export function computeTextLinePositions(
+  text: string,
+  centerY: number,
+  fontSize: number,
+  lineHeightMultiplier = TEXT_LINE_HEIGHT_MULTIPLIER
+): PositionedTextLine[] {
+  const lines = text.split(/\r?\n/);
+  const lineHeight = fontSize * lineHeightMultiplier;
+  const firstLineY = centerY - ((lines.length - 1) * lineHeight) / 2;
+  return lines.map((line, index) => ({
+    text: line,
+    y: firstLineY + index * lineHeight
+  }));
+}
+
 export function drawTextOnCanvas(src: HTMLCanvasElement, opts: TextOverlayOptions): HTMLCanvasElement {
   const out = document.createElement("canvas");
   out.width = src.width;
@@ -639,17 +661,26 @@ export function drawTextOnCanvas(src: HTMLCanvasElement, opts: TextOverlayOption
   if (!opts.text.trim()) return out;
   const x = (opts.xPct / 100) * src.width;
   const y = (opts.yPct / 100) * src.height;
+  const positionedLines = computeTextLinePositions(opts.text, y, opts.fontSize);
+
   ctx.font = `700 ${opts.fontSize}px "${opts.fontFamily}", 'DM Sans', sans-serif`;
   ctx.textAlign = opts.align;
   ctx.textBaseline = "middle";
   ctx.lineJoin = "round";
-  if (opts.strokeColor !== "none") {
+
+  const hasStroke = opts.strokeColor !== "none";
+  if (hasStroke) {
     ctx.strokeStyle = opts.strokeColor;
     ctx.lineWidth = Math.max(2, opts.fontSize * 0.12);
-    ctx.strokeText(opts.text, x, y);
   }
   ctx.fillStyle = opts.color;
-  ctx.fillText(opts.text, x, y);
+
+  for (const line of positionedLines) {
+    if (hasStroke) {
+      ctx.strokeText(line.text, x, line.y);
+    }
+    ctx.fillText(line.text, x, line.y);
+  }
   return out;
 }
 
