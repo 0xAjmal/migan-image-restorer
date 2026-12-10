@@ -131,6 +131,9 @@ import {
 } from "./utils/colorPresets";
 import {
   adjustBrushSize,
+  BRUSH_MIN_SIZE,
+  BRUSH_SIZE_STEP,
+  CUTOUT_BRUSH_MAX_SIZE,
   formatEditHistoryTooltip,
   isEditableTarget,
   isInteractiveSpaceTarget,
@@ -223,6 +226,7 @@ function formatSignedValue(v: number): string {
 }
 
 const MAX_COMMANDS = 100;
+const MAX_CUTOUT_COMMANDS = 40;
 const SELECTION_WORKER_PIXELS = 250_000;
 const LARGE_IMAGE_PIXELS = 4_000_000;
 const BASE_FONTS = [
@@ -336,6 +340,23 @@ function drawStrokePath(
   }
 }
 
+type CutoutTouchupCommand =
+  | { kind: "stroke"; mode: CutoutBrushMode; size: number; points: Point[] }
+  | { kind: "clear" };
+
+function drawCutoutCommand(
+  ctx: CanvasRenderingContext2D,
+  cmd: CutoutTouchupCommand,
+  w: number,
+  h: number
+) {
+  if (cmd.kind === "clear") {
+    ctx.clearRect(0, 0, w, h);
+  } else if (cmd.kind === "stroke") {
+    drawStrokePath(ctx, cmd.points, cmd.size, cmd.mode === "keep", 75, 100);
+  }
+}
+
 function drawCommand(ctx: CanvasRenderingContext2D, cmd: MaskCommand, w: number, h: number) {
   if (cmd.kind === "clear") {
     ctx.fillStyle = "white";
@@ -438,6 +459,11 @@ export default function App() {
   const cutoutBlurCacheRef = useRef<{ source: Uint8ClampedArray; radius: number; rgba: Uint8ClampedArray } | null>(null);
   const cutoutLastPtRef = useRef<Point | null>(null);
   const cutoutRafRef = useRef<number | null>(null);
+  const cutoutCommandsRef = useRef<CutoutTouchupCommand[]>([]);
+  const cutoutCommandIdxRef = useRef<number>(0);
+  const cutoutCheckpointCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cutoutCheckpointHasTouchupRef = useRef<boolean>(false);
+  const cutoutActiveStrokeRef = useRef<Point[]>([]);
 
   const commandsRef = useRef<MaskCommand[]>([]);
   const commandIdxRef = useRef<number>(0);
@@ -612,6 +638,8 @@ export default function App() {
   const [cutoutBrushSize, setCutoutBrushSize] = useState(24);
   const [cutoutActive, setCutoutActive] = useState(false);
   const [cutoutHasTouchup, setCutoutHasTouchup] = useState(false);
+  const [canUndoCutout, setCanUndoCutout] = useState(false);
+  const [canRedoCutout, setCanRedoCutout] = useState(false);
 
   const cutoutOptionsRef = useRef<CutoutCompositeOptions>({
     backdrop: { mode: "transparent" },
@@ -712,6 +740,8 @@ export default function App() {
   const syncHistoryFlags = useCallback(() => {
     setCanUndo(commandIdxRef.current > 0);
     setCanRedo(commandIdxRef.current < commandsRef.current.length);
+    setCanUndoCutout(cutoutCommandIdxRef.current > 0);
+    setCanRedoCutout(cutoutCommandIdxRef.current < cutoutCommandsRef.current.length);
     const canUndoDoc = docStateIdxRef.current > 0;
     const canRedoDoc = docStateIdxRef.current >= 0 && docStateIdxRef.current < docStatesRef.current.length - 1;
     setCanUndoEdit(canUndoDoc);
@@ -719,6 +749,15 @@ export default function App() {
     setUndoEditLabel(canUndoDoc ? (docStatesRef.current[docStateIdxRef.current]?.op?.label ?? null) : null);
     setRedoEditLabel(canRedoDoc ? (docStatesRef.current[docStateIdxRef.current + 1]?.op?.label ?? null) : null);
   }, []);
+
+  const resetCutoutHistory = useCallback(() => {
+    cutoutCommandsRef.current = [];
+    cutoutCommandIdxRef.current = 0;
+    cutoutCheckpointCanvasRef.current = null;
+    cutoutCheckpointHasTouchupRef.current = false;
+    cutoutActiveStrokeRef.current = [];
+    syncHistoryFlags();
+  }, [syncHistoryFlags]);
 
   const revokePreviewUrls = useCallback(() => {
     if (previewUrlsRef.current.before) URL.revokeObjectURL(previewUrlsRef.current.before);
@@ -1148,6 +1187,7 @@ export default function App() {
       cutoutHasTouchupRef.current = false;
       cutoutFullResDirtyRef.current = false;
       cutoutBlurCacheRef.current = null;
+      resetCutoutHistory();
       setCutoutActive(false);
       setCutoutHasTouchup(false);
       paintOverlay(null);
@@ -1182,7 +1222,7 @@ export default function App() {
       }
       syncHistoryFlags();
     },
-    [cancelPreviewFrame, clearActiveSeed, disposeCutoutPreviewContext, invalidateSourceImageCache, paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
+    [cancelPreviewFrame, clearActiveSeed, disposeCutoutPreviewContext, invalidateSourceImageCache, paintOverlay, recomputeBoundsFromMask, resetCutoutHistory, setMaskBounds, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
@@ -1371,6 +1411,7 @@ export default function App() {
       cutoutFullResDirtyRef.current = false;
       cutoutBlurCacheRef.current = null;
       cutoutLastPtRef.current = null;
+      resetCutoutHistory();
       setCutoutActive(false);
       setCutoutHasTouchup(false);
       if (restoreBase) {
@@ -1389,7 +1430,7 @@ export default function App() {
         }
       }
     },
-    [disposeCutoutPreviewContext, invalidateSourceImageCache]
+    [disposeCutoutPreviewContext, invalidateSourceImageCache, resetCutoutHistory]
   );
 
   const renderCutoutPreview = useCallback((featherVal: number, thresholdVal: number) => {
@@ -1436,6 +1477,88 @@ export default function App() {
       base.height
     );
   }, []);
+
+  const replayCutoutTouchup = useCallback(
+    (count: number) => {
+      const tCanvas = cutoutTouchupCanvasRef.current;
+      if (!tCanvas) return;
+      const ctx = tCanvas.getContext("2d", { willReadFrequently: true })!;
+      ctx.clearRect(0, 0, tCanvas.width, tCanvas.height);
+
+      let hasTouchup = false;
+      const cp = cutoutCheckpointCanvasRef.current;
+      if (cp && cp.width === tCanvas.width && cp.height === tCanvas.height) {
+        ctx.drawImage(cp, 0, 0);
+        hasTouchup = cutoutCheckpointHasTouchupRef.current;
+      }
+
+      const cmds = cutoutCommandsRef.current.slice(0, count);
+      for (const cmd of cmds) {
+        drawCutoutCommand(ctx, cmd, tCanvas.width, tCanvas.height);
+        hasTouchup = cmd.kind === "stroke";
+      }
+
+      cutoutHasTouchupRef.current = hasTouchup;
+      cutoutFullResDirtyRef.current = true;
+      cutoutPreviewCtxRef.current?.invalidateTouchup();
+      setCutoutHasTouchup(hasTouchup);
+      if (cutoutRafRef.current !== null) {
+        cancelAnimationFrame(cutoutRafRef.current);
+        cutoutRafRef.current = null;
+      }
+      renderCutoutPreview(cutoutFeather, cutoutThreshold);
+    },
+    [cutoutFeather, cutoutThreshold, renderCutoutPreview]
+  );
+
+  const pushCutoutCommand = useCallback(
+    (cmd: CutoutTouchupCommand) => {
+      const next = cutoutCommandsRef.current.slice(0, cutoutCommandIdxRef.current);
+      next.push(cmd);
+      const tCanvas = cutoutTouchupCanvasRef.current;
+      if (next.length > MAX_CUTOUT_COMMANDS && tCanvas) {
+        const overflow = next.shift()!;
+        if (
+          !cutoutCheckpointCanvasRef.current ||
+          cutoutCheckpointCanvasRef.current.width !== tCanvas.width ||
+          cutoutCheckpointCanvasRef.current.height !== tCanvas.height
+        ) {
+          const cp = document.createElement("canvas");
+          cp.width = tCanvas.width;
+          cp.height = tCanvas.height;
+          cutoutCheckpointCanvasRef.current = cp;
+          cutoutCheckpointHasTouchupRef.current = false;
+        }
+        drawCutoutCommand(
+          cutoutCheckpointCanvasRef.current.getContext("2d", { willReadFrequently: true })!,
+          overflow,
+          tCanvas.width,
+          tCanvas.height
+        );
+        cutoutCheckpointHasTouchupRef.current = overflow.kind === "stroke";
+      }
+      cutoutCommandsRef.current = next;
+      cutoutCommandIdxRef.current = next.length;
+      syncHistoryFlags();
+    },
+    [syncHistoryFlags]
+  );
+
+  const undoCutoutTouchup = useCallback(() => {
+    if (busy || !cutoutActive || cutoutCommandIdxRef.current <= 0) return;
+    cutoutCommandIdxRef.current -= 1;
+    replayCutoutTouchup(cutoutCommandIdxRef.current);
+    syncHistoryFlags();
+    setMessage("Undid cutout touch-up stroke.");
+  }, [busy, cutoutActive, replayCutoutTouchup, syncHistoryFlags]);
+
+  const redoCutoutTouchup = useCallback(() => {
+    if (busy || !cutoutActive || cutoutCommandIdxRef.current >= cutoutCommandsRef.current.length) return;
+    cutoutCommandIdxRef.current += 1;
+    replayCutoutTouchup(cutoutCommandIdxRef.current);
+    syncHistoryFlags();
+    setMessage("Redid cutout touch-up stroke.");
+  }, [busy, cutoutActive, replayCutoutTouchup, syncHistoryFlags]);
 
   const materializeFullResCutout = useCallback((featherVal: number, thresholdVal: number): HTMLCanvasElement | null => {
     if (!cutoutFullResDirtyRef.current && cutoutPreviewCanvasRef.current) {
@@ -1757,6 +1880,9 @@ export default function App() {
           showResult: showResult || showResultRef.current,
           commandIdx: commandIdxRef.current,
           commandCount: commandsRef.current.length,
+          cutoutActive,
+          cutoutCommandIdx: cutoutCommandIdxRef.current,
+          cutoutCommandCount: cutoutCommandsRef.current.length,
           docStateIdx: docStateIdxRef.current,
           docStateCount: docStatesRef.current.length
         });
@@ -1764,6 +1890,8 @@ export default function App() {
           e.preventDefault();
           if (action === "undo-mask") undo();
           else if (action === "redo-mask") redo();
+          else if (action === "undo-cutout") undoCutoutTouchup();
+          else if (action === "redo-cutout") redoCutoutTouchup();
           else if (action === "undo-edit") undoEdit();
           else if (action === "redo-edit") redoEdit();
         }
@@ -1789,6 +1917,15 @@ export default function App() {
           if (brushDir !== null) {
             e.preventDefault();
             setBrush(b => adjustBrushSize(b, brushDir));
+            return;
+          }
+        } else if (workspace === "cutout" && cutoutActive && Boolean(fileName) && !busy && !showResult) {
+          const brushDir = resolveBrushShortcut(e);
+          if (brushDir !== null) {
+            e.preventDefault();
+            setCutoutBrushSize(b =>
+              adjustBrushSize(b, brushDir, BRUSH_SIZE_STEP, BRUSH_MIN_SIZE, CUTOUT_BRUSH_MAX_SIZE)
+            );
             return;
           }
         }
@@ -1829,6 +1966,8 @@ export default function App() {
   }, [
     undo,
     redo,
+    undoCutoutTouchup,
+    redoCutoutTouchup,
     undoEdit,
     redoEdit,
     busy,
@@ -1843,6 +1982,7 @@ export default function App() {
     cropMode,
     cropRect,
     workspace,
+    cutoutActive,
     showResult,
     clearActiveSeed
   ]);
@@ -2673,6 +2813,7 @@ export default function App() {
     shapeStartRef.current = null;
     lassoPtsRef.current = [];
     cutoutLastPtRef.current = null;
+    cutoutActiveStrokeRef.current = [];
 
     if (canCrop) {
       const prevCrop = strokeStartCropRectRef.current;
@@ -2682,6 +2823,8 @@ export default function App() {
       } else {
         paintOverlay(null);
       }
+    } else if (canPaintCutout) {
+      replayCutoutTouchup(cutoutCommandIdxRef.current);
     } else if (!canPaintCutout && (tool === "brush" || tool === "eraser")) {
       replayMask(commandIdxRef.current);
       paintOverlay(null);
@@ -2693,6 +2836,7 @@ export default function App() {
   const brushCursorEnabled = shouldShowBrushCursor({
     workspace,
     tool,
+    cutoutActive,
     hasImage: Boolean(fileName),
     busy,
     showResult,
@@ -2718,6 +2862,7 @@ export default function App() {
     const visible = shouldShowBrushCursor({
       workspace,
       tool,
+      cutoutActive,
       hasImage: Boolean(fileName),
       busy,
       showResult,
@@ -2730,8 +2875,9 @@ export default function App() {
       return;
     }
 
+    const activeBrushSize = workspace === "cutout" ? cutoutBrushSize : brush;
     const canvasRect = canvas.getBoundingClientRect();
-    const diameter = computeBrushCursorDiameter(brush, canvas.width, canvasRect.width);
+    const diameter = computeBrushCursorDiameter(activeBrushSize, canvas.width, canvasRect.width);
     if (diameter <= 0) {
       ring.style.display = "none";
       return;
@@ -2740,12 +2886,12 @@ export default function App() {
     const stageRect = stage.getBoundingClientRect();
     const x = hover.clientX - stageRect.left;
     const y = hover.clientY - stageRect.top;
-    ring.classList.toggle("is-clamped", isBrushCursorClamped(brush, canvas.width, canvasRect.width));
+    ring.classList.toggle("is-clamped", isBrushCursorClamped(activeBrushSize, canvas.width, canvasRect.width));
     ring.style.width = `${diameter}px`;
     ring.style.height = `${diameter}px`;
     ring.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
     ring.style.display = "block";
-  }, [brush, busy, fileName, showResult, spaceDown, tool, workspace]);
+  }, [brush, busy, cutoutActive, cutoutBrushSize, fileName, showResult, spaceDown, tool, workspace]);
 
   syncBrushCursorRef.current = syncBrushCursor;
 
@@ -3351,6 +3497,7 @@ export default function App() {
 
     if (canPaintCutout) {
       cutoutLastPtRef.current = p;
+      cutoutActiveStrokeRef.current = [p];
       drawCutoutTouchupStroke([p]);
       return;
     }
@@ -3417,6 +3564,7 @@ export default function App() {
       const dy = p.y - prev.y;
       if (dx * dx + dy * dy < 4) return;
       cutoutLastPtRef.current = p;
+      cutoutActiveStrokeRef.current.push(p);
       drawCutoutTouchupStroke([prev, p]);
       return;
     }
@@ -3504,6 +3652,11 @@ export default function App() {
 
     if (canPaintCutout) {
       cutoutLastPtRef.current = null;
+      const pts = cutoutActiveStrokeRef.current;
+      cutoutActiveStrokeRef.current = [];
+      if (pts.length > 0) {
+        pushCutoutCommand({ kind: "stroke", mode: cutoutBrushMode, size: cutoutBrushSize, points: pts });
+      }
       if (cutoutRafRef.current !== null) {
         cancelAnimationFrame(cutoutRafRef.current);
         cutoutRafRef.current = null;
@@ -4947,6 +5100,7 @@ export default function App() {
       cutoutHasTouchupRef.current = false;
       cutoutFullResDirtyRef.current = true;
       cutoutPreviewCtxRef.current?.invalidateTouchup();
+      resetCutoutHistory();
 
       setCutoutHasTouchup(false);
       setShowResult(false);
@@ -5032,13 +5186,19 @@ export default function App() {
 
   function clearCutoutTouchups() {
     const tCanvas = cutoutTouchupCanvasRef.current;
-    if (!tCanvas) return;
+    if (!tCanvas || !cutoutHasTouchupRef.current) return;
+    if (cutoutRafRef.current !== null) {
+      cancelAnimationFrame(cutoutRafRef.current);
+      cutoutRafRef.current = null;
+    }
     tCanvas.getContext("2d")!.clearRect(0, 0, tCanvas.width, tCanvas.height);
+    pushCutoutCommand({ kind: "clear" });
     cutoutHasTouchupRef.current = false;
     cutoutFullResDirtyRef.current = true;
     cutoutPreviewCtxRef.current?.invalidateTouchup();
     setCutoutHasTouchup(false);
     renderCutoutPreview(cutoutFeather, cutoutThreshold);
+    setMessage("Reset cutout touch-up strokes.");
   }
 
   function handleUploadCutoutBg(file?: File) {
@@ -5330,7 +5490,7 @@ export default function App() {
         <div className="shortcuts-bar" role="region" aria-label="Keyboard shortcuts">
           <div className="shortcuts-row">
             <span><b>W / B / E / M / L / C</b> Switch tools</span>
-            <span><b>[ / ]</b> Brush size</span>
+            <span><b>[ / ]</b> Brush size (Restore / Cutout)</span>
             <span><b>+ / -</b> Zoom</span>
             <span><b>1 / 0</b> Actual / Fit</span>
             <span><b>Space + Drag</b> Pan canvas</span>
@@ -5339,7 +5499,7 @@ export default function App() {
           <div className="shortcuts-row">
             <span><b>Ctrl+V</b> Paste image</span>
             <span><b>Ctrl+C</b> Copy image as PNG</span>
-            <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo (mask or edit)</span>
+            <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo (mask, cutout, or edit)</span>
             <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
@@ -5922,7 +6082,11 @@ export default function App() {
                 </div>
                 <div
                   ref={brushCursorRef}
-                  className={`brush-cursor-ring ${tool === "eraser" ? "eraser" : "brush"}`}
+                  className={`brush-cursor-ring ${
+                    (workspace === "cutout" ? cutoutBrushMode === "remove" : tool === "eraser")
+                      ? "eraser"
+                      : "brush"
+                  }`}
                   aria-hidden="true"
                   style={{ display: "none" }}
                 />
@@ -5963,7 +6127,9 @@ export default function App() {
                     ? "Pinch to zoom · Two-finger drag or Hand tool to pan"
                     : showResult
                       ? "Scroll to zoom toward cursor · Space + drag to pan · Hold Tab for original"
-                      : "Scroll to zoom toward cursor · Space + drag to pan"}
+                      : canPaintCutout
+                        ? "Touch-up ready · [ / ] brush size · Ctrl+Z undo stroke · Space + drag to pan"
+                        : "Scroll to zoom toward cursor · Space + drag to pan"}
                 </span>
                 <span>
                   {showResult
@@ -7259,16 +7425,35 @@ export default function App() {
                       disabled={cutoutControlsDisabled}
                     />
                   </label>
-                  {cutoutHasTouchup && (
+                  <div className="cutout-touchup-actions">
                     <button
                       type="button"
-                      className="link-btn"
-                      onClick={clearCutoutTouchups}
-                      disabled={cutoutControlsDisabled}
+                      className="subtle small-btn"
+                      onClick={undoCutoutTouchup}
+                      disabled={!canUndoCutout || cutoutControlsDisabled}
+                      title="Undo touch-up stroke (Ctrl+Z)"
                     >
-                      Reset touch-up strokes
+                      Undo
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={redoCutoutTouchup}
+                      disabled={!canRedoCutout || cutoutControlsDisabled}
+                      title="Redo touch-up stroke (Ctrl+Y)"
+                    >
+                      Redo
+                    </button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={clearCutoutTouchups}
+                      disabled={!cutoutHasTouchup || cutoutControlsDisabled}
+                      title="Reset all touch-up strokes"
+                    >
+                      Reset
+                    </button>
+                  </div>
                 </div>
 
                 <div

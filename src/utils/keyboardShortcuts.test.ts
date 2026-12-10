@@ -3,6 +3,8 @@ import {
   adjustBrushSize,
   BRUSH_MAX_SIZE,
   BRUSH_MIN_SIZE,
+  BRUSH_SIZE_STEP,
+  CUTOUT_BRUSH_MAX_SIZE,
   formatEditHistoryTooltip,
   hasShortcutModifier,
   isEditableTarget,
@@ -210,6 +212,16 @@ describe("brush size shortcuts and clamping", () => {
     expect(adjustBrushSize(160, 1)).toBe(160);
     expect(adjustBrushSize(158, 1)).toBe(160);
   });
+
+  it("steps and clamps Cutout brush size between 4 and 128 px", () => {
+    expect(CUTOUT_BRUSH_MAX_SIZE).toBe(128);
+    expect(adjustBrushSize(24, 1, BRUSH_SIZE_STEP, BRUSH_MIN_SIZE, CUTOUT_BRUSH_MAX_SIZE)).toBe(28);
+    expect(adjustBrushSize(24, -1, BRUSH_SIZE_STEP, BRUSH_MIN_SIZE, CUTOUT_BRUSH_MAX_SIZE)).toBe(20);
+    expect(adjustBrushSize(4, -1, BRUSH_SIZE_STEP, BRUSH_MIN_SIZE, CUTOUT_BRUSH_MAX_SIZE)).toBe(4);
+    expect(adjustBrushSize(6, -1, BRUSH_SIZE_STEP, BRUSH_MIN_SIZE, CUTOUT_BRUSH_MAX_SIZE)).toBe(4);
+    expect(adjustBrushSize(128, 1, BRUSH_SIZE_STEP, BRUSH_MIN_SIZE, CUTOUT_BRUSH_MAX_SIZE)).toBe(128);
+    expect(adjustBrushSize(126, 1, BRUSH_SIZE_STEP, BRUSH_MIN_SIZE, CUTOUT_BRUSH_MAX_SIZE)).toBe(128);
+  });
 });
 
 describe("resolveZoomShortcut", () => {
@@ -295,6 +307,83 @@ describe("resolveUndoRedoAction", () => {
     expect(resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", commandIdx: 0, commandCount: 0, docStateIdx: 0, docStateCount: 1 }))).toBe("none");
     expect(resolveUndoRedoAction("undo", createRoutingContext({ workspace: "edit", docStateIdx: -1, docStateCount: 0 }))).toBe("none");
     expect(resolveUndoRedoAction("redo", createRoutingContext({ workspace: "edit", docStateIdx: -1, docStateCount: 0 }))).toBe("none");
+  });
+
+  it("routes undo and redo to cutout touch-up history when cutoutActive is true", () => {
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "cutout",
+          cutoutActive: true,
+          cutoutCommandIdx: 2,
+          cutoutCommandCount: 3,
+          docStateIdx: 1,
+          docStateCount: 2
+        })
+      )
+    ).toBe("undo-cutout");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "cutout",
+          cutoutActive: true,
+          cutoutCommandIdx: 2,
+          cutoutCommandCount: 3,
+          docStateIdx: 0,
+          docStateCount: 2
+        })
+      )
+    ).toBe("redo-cutout");
+  });
+
+  it("returns none instead of falling through to document edit history when cutoutActive is true and cutout stack is exhausted", () => {
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "cutout",
+          cutoutActive: true,
+          cutoutCommandIdx: 0,
+          cutoutCommandCount: 2,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "cutout",
+          cutoutActive: true,
+          cutoutCommandIdx: 2,
+          cutoutCommandCount: 2,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+  });
+
+  it("ignores cutout undo/redo when busy or when export/result overlays are open", () => {
+    const activeCutout = {
+      workspace: "cutout" as const,
+      cutoutActive: true,
+      cutoutCommandIdx: 1,
+      cutoutCommandCount: 2,
+      docStateIdx: 1,
+      docStateCount: 2
+    };
+    expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeCutout, busy: true }))).toBe("none");
+    expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeCutout, busy: true }))).toBe("none");
+    expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeCutout, showExport: true }))).toBe("none");
+    expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeCutout, showExport: true }))).toBe("none");
+    expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeCutout, showResult: true }))).toBe("none");
+    expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeCutout, showResult: true }))).toBe("none");
   });
 });
 
