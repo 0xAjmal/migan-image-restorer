@@ -732,6 +732,78 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   color: var(--status-error-text);
   border-color: var(--status-error-border);
 }
+/* Bottom-left Undo toast for project deletion */
+.undo-toast {
+  position: fixed;
+  bottom: 20px;
+  left: 20px;
+  width: min(340px, calc(100vw - 40px));
+  background: var(--surface-panel);
+  border: 1px solid var(--border-control);
+  border-radius: 10px;
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+  z-index: 40;
+}
+.undo-toast-body {
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.undo-toast-msg {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+.undo-toast-msg svg {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.undo-toast-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.undo-toast-name strong {
+  font-weight: 600;
+  color: var(--text-bright);
+}
+.undo-toast-btn {
+  background: transparent;
+  border: none;
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--accent-primary);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.undo-toast-btn:hover:not(:disabled) {
+  background: var(--accent-primary-soft);
+  color: var(--accent-primary-hover);
+}
+.undo-toast-progress {
+  height: 3px;
+  width: 100%;
+  background: var(--surface-canvas);
+}
+.undo-toast-progress-bar {
+  height: 100%;
+  width: 100%;
+  background: var(--accent-primary);
+  transform-origin: left center;
+  animation: undoToastShrink 10s linear forwards;
+}
+@keyframes undoToastShrink {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
 .project-card-confirm {
   margin-top: 11px;
   padding-top: 10px;
