@@ -13,6 +13,12 @@ import {
   type AspectPreset,
   type OutpaintBorders
 } from "./utils/canvasInteraction";
+import {
+  extractImageFromClipboardEvent,
+  getClipboardErrorMessage,
+  readImageFromClipboard,
+  writeCanvasToClipboard
+} from "./utils/clipboard";
 import { applySharpenAndGrain, compositeMaskedRegion } from "./utils/compositing";
 import {
   applyCanvasAdjustments,
@@ -28,6 +34,7 @@ import {
   type ExpandBgMode,
   type ResizeMode
 } from "./utils/imageOps";
+import { isEditableTarget } from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 
 type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
@@ -314,6 +321,8 @@ export default function App() {
   const shapeStartRef = useRef<Point | null>(null);
   const lassoPtsRef = useRef<Point[]>([]);
   const slidingRef = useRef(false);
+  const openImageRef = useRef<(file?: File) => void>(() => {});
+  const copyActiveImageRef = useRef<(sourceLabel?: string) => Promise<void>>(async () => {});
 
   const syncHistoryFlags = useCallback(() => {
     setCanUndo(commandIdxRef.current > 0);
@@ -612,6 +621,7 @@ export default function App() {
     showResult,
     showExport,
     showShortcuts,
+    textActive,
     hasCropRect: Boolean(cropRect && cropRect.w >= 16 && cropRect.h >= 16),
     canUndoMask: canUndo,
     canRedoMask: canRedo,
@@ -623,6 +633,9 @@ export default function App() {
     onRedoMask: redo,
     onUndoEdit: undoEdit,
     onRedoEdit: redoEdit,
+    onCopyImage: useCallback(() => {
+      void copyActiveImageRef.current();
+    }, []),
     onSelectTool: setTool,
     onActivateCrop: activateCrop,
     onStepBrush: useCallback((dir: -1 | 1) => {
@@ -640,6 +653,33 @@ export default function App() {
       setShowShortcuts(false);
     }, [])
   });
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (
+        busy ||
+        textActive ||
+        showExport ||
+        isEditableTarget(document.activeElement) ||
+        isEditableTarget(e.target as Element | null)
+      ) {
+        return;
+      }
+      const file = extractImageFromClipboardEvent(e);
+      if (file) {
+        e.preventDefault();
+        openImageRef.current(file);
+      } else if (
+        e.clipboardData &&
+        (e.clipboardData.items?.length || e.clipboardData.files?.length || e.clipboardData.types?.length)
+      ) {
+        setStatus("error");
+        setMessage("No image found on the clipboard.");
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [busy, textActive, showExport]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -714,11 +754,40 @@ export default function App() {
       docStateIdxRef.current = -1;
       pushDocumentState(docCanvas);
       setFileName(file.name);
+      setStatus("ready");
       setMessage("Image loaded. Use Restore, Edit, Outpaint, or Enhance tabs above.");
     };
     img.onerror = () => { URL.revokeObjectURL(url); setMessage("Could not decode this image."); };
     img.src = url;
   }
+
+  async function handlePasteImage() {
+    if (busy) return;
+    try {
+      const file = await readImageFromClipboard();
+      openImage(file);
+    } catch (error) {
+      setStatus("error");
+      setMessage(getClipboardErrorMessage(error, "Could not paste image. Press Ctrl+V to paste."));
+    }
+  }
+
+  async function copyActiveImage(sourceLabel?: string) {
+    if (busy || !fileName) return;
+    const targetCanvas = showResult && resultCanvasRef.current ? resultCanvasRef.current : imageCanvas.current;
+    if (!targetCanvas) return;
+    try {
+      await writeCanvasToClipboard(targetCanvas);
+      setStatus("ready");
+      setMessage(sourceLabel ? `${sourceLabel} copied to clipboard as PNG.` : "Copied image to clipboard as PNG.");
+    } catch (error) {
+      setStatus("error");
+      setMessage(getClipboardErrorMessage(error, "Could not copy image to clipboard. Use Export to save a file."));
+    }
+  }
+
+  openImageRef.current = openImage;
+  copyActiveImageRef.current = copyActiveImage;
 
   function pointerPosition(e: React.PointerEvent<HTMLCanvasElement>): Point {
     const canvas = overlayCanvas.current!;
@@ -1467,6 +1536,7 @@ export default function App() {
           >
             ?
           </button>
+          <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title="Copy image as PNG (Ctrl+C)">Copy</button>
           <button className="primary small-btn" onClick={() => setShowExport(true)} disabled={!fileName || busy}>↓ Export</button>
           {showShortcuts && (
             <ShortcutsPopover
@@ -1481,6 +1551,7 @@ export default function App() {
         <div className="toolbar">
           <div className="file-control">
             <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
+            <button className="subtle" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
             <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden onChange={e => openImage(e.target.files?.[0])} />
             <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
           </div>
@@ -1662,7 +1733,7 @@ export default function App() {
                     </div>
                   )}
                 </div>
-                {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image here</strong><span>or click Open image above</span></div>}
+                {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image here</strong><span>Paste with Ctrl+V or click Open image above</span></div>}
               </div>
 
               <div className="canvas-foot">
@@ -1736,6 +1807,7 @@ export default function App() {
                     <div className="row-inputs">
                       <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
                       <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
+                      <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
                     </div>
                   )}
                   {busy ? (
@@ -2008,6 +2080,7 @@ export default function App() {
                     <div className="row-inputs">
                       <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
                       <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
+                      <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
                     </div>
                   )}
                   {busy ? (
@@ -2068,6 +2141,7 @@ export default function App() {
                     <div className="row-inputs">
                       <button className="subtle small-btn" onClick={() => setShowResult(false)} disabled={busy}>Back to editor</button>
                       <button className="subtle small-btn" onClick={useResultAsInput} disabled={busy}>Commit result</button>
+                      <button className="subtle small-btn" onClick={() => void copyActiveImage("Result")} disabled={busy}>Copy result</button>
                     </div>
                   )}
                   {busy ? (

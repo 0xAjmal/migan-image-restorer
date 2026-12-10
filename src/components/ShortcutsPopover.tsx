@@ -48,6 +48,14 @@ const SHORTCUT_GROUPS: ReadonlyArray<{
       { label: "Redo", keys: "Ctrl+Y" },
       { label: "Redo (alt)", keys: "Ctrl+Shift+Z" }
     ]
+  },
+  {
+    column: 1,
+    title: "Clipboard",
+    items: [
+      { label: "Copy image", keys: "Ctrl+C" },
+      { label: "Paste image", keys: "Ctrl+V" }
+    ]
   }
 ];
 

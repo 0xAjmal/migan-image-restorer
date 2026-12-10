@@ -1,6 +1,11 @@
 import { useEffect } from "react";
 import { isEditableTarget, isInteractiveSpaceTarget } from "../utils/keyboardShortcuts";
 
+function hasActiveTextSelection(): boolean {
+  const sel = window.getSelection();
+  return Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
+}
+
 export type ShortcutWorkspace = "restore" | "edit" | "expand" | "enhance";
 export type ShortcutTool = "brush" | "eraser" | "box" | "lasso";
 
@@ -12,6 +17,7 @@ export interface UseStudioShortcutsOptions {
   showResult: boolean;
   showExport: boolean;
   showShortcuts: boolean;
+  textActive?: boolean;
   hasCropRect: boolean;
   canUndoMask: boolean;
   canRedoMask: boolean;
@@ -21,6 +27,7 @@ export interface UseStudioShortcutsOptions {
   onRedoMask: () => void;
   onUndoEdit: () => void;
   onRedoEdit: () => void;
+  onCopyImage?: () => void;
   onSelectTool: (tool: ShortcutTool) => void;
   onActivateCrop: () => void;
   onStepBrush: (direction: -1 | 1) => void;
@@ -40,6 +47,7 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
     showResult,
     showExport,
     showShortcuts,
+    textActive = false,
     hasCropRect,
     canUndoMask,
     canRedoMask,
@@ -49,6 +57,7 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
     onRedoMask,
     onUndoEdit,
     onRedoEdit,
+    onCopyImage,
     onSelectTool,
     onActivateCrop,
     onStepBrush,
@@ -91,6 +100,13 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
         e.preventDefault();
         if (workspace === "restore" && canRedoMask) onRedoMask();
         else onRedoEdit();
+        return;
+      }
+
+      if (mod && !e.altKey && lower === "c") {
+        if (!onCopyImage || busy || !hasImage || textActive || showExport || hasActiveTextSelection()) return;
+        e.preventDefault();
+        onCopyImage();
         return;
       }
 
@@ -185,6 +201,7 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
     showResult,
     showExport,
     showShortcuts,
+    textActive,
     hasCropRect,
     canUndoMask,
     canRedoMask,
@@ -194,6 +211,7 @@ export function useStudioShortcuts(opts: UseStudioShortcutsOptions) {
     onRedoMask,
     onUndoEdit,
     onRedoEdit,
+    onCopyImage,
     onSelectTool,
     onActivateCrop,
     onStepBrush,
