@@ -17,6 +17,7 @@ import {
   type ExportBgMode,
   type PresetSelection
 } from "../utils/exportValidation";
+import { isAbortError } from "../worker/requestController";
 
 export type { ExportFormat };
 
@@ -164,9 +165,10 @@ export function ExportModal({
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     setPreviewUpdating(true);
     const timer = setTimeout(async () => {
+      if (controller.signal.aborted) return;
       try {
         const result = await prepareExportBlob(
           {
@@ -177,25 +179,25 @@ export function ExportModal({
             bgColor: effectiveBg,
             format,
             quality,
-            targetKb: parsedTargetKb
+            targetKb: parsedTargetKb,
+            signal: controller.signal
           },
           { cache: exportCacheRef.current! }
         );
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         applyPreparedResult(settingsKey, result);
-      } catch {
-        if (!cancelled) {
-          cachedExportRef.current = null;
-          setEstimate("Unavailable");
-          setNote("");
-          setNoteTone("info");
-          setPreviewError(true);
-          setPreviewUpdating(false);
-        }
+      } catch (error) {
+        if (controller.signal.aborted || isAbortError(error)) return;
+        cachedExportRef.current = null;
+        setEstimate("Unavailable");
+        setNote("");
+        setNoteTone("info");
+        setPreviewError(true);
+        setPreviewUpdating(false);
       }
     }, 120);
     return () => {
-      cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [sourceCanvas, width, height, resizeMode, effectiveBg, format, quality, parsedTargetKb, settingsKey]);

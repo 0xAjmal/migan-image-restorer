@@ -253,6 +253,202 @@ describe("prepareExportBlob", () => {
     expect(resize).toHaveBeenCalledTimes(1);
     expect(encode).toHaveBeenCalledTimes(2);
   });
+
+  it("rejects immediately with AbortError when signal is already aborted", async () => {
+    const src = makeCanvas(1920, 1080);
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.round(w), Math.round(h))
+    );
+    const encode = vi.fn(async (_c: HTMLCanvasElement, fmt: ExportFormat) => makeBlob(300 * 1024, fmt));
+    const cache = createExportCache({ resize, encode });
+
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      prepareExportBlob(
+        {
+          sourceCanvas: src,
+          width: 1920,
+          height: 1080,
+          resizeMode: "fit",
+          bgColor: "#ffffff",
+          format: "image/jpeg",
+          quality: 92,
+          targetKb: 500,
+          signal: controller.signal
+        },
+        { cache, resize, encode }
+      )
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    expect(resize).not.toHaveBeenCalled();
+    expect(encode).not.toHaveBeenCalled();
+  });
+
+  it("aborts immediately during quality binary search without running further encodes or downscales", async () => {
+    const src = makeCanvas(3840, 2160);
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.round(w), Math.round(h))
+    );
+    const controller = new AbortController();
+    let encodeCount = 0;
+    const encode = vi.fn(async (_c: HTMLCanvasElement, fmt: ExportFormat) => {
+      encodeCount += 1;
+      if (encodeCount === 2) {
+        controller.abort();
+      }
+      return makeBlob(900 * 1024, fmt);
+    });
+
+    await expect(
+      prepareExportBlob(
+        {
+          sourceCanvas: src,
+          width: 3840,
+          height: 2160,
+          resizeMode: "fit",
+          bgColor: "#ffffff",
+          format: "image/jpeg",
+          quality: 92,
+          targetKb: 500,
+          signal: controller.signal
+        },
+        { resize, encode }
+      )
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    expect(encode).toHaveBeenCalledTimes(2);
+    expect(resize).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts during progressive downscale and zeroes the in-flight scaled canvas without touching cached or source canvases", async () => {
+    const src = makeCanvas(3840, 2160);
+    const createdCanvases: HTMLCanvasElement[] = [];
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) => {
+      const c = makeCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
+      createdCanvases.push(c);
+      return c;
+    });
+    const controller = new AbortController();
+    const encode = vi.fn(async (c: HTMLCanvasElement, fmt: ExportFormat) => {
+      if (c.width < 3840) {
+        controller.abort();
+      }
+      return makeBlob(900 * 1024, fmt);
+    });
+    const cache = createExportCache({ resize, encode });
+
+    await expect(
+      prepareExportBlob(
+        {
+          sourceCanvas: src,
+          width: 3840,
+          height: 2160,
+          resizeMode: "fit",
+          bgColor: "#ffffff",
+          format: "image/jpeg",
+          quality: 92,
+          targetKb: 500,
+          signal: controller.signal
+        },
+        { cache, resize, encode }
+      )
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    // First canvas is cached outCanvas (3840x2160); second is the first downscale canvas.
+    expect(createdCanvases).toHaveLength(2);
+    expect(createdCanvases[0].width).toBe(3840);
+    expect(createdCanvases[0].height).toBe(2160);
+    expect(createdCanvases[1].width).toBe(0);
+    expect(createdCanvases[1].height).toBe(0);
+    expect(src.width).toBe(3840);
+    expect(src.height).toBe(2160);
+  });
+
+  it("zeroes all failed and winning downscale canvases while preserving output metadata and cached canvas", async () => {
+    const src = makeCanvas(2000, 1000);
+    const createdCanvases: HTMLCanvasElement[] = [];
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) => {
+      const c = makeCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
+      createdCanvases.push(c);
+      return c;
+    });
+    // Fail at full size and at scale=0.85 (1700x850); fit at scale=0.68 (1360x680).
+    const encode = vi.fn(async (c: HTMLCanvasElement, fmt: ExportFormat) => {
+      if (c.width <= 1400) {
+        return makeBlob(420 * 1024, fmt);
+      }
+      return makeBlob(900 * 1024, fmt);
+    });
+    const cache = createExportCache({ resize, encode });
+
+    const res = await prepareExportBlob(
+      {
+        sourceCanvas: src,
+        width: 2000,
+        height: 1000,
+        resizeMode: "fit",
+        bgColor: "#ffffff",
+        format: "image/jpeg",
+        quality: 90,
+        targetKb: 500
+      },
+      { cache, resize, encode }
+    );
+
+    expect(res.width).toBe(1360);
+    expect(res.height).toBe(680);
+    expect(res.effectiveQuality).toBe(55);
+    expect(res.note).toBe("Fitted to 420 KB (1360 × 680) at 55% quality.");
+
+    // createdCanvases[0] is cached outCanvas; [1] failed downscale; [2] winning downscale.
+    expect(createdCanvases).toHaveLength(3);
+    expect(createdCanvases[0].width).toBe(2000);
+    expect(createdCanvases[0].height).toBe(1000);
+    expect(createdCanvases[1].width).toBe(0);
+    expect(createdCanvases[1].height).toBe(0);
+    expect(createdCanvases[2].width).toBe(0);
+    expect(createdCanvases[2].height).toBe(0);
+    expect(src.width).toBe(2000);
+    expect(src.height).toBe(1000);
+  });
+
+  it("zeroes all downscale canvases even when no attempt fits targetKb", async () => {
+    const src = makeCanvas(1000, 1000);
+    const createdCanvases: HTMLCanvasElement[] = [];
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) => {
+      const c = makeCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
+      createdCanvases.push(c);
+      return c;
+    });
+    const encode = vi.fn(async (_c: HTMLCanvasElement, fmt: ExportFormat) => makeBlob(800 * 1024, fmt));
+
+    const res = await prepareExportBlob(
+      {
+        sourceCanvas: src,
+        width: 1000,
+        height: 1000,
+        resizeMode: "fit",
+        bgColor: "#ffffff",
+        format: "image/jpeg",
+        quality: 85,
+        targetKb: 100
+      },
+      { resize, encode }
+    );
+
+    expect(res.width).toBe(1000);
+    expect(res.height).toBe(1000);
+    expect(createdCanvases.length).toBeGreaterThan(1);
+    // Initial outCanvas is preserved; every downscale canvas is zeroed.
+    expect(createdCanvases[0].width).toBe(1000);
+    expect(createdCanvases[0].height).toBe(1000);
+    for (const scaled of createdCanvases.slice(1)) {
+      expect(scaled.width).toBe(0);
+      expect(scaled.height).toBe(0);
+    }
+  });
 });
 
 describe("resizeCanvas framing modes", () => {
