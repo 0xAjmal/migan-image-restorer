@@ -97,6 +97,7 @@ type CutoutBackdrop = "transparent" | "white" | "black" | "custom";
 type CutoutBrushMode = "keep" | "remove";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
 type Tool = EditorTool;
+type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "frame";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
@@ -377,6 +378,9 @@ export default function App() {
   const [showMaskMore, setShowMaskMore] = useState(false);
 
   // Edit workspace states
+  const [activeEditSection, setActiveEditSection] = useState<EditSection | null>("crop");
+  const [stageDragOver, setStageDragOver] = useState(false);
+  const stageDragDepthRef = useRef(0);
   const [resizeW, setResizeW] = useState(0);
   const [resizeH, setResizeH] = useState(0);
   const [resizeWDraft, setResizeWDraft] = useState("0");
@@ -3268,6 +3272,14 @@ export default function App() {
     scheduleAutosave(400);
   };
 
+  const toggleEditSection = (section: EditSection) => {
+    setActiveEditSection(prev => (prev === section ? null : section));
+  };
+
+  const showUndoRedoActions = workspace !== "batch" && Boolean(fileName);
+  const showRoiBudget = workspace === "restore" || workspace === "expand";
+  const showEngineSelect = workspace !== "edit";
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -3391,37 +3403,45 @@ export default function App() {
             </div>
           )}
           <div className="tool-actions">
-            <button
-              className="subtle small-btn"
-              onClick={undoEdit}
-              disabled={!canUndoEdit || anyBusy || workspace === "batch"}
-              title={formatEditHistoryTooltip("undo", undoEditLabel)}
-            >
-              ↶ Undo edit
-            </button>
-            <button
-              className="subtle small-btn"
-              onClick={redoEdit}
-              disabled={!canRedoEdit || anyBusy || workspace === "batch"}
-              title={formatEditHistoryTooltip("redo", redoEditLabel)}
-            >
-              ↷ Redo edit
-            </button>
-            <label className="engine-select" title="Caps per-ROI inference dimensions">ROI budget
-              <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={anyBusy}>
-                <option value="2048">Max 2048px</option>
-                <option value="1024">Max 1024px</option>
-                <option value="4096">Max 4096px</option>
-              </select>
-            </label>
-            <label className="engine-select">Engine
-              <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={anyBusy}>
-                <option value="webgpu" disabled={!webGpuSupported}>
-                  {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
-                </option>
-                <option value="wasm">WASM (CPU)</option>
-              </select>
-            </label>
+            {showUndoRedoActions && (
+              <>
+                <button
+                  className="subtle small-btn"
+                  onClick={undoEdit}
+                  disabled={!canUndoEdit || anyBusy}
+                  title={formatEditHistoryTooltip("undo", undoEditLabel)}
+                >
+                  ↶ Undo edit
+                </button>
+                <button
+                  className="subtle small-btn"
+                  onClick={redoEdit}
+                  disabled={!canRedoEdit || anyBusy}
+                  title={formatEditHistoryTooltip("redo", redoEditLabel)}
+                >
+                  ↷ Redo edit
+                </button>
+              </>
+            )}
+            {showRoiBudget && (
+              <label className="engine-select" title="Caps per-ROI inference dimensions">ROI budget
+                <select value={procRes} onChange={e => setProcRes(e.target.value as ProcRes)} disabled={anyBusy}>
+                  <option value="2048">Max 2048px</option>
+                  <option value="1024">Max 1024px</option>
+                  <option value="4096">Max 4096px</option>
+                </select>
+              </label>
+            )}
+            {showEngineSelect && (
+              <label className="engine-select">Engine
+                <select value={engine} onChange={e => setEngine(e.target.value as Engine)} disabled={anyBusy}>
+                  <option value="webgpu" disabled={!webGpuSupported}>
+                    {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
+                  </option>
+                  <option value="wasm">WASM (CPU)</option>
+                </select>
+              </label>
+            )}
           </div>
         </div>
 
@@ -3528,12 +3548,17 @@ export default function App() {
         )}
 
         {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) — kept mounted to preserve single-image refs */}
-        <div className="studio-body" style={{ display: workspace === "batch" ? "none" : undefined }}>
+        <div
+          className={`studio-body${!fileName ? " studio-body--empty" : ""}`}
+          style={{ display: workspace === "batch" ? "none" : undefined }}
+        >
           <div className="studio-main">
             <div className="canvas-frame">
               <div className="canvas-head">
                 <span>
-                  {showResult
+                  {!fileName
+                    ? `${workspace === "expand" ? "OUTPAINT" : workspace.toUpperCase()} · READY`
+                    : showResult
                     ? "COMPARISON"
                     : workspace === "cutout"
                     ? "CUTOUT · PREVIEW"
@@ -3549,26 +3574,46 @@ export default function App() {
                       <button className={compareLayout === "side" ? "active-mini" : ""} onClick={() => setCompareLayout("side")}>Side-by-side</button>
                     </div>
                   )}
-                  <div className="zoom-pill">
-                    <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} disabled={!fileName} title="Zoom out (-)" aria-label="Zoom out">−</button>
-                    <span>{Math.round(zoom * 100)}%</span>
-                    <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} disabled={!fileName} title="Zoom in (+)" aria-label="Zoom in">+</button>
-                    <button onClick={zoomToActualPixels} disabled={!fileName || showResult} title="Actual size (1)">
-                      1:1<kbd className="zoom-key-hint" aria-hidden="true">1</kbd>
-                    </button>
-                    <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!fileName} title="Fit to screen (0)">
-                      Fit<kbd className="zoom-key-hint" aria-hidden="true">0</kbd>
-                    </button>
-                  </div>
-                  <span>{dimensions}</span>
+                  {fileName && (
+                    <div className="zoom-pill">
+                      <button onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} title="Zoom out (-)" aria-label="Zoom out">−</button>
+                      <span>{Math.round(zoom * 100)}%</span>
+                      <button onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} title="Zoom in (+)" aria-label="Zoom in">+</button>
+                      <button onClick={zoomToActualPixels} disabled={showResult} title="Actual size (1)">
+                        1:1<kbd className="zoom-key-hint" aria-hidden="true">1</kbd>
+                      </button>
+                      <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} title="Fit to screen (0)">
+                        Fit<kbd className="zoom-key-hint" aria-hidden="true">0</kbd>
+                      </button>
+                    </div>
+                  )}
+                  {dimensions && <span>{dimensions}</span>}
                 </div>
               </div>
 
               <div
                 ref={stageRef}
-                className="canvas-stage"
-                onDragOver={e => e.preventDefault()}
-                onDrop={e => { e.preventDefault(); openImage(e.dataTransfer.files?.[0]); }}
+                className={`canvas-stage${stageDragOver ? " drag-over" : ""}`}
+                onDragEnter={e => {
+                  e.preventDefault();
+                  stageDragDepthRef.current += 1;
+                  setStageDragOver(true);
+                }}
+                onDragOver={e => {
+                  e.preventDefault();
+                  if (!stageDragOver) setStageDragOver(true);
+                }}
+                onDragLeave={e => {
+                  e.preventDefault();
+                  stageDragDepthRef.current = Math.max(0, stageDragDepthRef.current - 1);
+                  if (stageDragDepthRef.current === 0) setStageDragOver(false);
+                }}
+                onDrop={e => {
+                  e.preventDefault();
+                  stageDragDepthRef.current = 0;
+                  setStageDragOver(false);
+                  openImage(e.dataTransfer.files?.[0]);
+                }}
               >
                 <div
                   className="canvas-viewport"
@@ -3690,7 +3735,52 @@ export default function App() {
                   aria-hidden="true"
                   style={{ display: "none" }}
                 />
-                {!fileName && <div className="empty-state"><div className="upload-icon">↥</div><strong>Drop an image here</strong><span>Paste with Ctrl+V or click Open image above</span></div>}
+                {!fileName && (
+                  <div
+                    className={`empty-state${stageDragOver ? " drag-over" : ""}`}
+                    role="button"
+                    tabIndex={0}
+                    aria-label="Drop an image here or press Enter to open file picker"
+                    onClick={() => {
+                      if (!busy) fileRef.current?.click();
+                    }}
+                    onKeyDown={e => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        if (!busy) fileRef.current?.click();
+                      }
+                    }}
+                  >
+                    <div className="upload-icon" aria-hidden="true">↥</div>
+                    <strong>Drop an image here</strong>
+                    <span>Click anywhere here, drag a file, or press Ctrl+V to paste</span>
+                    <div className="empty-state-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={e => {
+                          e.stopPropagation();
+                          fileRef.current?.click();
+                        }}
+                        disabled={busy}
+                      >
+                        ＋ Open image
+                      </button>
+                      <button
+                        type="button"
+                        className="subtle"
+                        onClick={e => {
+                          e.stopPropagation();
+                          void handlePasteImage();
+                        }}
+                        disabled={busy}
+                      >
+                        Paste
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {showResult && (
@@ -3718,9 +3808,11 @@ export default function App() {
           </div>
 
           {/* Right Inspector Sidebar */}
+          {fileName && (
           <aside className="inspector">
             {workspace === "restore" && (
               <>
+                <div className="insp-scroll">
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
                   <div className="tool-pills">
@@ -3802,7 +3894,7 @@ export default function App() {
                       </label>
                     )}
                   </div>
-                ) : (
+                ) : tool === "brush" || tool === "eraser" ? (
                   <div className="insp-section">
                     <label className="slider-field" title="Brush size ([ / ])">
                       <span>
@@ -3811,36 +3903,51 @@ export default function App() {
                         </span>
                         <b>{brush}px</b>
                       </span>
-                      <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
+                      <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} disabled={!fileName || busy || showResult} />
                     </label>
-                    <button className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>
-                      {showAdvancedBrush ? "▾ Hide brush & edge options" : "▸ Brush & edge options"}
+                    <button type="button" className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>
+                      {showAdvancedBrush ? "▾ Hide brush options" : "▸ Brush options"}
                     </button>
                     {showAdvancedBrush && (
                       <div className="insp-sub">
-                        <label className="slider-field"><span>Hardness <b>{hardness}%</b></span><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} /></label>
-                        <label className="slider-field"><span>Opacity <b>{opacity}%</b></span><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} /></label>
-                        <label className="slider-field"><span>Edge feather <b>{featherPx}px</b></span><input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} /></label>
+                        <label className="slider-field"><span>Hardness <b>{hardness}%</b></span><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} disabled={!fileName || busy || showResult} /></label>
+                        <label className="slider-field"><span>Opacity <b>{opacity}%</b></span><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} disabled={!fileName || busy || showResult} /></label>
                       </div>
                     )}
                   </div>
+                ) : (
+                  <div className="insp-section">
+                    <div className="insp-title">{tool === "box" ? "Box Selection" : "Lasso Selection"}</div>
+                    <p className="hint-text" style={{ margin: 0 }}>
+                      {tool === "box"
+                        ? "Click and drag on the canvas to mask a rectangular region."
+                        : "Click and drag on the canvas to trace a freehand mask loop."}
+                    </p>
+                  </div>
                 )}
+
+                <div className="insp-section">
+                  <label className="slider-field">
+                    <span>Edge feather <b>{featherPx}px</b></span>
+                    <input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} />
+                  </label>
+                </div>
 
                 <div className="insp-section">
                   <div className="insp-title">Mask History & Actions</div>
                   <div className="mask-action-grid">
                     <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
                     <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
-                    <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || busy || showResult}>Clear</button>
-                    <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide" : "Show"}</button>
+                    <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || !hasMask || busy || showResult}>Clear</button>
+                    <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || !hasMask || showResult}>{showMask ? "Hide" : "Show"}</button>
                   </div>
                   <div className="insp-sub">
                     <div className="insp-subtitle">Mask Refinement</div>
                     <div className="morph-grid">
-                      <button className="subtle small-btn" onClick={() => void runMorphOp("grow")} disabled={!fileName || busy || showResult}>Grow</button>
-                      <button className="subtle small-btn" onClick={() => void runMorphOp("shrink")} disabled={!fileName || busy || showResult}>Shrink</button>
-                      <button className="subtle small-btn" onClick={() => void runMorphOp("smooth")} disabled={!fileName || busy || showResult}>Smooth</button>
-                      <button className="subtle small-btn" onClick={() => void runMorphOp("fillHoles")} disabled={!fileName || busy || showResult}>Fill holes</button>
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("grow")} disabled={!fileName || !hasMask || busy || showResult}>Grow</button>
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("shrink")} disabled={!fileName || !hasMask || busy || showResult}>Shrink</button>
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("smooth")} disabled={!fileName || !hasMask || busy || showResult}>Smooth</button>
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("fillHoles")} disabled={!fileName || !hasMask || busy || showResult}>Fill holes</button>
                     </div>
                     <label className="slider-field">
                       <span>Radius <b>{morphRadius}px</b></span>
@@ -3851,18 +3958,18 @@ export default function App() {
                         max={12}
                         value={morphRadius}
                         onChange={e => setMorphRadius(Number(e.target.value))}
-                        disabled={!fileName || busy || showResult}
+                        disabled={!fileName || !hasMask || busy || showResult}
                       />
                     </label>
                   </div>
-                  <button className="link-btn" onClick={() => setShowMaskMore(v => !v)}>
+                  <button type="button" className="link-btn" onClick={() => setShowMaskMore(v => !v)}>
                     {showMaskMore ? "▾ Hide extra mask tools" : "▸ Invert, Select All, Save/Load mask"}
                   </button>
                   {showMaskMore && (
                     <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={invertMask} disabled={!fileName || busy || showResult}>Invert</button>
+                      <button className="subtle small-btn" onClick={invertMask} disabled={!fileName || !hasMask || busy || showResult}>Invert</button>
                       <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>Select all</button>
-                      <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || busy}>Save PNG</button>
+                      <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || !hasMask || busy}>Save PNG</button>
                       <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load PNG</button>
                       <input
                         ref={maskFileRef}
@@ -3877,6 +3984,7 @@ export default function App() {
                     </div>
                   )}
                 </div>
+                </div>
 
                 <div className="insp-actions">
                   {busy ? (
@@ -3887,7 +3995,7 @@ export default function App() {
                       <button
                         className={`${showResult ? "subtle" : "primary"} full-btn`}
                         onClick={restore}
-                        disabled={!fileName}
+                        disabled={!fileName || !hasMask}
                       >
                         {showResult ? "Re-run Restore" : "✦ Restore selection"}
                       </button>
@@ -3898,204 +4006,278 @@ export default function App() {
             )}
 
             {workspace === "edit" && (
-              <>
-                <div className="insp-section">
-                  <div className="insp-title">Crop</div>
-                  <div className="crop-bar">
-                    <button
-                      type="button"
-                      className={`tool-btn ${cropMode ? "active" : ""}`}
-                      onClick={() => {
-                        if (cropMode) {
-                          cancelCrop();
-                        } else {
-                          setCropMode(true);
-                          setCropRect(null);
-                          paintOverlay(null);
-                          setMessage("Drag on the canvas to select a crop region.");
-                        }
-                      }}
-                      disabled={!fileName || busy || showResult}
-                    >
-                      Crop image
-                    </button>
-                    <span className={cropRect ? "crop-dims" : "hint-text"}>
-                      {cropRect ? `${cropRect.w} × ${cropRect.h} px` : "Drag on canvas to crop"}
-                    </span>
-                  </div>
-                  {(cropRect || cropMode) && (
-                    <div className="row-inputs">
-                      {cropRect && (
+              <div className="insp-scroll">
+                <div className="insp-section accordion-card">
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "crop"}
+                    onClick={() => toggleEditSection("crop")}
+                  >
+                    <span className="insp-title">Crop</span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "crop" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "crop" && (
+                    <div className="accordion-body">
+                      <div className="crop-bar">
                         <button
                           type="button"
-                          className="primary small-btn"
-                          onClick={applyCrop}
-                          disabled={busy || cropRect.w < 16 || cropRect.h < 16}
+                          className={`tool-btn ${cropMode ? "active" : ""}`}
+                          onClick={() => {
+                            if (cropMode) {
+                              cancelCrop();
+                            } else {
+                              setCropMode(true);
+                              setCropRect(null);
+                              paintOverlay(null);
+                              setMessage("Drag on the canvas to select a crop region.");
+                            }
+                          }}
+                          disabled={!fileName || busy || showResult}
                         >
-                          Apply crop
+                          Crop image
+                        </button>
+                        <span className={cropRect ? "crop-dims" : "hint-text"}>
+                          {cropRect ? `${cropRect.w} × ${cropRect.h} px` : "Drag on canvas to crop"}
+                        </span>
+                      </div>
+                      {(cropRect || cropMode) && (
+                        <div className="row-inputs">
+                          {cropRect && (
+                            <button
+                              type="button"
+                              className="primary small-btn"
+                              onClick={applyCrop}
+                              disabled={busy || cropRect.w < 16 || cropRect.h < 16}
+                            >
+                              Apply crop
+                            </button>
+                          )}
+                          <button type="button" className="subtle small-btn" onClick={cancelCrop} disabled={busy}>
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+                      {hasCrop && !showResult && (
+                        <button type="button" className="subtle small-btn" onClick={resetCrop} disabled={busy}>
+                          Reset crop
                         </button>
                       )}
-                      <button type="button" className="subtle small-btn" onClick={cancelCrop} disabled={busy}>
-                        Cancel
-                      </button>
                     </div>
                   )}
-                  {hasCrop && !showResult && (
-                    <button type="button" className="subtle small-btn" onClick={resetCrop} disabled={busy}>
-                      Reset crop
-                    </button>
-                  )}
                 </div>
 
-                <div className="insp-section">
-                  <div className="insp-title">Resize</div>
-                  <div className="row-inputs">
-                    <input
-                      type="number"
-                      aria-label="Resize width"
-                      min={1}
-                      max={8192}
-                      value={resizeWDraft}
-                      disabled={!fileName}
-                      onChange={e => {
-                        lastEditedResizeAxisRef.current = "width";
-                        setResizeWDraft(e.target.value);
-                      }}
-                      onBlur={() => commitResizeDimension("width")}
-                      onKeyDown={e => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          commitResizeDimension("width");
-                        }
-                      }}
-                    />
-                    <span>×</span>
-                    <input
-                      type="number"
-                      aria-label="Resize height"
-                      min={1}
-                      max={8192}
-                      value={resizeHDraft}
-                      disabled={!fileName}
-                      onChange={e => {
-                        lastEditedResizeAxisRef.current = "height";
-                        setResizeHDraft(e.target.value);
-                      }}
-                      onBlur={() => commitResizeDimension("height")}
-                      onKeyDown={e => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          commitResizeDimension("height");
-                        }
-                      }}
-                    />
-                  </div>
-                  <div className="row-inputs">
-                    <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>
-                    <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
-                      <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
-                    </select>
-                    <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>Apply</button>
-                  </div>
-                </div>
-
-                <div className="insp-section">
-                  <div className="insp-title">Rotate & Flip</div>
-                  <div className="row-inputs">
-                    <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>↻ 90°</button>
-                    <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
-                    <button className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy}>↺ 270°</button>
-                    <button className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy}>Flip H</button>
-                    <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
-                  </div>
-                  <div className="row-inputs">
-                    <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
-                    <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
-                  </div>
-                </div>
-
-                <div className="insp-section">
-                  <div className="card-head">
-                    <div className="insp-title">Color & Tone</div>
-                    <div className="row-inputs">
-                      <button className="subtle small-btn" onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}>Reset</button>
-                      <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
-                    </div>
-                  </div>
-                  <div className="row-inputs">
-                    <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
-                    <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>
-                      <input type="checkbox" checked={adjMaskOnly} disabled={!hasMask} onChange={e => setAdjMaskOnly(e.target.checked)} />
-                      Mask only
-                    </label>
-                    {hasMask && (
-                      <button
-                        type="button"
-                        className="subtle small-btn"
-                        onClick={() => setShowMask(v => !v)}
-                        disabled={!fileName || showResult}
-                      >
-                        {showMask ? "Hide mask" : "Show mask"}
-                      </button>
-                    )}
-                  </div>
-                  {!hasMask && (
-                    <div className="mask-hint-row">
-                      <span className="hint-text">No mask</span>
-                      <button type="button" className="link-btn" onClick={goToPaintMask} disabled={busy}>
-                        Paint in Restore →
-                      </button>
-                    </div>
-                  )}
-                  <div className="adj-sliders">
-                    <label>Brightness <b>{adj.brightness}</b><input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} /></label>
-                    <label>Contrast <b>{adj.contrast}</b><input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} /></label>
-                    <label>Saturation <b>{adj.saturation}</b><input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} /></label>
-                    <label>Exposure <b>{adj.exposure}</b><input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} /></label>
-                    <label>Temp <b>{adj.temperature}</b><input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} /></label>
-                    <label>Tint <b>{adj.tint}</b><input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} /></label>
-                    <label>Vignette <b>{adj.vignette}%</b><input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} /></label>
-                    <label>Blur <b>{adj.blur}px</b><input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} /></label>
-                    <label>Pixelate <b>{adj.pixelate}px</b><input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} /></label>
-                  </div>
-                </div>
-
-                <div className="insp-section">
-                  <div className="card-head">
-                    <div className="insp-title">Text on Image</div>
-                    {!textActive ? (
-                      <button className="primary small-btn" onClick={() => setTextActive(true)} disabled={!fileName || busy || showResult}>+ Type on image</button>
-                    ) : (
+                <div className="insp-section accordion-card">
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "resize"}
+                    onClick={() => toggleEditSection("resize")}
+                  >
+                    <span className="insp-title">Resize</span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "resize" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "resize" && (
+                    <div className="accordion-body">
                       <div className="row-inputs">
-                        <button className="subtle small-btn" onClick={() => setTextActive(false)}>Cancel</button>
-                        <button className="primary small-btn" onClick={applyText} disabled={!textInput.trim()}>✓ Done</button>
+                        <input
+                          type="number"
+                          aria-label="Resize width"
+                          min={1}
+                          max={8192}
+                          value={resizeWDraft}
+                          disabled={!fileName}
+                          onChange={e => {
+                            lastEditedResizeAxisRef.current = "width";
+                            setResizeWDraft(e.target.value);
+                          }}
+                          onBlur={() => commitResizeDimension("width")}
+                          onKeyDown={e => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              commitResizeDimension("width");
+                            }
+                          }}
+                        />
+                        <span>×</span>
+                        <input
+                          type="number"
+                          aria-label="Resize height"
+                          min={1}
+                          max={8192}
+                          value={resizeHDraft}
+                          disabled={!fileName}
+                          onChange={e => {
+                            lastEditedResizeAxisRef.current = "height";
+                            setResizeHDraft(e.target.value);
+                          }}
+                          onBlur={() => commitResizeDimension("height")}
+                          onKeyDown={e => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              commitResizeDimension("height");
+                            }
+                          }}
+                        />
                       </div>
-                    )}
-                  </div>
-                  <div className="row-inputs">
-                    <select value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
-                      {availableFonts.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
-                    </select>
-                    <button className="subtle small-btn" onClick={loadSystemFonts} title="Load all fonts installed on your computer">System fonts</button>
-                  </div>
-                  <div className="row-inputs">
-                    <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
-                    <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
-                    <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
-                  </div>
-                  <div className="insp-title" style={{ marginTop: 6 }}>Frame</div>
-                  <div className="row-inputs">
-                    <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
-                    <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
-                    <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
-                    <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
-                  </div>
+                      <div className="row-inputs">
+                        <label className="check-pill"><input type="checkbox" checked={resizeLock} onChange={e => setResizeLock(e.target.checked)} />Lock</label>
+                        <select value={resizeMode} onChange={e => setResizeMode(e.target.value as ResizeMode)}>
+                          <option value="fit">Fit</option><option value="fill">Fill</option><option value="stretch">Stretch</option>
+                        </select>
+                        <button className="primary small-btn" onClick={applyResize} disabled={!fileName || busy}>Apply</button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-              </>
+
+                <div className="insp-section accordion-card">
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "rotate"}
+                    onClick={() => toggleEditSection("rotate")}
+                  >
+                    <span className="insp-title">Rotate & Flip</span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "rotate" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "rotate" && (
+                    <div className="accordion-body">
+                      <div className="row-inputs">
+                        <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>↻ 90°</button>
+                        <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
+                        <button className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy}>↺ 270°</button>
+                        <button className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy}>Flip H</button>
+                        <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
+                      </div>
+                      <div className="row-inputs">
+                        <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
+                        <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="insp-section accordion-card">
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "color"}
+                    onClick={() => toggleEditSection("color")}
+                  >
+                    <span className="insp-title">Color & Tone</span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "color" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "color" && (
+                    <div className="accordion-body">
+                      <div className="row-inputs">
+                        <button className="subtle small-btn" onClick={() => setAdj(DEFAULT_ADJUSTMENTS)}>Reset</button>
+                        <button className="primary small-btn" onClick={applyAdjustments} disabled={!fileName || busy}>Apply</button>
+                      </div>
+                      <div className="row-inputs">
+                        <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
+                        <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>
+                          <input type="checkbox" checked={adjMaskOnly} disabled={!hasMask} onChange={e => setAdjMaskOnly(e.target.checked)} />
+                          Mask only
+                        </label>
+                        {hasMask && (
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            onClick={() => setShowMask(v => !v)}
+                            disabled={!fileName || showResult}
+                          >
+                            {showMask ? "Hide mask" : "Show mask"}
+                          </button>
+                        )}
+                      </div>
+                      {!hasMask && (
+                        <div className="mask-hint-row">
+                          <span className="hint-text">No mask</span>
+                          <button type="button" className="link-btn" onClick={goToPaintMask} disabled={busy}>
+                            Paint in Restore →
+                          </button>
+                        </div>
+                      )}
+                      <div className="adj-sliders">
+                        <label>Brightness <b>{adj.brightness}</b><input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} /></label>
+                        <label>Contrast <b>{adj.contrast}</b><input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} /></label>
+                        <label>Saturation <b>{adj.saturation}</b><input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} /></label>
+                        <label>Exposure <b>{adj.exposure}</b><input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} /></label>
+                        <label>Temp <b>{adj.temperature}</b><input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} /></label>
+                        <label>Tint <b>{adj.tint}</b><input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} /></label>
+                        <label>Vignette <b>{adj.vignette}%</b><input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} /></label>
+                        <label>Blur <b>{adj.blur}px</b><input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} /></label>
+                        <label>Pixelate <b>{adj.pixelate}px</b><input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} /></label>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="insp-section accordion-card">
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "text"}
+                    onClick={() => toggleEditSection("text")}
+                  >
+                    <span className="insp-title">Text on Image</span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "text" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "text" && (
+                    <div className="accordion-body">
+                      <div className="row-inputs">
+                        {!textActive ? (
+                          <button className="primary small-btn" onClick={() => setTextActive(true)} disabled={!fileName || busy || showResult}>+ Type on image</button>
+                        ) : (
+                          <>
+                            <button className="subtle small-btn" onClick={() => setTextActive(false)}>Cancel</button>
+                            <button className="primary small-btn" onClick={applyText} disabled={!textInput.trim()}>✓ Done</button>
+                          </>
+                        )}
+                      </div>
+                      <div className="row-inputs">
+                        <select value={textFont} onChange={e => setTextFont(e.target.value)} style={{ fontFamily: textFont }}>
+                          {availableFonts.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
+                        </select>
+                        <button className="subtle small-btn" onClick={loadSystemFonts} title="Load all fonts installed on your computer">System fonts</button>
+                      </div>
+                      <div className="row-inputs">
+                        <label className="engine-select">Size<input type="number" min={12} max={240} value={textSize} onChange={e => setTextSize(Number(e.target.value))} style={{ width: 58 }} /></label>
+                        <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Fill color" />
+                        <input type="color" value={textStroke} onChange={e => setTextStroke(e.target.value)} title="Outline color" />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="insp-section accordion-card">
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "frame"}
+                    onClick={() => toggleEditSection("frame")}
+                  >
+                    <span className="insp-title">Frame</span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "frame" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "frame" && (
+                    <div className="accordion-body">
+                      <div className="row-inputs">
+                        <label className="engine-select">Pad<input type="number" min={0} max={300} value={framePad} onChange={e => setFramePad(Number(e.target.value))} style={{ width: 52 }} /></label>
+                        <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
+                        <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
+                        <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
             )}
 
             {workspace === "expand" && (
               <>
+                <div className="insp-scroll">
                 <div className="insp-section">
                   <div className="insp-title">Aspect Ratio & Quick Presets</div>
                   <div className="tool-pills">
@@ -4155,6 +4337,7 @@ export default function App() {
                   </div>
                   <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
                 </div>
+                </div>
 
                 <div className="insp-actions">
                   {busy ? (
@@ -4177,6 +4360,7 @@ export default function App() {
 
             {workspace === "enhance" && (
               <>
+                <div className="insp-scroll">
                 <div className="insp-section">
                   <div className="insp-title">Enhancement Mode</div>
                   <select className="full-select" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
@@ -4218,6 +4402,7 @@ export default function App() {
                     </div>
                   )}
                 </div>
+                </div>
 
                 <div className="insp-actions">
                   {busy ? (
@@ -4240,6 +4425,7 @@ export default function App() {
 
             {workspace === "cutout" && (
               <>
+                <div className="insp-scroll">
                 <div className="insp-section">
                   <div className="insp-title">Backdrop Preview</div>
                   <div className="cutout-backdrop-grid">
@@ -4337,6 +4523,7 @@ export default function App() {
                     </button>
                   )}
                 </div>
+                </div>
 
                 <div className="insp-actions">
                   {cutoutActive && !showResult && (
@@ -4374,6 +4561,7 @@ export default function App() {
               </>
             )}
           </aside>
+          )}
         </div>
       </section>
 
