@@ -116,14 +116,84 @@ export function flipCanvas(src: HTMLCanvasElement, horizontal: boolean, vertical
   return out;
 }
 
-export function applyPixelAdjustments(
+export const MAX_PREVIEW_PROXY_EDGE = 1280;
+
+export interface ProxyDimensions {
+  width: number;
+  height: number;
+  scale: number;
+}
+
+export interface PreviewAdjustmentContextOptions {
+  createCanvas?: () => HTMLCanvasElement;
+}
+
+export interface PreviewAdjustmentContext {
+  readonly width: number;
+  readonly height: number;
+  readonly scale: number;
+  readonly outputCanvas: HTMLCanvasElement | null;
+  readonly outputBuffer: Uint8ClampedArray | null;
+  syncSource(src: HTMLCanvasElement, targetWidth: number, targetHeight: number): void;
+  invalidateMask(): void;
+  render(adj: AdjustmentValues, maskCanvas?: HTMLCanvasElement | null): HTMLCanvasElement | null;
+  dispose(): void;
+}
+
+export function computePreviewProxyDimensions(
+  nativeWidth: number,
+  nativeHeight: number,
+  viewportWidth?: number,
+  viewportHeight?: number,
+  devicePixelRatio = 1,
+  maxEdge = MAX_PREVIEW_PROXY_EDGE
+): ProxyDimensions {
+  const nw = Math.max(1, Math.round(nativeWidth));
+  const nh = Math.max(1, Math.round(nativeHeight));
+  const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  const cap = Math.max(1, Math.round(maxEdge));
+
+  let scale = Math.min(1, cap / Math.max(nw, nh));
+  if (
+    viewportWidth !== undefined &&
+    viewportHeight !== undefined &&
+    Number.isFinite(viewportWidth) &&
+    Number.isFinite(viewportHeight) &&
+    viewportWidth > 0 &&
+    viewportHeight > 0
+  ) {
+    const targetW = viewportWidth * dpr;
+    const targetH = viewportHeight * dpr;
+    scale = Math.min(scale, targetW / nw, targetH / nh);
+  }
+
+  const width = Math.max(1, Math.round(nw * scale));
+  const height = Math.max(1, Math.round(nh * scale));
+  return {
+    width,
+    height,
+    scale: width / nw
+  };
+}
+
+export function scaleAdjustmentsForProxy(adj: AdjustmentValues, scale: number): AdjustmentValues {
+  const safeScale = Number.isFinite(scale) && scale > 0 ? Math.min(1, scale) : 1;
+  if (safeScale >= 1) return adj;
+  return {
+    ...adj,
+    blur: adj.blur > 0 ? adj.blur * safeScale : 0,
+    pixelate: adj.pixelate > 1 ? Math.max(1, adj.pixelate * safeScale) : 1
+  };
+}
+
+function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
   srcRgba: Uint8ClampedArray,
+  out: T,
   w: number,
   h: number,
   adj: AdjustmentValues,
   maskRgba?: Uint8ClampedArray
-): Uint8ClampedArray<ArrayBuffer> {
-  const out = new Uint8ClampedArray(srcRgba.length);
+): T {
   const bright = (adj.brightness / 100) * 255;
   const expGain = Math.pow(2, adj.exposure / 50);
   const contrastFactor = adj.contrast === 0 ? 1 : (259 * (adj.contrast * 2.55 + 255)) / (255 * (259 - adj.contrast * 2.55));
@@ -194,6 +264,228 @@ export function applyPixelAdjustments(
     }
   }
   return out;
+}
+
+export function applyPixelAdjustments(
+  srcRgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  adj: AdjustmentValues,
+  maskRgba?: Uint8ClampedArray
+): Uint8ClampedArray<ArrayBuffer> {
+  const out = new Uint8ClampedArray(srcRgba.length);
+  return applyPixelAdjustmentsInto(srcRgba, out, w, h, adj, maskRgba);
+}
+
+export function createPreviewAdjustmentContext(
+  options: PreviewAdjustmentContextOptions = {}
+): PreviewAdjustmentContext {
+  const makeCanvas = options.createCanvas ?? (() => document.createElement("canvas"));
+
+  let width = 0;
+  let height = 0;
+  let scale = 1;
+  let lastSource: HTMLCanvasElement | null = null;
+
+  let proxyCanvas: HTMLCanvasElement | null = null;
+  let proxyCtx: CanvasRenderingContext2D | null = null;
+  let workingCanvas: HTMLCanvasElement | null = null;
+  let workingCtx: CanvasRenderingContext2D | null = null;
+  let outputCanvas: HTMLCanvasElement | null = null;
+  let outputCtx: CanvasRenderingContext2D | null = null;
+  let maskProxyCanvas: HTMLCanvasElement | null = null;
+  let maskProxyCtx: CanvasRenderingContext2D | null = null;
+
+  let baseSrcData: ImageData | null = null;
+  let blurredSrcData: ImageData | null = null;
+  let cachedBlur = 0;
+  let outputImageData: ImageData | null = null;
+  let maskRgba: Uint8ClampedArray | null = null;
+  let maskValid = false;
+  let lastMaskCanvas: HTMLCanvasElement | null = null;
+
+  function ensureBuffers(nextW: number, nextH: number) {
+    if (
+      width === nextW &&
+      height === nextH &&
+      proxyCanvas &&
+      proxyCtx &&
+      workingCanvas &&
+      workingCtx &&
+      outputCanvas &&
+      outputCtx &&
+      outputImageData
+    ) {
+      return;
+    }
+
+    width = nextW;
+    height = nextH;
+
+    if (!proxyCanvas) proxyCanvas = makeCanvas();
+    proxyCanvas.width = nextW;
+    proxyCanvas.height = nextH;
+    proxyCtx = proxyCanvas.getContext("2d", { willReadFrequently: true })!;
+
+    if (!workingCanvas) workingCanvas = makeCanvas();
+    workingCanvas.width = nextW;
+    workingCanvas.height = nextH;
+    workingCtx = workingCanvas.getContext("2d", { willReadFrequently: true })!;
+
+    if (!outputCanvas) outputCanvas = makeCanvas();
+    outputCanvas.width = nextW;
+    outputCanvas.height = nextH;
+    outputCtx = outputCanvas.getContext("2d")!;
+    outputImageData = outputCtx.createImageData(nextW, nextH);
+
+    if (maskProxyCanvas) {
+      maskProxyCanvas.width = nextW;
+      maskProxyCanvas.height = nextH;
+      maskProxyCtx = maskProxyCanvas.getContext("2d", { willReadFrequently: true })!;
+    }
+
+    blurredSrcData = null;
+    cachedBlur = 0;
+    maskRgba = null;
+    maskValid = false;
+    lastMaskCanvas = null;
+  }
+
+  function syncSource(src: HTMLCanvasElement, targetWidth: number, targetHeight: number) {
+    const nextW = Math.max(1, Math.round(targetWidth));
+    const nextH = Math.max(1, Math.round(targetHeight));
+    const nextScale = src.width > 0 ? nextW / src.width : 1;
+
+    if (lastSource === src && width === nextW && height === nextH && baseSrcData) {
+      scale = nextScale;
+      return;
+    }
+
+    ensureBuffers(nextW, nextH);
+    scale = nextScale;
+    lastSource = src;
+
+    proxyCtx!.clearRect(0, 0, nextW, nextH);
+    proxyCtx!.imageSmoothingEnabled = true;
+    proxyCtx!.imageSmoothingQuality = "high";
+    proxyCtx!.drawImage(src, 0, 0, src.width, src.height, 0, 0, nextW, nextH);
+
+    baseSrcData = proxyCtx!.getImageData(0, 0, nextW, nextH);
+    blurredSrcData = null;
+    cachedBlur = 0;
+  }
+
+  function ensureMask(maskCanvas: HTMLCanvasElement): Uint8ClampedArray {
+    if (maskValid && lastMaskCanvas === maskCanvas && maskRgba) {
+      return maskRgba;
+    }
+
+    if (!maskProxyCanvas) {
+      maskProxyCanvas = makeCanvas();
+    }
+    if (maskProxyCanvas.width !== width || maskProxyCanvas.height !== height) {
+      maskProxyCanvas.width = width;
+      maskProxyCanvas.height = height;
+    }
+    if (!maskProxyCtx) {
+      maskProxyCtx = maskProxyCanvas.getContext("2d", { willReadFrequently: true })!;
+    }
+
+    maskProxyCtx.fillStyle = "white";
+    maskProxyCtx.fillRect(0, 0, width, height);
+    maskProxyCtx.imageSmoothingEnabled = true;
+    maskProxyCtx.imageSmoothingQuality = "high";
+    maskProxyCtx.drawImage(maskCanvas, 0, 0, maskCanvas.width, maskCanvas.height, 0, 0, width, height);
+
+    maskRgba = maskProxyCtx.getImageData(0, 0, width, height).data;
+    maskValid = true;
+    lastMaskCanvas = maskCanvas;
+    return maskRgba;
+  }
+
+  function invalidateMask() {
+    maskValid = false;
+  }
+
+  function render(adj: AdjustmentValues, maskCanvas?: HTMLCanvasElement | null): HTMLCanvasElement | null {
+    if (!baseSrcData || !outputCanvas || !outputCtx || !outputImageData || !proxyCanvas || !workingCtx) {
+      return null;
+    }
+
+    const scaledAdj = scaleAdjustmentsForProxy(adj, scale);
+    let srcRgba = baseSrcData.data;
+
+    if (scaledAdj.blur > 0) {
+      if (!blurredSrcData || cachedBlur !== scaledAdj.blur) {
+        workingCtx.clearRect(0, 0, width, height);
+        workingCtx.filter = `blur(${scaledAdj.blur}px)`;
+        workingCtx.drawImage(proxyCanvas, 0, 0);
+        workingCtx.filter = "none";
+        blurredSrcData = workingCtx.getImageData(0, 0, width, height);
+        cachedBlur = scaledAdj.blur;
+      }
+      srcRgba = blurredSrcData.data;
+    }
+
+    const activeMask = maskCanvas ? ensureMask(maskCanvas) : undefined;
+    applyPixelAdjustmentsInto(srcRgba, outputImageData.data, width, height, scaledAdj, activeMask);
+    outputCtx.putImageData(outputImageData, 0, 0);
+    return outputCanvas;
+  }
+
+  function releaseCanvas(canvas: HTMLCanvasElement | null) {
+    if (!canvas) return;
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+
+  function dispose() {
+    releaseCanvas(proxyCanvas);
+    releaseCanvas(workingCanvas);
+    releaseCanvas(outputCanvas);
+    releaseCanvas(maskProxyCanvas);
+    proxyCanvas = null;
+    proxyCtx = null;
+    workingCanvas = null;
+    workingCtx = null;
+    outputCanvas = null;
+    outputCtx = null;
+    maskProxyCanvas = null;
+    maskProxyCtx = null;
+    baseSrcData = null;
+    blurredSrcData = null;
+    cachedBlur = 0;
+    outputImageData = null;
+    maskRgba = null;
+    maskValid = false;
+    lastMaskCanvas = null;
+    lastSource = null;
+    width = 0;
+    height = 0;
+    scale = 1;
+  }
+
+  return {
+    get width() {
+      return width;
+    },
+    get height() {
+      return height;
+    },
+    get scale() {
+      return scale;
+    },
+    get outputCanvas() {
+      return outputCanvas;
+    },
+    get outputBuffer() {
+      return outputImageData ? outputImageData.data : null;
+    },
+    syncSource,
+    invalidateMask,
+    render,
+    dispose
+  };
 }
 
 export function applyCanvasAdjustments(

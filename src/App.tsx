@@ -36,6 +36,8 @@ import { formatBytes } from "./utils/exportImage";
 import {
   applyCanvasAdjustments,
   applyFrameToCanvas,
+  computePreviewProxyDimensions,
+  createPreviewAdjustmentContext,
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
   expandCanvasForOutpaint,
@@ -45,6 +47,7 @@ import {
   rotateCanvas,
   type AdjustmentValues,
   type ExpandBgMode,
+  type PreviewAdjustmentContext,
   type ResizeMode
 } from "./utils/imageOps";
 import { isEditableTarget, isInteractiveSpaceTarget } from "./utils/keyboardShortcuts";
@@ -280,6 +283,8 @@ export default function App() {
   const commandsRef = useRef<MaskCommand[]>([]);
   const commandIdxRef = useRef<number>(0);
   const activeStrokeRef = useRef<Point[]>([]);
+  const previewCtxRef = useRef<PreviewAdjustmentContext | null>(null);
+  const previewRafRef = useRef<number | null>(null);
 
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autosaveSeqRef = useRef<number>(0);
@@ -291,6 +296,8 @@ export default function App() {
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
   const [showExport, setShowExport] = useState(false);
+  const [docVersion, setDocVersion] = useState(0);
+  const [maskVersion, setMaskVersion] = useState(0);
   const [recoverableSession, setRecoverableSession] = useState<PersistedSession | null>(null);
   const [restoringSession, setRestoringSession] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SessionSaveStatus>("idle");
@@ -407,6 +414,37 @@ export default function App() {
     if (previewUrlsRef.current.before) URL.revokeObjectURL(previewUrlsRef.current.before);
     if (previewUrlsRef.current.after) URL.revokeObjectURL(previewUrlsRef.current.after);
     previewUrlsRef.current = { before: "", after: "" };
+  }, []);
+
+  const cancelPreviewFrame = useCallback(() => {
+    if (previewRafRef.current !== null) {
+      cancelAnimationFrame(previewRafRef.current);
+      previewRafRef.current = null;
+    }
+  }, []);
+
+  const disposePreviewContext = useCallback(() => {
+    cancelPreviewFrame();
+    if (previewCtxRef.current) {
+      previewCtxRef.current.dispose();
+      previewCtxRef.current = null;
+    }
+  }, [cancelPreviewFrame]);
+
+  const invalidateMaskProxy = useCallback(() => {
+    previewCtxRef.current?.invalidateMask();
+    setMaskVersion(v => v + 1);
+  }, []);
+
+  const restoreCommittedCanvas = useCallback(() => {
+    const state = docStatesRef.current[docStateIdxRef.current];
+    const base = imageCanvas.current;
+    if (!state || !base) return;
+    if (base.width !== state.canvas.width || base.height !== state.canvas.height) return;
+    const baseCtx = base.getContext("2d", { willReadFrequently: true });
+    if (!baseCtx) return;
+    baseCtx.clearRect(0, 0, base.width, base.height);
+    baseCtx.drawImage(state.canvas, 0, 0);
   }, []);
 
   const persistActiveSession = useCallback(async (seq: number) => {
@@ -617,9 +655,10 @@ export default function App() {
         drawCommand(mctx, cmd, mask.width, mask.height);
       }
       recomputeBoundsFromMask();
+      invalidateMaskProxy();
       paintOverlay(null);
     },
-    [paintOverlay, recomputeBoundsFromMask]
+    [invalidateMaskProxy, paintOverlay, recomputeBoundsFromMask]
   );
 
   const pushCommand = useCallback(
@@ -642,10 +681,11 @@ export default function App() {
       commandsRef.current = next;
       commandIdxRef.current = next.length;
       if (docRef.current) docRef.current.mask.commands = next;
+      invalidateMaskProxy();
       syncHistoryFlags();
       scheduleAutosave(650);
     },
-    [scheduleAutosave, syncHistoryFlags]
+    [invalidateMaskProxy, scheduleAutosave, syncHistoryFlags]
   );
 
   const clearActiveSeed = useCallback(() => {
@@ -697,6 +737,9 @@ export default function App() {
       clearActiveSeed();
       commandsRef.current = [];
       commandIdxRef.current = 0;
+      cancelPreviewFrame();
+      previewCtxRef.current?.invalidateMask();
+      setDocVersion(v => v + 1);
       paintOverlay(null);
       showResultRef.current = false;
       setShowResult(false);
@@ -713,7 +756,7 @@ export default function App() {
       }
       syncHistoryFlags();
     },
-    [clearActiveSeed, paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
+    [cancelPreviewFrame, clearActiveSeed, paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
@@ -768,22 +811,91 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Live preview of ALL Edit adjustments (including Temp, Tint, Vignette, Pixelate)
+  // Build and cache a viewport-capped preview proxy when Edit workspace is active or document changes
+  useEffect(() => {
+    if (workspace !== "edit" || showResult || !fileName) {
+      disposePreviewContext();
+      return;
+    }
+    const state = docStatesRef.current[docStateIdxRef.current];
+    const stage = stageRef.current;
+    if (state) {
+      const { width, height } = computePreviewProxyDimensions(
+        state.canvas.width,
+        state.canvas.height,
+        stage?.clientWidth,
+        stage?.clientHeight,
+        window.devicePixelRatio || 1
+      );
+      if (!previewCtxRef.current) {
+        previewCtxRef.current = createPreviewAdjustmentContext();
+      }
+      previewCtxRef.current.syncSource(state.canvas, width, height);
+    }
+    return () => {
+      disposePreviewContext();
+      restoreCommittedCanvas();
+    };
+  }, [workspace, showResult, fileName, docVersion, disposePreviewContext, restoreCommittedCanvas]);
+
+  // Live preview of ALL Edit adjustments on the capped proxy with rAF coalescing
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) return;
     const state = docStatesRef.current[docStateIdxRef.current];
     const base = imageCanvas.current;
     if (!state || !base) return;
+
+    cancelPreviewFrame();
+
     if (isDefaultAdj(adj)) {
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(state.canvas, 0, 0);
+      restoreCommittedCanvas();
       return;
     }
-    const timer = setTimeout(() => {
-      const preview = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null);
-      base.getContext("2d", { willReadFrequently: true })!.drawImage(preview, 0, 0);
-    }, 35);
-    return () => clearTimeout(timer);
-  }, [adj, adjMaskOnly, workspace, showResult, fileName]);
+    previewRafRef.current = requestAnimationFrame(() => {
+      previewRafRef.current = null;
+      const currentState = docStatesRef.current[docStateIdxRef.current];
+      const currentBase = imageCanvas.current;
+      if (!currentState || !currentBase) return;
+
+      const stage = stageRef.current;
+      const { width, height } = computePreviewProxyDimensions(
+        currentState.canvas.width,
+        currentState.canvas.height,
+        stage?.clientWidth,
+        stage?.clientHeight,
+        window.devicePixelRatio || 1
+      );
+      if (!previewCtxRef.current) {
+        previewCtxRef.current = createPreviewAdjustmentContext();
+      }
+      previewCtxRef.current.syncSource(currentState.canvas, width, height);
+      const preview = previewCtxRef.current.render(
+        adj,
+        adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
+      );
+      if (!preview) return;
+
+      const baseCtx = currentBase.getContext("2d", { willReadFrequently: true })!;
+      baseCtx.imageSmoothingEnabled = true;
+      baseCtx.imageSmoothingQuality = "high";
+      baseCtx.clearRect(0, 0, currentBase.width, currentBase.height);
+      baseCtx.drawImage(
+        preview,
+        0,
+        0,
+        preview.width,
+        preview.height,
+        0,
+        0,
+        currentBase.width,
+        currentBase.height
+      );
+    });
+
+    return () => {
+      cancelPreviewFrame();
+    };
+  }, [adj, adjMaskOnly, workspace, showResult, fileName, docVersion, maskVersion, cancelPreviewFrame, restoreCommittedCanvas]);
 
   useEffect(() => {
     busyRef.current = busy;
@@ -835,6 +947,7 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      disposePreviewContext();
       if (autosaveTimerRef.current) {
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
@@ -847,7 +960,7 @@ export default function App() {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
       }
     };
-  }, [revokePreviewUrls]);
+  }, [disposePreviewContext, revokePreviewUrls]);
 
   useEffect(() => {
     const resetSpacePan = () => {
@@ -960,6 +1073,7 @@ export default function App() {
       }
       docIdRef.current += 1;
       reqIdRef.current += 1;
+      disposePreviewContext();
       revokePreviewUrls();
       setBeforeUrl("");
       setAfterUrl("");
@@ -1319,6 +1433,7 @@ export default function App() {
       mode: seed.mode
     };
     if (docRef.current) docRef.current.mask.commands = commandsRef.current;
+    invalidateMaskProxy();
     recomputeBoundsFromMask();
     paintOverlay(null);
   }
@@ -1694,6 +1809,7 @@ export default function App() {
       commandIdxRef.current = 0;
       if (docRef.current) docRef.current.mask.commands = [];
       recomputeBoundsFromMask();
+      invalidateMaskProxy();
       paintOverlay(null);
       syncHistoryFlags();
       scheduleAutosave(250);
@@ -1730,14 +1846,15 @@ export default function App() {
   }
 
   function applyAdjustments() {
-    const base = imageCanvas.current;
-    if (!base) return;
+    const state = docStatesRef.current[docStateIdxRef.current];
+    if (!state) return;
     if (adjMaskOnly && !maskBoundsRef.current) {
       setStatus("error");
       setMessage("Paint a mask in Restore before applying mask-only adjustments.");
       return;
     }
-    const out = applyCanvasAdjustments(base, adj, adjMaskOnly ? maskCanvas.current : null);
+    cancelPreviewFrame();
+    const out = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
     setAdj(DEFAULT_ADJUSTMENTS);
     setMessage("Adjustments applied to working image.");
