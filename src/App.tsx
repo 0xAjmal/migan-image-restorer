@@ -2053,6 +2053,7 @@ export default function App() {
         }
       }
       if (
+        !showProjectsDrawer &&
         shouldInterceptTabOriginal({
           key: e.key,
           showResult,
@@ -2068,7 +2069,7 @@ export default function App() {
         }
         return;
       }
-      if (e.code === "Space" && Boolean(fileName) && !showExport && !isInteractiveSpaceTarget(activeEl)) {
+      if (e.code === "Space" && Boolean(fileName) && !showExport && !showProjectsDrawer && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
         if (!e.repeat) {
           setSpaceDown(true);
@@ -2127,7 +2128,10 @@ export default function App() {
         void copyActiveImageRef.current();
       } else if (e.key === "?") {
         setShowShortcuts(s => !s);
-      } else if (!showExport && workspace !== "batch" && !textActive) {
+      } else if (e.key === "Escape") {
+        setEyedropperTarget(null);
+        setPresetEditorMode(null);
+      } else if (!showExport && !showProjectsDrawer && workspace !== "batch" && !textActive) {
         if (workspace === "restore" && Boolean(fileName) && !busy && !showResult) {
           const nextTool = resolveToolShortcut(e);
           if (nextTool) {
@@ -6897,7 +6901,9 @@ export default function App() {
                 ref={projectsToggleBtnRef}
                 type="button"
                 className={`projects-toggle-btn toolbar-desktop-only${showProjectsDrawer ? " active" : ""}`}
-                aria-pressed={showProjectsDrawer}
+                aria-expanded={showProjectsDrawer}
+                aria-haspopup="dialog"
+                aria-controls="projects-drawer"
                 onClick={() => {
                   if (!showProjectsDrawer) {
                     void refreshProjectLibrary();
@@ -7321,7 +7327,7 @@ export default function App() {
           className={`studio-body${!fileName ? " studio-body--empty" : ""}`}
           style={{ display: workspace === "batch" ? "none" : undefined }}
         >
-          <div className="studio-main">
+          <div className="studio-main" inert={showProjectsDrawer}>
             <div className="canvas-frame">
               <div className="canvas-head">
                 <span>
@@ -7742,7 +7748,7 @@ export default function App() {
 
           {/* Right Inspector Sidebar */}
           {fileName && (
-          <aside className="inspector">
+          <aside className="inspector" inert={showProjectsDrawer}>
             {workspace === "restore" && (
               <>
                 <div className="insp-scroll">
@@ -9511,6 +9517,7 @@ export default function App() {
       )}
       <ProjectsDrawer
         open={showProjectsDrawer}
+        returnFocusRef={projectsToggleBtnRef}
         projects={projectSummaries}
         activeProjectId={activeProjectId}
         totalBytes={storageUsage.totalBytes}
