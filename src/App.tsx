@@ -2757,6 +2757,12 @@ export default function App() {
             onProgress: (pct, label) => onProgress(pct, label),
             onStatus: msg => setMessage(msg)
           }
+        ),
+      runSharpenWorker: ({ width, height, detailPct, grainPct, imageRgba, signal }) =>
+        runWorkerTask(
+          { type: "sharpen", width, height, detailPct, grainPct, imageRgba },
+          [imageRgba],
+          { signal }
         )
     });
 
