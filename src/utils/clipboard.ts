@@ -1,3 +1,5 @@
+import { formatPrimaryShortcut, type NavigatorPlatformLike } from "./platform";
+
 export type ClipboardErrorCode =
   | "unsupported"
   | "permission-denied"
@@ -26,7 +28,7 @@ export interface ClipboardLike {
   write?: (items: unknown[]) => Promise<void>;
 }
 
-export interface NavigatorClipboardLike {
+export interface NavigatorClipboardLike extends NavigatorPlatformLike {
   clipboard?: ClipboardLike;
 }
 
@@ -140,10 +142,11 @@ export function extractImageFromClipboardEvent(event: ClipboardEventLike): File 
 export async function readImageFromClipboard(
   nav: NavigatorClipboardLike | undefined = getDefaultNavigator()
 ): Promise<File> {
+  const pasteShortcut = formatPrimaryShortcut("V", nav);
   if (!canReadClipboardImage(nav)) {
     throw new ClipboardError(
       "unsupported",
-      "Clipboard read is unavailable in this browser. Press Ctrl+V to paste."
+      `Clipboard read is unavailable in this browser. Press ${pasteShortcut} to paste.`
     );
   }
 
@@ -165,12 +168,12 @@ export async function readImageFromClipboard(
     if (isPermissionError(error)) {
       throw new ClipboardError(
         "permission-denied",
-        "Clipboard access was denied. Press Ctrl+V to paste."
+        `Clipboard access was denied. Press ${pasteShortcut} to paste.`
       );
     }
     throw new ClipboardError(
       "read-failed",
-      "Could not read image from clipboard. Press Ctrl+V to paste."
+      `Could not read image from clipboard. Press ${pasteShortcut} to paste.`
     );
   }
 }

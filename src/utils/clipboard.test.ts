@@ -125,6 +125,14 @@ describe("readImageFromClipboard", () => {
     });
   });
 
+  it("throws unsupported with ⌘+V guidance on Apple platforms", async () => {
+    await expect(readImageFromClipboard({ platform: "MacIntel" })).rejects.toMatchObject({
+      name: "ClipboardError",
+      code: "unsupported",
+      message: expect.stringContaining("Press ⌘+V to paste")
+    });
+  });
+
   it("throws no-image when clipboard contains only non-image items", async () => {
     const nav: NavigatorClipboardLike = {
       clipboard: {

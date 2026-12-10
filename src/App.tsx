@@ -97,6 +97,13 @@ import {
 } from "./utils/workspaceDrafts";
 import { computeAspectLockedDimensions, parseDimensionDraft } from "./utils/exportValidation";
 import {
+  isSupportedImageFile,
+  resolveImageFormatLabel,
+  resolveImageMimeType,
+  routeDroppedFiles
+} from "./utils/fileImport";
+import { getPrimaryModifierLabel } from "./utils/platform";
+import {
   applyCanvasAdjustments,
   applyFrameToCanvas,
   computeHistogram,
@@ -479,6 +486,9 @@ export default function App() {
   const showResultRef = useRef<boolean>(false);
   const imgInfoRef = useRef<string>("");
   const busyRef = useRef<boolean>(false);
+  const batchRunningRef = useRef<boolean>(false);
+  const handleDroppedFilesRef = useRef<(files: FileList | readonly File[] | null | undefined) => void>(() => {});
+  const primaryMod = useMemo(() => getPrimaryModifierLabel(), []);
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
   const [stageDragOver, setStageDragOver] = useState(false);
@@ -1697,8 +1707,38 @@ export default function App() {
 
   useEffect(() => {
     busyRef.current = busy;
+    batchRunningRef.current = batchRunning;
     batchItemsRef.current = batchItems;
-  }, [busy, batchItems]);
+  }, [busy, batchRunning, batchItems]);
+
+  useEffect(() => {
+    const hasDraggedFiles = (dt: DataTransfer | null): boolean => {
+      if (!dt) return false;
+      if (dt.files && dt.files.length > 0) return true;
+      return Array.from(dt.types || []).includes("Files");
+    };
+
+    const onWindowDragOver = (e: DragEvent) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+    };
+
+    const onWindowDrop = (e: DragEvent) => {
+      if (e.defaultPrevented) return;
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      stageDragDepthRef.current = 0;
+      setStageDragOver(false);
+      handleDroppedFilesRef.current(e.dataTransfer?.files);
+    };
+
+    window.addEventListener("dragover", onWindowDragOver);
+    window.addEventListener("drop", onWindowDrop);
+    return () => {
+      window.removeEventListener("dragover", onWindowDragOver);
+      window.removeEventListener("drop", onWindowDrop);
+    };
+  }, []);
 
   useEffect(() => {
     if (!fileName) return;
@@ -2174,11 +2214,13 @@ export default function App() {
       void importKromaArchive(file);
       return;
     }
-    if (!file.type.startsWith("image/")) {
+    if (!isSupportedImageFile(file)) {
       setStatus("error");
       setMessage("Please choose a supported image file or .kroma project archive.");
       return;
     }
+    const resolvedMime = resolveImageMimeType(file);
+    const formatLabel = resolveImageFormatLabel(file);
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = async () => {
@@ -2217,7 +2259,7 @@ export default function App() {
           blob: file,
           width: img.naturalWidth,
           height: img.naturalHeight,
-          format: file.type
+          format: resolvedMime
         },
         working: { width: img.naturalWidth, height: img.naturalHeight },
         operations: [],
@@ -2226,7 +2268,7 @@ export default function App() {
       setActiveProjectId(projectId);
 
       const sizeStr = file.size >= 1048576 ? `${(file.size / 1048576).toFixed(2)} MB` : `${Math.round(file.size / 1024)} KB`;
-      const infoStr = `${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`;
+      const infoStr = `${formatLabel} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`;
       imgInfoRef.current = infoStr;
       setImgInfo(infoStr);
       setExpandLeft(0);
@@ -2264,6 +2306,7 @@ export default function App() {
       const file = await fetchSampleAsFile(sample);
       if (docIdRef.current !== startDocId) return;
       openImage(file);
+      switchWorkspace(sample.workspace);
     } catch (err) {
       if (docIdRef.current !== startDocId) return;
       const detail = err instanceof Error ? err.message : String(err);
@@ -2575,7 +2618,7 @@ export default function App() {
       openImage(file);
     } catch (error) {
       setStatus("error");
-      setMessage(getClipboardErrorMessage(error, "Could not paste image. Press Ctrl+V to paste."));
+      setMessage(getClipboardErrorMessage(error, `Could not paste image. Press ${primaryMod}+V to paste.`));
     }
   }
 
@@ -4396,10 +4439,10 @@ export default function App() {
     );
   }
 
-  async function addBatchFiles(fileList: FileList | File[]) {
-    const incoming = Array.from(fileList).filter(
-      f => f.type.startsWith("image/") || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)
-    );
+  async function addBatchFiles(fileList: FileList | File[], extraSkippedCount = 0) {
+    const rawFiles = Array.from(fileList);
+    const incoming = rawFiles.filter(isSupportedImageFile);
+    const skippedCount = rawFiles.length - incoming.length + extraSkippedCount;
     if (incoming.length === 0) {
       setStatus("error");
       setMessage("Please choose supported image files (PNG, JPG, WebP, or BMP).");
@@ -4442,8 +4485,36 @@ export default function App() {
 
     setBatchItems(prev => [...prev, ...newItems]);
     setStatus("ready");
-    setMessage(`Added ${newItems.length} ${newItems.length === 1 ? "image" : "images"} to batch queue.`);
+    const skippedNote =
+      skippedCount > 0
+        ? ` (skipped ${skippedCount} unsupported ${skippedCount === 1 ? "file" : "files"})`
+        : "";
+    setMessage(`Added ${newItems.length} ${newItems.length === 1 ? "image" : "images"} to batch queue${skippedNote}.`);
   }
+
+  function handleDroppedFiles(fileList: FileList | readonly File[] | null | undefined) {
+    const route = routeDroppedFiles(fileList, {
+      busy: busyRef.current || busy,
+      batchRunning: batchRunningRef.current || batchRunning
+    });
+    if (route.action === "ignore") return;
+    if (route.action === "blocked") {
+      setMessage(route.message);
+      return;
+    }
+    if (route.action === "unsupported") {
+      setStatus("error");
+      setMessage(route.message);
+      return;
+    }
+    if (route.action === "open-single") {
+      openImage(route.file);
+      return;
+    }
+    switchWorkspace("batch");
+    void addBatchFiles(route.files, route.skippedCount);
+  }
+  handleDroppedFilesRef.current = handleDroppedFiles;
 
   function handleBatchRecipeChange(nextRecipe: BatchRecipe) {
     setBatchRecipe(nextRecipe);
@@ -5508,7 +5579,7 @@ export default function App() {
           <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
           {workspace !== "batch" && (
             <>
-              <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title="Copy image as PNG (Ctrl+C)">Copy</button>
+              <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title={`Copy image as PNG (${primaryMod}+C)`}>Copy</button>
               <button
                 className="primary small-btn"
                 onClick={() => {
@@ -5537,9 +5608,9 @@ export default function App() {
             <span><b>Scroll</b> Zoom toward cursor</span>
           </div>
           <div className="shortcuts-row">
-            <span><b>Ctrl+V</b> Paste image</span>
-            <span><b>Ctrl+C</b> Copy image as PNG</span>
-            <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo (mask, cutout, or edit)</span>
+            <span><b>{primaryMod}+V</b> Paste image</span>
+            <span><b>{primaryMod}+C</b> Copy image as PNG</span>
+            <span><b>{primaryMod}+Z / {primaryMod}+Y</b> Undo / Redo (mask, cutout, or edit)</span>
             <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
@@ -5579,7 +5650,7 @@ export default function App() {
           ) : (
             <div className="file-control">
               <button className="primary toolbar-open-btn" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
-              <button className="subtle toolbar-desktop-only" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
+              <button className="subtle toolbar-desktop-only" onClick={() => void handlePasteImage()} disabled={busy} title={`Paste image from clipboard (${primaryMod}+V)`}>Paste</button>
               <button
                 ref={projectsToggleBtnRef}
                 type="button"
@@ -6034,11 +6105,7 @@ export default function App() {
                   e.preventDefault();
                   stageDragDepthRef.current = 0;
                   setStageDragOver(false);
-                  if (busyRef.current || busy) {
-                    setMessage("An operation is currently running. Click Cancel before dropping a new image.");
-                    return;
-                  }
-                  openImage(e.dataTransfer.files?.[0]);
+                  handleDroppedFiles(e.dataTransfer.files);
                 }}
               >
                 <div
@@ -6395,8 +6462,8 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Mask History & Actions</div>
                   <div className="mask-action-grid">
-                    <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
-                    <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
+                    <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title={`${primaryMod}+Z`}>Undo</button>
+                    <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title={`${primaryMod}+Y`}>Redo</button>
                     <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || !hasMask || busy || showResult}>Clear</button>
                     <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || !hasMask || showResult}>{showMask ? "Hide" : "Show"}</button>
                   </div>
