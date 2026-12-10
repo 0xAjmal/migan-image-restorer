@@ -59,6 +59,7 @@ export interface UndoRedoRoutingContext {
   commandCount: number;
   docStateIdx: number;
   docStateCount: number;
+  altKey?: boolean;
 }
 
 export function isEditableTarget(el: Element | null | undefined): boolean {
@@ -113,30 +114,41 @@ export function resolveUndoRedoAction(
   if (ctx.workspace === "batch" || ctx.busy || ctx.showExport || ctx.showResult) {
     return "none";
   }
-  if (direction === "undo") {
-    if (ctx.workspace === "restore" && ctx.commandIdx > 0) {
-      return "undo-mask";
+  if (ctx.workspace === "restore") {
+    if (ctx.altKey) {
+      if (direction === "undo") {
+        return ctx.docStateIdx > 0 ? "undo-edit" : "none";
+      }
+      return ctx.docStateIdx >= 0 && ctx.docStateIdx < ctx.docStateCount - 1 ? "redo-edit" : "none";
     }
-    if (ctx.docStateIdx > 0) {
-      return "undo-edit";
+    if (direction === "undo") {
+      return ctx.commandIdx > 0 ? "undo-mask" : "none";
     }
+    return ctx.commandIdx < ctx.commandCount ? "redo-mask" : "none";
+  }
+  if (ctx.altKey) {
     return "none";
   }
-  if (ctx.workspace === "restore" && ctx.commandIdx < ctx.commandCount) {
-    return "redo-mask";
+  if (direction === "undo") {
+    return ctx.docStateIdx > 0 ? "undo-edit" : "none";
   }
-  if (ctx.docStateIdx >= 0 && ctx.docStateIdx < ctx.docStateCount - 1) {
-    return "redo-edit";
-  }
-  return "none";
+  return ctx.docStateIdx >= 0 && ctx.docStateIdx < ctx.docStateCount - 1 ? "redo-edit" : "none";
 }
 
 export function formatEditHistoryTooltip(
   direction: UndoRedoDirection,
-  targetLabel?: string | null
+  targetLabel?: string | null,
+  workspace?: WorkspaceTab
 ): string {
   const action = direction === "undo" ? "Undo edit" : "Redo edit";
-  const shortcut = direction === "undo" ? "Ctrl+Z" : "Ctrl+Y";
+  const shortcut =
+    workspace === "restore"
+      ? direction === "undo"
+        ? "Ctrl+Alt+Z"
+        : "Ctrl+Alt+Y"
+      : direction === "undo"
+      ? "Ctrl+Z"
+      : "Ctrl+Y";
   const trimmed = targetLabel?.trim();
   return trimmed ? `${action}: ${trimmed} (${shortcut})` : `${action} (${shortcut})`;
 }
