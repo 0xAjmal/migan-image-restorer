@@ -312,6 +312,7 @@ export default function App() {
   const [maskVersion, setMaskVersion] = useState(0);
   const [recoverableSession, setRecoverableSession] = useState<PersistedSession | null>(null);
   const [restoringSession, setRestoringSession] = useState(false);
+  const [clearingSession, setClearingSession] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SessionSaveStatus>("idle");
 
   // Batch workspace state (isolated from single-image refs)
@@ -1379,6 +1380,31 @@ export default function App() {
     setRecoverableSession(null);
     await clearSessionRecord();
     setMessage("Previous saved session discarded.");
+  }
+
+  async function handleClearSavedSession() {
+    if (clearingSession) return;
+    setClearingSession(true);
+    try {
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      autosaveSeqRef.current += 1;
+      pendingAutosaveRef.current = false;
+      setRecoverableSession(null);
+      const cleared = await clearSessionRecord();
+      if (cleared) {
+        setSaveStatus("idle");
+        setStatus("ready");
+        setMessage("Saved session data cleared. Local autosave is ready.");
+      } else {
+        setStatus("error");
+        setMessage("Could not clear browser storage. Export your image to save your work.");
+      }
+    } finally {
+      setClearingSession(false);
+    }
   }
 
   async function handlePasteImage() {
@@ -2937,7 +2963,7 @@ export default function App() {
       ? "Storage full"
       : saveStatus === "unavailable"
       ? "Local save off"
-      : "";
+      : "Autosave ready";
 
   const hasEditPreview = workspace === "edit" && !showResult && Boolean(fileName) && !isDefaultAdj(adj);
 
@@ -3055,17 +3081,23 @@ export default function App() {
               <button className="subtle" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
               <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden onChange={e => openImage(e.target.files?.[0])} />
               <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
-              {saveStatusLabel && (fileName || saveStatus === "quota" || saveStatus === "unavailable") && (
-                <span
-                  className={`save-status-badge ${
-                    saveStatus === "saving" ? "saving" : saveStatus === "saved" ? "saved" : "warning"
-                  }`}
-                  aria-live="polite"
-                >
-                  <span className="save-dot" aria-hidden="true" />
-                  {saveStatusLabel}
-                </span>
-              )}
+              <span
+                className={`save-status-badge ${
+                  saveStatus === "saving"
+                    ? "saving"
+                    : saveStatus === "saved"
+                    ? "saved"
+                    : saveStatus === "quota" || saveStatus === "unavailable"
+                    ? "warning"
+                    : "idle"
+                }`}
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+              >
+                <span className="save-dot" aria-hidden="true" />
+                {saveStatusLabel}
+              </span>
             </div>
           )}
           <div className="tool-actions">
@@ -3088,6 +3120,80 @@ export default function App() {
             </label>
           </div>
         </div>
+
+        <div className={`status-line ${status === "error" ? "error" : ""}`}>
+          <div className="status-text">
+            <span className="status-dot" aria-hidden="true" />
+            <span
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              className={status === "error" ? "sr-only" : undefined}
+            >
+              {status !== "error" ? message : ""}
+            </span>
+            <span
+              role="alert"
+              aria-live="assertive"
+              aria-atomic="true"
+              className={status === "error" ? undefined : "sr-only"}
+            >
+              {status === "error" ? message : ""}
+            </span>
+          </div>
+          {progress !== null && (
+            <div
+              className="progress-track"
+              role="progressbar"
+              aria-label="Processing progress"
+              aria-valuenow={Math.round(progress)}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div className="progress-fill" style={{ width: `${progress}%` }} />
+            </div>
+          )}
+        </div>
+
+        {(saveStatus === "quota" || saveStatus === "unavailable") && workspace !== "batch" && (
+          <section
+            className="recovery-banner storage-warning"
+            aria-label="Storage recovery options"
+            role="region"
+          >
+            <div className="recovery-info">
+              <span className="storage-warning-dot" aria-hidden="true" />
+              <div className="recovery-meta">
+                <strong className="recovery-title">
+                  {saveStatus === "quota" ? "Browser storage quota reached" : "Local autosave unavailable"}
+                </strong>
+                <span className="recovery-details">
+                  {saveStatus === "quota"
+                    ? "Autosave is paused while your edits stay in memory. Clear saved session data to free space or export your image."
+                    : "Browser storage is blocked or unavailable. Your edits stay in memory — export your image to keep a copy."}
+                </span>
+              </div>
+            </div>
+            <div className="recovery-actions">
+              <button
+                type="button"
+                className="subtle small-btn"
+                onClick={() => void handleClearSavedSession()}
+                disabled={clearingSession || busy}
+              >
+                {clearingSession ? "Clearing…" : "Clear saved session"}
+              </button>
+              <button
+                type="button"
+                className="primary small-btn"
+                onClick={() => setShowExport(true)}
+                disabled={!fileName || busy}
+              >
+                Export image
+              </button>
+            </div>
+          </section>
+        )}
 
         {recoverySummary && !fileName && workspace !== "batch" && (
           <RecoveryBanner
@@ -3897,13 +4003,6 @@ export default function App() {
               </>
             )}
           </aside>
-        </div>
-
-        <div className={`status-line ${status === "error" ? "error" : ""}`}>
-          <div className="status-text"><span className="status-dot" />{message}</div>
-          {progress !== null && (
-            <div className="progress-track"><div className="progress-fill" style={{ width: `${progress}%` }} /></div>
-          )}
         </div>
       </section>
 
