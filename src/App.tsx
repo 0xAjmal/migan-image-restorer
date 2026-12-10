@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExportModal } from "./components/ExportModal";
-import type { EditOperation, ImageDocument, MaskCommand, Point } from "./types/document";
+import type { EditOperation, ImageDocument, MaskCommand, MorphOp, Point, SelectionMode } from "./types/document";
 import {
   extractImageFromClipboardEvent,
   getClipboardErrorMessage,
@@ -24,16 +24,24 @@ import {
 } from "./utils/imageOps";
 import { isEditableTarget, isInteractiveSpaceTarget } from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
+import {
+  applyMaskPatchToCanvas,
+  applyMorphToCanvas,
+  computeColorRangeMask,
+  computeFloodFillMask,
+  type MaskPatch
+} from "./utils/maskSelection";
 
 type WorkspaceTab = "restore" | "edit" | "expand" | "enhance";
 type Engine = "webgpu" | "wasm";
 type EnhanceMode = "sharpen" | "sharpen_grain" | "span2x" | "span4x";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
-type Tool = "brush" | "eraser" | "box" | "lasso";
+type Tool = "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 
 const MAX_COMMANDS = 100;
+const LARGE_IMAGE_PIXELS = 4_000_000;
 const BASE_FONTS = [
   "Manrope",
   "DM Sans",
@@ -194,6 +202,10 @@ function drawCommand(ctx: CanvasRenderingContext2D, cmd: MaskCommand, w: number,
     ctx.fill();
   } else if (cmd.kind === "stroke") {
     drawStrokePath(ctx, cmd.points, cmd.brush, cmd.eraser, cmd.hardness, cmd.opacity);
+  } else if (cmd.kind === "patch") {
+    applyMaskPatchToCanvas(ctx, w, h, { rect: cmd.rect, data: cmd.data }, cmd.mode);
+  } else if (cmd.kind === "morph") {
+    applyMorphToCanvas(ctx, w, h, cmd.op, cmd.radius);
   }
 }
 
@@ -205,7 +217,9 @@ export default function App() {
   const fileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
   const workerRef = useRef<Worker | null>(null);
+  const maskWorkerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
+  const maskReqIdRef = useRef<number>(0);
   const docIdRef = useRef<number>(0);
   const previewUrlsRef = useRef<{ before: string; after: string }>({ before: "", after: "" });
 
@@ -213,6 +227,15 @@ export default function App() {
   const docStatesRef = useRef<{ canvas: HTMLCanvasElement; crop?: Rect; op?: EditOperation }[]>([]);
   const docStateIdxRef = useRef<number>(-1);
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
+  const preSeedMaskRef = useRef<HTMLCanvasElement | null>(null);
+  const lastSeedRef = useRef<{
+    x: number;
+    y: number;
+    tool: "wand" | "colorRange";
+    mode: SelectionMode;
+    contiguous: boolean;
+    commandIndex: number;
+  } | null>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const maskBoundsRef = useRef<Rect | null>(null);
 
@@ -239,6 +262,10 @@ export default function App() {
   const [hardness, setHardness] = useState(90);
   const [opacity, setOpacity] = useState(100);
   const [featherPx, setFeatherPx] = useState(4);
+  const [tolerance, setTolerance] = useState(28);
+  const [selectionMode, setSelectionMode] = useState<SelectionMode>("add");
+  const [contiguous, setContiguous] = useState(true);
+  const [morphRadius, setMorphRadius] = useState(2);
   const [showMask, setShowMask] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showAdvancedBrush, setShowAdvancedBrush] = useState(false);
@@ -440,19 +467,27 @@ export default function App() {
     [syncHistoryFlags]
   );
 
+  const clearActiveSeed = useCallback(() => {
+    maskReqIdRef.current += 1;
+    lastSeedRef.current = null;
+    preSeedMaskRef.current = null;
+  }, []);
+
   const undo = useCallback(() => {
     if (busy || commandIdxRef.current <= 0) return;
+    clearActiveSeed();
     commandIdxRef.current -= 1;
     replayMask(commandIdxRef.current);
     syncHistoryFlags();
-  }, [busy, replayMask, syncHistoryFlags]);
+  }, [busy, clearActiveSeed, replayMask, syncHistoryFlags]);
 
   const redo = useCallback(() => {
     if (busy || commandIdxRef.current >= commandsRef.current.length) return;
+    clearActiveSeed();
     commandIdxRef.current += 1;
     replayMask(commandIdxRef.current);
     syncHistoryFlags();
-  }, [busy, replayMask, syncHistoryFlags]);
+  }, [busy, clearActiveSeed, replayMask, syncHistoryFlags]);
 
   const loadWorkingCanvas = useCallback(
     (source: HTMLCanvasElement, crop?: Rect, customMask?: HTMLCanvasElement) => {
@@ -476,6 +511,7 @@ export default function App() {
       }
 
       checkpointMaskRef.current = null;
+      clearActiveSeed();
       commandsRef.current = [];
       commandIdxRef.current = 0;
       paintOverlay(null);
@@ -493,7 +529,7 @@ export default function App() {
       }
       syncHistoryFlags();
     },
-    [paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
+    [clearActiveSeed, paintOverlay, recomputeBoundsFromMask, setMaskBounds, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
@@ -575,6 +611,7 @@ export default function App() {
   useEffect(() => {
     return () => {
       workerRef.current?.terminate();
+      maskWorkerRef.current?.terminate();
       revokePreviewUrls();
     };
   }, [revokePreviewUrls]);
@@ -789,6 +826,238 @@ export default function App() {
   const canPaint = workspace === "restore";
   const canCrop = workspace === "edit" && cropMode && !showResult;
 
+  function getMaskWorker(): Worker {
+    if (!maskWorkerRef.current) {
+      maskWorkerRef.current = new Worker(new URL("./worker/maskWorker.ts", import.meta.url), { type: "module" });
+    }
+    return maskWorkerRef.current;
+  }
+
+  function computeSelectionPatch(
+    imageData: ImageData,
+    seedX: number,
+    seedY: number,
+    tol: number,
+    isContiguous: boolean,
+    requestId: number
+  ): Promise<MaskPatch | null> {
+    const { width, height, data } = imageData;
+    if (width * height <= LARGE_IMAGE_PIXELS) {
+      const patch = isContiguous
+        ? computeFloodFillMask(data, width, height, seedX, seedY, tol)
+        : computeColorRangeMask(data, width, height, seedX, seedY, tol);
+      return Promise.resolve(patch);
+    }
+
+    return new Promise((resolve, reject) => {
+      const worker = getMaskWorker();
+      const copyBuf = data.buffer.slice(0);
+      const onMessage = (event: MessageEvent) => {
+        const msg = event.data;
+        if (msg.requestId !== requestId) return;
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+        if (msg.type === "patchResult") {
+          resolve(msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null);
+        } else if (msg.type === "error") {
+          reject(new Error(msg.message));
+        }
+      };
+      const onError = (err: ErrorEvent) => {
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+        reject(new Error(err.message || "Mask worker failed."));
+      };
+      worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
+      worker.postMessage(
+        {
+          type: isContiguous ? "floodFill" : "colorRange",
+          requestId,
+          imageRgba: copyBuf,
+          width,
+          height,
+          seedX,
+          seedY,
+          tolerance: tol
+        },
+        [copyBuf]
+      );
+    });
+  }
+
+  async function runSelectionAtPoint(
+    p: Point,
+    activeTool: "wand" | "colorRange",
+    mode: SelectionMode,
+    tol: number,
+    isContiguous: boolean
+  ) {
+    const base = imageCanvas.current;
+    const mask = maskCanvas.current;
+    if (!base || !mask) return;
+
+    const requestId = ++maskReqIdRef.current;
+    const activeDocId = docIdRef.current;
+    const useContiguous = activeTool === "wand" && isContiguous;
+
+    // Snapshot mask before applying this selection so Tolerance slider can live-preview cleanly
+    const snap = document.createElement("canvas");
+    snap.width = mask.width;
+    snap.height = mask.height;
+    snap.getContext("2d")!.drawImage(mask, 0, 0);
+
+    const imgData = base.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, base.width, base.height);
+    const patch = await computeSelectionPatch(imgData, p.x, p.y, tol, useContiguous, requestId);
+    if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current || !patch) return;
+
+    const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+    const appliedRect = applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, mode);
+    if (!appliedRect) return;
+
+    preSeedMaskRef.current = snap;
+    pushCommand({ kind: "patch", rect: patch.rect, data: patch.data, mode });
+    lastSeedRef.current = {
+      x: p.x,
+      y: p.y,
+      tool: activeTool,
+      mode,
+      contiguous: useContiguous,
+      commandIndex: commandIdxRef.current
+    };
+
+    if (mode === "add") {
+      setMaskBounds(mergeBounds(maskBoundsRef.current, appliedRect));
+    } else {
+      recomputeBoundsFromMask();
+    }
+    paintOverlay(appliedRect);
+    const label = activeTool === "wand" ? "Wand" : "Color Range";
+    setMessage(`${label} ${mode === "add" ? "selected" : "subtracted"} ${appliedRect.w}×${appliedRect.h} region (tolerance ${tol}%).`);
+  }
+
+  async function handleToleranceChange(nextTol: number) {
+    setTolerance(nextTol);
+    const seed = lastSeedRef.current;
+    const preMask = preSeedMaskRef.current;
+    const base = imageCanvas.current;
+    const mask = maskCanvas.current;
+    if (
+      !seed ||
+      !preMask ||
+      !base ||
+      !mask ||
+      busy ||
+      showResult ||
+      seed.tool !== tool ||
+      seed.commandIndex !== commandIdxRef.current ||
+      commandIdxRef.current <= 0
+    ) {
+      return;
+    }
+
+    const requestId = ++maskReqIdRef.current;
+    const activeDocId = docIdRef.current;
+    const imgData = base.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, base.width, base.height);
+    const patch = await computeSelectionPatch(imgData, seed.x, seed.y, nextTol, seed.contiguous, requestId);
+    if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current || !patch) return;
+
+    const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+    mctx.drawImage(preMask, 0, 0);
+    applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, seed.mode);
+
+    commandsRef.current[commandIdxRef.current - 1] = {
+      kind: "patch",
+      rect: patch.rect,
+      data: patch.data,
+      mode: seed.mode
+    };
+    if (docRef.current) docRef.current.mask.commands = commandsRef.current;
+    recomputeBoundsFromMask();
+    paintOverlay(null);
+  }
+
+  async function runMorphOp(op: MorphOp) {
+    const mask = maskCanvas.current;
+    if (!mask || !fileName || busy || showResult) return;
+    if (!maskBoundsRef.current) {
+      setMessage("Select a mask region first before refining.");
+      return;
+    }
+
+    clearActiveSeed();
+    const requestId = ++maskReqIdRef.current;
+    const activeDocId = docIdRef.current;
+    const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+    const r = morphRadius;
+    let dirtyRect: Rect | null = null;
+
+    if (mask.width * mask.height <= LARGE_IMAGE_PIXELS) {
+      dirtyRect = applyMorphToCanvas(mctx, mask.width, mask.height, op, r, maskBoundsRef.current);
+    } else {
+      const imgData = mctx.getImageData(0, 0, mask.width, mask.height);
+      const copyBuf = imgData.data.buffer.slice(0);
+      const res = await new Promise<{ rgba: ArrayBuffer; dirtyRect: Rect | null }>((resolve, reject) => {
+        const worker = getMaskWorker();
+        const onMessage = (event: MessageEvent) => {
+          const msg = event.data;
+          if (msg.requestId !== requestId) return;
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          if (msg.type === "morphResult") resolve({ rgba: msg.rgba, dirtyRect: msg.dirtyRect });
+          else if (msg.type === "error") reject(new Error(msg.message));
+        };
+        const onError = (err: ErrorEvent) => {
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          reject(new Error(err.message || "Mask worker failed."));
+        };
+        worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", onError);
+        worker.postMessage(
+          {
+            type: "morph",
+            requestId,
+            maskRgba: copyBuf,
+            width: mask.width,
+            height: mask.height,
+            op,
+            radius: r,
+            bounds: maskBoundsRef.current
+          },
+          [copyBuf]
+        );
+      });
+      if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current) return;
+      dirtyRect = res.dirtyRect;
+      if (dirtyRect) {
+        mctx.putImageData(
+          new ImageData(new Uint8ClampedArray(res.rgba), mask.width, mask.height),
+          0,
+          0,
+          dirtyRect.x,
+          dirtyRect.y,
+          dirtyRect.w,
+          dirtyRect.h
+        );
+      }
+    }
+
+    if (!dirtyRect) return;
+    recomputeBoundsFromMask();
+    pushCommand({ kind: "morph", op, radius: r });
+    paintOverlay(dirtyRect);
+    const opLabel =
+      op === "grow"
+        ? `Grew mask by ${r}px.`
+        : op === "shrink"
+          ? `Shrank mask by ${r}px.`
+          : op === "smooth"
+            ? `Smoothed mask (radius ${r}px).`
+            : "Filled interior mask holes.";
+    setMessage(opLabel);
+  }
+
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (!maskCanvas.current || busy) return;
     if (spaceDown || e.button === 1 || (!canPaint && !canCrop)) {
@@ -798,9 +1067,17 @@ export default function App() {
       return;
     }
 
+    const p = pointerPosition(e);
+
+    if (canPaint && (tool === "wand" || tool === "colorRange")) {
+      const effectiveMode: SelectionMode = e.altKey ? "subtract" : selectionMode;
+      void runSelectionAtPoint(p, tool, effectiveMode, tolerance, contiguous);
+      return;
+    }
+
+    clearActiveSeed();
     drawingRef.current = true;
     e.currentTarget.setPointerCapture(e.pointerId);
-    const p = pointerPosition(e);
 
     if (canCrop) {
       shapeStartRef.current = p;
@@ -1003,6 +1280,7 @@ export default function App() {
   function clearMask() {
     const mask = maskCanvas.current;
     if (!mask) return;
+    clearActiveSeed();
     const ctx = mask.getContext("2d")!;
     ctx.fillStyle = "white";
     ctx.fillRect(0, 0, mask.width, mask.height);
@@ -1015,6 +1293,7 @@ export default function App() {
   function invertMask() {
     const mask = maskCanvas.current;
     if (!mask) return;
+    clearActiveSeed();
     drawCommand(mask.getContext("2d")!, { kind: "invert" }, mask.width, mask.height);
     recomputeBoundsFromMask();
     pushCommand({ kind: "invert" });
@@ -1025,6 +1304,7 @@ export default function App() {
   function selectAllMask() {
     const mask = maskCanvas.current;
     if (!mask) return;
+    clearActiveSeed();
     drawCommand(mask.getContext("2d")!, { kind: "selectAll" }, mask.width, mask.height);
     setMaskBounds({ x: 0, y: 0, w: mask.width, h: mask.height });
     pushCommand({ kind: "selectAll" });
@@ -1052,6 +1332,7 @@ export default function App() {
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(url);
+      clearActiveSeed();
       const mask = maskCanvas.current!;
       mask.getContext("2d")!.drawImage(img, 0, 0, mask.width, mask.height);
       recomputeBoundsFromMask();
@@ -1516,6 +1797,7 @@ export default function App() {
           <span><b>Ctrl+V</b> Paste image</span>
           <span><b>Ctrl+C</b> Copy image as PNG</span>
           <span><b>Ctrl+Z / Ctrl+Y</b> Undo / Redo mask</span>
+          <span><b>Alt + Click</b> Subtract Wand / Color Range</span>
           <span><b>Scroll</b> Zoom toward cursor</span>
           <span><b>Space + Drag</b> Pan canvas</span>
           <span><b>?</b> Toggle shortcuts</span>
@@ -1559,7 +1841,7 @@ export default function App() {
                 <span>
                   {showResult
                     ? "COMPARISON"
-                    : `${workspace.toUpperCase()} · ${canPaint ? tool.toUpperCase() : canCrop ? "CROP" : "PREVIEW"}`}
+                    : `${workspace.toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool.toUpperCase()) : canCrop ? "CROP" : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
                   {showResult && (
@@ -1687,44 +1969,125 @@ export default function App() {
               <>
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
-                  <div className="tool-pills tool-pills-2">
-                    {(["brush", "eraser", "box", "lasso"] as Tool[]).map(t => (
+                  <div className="tool-pills">
+                    {(["wand", "brush", "eraser", "box", "lasso", "colorRange"] as Tool[]).map(t => (
                       <button
                         key={t}
                         className={`tool-btn ${tool === t ? "active" : ""}`}
-                        onClick={() => setTool(t)}
+                        onClick={() => {
+                          setTool(t);
+                          clearActiveSeed();
+                        }}
                         disabled={!fileName || busy || showResult}
                       >
-                        {t === "brush" ? "Brush" : t === "eraser" ? "Eraser" : t === "box" ? "Box" : "Lasso"}
+                        {t === "wand"
+                          ? "Wand"
+                          : t === "brush"
+                            ? "Brush"
+                            : t === "eraser"
+                              ? "Eraser"
+                              : t === "box"
+                                ? "Box"
+                                : t === "lasso"
+                                  ? "Lasso"
+                                  : "Color Range"}
                       </button>
                     ))}
                   </div>
                 </div>
 
-                <div className="insp-section">
-                  <label className="slider-field">
-                    <span>Brush size <b>{brush}px</b></span>
-                    <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
-                  </label>
-                  <button className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>
-                    {showAdvancedBrush ? "▾ Hide brush & edge options" : "▸ Brush & edge options"}
-                  </button>
-                  {showAdvancedBrush && (
-                    <div className="insp-sub">
-                      <label className="slider-field"><span>Hardness <b>{hardness}%</b></span><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} /></label>
-                      <label className="slider-field"><span>Opacity <b>{opacity}%</b></span><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} /></label>
-                      <label className="slider-field"><span>Edge feather <b>{featherPx}px</b></span><input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} /></label>
+                {tool === "wand" || tool === "colorRange" ? (
+                  <div className="insp-section">
+                    <div className="insp-title">{tool === "wand" ? "Wand Options" : "Color Range Options"}</div>
+                    <label className="slider-field">
+                      <span>Tolerance <b>{tolerance}%</b></span>
+                      <input
+                        aria-label={tool === "wand" ? "Wand Tolerance" : "Color Range Tolerance"}
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={tolerance}
+                        onChange={e => void handleToleranceChange(Number(e.target.value))}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <div className="seg-toggle" role="group" aria-label="Selection mode">
+                      <button
+                        type="button"
+                        className={selectionMode === "add" ? "active" : ""}
+                        onClick={() => setSelectionMode("add")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Add
+                      </button>
+                      <button
+                        type="button"
+                        className={selectionMode === "subtract" ? "active" : ""}
+                        onClick={() => setSelectionMode("subtract")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Subtract
+                      </button>
                     </div>
-                  )}
-                </div>
+                    {tool === "wand" && (
+                      <label className="check-inline">
+                        <input
+                          type="checkbox"
+                          checked={contiguous}
+                          onChange={e => setContiguous(e.target.checked)}
+                          disabled={!fileName || busy || showResult}
+                        />
+                        <span>Contiguous</span>
+                      </label>
+                    )}
+                  </div>
+                ) : (
+                  <div className="insp-section">
+                    <label className="slider-field">
+                      <span>Brush size <b>{brush}px</b></span>
+                      <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} />
+                    </label>
+                    <button className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>
+                      {showAdvancedBrush ? "▾ Hide brush & edge options" : "▸ Brush & edge options"}
+                    </button>
+                    {showAdvancedBrush && (
+                      <div className="insp-sub">
+                        <label className="slider-field"><span>Hardness <b>{hardness}%</b></span><input type="range" min="10" max="100" value={hardness} onChange={e => setHardness(Number(e.target.value))} /></label>
+                        <label className="slider-field"><span>Opacity <b>{opacity}%</b></span><input type="range" min="10" max="100" value={opacity} onChange={e => setOpacity(Number(e.target.value))} /></label>
+                        <label className="slider-field"><span>Edge feather <b>{featherPx}px</b></span><input type="range" min="0" max="16" value={featherPx} onChange={e => setFeatherPx(Number(e.target.value))} disabled={busy} /></label>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="insp-section">
                   <div className="insp-title">Mask History & Actions</div>
-                  <div className="row-inputs">
+                  <div className="mask-action-grid">
                     <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title="Ctrl+Z">Undo</button>
                     <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title="Ctrl+Y">Redo</button>
                     <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || busy || showResult}>Clear</button>
                     <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || showResult}>{showMask ? "Hide" : "Show"}</button>
+                  </div>
+                  <div className="insp-sub">
+                    <div className="insp-subtitle">Mask Refinement</div>
+                    <div className="morph-grid">
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("grow")} disabled={!fileName || busy || showResult}>Grow</button>
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("shrink")} disabled={!fileName || busy || showResult}>Shrink</button>
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("smooth")} disabled={!fileName || busy || showResult}>Smooth</button>
+                      <button className="subtle small-btn" onClick={() => void runMorphOp("fillHoles")} disabled={!fileName || busy || showResult}>Fill holes</button>
+                    </div>
+                    <label className="slider-field">
+                      <span>Radius <b>{morphRadius}px</b></span>
+                      <input
+                        aria-label="Mask Refinement Radius"
+                        type="range"
+                        min={1}
+                        max={12}
+                        value={morphRadius}
+                        onChange={e => setMorphRadius(Number(e.target.value))}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
                   </div>
                   <button className="link-btn" onClick={() => setShowMaskMore(v => !v)}>
                     {showMaskMore ? "▾ Hide extra mask tools" : "▸ Invert, Select All, Save/Load mask"}
