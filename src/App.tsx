@@ -6363,7 +6363,7 @@ export default function App() {
                         <button
                           type="button"
                           className={`subtle small-btn wb-btn ${eyedropperTarget === "wb" ? "active" : ""}`}
-                          aria-label="White balance eyedropper"
+                          aria-label="WB: White balance eyedropper"
                           aria-pressed={eyedropperTarget === "wb"}
                           onClick={() => toggleEyedropper("wb")}
                           disabled={!fileName || busy || showResult}
