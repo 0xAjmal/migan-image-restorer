@@ -1,6 +1,7 @@
 import { resizeCanvas, type ResizeMode } from "./imageOps";
+import { encodeCanvas, type ExportFormat } from "./exportImage";
 
-export type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
+export { encodeCanvas, type ExportFormat };
 
 export interface PrepareCanvasParams {
   sourceCanvas: HTMLCanvasElement;
@@ -56,20 +57,6 @@ interface EncodedBlobEntry extends PreparedCanvasKey {
   format: ExportFormat;
   effectiveQuality: number | undefined;
   promise: Promise<Blob>;
-}
-
-export function encodeCanvas(
-  canvas: HTMLCanvasElement,
-  format: ExportFormat,
-  quality?: number
-): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      blob => (blob ? resolve(blob) : reject(new Error("Canvas export failed"))),
-      format,
-      quality
-    );
-  });
 }
 
 function normalizeCanvasKey(params: PrepareCanvasParams): PreparedCanvasKey {
