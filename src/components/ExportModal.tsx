@@ -8,6 +8,15 @@ import {
   type ExportFormat,
   type PrepareExportResult
 } from "../utils/exportOps";
+import {
+  computeAspectLockedDimensions,
+  isTargetSizeSupported,
+  isTransparencySupported,
+  normalizeExportOptionsForFormat,
+  parseDimensionDraft,
+  type ExportBgMode,
+  type PresetSelection
+} from "../utils/exportValidation";
 
 export type { ExportFormat };
 
@@ -48,12 +57,15 @@ function formatLabel(format: ExportFormat): string {
 
 export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalProps) {
   const [format, setFormat] = useState<ExportFormat>("image/png");
+  const [selectedPreset, setSelectedPreset] = useState<PresetSelection>("0");
   const [width, setWidth] = useState(sourceCanvas.width);
   const [height, setHeight] = useState(sourceCanvas.height);
+  const [widthDraft, setWidthDraft] = useState(String(sourceCanvas.width));
+  const [heightDraft, setHeightDraft] = useState(String(sourceCanvas.height));
   const [lockAspect, setLockAspect] = useState(true);
   const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
   const [quality, setQuality] = useState(92);
-  const [bgMode, setBgMode] = useState<"transparent" | "white" | "black" | "custom">("transparent");
+  const [bgMode, setBgMode] = useState<ExportBgMode>("transparent");
   const [customBg, setCustomBg] = useState("#ffffff");
   const [targetKb, setTargetKb] = useState<string>("");
   const [fileName, setFileName] = useState(defaultName.replace(/\.[^.]+$/, "") || "migan-export");
@@ -69,8 +81,11 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   const previewUrlRef = useRef<string | null>(null);
   const cachedExportRef = useRef<CachedExport | null>(null);
   const isMountedRef = useRef(true);
+  const lastEditedAxisRef = useRef<"width" | "height" | null>(null);
 
   const aspect = useMemo(() => sourceCanvas.width / Math.max(1, sourceCanvas.height), [sourceCanvas]);
+  const targetSizeSupported = isTargetSizeSupported(format);
+  const transparencySupported = isTransparencySupported(format);
   const effectiveBg =
     format === "image/jpeg" && bgMode === "transparent"
       ? "#ffffff"
@@ -81,7 +96,7 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
       : bgMode === "black"
       ? "#000000"
       : customBg;
-  const parsedTargetKb = Number(targetKb) > 0 ? Number(targetKb) : 0;
+  const parsedTargetKb = targetSizeSupported && Number(targetKb) > 0 ? Number(targetKb) : 0;
 
   const settingsKey = useMemo(
     () => JSON.stringify([width, height, resizeMode, effectiveBg, format, quality, parsedTargetKb]),
@@ -162,43 +177,100 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
     };
   }, [sourceCanvas, width, height, resizeMode, effectiveBg, format, quality, parsedTargetKb, settingsKey]);
 
-  function onWidthChange(val: number) {
-    const w = Math.max(1, Math.min(8192, val || 1));
-    setWidth(w);
-    if (lockAspect) setHeight(Math.max(1, Math.round(w / aspect)));
+  function onWidthDraftChange(val: string) {
+    lastEditedAxisRef.current = "width";
+    setWidthDraft(val);
+    setSelectedPreset("custom");
   }
 
-  function onHeightChange(val: number) {
-    const h = Math.max(1, Math.min(8192, val || 1));
-    setHeight(h);
-    if (lockAspect) setWidth(Math.max(1, Math.round(h * aspect)));
+  function onHeightDraftChange(val: string) {
+    lastEditedAxisRef.current = "height";
+    setHeightDraft(val);
+    setSelectedPreset("custom");
   }
 
-  function applyPreset(idx: number) {
+  function commitDimensionDraft(axis: "width" | "height", rawOverride?: string): { width: number; height: number } {
+    const raw = rawOverride ?? (axis === "width" ? widthDraft : heightDraft);
+    const fallback = axis === "width" ? width : height;
+    const parsed = parseDimensionDraft(raw, fallback);
+    const next = computeAspectLockedDimensions(axis, parsed, aspect, lockAspect, width, height);
+    setWidth(next.width);
+    setHeight(next.height);
+    setWidthDraft(String(next.width));
+    setHeightDraft(String(next.height));
+    lastEditedAxisRef.current = null;
+    return next;
+  }
+
+  function commitPendingDimensions(): { width: number; height: number } {
+    if (lastEditedAxisRef.current === "width" || widthDraft !== String(width)) {
+      return commitDimensionDraft("width", widthDraft);
+    }
+    if (lastEditedAxisRef.current === "height" || heightDraft !== String(height)) {
+      return commitDimensionDraft("height", heightDraft);
+    }
+    return { width, height };
+  }
+
+  function applyPreset(value: string) {
+    if (value === "custom") {
+      setSelectedPreset("custom");
+      return;
+    }
+    const idx = Number(value);
     const p = PRESETS[idx];
+    if (!p) return;
+    lastEditedAxisRef.current = null;
+    setSelectedPreset(String(idx));
     if (!p.w || !p.h) {
+      setLockAspect(true);
       setWidth(sourceCanvas.width);
       setHeight(sourceCanvas.height);
+      setWidthDraft(String(sourceCanvas.width));
+      setHeightDraft(String(sourceCanvas.height));
     } else {
       setLockAspect(false);
       setWidth(p.w);
       setHeight(p.h);
+      setWidthDraft(String(p.w));
+      setHeightDraft(String(p.h));
+    }
+  }
+
+  function handleFormatChange(nextFormat: ExportFormat) {
+    const normalized = normalizeExportOptionsForFormat(nextFormat, { targetKb, bgMode });
+    setFormat(nextFormat);
+    if (normalized.targetKb !== targetKb) {
+      setTargetKb(normalized.targetKb);
+    }
+    if (normalized.bgMode !== bgMode) {
+      setBgMode(normalized.bgMode);
     }
   }
 
   async function handleExport() {
+    const { width: exportWidth, height: exportHeight } = commitPendingDimensions();
+    const exportKey = JSON.stringify([
+      exportWidth,
+      exportHeight,
+      resizeMode,
+      effectiveBg,
+      format,
+      quality,
+      parsedTargetKb
+    ]);
     setExporting(true);
     try {
       const cached = cachedExportRef.current;
       let result: PrepareExportResult;
-      if (cached && cached.key === settingsKey && cached.sourceCanvas === sourceCanvas) {
+      if (cached && cached.key === exportKey && cached.sourceCanvas === sourceCanvas) {
         result = cached.result;
       } else {
         result = await prepareExportBlob(
           {
             sourceCanvas,
-            width,
-            height,
+            width: exportWidth,
+            height: exportHeight,
             resizeMode,
             bgColor: effectiveBg,
             format,
@@ -208,7 +280,7 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
           { cache: exportCacheRef.current! }
         );
         if (isMountedRef.current) {
-          applyPreparedResult(settingsKey, result);
+          applyPreparedResult(exportKey, result);
         }
       }
 
@@ -227,6 +299,7 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
   }
 
   async function handleCopyPng() {
+    const { width: exportWidth, height: exportHeight } = commitPendingDimensions();
     setCopying(true);
     setNote("");
     try {
@@ -240,8 +313,8 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
           : customBg;
       const outCanvas = exportCacheRef.current!.getPreparedCanvas({
         sourceCanvas,
-        width,
-        height,
+        width: exportWidth,
+        height: exportHeight,
         resizeMode,
         effectiveBg: pngBg
       });
@@ -301,13 +374,14 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
 
           <div className="modal-grid">
             <label className="field">Preset
-              <select onChange={e => applyPreset(Number(e.target.value))}>
-                {PRESETS.map((p, i) => <option key={p.label} value={i}>{p.label}</option>)}
+              <select value={selectedPreset} onChange={e => applyPreset(e.target.value)}>
+                {PRESETS.map((p, i) => <option key={p.label} value={String(i)}>{p.label}</option>)}
+                <option value="custom">Custom</option>
               </select>
             </label>
 
             <label className="field">Format
-              <select value={format} onChange={e => setFormat(e.target.value as ExportFormat)}>
+              <select value={format} onChange={e => handleFormatChange(e.target.value as ExportFormat)}>
                 <option value="image/png">PNG (Lossless · Alpha)</option>
                 <option value="image/jpeg">JPEG (Smallest photos)</option>
                 <option value="image/webp">WebP (Modern · Alpha)</option>
@@ -315,11 +389,37 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
             </label>
 
             <label className="field">Width (px)
-              <input type="number" min={1} max={8192} value={width} onChange={e => onWidthChange(Number(e.target.value))} />
+              <input
+                type="number"
+                min={1}
+                max={8192}
+                value={widthDraft}
+                onChange={e => onWidthDraftChange(e.target.value)}
+                onBlur={() => commitDimensionDraft("width")}
+                onKeyDown={e => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitDimensionDraft("width");
+                  }
+                }}
+              />
             </label>
 
             <label className="field">Height (px)
-              <input type="number" min={1} max={8192} value={height} onChange={e => onHeightChange(Number(e.target.value))} />
+              <input
+                type="number"
+                min={1}
+                max={8192}
+                value={heightDraft}
+                onChange={e => onHeightDraftChange(e.target.value)}
+                onBlur={() => commitDimensionDraft("height")}
+                onKeyDown={e => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitDimensionDraft("height");
+                  }
+                }}
+              />
             </label>
 
             <label className="check-pill">
@@ -341,22 +441,36 @@ export function ExportModal({ sourceCanvas, defaultName, onClose }: ExportModalP
               </label>
             )}
 
-            <label className="field">Target file size (KB, optional)
-              <select value={targetKb} onChange={e => setTargetKb(e.target.value)}>
+            <label className={`field${!targetSizeSupported ? " field-disabled" : ""}`}>Target file size (KB, optional)
+              <select
+                value={targetSizeSupported ? targetKb : ""}
+                disabled={!targetSizeSupported}
+                onChange={e => setTargetKb(e.target.value)}
+              >
                 <option value="">No limit</option>
                 <option value="500">Under 500 KB</option>
                 <option value="1024">Under 1 MB</option>
                 <option value="2048">Under 2 MB</option>
               </select>
+              {!targetSizeSupported && (
+                <span className="field-hint">
+                  Lossless PNG does not support size limits. Switch to JPEG or WebP.
+                </span>
+              )}
             </label>
 
             <label className="field">Background / Alpha
-              <select value={bgMode} onChange={e => setBgMode(e.target.value as typeof bgMode)}>
-                <option value="transparent">Preserve transparency</option>
+              <select value={bgMode} onChange={e => setBgMode(e.target.value as ExportBgMode)}>
+                <option value="transparent" disabled={!transparencySupported}>Preserve transparency</option>
                 <option value="white">White</option>
                 <option value="black">Black</option>
                 <option value="custom">Custom color</option>
               </select>
+              {!transparencySupported && (
+                <span className="field-hint">
+                  JPEG does not support transparency. Transparent areas use a solid fill.
+                </span>
+              )}
             </label>
 
             {bgMode === "custom" && (
