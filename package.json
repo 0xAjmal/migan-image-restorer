@@ -12,7 +12,8 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "test": "vitest run",
-    "check:contrast": "node scripts/check-contrast.mjs"
+    "check:contrast": "node scripts/check-contrast.mjs",
+    "audit": "npm audit --audit-level=high"
   },
   "dependencies": {
     "@fontsource/dm-mono": "^5.3.1",
