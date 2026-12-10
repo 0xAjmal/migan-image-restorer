@@ -1,4 +1,5 @@
 import * as ort from "onnxruntime-web";
+import modelManifest from "../models/manifest.json";
 import { verifyIntegrity } from "../utils/sha256";
 
 const MODEL_CACHE_NAME = "migan-model-v2";
@@ -14,9 +15,7 @@ export interface ModelAsset {
 }
 
 export const MIGAN_MODEL: ModelAsset = {
-  localFile: "migan_pipeline_v2.onnx",
-  url: "https://huggingface.co/edgetools/migan/resolve/9d6739f43236827151267aa44b71b930de5edf19/migan_pipeline_v2.onnx",
-  sha256: "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+  ...modelManifest.migan,
   maxBytes: 28_079_181,
   label: "MI-GAN model (~28 MB)"
 };
@@ -30,9 +29,7 @@ interface EnhanceModelSpec extends ModelAsset {
 
 export const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
   span2x: {
-    localFile: "2x-spanx2-ch48.onnx",
-    url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/2x-spanx2-ch48.onnx",
-    sha256: "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a",
+    ...modelManifest.span2x,
     maxBytes: 1_659_067,
     scale: 2,
     tile: 512,
@@ -41,9 +38,7 @@ export const ENHANCE_MODELS: Record<"span2x" | "span4x", EnhanceModelSpec> = {
     label: "2x Upscale SPAN (~1.6 MB)"
   },
   span4x: {
-    localFile: "4x-ClearRealityV1-fp32-opset17.onnx",
-    url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx",
-    sha256: "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce",
+    ...modelManifest.span4x,
     maxBytes: 1_718_947,
     scale: 4,
     tile: 320,
