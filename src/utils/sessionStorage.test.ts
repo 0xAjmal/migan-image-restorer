@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { SESSION_SCHEMA_VERSION, type PersistedSession } from "../types/document";
 import {
   ACTIVE_SESSION_KEY,
+  clearAllSessions,
   clearSessionRecord,
   deleteSessionById,
   estimateSessionBytes,
@@ -12,6 +13,9 @@ import {
   loadSessionRecord,
   migrateLegacyActiveSession,
   saveSessionRecord,
+  SESSION_DB_VERSION,
+  SESSION_STORE_NAME,
+  SESSION_SUMMARY_STORE_NAME,
   trimSessionToBudget
 } from "./sessionStorage";
 
@@ -444,5 +448,579 @@ describe("sessionStorage", () => {
     expect(reloadedOld?.editStates.length).toBe(1);
     expect(reloadedOld?.editStates[0].op?.label).toBe("Edit 2");
     expect(reloadedNew?.editStates.length).toBe(2);
+  });
+});
+
+function measureFullBlobBytes(record: unknown): number {
+  if (!record || typeof record !== "object") return 0;
+  const session = record as Partial<PersistedSession>;
+  let bytes = 0;
+  if (Array.isArray(session.editStates)) {
+    for (const state of session.editStates) {
+      bytes += state?.imageBlob?.size ?? 0;
+    }
+  }
+  if (session.document?.mask?.checkpointBlob) {
+    bytes += session.document.mask.checkpointBlob.size;
+  }
+  if (session.result?.blob) {
+    bytes += session.result.blob.size;
+  }
+  return bytes;
+}
+
+/**
+ * Spec-like multi-store, version-aware IndexedDB mock with per-store operation and byte telemetry.
+ */
+function createVersionedMultiStoreIndexedDB(options?: {
+  initialVersion?: number;
+  initialStores?: Record<string, Array<[string, unknown]>>;
+  maxSessionPutBytes?: number;
+  alwaysQuota?: boolean;
+}) {
+  let dbVersion = options?.initialVersion ?? 0;
+  const stores = new Map<string, Map<string, unknown>>();
+  if (options?.initialStores) {
+    for (const [name, entries] of Object.entries(options.initialStores)) {
+      stores.set(name, new Map(entries));
+    }
+  }
+
+  const stats = {
+    openCalls: 0,
+    getAllCalls: {} as Record<string, number>,
+    getCalls: {} as Record<string, string[]>,
+    putCalls: {} as Record<string, number>,
+    deleteCalls: {} as Record<string, number>,
+    clearCalls: {} as Record<string, number>,
+    countCalls: {} as Record<string, number>,
+    fullBlobBytesRead: 0,
+    transactions: [] as Array<{ stores: string[]; mode: string }>
+  };
+
+  const resetStats = () => {
+    stats.openCalls = 0;
+    stats.getAllCalls = {};
+    stats.getCalls = {};
+    stats.putCalls = {};
+    stats.deleteCalls = {};
+    stats.clearCalls = {};
+    stats.countCalls = {};
+    stats.fullBlobBytesRead = 0;
+    stats.transactions = [];
+  };
+
+  function makeTransaction(storeNames: string | string[], mode: string, recordTx = true) {
+    const allowed = Array.isArray(storeNames) ? storeNames : [storeNames];
+    if (recordTx) {
+      stats.transactions.push({ stores: [...allowed], mode });
+    }
+
+    // Snapshot for atomic rollback on error/abort
+    const snapshots = new Map<string, Map<string, unknown>>();
+    if (mode === "readwrite" || mode === "versionchange") {
+      for (const name of allowed) {
+        const existing = stores.get(name);
+        if (existing) snapshots.set(name, new Map(existing));
+      }
+    }
+
+    let aborted = false;
+    let pendingOps = 0;
+    let completionScheduled = false;
+
+    const tx: Record<string, unknown> = {
+      error: null,
+      abort() {
+        if (aborted) return;
+        aborted = true;
+        for (const [name, snap] of snapshots) {
+          stores.set(name, new Map(snap));
+        }
+        queueMicrotask(() => {
+          if (typeof tx.onabort === "function") (tx.onabort as () => void)();
+        });
+      },
+      objectStore(name: string) {
+        if (!allowed.includes(name) || !stores.has(name)) {
+          throw new Error(`Object store "${name}" not found in transaction.`);
+        }
+        const map = stores.get(name)!;
+
+        const scheduleCompleteIfDone = () => {
+          if (aborted || pendingOps > 0 || completionScheduled) return;
+          completionScheduled = true;
+          queueMicrotask(() => {
+            if (!aborted && pendingOps === 0 && typeof tx.oncomplete === "function") {
+              (tx.oncomplete as () => void)();
+            }
+            completionScheduled = false;
+          });
+        };
+
+        return {
+          put(record: { id: string }) {
+            pendingOps += 1;
+            stats.putCalls[name] = (stats.putCalls[name] ?? 0) + 1;
+            const req: Record<string, unknown> = {};
+            const isSessionStore = name === SESSION_STORE_NAME;
+            const size = isSessionStore ? estimateSessionBytes(record as unknown as PersistedSession) : 0;
+            const overQuota =
+              isSessionStore &&
+              (options?.alwaysQuota ||
+                (typeof options?.maxSessionPutBytes === "number" && size > options.maxSessionPutBytes));
+
+            queueMicrotask(() => {
+              pendingOps -= 1;
+              if (aborted) return;
+              if (overQuota) {
+                aborted = true;
+                for (const [snapName, snap] of snapshots) {
+                  stores.set(snapName, new Map(snap));
+                }
+                const err = new Error("Quota exceeded");
+                err.name = "QuotaExceededError";
+                req.error = err;
+                tx.error = err;
+                if (typeof req.onerror === "function") (req.onerror as () => void)();
+                if (typeof tx.onerror === "function") (tx.onerror as () => void)();
+                return;
+              }
+              map.set(record.id, record);
+              if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+              scheduleCompleteIfDone();
+            });
+            return req;
+          },
+          get(key: string) {
+            pendingOps += 1;
+            stats.getCalls[name] = [...(stats.getCalls[name] ?? []), key];
+            const req: Record<string, unknown> = {};
+            queueMicrotask(() => {
+              pendingOps -= 1;
+              if (aborted) return;
+              const value = map.get(key);
+              if (name === SESSION_STORE_NAME && value) {
+                stats.fullBlobBytesRead += measureFullBlobBytes(value);
+              }
+              req.result = value;
+              if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+              scheduleCompleteIfDone();
+            });
+            return req;
+          },
+          getAll() {
+            pendingOps += 1;
+            stats.getAllCalls[name] = (stats.getAllCalls[name] ?? 0) + 1;
+            const req: Record<string, unknown> = {};
+            queueMicrotask(() => {
+              pendingOps -= 1;
+              if (aborted) return;
+              const values = Array.from(map.values());
+              if (name === SESSION_STORE_NAME) {
+                for (const v of values) {
+                  stats.fullBlobBytesRead += measureFullBlobBytes(v);
+                }
+              }
+              req.result = values;
+              if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+              scheduleCompleteIfDone();
+            });
+            return req;
+          },
+          count() {
+            pendingOps += 1;
+            stats.countCalls[name] = (stats.countCalls[name] ?? 0) + 1;
+            const req: Record<string, unknown> = {};
+            queueMicrotask(() => {
+              pendingOps -= 1;
+              if (aborted) return;
+              req.result = map.size;
+              if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+              scheduleCompleteIfDone();
+            });
+            return req;
+          },
+          getAllKeys() {
+            pendingOps += 1;
+            const req: Record<string, unknown> = {};
+            queueMicrotask(() => {
+              pendingOps -= 1;
+              if (aborted) return;
+              req.result = Array.from(map.keys());
+              if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+              scheduleCompleteIfDone();
+            });
+            return req;
+          },
+          delete(key: string) {
+            pendingOps += 1;
+            stats.deleteCalls[name] = (stats.deleteCalls[name] ?? 0) + 1;
+            const req: Record<string, unknown> = {};
+            queueMicrotask(() => {
+              pendingOps -= 1;
+              if (aborted) return;
+              map.delete(key);
+              if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+              scheduleCompleteIfDone();
+            });
+            return req;
+          },
+          clear() {
+            pendingOps += 1;
+            stats.clearCalls[name] = (stats.clearCalls[name] ?? 0) + 1;
+            const req: Record<string, unknown> = {};
+            queueMicrotask(() => {
+              pendingOps -= 1;
+              if (aborted) return;
+              map.clear();
+              if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+              scheduleCompleteIfDone();
+            });
+            return req;
+          }
+        };
+      }
+    };
+    return tx;
+  }
+
+  const factory = {
+    open(_name: string, requestedVersion = 1) {
+      stats.openCalls += 1;
+      const req: Record<string, unknown> = {};
+      queueMicrotask(() => {
+        const db = {
+          objectStoreNames: {
+            contains: (storeName: string) => stores.has(storeName)
+          },
+          createObjectStore(storeName: string) {
+            if (!stores.has(storeName)) {
+              stores.set(storeName, new Map());
+            }
+            return {};
+          },
+          close: () => {},
+          transaction(storeNames: string | string[], mode: string) {
+            return makeTransaction(storeNames, mode, true);
+          }
+        };
+        req.result = db;
+
+        if (requestedVersion > dbVersion) {
+          const upgradeTx = makeTransaction(
+            [SESSION_STORE_NAME, SESSION_SUMMARY_STORE_NAME],
+            "versionchange",
+            false
+          );
+          req.transaction = upgradeTx;
+          dbVersion = requestedVersion;
+          if (typeof req.onupgradeneeded === "function") {
+            (req.onupgradeneeded as () => void)();
+          }
+          // Wait for any async upgrade requests (like backfill getAll/put) to flush before onsuccess
+          setTimeout(() => {
+            req.transaction = null;
+            if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+          }, 0);
+        } else {
+          if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+        }
+      });
+      return req;
+    }
+  } as unknown as IDBFactory;
+
+  return {
+    factory,
+    stores,
+    stats,
+    resetStats,
+    getVersion: () => dbVersion
+  };
+}
+
+describe("sessionStorage dual-store summaries", () => {
+  it("upgrades an existing v1 database to v2 and backfills session_summaries without data loss", async () => {
+    const proj1: PersistedSession = {
+      ...makeSession([12_000, 14_000], 1),
+      id: "v1-proj-1",
+      savedAt: 1_700_000_100_000,
+      document: {
+        ...makeSession([12_000, 14_000], 1).document,
+        id: "v1-proj-1",
+        original: { fileName: "old-photo-1.png", width: 800, height: 600, format: "image/png" }
+      }
+    };
+    const proj2: PersistedSession = {
+      ...makeSession([20_000], 0),
+      id: "v1-proj-2",
+      savedAt: 1_700_000_200_000,
+      document: {
+        ...makeSession([20_000], 0).document,
+        id: "v1-proj-2",
+        original: { fileName: "old-photo-2.png", width: 800, height: 600, format: "image/png" }
+      }
+    };
+
+    const mock = createVersionedMultiStoreIndexedDB({
+      initialVersion: 1,
+      initialStores: {
+        [SESSION_STORE_NAME]: [
+          [proj1.id, proj1],
+          [proj2.id, proj2]
+        ]
+      }
+    });
+
+    const snapshot = await listSessionSummaries(mock.factory);
+    expect(mock.getVersion()).toBe(SESSION_DB_VERSION);
+    expect(mock.stores.has(SESSION_SUMMARY_STORE_NAME)).toBe(true);
+    expect(mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.size).toBe(2);
+    expect(snapshot.summaries.map(s => s.id)).toEqual(["v1-proj-2", "v1-proj-1"]);
+    expect(snapshot.totalBytes).toBe(estimateSessionBytes(proj1) + estimateSessionBytes(proj2));
+
+    // Subsequent reads use only session_summaries with 0 full-blob reads
+    mock.resetStats();
+    const secondSnapshot = await listSessionSummaries(mock.factory);
+    expect(secondSnapshot.summaries.map(s => s.id)).toEqual(["v1-proj-2", "v1-proj-1"]);
+    expect(mock.stats.getAllCalls[SESSION_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stats.fullBlobBytesRead).toBe(0);
+
+    // Full project data in sessions store is completely intact
+    const loaded1 = await loadSessionById("v1-proj-1", mock.factory);
+    expect(loaded1?.editStates.length).toBe(2);
+    expect(loaded1?.document.original.fileName).toBe("old-photo-1.png");
+  });
+
+  it("lazily backfills session_summaries on first read if v2 store is empty while sessions has records", async () => {
+    const proj: PersistedSession = {
+      ...makeSession([15_000, 15_000], 1),
+      id: "lazy-proj",
+      savedAt: 1_700_000_300_000,
+      document: { ...makeSession([15_000, 15_000], 1).document, id: "lazy-proj" }
+    };
+
+    const mock = createVersionedMultiStoreIndexedDB({
+      initialVersion: SESSION_DB_VERSION,
+      initialStores: {
+        [SESSION_STORE_NAME]: [[proj.id, proj]],
+        [SESSION_SUMMARY_STORE_NAME]: []
+      }
+    });
+
+    const first = await listSessionSummaries(mock.factory);
+    expect(first.summaries.map(s => s.id)).toEqual(["lazy-proj"]);
+    expect(mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.size).toBe(1);
+
+    mock.resetStats();
+    const second = await listSessionSummaries(mock.factory);
+    expect(second.summaries.map(s => s.id)).toEqual(["lazy-proj"]);
+    expect(mock.stats.getAllCalls[SESSION_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stats.fullBlobBytesRead).toBe(0);
+  });
+
+  it("updates sessions and session_summaries atomically on save, delete, migrate, and clearAll", async () => {
+    const mock = createVersionedMultiStoreIndexedDB();
+
+    const proj: PersistedSession = {
+      ...makeSession([8_000, 9_000], 1),
+      id: "atomic-proj",
+      savedAt: 1_700_000_100_000,
+      document: { ...makeSession([8_000, 9_000], 1).document, id: "atomic-proj" }
+    };
+
+    const saveRes = await saveSessionRecord(proj, { indexedDBFactory: mock.factory });
+    expect(saveRes.ok).toBe(true);
+    expect(mock.stores.get(SESSION_STORE_NAME)?.has("atomic-proj")).toBe(true);
+    expect(mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.has("atomic-proj")).toBe(true);
+    expect(
+      mock.stats.transactions.some(
+        t =>
+          t.mode === "readwrite" &&
+          t.stores.includes(SESSION_STORE_NAME) &&
+          t.stores.includes(SESSION_SUMMARY_STORE_NAME)
+      )
+    ).toBe(true);
+
+    // Delete removes from both stores atomically
+    mock.resetStats();
+    expect(await deleteSessionById("atomic-proj", mock.factory)).toBe(true);
+    expect(mock.stores.get(SESSION_STORE_NAME)?.size).toBe(0);
+    expect(mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.size).toBe(0);
+    expect(mock.stats.getAllCalls[SESSION_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stats.fullBlobBytesRead).toBe(0);
+
+    // Migrate legacy active-session updates both stores atomically
+    const legacy = makeSession([7_000], 0);
+    await saveSessionRecord(legacy, { indexedDBFactory: mock.factory });
+    expect(mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.has(ACTIVE_SESSION_KEY)).toBe(true);
+
+    const migratedId = await migrateLegacyActiveSession(mock.factory);
+    expect(migratedId).toBeTruthy();
+    expect(mock.stores.get(SESSION_STORE_NAME)?.has(ACTIVE_SESSION_KEY)).toBe(false);
+    expect(mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.has(ACTIVE_SESSION_KEY)).toBe(false);
+    expect(mock.stores.get(SESSION_STORE_NAME)?.has(migratedId!)).toBe(true);
+    expect(mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.has(migratedId!)).toBe(true);
+
+    // clearAllSessions empties both stores in one DB open with 0 reads and 0 getAll calls
+    mock.resetStats();
+    expect(await clearAllSessions(mock.factory)).toBe(true);
+    expect(mock.stores.get(SESSION_STORE_NAME)?.size).toBe(0);
+    expect(mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.size).toBe(0);
+    expect(mock.stats.openCalls).toBe(1);
+    expect(mock.stats.getAllCalls[SESSION_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stats.getAllCalls[SESSION_SUMMARY_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stats.fullBlobBytesRead).toBe(0);
+    expect(mock.stats.clearCalls[SESSION_STORE_NAME]).toBe(1);
+    expect(mock.stats.clearCalls[SESSION_SUMMARY_STORE_NAME]).toBe(1);
+  });
+
+  it("lazily loads only trimmable oldest inactive projects on budget overflow", async () => {
+    const mock = createVersionedMultiStoreIndexedDB();
+
+    // Oldest inactive has only 1 edit state (not trimmable -> should NOT be loaded via sessions.get)
+    const singleStateOldest: PersistedSession = {
+      ...makeSession([10_000], 0),
+      id: "inactive-single",
+      savedAt: 1_700_000_000_000,
+      document: { ...makeSession([10_000], 0).document, id: "inactive-single" }
+    };
+    // Second oldest has 3 edit states (trimmable -> SHOULD be loaded and trimmed)
+    const trimmableInactive: PersistedSession = {
+      ...makeSession([10_000, 10_000, 10_000], 2),
+      id: "inactive-trimmable",
+      savedAt: 1_700_000_100_000,
+      document: { ...makeSession([10_000, 10_000, 10_000], 2).document, id: "inactive-trimmable" }
+    };
+    // Newer inactive with 3 edit states (should NOT be loaded if trimming the older one suffices)
+    const newerInactive: PersistedSession = {
+      ...makeSession([10_000, 10_000, 10_000], 2),
+      id: "inactive-newer",
+      savedAt: 1_700_000_200_000,
+      document: { ...makeSession([10_000, 10_000, 10_000], 2).document, id: "inactive-newer" }
+    };
+
+    await saveSessionRecord(singleStateOldest, { indexedDBFactory: mock.factory, budgetBytes: 200_000 });
+    await saveSessionRecord(trimmableInactive, { indexedDBFactory: mock.factory, budgetBytes: 200_000 });
+    await saveSessionRecord(newerInactive, { indexedDBFactory: mock.factory, budgetBytes: 200_000 });
+
+    mock.resetStats();
+
+    const active: PersistedSession = {
+      ...makeSession([10_000, 10_000], 1),
+      id: "active-proj",
+      savedAt: 1_700_000_500_000,
+      document: { ...makeSession([10_000, 10_000], 1).document, id: "active-proj" }
+    };
+
+    // Total raw is ~96 KB. Budget 80 KB requires trimming ~16 KB -> 2 states (20 KB) from inactive-trimmable only.
+    const res = await saveSessionRecord(active, {
+      indexedDBFactory: mock.factory,
+      budgetBytes: 80_000
+    });
+
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.trimmedInactiveHistoryCount).toBe(2);
+      expect(res.trimmedHistoryCount).toBe(0);
+      expect(res.estimatedBytes).toBe(estimateSessionBytes(active));
+      const lib = await listSessionSummaries(mock.factory);
+      expect(res.totalBytes).toBe(lib.totalBytes);
+    }
+
+    // Never scanned sessions with getAll, and ONLY loaded inactive-trimmable via get()
+    expect(mock.stats.getAllCalls[SESSION_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stats.getCalls[SESSION_STORE_NAME]).toEqual(["inactive-trimmable"]);
+
+    // Verify summary for trimmed inactive project was updated atomically too
+    const trimmedSummary = mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.get("inactive-trimmable") as {
+      editStateCount: number;
+      estimatedBytes: number;
+    };
+    expect(trimmedSummary.editStateCount).toBe(1);
+  });
+
+  it("reads 0 B of full-resolution blobs across autosave, startup/drawer list, delete, and clear with 8 projects", async () => {
+    const mock = createVersionedMultiStoreIndexedDB();
+    const stateSize = 1_660_000; // ~4.75 MiB per 3-state project (~38 MiB across 8 projects)
+
+    const projects: PersistedSession[] = Array.from({ length: 8 }, (_, idx) => {
+      const base = makeSession([stateSize, stateSize, stateSize], 2);
+      return {
+        ...base,
+        id: `proj-${idx + 1}`,
+        savedAt: 1_700_000_000_000 + idx * 10_000,
+        thumbnailBlob: makeBlob(4_096, "image/jpeg"),
+        document: {
+          ...base.document,
+          id: `proj-${idx + 1}`,
+          original: { ...base.document.original, fileName: `project-${idx + 1}.png` }
+        }
+      };
+    });
+
+    for (const p of projects) {
+      const r = await saveSessionRecord(p, { indexedDBFactory: mock.factory });
+      expect(r.ok).toBe(true);
+    }
+
+    // 1. Autosave (saveSessionRecord + listSessionSummaries) within 50 MiB budget
+    mock.resetStats();
+    const updated = { ...projects[7], savedAt: 1_700_001_000_000 };
+    const autosaveRes = await saveSessionRecord(updated, { indexedDBFactory: mock.factory });
+    expect(autosaveRes.ok).toBe(true);
+    const afterSaveLib = await listSessionSummaries(mock.factory);
+    expect(afterSaveLib.summaries.length).toBe(8);
+    expect(mock.stats.getAllCalls[SESSION_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stats.getCalls[SESSION_STORE_NAME] ?? []).toEqual([]);
+    expect(mock.stats.fullBlobBytesRead).toBe(0);
+
+    // 2. Startup / ProjectsDrawer open (listSessionSummaries)
+    mock.resetStats();
+    const drawerLib = await listSessionSummaries(mock.factory);
+    expect(drawerLib.summaries.length).toBe(8);
+    expect(mock.stats.getAllCalls[SESSION_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stats.fullBlobBytesRead).toBe(0);
+
+    // 3. Delete one project + refresh library
+    mock.resetStats();
+    expect(await deleteSessionById("proj-1", mock.factory)).toBe(true);
+    const afterDeleteLib = await listSessionSummaries(mock.factory);
+    expect(afterDeleteLib.summaries.length).toBe(7);
+    expect(mock.stats.getAllCalls[SESSION_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stats.fullBlobBytesRead).toBe(0);
+
+    // 4. Clear all sessions
+    mock.resetStats();
+    expect(await clearAllSessions(mock.factory)).toBe(true);
+    expect(mock.stats.openCalls).toBe(1);
+    expect(mock.stats.getAllCalls[SESSION_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stats.getAllCalls[SESSION_SUMMARY_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stats.fullBlobBytesRead).toBe(0);
+  });
+
+  it("keeps both stores in sync when retrying after QuotaExceededError", async () => {
+    const mock = createVersionedMultiStoreIndexedDB({ maxSessionPutBytes: 16_000 });
+    const session: PersistedSession = {
+      ...makeSession([8_000, 8_000, 8_000], 2),
+      id: "quota-proj",
+      document: { ...makeSession([8_000, 8_000, 8_000], 2).document, id: "quota-proj" }
+    };
+
+    const res = await saveSessionRecord(session, {
+      indexedDBFactory: mock.factory,
+      budgetBytes: 100_000
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.trimmedHistoryCount).toBe(2);
+    }
+
+    const loaded = await loadSessionById("quota-proj", mock.factory);
+    const lib = await listSessionSummaries(mock.factory);
+    expect(loaded?.editStates.length).toBe(1);
+    expect(lib.summaries.length).toBe(1);
+    expect(lib.summaries[0].estimatedBytes).toBe(estimateSessionBytes(loaded!));
   });
 });
