@@ -5,8 +5,10 @@ import {
   blurRgba,
   boxBlurAlphaInto,
   compositeCutoutRgba,
+  compositeCutoutRgbaInto,
   createCutoutPreviewContext,
   createDropShadowAlpha,
+  createDropShadowAlphaInto,
   generateGradientBackdrop,
   hasTransparency,
   matteToMaskCanvasRgba,
@@ -27,6 +29,8 @@ interface MockCanvasMetrics {
   createImageDataCalls: number;
   putImageDataCalls: number;
   drawImageCalls: number;
+  createdCanvases?: HTMLCanvasElement[];
+  lastDrawImageArgs?: unknown[];
 }
 
 function createMockCanvasFactory(metrics: MockCanvasMetrics) {
@@ -42,8 +46,9 @@ function createMockCanvasFactory(metrics: MockCanvasMetrics) {
       clearRect() {
         pixels.fill(0);
       },
-      drawImage(src: { width: number; height: number; __pixels?: Uint8ClampedArray }) {
+      drawImage(src: { width: number; height: number; __pixels?: Uint8ClampedArray }, ...args: unknown[]) {
         metrics.drawImageCalls += 1;
+        metrics.lastDrawImageArgs = [src, ...args];
         const srcPixels = src.__pixels;
         if (!srcPixels || width === 0 || height === 0) return;
         for (let y = 0; y < height; y++) {
@@ -73,7 +78,7 @@ function createMockCanvasFactory(metrics: MockCanvasMetrics) {
       }
     };
 
-    return {
+    const canvas = {
       get width() {
         return width;
       },
@@ -93,6 +98,8 @@ function createMockCanvasFactory(metrics: MockCanvasMetrics) {
       },
       getContext: () => ctx
     } as unknown as HTMLCanvasElement;
+    metrics.createdCanvases?.push(canvas);
+    return canvas;
   };
 }
 
@@ -568,5 +575,296 @@ describe("createCutoutPreviewContext", () => {
     expect(Array.from(bgMask.slice(0, 4))).toEqual([255, 255, 255, 255]);
     expect(Array.from(bgMask.slice(4, 8))).toEqual([128, 128, 128, 255]);
     expect(Array.from(bgMask.slice(8, 12))).toEqual([0, 0, 0, 255]);
+  });
+
+  it("matches compositeCutoutRgba bit-for-bit in compositeCutoutRgbaInto while reusing scratch buffers", () => {
+    const w = 6;
+    const h = 5;
+    const total = w * h;
+    const src = new Uint8ClampedArray(total * 4);
+    const matte = new Uint8ClampedArray(total);
+    const bgRgba = new Uint8ClampedArray(total * 4);
+
+    for (let i = 0; i < total; i++) {
+      src[i * 4] = (i * 23) % 256;
+      src[i * 4 + 1] = (i * 41) % 256;
+      src[i * 4 + 2] = (i * 67) % 256;
+      src[i * 4 + 3] = i % 4 === 0 ? 190 : 255;
+      matte[i] = i >= 7 && i <= 16 ? 255 : i === 6 ? 128 : 0;
+      bgRgba[i * 4] = (i * 11) % 256;
+      bgRgba[i * 4 + 1] = (i * 29) % 256;
+      bgRgba[i * 4 + 2] = (i * 53) % 256;
+      bgRgba[i * 4 + 3] = 255;
+    }
+
+    const out = new Uint8ClampedArray(total * 4);
+    const scratch = {
+      shadowAlpha: new Uint8ClampedArray(total),
+      blurTmp: new Uint8ClampedArray(total),
+      blurDst: new Uint8ClampedArray(total)
+    };
+
+    const cases = [
+      {
+        label: "transparent no shadow",
+        options: { backdrop: { mode: "transparent" as const } }
+      },
+      {
+        label: "transparent zero-opacity shadow",
+        options: {
+          backdrop: { mode: "transparent" as const },
+          shadow: { enabled: true, opacity: 0, blur: 4, offsetX: 1, offsetY: 1, color: "#000000" }
+        }
+      },
+      {
+        label: "transparent active blurred shadow",
+        options: {
+          backdrop: { mode: "transparent" as const },
+          shadow: { enabled: true, opacity: 45, blur: 3, offsetX: 2, offsetY: 1, color: "#112233" }
+        }
+      },
+      {
+        label: "solid with shadow",
+        options: {
+          backdrop: { mode: "solid" as const, solidColor: "#f4e6d4" },
+          shadow: { enabled: true, opacity: 35, blur: 2, offsetX: -1, offsetY: 2, color: "#000000" }
+        }
+      },
+      {
+        label: "linear gradient with shadow",
+        options: {
+          backdrop: {
+            mode: "gradient" as const,
+            gradientType: "linear" as const,
+            gradientStart: "#f4e6d4",
+            gradientEnd: "#c86d51",
+            gradientAngle: 135
+          },
+          shadow: { enabled: true, opacity: 40, blur: 2, offsetX: 0, offsetY: 2, color: "#000000" }
+        }
+      },
+      {
+        label: "radial gradient without shadow",
+        options: {
+          backdrop: {
+            mode: "gradient" as const,
+            gradientType: "radial" as const,
+            gradientStart: "#ffffff",
+            gradientEnd: "#1e293b",
+            gradientAngle: 0
+          },
+          shadow: { enabled: false, opacity: 50, blur: 4, offsetX: 2, offsetY: 2 }
+        }
+      },
+      {
+        label: "blur backdrop with shadow",
+        options: {
+          backdrop: { mode: "blur" as const, blurRadius: 3 },
+          shadow: { enabled: true, opacity: 30, blur: 1, offsetX: 1, offsetY: 1 }
+        }
+      },
+      {
+        label: "image backdrop with shadow",
+        options: {
+          backdrop: { mode: "image" as const, backgroundRgba: bgRgba },
+          shadow: { enabled: true, opacity: 55, blur: 0, offsetX: 1, offsetY: 2 }
+        }
+      }
+    ];
+
+    for (const c of cases) {
+      const expected = compositeCutoutRgba(src, matte, w, h, c.options);
+      const actual = compositeCutoutRgbaInto(src, matte, out, w, h, c.options, scratch);
+      expect(actual, c.label).toBe(out);
+      expect(Array.from(actual), c.label).toEqual(Array.from(expected));
+    }
+
+    // createDropShadowAlphaInto clears stale shadow pixels when reused
+    const shadow = { enabled: true, opacity: 60, blur: 2, offsetX: 1, offsetY: 1 };
+    const expectedShadow = createDropShadowAlpha(matte, w, h, shadow);
+    scratch.shadowAlpha.fill(255);
+    const actualShadow = createDropShadowAlphaInto(matte, scratch.shadowAlpha, w, h, shadow, scratch);
+    expect(actualShadow).toBe(scratch.shadowAlpha);
+    expect(Array.from(actualShadow)).toEqual(Array.from(expectedShadow));
+  });
+
+  it("composites all five backdrop modes, scales blur & shadow by proxy scale, caches buffers, and cleans up on dispose", () => {
+    const createdCanvases: HTMLCanvasElement[] = [];
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0,
+      createdCanvases
+    };
+    const ctx = createCutoutPreviewContext({ createCanvas: createMockCanvasFactory(metrics) });
+
+    // 10x10 full-res source synced to 5x5 proxy (scale = 0.5)
+    const srcW = 10;
+    const srcH = 10;
+    const srcPixels = new Uint8ClampedArray(srcW * srcH * 4);
+    const rawAlpha = new Uint8ClampedArray(srcW * srcH);
+    for (let y = 0; y < srcH; y++) {
+      for (let x = 0; x < srcW; x++) {
+        const p = y * srcW + x;
+        const isSubject = x >= 2 && x <= 3 && y >= 2 && y <= 3;
+        srcPixels[p * 4] = isSubject ? 240 : 20;
+        srcPixels[p * 4 + 1] = isSubject ? 40 : 180;
+        srcPixels[p * 4 + 2] = isSubject ? 30 : 220;
+        srcPixels[p * 4 + 3] = 255;
+        rawAlpha[p] = isSubject ? 255 : 0;
+      }
+    }
+    const srcCanvas = createPixelCanvas(srcW, srcH, srcPixels);
+    ctx.syncSource(srcCanvas, rawAlpha, 5, 5);
+    expect(ctx.scale).toBeCloseTo(0.5, 6);
+
+    // 1. Transparent with disabled shadow preserves transparency (checkerboard)
+    const out1 = ctx.render(0, 50, null, {
+      backdrop: { mode: "transparent" },
+      shadow: { enabled: false, opacity: 40, blur: 8, offsetX: 4, offsetY: 4 }
+    });
+    const outBuffer = ctx.outputBuffer!;
+    expect(out1).not.toBeNull();
+    // Background pixel (0,0) is transparent; subject pixel (1,1) is opaque
+    expect(outBuffer[3]).toBe(0);
+    expect(outBuffer[(1 * 5 + 1) * 4 + 3]).toBe(255);
+
+    // Transparent with zero-opacity enabled shadow also preserves transparency
+    ctx.render(0, 50, null, {
+      backdrop: { mode: "transparent" },
+      shadow: { enabled: true, opacity: 0, blur: 8, offsetX: 4, offsetY: 4 }
+    });
+    expect(outBuffer[3]).toBe(0);
+
+    const canvasesBeforeBackdrops = metrics.canvasesCreated;
+    const createImageDataBefore = metrics.createImageDataCalls;
+    const getImageDataBefore = metrics.getImageDataCalls;
+
+    // 2. Solid backdrop updates live with zero allocations
+    ctx.render(0, 50, null, {
+      backdrop: { mode: "solid", solidColor: "#102030" },
+      shadow: { enabled: false, opacity: 35, blur: 16, offsetX: 0, offsetY: 12 }
+    });
+    expect(Array.from(outBuffer.slice(0, 4))).toEqual([16, 32, 48, 255]);
+    expect(ctx.outputBuffer).toBe(outBuffer);
+    expect(metrics.canvasesCreated).toBe(canvasesBeforeBackdrops);
+    expect(metrics.createImageDataCalls).toBe(createImageDataBefore);
+    expect(metrics.getImageDataCalls).toBe(getImageDataBefore);
+
+    // 3. Gradient backdrop (linear & radial) updates live with zero allocations
+    ctx.render(0, 50, null, {
+      backdrop: {
+        mode: "gradient",
+        gradientType: "linear",
+        gradientStart: "#000000",
+        gradientEnd: "#ffffff",
+        gradientAngle: 90
+      }
+    });
+    expect(Array.from(outBuffer.slice(0, 4))).toEqual([0, 0, 0, 255]);
+    expect(Array.from(outBuffer.slice(4 * 4, 4 * 4 + 4))).toEqual([255, 255, 255, 255]);
+    expect(metrics.canvasesCreated).toBe(canvasesBeforeBackdrops);
+
+    // 4. Blur backdrop scales blurRadius by proxy scale (0.5)
+    ctx.render(0, 50, null, {
+      backdrop: { mode: "blur", blurRadius: 4 }
+    });
+    // Subject at (1,1) stays crisp red; neighbor (0,1) receives blurred red bleed
+    expect(outBuffer[(1 * 5 + 1) * 4]).toBe(240);
+    expect(outBuffer[(1 * 5 + 0) * 4]).toBeGreaterThan(20);
+    expect(outBuffer[(1 * 5 + 0) * 4 + 3]).toBe(255);
+
+    // 5. Drop shadow scales offsetX/offsetY and blur by proxy scale (0.5)
+    // Full-res offset (+4, +2) -> proxy offset (+2, +1), moving subject at (1,1) to shadow at (3,2)
+    ctx.render(0, 50, null, {
+      backdrop: { mode: "transparent" },
+      shadow: { enabled: true, opacity: 50, blur: 0, offsetX: 4, offsetY: 2, color: "#000000" }
+    });
+    expect(Array.from(outBuffer.slice((2 * 5 + 3) * 4, (2 * 5 + 3) * 4 + 4))).toEqual([0, 0, 0, 128]);
+    // Full-res position (5,3) isn't even inside 5x5, and (2,1) has no shadow
+    expect(outBuffer[(1 * 5 + 2) * 4 + 3]).toBe(0);
+    expect(metrics.canvasesCreated).toBe(canvasesBeforeBackdrops);
+    expect(metrics.createImageDataCalls).toBe(createImageDataBefore);
+    expect(metrics.getImageDataCalls).toBe(getImageDataBefore);
+
+    // 6. Image backdrop cover-fits uploaded background canvas and caches it
+    const bgPixels = new Uint8ClampedArray(20 * 10 * 4);
+    for (let i = 0; i < 20 * 10; i++) {
+      bgPixels[i * 4] = 80;
+      bgPixels[i * 4 + 1] = 120;
+      bgPixels[i * 4 + 2] = 160;
+      bgPixels[i * 4 + 3] = 255;
+    }
+    const bgCanvas = createPixelCanvas(20, 10, bgPixels);
+    const readsBeforeBg = metrics.getImageDataCalls;
+    ctx.render(0, 50, null, { backdrop: { mode: "image" } }, bgCanvas);
+    expect(metrics.getImageDataCalls).toBe(readsBeforeBg + 1);
+    expect(Array.from(outBuffer.slice(0, 4))).toEqual([80, 120, 160, 255]);
+    // Verify cover-fit drawImage arguments for 20x10 bg into 5x5 proxy: scale=0.5, drawW=10, drawH=5, dx=-2.5, dy=0
+    expect(metrics.lastDrawImageArgs).toEqual([bgCanvas, -2.5, 0, 10, 5]);
+
+    // Second render with same bgCanvas reuses cached buffer (no extra getImageData)
+    ctx.render(
+      0,
+      50,
+      null,
+      {
+        backdrop: { mode: "image" },
+        shadow: { enabled: true, opacity: 30, blur: 4, offsetX: 2, offsetY: 2 }
+      },
+      bgCanvas
+    );
+    expect(metrics.getImageDataCalls).toBe(readsBeforeBg + 1);
+
+    // Clearing bgCanvas falls back to transparent
+    ctx.render(0, 50, null, { backdrop: { mode: "image" } }, null);
+    expect(outBuffer[3]).toBe(0);
+
+    // 7. Dispose releases all proxy canvases including bgProxyCanvas
+    ctx.dispose();
+    expect(ctx.width).toBe(0);
+    expect(ctx.height).toBe(0);
+    expect(ctx.outputCanvas).toBeNull();
+    expect(ctx.outputBuffer).toBeNull();
+    expect(ctx.proxyRawAlpha).toBeNull();
+    for (const c of createdCanvases) {
+      expect(c.width).toBe(0);
+      expect(c.height).toBe(0);
+    }
+  });
+
+  it("caches refined proxy matte across backdrop and shadow drags and invalidates on edge or touch-up changes", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0
+    };
+    const ctx = createCutoutPreviewContext({ createCanvas: createMockCanvasFactory(metrics) });
+
+    const srcPixels = new Uint8ClampedArray([
+      255, 0, 0, 255,
+      0, 255, 0, 255
+    ]);
+    const rawAlpha = new Uint8ClampedArray([255, 0]);
+    const srcCanvas = createPixelCanvas(2, 1, srcPixels);
+
+    // At scale=1, proxyRawAlpha aliases rawAlpha directly
+    ctx.syncSource(srcCanvas, rawAlpha, 2, 1);
+    ctx.render(0, 50, null, { backdrop: { mode: "solid", solidColor: "#ffffff" } });
+    expect(Array.from(ctx.outputBuffer!.slice(4, 8))).toEqual([255, 255, 255, 255]);
+
+    // Mutate rawAlpha in-place: because feather/threshold/touchup are unchanged, cached matte is reused
+    rawAlpha[1] = 255;
+    ctx.render(0, 50, null, { backdrop: { mode: "solid", solidColor: "#112233" } });
+    // Pixel 1 still uses cached matte (0), showing the new solid backdrop color
+    expect(Array.from(ctx.outputBuffer!.slice(4, 8))).toEqual([17, 34, 51, 255]);
+
+    // Changing threshold invalidates cached matte and picks up updated alpha
+    ctx.render(0, 51, null, { backdrop: { mode: "solid", solidColor: "#112233" } });
+    expect(Array.from(ctx.outputBuffer!.slice(4, 8))).toEqual([0, 255, 0, 255]);
   });
 });
