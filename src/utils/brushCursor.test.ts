@@ -100,4 +100,31 @@ describe("shouldShowBrushCursor", () => {
     expect(shouldShowBrushCursor({ ...baseState, isPanning: true })).toBe(false);
     expect(shouldShowBrushCursor({ ...baseState, pointerType: "touch" })).toBe(false);
   });
+
+  it("returns true in Cutout workspace when cutoutActive is true regardless of Restore tool", () => {
+    const cutoutState: BrushCursorVisibilityInput = {
+      ...baseState,
+      workspace: "cutout",
+      tool: "wand",
+      cutoutActive: true
+    };
+    expect(shouldShowBrushCursor(cutoutState)).toBe(true);
+    expect(shouldShowBrushCursor({ ...cutoutState, pointerType: "pen" })).toBe(true);
+    expect(shouldShowBrushCursor({ ...cutoutState, pointerType: undefined })).toBe(true);
+    expect(shouldShowBrushCursor({ ...cutoutState, cutoutActive: false })).toBe(false);
+  });
+
+  it("returns false in active Cutout workspace when no image, busy, showing result, panning, or using touch", () => {
+    const cutoutState: BrushCursorVisibilityInput = {
+      ...baseState,
+      workspace: "cutout",
+      cutoutActive: true
+    };
+    expect(shouldShowBrushCursor({ ...cutoutState, hasImage: false })).toBe(false);
+    expect(shouldShowBrushCursor({ ...cutoutState, busy: true })).toBe(false);
+    expect(shouldShowBrushCursor({ ...cutoutState, showResult: true })).toBe(false);
+    expect(shouldShowBrushCursor({ ...cutoutState, spaceDown: true })).toBe(false);
+    expect(shouldShowBrushCursor({ ...cutoutState, isPanning: true })).toBe(false);
+    expect(shouldShowBrushCursor({ ...cutoutState, pointerType: "touch" })).toBe(false);
+  });
 });

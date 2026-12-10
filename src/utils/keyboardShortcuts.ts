@@ -12,6 +12,7 @@ export interface KeyEventLike {
 
 export const BRUSH_MIN_SIZE = 4;
 export const BRUSH_MAX_SIZE = 160;
+export const CUTOUT_BRUSH_MAX_SIZE = 128;
 export const BRUSH_SIZE_STEP = 4;
 
 export const TOOL_SHORTCUT_KEYS: Record<EditorTool, string> = {
@@ -48,7 +49,14 @@ export const INTERACTIVE_SPACE_SELECTOR = [
 ].join(", ");
 
 export type UndoRedoDirection = "undo" | "redo";
-export type UndoRedoAction = "undo-mask" | "redo-mask" | "undo-edit" | "redo-edit" | "none";
+export type UndoRedoAction =
+  | "undo-mask"
+  | "redo-mask"
+  | "undo-cutout-touchup"
+  | "redo-cutout-touchup"
+  | "undo-edit"
+  | "redo-edit"
+  | "none";
 
 export interface UndoRedoRoutingContext {
   workspace: WorkspaceTab;
@@ -59,6 +67,9 @@ export interface UndoRedoRoutingContext {
   commandCount: number;
   docStateIdx: number;
   docStateCount: number;
+  cutoutActive?: boolean;
+  cutoutStrokeIdx?: number;
+  cutoutStrokeCount?: number;
 }
 
 export function isEditableTarget(el: Element | null | undefined): boolean {
@@ -92,9 +103,11 @@ export function resolveBrushShortcut(e: KeyEventLike): -1 | 1 | null {
 export function adjustBrushSize(
   currentSize: number,
   direction: -1 | 1,
-  step: number = BRUSH_SIZE_STEP
+  step: number = BRUSH_SIZE_STEP,
+  min: number = BRUSH_MIN_SIZE,
+  max: number = BRUSH_MAX_SIZE
 ): number {
-  return Math.min(BRUSH_MAX_SIZE, Math.max(BRUSH_MIN_SIZE, currentSize + direction * step));
+  return Math.min(max, Math.max(min, currentSize + direction * step));
 }
 
 export function resolveZoomShortcut(e: KeyEventLike): ZoomShortcutAction | null {
@@ -112,6 +125,14 @@ export function resolveUndoRedoAction(
 ): UndoRedoAction {
   if (ctx.workspace === "batch" || ctx.busy || ctx.showExport || ctx.showResult) {
     return "none";
+  }
+  if (ctx.workspace === "cutout" && ctx.cutoutActive) {
+    const strokeIdx = ctx.cutoutStrokeIdx ?? 0;
+    const strokeCount = ctx.cutoutStrokeCount ?? 0;
+    if (direction === "undo") {
+      return strokeIdx > 0 ? "undo-cutout-touchup" : "none";
+    }
+    return strokeIdx < strokeCount ? "redo-cutout-touchup" : "none";
   }
   if (direction === "undo") {
     if (ctx.workspace === "restore" && ctx.commandIdx > 0) {
