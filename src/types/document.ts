@@ -27,6 +27,7 @@ export type EditOperation =
 export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout" | "batch";
 
 export const SESSION_SCHEMA_VERSION = 1;
+export const MAX_SOURCE_PIXELS = 64_000_000;
 
 export interface ImageDocument {
   id: string;
@@ -95,6 +96,7 @@ export interface PersistedSession {
 }
 
 export interface SessionSummary {
+  id: string;
   fileName: string;
   width: number;
   height: number;
@@ -102,6 +104,7 @@ export interface SessionSummary {
   editCount: number;
   savedAt: number;
   workspace: WorkspaceTab;
+  estimatedBytes: number;
   thumbnailBlob?: Blob;
 }
 

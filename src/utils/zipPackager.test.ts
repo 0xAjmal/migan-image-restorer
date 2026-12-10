@@ -5,7 +5,8 @@ import {
   crc32Finalize,
   crc32Update,
   createZipBlob,
-  deduplicateFilenames
+  deduplicateFilenames,
+  readZipBlob
 } from "./zipPackager";
 
 async function parseZipArchive(zipBlob: Blob) {
@@ -246,5 +247,48 @@ describe("zipPackager", () => {
     }
 
     expect(maxGapMs).toBeLessThan(50);
+  });
+
+  it("reads STORE ZIP archives via readZipBlob and preserves UTF-8 entry names and payloads", async () => {
+    const manifest = new TextEncoder().encode(JSON.stringify({ ok: true }));
+    const payload = new Uint8Array([0, 1, 2, 3, 255, 128, 42]);
+    const zipBlob = await createZipBlob([
+      { name: "manifest.json", blob: new Blob([manifest], { type: "application/json" }) },
+      { name: "states/café-0.png", blob: new Blob([payload], { type: "image/png" }) }
+    ]);
+
+    const entries = await readZipBlob(zipBlob);
+    expect(entries.size).toBe(2);
+    expect(new TextDecoder().decode(entries.get("manifest.json"))).toBe('{"ok":true}');
+    expect(Array.from(entries.get("states/café-0.png") ?? [])).toEqual(Array.from(payload));
+  });
+
+  it("rejects corrupted ZIP archives with CRC-32 mismatch or invalid signatures", async () => {
+    const payload = new TextEncoder().encode("hello-world-kroma");
+    const zipBlob = await createZipBlob([
+      { name: "data.txt", blob: new Blob([payload]) }
+    ]);
+    const tampered = new Uint8Array(await zipBlob.arrayBuffer());
+    // Flip a byte inside the local file payload (local header is 30 + 8 = 38 bytes)
+    tampered[38] ^= 0xff;
+    await expect(readZipBlob(new Blob([tampered]))).rejects.toThrow(/CRC-32/i);
+
+    await expect(readZipBlob(new Blob([new Uint8Array([1, 2, 3, 4])]))).rejects.toThrow(
+      /too small/i
+    );
+  });
+
+  it("rejects non-STORE compression methods in readZipBlob", async () => {
+    const zipBlob = await createZipBlob([
+      { name: "a.txt", blob: new Blob([new TextEncoder().encode("abc")]) }
+    ]);
+    const mutated = new Uint8Array(await zipBlob.arrayBuffer());
+    const view = new DataView(mutated.buffer);
+    // Find EOCD and set central directory compression method to 8 (DEFLATE)
+    const eocdOffset = mutated.byteLength - 22;
+    const cdOffset = view.getUint32(eocdOffset + 16, true);
+    view.setUint16(cdOffset + 10, 8, true);
+
+    await expect(readZipBlob(new Blob([mutated]))).rejects.toThrow(/compression method/i);
   });
 });

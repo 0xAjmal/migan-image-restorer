@@ -328,7 +328,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   .modal-foot .row-inputs button { width: 100%; }
 }
 
-.studio-body { display: grid; grid-template-columns: 1fr 300px; gap: 0; border-bottom: 1px solid var(--border-decorative-subtle); }
+.studio-body { position: relative; display: grid; grid-template-columns: 1fr 300px; gap: 0; border-bottom: 1px solid var(--border-decorative-subtle); }
 .studio-body.studio-body--empty { grid-template-columns: 1fr; }
 .studio-main { min-width: 0; padding: 14px; }
 .studio-main .canvas-frame { margin: 0; }
@@ -404,6 +404,342 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .recovery-details{font:11px 'DM Mono';color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .recovery-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
 @media(max-width:760px){.recovery-details{white-space:normal}}
+/* Multi-Project Library: Toolbar Toggle, Recent Projects Drawer & Empty-Canvas Strip */
+.projects-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--surface-subtle);
+  color: var(--text-control);
+  border: 1px solid var(--border-control);
+  padding: 9px 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.projects-toggle-btn:hover:not(:disabled) {
+  background: var(--surface-subtle-hover);
+  color: var(--text-primary);
+}
+.projects-toggle-btn.active {
+  background: var(--surface-stage);
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.55);
+}
+
+.projects-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(360px, 100%);
+  background: var(--surface-panel);
+  border-left: 1px solid var(--border-decorative);
+  box-shadow: -16px 0 44px rgba(0, 0, 0, 0.72);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: 25;
+}
+.projects-drawer-head {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border-decorative);
+  background: var(--surface-card);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.projects-drawer-head h2 {
+  margin: 0;
+  font: 700 14px Manrope;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+.projects-drawer-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.projects-import-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  background: var(--surface-canvas);
+  border: 1px solid var(--border-control);
+  color: var(--text-control);
+  font-size: 11px;
+  font-weight: 600;
+}
+.projects-import-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--accent-primary);
+}
+.projects-close-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  background: var(--surface-canvas);
+  border: 1px solid var(--border-control);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  line-height: 1;
+}
+.projects-close-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--accent-primary);
+}
+
+.projects-storage-bar {
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--border-decorative-subtle);
+  background: var(--surface-subbar);
+}
+.projects-storage-label {
+  font: 11px 'DM Mono', monospace;
+  color: var(--text-secondary);
+  margin-bottom: 7px;
+}
+.projects-storage-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--surface-canvas);
+  border: 1px solid var(--border-decorative);
+  overflow: hidden;
+}
+.projects-storage-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent-primary);
+  transition: width 0.2s ease;
+}
+.projects-storage-fill.warning {
+  background: #f5a65b;
+}
+
+.projects-drawer-list {
+  flex: 1;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  overflow-y: auto;
+}
+.projects-empty {
+  padding: 28px 16px;
+  border: 1px dashed var(--border-decorative);
+  border-radius: 11px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.projects-empty strong {
+  display: block;
+  color: var(--text-bright);
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+.projects-empty p {
+  margin: 0;
+}
+.projects-empty code {
+  font-family: 'DM Mono', monospace;
+  color: var(--accent-primary);
+}
+
+.project-card {
+  padding: 12px;
+  border-radius: 11px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-decorative);
+  transition: border-color 0.15s ease;
+}
+.project-card:hover {
+  border-color: var(--border-upload);
+}
+.project-card.active {
+  border-color: rgba(112, 223, 185, 0.45);
+}
+.project-card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+.project-card-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid var(--border-decorative);
+  background: var(--surface-canvas);
+  flex-shrink: 0;
+}
+.project-thumb-fallback {
+  display: grid;
+  place-items: center;
+  color: var(--accent-primary);
+  font-size: 16px;
+}
+.project-card-meta {
+  flex: 1;
+  min-width: 0;
+}
+.project-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.project-card-name {
+  margin: 0;
+  font: 700 12px 'DM Sans', sans-serif;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-active-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 99px;
+  font: 9px 'DM Mono', monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  background: var(--accent-primary-soft);
+  color: var(--accent-primary);
+  border: 1px solid rgba(112, 223, 185, 0.35);
+}
+.project-card-details {
+  margin: 4px 0 0;
+  font: 11px 'DM Mono', monospace;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+.project-card-actions {
+  margin-top: 11px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.project-open-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.project-export-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  background: var(--surface-canvas);
+  border: 1px solid var(--border-control);
+  color: var(--text-control);
+  font-size: 11px;
+  font-weight: 600;
+}
+.project-export-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--accent-primary);
+}
+.project-delete-btn {
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  background: var(--surface-canvas);
+  border: 1px solid var(--border-control);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.project-delete-btn:hover:not(:disabled) {
+  color: var(--status-error-text);
+  border-color: var(--status-error-border);
+}
+
+.recent-strip {
+  margin: 12px 14px 0;
+  padding: 10px 14px;
+  border: 1px solid rgba(112, 223, 185, 0.28);
+  border-radius: 11px;
+  background: var(--surface-card);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.recent-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.recent-strip-label {
+  font: 700 12px Manrope;
+  color: var(--text-heading);
+}
+.recent-strip-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.recent-strip-items {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+.recent-strip-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface-panel);
+  border: 1px solid var(--border-decorative);
+  color: var(--text-primary);
+  text-align: left;
+  min-width: 0;
+}
+.recent-strip-card:hover:not(:disabled) {
+  border-color: var(--accent-primary);
+  background: var(--surface-tool);
+}
+.recent-strip-thumb {
+  width: 36px;
+  height: 36px;
+  border-radius: 7px;
+  object-fit: cover;
+  border: 1px solid var(--border-decorative);
+  background: var(--surface-canvas);
+  flex-shrink: 0;
+}
+.recent-strip-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.recent-strip-meta strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.recent-strip-meta span {
+  font: 10px 'DM Mono', monospace;
+  color: var(--text-secondary);
+}
 
 /* Batch Workspace */
 .batch-body{grid-template-columns:1fr 330px}

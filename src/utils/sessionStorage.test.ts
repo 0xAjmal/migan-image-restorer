@@ -3,10 +3,14 @@ import { SESSION_SCHEMA_VERSION, type PersistedSession } from "../types/document
 import {
   ACTIVE_SESSION_KEY,
   clearSessionRecord,
+  deleteSessionById,
   estimateSessionBytes,
   extractSessionSummary,
   formatRelativeTime,
+  listSessionSummaries,
+  loadSessionById,
   loadSessionRecord,
+  migrateLegacyActiveSession,
   saveSessionRecord,
   trimSessionToBudget
 } from "./sessionStorage";
@@ -119,6 +123,14 @@ function createMockIndexedDB(options?: { maxPutBytes?: number; alwaysQuota?: boo
                       if (typeof getReq.onsuccess === "function") (getReq.onsuccess as () => void)();
                     });
                     return getReq;
+                  },
+                  getAll() {
+                    const getAllReq: Record<string, unknown> = {};
+                    queueMicrotask(() => {
+                      getAllReq.result = Array.from(storeData.values());
+                      if (typeof getAllReq.onsuccess === "function") (getAllReq.onsuccess as () => void)();
+                    });
+                    return getAllReq;
                   },
                   delete(key: string) {
                     const delReq: Record<string, unknown> = {};
@@ -337,5 +349,100 @@ describe("sessionStorage", () => {
 
     // 1_000 (state) + 512 (thumbnail) + 1024 (mask floor) = 2536
     expect(estimateSessionBytes(session)).toBe(2_536);
+  });
+
+  it("stores, lists sorted by savedAt, loads, and deletes multiple projects independently", async () => {
+    const { factory } = createMockIndexedDB();
+
+    const projA: PersistedSession = {
+      ...makeSession([4_000], 0),
+      id: "proj-a",
+      savedAt: 1_700_000_100_000,
+      document: {
+        ...makeSession([4_000], 0).document,
+        id: "proj-a",
+        original: { fileName: "portrait.png", width: 800, height: 600, format: "image/png" }
+      }
+    };
+    const projB: PersistedSession = {
+      ...makeSession([6_000], 0),
+      id: "proj-b",
+      savedAt: 1_700_000_200_000,
+      document: {
+        ...makeSession([6_000], 0).document,
+        id: "proj-b",
+        original: { fileName: "landscape.jpg", width: 1200, height: 900, format: "image/jpeg" }
+      }
+    };
+
+    await saveSessionRecord(projA, { indexedDBFactory: factory });
+    await saveSessionRecord(projB, { indexedDBFactory: factory });
+
+    const lib = await listSessionSummaries(factory);
+    expect(lib.summaries.map(s => s.id)).toEqual(["proj-b", "proj-a"]);
+    expect(lib.totalBytes).toBeGreaterThan(10_000);
+
+    const loadedA = await loadSessionById("proj-a", factory);
+    expect(loadedA?.document.original.fileName).toBe("portrait.png");
+
+    await deleteSessionById("proj-b", factory);
+    const afterDelete = await listSessionSummaries(factory);
+    expect(afterDelete.summaries.map(s => s.id)).toEqual(["proj-a"]);
+    expect(afterDelete.totalBytes).toBeLessThan(lib.totalBytes);
+  });
+
+  it("migrates legacy active-session record into a unique project ID on startup", async () => {
+    const { factory, storeData } = createMockIndexedDB();
+    const legacy = makeSession([5_000], 0);
+    storeData.set(ACTIVE_SESSION_KEY, legacy);
+
+    const migratedId = await migrateLegacyActiveSession(factory);
+    expect(migratedId).toBeTruthy();
+    expect(migratedId).not.toBe(ACTIVE_SESSION_KEY);
+    expect(storeData.has(ACTIVE_SESSION_KEY)).toBe(false);
+
+    const migrated = await loadSessionById(migratedId!, factory);
+    expect(migrated?.id).toBe(migratedId);
+    expect(migrated?.document.id).toBe(migratedId);
+    expect(migrated?.document.original.fileName).toBe("vintage-portrait.png");
+
+    // Subsequent startup calls are a no-op
+    expect(await migrateLegacyActiveSession(factory)).toBeNull();
+  });
+
+  it("enforces combined storage budget by trimming oldest inactive project history snapshots first", async () => {
+    const { factory } = createMockIndexedDB();
+
+    const oldInactive: PersistedSession = {
+      ...makeSession([10_000, 10_000, 10_000], 2),
+      id: "old-inactive",
+      savedAt: 1_700_000_000_000,
+      document: { ...makeSession([10_000, 10_000, 10_000], 2).document, id: "old-inactive" }
+    };
+    await saveSessionRecord(oldInactive, { indexedDBFactory: factory, budgetBytes: 100_000 });
+
+    const newActive: PersistedSession = {
+      ...makeSession([10_000, 10_000], 1),
+      id: "new-active",
+      savedAt: 1_700_000_500_000,
+      document: { ...makeSession([10_000, 10_000], 1).document, id: "new-active" }
+    };
+
+    // Combined raw size is ~54 KB; with 40 KB budget, oldInactive should lose its older undo states first
+    const saveRes = await saveSessionRecord(newActive, {
+      indexedDBFactory: factory,
+      budgetBytes: 40_000
+    });
+    expect(saveRes.ok).toBe(true);
+    if (saveRes.ok) {
+      expect(saveRes.trimmedInactiveHistoryCount).toBeGreaterThan(0);
+      expect(saveRes.trimmedHistoryCount).toBe(0);
+    }
+
+    const reloadedOld = await loadSessionById("old-inactive", factory);
+    const reloadedNew = await loadSessionById("new-active", factory);
+    expect(reloadedOld?.editStates.length).toBe(1);
+    expect(reloadedOld?.editStates[0].op?.label).toBe("Edit 2");
+    expect(reloadedNew?.editStates.length).toBe(2);
   });
 });

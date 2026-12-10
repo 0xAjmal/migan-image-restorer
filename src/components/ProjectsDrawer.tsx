@@ -1,0 +1,327 @@
+import { useEffect, useState } from "react";
+import type { SessionSummary } from "../types/document";
+import { formatRelativeTime } from "../utils/sessionStorage";
+
+function formatStorageMb(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 10) return `${mb.toFixed(1)} MB`;
+  if (mb >= 0.1) return `${mb.toFixed(1)} MB`;
+  if (bytes === 0) return "0 MB";
+  return `${Math.max(0.1, mb).toFixed(1)} MB`;
+}
+
+function ProjectThumbnail({
+  blob,
+  fileName,
+  size = "drawer"
+}: {
+  blob?: Blob;
+  fileName: string;
+  size?: "drawer" | "strip";
+}) {
+  const [url, setUrl] = useState("");
+
+  useEffect(() => {
+    if (!blob) {
+      setUrl("");
+      return;
+    }
+    const nextUrl = URL.createObjectURL(blob);
+    setUrl(nextUrl);
+    return () => URL.revokeObjectURL(nextUrl);
+  }, [blob]);
+
+  const cls = size === "strip" ? "recent-strip-thumb" : "project-card-thumb";
+
+  if (url) {
+    return <img src={url} alt={`Thumbnail for ${fileName}`} className={cls} />;
+  }
+  return (
+    <div className={`${cls} project-thumb-fallback`} aria-hidden="true">
+      ✦
+    </div>
+  );
+}
+
+interface ProjectsDrawerProps {
+  open: boolean;
+  projects: SessionSummary[];
+  activeProjectId: string | null;
+  totalBytes: number;
+  budgetBytes: number;
+  busyProjectId: string | null;
+  importing: boolean;
+  disabled: boolean;
+  onClose: () => void;
+  onOpenProject: (id: string) => void;
+  onExportProject: (id: string) => void;
+  onDeleteProject: (id: string) => void;
+  onImportClick: () => void;
+}
+
+export function ProjectsDrawer({
+  open,
+  projects,
+  activeProjectId,
+  totalBytes,
+  budgetBytes,
+  busyProjectId,
+  importing,
+  disabled,
+  onClose,
+  onOpenProject,
+  onExportProject,
+  onDeleteProject,
+  onImportClick
+}: ProjectsDrawerProps) {
+  const [now, setNow] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!open) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const safeBudget = Math.max(1, budgetBytes);
+  const usedPct = Math.min(100, (totalBytes / safeBudget) * 100);
+  const nearLimit = usedPct >= 85;
+  const budgetMb = Math.round(safeBudget / (1024 * 1024));
+
+  return (
+    <aside
+      className="projects-drawer"
+      aria-label="Recent Projects"
+      role="region"
+    >
+      <div className="projects-drawer-head">
+        <h2>Recent Projects</h2>
+        <div className="projects-drawer-head-actions">
+          <button
+            type="button"
+            className="projects-import-btn"
+            onClick={onImportClick}
+            disabled={disabled || importing}
+          >
+            {importing ? "Importing…" : "Import .kroma"}
+          </button>
+          <button
+            type="button"
+            className="projects-close-btn"
+            onClick={onClose}
+            aria-label="Close Recent Projects"
+          >
+            ×
+          </button>
+        </div>
+      </div>
+
+      <div className="projects-storage-bar">
+        <div className="projects-storage-label">
+          Local storage · {formatStorageMb(totalBytes)} of {budgetMb} MB used
+        </div>
+        <div
+          className="projects-storage-track"
+          role="progressbar"
+          aria-label="Local project storage usage"
+          aria-valuenow={Math.round(usedPct)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
+          <div
+            className={`projects-storage-fill${nearLimit ? " warning" : ""}`}
+            style={{ width: `${usedPct.toFixed(1)}%` }}
+          />
+        </div>
+      </div>
+
+      <div className="projects-drawer-list">
+        {projects.length === 0 ? (
+          <div className="projects-empty">
+            <strong>No saved projects yet</strong>
+            <p>
+              Open an image to start an auto-saved project, or import a portable{" "}
+              <code>.kroma</code> archive from another device.
+            </p>
+          </div>
+        ) : (
+          projects.map(project => {
+            const isActive = project.id === activeProjectId;
+            const isBusy = busyProjectId === project.id;
+            const strokeLabel =
+              project.maskActionCount === 1
+                ? "1 mask stroke"
+                : `${project.maskActionCount} mask strokes`;
+            const savedLabel = formatRelativeTime(project.savedAt, now);
+
+            return (
+              <article
+                key={project.id}
+                className={`project-card${isActive ? " active" : ""}`}
+              >
+                <div className="project-card-top">
+                  <ProjectThumbnail
+                    blob={project.thumbnailBlob}
+                    fileName={project.fileName}
+                    size="drawer"
+                  />
+                  <div className="project-card-meta">
+                    <div className="project-card-title-row">
+                      <h3 className="project-card-name" title={project.fileName}>
+                        {project.fileName}
+                      </h3>
+                      {isActive && <span className="project-active-badge">Active</span>}
+                    </div>
+                    <p className="project-card-details">
+                      {project.width.toLocaleString()} × {project.height.toLocaleString()} ·{" "}
+                      {strokeLabel} · Saved {savedLabel}
+                    </p>
+                  </div>
+                </div>
+                <div className="project-card-actions">
+                  <button
+                    type="button"
+                    className="primary project-open-btn"
+                    onClick={() => onOpenProject(project.id)}
+                    disabled={disabled || isBusy || isActive}
+                  >
+                    {isBusy ? "Opening…" : isActive ? "Current" : "Open"}
+                  </button>
+                  <button
+                    type="button"
+                    className="project-export-btn"
+                    onClick={() => onExportProject(project.id)}
+                    disabled={disabled || isBusy}
+                  >
+                    Export .kroma
+                  </button>
+                  <button
+                    type="button"
+                    className="project-delete-btn"
+                    onClick={() => onDeleteProject(project.id)}
+                    disabled={disabled || isBusy}
+                    aria-label={`Delete ${project.fileName}`}
+                    title={`Delete ${project.fileName}`}
+                  >
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                    </svg>
+                  </button>
+                </div>
+              </article>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+}
+
+interface RecentProjectsStripProps {
+  projects: SessionSummary[];
+  busyProjectId: string | null;
+  disabled: boolean;
+  onOpenProject: (id: string) => void;
+  onOpenDrawer: () => void;
+  onImportClick: () => void;
+}
+
+export function RecentProjectsStrip({
+  projects,
+  busyProjectId,
+  disabled,
+  onOpenProject,
+  onOpenDrawer,
+  onImportClick
+}: RecentProjectsStripProps) {
+  const [now, setNow] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  if (projects.length === 0) return null;
+
+  const visible = projects.slice(0, 3);
+
+  return (
+    <section
+      className="recent-strip"
+      aria-label="Recent Saved Projects"
+      role="region"
+    >
+      <div className="recent-strip-head">
+        <span className="recent-strip-label">Recent projects</span>
+        <div className="recent-strip-head-actions">
+          <button
+            type="button"
+            className="subtle small-btn"
+            onClick={onImportClick}
+            disabled={disabled}
+          >
+            Import .kroma
+          </button>
+          <button
+            type="button"
+            className="subtle small-btn"
+            onClick={onOpenDrawer}
+          >
+            View all ({projects.length})
+          </button>
+        </div>
+      </div>
+      <div className="recent-strip-items">
+        {visible.map(project => {
+          const isBusy = busyProjectId === project.id;
+          return (
+            <button
+              key={project.id}
+              type="button"
+              className="recent-strip-card"
+              onClick={() => onOpenProject(project.id)}
+              disabled={disabled || isBusy}
+            >
+              <ProjectThumbnail
+                blob={project.thumbnailBlob}
+                fileName={project.fileName}
+                size="strip"
+              />
+              <span className="recent-strip-meta">
+                <strong title={project.fileName}>{project.fileName}</strong>
+                <span>
+                  {project.width.toLocaleString()} × {project.height.toLocaleString()} ·{" "}
+                  {formatRelativeTime(project.savedAt, now)}
+                </span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}

@@ -4,10 +4,11 @@ import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
 import { ExportModal } from "./components/ExportModal";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
 import { ModelCachePopover } from "./components/ModelCachePopover";
-import { RecoveryBanner } from "./components/RecoveryBanner";
+import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
 import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
 import {
+  MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
   type ImageDocument,
@@ -18,6 +19,7 @@ import {
   type Point,
   type SelectionMode,
   type SessionSaveStatus,
+  type SessionSummary,
   type WorkspaceTab
 } from "./types/document";
 import {
@@ -124,15 +126,24 @@ import {
   type MaskPatch
 } from "./utils/maskSelection";
 import {
-  ACTIVE_SESSION_KEY,
   blobToCanvas,
   canvasToBlob,
-  clearSessionRecord,
   createThumbnailBlob,
-  extractSessionSummary,
-  loadSessionRecord,
+  DEFAULT_STORAGE_BUDGET_BYTES,
+  deleteSessionById,
+  generateProjectId,
+  listSessionSummaries,
+  loadSessionById,
+  migrateLegacyActiveSession,
   saveSessionRecord
 } from "./utils/sessionStorage";
+import {
+  buildKromaFileName,
+  deserializeProjectArchive,
+  isKromaArchiveFile,
+  ProjectArchiveError,
+  serializeProjectArchive
+} from "./utils/projectArchive";
 import { createZipBlob } from "./utils/zipPackager";
 import {
   computeActualPixelsZoom,
@@ -173,8 +184,6 @@ const BASE_FONTS = [
   "Verdana",
   "Courier New"
 ];
-
-const MAX_SOURCE_PIXELS = 64_000_000;
 
 function hasActiveTextSelection(): boolean {
   const sel = window.getSelection();
@@ -346,6 +355,7 @@ export default function App() {
   const sideAfterImgRef = useRef<HTMLImageElement>(null);
   const holdingOriginalImgRef = useRef<HTMLImageElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const kromaFileRef = useRef<HTMLInputElement>(null);
   const batchFileRef = useRef<HTMLInputElement>(null);
   const maskFileRef = useRef<HTMLInputElement>(null);
   const requestControllerRef = useRef<WorkerRequestController | null>(null);
@@ -393,6 +403,7 @@ export default function App() {
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autosaveSeqRef = useRef<number>(0);
   const pendingAutosaveRef = useRef<boolean>(false);
+  const deletedActiveProjectRef = useRef<boolean>(false);
   const workspaceRef = useRef<WorkspaceTab>("restore");
   const showResultRef = useRef<boolean>(false);
   const imgInfoRef = useRef<string>("");
@@ -404,9 +415,16 @@ export default function App() {
   const [showExport, setShowExport] = useState(false);
   const [docVersion, setDocVersion] = useState(0);
   const [maskVersion, setMaskVersion] = useState(0);
-  const [recoverableSession, setRecoverableSession] = useState<PersistedSession | null>(null);
-  const [restoringSession, setRestoringSession] = useState(false);
   const [clearingSession, setClearingSession] = useState(false);
+  const [projectSummaries, setProjectSummaries] = useState<SessionSummary[]>([]);
+  const [storageUsage, setStorageUsage] = useState<{ totalBytes: number; budgetBytes: number }>({
+    totalBytes: 0,
+    budgetBytes: DEFAULT_STORAGE_BUDGET_BYTES
+  });
+  const [showProjectsDrawer, setShowProjectsDrawer] = useState(false);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [projectBusyId, setProjectBusyId] = useState<string | null>(null);
+  const [importingArchive, setImportingArchive] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SessionSaveStatus>("idle");
 
   // Batch workspace state (isolated from single-image refs)
@@ -639,6 +657,19 @@ export default function App() {
     if (ctx) ctx.clearRect(0, 0, preview.width, preview.height);
   }, []);
 
+  const refreshProjectLibrary = useCallback(async () => {
+    try {
+      const snapshot = await listSessionSummaries();
+      setProjectSummaries(snapshot.summaries);
+      setStorageUsage({
+        totalBytes: snapshot.totalBytes,
+        budgetBytes: snapshot.budgetBytes
+      });
+    } catch {
+      // Ignore refresh errors when IndexedDB is unavailable
+    }
+  }, []);
+
   const persistActiveSession = useCallback(async (seq: number) => {
     if (seq !== autosaveSeqRef.current) return;
     if (drawingRef.current) {
@@ -690,7 +721,7 @@ export default function App() {
 
       const record: PersistedSession = {
         schemaVersion: SESSION_SCHEMA_VERSION,
-        id: ACTIVE_SESSION_KEY,
+        id: doc.id,
         savedAt: Date.now(),
         workspace: workspaceRef.current,
         document: {
@@ -730,6 +761,7 @@ export default function App() {
 
       if (res.ok) {
         setSaveStatus("saved");
+        await refreshProjectLibrary();
         if (res.trimmedHistoryCount > 0) {
           setMessage(
             `Saved locally (trimmed ${res.trimmedHistoryCount} older edit snapshot${res.trimmedHistoryCount > 1 ? "s" : ""} to stay within browser storage budget).`
@@ -745,11 +777,25 @@ export default function App() {
       setSaveStatus("unavailable");
       setMessage("Local autosave unavailable; continuing in memory only.");
     }
-  }, []);
+  }, [refreshProjectLibrary]);
+
+  const flushActiveSession = useCallback(async () => {
+    if (!docRef.current || docStatesRef.current.length === 0 || deletedActiveProjectRef.current) {
+      return;
+    }
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    const seq = ++autosaveSeqRef.current;
+    pendingAutosaveRef.current = true;
+    await persistActiveSession(seq);
+  }, [persistActiveSession]);
 
   const scheduleAutosave = useCallback(
     (debounceMs: number = 600) => {
       if (!docRef.current || docStatesRef.current.length === 0) return;
+      deletedActiveProjectRef.current = false;
       if (autosaveTimerRef.current) {
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
@@ -1314,10 +1360,15 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    loadSessionRecord()
-      .then(session => {
-        if (!cancelled && session && !docRef.current) {
-          setRecoverableSession(session);
+    migrateLegacyActiveSession()
+      .then(() => listSessionSummaries())
+      .then(snapshot => {
+        if (!cancelled) {
+          setProjectSummaries(snapshot.summaries);
+          setStorageUsage({
+            totalBytes: snapshot.totalBytes,
+            budgetBytes: snapshot.budgetBytes
+          });
         }
       })
       .catch(() => {});
@@ -1718,19 +1769,28 @@ export default function App() {
 
   function openImage(file?: File) {
     if (!file) return;
+    if (isKromaArchiveFile(file)) {
+      void importKromaArchive(file);
+      return;
+    }
     if (!file.type.startsWith("image/")) {
-      setMessage("Please choose a supported image file.");
+      setStatus("error");
+      setMessage("Please choose a supported image file or .kroma project archive.");
       return;
     }
     const url = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => {
+    img.onload = async () => {
       URL.revokeObjectURL(url);
       if (img.naturalWidth * img.naturalHeight > MAX_SOURCE_PIXELS) {
         setStatus("error");
         setMessage(`Image (${img.naturalWidth.toLocaleString()} × ${img.naturalHeight.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser memory limit.`);
         return;
       }
+
+      // Flush pending autosave for the currently open project before replacing the canvas
+      await flushActiveSession();
+
       docIdRef.current += 1;
       setInferenceError(null);
       cancelEpochRef.current += 1;
@@ -1747,8 +1807,10 @@ export default function App() {
       docCanvas.height = img.naturalHeight;
       docCanvas.getContext("2d")!.drawImage(img, 0, 0);
 
+      const projectId = generateProjectId();
+      deletedActiveProjectRef.current = false;
       docRef.current = {
-        id: String(docIdRef.current),
+        id: projectId,
         original: {
           fileName: file.name,
           blob: file,
@@ -1760,12 +1822,12 @@ export default function App() {
         operations: [],
         mask: { commands: [] }
       };
+      setActiveProjectId(projectId);
 
       const sizeStr = file.size >= 1048576 ? `${(file.size / 1048576).toFixed(2)} MB` : `${Math.round(file.size / 1024)} KB`;
       const infoStr = `${file.type.replace("image/", "").toUpperCase()} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`;
       imgInfoRef.current = infoStr;
       setImgInfo(infoStr);
-      setRecoverableSession(null);
       setExpandLeft(0);
       setExpandRight(0);
       setExpandTop(0);
@@ -1811,128 +1873,266 @@ export default function App() {
     }
   }
 
-  async function resumeSession() {
-    if (!recoverableSession || restoringSession) return;
-    setRestoringSession(true);
+  async function restorePersistedSession(
+    session: PersistedSession,
+    decoded: {
+      canvases: HTMLCanvasElement[];
+      checkpoint: HTMLCanvasElement | null;
+      result: HTMLCanvasElement | null;
+    },
+    successMessage: string
+  ) {
+    docIdRef.current += 1;
+    cancelEpochRef.current += 1;
+    requestControllerRef.current?.cancel("Loaded saved project.");
+    disposePreviewContext();
+    revokePreviewUrls();
+    setBeforeUrl("");
+    setAfterUrl("");
+    resultCanvasRef.current = null;
+    showResultRef.current = false;
+    setShowResult(false);
+
+    const restoredStates = session.editStates.map((s, idx) => ({
+      canvas: decoded.canvases[idx],
+      crop: s.crop,
+      op: s.op,
+      blob: s.imageBlob,
+      thumbBlob: idx === session.editStateIdx ? session.thumbnailBlob : undefined
+    }));
+    const clampedStateIdx = Math.max(0, Math.min(session.editStateIdx, restoredStates.length - 1));
+    const activeState = restoredStates[clampedStateIdx];
+
+    docStatesRef.current = restoredStates;
+    docStateIdxRef.current = clampedStateIdx;
+    deletedActiveProjectRef.current = false;
+    docRef.current = {
+      id: session.id,
+      original: {
+        fileName: session.document.original.fileName,
+        blob: session.editStates[0].imageBlob,
+        width: session.document.original.width,
+        height: session.document.original.height,
+        format: session.document.original.format
+      },
+      working: { ...session.document.working },
+      operations: [...session.document.operations],
+      mask: { commands: [...session.document.mask.commands] }
+    };
+    setActiveProjectId(session.id);
+
+    loadWorkingCanvas(activeState.canvas, activeState.crop);
+
+    checkpointMaskRef.current = decoded.checkpoint;
+    commandsRef.current = [...session.document.mask.commands];
+    commandIdxRef.current = Math.max(
+      0,
+      Math.min(session.document.mask.commandIdx, commandsRef.current.length)
+    );
+    docRef.current.mask.commands = commandsRef.current;
+    replayMask(commandIdxRef.current);
+    syncHistoryFlags();
+
+    imgInfoRef.current = session.imgInfo;
+    setImgInfo(session.imgInfo);
+    setFileName(session.document.original.fileName);
+    workspaceRef.current = session.workspace;
+    setWorkspace(session.workspace);
+    setAdj(DEFAULT_ADJUSTMENTS);
+    setStraightenDeg(0);
+
+    setExpandLeft(0);
+    setExpandRight(0);
+    setExpandTop(0);
+    setExpandBottom(0);
+    setTextActive(false);
+
+    if (decoded.result && session.result) {
+      resultCanvasRef.current = decoded.result;
+      if (session.result.showResult && imageCanvas.current) {
+        const [bUrl, aUrl] = await Promise.all([
+          canvasToObjectUrl(imageCanvas.current),
+          canvasToObjectUrl(decoded.result)
+        ]);
+        revokePreviewUrls();
+        previewUrlsRef.current = { before: bUrl, after: aUrl };
+        setBeforeUrl(bUrl);
+        setAfterUrl(aUrl);
+        setDimensions(`${decoded.result.width.toLocaleString()} × ${decoded.result.height.toLocaleString()}`);
+        setSplit(50);
+        showResultRef.current = true;
+        setShowResult(true);
+        setComparisonSource(
+          session.workspace === "restore" ||
+          session.workspace === "expand" ||
+          session.workspace === "enhance" ||
+          session.workspace === "cutout"
+            ? session.workspace
+            : null
+        );
+      }
+    }
+
+    setSaveStatus("saved");
+    setStatus("ready");
+    setMessage(successMessage);
+  }
+
+  async function openSavedProject(id: string) {
+    if (busy || projectBusyId || importingArchive) return;
+    if (id === docRef.current?.id) {
+      setShowProjectsDrawer(false);
+      return;
+    }
+    setProjectBusyId(id);
     try {
-      const session = recoverableSession;
-      const decodedCanvases = await Promise.all(
-        session.editStates.map(s => blobToCanvas(s.imageBlob))
+      await flushActiveSession();
+      const session = await loadSessionById(id);
+      if (!session) {
+        await refreshProjectLibrary();
+        setStatus("error");
+        setMessage("Saved project could not be found in local storage.");
+        return;
+      }
+      const [canvases, checkpoint, result] = await Promise.all([
+        Promise.all(session.editStates.map(s => blobToCanvas(s.imageBlob))),
+        session.document.mask.checkpointBlob
+          ? blobToCanvas(session.document.mask.checkpointBlob)
+          : Promise.resolve(null),
+        session.result ? blobToCanvas(session.result.blob) : Promise.resolve(null)
+      ]);
+      await restorePersistedSession(
+        session,
+        { canvases, checkpoint, result },
+        `Opened project ${session.document.original.fileName}.`
       );
-      const decodedCheckpoint = session.document.mask.checkpointBlob
-        ? await blobToCanvas(session.document.mask.checkpointBlob)
-        : null;
-      const decodedResult = session.result
-        ? await blobToCanvas(session.result.blob)
-        : null;
+      setShowProjectsDrawer(false);
+    } catch {
+      setStatus("error");
+      setMessage("Could not open saved project; its stored image data may be corrupted.");
+    } finally {
+      setProjectBusyId(null);
+    }
+  }
 
-      docIdRef.current += 1;
-      cancelEpochRef.current += 1;
-      requestControllerRef.current?.cancel("Resumed saved session.");
-      revokePreviewUrls();
-      setBeforeUrl("");
-      setAfterUrl("");
-      resultCanvasRef.current = null;
+  async function deleteSavedProject(id: string) {
+    if (busy || projectBusyId) return;
+    setProjectBusyId(id);
+    try {
+      if (id === docRef.current?.id) {
+        if (autosaveTimerRef.current) {
+          clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
+        autosaveSeqRef.current += 1;
+        pendingAutosaveRef.current = false;
+        deletedActiveProjectRef.current = true;
+        setActiveProjectId(null);
+        setSaveStatus("idle");
+      }
+      await deleteSessionById(id);
+      await refreshProjectLibrary();
+      setStatus("ready");
+      setMessage("Deleted saved project from local storage.");
+    } finally {
+      setProjectBusyId(null);
+    }
+  }
 
-      const restoredStates = session.editStates.map((s, idx) => ({
-        canvas: decodedCanvases[idx],
-        crop: s.crop,
-        op: s.op,
-        blob: s.imageBlob
-      }));
-      const clampedStateIdx = Math.max(0, Math.min(session.editStateIdx, restoredStates.length - 1));
-      const activeState = restoredStates[clampedStateIdx];
+  async function exportProjectArchiveById(id: string) {
+    if (busy || projectBusyId) return;
+    setProjectBusyId(id);
+    try {
+      if (id === docRef.current?.id) {
+        await flushActiveSession();
+      }
+      const session = await loadSessionById(id);
+      if (!session) {
+        setStatus("error");
+        setMessage("Could not load project to export.");
+        return;
+      }
+      const archiveBlob = await serializeProjectArchive(session);
+      const url = URL.createObjectURL(archiveBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = buildKromaFileName(session.document.original.fileName);
+      a.click();
+      URL.revokeObjectURL(url);
+      setStatus("ready");
+      setMessage(`Exported ${buildKromaFileName(session.document.original.fileName)}.`);
+    } catch {
+      setStatus("error");
+      setMessage("Failed to export .kroma project archive.");
+    } finally {
+      setProjectBusyId(null);
+    }
+  }
 
-      docStatesRef.current = restoredStates;
-      docStateIdxRef.current = clampedStateIdx;
-      docRef.current = {
-        id: session.document.id,
-        original: {
-          fileName: session.document.original.fileName,
-          blob: session.editStates[0].imageBlob,
-          width: session.document.original.width,
-          height: session.document.original.height,
-          format: session.document.original.format
-        },
-        working: { ...session.document.working },
-        operations: [...session.document.operations],
-        mask: { commands: [...session.document.mask.commands] }
-      };
+  async function exportCurrentProjectArchive() {
+    if (!docRef.current) return;
+    await flushActiveSession();
+    await exportProjectArchiveById(docRef.current.id);
+  }
 
-      loadWorkingCanvas(activeState.canvas, activeState.crop);
+  async function importKromaArchive(file?: File) {
+    if (!file || importingArchive) return;
+    setImportingArchive(true);
+    try {
+      // Validate and decode completely BEFORE touching the active project
+      const session = await deserializeProjectArchive(file, MAX_SOURCE_PIXELS);
+      const [canvases, checkpoint, result] = await Promise.all([
+        Promise.all(session.editStates.map(s => blobToCanvas(s.imageBlob))),
+        session.document.mask.checkpointBlob
+          ? blobToCanvas(session.document.mask.checkpointBlob)
+          : Promise.resolve(null),
+        session.result ? blobToCanvas(session.result.blob) : Promise.resolve(null)
+      ]);
 
-      checkpointMaskRef.current = decodedCheckpoint;
-      commandsRef.current = [...session.document.mask.commands];
-      commandIdxRef.current = Math.max(
-        0,
-        Math.min(session.document.mask.commandIdx, commandsRef.current.length)
-      );
-      docRef.current.mask.commands = commandsRef.current;
-      replayMask(commandIdxRef.current);
-      syncHistoryFlags();
-
-      imgInfoRef.current = session.imgInfo;
-      setImgInfo(session.imgInfo);
-      setFileName(session.document.original.fileName);
-      workspaceRef.current = session.workspace;
-      setWorkspace(session.workspace);
-      setExpandLeft(0);
-      setExpandRight(0);
-      setExpandTop(0);
-      setExpandBottom(0);
-      setTextActive(false);
-      setAdj(DEFAULT_ADJUSTMENTS);
-      setStraightenDeg(0);
-
-      if (decodedResult && session.result) {
-        resultCanvasRef.current = decodedResult;
-        if (session.result.showResult && imageCanvas.current) {
-          const [bUrl, aUrl] = await Promise.all([
-            canvasToObjectUrl(imageCanvas.current),
-            canvasToObjectUrl(decodedResult)
-          ]);
-          revokePreviewUrls();
-          previewUrlsRef.current = { before: bUrl, after: aUrl };
-          setBeforeUrl(bUrl);
-          setAfterUrl(aUrl);
-          setDimensions(`${decodedResult.width.toLocaleString()} × ${decodedResult.height.toLocaleString()}`);
-          setSplit(50);
-          showResultRef.current = true;
-          setShowResult(true);
-          setComparisonSource(
-            session.workspace === "restore" ||
-            session.workspace === "expand" ||
-            session.workspace === "enhance" ||
-            session.workspace === "cutout"
-              ? session.workspace
-              : null
+      // Verify decoded dimensions against MAX_SOURCE_PIXELS as well
+      for (const c of canvases) {
+        if (c.width * c.height > MAX_SOURCE_PIXELS) {
+          throw new ProjectArchiveError(
+            `Cannot import .kroma archive: image (${c.width.toLocaleString()} × ${c.height.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`
           );
         }
       }
 
-      setRecoverableSession(null);
-      setSaveStatus("saved");
-      setStatus("ready");
-      setMessage(`Resumed session for ${session.document.original.fileName}.`);
-    } catch {
-      await clearSessionRecord();
-      setRecoverableSession(null);
-      setMessage("Could not restore saved session; cleared corrupted recovery data.");
-    } finally {
-      setRestoringSession(false);
-    }
-  }
+      // Now safe to flush the current project and switch to the imported project
+      await flushActiveSession();
 
-  async function discardSession() {
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
+      // Generate thumbnail if missing in archive
+      if (!session.thumbnailBlob) {
+        const activeCanvas = canvases[Math.max(0, Math.min(session.editStateIdx, canvases.length - 1))];
+        if (activeCanvas) {
+          session.thumbnailBlob = await createThumbnailBlob(activeCanvas, 96);
+        }
+      }
+
+      await restorePersistedSession(
+        session,
+        { canvases, checkpoint, result },
+        `Imported project ${session.document.original.fileName} from ${file.name}.`
+      );
+      setShowProjectsDrawer(false);
+
+      const saveRes = await saveSessionRecord(session);
+      if (saveRes.ok) {
+        setSaveStatus("saved");
+      } else {
+        setSaveStatus(saveRes.reason === "quota" ? "quota" : "unavailable");
+      }
+      await refreshProjectLibrary();
+    } catch (err) {
+      setStatus("error");
+      const detail =
+        err instanceof ProjectArchiveError
+          ? err.message
+          : "Could not import .kroma file: the archive is corrupted or unsupported.";
+      setMessage(detail);
+    } finally {
+      setImportingArchive(false);
     }
-    autosaveSeqRef.current += 1;
-    pendingAutosaveRef.current = false;
-    setRecoverableSession(null);
-    await clearSessionRecord();
-    setMessage("Previous saved session discarded.");
   }
 
   async function handleClearSavedSession() {
@@ -1945,8 +2145,10 @@ export default function App() {
       }
       autosaveSeqRef.current += 1;
       pendingAutosaveRef.current = false;
-      setRecoverableSession(null);
-      const cleared = await clearSessionRecord();
+      const lib = await listSessionSummaries();
+      const results = await Promise.all(lib.summaries.map(s => deleteSessionById(s.id)));
+      const cleared = results.every(Boolean);
+      await refreshProjectLibrary();
       if (cleared) {
         setSaveStatus("idle");
         setStatus("ready");
@@ -4320,11 +4522,6 @@ export default function App() {
   const anyBusy = busy || batchRunning;
   const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
 
-  const recoverySummary = useMemo(
-    () => (recoverableSession ? extractSessionSummary(recoverableSession) : null),
-    [recoverableSession]
-  );
-
   const saveStatusLabel =
     saveStatus === "saving"
       ? "Saving…"
@@ -4472,34 +4669,76 @@ export default function App() {
             <div className="file-control">
               <button className="primary" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
               <button className="subtle" onClick={() => void handlePasteImage()} disabled={busy} title="Paste image from clipboard (Ctrl+V)">Paste</button>
+              <button
+                type="button"
+                className={`projects-toggle-btn${showProjectsDrawer ? " active" : ""}`}
+                aria-pressed={showProjectsDrawer}
+                onClick={() => {
+                  if (!showProjectsDrawer) {
+                    void refreshProjectLibrary();
+                  }
+                  setShowProjectsDrawer(open => !open);
+                }}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
+                </svg>
+                <span>
+                  {projectSummaries.length > 0
+                    ? `Projects (${projectSummaries.length})`
+                    : "Projects"}
+                </span>
+              </button>
               <input
                 ref={fileRef}
                 type="file"
-                accept="image/png,image/jpeg,image/webp,image/bmp"
+                accept="image/png,image/jpeg,image/webp,image/bmp,.kroma"
                 hidden
                 onChange={e => {
                   openImage(e.target.files?.[0]);
                   e.target.value = "";
                 }}
               />
-              <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP"}</span></div>
-              <span
-                className={`save-status-badge ${
-                  saveStatus === "saving"
-                    ? "saving"
-                    : saveStatus === "saved"
-                    ? "saved"
-                    : saveStatus === "quota" || saveStatus === "unavailable"
-                    ? "warning"
-                    : "idle"
-                }`}
-                role="status"
-                aria-live="polite"
-                aria-atomic="true"
-              >
-                <span className="save-dot" aria-hidden="true" />
-                {saveStatusLabel}
-              </span>
+              <input
+                ref={kromaFileRef}
+                type="file"
+                accept=".kroma"
+                hidden
+                onChange={e => {
+                  void importKromaArchive(e.target.files?.[0]);
+                  e.target.value = "";
+                }}
+              />
+              <div className="file-meta"><strong>{fileName || "No image selected"}</strong><span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span></div>
+              {saveStatusLabel && (fileName || saveStatus === "quota" || saveStatus === "unavailable") && (
+                <span
+                  className={`save-status-badge ${
+                    saveStatus === "saving"
+                      ? "saving"
+                      : saveStatus === "saved"
+                      ? "saved"
+                      : saveStatus === "quota" || saveStatus === "unavailable"
+                      ? "warning"
+                      : "idle"
+                  }`}
+                  role="status"
+                  aria-live="polite"
+                  aria-atomic="true"
+                >
+                  <span className="save-dot" aria-hidden="true" />
+                  {saveStatusLabel}
+                </span>
+              )}
             </div>
           )}
           <div className="tool-actions">
@@ -4625,12 +4864,14 @@ export default function App() {
           </section>
         )}
 
-        {recoverySummary && !fileName && workspace !== "batch" && (
-          <RecoveryBanner
-            summary={recoverySummary}
-            restoring={restoringSession}
-            onResume={resumeSession}
-            onDiscard={discardSession}
+        {projectSummaries.length > 0 && !fileName && workspace !== "batch" && (
+          <RecentProjectsStrip
+            projects={projectSummaries}
+            busyProjectId={projectBusyId}
+            disabled={busy || importingArchive}
+            onOpenProject={id => { void openSavedProject(id); }}
+            onOpenDrawer={() => setShowProjectsDrawer(true)}
+            onImportClick={() => kromaFileRef.current?.click()}
           />
         )}
 
@@ -5865,6 +6106,21 @@ export default function App() {
             )}
           </aside>
           )}
+          <ProjectsDrawer
+            open={showProjectsDrawer}
+            projects={projectSummaries}
+            activeProjectId={activeProjectId}
+            totalBytes={storageUsage.totalBytes}
+            budgetBytes={storageUsage.budgetBytes}
+            busyProjectId={projectBusyId}
+            importing={importingArchive}
+            disabled={busy}
+            onClose={() => setShowProjectsDrawer(false)}
+            onOpenProject={id => { void openSavedProject(id); }}
+            onExportProject={id => { void exportProjectArchiveById(id); }}
+            onDeleteProject={id => { void deleteSavedProject(id); }}
+            onImportClick={() => kromaFileRef.current?.click()}
+          />
         </div>
       </section>
 
@@ -5875,6 +6131,7 @@ export default function App() {
           sourceCanvas={exportSource}
           defaultName={fileName}
           onClose={() => setShowExport(false)}
+          onSaveProjectArchive={exportCurrentProjectArchive}
         />
       )}
     </main>
