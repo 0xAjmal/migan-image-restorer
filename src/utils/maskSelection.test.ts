@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
+import type { MorphOp } from "../types/document";
 import {
   applyMaskPatchToRgba,
+  applyMorphToCanvas,
   applyMorphToMaskRgba,
+  applyMorphToRoiRgba,
   computeColorRangeMask,
   computeFloodFillMask,
   computeMaskBoundsFromRgba,
+  computeMorphDirtyRect,
   mergeBounds
 } from "./maskSelection";
 
@@ -325,5 +329,175 @@ describe("dirty-rect tolerance restore and add-mode bounds", () => {
       applyMaskPatchToRgba(fullMask, w, h, nextPatch, "add");
       expect(dirtyMask).toEqual(fullMask);
     }
+  });
+});
+
+describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba, applyMorphToCanvas)", () => {
+  function extractRoiRgba(
+    fullRgba: Uint8ClampedArray,
+    width: number,
+    rect: { x: number; y: number; w: number; h: number }
+  ): Uint8ClampedArray {
+    const roi = new Uint8ClampedArray(rect.w * rect.h * 4);
+    const rowBytes = rect.w * 4;
+    for (let y = 0; y < rect.h; y++) {
+      const start = ((rect.y + y) * width + rect.x) * 4;
+      roi.set(fullRgba.subarray(start, start + rowBytes), y * rowBytes);
+    }
+    return roi;
+  }
+
+  function paintHollowShape(
+    buf: Uint8ClampedArray,
+    width: number,
+    x0: number,
+    y0: number,
+    size: number
+  ) {
+    // Solid square with an interior hole and a 1px spike so grow/shrink/smooth/fillHoles all exercise edges
+    fillRectRgba(buf, width, x0, y0, size, size, 0, 0, 0);
+    const holeOffset = Math.max(2, Math.floor(size / 4));
+    const holeSize = Math.max(2, Math.floor(size / 2));
+    if (holeOffset + holeSize < size) {
+      fillRectRgba(buf, width, x0 + holeOffset, y0 + holeOffset, holeSize, holeSize, 255, 255, 255);
+    }
+  }
+
+  it("matches applyMorphToMaskRgba pixel-for-pixel across all MorphOps, radii, and canvas-edge positions", () => {
+    const width = 96;
+    const height = 72;
+    const ops: MorphOp[] = ["grow", "shrink", "smooth", "fillHoles"];
+    const positions = [
+      { x: 0, y: 0, size: 16 }, // top-left corner
+      { x: width - 16, y: 0, size: 16 }, // top-right corner
+      { x: 0, y: height - 16, size: 16 }, // bottom-left corner
+      { x: width - 16, y: height - 16, size: 16 }, // bottom-right corner
+      { x: 36, y: 24, size: 20 } // interior
+    ];
+    const radii = [0, 1, 4, 12, 20];
+
+    for (const pos of positions) {
+      const baseMask = makeSolidRgba(width, height, 255, 255, 255);
+      paintHollowShape(baseMask, width, pos.x, pos.y, pos.size);
+      const bounds = computeMaskBoundsFromRgba(baseMask, width, height)!;
+
+      for (const op of ops) {
+        for (const radius of radii) {
+          const expected = applyMorphToMaskRgba(baseMask, width, height, op, radius, bounds);
+          const dirtyRect = computeMorphDirtyRect(bounds, width, height, op, radius);
+          expect(dirtyRect).toEqual(expected.dirtyRect);
+          expect(dirtyRect).not.toBeNull();
+
+          const roiInput = extractRoiRgba(baseMask, width, dirtyRect!);
+          const roiResult = applyMorphToRoiRgba(roiInput, dirtyRect!.w, dirtyRect!.h, op, radius);
+
+          // Compare every pixel inside dirtyRect against full-canvas output
+          const expectedRoi = extractRoiRgba(expected.rgba, width, dirtyRect!);
+          expect(roiResult.rgba).toEqual(expectedRoi);
+
+          // Compare canvas-space nextBounds against full-canvas scan
+          const nextBounds = roiResult.localBounds
+            ? {
+                x: dirtyRect!.x + roiResult.localBounds.x,
+                y: dirtyRect!.y + roiResult.localBounds.y,
+                w: roiResult.localBounds.w,
+                h: roiResult.localBounds.h
+              }
+            : null;
+          expect(nextBounds).toEqual(computeMaskBoundsFromRgba(expected.rgba, width, height));
+        }
+      }
+    }
+  });
+
+  it("produces 0 pixel mismatches against applyMorphToMaskRgba on 4K and 64 MP fixtures with a 256x256 ROI", () => {
+    const ops: MorphOp[] = ["grow", "shrink", "smooth", "fillHoles"];
+    const fixtures = [
+      { name: "4K", width: 3840, height: 2160, roiX: 1600, roiY: 900 },
+      { name: "64MP", width: 8000, height: 8000, roiX: 3800, roiY: 3800 }
+    ];
+
+    for (const fixture of fixtures) {
+      const { width, height, roiX, roiY } = fixture;
+      const roiSize = 256;
+      const fullMask = new Uint8ClampedArray(width * height * 4);
+      fullMask.fill(255);
+      paintHollowShape(fullMask, width, roiX, roiY, roiSize);
+      const bounds = { x: roiX, y: roiY, w: roiSize, h: roiSize };
+
+      for (const op of ops) {
+        const radius = 4;
+        const dirtyRect = computeMorphDirtyRect(bounds, width, height, op, radius)!;
+        expect(dirtyRect.w).toBeLessThan(width);
+        expect(dirtyRect.h).toBeLessThan(height);
+
+        const roiInput = extractRoiRgba(fullMask, width, dirtyRect);
+        const roiResult = applyMorphToRoiRgba(roiInput, dirtyRect.w, dirtyRect.h, op, radius);
+        const fullResult = applyMorphToMaskRgba(fullMask, width, height, op, radius, bounds);
+
+        expect(dirtyRect).toEqual(fullResult.dirtyRect);
+        const expectedRoi = extractRoiRgba(fullResult.rgba, width, dirtyRect);
+
+        let mismatches = 0;
+        for (let i = 0; i < expectedRoi.length; i++) {
+          if (roiResult.rgba[i] !== expectedRoi[i]) mismatches++;
+        }
+        expect(mismatches).toBe(0);
+
+        const nextBounds = roiResult.localBounds
+          ? {
+              x: dirtyRect.x + roiResult.localBounds.x,
+              y: dirtyRect.y + roiResult.localBounds.y,
+              w: roiResult.localBounds.w,
+              h: roiResult.localBounds.h
+            }
+          : null;
+        // Verify bounds match scanning the ROI region in fullResult
+        const expectedLocal = computeMaskBoundsFromRgba(expectedRoi, dirtyRect.w, dirtyRect.h);
+        const expectedBounds = expectedLocal
+          ? {
+              x: dirtyRect.x + expectedLocal.x,
+              y: dirtyRect.y + expectedLocal.y,
+              w: expectedLocal.w,
+              h: expectedLocal.h
+            }
+          : null;
+        expect(nextBounds).toEqual(expectedBounds);
+      }
+    }
+  }, 20_000);
+
+  it("applyMorphToCanvas reads and writes only dirtyRect when knownBounds is provided", () => {
+    const width = 512;
+    const height = 512;
+    const backing = makeSolidRgba(width, height, 255, 255, 255);
+    paintHollowShape(backing, width, 200, 180, 40);
+    const knownBounds = { x: 200, y: 180, w: 40, h: 40 };
+
+    const getCalls: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const putCalls: Array<{ x: number; y: number; w: number; h: number }> = [];
+
+    const mockCtx = {
+      getImageData(x: number, y: number, w: number, h: number) {
+        getCalls.push({ x, y, w, h });
+        return { data: extractRoiRgba(backing, width, { x, y, w, h }), width: w, height: h };
+      },
+      putImageData(img: { data: Uint8ClampedArray; width: number; height: number }, dx: number, dy: number) {
+        putCalls.push({ x: dx, y: dy, w: img.width, h: img.height });
+        const rowBytes = img.width * 4;
+        for (let y = 0; y < img.height; y++) {
+          const dstStart = ((dy + y) * width + dx) * 4;
+          backing.set(img.data.subarray(y * rowBytes, (y + 1) * rowBytes), dstStart);
+        }
+      }
+    } as unknown as CanvasRenderingContext2D;
+
+    const expectedDirty = computeMorphDirtyRect(knownBounds, width, height, "grow", 3)!;
+    const res = applyMorphToCanvas(mockCtx, width, height, "grow", 3, knownBounds);
+
+    expect(res.dirtyRect).toEqual(expectedDirty);
+    expect(getCalls).toEqual([expectedDirty]);
+    expect(putCalls).toEqual([expectedDirty]);
+    expect(res.nextBounds).toEqual(computeMaskBoundsFromRgba(backing, width, height));
   });
 });

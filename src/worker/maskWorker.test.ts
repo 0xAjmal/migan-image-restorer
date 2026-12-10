@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { computeColorRangeMask, computeFloodFillMask } from "../utils/maskSelection";
+import type { MorphOp } from "../types/document";
+import {
+  applyMorphToMaskRgba,
+  computeColorRangeMask,
+  computeFloodFillMask,
+  computeMaskBoundsFromRgba,
+  computeMorphDirtyRect
+} from "../utils/maskSelection";
 import {
   createMaskWorkerHandler,
   type MaskWorkerRequest,
@@ -245,5 +252,88 @@ describe("maskWorker cached source image protocol", () => {
     expect(settledPatch).not.toBeNull();
     expect(settledPatch!.rect).toEqual(expectedFinal!.rect);
     expect(settledPatch!.data).toEqual(expectedFinal!.data);
+  });
+});
+
+describe("maskWorker ROI-cropped morph protocol", () => {
+  function extractRoiRgba(
+    fullRgba: Uint8ClampedArray,
+    width: number,
+    rect: { x: number; y: number; w: number; h: number }
+  ): Uint8ClampedArray {
+    const roi = new Uint8ClampedArray(rect.w * rect.h * 4);
+    const rowBytes = rect.w * 4;
+    for (let y = 0; y < rect.h; y++) {
+      const start = ((rect.y + y) * width + rect.x) * 4;
+      roi.set(fullRgba.subarray(start, start + rowBytes), y * rowBytes);
+    }
+    return roi;
+  }
+
+  it("transfers only dirtyRect-sized ArrayBuffers and matches applyMorphToMaskRgba across all MorphOps", () => {
+    const width = 640;
+    const height = 480;
+    const fullMask = new Uint8ClampedArray(width * height * 4);
+    fullMask.fill(255);
+
+    // Paint a hollow 48x48 mask near the right/bottom edge to test clamping too
+    const boxX = 580;
+    const boxY = 420;
+    const boxSize = 48;
+    for (let y = boxY; y < boxY + boxSize; y++) {
+      for (let x = boxX; x < boxX + boxSize; x++) {
+        const isHole = x >= boxX + 12 && x < boxX + 36 && y >= boxY + 12 && y < boxY + 36;
+        if (!isHole) {
+          const off = (y * width + x) * 4;
+          fullMask[off] = 0;
+          fullMask[off + 1] = 0;
+          fullMask[off + 2] = 0;
+          fullMask[off + 3] = 255;
+        }
+      }
+    }
+    const bounds = computeMaskBoundsFromRgba(fullMask, width, height)!;
+    const fullByteLength = width * height * 4;
+
+    const ops: MorphOp[] = ["grow", "shrink", "smooth", "fillHoles"];
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      const radius = 4;
+      const dirtyRect = computeMorphDirtyRect(bounds, width, height, op, radius)!;
+      const roiInput = extractRoiRgba(fullMask, width, dirtyRect);
+      const expectedByteLength = dirtyRect.w * dirtyRect.h * 4;
+      expect(roiInput.buffer.byteLength).toBe(expectedByteLength);
+      expect(expectedByteLength).toBeLessThan(fullByteLength);
+
+      const responses: Array<{ msg: MaskWorkerResponse; transfer?: Transferable[] }> = [];
+      const handler = createMaskWorkerHandler((msg, transfer) => {
+        responses.push({ msg, transfer });
+      });
+
+      dispatchMessage(handler, {
+        type: "morph",
+        requestId: 100 + i,
+        roiRgba: roiInput.buffer,
+        dirtyRect,
+        op,
+        radius
+      });
+
+      expect(responses).toHaveLength(1);
+      const { msg, transfer } = responses[0];
+      expect(msg.type).toBe("morphResult");
+      if (msg.type === "morphResult") {
+        expect(msg.requestId).toBe(100 + i);
+        expect(msg.dirtyRect).toEqual(dirtyRect);
+        expect(msg.rgba.byteLength).toBe(expectedByteLength);
+        expect(msg.rgba.byteLength).toBeLessThan(fullByteLength);
+        expect(transfer).toEqual([msg.rgba]);
+
+        const expectedFull = applyMorphToMaskRgba(fullMask, width, height, op, radius, bounds);
+        const expectedRoi = extractRoiRgba(expectedFull.rgba, width, dirtyRect);
+        expect(new Uint8ClampedArray(msg.rgba)).toEqual(expectedRoi);
+        expect(msg.nextBounds).toEqual(computeMaskBoundsFromRgba(expectedFull.rgba, width, height));
+      }
+    }
   });
 });
