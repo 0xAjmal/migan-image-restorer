@@ -58,6 +58,43 @@ function findRawHexOutsideRoot(source) {
   return findings;
 }
 
+function findBatchCardOffOpacityViolations(source, definedTokens) {
+  const cleaned = stripComments(source);
+  const violations = [];
+  const ruleRegex = /([^{}]+)\{([^{}]*)\}/g;
+  const selectorRegex = /\.batch-card-off(?![a-z0-9_-])/i;
+  for (const match of cleaned.matchAll(ruleRegex)) {
+    const rawSelector = match[1];
+    const declarations = match[2];
+    const trimmedSelector = rawSelector.trim();
+    if (!selectorRegex.test(trimmedSelector)) continue;
+    const leadingOffset = rawSelector.length - rawSelector.trimStart().length;
+    const ruleLine = cleaned.slice(0, match.index + leadingOffset).split("\n").length;
+    for (const decl of declarations.split(";")) {
+      const propMatch = decl.match(/^\s*opacity\s*:\s*([^!]+?)(?:\s*!important)?\s*$/i);
+      if (!propMatch) continue;
+      const rawValue = propMatch[1].trim();
+      let resolvedValue = rawValue;
+      const varMatch = rawValue.match(/^var\(\s*(--[a-z0-9-]+)\s*\)$/i);
+      if (varMatch && varMatch[1] in definedTokens) {
+        resolvedValue = definedTokens[varMatch[1]].trim();
+      }
+      const isPercent = resolvedValue.endsWith("%");
+      const numeric = isPercent
+        ? Number.parseFloat(resolvedValue.slice(0, -1)) / 100
+        : Number.parseFloat(resolvedValue);
+      if (Number.isNaN(numeric) || numeric < 1) {
+        violations.push({
+          line: ruleLine,
+          selector: trimmedSelector.replace(/\s+/g, " "),
+          value: rawValue,
+        });
+      }
+    }
+  }
+  return violations;
+}
+
 function hexToRgb(hex) {
   const clean = hex.replace(/^#/, "");
   if (!/^[0-9a-f]{6}$/i.test(clean)) {
@@ -138,7 +175,10 @@ const checks = [
   { label: ".batch-row.active status (--accent-primary on --surface-batch-active)", fg: "--accent-primary", bg: "--surface-batch-active", min: 4.5 },
   { label: ".batch-row.error status (--status-error-text on --surface-batch-error)", fg: "--status-error-text", bg: "--surface-batch-error", min: 4.5 },
   { label: ".batch-recipe-heading (--text-muted on --surface-subbar)", fg: "--text-muted", bg: "--surface-subbar", min: 4.5 },
-  { label: ".batch-kv span/.batch-card-summary (--text-muted on --surface-card)", fg: "--text-muted", bg: "--surface-card", min: 4.5 },
+  { label: ".batch-kv span (--text-muted on --surface-card)", fg: "--text-muted", bg: "--surface-card", min: 4.5 },
+  { label: ".batch-card-summary (--text-secondary on --surface-card)", fg: "--text-secondary", bg: "--surface-card", min: 4.5 },
+  { label: ".batch-card-off .insp-title (--text-secondary on --surface-panel)", fg: "--text-secondary", bg: "--surface-panel", min: 4.5 },
+  { label: ".batch-card-off .batch-card-summary (--text-muted on --surface-panel)", fg: "--text-muted", bg: "--surface-panel", min: 4.5 },
   { label: ".batch-kv b (--text-heading on --surface-card)", fg: "--text-heading", bg: "--surface-card", min: 4.5 },
 
   // WCAG 1.4.11 Non-text Contrast — Interactive control borders >= 3.0:1
@@ -151,6 +191,7 @@ const checks = [
   { label: ".subtle:hover (--border-control vs --surface-subtle-hover)", fg: "--border-control", bg: "--surface-subtle-hover", min: 3.0 },
   { label: ".batch-empty border (--border-control vs --surface-canvas)", fg: "--border-control", bg: "--surface-canvas", min: 3.0 },
   { label: ".batch-switch off border (--border-control vs --surface-card)", fg: "--border-control", bg: "--surface-card", min: 3.0 },
+  { label: ".batch-card-off .batch-switch off border (--border-control vs --surface-panel)", fg: "--border-control", bg: "--surface-panel", min: 3.0 },
   { label: ".batch-switch-knob off (--text-heading vs --surface-pill-active)", fg: "--text-heading", bg: "--surface-pill-active", min: 3.0 },
   { label: ".batch-switch-knob on (--text-on-accent vs --accent-primary)", fg: "--text-on-accent", bg: "--accent-primary", min: 3.0 },
 
@@ -185,7 +226,20 @@ if (rawHexes.length > 0) {
   console.log("PASS  Zero raw hex color literals outside :root.");
 }
 
-// 3. Audit WCAG contrast ratios for token pairs
+// 3. Audit .batch-card-off rules for container/descendant opacity below 1
+const batchCardOffOpacityViolations = findBatchCardOffOpacityViolations(css, tokens);
+if (batchCardOffOpacityViolations.length > 0) {
+  for (const violation of batchCardOffOpacityViolations) {
+    console.error(
+      `FAIL  src/style.css:${violation.line} "${violation.selector}" sets opacity "${violation.value}" (< 1), which dims text/controls below WCAG contrast thresholds`
+    );
+    failures++;
+  }
+} else {
+  console.log("PASS  Zero .batch-card-off rules reduce opacity below 1.");
+}
+
+// 4. Audit WCAG contrast ratios for token pairs
 for (const check of checks) {
   const fgHex = tokens[check.fg];
   let bgHex = tokens[check.bg];

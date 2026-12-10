@@ -1056,8 +1056,10 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-preset-btn{padding:6px 11px;font-size:12px;flex-shrink:0}
 .batch-preset-save-row{display:flex;align-items:center;gap:6px}
 .batch-preset-save-row input{flex:1;min-width:0;padding:5px 8px;border-radius:7px;background:var(--surface-input);border:1px solid var(--border-control);color:var(--text-bright);font-size:12px}
-.batch-card{gap:8px;transition:opacity .15s}
-.batch-card-off{opacity:.65}
+.batch-card{gap:8px;transition:background .15s,border-color .15s}
+.batch-card-off{background:var(--surface-panel);border-color:var(--border-decorative-subtle)}
+.batch-card-off .insp-title{color:var(--text-secondary)}
+.batch-card-off .batch-card-summary{color:var(--text-muted)}
 .batch-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .batch-card-summary{margin:0;font:11px 'DM Mono';color:var(--text-secondary);line-height:1.45}
 .batch-wm-input{width:100%;padding:6px 9px;border-radius:7px;background:var(--surface-input);border:1px solid var(--border-decorative);color:var(--text-bright);font-size:12px}
