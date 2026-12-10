@@ -32,6 +32,65 @@ function mergeRects(a: Rect, b: Rect): Rect {
 }
 
 /**
+ * Merges overlapping rectangles to a fixed point using an iterative x-axis
+ * sweep-line pass and returns the resulting non-overlapping rectangles sorted
+ * deterministically by y then x.
+ */
+export function mergeOverlappingRects(rects: Rect[]): Rect[] {
+  if (rects.length <= 1) return rects.slice();
+
+  let current = rects.slice();
+  let mergedAny = true;
+
+  while (mergedAny && current.length > 1) {
+    mergedAny = false;
+    current.sort((a, b) => a.x - b.x || a.y - b.y);
+
+    const active: Rect[] = [];
+    const finished: Rect[] = [];
+
+    for (let i = 0; i < current.length; i++) {
+      let cur = current[i];
+
+      // Retire active rectangles that end at or before cur.x
+      for (let k = active.length - 1; k >= 0; k--) {
+        const a = active[k];
+        if (a.x + a.w <= cur.x) {
+          finished.push(a);
+          active[k] = active[active.length - 1];
+          active.pop();
+        }
+      }
+
+      // Merge cur with any overlapping active rectangles until fixed point
+      let curMerged = true;
+      while (curMerged) {
+        curMerged = false;
+        for (let k = active.length - 1; k >= 0; k--) {
+          if (rectsOverlap(cur, active[k])) {
+            cur = mergeRects(cur, active[k]);
+            active[k] = active[active.length - 1];
+            active.pop();
+            curMerged = true;
+            mergedAny = true;
+          }
+        }
+      }
+
+      active.push(cur);
+    }
+
+    for (let k = 0; k < active.length; k++) {
+      finished.push(active[k]);
+    }
+    current = finished;
+  }
+
+  current.sort((a, b) => a.y - b.y || a.x - b.x);
+  return current;
+}
+
+/**
  * Finds separate connected mask regions, expands each with context padding,
  * merges overlapping padded regions, and enforces a max inference dimension budget.
  */
@@ -114,24 +173,9 @@ export function extractRoiClusters(
     paddedRects.push({ x: rx, y: ry, w: rx2 - rx, h: ry2 - ry });
   }
 
-  // Merge overlapping padded ROIs iteratively
-  let merged = true;
-  while (merged) {
-    merged = false;
-    for (let i = 0; i < paddedRects.length; i++) {
-      for (let j = i + 1; j < paddedRects.length; j++) {
-        if (rectsOverlap(paddedRects[i], paddedRects[j])) {
-          paddedRects[i] = mergeRects(paddedRects[i], paddedRects[j]);
-          paddedRects.splice(j, 1);
-          merged = true;
-          break;
-        }
-      }
-      if (merged) break;
-    }
-  }
+  const mergedRects = mergeOverlappingRects(paddedRects);
 
-  return paddedRects.map(roi => {
+  return mergedRects.map(roi => {
     const maxDim = Math.max(roi.w, roi.h);
     const scale = maxDim > maxInferDim ? maxInferDim / maxDim : 1;
     return {
