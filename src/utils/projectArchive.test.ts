@@ -204,4 +204,168 @@ describe("projectArchive", () => {
 
     await expect(deserializeProjectArchive(zip)).rejects.toThrow(/missing image payload/i);
   });
+
+  it("rejects archives with CRC-32 mismatch or non-STORE compression with ProjectArchiveError", async () => {
+    const archiveBlob = await serializeProjectArchive(makeFullSession());
+
+    // Tamper with payload byte to trigger CRC-32 mismatch
+    const tampered = new Uint8Array(await archiveBlob.arrayBuffer());
+    tampered[60] ^= 0xff;
+    await expect(deserializeProjectArchive(new Blob([tampered]))).rejects.toThrow(/CRC-32/i);
+
+    // Mutate central directory compression method to DEFLATE (8)
+    const nonStore = new Uint8Array(await archiveBlob.arrayBuffer());
+    const view = new DataView(nonStore.buffer);
+    const eocdOffset = nonStore.byteLength - 22;
+    const cdOffset = view.getUint32(eocdOffset + 16, true);
+    view.setUint16(cdOffset + 10, 8, true);
+    await expect(deserializeProjectArchive(new Blob([nonStore]))).rejects.toThrow(
+      /compression method/i
+    );
+  });
+
+  it("rejects corrupted Base64 mask patch data with ProjectArchiveError", async () => {
+    const manifest = {
+      format: KROMA_ARCHIVE_FORMAT,
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      workspace: "restore",
+      document: {
+        id: "1",
+        original: { fileName: "bad-mask.png", width: 100, height: 100, format: "image/png" },
+        working: { width: 100, height: 100 },
+        operations: [],
+        mask: {
+          commands: [
+            {
+              kind: "patch",
+              rect: { x: 0, y: 0, w: 2, h: 2 },
+              dataBase64: "!!!not-valid-base64!!!",
+              mode: "add"
+            }
+          ],
+          commandIdx: 1
+        }
+      },
+      editStates: [
+        { file: "states/state-0.png", mimeType: "image/png", width: 100, height: 100 }
+      ],
+      editStateIdx: 0
+    };
+    const zip = await createZipBlob([
+      { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+      { name: "states/state-0.png", blob: new Blob([makeBytes("img")]) }
+    ]);
+
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(/corrupted patch data/i);
+  });
+
+  it("deserializes archives from non-slice mock Blob objects", async () => {
+    const original = makeFullSession();
+    const archiveBlob = await serializeProjectArchive(original);
+    const rawBuf = await archiveBlob.arrayBuffer();
+    const mockBlob = {
+      size: rawBuf.byteLength,
+      type: "application/zip",
+      arrayBuffer: async () => rawBuf.slice(0)
+    } as unknown as Blob;
+
+    const restored = await deserializeProjectArchive(mockBlob);
+    expect(restored.editStates.length).toBe(2);
+    expect(restored.editStates[0].imageBlob.type).toBe("image/png");
+    expect(await restored.editStates[0].imageBlob.text()).toBe("state-0-image");
+    expect(await restored.result?.blob.text()).toBe("result-image");
+  });
+
+  it("keeps main-thread timer gaps bounded under 50 ms when deserializing a large multi-state archive with mask patches", async () => {
+    const stateSize = 4 * 1024 * 1024;
+    const patchSize = 1024 * 1024 + 333;
+    const patchData = new Uint8Array(patchSize);
+    for (let i = 0; i < patchSize; i += 197) {
+      patchData[i] = (i * 17 + 3) & 0xff;
+    }
+
+    const session: PersistedSession = {
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      id: "large-project",
+      savedAt: 1_700_000_000_000,
+      workspace: "edit",
+      document: {
+        id: "large-project",
+        original: {
+          fileName: "large-scan.png",
+          width: 2048,
+          height: 1536,
+          format: "image/png"
+        },
+        working: { width: 2048, height: 1536 },
+        operations: [],
+        mask: {
+          commands: [
+            {
+              kind: "patch",
+              rect: { x: 0, y: 0, w: 1024, h: 1024 },
+              data: patchData,
+              mode: "add"
+            }
+          ],
+          commandIdx: 1,
+          checkpointBlob: new Blob([new Uint8Array(512 * 1024)], { type: "image/png" })
+        }
+      },
+      editStates: Array.from({ length: 8 }, (_, idx) => {
+        const bytes = new Uint8Array(stateSize);
+        bytes[0] = idx;
+        bytes[stateSize - 1] = 255 - idx;
+        return {
+          imageBlob: new Blob([bytes], { type: "image/png" }),
+          width: 2048,
+          height: 1536
+        };
+      }),
+      editStateIdx: 7,
+      result: {
+        blob: new Blob([new Uint8Array(stateSize)], { type: "image/webp" }),
+        width: 2048,
+        height: 1536,
+        showResult: true
+      },
+      thumbnailBlob: new Blob([new Uint8Array(64 * 1024)], { type: "image/jpeg" }),
+      imgInfo: "PNG · 2048×1536"
+    };
+
+    const archiveBlob = await serializeProjectArchive(session);
+
+    let maxGapMs = 0;
+    let lastTick = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      const gap = now - lastTick;
+      if (gap > maxGapMs) maxGapMs = gap;
+      lastTick = now;
+    }, 5);
+
+    try {
+      const restored = await deserializeProjectArchive(archiveBlob);
+      const finalGap = performance.now() - lastTick;
+      if (finalGap > maxGapMs) maxGapMs = finalGap;
+
+      expect(restored.editStates.length).toBe(8);
+      expect(restored.editStates[0].imageBlob.type).toBe("image/png");
+      expect(restored.editStates[0].imageBlob.size).toBe(stateSize);
+      expect(restored.result?.blob.type).toBe("image/webp");
+      expect(restored.thumbnailBlob?.type).toBe("image/jpeg");
+
+      const patchCmd = restored.document.mask.commands[0];
+      expect(patchCmd.kind).toBe("patch");
+      if (patchCmd.kind === "patch") {
+        expect(patchCmd.data.byteLength).toBe(patchSize);
+        expect(patchCmd.data[0]).toBe(patchData[0]);
+        expect(patchCmd.data[patchSize - 1]).toBe(patchData[patchSize - 1]);
+      }
+    } finally {
+      clearInterval(timer);
+    }
+
+    expect(maxGapMs).toBeLessThan(50);
+  });
 });

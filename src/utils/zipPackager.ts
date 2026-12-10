@@ -21,12 +21,16 @@ type YieldScheduler = {
   yield?: () => Promise<void>;
 };
 
-interface YieldState {
+export interface YieldState {
   lastYieldAt: number;
 }
 
 function nowMs(): number {
   return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+export function createYieldState(): YieldState {
+  return { lastYieldAt: nowMs() };
 }
 
 async function yieldToMainThread(): Promise<void> {
@@ -38,7 +42,7 @@ async function yieldToMainThread(): Promise<void> {
   await new Promise<void>(resolve => setTimeout(resolve, 0));
 }
 
-async function maybeYield(state: YieldState): Promise<void> {
+export async function maybeYield(state: YieldState): Promise<void> {
   if (nowMs() - state.lastYieldAt >= YIELD_BUDGET_MS) {
     await yieldToMainThread();
     state.lastYieldAt = nowMs();
@@ -289,30 +293,30 @@ export async function createZipBlob(entries: ZipEntryInput[], timestamp = new Da
 const EOCD_SIGNATURE = 0x06054b50;
 const CENTRAL_DIR_SIGNATURE = 0x02014b50;
 const LOCAL_HEADER_SIGNATURE = 0x04034b50;
+const MAX_EOCD_TAIL_BYTES = 22 + 65535;
 
-/**
- * Reads an uncompressed (STORE, method 0) ZIP archive from a Blob and verifies CRC-32 checksums.
- * Returns a Map from entry filename to its raw Uint8Array payload.
- */
-export async function readZipBlob(blob: Blob): Promise<Map<string, Uint8Array>> {
-  const buf = await blob.arrayBuffer();
-  const len = buf.byteLength;
-  if (len < 22) {
+interface ParsedEocd {
+  eocdOffset: number;
+  totalEntries: number;
+  cdSize: number;
+  cdOffset: number;
+}
+
+function parseEocd(view: DataView, baseOffset: number, totalLen: number): ParsedEocd {
+  if (totalLen < 22 || view.byteLength < 22) {
     throw new Error("Invalid archive: file is too small to be a valid ZIP archive.");
   }
 
-  const view = new DataView(buf);
-  const bytes = new Uint8Array(buf);
-  const decoder = new TextDecoder("utf-8", { fatal: false });
-
   // Locate End of Central Directory (EOCD) scanning backwards (max comment length 65535)
-  const minEocdOffset = Math.max(0, len - 22 - 65535);
+  const minLocalPos = Math.max(0, view.byteLength - MAX_EOCD_TAIL_BYTES);
   let eocdOffset = -1;
-  for (let pos = len - 22; pos >= minEocdOffset; pos--) {
+  let eocdLocalPos = -1;
+  for (let pos = view.byteLength - 22; pos >= minLocalPos; pos--) {
     if (view.getUint32(pos, true) === EOCD_SIGNATURE) {
       const commentLen = view.getUint16(pos + 20, true);
-      if (pos + 22 + commentLen === len) {
-        eocdOffset = pos;
+      if (baseOffset + pos + 22 + commentLen === totalLen) {
+        eocdOffset = baseOffset + pos;
+        eocdLocalPos = pos;
         break;
       }
     }
@@ -322,55 +326,154 @@ export async function readZipBlob(blob: Blob): Promise<Map<string, Uint8Array>> 
     throw new Error("Invalid archive: missing ZIP end-of-central-directory record.");
   }
 
-  const diskNum = view.getUint16(eocdOffset + 4, true);
-  const cdStartDisk = view.getUint16(eocdOffset + 6, true);
+  const diskNum = view.getUint16(eocdLocalPos + 4, true);
+  const cdStartDisk = view.getUint16(eocdLocalPos + 6, true);
   if (diskNum !== 0 || cdStartDisk !== 0) {
     throw new Error("Unsupported archive: multi-disk ZIP archives are not supported.");
   }
 
-  const totalEntries = view.getUint16(eocdOffset + 10, true);
-  const cdSize = view.getUint32(eocdOffset + 12, true);
-  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  const totalEntries = view.getUint16(eocdLocalPos + 10, true);
+  const cdSize = view.getUint32(eocdLocalPos + 12, true);
+  const cdOffset = view.getUint32(eocdLocalPos + 16, true);
 
   if (cdOffset + cdSize > eocdOffset) {
     throw new Error("Corrupted archive: central directory extends past end of file.");
   }
 
-  const entries = new Map<string, Uint8Array>();
-  let ptr = cdOffset;
+  return { eocdOffset, totalEntries, cdSize, cdOffset };
+}
+
+interface ParsedCentralDirEntry {
+  name: string;
+  expectedCrc: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+  nextPtr: number;
+}
+
+function parseCentralDirEntry(
+  cdView: DataView,
+  cdBytes: Uint8Array,
+  cdSize: number,
+  ptr: number,
+  decoder: TextDecoder
+): ParsedCentralDirEntry {
+  if (ptr + 46 > cdSize) {
+    throw new Error("Corrupted archive: truncated central directory header.");
+  }
+  if (cdView.getUint32(ptr, true) !== CENTRAL_DIR_SIGNATURE) {
+    throw new Error("Corrupted archive: invalid central directory signature.");
+  }
+
+  const compressionMethod = cdView.getUint16(ptr + 10, true);
+  if (compressionMethod !== 0) {
+    throw new Error(
+      `Unsupported archive compression method (${compressionMethod}); only uncompressed STORE archives are supported.`
+    );
+  }
+
+  const expectedCrc = cdView.getUint32(ptr + 16, true);
+  const compressedSize = cdView.getUint32(ptr + 20, true);
+  const uncompressedSize = cdView.getUint32(ptr + 24, true);
+  if (compressedSize !== uncompressedSize) {
+    throw new Error("Corrupted archive: STORE entry size mismatch.");
+  }
+
+  const nameLen = cdView.getUint16(ptr + 28, true);
+  const extraLen = cdView.getUint16(ptr + 30, true);
+  const commentLen = cdView.getUint16(ptr + 32, true);
+  const localHeaderOffset = cdView.getUint32(ptr + 42, true);
+
+  if (ptr + 46 + nameLen + extraLen + commentLen > cdSize) {
+    throw new Error("Corrupted archive: central directory entry exceeds directory bounds.");
+  }
+
+  const name = decoder.decode(cdBytes.subarray(ptr + 46, ptr + 46 + nameLen));
+  return {
+    name,
+    expectedCrc,
+    uncompressedSize,
+    localHeaderOffset,
+    nextPtr: ptr + 46 + nameLen + extraLen + commentLen
+  };
+}
+
+/**
+ * Reads an uncompressed (STORE, method 0) ZIP archive from a Blob using slice-based reads
+ * and streaming CRC-32 verification to avoid loading the full archive into RAM or blocking
+ * the main thread. Returns a Map from entry filename to its sliced Blob payload.
+ */
+export async function readZipBlobEntries(blob: Blob): Promise<Map<string, Blob>> {
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const yieldState = createYieldState();
+  const entries = new Map<string, Blob>();
+
+  if (typeof blob.slice === "function" && typeof blob.size === "number") {
+    const len = blob.size;
+    if (len < 22) {
+      throw new Error("Invalid archive: file is too small to be a valid ZIP archive.");
+    }
+
+    const tailStart = Math.max(0, len - MAX_EOCD_TAIL_BYTES);
+    const tailBuf = await blob.slice(tailStart, len).arrayBuffer();
+    const { totalEntries, cdSize, cdOffset } = parseEocd(new DataView(tailBuf), tailStart, len);
+
+    const cdBuf = await blob.slice(cdOffset, cdOffset + cdSize).arrayBuffer();
+    const cdView = new DataView(cdBuf);
+    const cdBytes = new Uint8Array(cdBuf);
+    let ptr = 0;
+
+    for (let i = 0; i < totalEntries; i++) {
+      const entry = parseCentralDirEntry(cdView, cdBytes, cdBuf.byteLength, ptr, decoder);
+      const { name, expectedCrc, uncompressedSize, localHeaderOffset } = entry;
+
+      if (localHeaderOffset + 30 > cdOffset) {
+        throw new Error(`Corrupted archive: local header for "${name}" is out of bounds.`);
+      }
+
+      const lhBuf = await blob.slice(localHeaderOffset, localHeaderOffset + 30).arrayBuffer();
+      const lhView = new DataView(lhBuf);
+      if (lhBuf.byteLength < 30 || lhView.getUint32(0, true) !== LOCAL_HEADER_SIGNATURE) {
+        throw new Error(`Corrupted archive: invalid local header signature for "${name}".`);
+      }
+
+      const localNameLen = lhView.getUint16(26, true);
+      const localExtraLen = lhView.getUint16(28, true);
+      const payloadStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+      const payloadEnd = payloadStart + uncompressedSize;
+
+      if (payloadEnd > cdOffset) {
+        throw new Error(`Corrupted archive: payload for "${name}" extends past central directory.`);
+      }
+
+      const entryBlob = blob.slice(payloadStart, payloadEnd);
+      const { checksum } = await hashBlobEntry(entryBlob, yieldState);
+      if (checksum !== expectedCrc) {
+        throw new Error(`Corrupted archive: CRC-32 checksum mismatch for "${name}".`);
+      }
+
+      entries.set(name, entryBlob);
+      ptr = entry.nextPtr;
+      await maybeYield(yieldState);
+    }
+
+    return entries;
+  }
+
+  // Fallback for mock Blob objects without slice()
+  const buf = await blob.arrayBuffer();
+  const len = buf.byteLength;
+  const view = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+  const { totalEntries, cdSize, cdOffset } = parseEocd(view, 0, len);
+
+  const cdView = new DataView(buf, cdOffset, cdSize);
+  const cdBytes = new Uint8Array(buf, cdOffset, cdSize);
+  let ptr = 0;
 
   for (let i = 0; i < totalEntries; i++) {
-    if (ptr + 46 > cdOffset + cdSize) {
-      throw new Error("Corrupted archive: truncated central directory header.");
-    }
-    if (view.getUint32(ptr, true) !== CENTRAL_DIR_SIGNATURE) {
-      throw new Error("Corrupted archive: invalid central directory signature.");
-    }
-
-    const compressionMethod = view.getUint16(ptr + 10, true);
-    if (compressionMethod !== 0) {
-      throw new Error(
-        `Unsupported archive compression method (${compressionMethod}); only uncompressed STORE archives are supported.`
-      );
-    }
-
-    const expectedCrc = view.getUint32(ptr + 16, true);
-    const compressedSize = view.getUint32(ptr + 20, true);
-    const uncompressedSize = view.getUint32(ptr + 24, true);
-    if (compressedSize !== uncompressedSize) {
-      throw new Error("Corrupted archive: STORE entry size mismatch.");
-    }
-
-    const nameLen = view.getUint16(ptr + 28, true);
-    const extraLen = view.getUint16(ptr + 30, true);
-    const commentLen = view.getUint16(ptr + 32, true);
-    const localHeaderOffset = view.getUint32(ptr + 42, true);
-
-    if (ptr + 46 + nameLen + extraLen + commentLen > cdOffset + cdSize) {
-      throw new Error("Corrupted archive: central directory entry exceeds directory bounds.");
-    }
-
-    const name = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+    const entry = parseCentralDirEntry(cdView, cdBytes, cdSize, ptr, decoder);
+    const { name, expectedCrc, uncompressedSize, localHeaderOffset } = entry;
 
     if (localHeaderOffset + 30 > cdOffset) {
       throw new Error(`Corrupted archive: local header for "${name}" is out of bounds.`);
@@ -388,15 +491,33 @@ export async function readZipBlob(blob: Blob): Promise<Map<string, Uint8Array>> 
       throw new Error(`Corrupted archive: payload for "${name}" extends past central directory.`);
     }
 
-    const payload = bytes.slice(payloadStart, payloadEnd);
-    const actualCrc = crc32(payload);
+    const payloadView = bytes.subarray(payloadStart, payloadEnd);
+    const actualCrc = crc32Finalize(
+      await hashUint8ArrayChunked(CRC32_INITIAL, payloadView, yieldState)
+    );
     if (actualCrc !== expectedCrc) {
       throw new Error(`Corrupted archive: CRC-32 checksum mismatch for "${name}".`);
     }
 
-    entries.set(name, payload);
-    ptr += 46 + nameLen + extraLen + commentLen;
+    entries.set(name, new Blob([payloadView]));
+    ptr = entry.nextPtr;
+    await maybeYield(yieldState);
   }
 
+  return entries;
+}
+
+/**
+ * Reads an uncompressed (STORE, method 0) ZIP archive from a Blob and verifies CRC-32 checksums.
+ * Returns a Map from entry filename to its raw Uint8Array payload.
+ */
+export async function readZipBlob(blob: Blob): Promise<Map<string, Uint8Array>> {
+  const blobEntries = await readZipBlobEntries(blob);
+  const entries = new Map<string, Uint8Array>();
+  const yieldState = createYieldState();
+  for (const [name, entryBlob] of blobEntries) {
+    entries.set(name, new Uint8Array(await entryBlob.arrayBuffer()));
+    await maybeYield(yieldState);
+  }
   return entries;
 }

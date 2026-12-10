@@ -8,7 +8,14 @@ import {
   type WorkspaceTab
 } from "../types/document";
 import { generateProjectId } from "./sessionStorage";
-import { createZipBlob, readZipBlob, type ZipEntryInput } from "./zipPackager";
+import {
+  createYieldState,
+  createZipBlob,
+  maybeYield,
+  readZipBlobEntries,
+  type YieldState,
+  type ZipEntryInput
+} from "./zipPackager";
 
 export const KROMA_ARCHIVE_EXTENSION = ".kroma";
 export const KROMA_MANIFEST_NAME = "manifest.json";
@@ -53,13 +60,39 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function base64ToUint8(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
+const BASE64_CHAR_CHUNK_SIZE = 512 * 1024; // Must be a multiple of 4
+
+async function base64ToUint8Async(b64: string, yieldState: YieldState): Promise<Uint8Array> {
+  const normalized = /[\t\n\f\r ]/.test(b64) ? b64.replace(/[\t\n\f\r ]+/g, "") : b64;
+  const len = normalized.length;
+  if (len === 0) {
+    return new Uint8Array(0);
   }
-  return bytes;
+  if (len % 4 === 1) {
+    throw new Error("Invalid base64 length");
+  }
+
+  const padding =
+    len % 4 === 0 ? (normalized.endsWith("==") ? 2 : normalized.endsWith("=") ? 1 : 0) : 0;
+  const totalBytes = Math.floor((len * 3) / 4) - padding;
+  const bytes = new Uint8Array(totalBytes);
+  let byteOffset = 0;
+
+  for (let charOffset = 0; charOffset < len; charOffset += BASE64_CHAR_CHUNK_SIZE) {
+    const charEnd = Math.min(charOffset + BASE64_CHAR_CHUNK_SIZE, len);
+    const chunk = normalized.slice(charOffset, charEnd);
+    const binary = atob(chunk);
+    if (charEnd < len && binary.length !== (chunk.length / 4) * 3) {
+      throw new Error("Unexpected base64 padding before end of input");
+    }
+    for (let i = 0; i < binary.length; i++) {
+      bytes[byteOffset + i] = binary.charCodeAt(i);
+    }
+    byteOffset += binary.length;
+    await maybeYield(yieldState);
+  }
+
+  return byteOffset === totalBytes ? bytes : bytes.subarray(0, byteOffset);
 }
 
 type SerializedMaskCommand =
@@ -85,11 +118,14 @@ function serializeMaskCommands(commands: MaskCommand[]): SerializedMaskCommand[]
   });
 }
 
-function deserializeMaskCommands(raw: unknown): MaskCommand[] {
+async function deserializeMaskCommands(raw: unknown): Promise<MaskCommand[]> {
   if (!Array.isArray(raw)) {
     throw new ProjectArchiveError("Invalid .kroma archive: mask commands must be an array.");
   }
-  return raw.map((item, idx) => {
+  const yieldState = createYieldState();
+  const commands: MaskCommand[] = [];
+  for (let idx = 0; idx < raw.length; idx++) {
+    const item = raw[idx];
     if (!item || typeof item !== "object" || typeof (item as { kind?: unknown }).kind !== "string") {
       throw new ProjectArchiveError(`Invalid .kroma archive: malformed mask command at index ${idx}.`);
     }
@@ -100,19 +136,22 @@ function deserializeMaskCommands(raw: unknown): MaskCommand[] {
       }
       let data: Uint8Array;
       try {
-        data = base64ToUint8(cmd.dataBase64);
+        data = await base64ToUint8Async(cmd.dataBase64, yieldState);
       } catch {
         throw new ProjectArchiveError(`Invalid .kroma archive: corrupted patch data at mask command ${idx}.`);
       }
-      return {
+      commands.push({
         kind: "patch",
         rect: cmd.rect as { x: number; y: number; w: number; h: number },
         data,
         mode: cmd.mode === "subtract" ? "subtract" : "add"
-      };
+      });
+    } else {
+      commands.push(item as MaskCommand);
     }
-    return item as MaskCommand;
-  });
+    await maybeYield(yieldState);
+  }
+  return commands;
 }
 
 interface ArchiveEditStateManifest {
@@ -284,22 +323,25 @@ export async function deserializeProjectArchive(
   blob: Blob,
   maxSourcePixels: number = MAX_SOURCE_PIXELS
 ): Promise<PersistedSession> {
-  let entries: Map<string, Uint8Array>;
+  let entries: Map<string, Blob>;
   try {
-    entries = await readZipBlob(blob);
+    entries = await readZipBlobEntries(blob);
   } catch (err) {
     const detail = err instanceof Error ? err.message : "Could not read ZIP structure.";
     throw new ProjectArchiveError(`Invalid .kroma project file: ${detail}`);
   }
 
-  const manifestBytes = entries.get(KROMA_MANIFEST_NAME);
-  if (!manifestBytes) {
+  const manifestBlob = entries.get(KROMA_MANIFEST_NAME);
+  if (!manifestBlob) {
     throw new ProjectArchiveError("Invalid .kroma project file: missing manifest.json.");
   }
 
   let rawManifest: unknown;
   try {
-    const text = new TextDecoder("utf-8").decode(manifestBytes);
+    const text =
+      typeof manifestBlob.text === "function"
+        ? await manifestBlob.text()
+        : new TextDecoder("utf-8").decode(new Uint8Array(await manifestBlob.arrayBuffer()));
     rawManifest = JSON.parse(text);
   } catch {
     throw new ProjectArchiveError("Invalid .kroma project file: manifest.json is not valid JSON.");
@@ -359,7 +401,7 @@ export async function deserializeProjectArchive(
     throw new ProjectArchiveError("Invalid .kroma project file: editStateIdx is out of bounds.");
   }
 
-  const commands = deserializeMaskCommands(m.document.mask.commands);
+  const commands = await deserializeMaskCommands(m.document.mask.commands);
   const commandIdx =
     typeof m.document.mask.commandIdx === "number" && Number.isInteger(m.document.mask.commandIdx)
       ? Math.max(0, Math.min(m.document.mask.commandIdx, commands.length))
@@ -370,12 +412,12 @@ export async function deserializeProjectArchive(
       throw new ProjectArchiveError(`Invalid .kroma project file: malformed edit state at index ${idx}.`);
     }
     validateDimensions(state.width, state.height, `edit state ${idx}`, maxSourcePixels);
-    const data = entries.get(state.file);
-    if (!data || data.byteLength === 0) {
+    const entryBlob = entries.get(state.file);
+    if (!entryBlob || entryBlob.size === 0) {
       throw new ProjectArchiveError(`Invalid .kroma project file: missing image payload "${state.file}".`);
     }
     return {
-      imageBlob: new Blob([data], { type: state.mimeType || "image/png" }),
+      imageBlob: entryBlob.slice(0, entryBlob.size, state.mimeType || "image/png"),
       width: state.width,
       height: state.height,
       crop: state.crop,
@@ -385,28 +427,30 @@ export async function deserializeProjectArchive(
 
   let checkpointBlob: Blob | undefined;
   if (m.document.mask.checkpointFile) {
-    const cpBytes = entries.get(m.document.mask.checkpointFile);
-    if (!cpBytes || cpBytes.byteLength === 0) {
+    const cpBlob = entries.get(m.document.mask.checkpointFile);
+    if (!cpBlob || cpBlob.size === 0) {
       throw new ProjectArchiveError(
         `Invalid .kroma project file: missing mask checkpoint "${m.document.mask.checkpointFile}".`
       );
     }
-    checkpointBlob = new Blob([cpBytes], {
-      type: m.document.mask.checkpointMimeType || "image/png"
-    });
+    checkpointBlob = cpBlob.slice(
+      0,
+      cpBlob.size,
+      m.document.mask.checkpointMimeType || "image/png"
+    );
   }
 
   let result: PersistedSession["result"];
   if (m.result) {
     validateDimensions(m.result.width, m.result.height, "result image", maxSourcePixels);
-    const resBytes = entries.get(m.result.file);
-    if (!resBytes || resBytes.byteLength === 0) {
+    const resBlob = entries.get(m.result.file);
+    if (!resBlob || resBlob.size === 0) {
       throw new ProjectArchiveError(
         `Invalid .kroma project file: missing result image "${m.result.file}".`
       );
     }
     result = {
-      blob: new Blob([resBytes], { type: m.result.mimeType || "image/png" }),
+      blob: resBlob.slice(0, resBlob.size, m.result.mimeType || "image/png"),
       width: m.result.width,
       height: m.result.height,
       showResult: Boolean(m.result.showResult)
@@ -415,9 +459,13 @@ export async function deserializeProjectArchive(
 
   let thumbnailBlob: Blob | undefined;
   if (m.thumbnail) {
-    const thumbBytes = entries.get(m.thumbnail.file);
-    if (thumbBytes && thumbBytes.byteLength > 0) {
-      thumbnailBlob = new Blob([thumbBytes], { type: m.thumbnail.mimeType || "image/jpeg" });
+    const thumbBlob = entries.get(m.thumbnail.file);
+    if (thumbBlob && thumbBlob.size > 0) {
+      thumbnailBlob = thumbBlob.slice(
+        0,
+        thumbBlob.size,
+        m.thumbnail.mimeType || "image/jpeg"
+      );
     }
   }
 
