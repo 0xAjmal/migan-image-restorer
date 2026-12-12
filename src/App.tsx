@@ -2296,12 +2296,8 @@ export default function App() {
     const mq = window.matchMedia("(pointer: coarse)");
     const syncPointer = () => setIsCoarsePointer(mq.matches);
     syncPointer();
-    if (typeof mq.addEventListener === "function") {
-      mq.addEventListener("change", syncPointer);
-      return () => mq.removeEventListener("change", syncPointer);
-    }
-    mq.addListener(syncPointer);
-    return () => mq.removeListener(syncPointer);
+    mq.addEventListener("change", syncPointer);
+    return () => mq.removeEventListener("change", syncPointer);
   }, []);
 
   useEffect(() => {
