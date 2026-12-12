@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type { MaskCommand } from "../types/document";
+import { MAX_MASK_COMMANDS, type MaskCommand } from "../types/document";
 import type { Rect } from "./maskRoi";
 import {
   drawCommand,
+  drawStrokePath,
+  MAX_STROKE_SEGMENT_STEPS,
+  MAX_STROKE_TOTAL_STEPS,
   replayMaskCommands,
   scanMaskBoundsFromCanvas,
   stepMaskCommand
@@ -213,5 +216,85 @@ describe("replayMaskCommands and drawCommand bounds tracking", () => {
     const bounded = scanMaskBoundsFromCanvas(canvas.ctx, width, height, { x: 30, y: 40, w: 50, h: 40 });
     expect(bounded).toEqual({ x: 40, y: 50, w: 20, h: 10 });
     expect(canvas.getImageDataCalls).toEqual([{ x: 30, y: 40, w: 50, h: 40 }]);
+  });
+
+  it("caps per-segment and total soft-stroke dab iterations in drawStrokePath", () => {
+    let gradientCalls = 0;
+    const mockCtx = {
+      fillStyle: "",
+      createRadialGradient() {
+        gradientCalls += 1;
+        return { addColorStop() {} };
+      },
+      beginPath() {},
+      arc() {},
+      fill() {}
+    } as unknown as CanvasRenderingContext2D;
+
+    // Single extreme segment: 1 initial dab + MAX_STROKE_SEGMENT_STEPS interpolated dabs
+    drawStrokePath(
+      mockCtx,
+      [
+        { x: 0, y: 0 },
+        { x: 200_000, y: 0 }
+      ],
+      2,
+      false,
+      50,
+      100
+    );
+    expect(gradientCalls).toBe(1 + MAX_STROKE_SEGMENT_STEPS);
+
+    // Multi-segment extreme stroke: capped at 1 initial dab + MAX_STROKE_TOTAL_STEPS
+    gradientCalls = 0;
+    const extremePoints = Array.from({ length: 10 }, (_, idx) => ({
+      x: idx % 2 === 0 ? 0 : 200_000,
+      y: 0
+    }));
+    drawStrokePath(mockCtx, extremePoints, 2, false, 50, 100);
+    expect(gradientCalls).toBe(1 + MAX_STROKE_TOTAL_STEPS);
+  });
+
+  it("ignores non-finite coordinates and invalid brush parameters in drawStrokePath", () => {
+    let gradientCalls = 0;
+    const mockCtx = {
+      fillStyle: "",
+      createRadialGradient() {
+        gradientCalls += 1;
+        return { addColorStop() {} };
+      },
+      beginPath() {},
+      arc() {},
+      fill() {}
+    } as unknown as CanvasRenderingContext2D;
+
+    drawStrokePath(
+      mockCtx,
+      [
+        { x: Number.NaN, y: 0 },
+        { x: Number.POSITIVE_INFINITY, y: 0 }
+      ],
+      2,
+      false,
+      50,
+      100
+    );
+    expect(gradientCalls).toBe(0);
+
+    drawStrokePath(mockCtx, [{ x: 0, y: 0 }], Number.NaN, false, 50, 100);
+    expect(gradientCalls).toBe(0);
+  });
+
+  it("caps replayed commands at MAX_MASK_COMMANDS in replayMaskCommands", () => {
+    const width = 32;
+    const height = 32;
+    const canvas = createMockMaskCanvas(width, height);
+    const commands: MaskCommand[] = Array.from({ length: MAX_MASK_COMMANDS + 25 }, (_, idx) =>
+      idx < MAX_MASK_COMMANDS ? { kind: "clear" } : { kind: "selectAll" }
+    );
+
+    const bounds = replayMaskCommands(canvas.ctx, width, height, commands);
+    // The trailing selectAll commands beyond MAX_MASK_COMMANDS must not be executed
+    expect(bounds).toBeNull();
   });
 });

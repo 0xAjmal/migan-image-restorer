@@ -1,12 +1,17 @@
 import {
+  MAX_MASK_COMMANDS,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
   type MaskCommand,
+  type MorphOp,
   type PersistedEditState,
   type PersistedSession,
+  type Point,
+  type SelectionMode,
   type WorkspaceTab
 } from "../types/document";
+import type { Rect } from "./maskRoi";
 import { generateProjectId } from "./sessionStorage";
 import {
   createYieldState,
@@ -118,9 +123,82 @@ function serializeMaskCommands(commands: MaskCommand[]): SerializedMaskCommand[]
   });
 }
 
-async function deserializeMaskCommands(raw: unknown): Promise<MaskCommand[]> {
+export const MAX_MASK_COMMAND_POINTS = 10_000;
+export const MIN_MASK_BRUSH_SIZE = 1;
+export const MAX_MASK_BRUSH_SIZE = 512;
+export const MIN_MASK_MORPH_RADIUS = 1;
+export const MAX_MASK_MORPH_RADIUS = 64;
+
+const DEFAULT_COORD_MARGIN = 64;
+const VALID_MORPH_OPS = new Set<MorphOp>(["grow", "shrink", "smooth", "fillHoles"]);
+const VALID_SELECTION_MODES = new Set<SelectionMode>(["add", "subtract"]);
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function validatePoint(
+  raw: unknown,
+  width: number,
+  height: number,
+  margin: number,
+  label: string
+): Point {
+  if (!raw || typeof raw !== "object") {
+    throw new ProjectArchiveError(`Invalid .kroma archive: malformed point in ${label}.`);
+  }
+  const { x, y } = raw as { x?: unknown; y?: unknown };
+  if (!isFiniteNumber(x) || !isFiniteNumber(y)) {
+    throw new ProjectArchiveError(`Invalid .kroma archive: non-finite coordinates in ${label}.`);
+  }
+  if (x < -margin || x > width + margin || y < -margin || y > height + margin) {
+    throw new ProjectArchiveError(`Invalid .kroma archive: coordinates out of bounds in ${label}.`);
+  }
+  return { x, y };
+}
+
+function validateRect(
+  raw: unknown,
+  width: number,
+  height: number,
+  margin: number,
+  label: string
+): Rect {
+  if (!raw || typeof raw !== "object") {
+    throw new ProjectArchiveError(`Invalid .kroma archive: malformed rect in ${label}.`);
+  }
+  const { x, y, w, h } = raw as { x?: unknown; y?: unknown; w?: unknown; h?: unknown };
+  if (!isFiniteNumber(x) || !isFiniteNumber(y) || !isFiniteNumber(w) || !isFiniteNumber(h)) {
+    throw new ProjectArchiveError(`Invalid .kroma archive: non-finite rect fields in ${label}.`);
+  }
+  if (w < 0 || h < 0) {
+    throw new ProjectArchiveError(`Invalid .kroma archive: negative rect dimensions in ${label}.`);
+  }
+  if (
+    x < -margin ||
+    y < -margin ||
+    x > width + margin ||
+    y > height + margin ||
+    x + w > width + margin ||
+    y + h > height + margin
+  ) {
+    throw new ProjectArchiveError(`Invalid .kroma archive: rect out of bounds in ${label}.`);
+  }
+  return { x, y, w, h };
+}
+
+async function deserializeMaskCommands(
+  raw: unknown,
+  width: number,
+  height: number
+): Promise<MaskCommand[]> {
   if (!Array.isArray(raw)) {
     throw new ProjectArchiveError("Invalid .kroma archive: mask commands must be an array.");
+  }
+  if (raw.length > MAX_MASK_COMMANDS) {
+    throw new ProjectArchiveError(
+      `Invalid .kroma archive: mask command count (${raw.length}) exceeds maximum of ${MAX_MASK_COMMANDS}.`
+    );
   }
   const yieldState = createYieldState();
   const commands: MaskCommand[] = [];
@@ -130,24 +208,122 @@ async function deserializeMaskCommands(raw: unknown): Promise<MaskCommand[]> {
       throw new ProjectArchiveError(`Invalid .kroma archive: malformed mask command at index ${idx}.`);
     }
     const cmd = item as Record<string, unknown>;
-    if (cmd.kind === "patch") {
-      if (typeof cmd.dataBase64 !== "string") {
-        throw new ProjectArchiveError(`Invalid .kroma archive: missing patch data at mask command ${idx}.`);
+    const label = `mask command ${idx}`;
+    switch (cmd.kind) {
+      case "stroke": {
+        if (typeof cmd.eraser !== "boolean") {
+          throw new ProjectArchiveError(`Invalid .kroma archive: invalid eraser flag at ${label}.`);
+        }
+        if (
+          !isFiniteNumber(cmd.brush) ||
+          cmd.brush < MIN_MASK_BRUSH_SIZE ||
+          cmd.brush > MAX_MASK_BRUSH_SIZE
+        ) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: brush size out of range at ${label}.`);
+        }
+        if (!isFiniteNumber(cmd.hardness) || cmd.hardness < 0 || cmd.hardness > 100) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: hardness out of range at ${label}.`);
+        }
+        if (!isFiniteNumber(cmd.opacity) || cmd.opacity < 0 || cmd.opacity > 100) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: opacity out of range at ${label}.`);
+        }
+        if (!Array.isArray(cmd.points)) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: stroke points must be an array at ${label}.`);
+        }
+        if (cmd.points.length > MAX_MASK_COMMAND_POINTS) {
+          throw new ProjectArchiveError(
+            `Invalid .kroma archive: stroke point count (${cmd.points.length}) exceeds maximum of ${MAX_MASK_COMMAND_POINTS} at ${label}.`
+          );
+        }
+        const margin = cmd.brush;
+        const points: Point[] = [];
+        for (let pIdx = 0; pIdx < cmd.points.length; pIdx++) {
+          points.push(validatePoint(cmd.points[pIdx], width, height, margin, label));
+        }
+        commands.push({
+          kind: "stroke",
+          eraser: cmd.eraser,
+          brush: cmd.brush,
+          hardness: cmd.hardness,
+          opacity: cmd.opacity,
+          points
+        });
+        break;
       }
-      let data: Uint8Array;
-      try {
-        data = await base64ToUint8Async(cmd.dataBase64, yieldState);
-      } catch {
-        throw new ProjectArchiveError(`Invalid .kroma archive: corrupted patch data at mask command ${idx}.`);
+      case "box": {
+        const rect = validateRect(cmd.rect, width, height, DEFAULT_COORD_MARGIN, label);
+        commands.push({ kind: "box", rect });
+        break;
       }
-      commands.push({
-        kind: "patch",
-        rect: cmd.rect as { x: number; y: number; w: number; h: number },
-        data,
-        mode: cmd.mode === "subtract" ? "subtract" : "add"
-      });
-    } else {
-      commands.push(item as MaskCommand);
+      case "lasso": {
+        if (!Array.isArray(cmd.points)) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: lasso points must be an array at ${label}.`);
+        }
+        if (cmd.points.length > MAX_MASK_COMMAND_POINTS) {
+          throw new ProjectArchiveError(
+            `Invalid .kroma archive: lasso point count (${cmd.points.length}) exceeds maximum of ${MAX_MASK_COMMAND_POINTS} at ${label}.`
+          );
+        }
+        const points: Point[] = [];
+        for (let pIdx = 0; pIdx < cmd.points.length; pIdx++) {
+          points.push(validatePoint(cmd.points[pIdx], width, height, DEFAULT_COORD_MARGIN, label));
+        }
+        commands.push({ kind: "lasso", points });
+        break;
+      }
+      case "patch": {
+        const rect = validateRect(cmd.rect, width, height, DEFAULT_COORD_MARGIN, label);
+        if (typeof cmd.mode !== "string" || !VALID_SELECTION_MODES.has(cmd.mode as SelectionMode)) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: invalid patch mode at ${label}.`);
+        }
+        if (typeof cmd.dataBase64 !== "string") {
+          throw new ProjectArchiveError(`Invalid .kroma archive: missing patch data at ${label}.`);
+        }
+        let data: Uint8Array;
+        try {
+          data = await base64ToUint8Async(cmd.dataBase64, yieldState);
+        } catch {
+          throw new ProjectArchiveError(`Invalid .kroma archive: corrupted patch data at ${label}.`);
+        }
+        commands.push({
+          kind: "patch",
+          rect,
+          data,
+          mode: cmd.mode as SelectionMode
+        });
+        break;
+      }
+      case "morph": {
+        if (typeof cmd.op !== "string" || !VALID_MORPH_OPS.has(cmd.op as MorphOp)) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: invalid morph operation at ${label}.`);
+        }
+        if (
+          !isFiniteNumber(cmd.radius) ||
+          cmd.radius < MIN_MASK_MORPH_RADIUS ||
+          cmd.radius > MAX_MASK_MORPH_RADIUS
+        ) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: morph radius out of range at ${label}.`);
+        }
+        commands.push({
+          kind: "morph",
+          op: cmd.op as MorphOp,
+          radius: cmd.radius
+        });
+        break;
+      }
+      case "invert":
+        commands.push({ kind: "invert" });
+        break;
+      case "selectAll":
+        commands.push({ kind: "selectAll" });
+        break;
+      case "clear":
+        commands.push({ kind: "clear" });
+        break;
+      default:
+        throw new ProjectArchiveError(
+          `Invalid .kroma archive: unknown mask command kind "${cmd.kind}" at ${label}.`
+        );
     }
     await maybeYield(yieldState);
   }
@@ -401,7 +577,11 @@ export async function deserializeProjectArchive(
     throw new ProjectArchiveError("Invalid .kroma project file: editStateIdx is out of bounds.");
   }
 
-  const commands = await deserializeMaskCommands(m.document.mask.commands);
+  const commands = await deserializeMaskCommands(
+    m.document.mask.commands,
+    m.document.working.width,
+    m.document.working.height
+  );
   const commandIdx =
     typeof m.document.mask.commandIdx === "number" && Number.isInteger(m.document.mask.commandIdx)
       ? Math.max(0, Math.min(m.document.mask.commandIdx, commands.length))

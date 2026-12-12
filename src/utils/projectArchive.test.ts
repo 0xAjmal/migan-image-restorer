@@ -1,11 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { MAX_SOURCE_PIXELS, SESSION_SCHEMA_VERSION, type PersistedSession } from "../types/document";
+import {
+  MAX_MASK_COMMANDS,
+  MAX_SOURCE_PIXELS,
+  SESSION_SCHEMA_VERSION,
+  type MaskCommand,
+  type PersistedSession
+} from "../types/document";
 import {
   buildKromaFileName,
   deserializeProjectArchive,
   isKromaArchiveFile,
   KROMA_ARCHIVE_FORMAT,
   KROMA_MANIFEST_NAME,
+  MAX_MASK_COMMAND_POINTS,
   ProjectArchiveError,
   serializeProjectArchive
 } from "./projectArchive";
@@ -367,5 +374,228 @@ describe("projectArchive", () => {
     }
 
     expect(maxGapMs).toBeLessThan(50);
+  });
+
+  async function buildArchiveWithRawMask(
+    maskSection: unknown,
+    width = 1,
+    height = 1,
+    rawManifestJson?: string
+  ): Promise<Blob> {
+    const manifest = {
+      format: KROMA_ARCHIVE_FORMAT,
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      workspace: "restore",
+      document: {
+        id: "1",
+        original: { fileName: "tiny.png", width, height, format: "image/png" },
+        working: { width, height },
+        operations: [],
+        mask: maskSection
+      },
+      editStates: [
+        { file: "states/state-0.png", mimeType: "image/png", width, height }
+      ],
+      editStateIdx: 0
+    };
+    const json = rawManifestJson ?? JSON.stringify(manifest);
+    return createZipBlob([
+      { name: KROMA_MANIFEST_NAME, blob: new Blob([json], { type: "application/json" }) },
+      { name: "states/state-0.png", blob: new Blob([makeBytes("img")], { type: "image/png" }) }
+    ]);
+  }
+
+  it("rejects .kroma archives with extreme stroke coordinates on a 1x1 canvas", async () => {
+    const zip = await buildArchiveWithRawMask(
+      {
+        commands: [
+          {
+            kind: "stroke",
+            eraser: false,
+            brush: 2,
+            hardness: 50,
+            opacity: 100,
+            points: [
+              { x: 0, y: 0 },
+              { x: 200000, y: 0 }
+            ]
+          }
+        ],
+        commandIdx: 1
+      },
+      1,
+      1
+    );
+
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(/out of bounds/i);
+  });
+
+  it("rejects .kroma archives with NaN or Infinity coordinates", async () => {
+    // 1e309 parses as Infinity in JSON.parse
+    const rawInfinityJson = JSON.stringify({
+      format: KROMA_ARCHIVE_FORMAT,
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      workspace: "restore",
+      document: {
+        id: "1",
+        original: { fileName: "tiny.png", width: 100, height: 100, format: "image/png" },
+        working: { width: 100, height: 100 },
+        operations: [],
+        mask: {
+          commands: [
+            {
+              kind: "stroke",
+              eraser: false,
+              brush: 8,
+              hardness: 50,
+              opacity: 100,
+              points: [{ x: 0, y: 0 }, { x: "__INF__", y: 10 }]
+            }
+          ],
+          commandIdx: 1
+        }
+      },
+      editStates: [
+        { file: "states/state-0.png", mimeType: "image/png", width: 100, height: 100 }
+      ],
+      editStateIdx: 0
+    }).replace('"__INF__"', "1e309");
+
+    const infZip = await buildArchiveWithRawMask(null, 100, 100, rawInfinityJson);
+    await expect(deserializeProjectArchive(infZip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(infZip)).rejects.toThrow(/non-finite/i);
+
+    const nanLikeZip = await buildArchiveWithRawMask(
+      {
+        commands: [
+          {
+            kind: "stroke",
+            eraser: false,
+            brush: 8,
+            hardness: 50,
+            opacity: 100,
+            points: [{ x: null, y: 10 }]
+          }
+        ],
+        commandIdx: 1
+      },
+      100,
+      100
+    );
+    await expect(deserializeProjectArchive(nanLikeZip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(nanLikeZip)).rejects.toThrow(/non-finite/i);
+  });
+
+  it("rejects .kroma archives with unknown command kinds", async () => {
+    const zip = await buildArchiveWithRawMask(
+      {
+        commands: [{ kind: "executeScript", payload: "bad" }],
+        commandIdx: 1
+      },
+      100,
+      100
+    );
+
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(/unknown mask command kind/i);
+  });
+
+  it("rejects .kroma archives with oversized command arrays or point arrays", async () => {
+    const tooManyCommands = Array.from({ length: MAX_MASK_COMMANDS + 1 }, () => ({
+      kind: "clear"
+    }));
+    const oversizedCmdZip = await buildArchiveWithRawMask(
+      { commands: tooManyCommands, commandIdx: tooManyCommands.length },
+      100,
+      100
+    );
+    await expect(deserializeProjectArchive(oversizedCmdZip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(oversizedCmdZip)).rejects.toThrow(/exceeds maximum/i);
+
+    const tooManyPoints = Array.from({ length: MAX_MASK_COMMAND_POINTS + 1 }, () => ({
+      x: 1,
+      y: 1
+    }));
+    const oversizedPtsZip = await buildArchiveWithRawMask(
+      {
+        commands: [
+          {
+            kind: "stroke",
+            eraser: false,
+            brush: 8,
+            hardness: 50,
+            opacity: 100,
+            points: tooManyPoints
+          }
+        ],
+        commandIdx: 1
+      },
+      100,
+      100
+    );
+    await expect(deserializeProjectArchive(oversizedPtsZip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(oversizedPtsZip)).rejects.toThrow(/point count/i);
+  });
+
+  it("rejects out-of-range brush, hardness, opacity, morph radius, and out-of-bounds box/lasso/patch commands", async () => {
+    const badCases: unknown[] = [
+      { kind: "stroke", eraser: false, brush: 0, hardness: 50, opacity: 100, points: [{ x: 1, y: 1 }] },
+      { kind: "stroke", eraser: false, brush: 1000, hardness: 50, opacity: 100, points: [{ x: 1, y: 1 }] },
+      { kind: "stroke", eraser: false, brush: 10, hardness: 150, opacity: 100, points: [{ x: 1, y: 1 }] },
+      { kind: "stroke", eraser: false, brush: 10, hardness: 50, opacity: -5, points: [{ x: 1, y: 1 }] },
+      { kind: "morph", op: "grow", radius: 0 },
+      { kind: "morph", op: "grow", radius: 500 },
+      { kind: "morph", op: "explode", radius: 2 },
+      { kind: "box", rect: { x: 0, y: 0, w: 200000, h: 10 } },
+      { kind: "lasso", points: [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 50000, y: 10 }] },
+      { kind: "patch", rect: { x: -500, y: 0, w: 2, h: 2 }, dataBase64: "AAAA", mode: "add" }
+    ];
+
+    for (const badCmd of badCases) {
+      const zip = await buildArchiveWithRawMask({ commands: [badCmd], commandIdx: 1 }, 100, 100);
+      await expect(deserializeProjectArchive(zip)).rejects.toThrow(ProjectArchiveError);
+    }
+  });
+
+  it("accepts legitimate edge strokes within brush margin and up to MAX_MASK_COMMANDS commands", async () => {
+    const commands: MaskCommand[] = [
+      {
+        kind: "stroke",
+        eraser: false,
+        brush: 20,
+        hardness: 50,
+        opacity: 80,
+        points: [
+          { x: -15, y: -10 },
+          { x: 115, y: 110 }
+        ]
+      },
+      { kind: "box", rect: { x: 5, y: 5, w: 20, h: 20 } },
+      {
+        kind: "lasso",
+        points: [
+          { x: 0, y: 0 },
+          { x: 50, y: 0 },
+          { x: 25, y: 50 }
+        ]
+      },
+      { kind: "morph", op: "grow", radius: 4 },
+      { kind: "invert" },
+      { kind: "selectAll" },
+      { kind: "clear" }
+    ];
+    while (commands.length < MAX_MASK_COMMANDS) {
+      commands.push({ kind: "clear" });
+    }
+
+    const zip = await buildArchiveWithRawMask(
+      { commands, commandIdx: MAX_MASK_COMMANDS },
+      100,
+      100
+    );
+    const restored = await deserializeProjectArchive(zip);
+    expect(restored.document.mask.commands).toHaveLength(MAX_MASK_COMMANDS);
+    expect(restored.document.mask.commandIdx).toBe(MAX_MASK_COMMANDS);
   });
 });

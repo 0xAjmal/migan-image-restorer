@@ -12,6 +12,7 @@ import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
 import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
 import {
+  MAX_MASK_COMMANDS,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -281,7 +282,7 @@ function formatSignedValue(v: number): string {
   return v > 0 ? `+${v}` : String(v);
 }
 
-const MAX_COMMANDS = 100;
+const MAX_COMMANDS = MAX_MASK_COMMANDS;
 const MAX_CUTOUT_COMMANDS = 40;
 const SELECTION_WORKER_PIXELS = 250_000;
 const LARGE_IMAGE_PIXELS = 4_000_000;
@@ -1114,7 +1115,8 @@ export default function App() {
       const mask = maskCanvas.current;
       if (!mask) return;
       const mctx = mask.getContext("2d", { willReadFrequently: true })!;
-      const cmds = commandsRef.current.slice(0, count);
+      const cappedCount = Math.max(0, Math.min(count, MAX_COMMANDS, commandsRef.current.length));
+      const cmds = commandsRef.current.slice(0, cappedCount);
       const nextBounds = replayMaskCommands(mctx, mask.width, mask.height, cmds, {
         checkpointMask: checkpointMaskRef.current,
         checkpointBounds: checkpointBoundsRef.current
@@ -2574,7 +2576,7 @@ export default function App() {
           decoded.checkpoint.height
         )
       : null;
-    commandsRef.current = [...session.document.mask.commands];
+    commandsRef.current = session.document.mask.commands.slice(0, MAX_COMMANDS);
     commandIdxRef.current = Math.max(
       0,
       Math.min(session.document.mask.commandIdx, commandsRef.current.length)
