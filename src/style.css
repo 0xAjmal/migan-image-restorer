@@ -364,6 +364,31 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .est-meta b { color: var(--accent-primary); }
 .est-meta small { font-size: 10px; color: var(--text-muted); }
 
+.file-meta-sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 3px; }
+.file-meta-sub > span { margin-top: 0; }
+.metadata-popover-anchor { position: relative; display: inline-flex; align-items: center; }
+.metadata-trigger-btn { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; min-height: 20px; border-radius: 999px; border: 1px solid var(--border-control); background: var(--surface-pill); color: var(--text-secondary); font: 500 10px 'DM Mono'; cursor: pointer; transition: border-color .15s, color .15s, background .15s; }
+.metadata-trigger-btn:hover, .metadata-trigger-btn.active { border-color: var(--accent-primary); color: var(--text-bright); background: var(--surface-pill-active); }
+.metadata-trigger-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--status-warning-dot); flex-shrink: 0; }
+.metadata-popover { position: absolute; top: calc(100% + 8px); left: 0; z-index: 45; width: min(320px, calc(100vw - 32px)); box-shadow: var(--shadow-modal); border-radius: 10px; }
+
+.metadata-inspector { background: var(--surface-card); border: 1px solid var(--border-decorative); border-radius: 10px; overflow: hidden; }
+.metadata-inspector-head { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 12px; background: var(--surface-panel); border: 0; color: var(--text-heading); font: 600 12px Manrope; text-align: left; cursor: pointer; transition: background .15s; }
+.metadata-inspector-head:hover { background: var(--surface-subtle); }
+.metadata-inspector-head.static { cursor: default; }
+.metadata-inspector-head.static:hover { background: var(--surface-panel); }
+.metadata-inspector-title { color: var(--text-heading); }
+.metadata-inspector-chevron { color: var(--text-secondary); font-size: 11px; line-height: 1; }
+.metadata-inspector-body { border-top: 1px solid var(--border-decorative); padding: 4px 12px 10px; display: flex; flex-direction: column; }
+.metadata-inspector-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--border-decorative-subtle); }
+.metadata-inspector-row:last-of-type { border-bottom: 0; padding-bottom: 2px; }
+.metadata-inspector-label { font-size: 11px; color: var(--text-secondary); flex-shrink: 0; }
+.metadata-inspector-value { font: 11px 'DM Mono'; color: var(--text-bright); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; font-variant-numeric: tabular-nums; }
+.metadata-inspector-value.metadata-muted { color: var(--text-muted); }
+.metadata-inspector-value.metadata-gps-warn { color: var(--status-warning-text); }
+.metadata-inspector-note { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-decorative-subtle); font-size: 10px; line-height: 1.4; color: var(--text-muted); }
+.metadata-inspector-note.warn { color: var(--status-warning-text); }
+
 @media (max-width: 760px) {
   .app-shell { padding: 0 12px 24px; }
   .topbar { padding: 12px 0; gap: 10px 12px; }

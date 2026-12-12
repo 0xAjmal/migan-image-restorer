@@ -7,6 +7,7 @@ import { ExportModal } from "./components/ExportModal";
 import { HistogramView } from "./components/HistogramView";
 import { HslPanel } from "./components/HslPanel";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
+import { MetadataInspector } from "./components/MetadataInspector";
 import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
@@ -62,6 +63,14 @@ import {
   writeCanvasToClipboard
 } from "./utils/clipboard";
 import { applyCloneDab, applyCloneStrokeSegment, compositeMaskedRegion } from "./utils/compositing";
+import {
+  DEFAULT_METADATA_POLICY,
+  compactMetadataForPersistence,
+  extractImageMetadata,
+  formatStudioFooterMetadataStatus,
+  type ExtractedMetadata,
+  type MetadataPolicy
+} from "./utils/imageMetadata";
 import {
   computeHealRoi,
   extractHealRoiBuffers,
@@ -605,6 +614,9 @@ export default function App() {
   const [fileName, setFileName] = useState("");
   const [dimensions, setDimensions] = useState("");
   const [imgInfo, setImgInfo] = useState("");
+  const [sourceMetadata, setSourceMetadata] = useState<ExtractedMetadata | null>(null);
+  const [metadataPolicy, setMetadataPolicy] = useState<MetadataPolicy>(DEFAULT_METADATA_POLICY);
+  const [showMetadataInspector, setShowMetadataInspector] = useState(false);
   const [tool, setTool] = useState<Tool>("brush");
   const [retouchSettings, setRetouchSettings] = useState<Record<RetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
   const [retouchSource, setRetouchSource] = useState<Point | null>(null);
@@ -975,7 +987,8 @@ export default function App() {
             fileName: doc.original.fileName,
             width: doc.original.width,
             height: doc.original.height,
-            format: doc.original.format
+            format: doc.original.format,
+            metadata: doc.original.metadata
           },
           working: { ...doc.working },
           operations: [...doc.operations],
@@ -2451,6 +2464,8 @@ export default function App() {
 
       const projectId = generateProjectId();
       deletedActiveProjectRef.current = false;
+      setSourceMetadata(null);
+      setShowMetadataInspector(false);
       docRef.current = {
         id: projectId,
         original: {
@@ -2465,6 +2480,24 @@ export default function App() {
         mask: { commands: [] }
       };
       setActiveProjectId(projectId);
+
+      const loadDocId = docIdRef.current;
+      void extractImageMetadata(file, resolvedMime)
+        .then(extracted => {
+          if (docIdRef.current !== loadDocId) return;
+          const compacted = extracted ? compactMetadataForPersistence(extracted) : null;
+          if (docRef.current && docRef.current.id === projectId) {
+            docRef.current.original.metadata = compacted ?? undefined;
+          }
+          setSourceMetadata(compacted);
+          if (compacted) {
+            scheduleAutosave();
+          }
+        })
+        .catch(() => {
+          if (docIdRef.current !== loadDocId) return;
+          setSourceMetadata(null);
+        });
 
       const sizeStr = file.size >= 1048576 ? `${(file.size / 1048576).toFixed(2)} MB` : `${Math.round(file.size / 1024)} KB`;
       const infoStr = `${formatLabel} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`;
@@ -2556,12 +2589,15 @@ export default function App() {
         blob: session.editStates[0].imageBlob,
         width: session.document.original.width,
         height: session.document.original.height,
-        format: session.document.original.format
+        format: session.document.original.format,
+        metadata: session.document.original.metadata
       },
       working: { ...session.document.working },
       operations: [...session.document.operations],
       mask: { commands: [...session.document.mask.commands] }
     };
+    setSourceMetadata(session.document.original.metadata ?? null);
+    setShowMetadataInspector(false);
     setActiveProjectId(session.id);
 
     loadWorkingCanvas(activeState.canvas, activeState.crop);
@@ -6952,7 +6988,35 @@ export default function App() {
               />
               <div className="file-meta">
                 <strong title={fileName || undefined}>{fileName || "No image selected"}</strong>
-                <span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span>
+                <div className="file-meta-sub">
+                  <span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span>
+                  {fileName && (
+                    <div className="metadata-popover-anchor">
+                      <button
+                        type="button"
+                        className={`metadata-trigger-btn${showMetadataInspector ? " active" : ""}`}
+                        aria-expanded={showMetadataInspector}
+                        aria-label="Inspect image metadata"
+                        onClick={() => setShowMetadataInspector(v => !v)}
+                      >
+                        {sourceMetadata?.summary.hasGps && (
+                          <span className="metadata-trigger-dot" aria-hidden="true" />
+                        )}
+                        Metadata
+                      </button>
+                      {showMetadataInspector && (
+                        <div className="metadata-popover" role="region" aria-label="Image metadata inspector">
+                          <MetadataInspector
+                            metadata={sourceMetadata}
+                            policy={metadataPolicy}
+                            collapsible={false}
+                            onClose={() => setShowMetadataInspector(false)}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
               {saveStatusLabel && (fileName || saveStatus === "quota" || saveStatus === "unavailable") && (
                 <span
@@ -9434,7 +9498,7 @@ export default function App() {
         </div>
       </section>
 
-      <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
+      <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. {formatStudioFooterMetadataStatus(metadataPolicy)}</footer>
 
       {pendingWorkspaceTab && (
         <div
@@ -9576,6 +9640,9 @@ export default function App() {
           sourceCanvas={exportSource}
           defaultName={fileName}
           sourceHasTransparency={exportSourceHasTransparency}
+          metadata={sourceMetadata}
+          metadataPolicy={metadataPolicy}
+          onMetadataPolicyChange={setMetadataPolicy}
           onClose={() => setShowExport(false)}
           onSaveProjectArchive={exportCurrentProjectArchive}
         />

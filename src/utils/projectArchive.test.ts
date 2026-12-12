@@ -368,4 +368,33 @@ describe("projectArchive", () => {
 
     expect(maxGapMs).toBeLessThan(50);
   });
+
+  it("preserves extracted original metadata across .kroma serialize/deserialize round-trips", async () => {
+    const iccBytes = new Uint8Array([0x00, 0x00, 0x00, 0x80, 0x61, 0x63, 0x73, 0x70]);
+    const session = makeFullSession();
+    session.document.original.metadata = {
+      sourceFormat: "image/jpeg",
+      icc: iccBytes,
+      summary: {
+        camera: "Fujifilm X-T5 · 35mm f/1.4",
+        dateTaken: "2024-08-14 17:42:10",
+        colorProfile: "Display P3 (ICC)",
+        attribution: "A. Rivera",
+        hasGps: true,
+        hasExif: true,
+        hasIptc: true,
+        hasIcc: true,
+        hasXmp: false
+      },
+      totalBytes: iccBytes.byteLength
+    };
+
+    const archiveBlob = await serializeProjectArchive(session);
+    const restored = await deserializeProjectArchive(archiveBlob);
+
+    expect(restored.document.original.metadata).toBeDefined();
+    expect(restored.document.original.metadata?.summary.camera).toBe("Fujifilm X-T5 · 35mm f/1.4");
+    expect(restored.document.original.metadata?.summary.hasGps).toBe(true);
+    expect(restored.document.original.metadata?.icc).toEqual(iccBytes);
+  });
 });

@@ -229,6 +229,9 @@ export function estimateSessionBytes(session: PersistedSession): number {
   if (session.thumbnailBlob) {
     bytes += session.thumbnailBlob.size;
   }
+  if (session.document.original.metadata) {
+    bytes += session.document.original.metadata.totalBytes;
+  }
   // Direct byte estimate for mask commands and metadata (avoids JSON.stringify on Uint8Array patches)
   bytes += estimateMaskCommandsBytes(session.document.mask.commands);
   return bytes;

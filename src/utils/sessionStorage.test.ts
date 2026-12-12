@@ -1022,4 +1022,52 @@ describe("sessionStorage dual-store summaries", () => {
     expect(lib.summaries.length).toBe(1);
     expect(lib.summaries[0].estimatedBytes).toBe(estimateSessionBytes(loaded!));
   });
+
+  it("persists and restores document.original.metadata and counts its byte budget", async () => {
+    const mock = createMockIndexedDB();
+    const baseSession = makeSession([4_000], 0);
+    const bytesWithoutMeta = estimateSessionBytes(baseSession);
+
+    const iccBytes = new Uint8Array(2048);
+    iccBytes.fill(0x42);
+    const sessionWithMeta: PersistedSession = {
+      ...baseSession,
+      id: "meta-session-1",
+      document: {
+        ...baseSession.document,
+        id: "meta-session-1",
+        original: {
+          ...baseSession.document.original,
+          metadata: {
+            sourceFormat: "image/jpeg",
+            icc: iccBytes,
+            summary: {
+              camera: "Fujifilm X-T5",
+              dateTaken: "2024-08-14 17:42:10",
+              colorProfile: "Display P3 (ICC)",
+              hasGps: true,
+              hasExif: true,
+              hasIptc: false,
+              hasIcc: true,
+              hasXmp: false
+            },
+            totalBytes: iccBytes.byteLength
+          }
+        }
+      }
+    };
+
+    expect(estimateSessionBytes(sessionWithMeta)).toBe(bytesWithoutMeta + 2048);
+
+    const saveRes = await saveSessionRecord(sessionWithMeta, {
+      indexedDBFactory: mock.factory,
+      budgetBytes: 100_000
+    });
+    expect(saveRes.ok).toBe(true);
+
+    const loaded = await loadSessionById("meta-session-1", mock.factory);
+    expect(loaded?.document.original.metadata?.summary.camera).toBe("Fujifilm X-T5");
+    expect(loaded?.document.original.metadata?.summary.hasGps).toBe(true);
+    expect(loaded?.document.original.metadata?.icc?.byteLength).toBe(2048);
+  });
 });

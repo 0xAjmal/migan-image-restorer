@@ -3,6 +3,12 @@ import { applySharpenAndGrain } from "./compositing";
 import { applyAlphaMatteToRgba, refineAlphaMatte } from "./cutout";
 import { encodeCanvasWithTargetSize, type ExportFormat } from "./exportImage";
 import {
+  DEFAULT_METADATA_POLICY,
+  extractImageMetadata,
+  type ExtractedMetadata,
+  type MetadataPolicy
+} from "./imageMetadata";
+import {
   applyCanvasAdjustments,
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
@@ -111,6 +117,7 @@ export interface BatchRecipe {
     suffix: string;
     bgMode: BatchBgMode;
     customBg: string;
+    metadataPolicy: MetadataPolicy;
   };
 }
 
@@ -170,7 +177,8 @@ export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
     targetKb: "",
     suffix: "-restored",
     bgMode: "transparent",
-    customBg: "#f4f4f5"
+    customBg: "#f4f4f5",
+    metadataPolicy: DEFAULT_METADATA_POLICY
   }
 };
 
@@ -270,7 +278,8 @@ export interface BatchRunnerDeps {
   }) => Promise<BatchCutoutWorkerResult>;
   encodeOutput?: (
     canvas: HTMLCanvasElement,
-    recipe: BatchRecipe
+    recipe: BatchRecipe,
+    metadata?: ExtractedMetadata | null
   ) => Promise<{ blob: Blob; width: number; height: number }>;
   applyColor?: (canvas: HTMLCanvasElement, adj: AdjustmentValues) => HTMLCanvasElement;
   applySharpen?: (
@@ -868,14 +877,16 @@ export class BatchQueueRunner {
     const extractRgbaBufferFn = this.deps.extractRgbaBuffer ?? defaultExtractRgbaBuffer;
     const encodeOutputFn =
       this.deps.encodeOutput ??
-      ((canvas, r) =>
+      ((canvas, r, metadata) =>
         encodeCanvasWithTargetSize(
           canvas,
           r.export.format,
           r.export.quality,
           Number(r.export.targetKb) || 0,
           r.transform.mode,
-          effectiveBg
+          effectiveBg,
+          metadata,
+          r.export.metadataPolicy
         ));
 
     const activeEnhancementSteps = recipe.enhancement.enabled
@@ -1133,9 +1144,18 @@ export class BatchQueueRunner {
           if (signal.aborted) throw new BatchCancelledError();
         }
 
-        // Step 6: Export encoding
+        // Step 6: Export encoding (with per-item source metadata extraction & policy application)
         onItemUpdate(item.id, { progress: 93, stageLabel: "Encoding…" });
-        const encoded = await encodeOutputFn(workingCanvas, recipe);
+        let itemMetadata: ExtractedMetadata | null = null;
+        if (recipe.export.metadataPolicy !== "strip_all" && item.file) {
+          try {
+            itemMetadata = await extractImageMetadata(item.file, item.file.type);
+          } catch {
+            itemMetadata = null;
+          }
+          if (signal.aborted) throw new BatchCancelledError();
+        }
+        const encoded = await encodeOutputFn(workingCanvas, recipe, itemMetadata);
         if (signal.aborted) throw new BatchCancelledError();
 
         const outputName =

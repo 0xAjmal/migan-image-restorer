@@ -1127,7 +1127,8 @@ describe("computeRecipeHash & isBatchItemOutdated", () => {
         suffix: DEFAULT_BATCH_RECIPE.export.suffix,
         targetKb: DEFAULT_BATCH_RECIPE.export.targetKb,
         quality: DEFAULT_BATCH_RECIPE.export.quality,
-        format: DEFAULT_BATCH_RECIPE.export.format
+        format: DEFAULT_BATCH_RECIPE.export.format,
+        metadataPolicy: DEFAULT_BATCH_RECIPE.export.metadataPolicy
       },
       transform: {
         flipV: DEFAULT_BATCH_RECIPE.transform.flipV,
@@ -1813,5 +1814,101 @@ describe("tonal recovery batch execution & colorPresets serialization", () => {
     };
     expect(loadCustomPresets(throwingStorage)).toEqual([]);
     expect(saveCustomPresets([createCustomPreset("Test", DEFAULT_ADJUSTMENTS)], throwingStorage)).toBe(false);
+  });
+});
+
+describe("batch metadataPolicy hashing and per-item extraction", () => {
+  it("changes computeRecipeHash when export.metadataPolicy changes", () => {
+    const hStripGps = computeRecipeHash({
+      ...DEFAULT_BATCH_RECIPE,
+      export: { ...DEFAULT_BATCH_RECIPE.export, metadataPolicy: "strip_gps" }
+    });
+    const hPreserveAll = computeRecipeHash({
+      ...DEFAULT_BATCH_RECIPE,
+      export: { ...DEFAULT_BATCH_RECIPE.export, metadataPolicy: "preserve_all" }
+    });
+    const hStripAll = computeRecipeHash({
+      ...DEFAULT_BATCH_RECIPE,
+      export: { ...DEFAULT_BATCH_RECIPE.export, metadataPolicy: "strip_all" }
+    });
+
+    expect(hStripGps).not.toBe(hPreserveAll);
+    expect(hStripGps).not.toBe(hStripAll);
+    expect(hPreserveAll).not.toBe(hStripAll);
+  });
+
+  it("extracts per-item source metadata from item.file unless metadataPolicy is strip_all", async () => {
+    const iccHeader = new TextEncoder().encode("ICC_PROFILE\0");
+    const iccBody = new Uint8Array(144);
+    iccBody.set(new TextEncoder().encode("acsp"), 36);
+    const app2Payload = new Uint8Array(iccHeader.length + 2 + iccBody.length);
+    app2Payload.set(iccHeader, 0);
+    app2Payload[iccHeader.length] = 1;
+    app2Payload[iccHeader.length + 1] = 1;
+    app2Payload.set(iccBody, iccHeader.length + 2);
+    const segLen = app2Payload.length + 2;
+    const jpegBytes = new Uint8Array(2 + 4 + app2Payload.length + 2);
+    jpegBytes[0] = 0xff;
+    jpegBytes[1] = 0xd8;
+    jpegBytes[2] = 0xff;
+    jpegBytes[3] = 0xe2;
+    jpegBytes[4] = (segLen >>> 8) & 0xff;
+    jpegBytes[5] = segLen & 0xff;
+    jpegBytes.set(app2Payload, 6);
+    jpegBytes[jpegBytes.length - 2] = 0xff;
+    jpegBytes[jpegBytes.length - 1] = 0xd9;
+
+    const file = new File([jpegBytes], "studio.jpg", { type: "image/jpeg" });
+    const item: BatchQueueItem = {
+      id: "meta-item-1",
+      file,
+      name: file.name,
+      fileSize: file.size,
+      width: 64,
+      height: 64,
+      thumbnailUrl: "",
+      status: "queued",
+      progress: 0,
+      stageLabel: "Queued"
+    };
+
+    const seenMetadata: Array<unknown> = [];
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => ({ width: 64, height: 64 } as HTMLCanvasElement),
+      runEnhanceWorker: async () => {
+        throw new Error("not used");
+      },
+      encodeOutput: async (_canvas, _recipe, metadata) => {
+        seenMetadata.push(metadata);
+        return { blob: new Blob([new Uint8Array(32)], { type: "image/jpeg" }), width: 64, height: 64 };
+      }
+    });
+
+    await runner.run(
+      [item],
+      {
+        ...DEFAULT_BATCH_RECIPE,
+        export: { ...DEFAULT_BATCH_RECIPE.export, format: "image/jpeg", metadataPolicy: "strip_gps" }
+      },
+      () => {},
+      new AbortController().signal
+    );
+    expect(seenMetadata).toHaveLength(1);
+    expect(seenMetadata[0]).toMatchObject({
+      sourceFormat: "image/jpeg",
+      summary: { hasIcc: true }
+    });
+
+    await runner.run(
+      [item],
+      {
+        ...DEFAULT_BATCH_RECIPE,
+        export: { ...DEFAULT_BATCH_RECIPE.export, format: "image/jpeg", metadataPolicy: "strip_all" }
+      },
+      () => {},
+      new AbortController().signal
+    );
+    expect(seenMetadata).toHaveLength(2);
+    expect(seenMetadata[1]).toBeNull();
   });
 });
