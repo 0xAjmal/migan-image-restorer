@@ -1,14 +1,39 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildDeterministicOutputName,
+  CRC_CHUNK_SIZE,
   crc32,
   crc32Finalize,
   crc32Update,
   createZipBlob,
   deduplicateFilenames,
   readZipBlob,
-  readZipBlobEntries
+  readZipBlobEntries,
+  YIELD_BUDGET_MS
 } from "./zipPackager";
+
+function withDeterministicYieldSpy<T>(fn: (yieldSpy: ReturnType<typeof vi.fn<() => Promise<void>>>) => Promise<T>): Promise<T> {
+  const globalWithScheduler = globalThis as typeof globalThis & {
+    scheduler?: { yield?: () => Promise<void> };
+  };
+  const originalScheduler = globalWithScheduler.scheduler;
+  const yieldSpy = vi.fn<() => Promise<void>>(async () => {});
+  globalWithScheduler.scheduler = { yield: yieldSpy };
+  let fakeNow = 0;
+  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+    fakeNow += YIELD_BUDGET_MS;
+    return fakeNow;
+  });
+
+  return fn(yieldSpy).finally(() => {
+    nowSpy.mockRestore();
+    if (originalScheduler === undefined) {
+      delete globalWithScheduler.scheduler;
+    } else {
+      globalWithScheduler.scheduler = originalScheduler;
+    }
+  });
+}
 
 async function parseZipArchive(zipBlob: Blob) {
   const buf = await zipBlob.arrayBuffer();
@@ -218,9 +243,10 @@ describe("zipPackager", () => {
     expect(Array.from(parsed.entries[1].data)).toEqual(Array.from(mockBytes));
   });
 
-  it("keeps main-thread timer gaps bounded under 50 ms while packaging a large batch", async () => {
+  it("cooperatively yields across CRC_CHUNK_SIZE chunks while packaging a large batch", async () => {
+    const entryBytes = 2 * 1024 * 1024;
     const entries = Array.from({ length: 20 }, (_, i) => {
-      const buf = new Uint8Array(2 * 1024 * 1024);
+      const buf = new Uint8Array(entryBytes);
       buf[0] = i;
       buf[buf.length - 1] = 255 - i;
       return {
@@ -229,25 +255,12 @@ describe("zipPackager", () => {
       };
     });
 
-    let maxGapMs = 0;
-    let lastTick = performance.now();
-    const timer = setInterval(() => {
-      const now = performance.now();
-      const gap = now - lastTick;
-      if (gap > maxGapMs) maxGapMs = gap;
-      lastTick = now;
-    }, 5);
-
-    try {
+    await withDeterministicYieldSpy(async yieldSpy => {
       const zipBlob = await createZipBlob(entries);
-      const finalGap = performance.now() - lastTick;
-      if (finalGap > maxGapMs) maxGapMs = finalGap;
-      expect(zipBlob.size).toBeGreaterThan(20 * 2 * 1024 * 1024);
-    } finally {
-      clearInterval(timer);
-    }
-
-    expect(maxGapMs).toBeLessThan(50);
+      expect(zipBlob.size).toBeGreaterThan(entries.length * entryBytes);
+      const minExpectedYields = entries.length * Math.ceil(entryBytes / CRC_CHUNK_SIZE);
+      expect(yieldSpy.mock.calls.length).toBeGreaterThanOrEqual(minExpectedYields);
+    });
   });
 
   it("reads STORE ZIP archives via readZipBlob and preserves UTF-8 entry names and payloads", async () => {
@@ -339,9 +352,10 @@ describe("zipPackager", () => {
     );
   });
 
-  it("keeps main-thread timer gaps bounded under 50 ms while reading a 40 MB archive via readZipBlobEntries and readZipBlob", async () => {
+  it("cooperatively yields across CRC_CHUNK_SIZE chunks while reading a 40 MB archive via readZipBlobEntries and readZipBlob", async () => {
+    const entryBytes = 2 * 1024 * 1024;
     const inputs = Array.from({ length: 20 }, (_, i) => {
-      const buf = new Uint8Array(2 * 1024 * 1024);
+      const buf = new Uint8Array(entryBytes);
       buf[0] = i;
       buf[buf.length - 1] = 255 - i;
       return {
@@ -350,38 +364,20 @@ describe("zipPackager", () => {
       };
     });
     const zipBlob = await createZipBlob(inputs);
+    const minChunkYields = inputs.length * Math.ceil(entryBytes / CRC_CHUNK_SIZE);
 
-    const measureMaxGap = async (fn: () => Promise<void>) => {
-      let maxGapMs = 0;
-      let lastTick = performance.now();
-      const timer = setInterval(() => {
-        const now = performance.now();
-        const gap = now - lastTick;
-        if (gap > maxGapMs) maxGapMs = gap;
-        lastTick = now;
-      }, 5);
-      try {
-        await fn();
-        const finalGap = performance.now() - lastTick;
-        if (finalGap > maxGapMs) maxGapMs = finalGap;
-      } finally {
-        clearInterval(timer);
-      }
-      return maxGapMs;
-    };
-
-    const entriesGapMs = await measureMaxGap(async () => {
+    await withDeterministicYieldSpy(async yieldSpy => {
       const entries = await readZipBlobEntries(zipBlob);
       expect(entries.size).toBe(20);
-      expect(entries.get("state-0.png")?.size).toBe(2 * 1024 * 1024);
-    });
-    expect(entriesGapMs).toBeLessThan(50);
+      expect(entries.get("state-0.png")?.size).toBe(entryBytes);
+      expect(yieldSpy.mock.calls.length).toBeGreaterThanOrEqual(minChunkYields);
 
-    const bytesGapMs = await measureMaxGap(async () => {
-      const entries = await readZipBlob(zipBlob);
-      expect(entries.size).toBe(20);
-      expect(entries.get("state-19.png")?.[0]).toBe(19);
+      yieldSpy.mockClear();
+
+      const byteEntries = await readZipBlob(zipBlob);
+      expect(byteEntries.size).toBe(20);
+      expect(byteEntries.get("state-19.png")?.[0]).toBe(19);
+      expect(yieldSpy.mock.calls.length).toBeGreaterThanOrEqual(minChunkYields + inputs.length);
     });
-    expect(bytesGapMs).toBeLessThan(50);
   });
 });

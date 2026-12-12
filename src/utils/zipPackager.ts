@@ -14,8 +14,8 @@ const CRC32_TABLE = (() => {
 })();
 
 const CRC32_INITIAL = 0xffffffff;
-const CRC_CHUNK_SIZE = 512 * 1024;
-const YIELD_BUDGET_MS = 8;
+export const CRC_CHUNK_SIZE = 512 * 1024;
+export const YIELD_BUDGET_MS = 8;
 
 type YieldScheduler = {
   yield?: () => Promise<void>;

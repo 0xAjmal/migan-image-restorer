@@ -89,19 +89,20 @@ describe("extractRoiClusters", () => {
       }
     }
     const canvas = createMockMaskCanvas(w, h, paintedRects);
-    const start = performance.now();
     const clusters = extractRoiClusters(canvas, { x: 0, y: 0, w, h }, 2048);
-    const elapsedMs = performance.now() - start;
 
     expect(clusters.length).toBe(4);
     // Deterministic y-then-x ordering: 3 top isolated specks followed by 1 merged lower band
     expect(clusters[0].roi.y).toBe(0);
     expect(clusters[1].roi.y).toBe(0);
     expect(clusters[2].roi.y).toBe(0);
+    expect(clusters[0].roi.x).toBe(0);
     expect(clusters[0].roi.x).toBeLessThan(clusters[1].roi.x);
     expect(clusters[1].roi.x).toBeLessThan(clusters[2].roi.x);
     expect(clusters[3].roi.y).toBe(696 - 256);
-    expect(elapsedMs).toBeLessThan(500);
+    expect(clusters[3].roi.w).toBeGreaterThan(1800);
+    expect(clusters[3].roi.h).toBeGreaterThan(1200);
+    expect(clusters.every(c => !c.downscaled)).toBe(true);
   });
 });
 

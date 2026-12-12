@@ -230,29 +230,30 @@ describe("applyMorphToMaskRgba", () => {
     expect(countSelectedPixels(rgba)).toBe(64);
   });
 
-  it("computes tight bounds and stays fast on 2048x2048 buffers", () => {
+  it("computes tight bounds and bounded dirty-rect morph on 2048x2048 buffers", () => {
     const w = 2048;
     const h = 2048;
     const img = makeSolidRgba(w, h, 30, 60, 120);
     fillRectRgba(img, w, 800, 800, 200, 200, 210, 40, 40);
 
-    const t0 = performance.now();
     const patch = computeFloodFillMask(img, w, h, 900, 900, 20);
-    const floodMs = performance.now() - t0;
 
     expect(patch).not.toBeNull();
     expect(patch!.rect).toEqual({ x: 800, y: 800, w: 200, h: 200 });
-    expect(floodMs).toBeLessThan(150);
+    expect(patch!.data.byteLength).toBe(200 * 200);
 
     const mask = makeSolidRgba(w, h, 255, 255, 255);
     applyMaskPatchToRgba(mask, w, h, patch!, "add");
     const bounds = computeMaskBoundsFromRgba(mask, w, h);
     expect(bounds).toEqual({ x: 800, y: 800, w: 200, h: 200 });
 
-    const t1 = performance.now();
-    const { rgba } = applyMorphToMaskRgba(mask, w, h, "grow", 4, bounds);
-    const morphMs = performance.now() - t1;
-    expect(morphMs).toBeLessThan(150);
+    const dirtyRect = computeMorphDirtyRect(bounds, w, h, "grow", 4);
+    expect(dirtyRect).toEqual({ x: 795, y: 795, w: 210, h: 210 });
+    expect(dirtyRect!.w * dirtyRect!.h).toBeLessThan(w * h * 0.02);
+
+    const { rgba, dirtyRect: morphedDirtyRect } = applyMorphToMaskRgba(mask, w, h, "grow", 4, bounds);
+    expect(morphedDirtyRect).toEqual(dirtyRect);
+    expect(computeMaskBoundsFromRgba(rgba, w, h)).toEqual({ x: 796, y: 796, w: 208, h: 208 });
     expect(getMaskPixel(rgba, w, 796, 900)).toBe(0);
     expect(getMaskPixel(rgba, w, 795, 900)).toBe(255);
   });

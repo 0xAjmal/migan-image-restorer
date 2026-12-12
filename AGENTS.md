@@ -1,0 +1,47 @@
+# Repository Guidelines (AGENTS.md)
+
+This document describes the local verification commands, CI parity gates, and testing conventions for `migan-image-restorer`.
+
+## Runtime & Setup
+
+- **Node.js**: Node 22 (matches `.github/workflows/deploy.yml`).
+- **Install dependencies**:
+  ```bash
+  npm ci
+  ```
+
+## Local & CI Verification Commands
+
+Run these commands locally before opening or updating a pull request:
+
+- **Unit tests** (mandatory PR & `main` CI gate):
+  ```bash
+  npm test
+  ```
+  Runs the full Vitest suite in parallel (`vitest run`).
+
+- **Design-token & WCAG contrast audit** (mandatory PR & `main` CI gate):
+  ```bash
+  npm run check:contrast
+  ```
+  Verifies CSS custom property resolution, zero raw hex color literals outside `:root`, and WCAG contrast ratios in `src/style.css`.
+
+- **Typecheck & production build** (mandatory PR & `main` CI gate):
+  ```bash
+  npm run build
+  ```
+  Runs `prebuild` (`npm run sync-ort`), strict TypeScript compilation (`tsc -b`, including `src/**/*.test.ts`), and `vite build`.
+
+- **Performance & latency benchmarks** (local verification, non-blocking in CI):
+  ```bash
+  npm run benchmark
+  ```
+  Executes `scripts/benchmark-perf.mjs` (50 ms cooperative-yield timer gaps, 150 ms mask selection/morph, 500 ms ROI clustering, and 1500 ms worker cancellation budgets) and `scripts/benchmark-preview.mjs` (4K and 64 MP preview proxy speedup and allocation budgets) on Node 22 with zero external dependencies.
+
+  > Note: `npm run benchmark` is intentionally **not** a blocking CI gate on shared `ubuntu-latest` runners because multi-tenant CPU jitter introduces wall-clock flakes.
+
+## Testing Conventions
+
+- **No raw wall-clock assertions in unit tests**: Do not assert raw `performance.now()` or `setInterval` wall-clock thresholds inside `src/**/*.test.ts`. Unit tests run in parallel under `npm test` and must remain deterministic under concurrent CPU load.
+- **Test contracts deterministically**: Verify cooperative yielding by mocking `performance.now()` and spying on `globalThis.scheduler.yield`, verify algorithmic bounds (e.g. dirty-rect dimensions and ROI cluster counts/ordering), and verify cancellation ordering via deterministic event sequences.
+- **Place wall-clock latency budgets in `scripts/`**: Add or update wall-clock latency thresholds in `scripts/benchmark-perf.mjs` (or `scripts/benchmark-preview.mjs`) and run `npm run benchmark` locally when modifying hot paths.
