@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
 import { DraftSwitchModal } from "./components/DraftSwitchModal";
 import { CurvesEditor } from "./components/CurvesEditor";
@@ -647,6 +647,9 @@ export default function App() {
   const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
   const hasUncommittedAdj = changedAdjCount > 0;
   const showEditColorChrome = activeEditSection === "color" || hasUncommittedAdj;
+  const showPinnedHistogram = showEditColorChrome && !(activeEditSection === "color" && colorTab === "levels");
+  const editInspScrollRef = useRef<HTMLDivElement | null>(null);
+  const editSectionCardRefs = useRef<Partial<Record<EditSection, HTMLDivElement | null>>>({});
   const [editShowBefore, setEditShowBefore] = useState(false);
   const [eyedropperTarget, setEyedropperTarget] = useState<EyedropperTarget>(null);
   const [customPresets, setCustomPresets] = useState<ColorPreset[]>(() => loadCustomPresets());
@@ -6765,6 +6768,20 @@ export default function App() {
     setActiveEditSection(prev => (prev === section ? null : section));
   };
 
+  useLayoutEffect(() => {
+    if (workspace !== "edit" || !activeEditSection) return;
+    const container = editInspScrollRef.current;
+    const card = editSectionCardRefs.current[activeEditSection];
+    if (!container || !card) return;
+    if (container.scrollHeight <= container.clientHeight) return;
+    if (activeEditSection === "crop") {
+      container.scrollTop = 0;
+      return;
+    }
+    const cardTop = card.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+    container.scrollTop = Math.max(0, cardTop - 8);
+  }, [workspace, activeEditSection, colorTab]);
+
   const showUndoRedoActions = workspace !== "batch" && Boolean(fileName);
   const showStatusLine = anyBusy || progress !== null || status === "error";
   const compactSaveStatusLabel = saveStatus === "saved" ? "Saved" : saveStatusLabel;
@@ -8174,13 +8191,13 @@ export default function App() {
 
             {workspace === "edit" && (
               <>
-                {showEditColorChrome && (
+                {showPinnedHistogram && (
                   <div className="insp-pinned-head">
                     <HistogramView data={histogram} />
                   </div>
                 )}
-                <div className="insp-scroll">
-                <div className="insp-section accordion-card">
+                <div className="insp-scroll" ref={editInspScrollRef}>
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.crop = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -8313,7 +8330,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.resize = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -8377,7 +8394,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.rotate = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -8404,7 +8421,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.color = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -8569,8 +8586,6 @@ export default function App() {
 
                       {colorTab === "basic" && (
                         <>
-                          <HistogramView data={histogram} />
-
                           <div className="row-inputs check-grid-2">
                             <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
                             <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>
@@ -8706,7 +8721,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.text = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -8749,7 +8764,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.frame = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
