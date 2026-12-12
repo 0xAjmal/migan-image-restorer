@@ -414,6 +414,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .link-btn { display: inline-flex; align-items: center; min-width: var(--target-min-size); min-height: var(--target-min-size); background: transparent; color: var(--accent-primary); padding: 2px 0; font-size: 11px; font-weight: 500; text-align: left; border-radius: 0; }
 .link-btn:hover { text-decoration: underline; }
 .insp-pinned-head { flex-shrink: 0; padding: 10px 14px; border-bottom: 1px solid var(--border-decorative-subtle); background: var(--surface-subbar); }
+.insp-pinned-head .histogram-box { height: 68px; }
 .insp-actions { flex-shrink: 0; padding: 12px 14px 14px; border-top: 1px solid var(--border-decorative-subtle); background: var(--surface-subbar); display: flex; flex-direction: column; gap: 8px; }
 .retouch-source-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: nowrap; }
 .retouch-source-coords { font: 11px 'DM Mono'; color: var(--text-muted); white-space: nowrap; }
