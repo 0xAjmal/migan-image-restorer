@@ -100,6 +100,7 @@ function bgModeLabel(bgMode: BatchBgMode): string {
 }
 
 const ENHANCE_MODE_LABELS: Record<BatchEnhanceMode, string> = {
+  colorize: "AI Colorize (1x)",
   denoise: "AI Denoise (1x)",
   face_restore: "AI Face Restore (1x)",
   span2x: "2× AI Upscale (SPAN)",
@@ -109,6 +110,7 @@ const ENHANCE_MODE_LABELS: Record<BatchEnhanceMode, string> = {
 };
 
 const ENHANCE_ADD_ORDER: BatchEnhanceMode[] = [
+  "colorize",
   "denoise",
   "face_restore",
   "span2x",
@@ -1040,6 +1042,7 @@ export function BatchWorkspace({
                               updateEnhancementStep(step.id, { mode: e.target.value as BatchEnhanceMode })
                             }
                           >
+                            <option value="colorize">AI Colorize (1x)</option>
                             <option value="denoise">AI Denoise (1x)</option>
                             <option value="face_restore">AI Face Restore (1x)</option>
                             <option value="span2x">2× AI Upscale (SPAN)</option>
@@ -1047,8 +1050,26 @@ export function BatchWorkspace({
                             <option value="sharpen">Sharpen (CPU, No Grain)</option>
                             <option value="sharpen_grain">Sharpen + Grain (CPU)</option>
                           </select>
-                          {(step.mode === "denoise" || step.mode === "face_restore") && (
+                          {(step.mode === "colorize" || step.mode === "denoise" || step.mode === "face_restore") && (
                             <div className="insp-sub">
+                              {step.mode === "colorize" && (
+                                <label className="slider-field">
+                                  <span>
+                                    Saturation <b>{step.saturationAmount}%</b>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    aria-label={`Step ${index + 1} saturation`}
+                                    min={0}
+                                    max={150}
+                                    value={step.saturationAmount}
+                                    disabled={running}
+                                    onChange={e =>
+                                      updateEnhancementStep(step.id, { saturationAmount: Number(e.target.value) })
+                                    }
+                                  />
+                                </label>
+                              )}
                               {step.mode === "face_restore" && (
                                 <label className="slider-field">
                                   <span>

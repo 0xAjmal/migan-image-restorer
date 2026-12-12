@@ -24,7 +24,7 @@ export const BATCH_MAX_ENHANCEMENT_STEPS = 4;
 export const BATCH_WATERMARK_LOGO_MAX_DIM = 512;
 export const BATCH_WATERMARK_LOGO_MAX_BYTES = 256 * 1024;
 
-export type BatchEnhanceMode = "span2x" | "span4x" | "denoise" | "face_restore" | "sharpen" | "sharpen_grain";
+export type BatchEnhanceMode = "span2x" | "span4x" | "denoise" | "face_restore" | "colorize" | "sharpen" | "sharpen_grain";
 export type BatchItemStatus = "queued" | "processing" | "done" | "error" | "cancelled";
 export type BatchRotateDeg = 0 | 90 | 180 | 270;
 export type BatchBgMode = "transparent" | "white" | "black" | "custom";
@@ -47,6 +47,7 @@ export interface BatchEnhanceStep {
   grainAmount: number;
   blendAmount: number;
   fidelityAmount: number;
+  saturationAmount: number;
 }
 
 export function createBatchEnhanceStep(
@@ -60,7 +61,8 @@ export function createBatchEnhanceStep(
     detailAmount: overrides.detailAmount ?? 45,
     grainAmount: overrides.grainAmount ?? 14,
     blendAmount: overrides.blendAmount ?? 85,
-    fidelityAmount: overrides.fidelityAmount ?? 70
+    fidelityAmount: overrides.fidelityAmount ?? 70,
+    saturationAmount: overrides.saturationAmount ?? 100
   };
 }
 
@@ -130,7 +132,8 @@ export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
         detailAmount: 45,
         grainAmount: 14,
         blendAmount: 85,
-        fidelityAmount: 70
+        fidelityAmount: 70,
+        saturationAmount: 100
       }
     ]
   },
@@ -244,12 +247,13 @@ export interface BatchCutoutWorkerResult {
 export interface BatchRunnerDeps {
   decodeFile: (file: File) => Promise<HTMLCanvasElement>;
   runEnhanceWorker: (params: {
-    modelKey: "span2x" | "span4x" | "denoise" | "face_restore";
+    modelKey: "span2x" | "span4x" | "denoise" | "face_restore" | "colorize";
     width: number;
     height: number;
     imageRgba: ArrayBuffer;
     blendPct?: number;
     fidelityPct?: number;
+    saturationPct?: number;
     signal: AbortSignal;
     onProgress: (pct: number, label: string) => void;
   }) => Promise<BatchEnhanceWorkerResult>;
@@ -1068,7 +1072,9 @@ export class BatchQueueRunner {
               }
 
               const defaultActionLabel =
-                mode === "denoise"
+                mode === "colorize"
+                  ? "Colorizing 1×"
+                  : mode === "denoise"
                   ? "Denoising 1×"
                   : mode === "face_restore"
                   ? "Restoring faces"
@@ -1088,6 +1094,7 @@ export class BatchQueueRunner {
                 imageRgba: rgbaBuf,
                 blendPct: step.blendAmount ?? 85,
                 fidelityPct: step.fidelityAmount ?? 70,
+                saturationPct: step.saturationAmount ?? 100,
                 signal,
                 onProgress: (pct, label) => {
                   const mapped = stepStart + Math.round((pct / 100) * Math.max(1, stepEnd - stepStart));

@@ -27,6 +27,11 @@ import {
   YUNET_INPUT_SIZE,
   type YuNetRawOutputs
 } from "../utils/faceRestore";
+import {
+  applyColorizeAbToRgba,
+  COLORIZE_INPUT_SIZE,
+  prepareColorizeInput
+} from "../utils/colorize";
 import { verifyIntegrity } from "../utils/sha256";
 import {
   decodeSamLogitsToMaskPatch,
@@ -190,6 +195,14 @@ export const SAM_DECODER_MODEL: ModelAsset = {
   label: MODEL_CATALOG.samDecoder.label
 };
 
+export const COLORIZE_MODEL: ModelAsset = {
+  localFile: MODEL_CATALOG.colorize.localFile,
+  url: MODEL_CATALOG.colorize.url,
+  sha256: MODEL_CATALOG.colorize.sha256,
+  maxBytes: MODEL_CATALOG.colorize.maxBytes,
+  label: MODEL_CATALOG.colorize.label
+};
+
 type Engine = "webgpu" | "wasm";
 type EnhanceModelKey = keyof typeof ENHANCE_MODELS;
 
@@ -229,6 +242,21 @@ interface FaceRestoreRequest {
   width: number;
   height: number;
   fidelityPct: number;
+  blendPct: number;
+  imageRgba: ArrayBuffer;
+  maskRgba?: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
+}
+
+interface ColorizeRequest {
+  type: "colorize";
+  requestId: number;
+  ortPath: string;
+  engine: Engine;
+  width: number;
+  height: number;
+  saturationPct: number;
   blendPct: number;
   imageRgba: ArrayBuffer;
   maskRgba?: ArrayBuffer;
@@ -323,6 +351,7 @@ type WorkerRequest =
   | InpaintRequest
   | EnhanceRequest
   | FaceRestoreRequest
+  | ColorizeRequest
   | SharpenRequest
   | HealRequest
   | CutoutRequest
@@ -1217,6 +1246,122 @@ async function handleFaceRestore(
   );
 }
 
+async function handleColorize(msg: ColorizeRequest, onEngineResolved?: (engine: Engine) => void) {
+  const { width: w, height: h, requestId } = msg;
+  const saturationPct = Number.isFinite(msg.saturationPct) ? msg.saturationPct : 100;
+  const blendPct = Number.isFinite(msg.blendPct) ? msg.blendPct : 90;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+
+  throwIfCancelled(requestId);
+  if (w <= 0 || h <= 0) {
+    throw new Error(`Invalid colorize dimensions: ${w} × ${h}`);
+  }
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
+
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+  const maskRgba = msg.maskRgba ? new Uint8ClampedArray(msg.maskRgba) : undefined;
+
+  const { session: initialSession, effectiveEngine: initialEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    COLORIZE_MODEL,
+    sessionCreateTimeoutMs
+  );
+  onEngineResolved?.(initialEngine);
+  throwIfCancelled(requestId);
+
+  self.postMessage({
+    type: "status",
+    requestId,
+    message: `Running AI Colorize (${initialEngine.toUpperCase()}) on ${w.toLocaleString()} × ${h.toLocaleString()} image…`
+  });
+
+  const inputData = prepareColorizeInput(srcRgba, w, h, COLORIZE_INPUT_SIZE);
+  const inputTensor = new ort.Tensor("float32", inputData, [1, 3, COLORIZE_INPUT_SIZE, COLORIZE_INPUT_SIZE]);
+  let outputs: Record<string, ort.Tensor> | undefined;
+
+  try {
+    throwIfCancelled(requestId);
+    const { output, session: activeSession } = await runWithWasmFallback(
+      {
+        requestId,
+        ortPath: msg.ortPath,
+        asset: COLORIZE_MODEL,
+        session: initialSession,
+        effectiveEngine: initialEngine,
+        failureLabel: "WebGPU colorization failed",
+        sessionCreateTimeoutMs,
+        onEngineResolved,
+        skipOnCancelOrTimeout: true
+      },
+      async (activeSess, activeEng) => {
+        throwIfCancelled(requestId);
+        const inputName = activeSess.inputNames.includes("gray_rgb") ? "gray_rgb" : activeSess.inputNames[0];
+        return runWithTimeout(
+          activeSess.run({ [inputName]: inputTensor }),
+          inferenceTimeoutMs,
+          `AI Colorize inference (${activeEng.toUpperCase()})`
+        );
+      }
+    );
+    outputs = output;
+    throwIfCancelled(requestId);
+
+    const outName = activeSession.outputNames.includes("ab") ? "ab" : activeSession.outputNames[0];
+    const abTensor = outputs[outName];
+    if (
+      !abTensor ||
+      abTensor.type !== "float32" ||
+      abTensor.dims.length !== 4 ||
+      abTensor.dims[1] !== 2 ||
+      Number(abTensor.dims[2]) <= 0 ||
+      Number(abTensor.dims[3]) <= 0
+    ) {
+      throw new Error(
+        `Unexpected colorize output shape: ${abTensor?.type ?? "none"} [${abTensor?.dims?.join(", ") ?? "none"}]`
+      );
+    }
+
+    const abH = Number(abTensor.dims[2]);
+    const abW = Number(abTensor.dims[3]);
+    const outRgba = applyColorizeAbToRgba(
+      srcRgba,
+      w,
+      h,
+      abTensor.data as Float32Array,
+      abW,
+      abH,
+      saturationPct,
+      blendPct,
+      maskRgba
+    );
+
+    throwIfCancelled(requestId);
+    self.postMessage(
+      { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h },
+      { transfer: [outRgba.buffer] }
+    );
+  } finally {
+    inputTensor.dispose();
+    if (outputs) {
+      for (const tensor of Object.values(outputs)) {
+        try {
+          tensor?.dispose();
+        } catch {
+          // Ignore disposal errors.
+        }
+      }
+    }
+  }
+}
+
 async function handleSharpen(msg: SharpenRequest) {
   const { requestId, width, height, detailPct, grainPct, imageRgba, maskRgba, rowsPerChunk } = msg;
   throwIfCancelled(requestId);
@@ -1793,6 +1938,10 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     operation = "enhance";
     modelKey = "faceDetect";
     activeEngine = msg.engine;
+  } else if (msg.type === "colorize") {
+    operation = "enhance";
+    modelKey = "colorize";
+    activeEngine = msg.engine;
   } else if (msg.type === "sharpen") {
     operation = "enhance";
     activeEngine = "wasm";
@@ -1830,6 +1979,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleEnhance(msg, onEngineResolved);
     } else if (msg.type === "faceRestore") {
       await handleFaceRestore(msg, onEngineResolved, onModelKeyChange);
+    } else if (msg.type === "colorize") {
+      await handleColorize(msg, onEngineResolved);
     } else if (msg.type === "sharpen") {
       await handleSharpen(msg);
     } else if (msg.type === "heal") {

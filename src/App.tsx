@@ -239,7 +239,7 @@ import {
   type PinchStartState
 } from "./utils/touchGestures";
 type Engine = "webgpu" | "wasm";
-type EnhanceMode = "sharpen" | "sharpen_grain" | "denoise" | "face_restore" | "span2x" | "span4x";
+type EnhanceMode = "sharpen" | "sharpen_grain" | "denoise" | "face_restore" | "colorize" | "span2x" | "span4x";
 type CutoutBrushMode = "keep" | "remove";
 type CutoutMaskTarget = "edit" | "restore" | "enhance";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
@@ -694,6 +694,8 @@ export default function App() {
   const [denoiseBlend, setDenoiseBlend] = useState(85);
   const [faceRestoreFidelity, setFaceRestoreFidelity] = useState(70);
   const [faceRestoreBlend, setFaceRestoreBlend] = useState(85);
+  const [colorizeSaturation, setColorizeSaturation] = useState(105);
+  const [colorizeBlend, setColorizeBlend] = useState(90);
 
   // Cutout workspace states
   const [cutoutBackdrop, setCutoutBackdrop] = useState<CutoutBackdropMode>("transparent");
@@ -5755,9 +5757,20 @@ export default function App() {
             onStatus: msg => setMessage(msg)
           }
         ),
-      runEnhanceWorker: ({ modelKey, width, height, imageRgba, blendPct, fidelityPct, signal, onProgress }) =>
+      runEnhanceWorker: ({ modelKey, width, height, imageRgba, blendPct, fidelityPct, saturationPct, signal, onProgress }) =>
         runWorkerTask(
-          modelKey === "face_restore"
+          modelKey === "colorize"
+            ? {
+                type: "colorize",
+                ortPath,
+                engine: activeEngine,
+                width,
+                height,
+                saturationPct: saturationPct ?? 100,
+                blendPct: blendPct ?? 90,
+                imageRgba
+              }
+            : modelKey === "face_restore"
             ? {
                 type: "faceRestore",
                 ortPath,
@@ -6202,7 +6215,7 @@ export default function App() {
       return;
     }
 
-    if (enhanceMode === "denoise" || enhanceMode === "face_restore") {
+    if (enhanceMode === "denoise" || enhanceMode === "face_restore" || enhanceMode === "colorize") {
       if (enhanceMaskOnly && !maskBoundsRef.current) {
         setStatus("error");
         setMessage("Paint a mask in Restore before applying mask-only enhancement.");
@@ -6214,7 +6227,13 @@ export default function App() {
       setBusy(true);
       setStatus("loading");
       setProgress(null);
-      setMessage(mode === "denoise" ? "Starting 1× AI denoiser…" : "Starting AI face restoration…");
+      setMessage(
+        mode === "colorize"
+          ? "Starting AI colorization…"
+          : mode === "denoise"
+          ? "Starting 1× AI denoiser…"
+          : "Starting AI face restoration…"
+      );
 
       const w = source.width;
       const h = source.height;
@@ -6232,13 +6251,26 @@ export default function App() {
         {
           operation: "enhance",
           defaultEngine: activeEngine,
+          ...(mode === "colorize" ? { defaultModelKey: "colorize" as const } : {}),
           handleAbort: true,
           reportBannerError: true,
           formatFailureMessage: detail => `Enhancement failed: ${detail}`
         },
         async () => {
           const res = await runWorkerTask(
-            mode === "denoise"
+            mode === "colorize"
+              ? {
+                  type: "colorize",
+                  ortPath,
+                  engine: activeEngine,
+                  width: w,
+                  height: h,
+                  saturationPct: colorizeSaturation,
+                  blendPct: colorizeBlend,
+                  imageRgba: imgBuf,
+                  maskRgba: maskBuf
+                }
+              : mode === "denoise"
               ? {
                   type: "enhance",
                   ortPath,
@@ -6280,7 +6312,9 @@ export default function App() {
           outCanvas.height = res.height;
           outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
           const doneMsg =
-            mode === "denoise"
+            mode === "colorize"
+              ? "AI Colorize (1x) complete. Compare or commit result."
+              : mode === "denoise"
               ? "AI Denoise (1x) complete. Compare or commit result."
               : `Restored ${res.facesDetected ?? 1} ${(res.facesDetected ?? 1) === 1 ? "face" : "faces"} (1x). Compare or commit result.`;
           await showComparison(source, outCanvas, doneMsg, "enhance");
@@ -8911,18 +8945,22 @@ export default function App() {
                   <select className="full-select" aria-label="Enhancement Mode" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
                     <option value="sharpen">Sharpen (CPU, No Grain)</option>
                     <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
+                    <option value="colorize">AI Colorize (1x)</option>
                     <option value="denoise">AI Denoise (1x)</option>
                     <option value="face_restore">AI Face Restore (1x)</option>
                     <option value="span2x">2× AI Upscale (SPAN)</option>
                     <option value="span4x">4× AI Upscale (ClearReality)</option>
                   </select>
+                  {enhanceMode === "colorize" && (
+                    <small className="hint-text">Colorizes monochrome photos locally using native luminance.</small>
+                  )}
                   {enhanceMode === "denoise" && (
                     <small className="hint-text">Removes sensor noise and JPEG artifacts locally at native resolution</small>
                   )}
                   {enhanceMode === "face_restore" && (
                     <small className="hint-text">Detects and restores faces locally at native resolution</small>
                   )}
-                  {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain" || enhanceMode === "denoise" || enhanceMode === "face_restore") && (
+                  {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain" || enhanceMode === "colorize" || enhanceMode === "denoise" || enhanceMode === "face_restore") && (
                     <div className="insp-sub">
                       {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") && (
                         <>
@@ -8930,6 +8968,12 @@ export default function App() {
                           {enhanceMode === "sharpen_grain" && (
                             <label className="slider-field"><span>Grain <b>{grainAmount}%</b></span><input type="range" min={0} max={100} value={grainAmount} onChange={e => setGrainAmount(Number(e.target.value))} /></label>
                           )}
+                        </>
+                      )}
+                      {enhanceMode === "colorize" && (
+                        <>
+                          <label className="slider-field"><span>Saturation <b>{colorizeSaturation}%</b></span><input type="range" aria-label="Saturation" min={0} max={150} value={colorizeSaturation} onChange={e => setColorizeSaturation(Number(e.target.value))} /></label>
+                          <label className="slider-field"><span>Blend <b>{colorizeBlend}%</b></span><input type="range" aria-label="Blend" min={0} max={100} value={colorizeBlend} onChange={e => setColorizeBlend(Number(e.target.value))} /></label>
                         </>
                       )}
                       {enhanceMode === "denoise" && (
@@ -8963,6 +9007,14 @@ export default function App() {
                           <button type="button" className="link-btn" onClick={goToPaintMask} disabled={busy}>
                             Paint in Restore →
                           </button>
+                        </div>
+                      )}
+                      {enhanceMode === "colorize" && (
+                        <div className="enhance-compat-card">
+                          <div className="enhance-compat-title">Batch Pipeline Compatibility</div>
+                          <p className="enhance-compat-body">
+                            AI Colorize (1x) → AI Face Restore (1x) → 2× AI Upscale (SPAN)
+                          </p>
                         </div>
                       )}
                     </div>

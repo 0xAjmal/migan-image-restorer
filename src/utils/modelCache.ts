@@ -11,7 +11,8 @@ export type ModelKey =
   | "faceDetect"
   | "faceRestore"
   | "samEncoder"
-  | "samDecoder";
+  | "samDecoder"
+  | "colorize";
 
 export interface ModelCatalogEntry {
   key: ModelKey;
@@ -96,6 +97,14 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     label: "SlimSAM Decoder (~4.7 MB)",
     ...modelManifest.samDecoder,
     maxBytes: 4_903_810
+  },
+  colorize: {
+    key: "colorize",
+    name: "DDColor Tiny Colorizer",
+    approxSize: "~129 MB",
+    label: "DDColor Tiny Colorizer (~129 MB)",
+    ...modelManifest.colorize,
+    maxBytes: 135_602_344
   }
 };
 
@@ -108,7 +117,8 @@ export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.faceDetect,
   MODEL_CATALOG.faceRestore,
   MODEL_CATALOG.samEncoder,
-  MODEL_CATALOG.samDecoder
+  MODEL_CATALOG.samDecoder,
+  MODEL_CATALOG.colorize
 ];
 
 export interface ModelCacheEntryStatus {
