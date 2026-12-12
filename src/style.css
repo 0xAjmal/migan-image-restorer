@@ -345,6 +345,17 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .preview-empty { font: 11px 'DM Mono'; color: var(--text-muted); text-align: center; }
 .preview-caption { font: 10px 'DM Mono'; color: var(--text-muted); text-align: center; line-height: 1.4; }
 .modal-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.export-compare-section { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border-decorative); }
+.export-mode-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.export-mode-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.export-mode-label { font-size: 11px; color: var(--text-secondary); font-weight: 500; }
+.export-mode-toggle { min-width: 190px; }
+.export-labels-toggle { margin: 0; }
+.export-layout-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.export-layout-btns { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.export-layout-btn { padding: 6px 11px; border-radius: 7px; border: 1px solid var(--border-control); background: var(--surface-pill); color: var(--text-secondary); font-size: 11px; font-weight: 600; cursor: pointer; transition: color .12s, background .12s, border-color .12s; }
+.export-layout-btn:hover:not(:disabled) { background: var(--surface-subtle-hover); color: var(--text-primary); }
+.export-layout-btn.active { background: var(--accent-primary-soft); border-color: var(--border-accent-strong); color: var(--accent-primary); }
 .modal-dims-row { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .field { display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--text-secondary); min-width: 0; }
 .field.full { grid-column: 1 / -1; }
@@ -1044,7 +1055,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-split-badge.after{right:10px;color:var(--accent-primary)}
 .batch-split-handle{position:absolute;top:0;bottom:0;width:2px;background:var(--accent-primary);box-shadow:0 0 8px rgba(112,223,185,.75);pointer-events:none;transform:translateX(-1px)}
 .batch-split-knob{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:24px;height:24px;border-radius:999px;background:var(--surface-panel);border:2px solid var(--accent-primary);color:var(--accent-primary);display:grid;place-items:center;font-size:11px;font-weight:700;box-shadow:var(--shadow-divider)}
-.batch-preview-foot{padding:11px 15px;border-top:1px solid var(--border-decorative);background:var(--surface-card);display:flex;align-items:center;justify-content:flex-end;gap:8px}
+.batch-preview-foot{padding:11px 15px;border-top:1px solid var(--border-decorative);background:var(--surface-card);display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.batch-preview-error{margin-right:auto;font-size:11px;color:var(--status-error-text)}
 .batch-preview-action{padding:6px 13px;font-size:12px}
 
 /* Inspector & Preset Bar */
