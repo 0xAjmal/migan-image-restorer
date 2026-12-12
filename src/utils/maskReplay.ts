@@ -1,4 +1,4 @@
-import type { MaskCommand, Point } from "../types/document";
+import { MAX_MASK_COMMANDS, type MaskCommand, type Point } from "../types/document";
 import type { Rect } from "./maskRoi";
 import {
   applyMaskPatchToCanvas,
@@ -7,7 +7,20 @@ import {
   mergeBounds
 } from "./maskSelection";
 
+export const MAX_STROKE_SEGMENT_STEPS = 4_096;
+export const MAX_STROKE_TOTAL_STEPS = 16_384;
+
 export function clampRect(r: Rect, maxW: number, maxH: number): Rect | null {
+  if (
+    !Number.isFinite(r.x) ||
+    !Number.isFinite(r.y) ||
+    !Number.isFinite(r.w) ||
+    !Number.isFinite(r.h) ||
+    !Number.isFinite(maxW) ||
+    !Number.isFinite(maxH)
+  ) {
+    return null;
+  }
   const x = Math.max(0, Math.floor(r.x));
   const y = Math.max(0, Math.floor(r.y));
   const x2 = Math.min(maxW, Math.ceil(r.x + r.w));
@@ -52,14 +65,30 @@ export function drawStrokePath(
   hardness: number,
   opacity: number
 ) {
-  if (points.length === 0) return;
+  if (
+    !Array.isArray(points) ||
+    points.length === 0 ||
+    !Number.isFinite(brush) ||
+    brush <= 0 ||
+    !Number.isFinite(hardness) ||
+    !Number.isFinite(opacity)
+  ) {
+    return;
+  }
+  const validPoints = points.filter(
+    p => p != null && Number.isFinite(p.x) && Number.isFinite(p.y)
+  );
+  if (validPoints.length === 0) return;
+
+  const safeHardness = Math.max(0, Math.min(100, hardness));
+  const safeOpacity = Math.max(0, Math.min(100, opacity));
   const radius = brush / 2;
-  if (hardness >= 98 && opacity >= 99) {
+  if (safeHardness >= 98 && safeOpacity >= 99) {
     const color = eraser ? "white" : "black";
-    if (points.length === 1) {
+    if (validPoints.length === 1) {
       ctx.fillStyle = color;
       ctx.beginPath();
-      ctx.arc(points[0].x, points[0].y, radius, 0, Math.PI * 2);
+      ctx.arc(validPoints[0].x, validPoints[0].y, radius, 0, Math.PI * 2);
       ctx.fill();
     } else {
       ctx.strokeStyle = color;
@@ -67,24 +96,38 @@ export function drawStrokePath(
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
       ctx.beginPath();
-      ctx.moveTo(points[0].x, points[0].y);
-      for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+      ctx.moveTo(validPoints[0].x, validPoints[0].y);
+      for (let i = 1; i < validPoints.length; i++) ctx.lineTo(validPoints[i].x, validPoints[i].y);
       ctx.stroke();
     }
     return;
   }
 
   const step = Math.max(1, radius * 0.35);
-  drawDab(ctx, points[0].x, points[0].y, radius, eraser, hardness, opacity);
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1];
-    const b = points[i];
+  drawDab(ctx, validPoints[0].x, validPoints[0].y, radius, eraser, safeHardness, safeOpacity);
+  let totalSteps = 0;
+  for (let i = 1; i < validPoints.length; i++) {
+    const remaining = MAX_STROKE_TOTAL_STEPS - totalSteps;
+    if (remaining <= 0) break;
+    const a = validPoints[i - 1];
+    const b = validPoints[i];
     const dist = Math.hypot(b.x - a.x, b.y - a.y);
-    const steps = Math.max(1, Math.ceil(dist / step));
+    if (!Number.isFinite(dist)) continue;
+    const rawSteps = Math.max(1, Math.ceil(dist / step));
+    const steps = Math.min(rawSteps, MAX_STROKE_SEGMENT_STEPS, remaining);
     for (let s = 1; s <= steps; s++) {
       const t = s / steps;
-      drawDab(ctx, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, radius, eraser, hardness, opacity);
+      drawDab(
+        ctx,
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        radius,
+        eraser,
+        safeHardness,
+        safeOpacity
+      );
     }
+    totalSteps += steps;
   }
 }
 
@@ -345,7 +388,10 @@ export function replayMaskCommands(
     state = { bounds: null, known: true, needsRescan: false };
   }
 
-  for (const cmd of commands) {
+  const cappedCommands =
+    commands.length > MAX_MASK_COMMANDS ? commands.slice(0, MAX_MASK_COMMANDS) : commands;
+
+  for (const cmd of cappedCommands) {
     state = stepMaskCommand(ctx, cmd, w, h, state);
   }
 
