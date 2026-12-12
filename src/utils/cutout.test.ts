@@ -9,9 +9,12 @@ import {
   createCutoutPreviewContext,
   createDropShadowAlpha,
   createDropShadowAlphaInto,
+  decontaminateForegroundRgba,
+  decontaminateForegroundRgbaInto,
   generateGradientBackdrop,
   hasTransparency,
   matteToMaskCanvasRgba,
+  morphShiftAlphaInto,
   parseHexColor,
   refineAlphaMatte,
   refineAlphaMatteInto,
@@ -19,7 +22,8 @@ import {
   resizeAlphaUint8,
   resizeRgbaToRgbNchwFloat32,
   sampleUpscaledAlpha,
-  scaleFeatherForProxy
+  scaleFeatherForProxy,
+  scaleShiftEdgeForProxy
 } from "./cutout";
 import { computePreviewProxyDimensions, MAX_PREVIEW_PROXY_EDGE } from "./imageOps";
 
@@ -866,5 +870,197 @@ describe("createCutoutPreviewContext", () => {
     // Changing threshold invalidates cached matte and picks up updated alpha
     ctx.render(0, 51, null, { backdrop: { mode: "solid", solidColor: "#112233" } });
     expect(Array.from(ctx.outputBuffer!.slice(4, 8))).toEqual([0, 255, 0, 255]);
+  });
+
+  it("erodes and dilates binary and soft alpha masks symmetrically via morphShiftAlphaInto and refineAlphaMatte", () => {
+    // 7x7 binary square: 3x3 foreground block at x in [2..4], y in [2..4]
+    const w = 7;
+    const h = 7;
+    const binary = new Uint8ClampedArray(w * h);
+    for (let y = 2; y <= 4; y++) {
+      for (let x = 2; x <= 4; x++) {
+        binary[y * w + x] = 255;
+      }
+    }
+
+    // Shift = 0 is bit-for-bit identity
+    const identity = refineAlphaMatte(binary, w, h, 50, 0, undefined, 0);
+    expect(Array.from(identity)).toEqual(Array.from(binary));
+
+    // Shift = -1 shrinks 3x3 square to 1x1 center pixel (3,3)
+    const eroded1 = refineAlphaMatte(binary, w, h, 50, 0, undefined, -1);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const expected = x === 3 && y === 3 ? 255 : 0;
+        expect(eroded1[y * w + x], `erode -1 at (${x},${y})`).toBe(expected);
+      }
+    }
+
+    // Shift = +1 expands 3x3 square symmetrically to 5x5 block at [1..5]x[1..5]
+    const dilated1 = refineAlphaMatte(binary, w, h, 50, 0, undefined, 1);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const expected = x >= 1 && x <= 5 && y >= 1 && y <= 5 ? 255 : 0;
+        expect(dilated1[y * w + x], `dilate +1 at (${x},${y})`).toBe(expected);
+      }
+    }
+
+    // Shift = +2 expands 3x3 square to full 7x7 block
+    const dilated2 = refineAlphaMatte(binary, w, h, 50, 0, undefined, 2);
+    expect(Array.from(dilated2).every(v => v === 255)).toBe(true);
+
+    // Soft 1D alpha ramp: [0, 64, 128, 192, 255, 192, 128, 64, 0]
+    const soft = new Uint8ClampedArray([0, 64, 128, 192, 255, 192, 128, 64, 0]);
+    const softErode = refineAlphaMatte(soft, 9, 1, 50, 0, undefined, -1);
+    expect(Array.from(softErode)).toEqual([0, 0, 64, 128, 192, 128, 64, 0, 0]);
+    const softDilate = refineAlphaMatte(soft, 9, 1, 50, 0, undefined, 1);
+    expect(Array.from(softDilate)).toEqual([64, 128, 192, 255, 255, 255, 192, 128, 64]);
+
+    // Shift edge runs before feather and touch-up overlay:
+    // Touch-up Keep at (0,0) survives a -1px erosion because touch-up is applied last.
+    const touchup = new Uint8ClampedArray(w * h * 4);
+    touchup[0] = 255;
+    touchup[3] = 255;
+    const erodedWithTouchup = refineAlphaMatte(binary, w, h, 50, 0, touchup, -1);
+    expect(erodedWithTouchup[0]).toBe(255);
+    expect(erodedWithTouchup[3 * w + 3]).toBe(255);
+    expect(erodedWithTouchup[2 * w + 2]).toBe(0);
+
+    // Scratch-buffer morphShiftAlphaInto and refineAlphaMatteInto match bit-for-bit
+    const outMatte = new Uint8ClampedArray(w * h);
+    const blurTmp = new Uint8ClampedArray(w * h);
+    const blurDst = new Uint8ClampedArray(w * h);
+    const morphDeque = new Int32Array(Math.max(w, h));
+    refineAlphaMatteInto(binary, outMatte, w, h, 50, 2, touchup, { blurTmp, blurDst, morphDeque }, 1);
+    const expectedCombined = refineAlphaMatte(binary, w, h, 50, 2, touchup, 1);
+    expect(Array.from(outMatte)).toEqual(Array.from(expectedCombined));
+
+    // Direct morphShiftAlphaInto radius 0 copies cleanly
+    const copyDst = new Uint8ClampedArray(w * h);
+    morphShiftAlphaInto(binary, blurTmp, copyDst, w, h, 0, morphDeque);
+    expect(Array.from(copyDst)).toEqual(Array.from(binary));
+  });
+
+  it("scales signed shift edge for proxy previews while preserving sign and visibility", () => {
+    expect(scaleShiftEdgeForProxy(0, 0.25)).toBe(0);
+    expect(scaleShiftEdgeForProxy(-6, 1)).toBe(-6);
+    expect(scaleShiftEdgeForProxy(6, 1)).toBe(6);
+    expect(scaleShiftEdgeForProxy(-8, 0.5)).toBeCloseTo(-4, 6);
+    expect(scaleShiftEdgeForProxy(8, 0.5)).toBeCloseTo(4, 6);
+    expect(scaleShiftEdgeForProxy(-1, 0.25)).toBe(-1);
+    expect(scaleShiftEdgeForProxy(1, 0.25)).toBe(1);
+  });
+
+  it("decontaminates semi-transparent foreground RGB while leaving opaque interior and transparent pixels unchanged", () => {
+    // 5x1 synthetic hair edge:
+    // x=0,1: opaque dark hair (20, 20, 20, 255), matte=255
+    // x=2: semi-transparent edge mixed 50% with white backdrop -> (138, 138, 138, 255), matte=128
+    // x=3,4: white background (255, 255, 255, 255), matte=0
+    const w = 5;
+    const h = 1;
+    const src = new Uint8ClampedArray([
+      20, 20, 20, 255,
+      20, 20, 20, 255,
+      138, 138, 138, 255,
+      255, 255, 255, 255,
+      255, 255, 255, 255
+    ]);
+    const matte = new Uint8ClampedArray([255, 255, 128, 0, 0]);
+
+    // 0% amount is bit-for-bit identity
+    const zero = decontaminateForegroundRgba(src, matte, w, h, 0, 4);
+    expect(Array.from(zero)).toEqual(Array.from(src));
+
+    // 50% and 100% progressively pull edge pixel (x=2) toward dark hair color (20, 20, 20)
+    const half = decontaminateForegroundRgba(src, matte, w, h, 50, 4);
+    const full = decontaminateForegroundRgba(src, matte, w, h, 100, 4);
+
+    expect(half[2 * 4]).toBeLessThan(src[2 * 4]);
+    expect(full[2 * 4]).toBeLessThan(half[2 * 4]);
+    expect(full[2 * 4]).toBeLessThan(40);
+    expect(full[2 * 4 + 1]).toBeLessThan(40);
+    expect(full[2 * 4 + 2]).toBeLessThan(40);
+    expect(full[2 * 4 + 3]).toBe(255);
+
+    // Fully opaque interior pixels (x=0,1) and fully transparent pixels (x=3,4) are strictly untouched
+    expect(Array.from(full.slice(0, 8))).toEqual(Array.from(src.slice(0, 8)));
+    expect(Array.from(full.slice(12, 20))).toEqual(Array.from(src.slice(12, 20)));
+
+    // Scratch-buffer decontaminateForegroundRgbaInto matches allocating wrapper bit-for-bit
+    const out = new Uint8ClampedArray(w * h * 4);
+    const accumTmp = new Int32Array(w * h * 4);
+    const actual = decontaminateForegroundRgbaInto(src, matte, out, w, h, 100, 4, { accumTmp });
+    expect(actual).toBe(out);
+    expect(Array.from(actual)).toEqual(Array.from(full));
+
+    // Compositing over a dark backdrop shows markedly less white halo when decontaminated
+    const rawComp = compositeCutoutRgba(src, matte, w, h, {
+      backdrop: { mode: "solid", solidColor: "#0a0a0a" }
+    });
+    const cleanComp = compositeCutoutRgba(full, matte, w, h, {
+      backdrop: { mode: "solid", solidColor: "#0a0a0a" }
+    });
+    expect(cleanComp[2 * 4]).toBeLessThan(rawComp[2 * 4] - 40);
+  });
+
+  it("caches matte and decontaminated RGB in createCutoutPreviewContext and invalidates selectively with zero per-render allocations", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0
+    };
+    const ctx = createCutoutPreviewContext({ createCanvas: createMockCanvasFactory(metrics) });
+
+    // 5x1 image at scale=1
+    const srcPixels = new Uint8ClampedArray([
+      20, 20, 20, 255,
+      20, 20, 20, 255,
+      140, 140, 140, 255,
+      255, 255, 255, 255,
+      255, 255, 255, 255
+    ]);
+    const rawAlpha = new Uint8ClampedArray([255, 255, 128, 0, 0]);
+    const srcCanvas = createPixelCanvas(5, 1, srcPixels);
+
+    ctx.syncSource(srcCanvas, rawAlpha, 5, 1);
+
+    // Baseline render (shift=0, decontaminate=0) matches applyAlphaMatteToRgba bit-for-bit
+    ctx.render(0, 50, null, undefined, null, 0, 0);
+    const expectedBaseline = applyAlphaMatteToRgba(srcPixels, rawAlpha);
+    expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expectedBaseline));
+
+    const canvasesAfterInit = metrics.canvasesCreated;
+    const createImageDataAfterInit = metrics.createImageDataCalls;
+    const getImageDataAfterInit = metrics.getImageDataCalls;
+
+    // Increasing decontaminate cleans the semi-transparent edge pixel (x=2) with zero allocations
+    ctx.render(0, 50, null, undefined, null, 0, 100);
+    const decontamEdgeR = ctx.outputBuffer![2 * 4];
+    expect(decontamEdgeR).toBeLessThan(40);
+    expect(ctx.outputBuffer![2 * 4 + 3]).toBe(128);
+    expect(metrics.canvasesCreated).toBe(canvasesAfterInit);
+    expect(metrics.createImageDataCalls).toBe(createImageDataAfterInit);
+    expect(metrics.getImageDataCalls).toBe(getImageDataAfterInit);
+
+    // Changing only backdrop reuses both cached matte and cached decontaminated RGB
+    ctx.render(0, 50, null, { backdrop: { mode: "solid", solidColor: "#000000" } }, null, 0, 100);
+    expect(ctx.outputBuffer![2 * 4]).toBeLessThan(25);
+    expect(metrics.canvasesCreated).toBe(canvasesAfterInit);
+
+    // Changing shiftEdge invalidates cached matte (positive +1px dilates matte[3] from 0 to 128)
+    ctx.render(0, 50, null, undefined, null, 1, 0);
+    expect(ctx.outputBuffer![3 * 4 + 3]).toBe(128);
+    expect(metrics.canvasesCreated).toBe(canvasesAfterInit);
+
+    // Negative -1px erodes matte[2] from 128 to 0
+    ctx.render(0, 50, null, undefined, null, -1, 0);
+    expect(ctx.outputBuffer![2 * 4 + 3]).toBe(0);
+
+    // Dispose releases all scratch buffers and canvases
+    ctx.dispose();
+    expect(ctx.outputBuffer).toBeNull();
+    expect(ctx.outputCanvas).toBeNull();
   });
 });

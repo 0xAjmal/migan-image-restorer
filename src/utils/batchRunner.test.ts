@@ -567,6 +567,55 @@ describe("BatchQueueRunner", () => {
     }
   });
 
+  it("applies optional cutout shiftEdge and decontaminate settings in BatchQueueRunner", async () => {
+    const items = [makeQueueItem("1", "hair.png", 5, 1)];
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      cutout: { enabled: true, threshold: 50, feather: 0, shiftEdge: 1, decontaminate: 100 },
+      enhancement: { enabled: false, steps: [] }
+    };
+
+    const srcPixels = new Uint8ClampedArray([
+      20, 20, 20, 255,
+      20, 20, 20, 255,
+      140, 140, 140, 255,
+      255, 255, 255, 255,
+      255, 255, 255, 255
+    ]);
+    const workerAlpha = new Uint8ClampedArray([255, 255, 128, 0, 0]);
+    let capturedRgba: Uint8ClampedArray | null = null;
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => makeFakeCanvas(5, 1, "decoded"),
+      extractRgbaBuffer: () => srcPixels.buffer.slice(0),
+      runCutoutWorker: async ({ width, height }) => ({
+        alpha: workerAlpha.buffer.slice(0),
+        width,
+        height
+      }),
+      runEnhanceWorker: async () => {
+        throw new Error("should not call enhance");
+      },
+      createCanvasFromRgba: (rgba, w, h) => {
+        capturedRgba = new Uint8ClampedArray(rgba);
+        return makeFakeCanvas(w, h, "cutout");
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const summary = await runner.run(items, recipe, () => {}, new AbortController().signal);
+    expect(summary).toEqual({ completed: 1, failed: 0, cancelled: false });
+    expect(capturedRgba).not.toBeNull();
+    // +1px shiftEdge dilates pixel 2 to 255 and pixel 3 to 128; 100% decontamination pulls pixel 3 RGB toward dark foreground
+    expect(capturedRgba![2 * 4 + 3]).toBe(255);
+    expect(capturedRgba![3 * 4 + 3]).toBe(128);
+    expect(capturedRgba![3 * 4]).toBeLessThan(120);
+  });
+
   it("aborts cleanly during ORMBG cutout inference and preserves already completed items", async () => {
     const items = [
       makeQueueItem("1", "item-1.png", 2, 2),
@@ -1293,6 +1342,8 @@ describe("computeRecipeHash & isBatchItemOutdated", () => {
       ["cutout.enabled", { ...DEFAULT_BATCH_RECIPE, cutout: { ...DEFAULT_BATCH_RECIPE.cutout, enabled: true } }],
       ["cutout.threshold", { ...DEFAULT_BATCH_RECIPE, cutout: { ...DEFAULT_BATCH_RECIPE.cutout, threshold: 62 } }],
       ["cutout.feather", { ...DEFAULT_BATCH_RECIPE, cutout: { ...DEFAULT_BATCH_RECIPE.cutout, feather: 5 } }],
+      ["cutout.shiftEdge", { ...DEFAULT_BATCH_RECIPE, cutout: { ...DEFAULT_BATCH_RECIPE.cutout, shiftEdge: -3 } }],
+      ["cutout.decontaminate", { ...DEFAULT_BATCH_RECIPE, cutout: { ...DEFAULT_BATCH_RECIPE.cutout, decontaminate: 65 } }],
       ["watermark.enabled", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, enabled: true } }],
       ["watermark.text", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, text: "ACME STUDIO" } }],
       ["watermark.position", { ...DEFAULT_BATCH_RECIPE, watermark: { ...DEFAULT_BATCH_RECIPE.watermark, position: "top-left" } }],
@@ -1606,7 +1657,7 @@ describe("Batch preset persistence and validation", () => {
     storage.setItem(
       ACTIVE_RECIPE_STORAGE_KEY,
       JSON.stringify({
-        cutout: { enabled: true, threshold: 999, feather: -5 },
+        cutout: { enabled: true, threshold: 999, feather: -5, shiftEdge: 99, decontaminate: -10 },
         watermark: { enabled: true, position: "invalid-anchor", opacity: 0, color: "bad" },
         export: { format: "image/gif", bgMode: "custom", customBg: "nope", quality: 200 }
       })
@@ -1615,6 +1666,8 @@ describe("Batch preset persistence and validation", () => {
     expect(sanitized.cutout.enabled).toBe(true);
     expect(sanitized.cutout.threshold).toBe(100);
     expect(sanitized.cutout.feather).toBe(0);
+    expect(sanitized.cutout.shiftEdge).toBe(10);
+    expect(sanitized.cutout.decontaminate).toBe(0);
     expect(sanitized.watermark.position).toBe(DEFAULT_BATCH_RECIPE.watermark.position);
     expect(sanitized.watermark.opacity).toBe(5);
     expect(sanitized.watermark.color).toBe(DEFAULT_BATCH_RECIPE.watermark.color);

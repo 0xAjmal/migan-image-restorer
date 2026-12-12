@@ -928,6 +928,41 @@ export function BatchWorkspace({
                     onChange={e => updateRecipe("cutout", { feather: Number(e.target.value) })}
                   />
                 </label>
+                <label className="slider-field">
+                  <span>
+                    Shift edge{" "}
+                    <b>
+                      {(recipe.cutout.shiftEdge ?? 0) > 0
+                        ? `+${recipe.cutout.shiftEdge ?? 0}px`
+                        : `${recipe.cutout.shiftEdge ?? 0}px`}
+                    </b>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Cutout shift edge"
+                    min={-10}
+                    max={10}
+                    step={1}
+                    value={recipe.cutout.shiftEdge ?? 0}
+                    disabled={running}
+                    onChange={e => updateRecipe("cutout", { shiftEdge: Number(e.target.value) })}
+                  />
+                </label>
+                <label className="slider-field">
+                  <span>
+                    Decontaminate colors <b>{recipe.cutout.decontaminate ?? 0}%</b>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Cutout decontaminate colors"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={recipe.cutout.decontaminate ?? 0}
+                    disabled={running}
+                    onChange={e => updateRecipe("cutout", { decontaminate: Number(e.target.value) })}
+                  />
+                </label>
               </div>
             ) : (
               <p className="batch-card-summary">Local ORMBG subject extraction</p>
