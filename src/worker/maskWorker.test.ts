@@ -93,6 +93,106 @@ describe("maskWorker cached source image protocol", () => {
     }
   });
 
+  it("produces identical floodFill results across repeated calls, dimension changes, and clearSourceImage with zero stale scratch pixels", () => {
+    const responses: MaskWorkerResponse[] = [];
+    const handler = createMaskWorkerHandler(msg => responses.push(msg));
+
+    const imgA = makeGradientRgba(64, 48);
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 1,
+      imageRgba: imgA.slice().buffer,
+      width: 64,
+      height: 48
+    });
+
+    const queriesA = [
+      { requestId: 1, seedX: 32, seedY: 24, tolerance: 50 },
+      { requestId: 2, seedX: 32, seedY: 24, tolerance: 12 },
+      { requestId: 3, seedX: 0, seedY: 0, tolerance: 20 },
+      { requestId: 4, seedX: 63, seedY: 47, tolerance: 30 }
+    ];
+
+    for (const q of queriesA) {
+      dispatchMessage(handler, {
+        type: "floodFill",
+        imageVersion: 1,
+        ...q
+      });
+    }
+
+    // Reload a smaller image (dimension change reallocates scratch)
+    const imgB = makeGradientRgba(24, 20);
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 2,
+      imageRgba: imgB.slice().buffer,
+      width: 24,
+      height: 20
+    });
+
+    dispatchMessage(handler, {
+      type: "floodFill",
+      requestId: 5,
+      imageVersion: 2,
+      seedX: 12,
+      seedY: 10,
+      tolerance: 25
+    });
+
+    // Clear source image (releases scratch) and reload a larger image
+    dispatchMessage(handler, { type: "clearSourceImage" });
+    const imgC = makeGradientRgba(80, 60);
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 3,
+      imageRgba: imgC.slice().buffer,
+      width: 80,
+      height: 60
+    });
+
+    dispatchMessage(handler, {
+      type: "floodFill",
+      requestId: 6,
+      imageVersion: 3,
+      seedX: 40,
+      seedY: 30,
+      tolerance: 40
+    });
+
+    expect(responses).toHaveLength(6);
+
+    for (let i = 0; i < queriesA.length; i++) {
+      const q = queriesA[i];
+      const expected = computeFloodFillMask(imgA, 64, 48, q.seedX, q.seedY, q.tolerance)!;
+      const res = responses[i];
+      expect(res.type).toBe("patchResult");
+      if (res.type === "patchResult") {
+        expect(res.requestId).toBe(q.requestId);
+        expect(res.rect).toEqual(expected.rect);
+        expect(new Uint8Array(res.data!)).toEqual(expected.data);
+      }
+    }
+
+    const expectedB = computeFloodFillMask(imgB, 24, 20, 12, 10, 25)!;
+    const resB = responses[4];
+    expect(resB.type).toBe("patchResult");
+    if (resB.type === "patchResult") {
+      expect(resB.requestId).toBe(5);
+      expect(resB.rect).toEqual(expectedB.rect);
+      expect(new Uint8Array(resB.data!)).toEqual(expectedB.data);
+    }
+
+    const expectedC = computeFloodFillMask(imgC, 80, 60, 40, 30, 40)!;
+    const resC = responses[5];
+    expect(resC.type).toBe("patchResult");
+    if (resC.type === "patchResult") {
+      expect(resC.requestId).toBe(6);
+      expect(resC.rect).toEqual(expectedC.rect);
+      expect(new Uint8Array(resC.data!)).toEqual(expectedC.data);
+    }
+  });
+
   it("returns structured IMAGE_VERSION_MISMATCH errors before setSourceImage, on version mismatch, and after clearSourceImage", () => {
     const responses: MaskWorkerResponse[] = [];
     const handler = createMaskWorkerHandler(msg => responses.push(msg));

@@ -9,6 +9,7 @@ import {
   computeFloodFillMask,
   computeMaskBoundsFromRgba,
   computeMorphDirtyRect,
+  createFloodFillScratch,
   mergeBounds
 } from "./maskSelection";
 
@@ -118,6 +119,227 @@ describe("computeFloodFillMask", () => {
     expect(computeFloodFillMask(img, 4, 4, -1, 0, 20)).toBeNull();
     expect(computeFloodFillMask(img, 4, 4, 4, 0, 20)).toBeNull();
     expect(computeFloodFillMask(img, 4, 4, 0, 4, 20)).toBeNull();
+  });
+
+  function referenceFloodFillBfs(
+    imageRgba: Uint8ClampedArray,
+    width: number,
+    height: number,
+    seedX: number,
+    seedY: number,
+    tolerance: number
+  ) {
+    const sx = Math.floor(seedX);
+    const sy = Math.floor(seedY);
+    if (width <= 0 || height <= 0 || sx < 0 || sy < 0 || sx >= width || sy >= height) {
+      return null;
+    }
+    const clamped = Math.max(0, Math.min(100, tolerance));
+    const threshold = (clamped / 100) * 255;
+    const thresholdSq9 = threshold * threshold * 9;
+    const seedIdx = sy * width + sx;
+    const seedOff = seedIdx * 4;
+    const sr = imageRgba[seedOff];
+    const sg = imageRgba[seedOff + 1];
+    const sb = imageRgba[seedOff + 2];
+    const sa = imageRgba[seedOff + 3];
+    const matches = (idx: number) => {
+      const o = idx * 4;
+      const da = imageRgba[o + 3] - sa;
+      if (da > threshold || da < -threshold) return false;
+      const r = imageRgba[o];
+      const g = imageRgba[o + 1];
+      const b = imageRgba[o + 2];
+      const dr = r - sr;
+      const dg = g - sg;
+      const db = b - sb;
+      const rMean = (r + sr) >> 1;
+      const distSq9 =
+        (((512 + rMean) * dr * dr) >> 8) +
+        4 * dg * dg +
+        (((767 - rMean) * db * db) >> 8);
+      return distSq9 <= thresholdSq9;
+    };
+
+    const total = width * height;
+    const visited = new Uint8Array(total);
+    const matched = new Uint8Array(total);
+    const queue = new Int32Array(total);
+    let head = 0;
+    let tail = 0;
+    visited[seedIdx] = 1;
+    matched[seedIdx] = 1;
+    queue[tail++] = seedIdx;
+    let minX = sx;
+    let maxX = sx;
+    let minY = sy;
+    let maxY = sy;
+
+    while (head < tail) {
+      const cur = queue[head++];
+      const x = cur % width;
+      const y = (cur - x) / width;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      const neighbors = [
+        x > 0 ? cur - 1 : -1,
+        x + 1 < width ? cur + 1 : -1,
+        y > 0 ? cur - width : -1,
+        y + 1 < height ? cur + width : -1
+      ];
+      for (const n of neighbors) {
+        if (n >= 0 && !visited[n]) {
+          visited[n] = 1;
+          if (matches(n)) {
+            matched[n] = 1;
+            queue[tail++] = n;
+          }
+        }
+      }
+    }
+
+    const rw = maxX - minX + 1;
+    const rh = maxY - minY + 1;
+    const data = new Uint8Array(rw * rh);
+    for (let row = 0; row < rh; row++) {
+      const srcStart = (minY + row) * width + minX;
+      data.set(matched.subarray(srcStart, srcStart + rw), row * rw);
+    }
+    return { rect: { x: minX, y: minY, w: rw, h: rh }, data };
+  }
+
+  it("handles 1x1 images, single-pixel regions, fractional seeds, corner seeds, and full-canvas fills", () => {
+    // 1x1 image
+    const onePx = makeSolidRgba(1, 1, 42, 84, 126);
+    const onePatch = computeFloodFillMask(onePx, 1, 1, 0, 0, 0);
+    expect(onePatch).toEqual({ rect: { x: 0, y: 0, w: 1, h: 1 }, data: new Uint8Array([1]) });
+
+    // Single isolated pixel with tolerance = 0 and fractional seed
+    const isolated = makeSolidRgba(7, 7, 10, 10, 10);
+    fillRectRgba(isolated, 7, 3, 4, 1, 1, 200, 150, 50);
+    const singlePatch = computeFloodFillMask(isolated, 7, 7, 3.9, 4.7, 0);
+    expect(singlePatch).toEqual({ rect: { x: 3, y: 4, w: 1, h: 1 }, data: new Uint8Array([1]) });
+
+    // Full-canvas fill from all four corners
+    const fullImg = makeSolidRgba(12, 9, 90, 120, 180);
+    const corners: Array<[number, number]> = [
+      [0, 0],
+      [11, 0],
+      [0, 8],
+      [11, 8]
+    ];
+    for (const [cx, cy] of corners) {
+      const patch = computeFloodFillMask(fullImg, 12, 9, cx, cy, 0);
+      expect(patch).not.toBeNull();
+      expect(patch!.rect).toEqual({ x: 0, y: 0, w: 12, h: 9 });
+      expect(patch!.data.every(v => v === 1)).toBe(true);
+    }
+  });
+
+  it("matches reference 4-connected BFS on concave shapes, multi-turn spirals, and comb/checkerboard patterns", () => {
+    // Concave U-shape + comb teeth revisiting rows from multiple openings
+    const cw = 21;
+    const ch = 17;
+    const concave = makeSolidRgba(cw, ch, 20, 20, 20);
+    // Horizontal base connecting vertical teeth
+    fillRectRgba(concave, cw, 2, 13, 17, 2, 240, 200, 40);
+    for (const tx of [2, 6, 10, 14, 18]) {
+      fillRectRgba(concave, cw, tx, 2, 1, 12, 240, 200, 40);
+    }
+    // Bridge between teeth 2 and 3 near top to form an enclosed hole
+    fillRectRgba(concave, cw, 6, 2, 5, 1, 240, 200, 40);
+
+    const concaveActual = computeFloodFillMask(concave, cw, ch, 2, 2, 0);
+    const concaveExpected = referenceFloodFillBfs(concave, cw, ch, 2, 2, 0);
+    expect(concaveActual).toEqual(concaveExpected);
+
+    // Multi-turn inward spiral (25x25)
+    const sw = 25;
+    const sh = 25;
+    const spiral = makeSolidRgba(sw, sh, 15, 15, 15);
+    let left = 1;
+    let right = sw - 2;
+    let top = 1;
+    let bottom = sh - 2;
+    while (left <= right && top <= bottom) {
+      for (let x = left; x <= right; x++) fillRectRgba(spiral, sw, x, top, 1, 1, 80, 220, 120);
+      for (let y = top; y <= bottom; y++) fillRectRgba(spiral, sw, right, y, 1, 1, 80, 220, 120);
+      if (top + 2 <= bottom) {
+        for (let x = right; x >= left; x--) fillRectRgba(spiral, sw, x, bottom, 1, 1, 80, 220, 120);
+      }
+      if (left + 2 <= right) {
+        for (let y = bottom; y >= top + 2; y--) fillRectRgba(spiral, sw, left, y, 1, 1, 80, 220, 120);
+      }
+      if (left + 2 <= right && top + 2 <= bottom) {
+        fillRectRgba(spiral, sw, left + 1, top + 2, 1, 1, 80, 220, 120);
+      }
+      left += 2;
+      right -= 2;
+      top += 2;
+      bottom -= 2;
+    }
+
+    const spiralActual = computeFloodFillMask(spiral, sw, sh, 1, 1, 0);
+    const spiralExpected = referenceFloodFillBfs(spiral, sw, sh, 1, 1, 0);
+    expect(spiralActual).toEqual(spiralExpected);
+
+    // Comb-connected checkerboard pattern forcing dynamic stack growth on a tiny initial stack
+    const bw = 65;
+    const bh = 65;
+    const comb = makeSolidRgba(bw, bh, 0, 0, 0);
+    for (let y = 0; y < bh; y += 2) {
+      fillRectRgba(comb, bw, 0, y, bw, 1, 250, 250, 250);
+    }
+    for (let y = 1; y < bh; y += 2) {
+      for (let x = 0; x < bw; x += 2) {
+        fillRectRgba(comb, bw, x, y, 1, 1, 250, 250, 250);
+      }
+    }
+
+    const smallScratch = createFloodFillScratch(bw * bh, 64);
+    const combActual = computeFloodFillMask(comb, bw, bh, 0, 0, 0, smallScratch);
+    const combExpected = referenceFloodFillBfs(comb, bw, bh, 0, 0, 0);
+    expect(combActual).toEqual(combExpected);
+    expect(smallScratch.stack.length).toBeGreaterThan(64);
+    expect(smallScratch.matched.every(v => v === 0)).toBe(true);
+  });
+
+  it("reuses FloodFillScratch cleanly across repeated calls and larger-to-smaller image sizes with zero stale pixels", () => {
+    const scratch = createFloodFillScratch(32 * 32);
+    const initialMatchedRef = scratch.matched;
+
+    // First call on 32x32 image
+    const imgLarge = makeSolidRgba(32, 32, 40, 40, 40);
+    fillRectRgba(imgLarge, 32, 4, 5, 18, 16, 180, 70, 50);
+    const p1 = computeFloodFillMask(imgLarge, 32, 32, 10, 10, 10, scratch);
+    const p1Fresh = computeFloodFillMask(imgLarge, 32, 32, 10, 10, 10);
+    expect(p1).toEqual(p1Fresh);
+    expect(scratch.matched).toBe(initialMatchedRef);
+    expect(scratch.matched.every(v => v === 0)).toBe(true);
+
+    // Second call on same 32x32 image, different region (background)
+    const p2 = computeFloodFillMask(imgLarge, 32, 32, 0, 0, 5, scratch);
+    const p2Fresh = computeFloodFillMask(imgLarge, 32, 32, 0, 0, 5);
+    expect(p2).toEqual(p2Fresh);
+    expect(scratch.matched).toBe(initialMatchedRef);
+    expect(scratch.matched.every(v => v === 0)).toBe(true);
+
+    // Third call on smaller 12x10 image where scratch.matched.length (1024) > width * height (120)
+    const imgSmall = makeSolidRgba(12, 10, 200, 200, 200);
+    fillRectRgba(imgSmall, 12, 2, 2, 5, 4, 20, 140, 220);
+    const p3 = computeFloodFillMask(imgSmall, 12, 10, 3, 3, 0, scratch);
+    const p3Fresh = computeFloodFillMask(imgSmall, 12, 10, 3, 3, 0);
+    expect(p3).toEqual(p3Fresh);
+    expect(scratch.matched).toBe(initialMatchedRef);
+    expect(scratch.matched.every(v => v === 0)).toBe(true);
+
+    // Fourth call on the smaller image (background) verifying zero stale pixels
+    const p4 = computeFloodFillMask(imgSmall, 12, 10, 0, 0, 0, scratch);
+    const p4Fresh = computeFloodFillMask(imgSmall, 12, 10, 0, 0, 0);
+    expect(p4).toEqual(p4Fresh);
+    expect(scratch.matched.every(v => v === 0)).toBe(true);
   });
 });
 
