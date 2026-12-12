@@ -162,15 +162,22 @@ import {
   BRUSH_MIN_SIZE,
   BRUSH_SIZE_STEP,
   CUTOUT_BRUSH_MAX_SIZE,
+  formatCharacterShortcutHint,
   formatEditHistoryTooltip,
+  formatShortcutBarCombo,
+  getSingleKeyShortcutModeAnnouncement,
   isEditableTarget,
   isInteractiveSpaceTarget,
+  loadSingleKeyShortcutMode,
   resolveBrushShortcut,
+  resolveHelpShortcut,
   resolveToolShortcut,
   resolveUndoRedoAction,
   resolveZoomShortcut,
+  saveSingleKeyShortcutMode,
   TOOL_SHORTCUT_KEYS,
   type EditorTool,
+  type SingleKeyShortcutMode,
   type UndoRedoDirection
 } from "./utils/keyboardShortcuts";
 import { extractRoiClusters, type Rect } from "./utils/maskRoi";
@@ -624,6 +631,10 @@ export default function App() {
   const [segmentEmbeddingCached, setSegmentEmbeddingCached] = useState(false);
   const [showMask, setShowMask] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [singleKeyShortcutMode, setSingleKeyShortcutMode] = useState<SingleKeyShortcutMode>(() =>
+    loadSingleKeyShortcutMode()
+  );
+  const [shortcutModeAnnouncement, setShortcutModeAnnouncement] = useState("");
   const [showAdvancedBrush, setShowAdvancedBrush] = useState(false);
   const [showMaskMore, setShowMaskMore] = useState(false);
 
@@ -2126,14 +2137,15 @@ export default function App() {
         if (busy || !fileName || textActive || showExport || hasActiveTextSelection()) return;
         e.preventDefault();
         void copyActiveImageRef.current();
-      } else if (e.key === "?") {
+      } else if (resolveHelpShortcut(e, singleKeyShortcutMode)) {
+        e.preventDefault();
         setShowShortcuts(s => !s);
       } else if (e.key === "Escape") {
         setEyedropperTarget(null);
         setPresetEditorMode(null);
       } else if (!showExport && !showProjectsDrawer && workspace !== "batch" && !textActive) {
         if (workspace === "restore" && Boolean(fileName) && !busy && !showResult) {
-          const nextTool = resolveToolShortcut(e);
+          const nextTool = resolveToolShortcut(e, singleKeyShortcutMode);
           if (nextTool) {
             e.preventDefault();
             if (nextTool !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
@@ -2144,7 +2156,7 @@ export default function App() {
             clearActiveSeed();
             return;
           }
-          const brushDir = resolveBrushShortcut(e);
+          const brushDir = resolveBrushShortcut(e, singleKeyShortcutMode);
           if (brushDir !== null) {
             e.preventDefault();
             if (tool === "clone" || tool === "heal") {
@@ -2162,7 +2174,7 @@ export default function App() {
             return;
           }
         } else if (workspace === "cutout" && cutoutActive && Boolean(fileName) && !busy && !showResult) {
-          const brushDir = resolveBrushShortcut(e);
+          const brushDir = resolveBrushShortcut(e, singleKeyShortcutMode);
           if (brushDir !== null) {
             e.preventDefault();
             setCutoutBrushSize(b =>
@@ -2172,7 +2184,7 @@ export default function App() {
           }
         }
         if (Boolean(fileName)) {
-          const zoomAction = resolveZoomShortcut(e);
+          const zoomAction = resolveZoomShortcut(e, singleKeyShortcutMode);
           if (zoomAction === "in") {
             e.preventDefault();
             setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))));
@@ -2223,6 +2235,7 @@ export default function App() {
     pendingSwitch,
     showProjectsDrawer,
     showShortcuts,
+    singleKeyShortcutMode,
     cropMode,
     cropRect,
     workspace,
@@ -6821,7 +6834,22 @@ export default function App() {
           })}
         </nav>
         <div className="topbar-right">
-          <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
+          {(() => {
+            const helpHint = formatCharacterShortcutHint("?", singleKeyShortcutMode);
+            return (
+              <button
+                type="button"
+                className={`subtle small-btn${showShortcuts ? " active-shortcuts-btn" : ""}`}
+                onClick={() => setShowShortcuts(s => !s)}
+                aria-label="Toggle keyboard shortcuts"
+                aria-expanded={showShortcuts}
+                aria-controls="keyboard-shortcuts-bar"
+                title={helpHint ? `Keyboard shortcuts (${helpHint})` : "Keyboard shortcuts"}
+              >
+                ?
+              </button>
+            );
+          })()}
           {workspace !== "batch" && (
             <>
               <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title={`Copy image as PNG (${primaryMod}+C)`}>Copy</button>
@@ -6842,13 +6870,81 @@ export default function App() {
         </div>
       </header>
 
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {shortcutModeAnnouncement}
+      </div>
+
       {showShortcuts && (
-        <div className="shortcuts-bar" role="region" aria-label="Keyboard shortcuts">
+        <div id="keyboard-shortcuts-bar" className="shortcuts-bar" role="region" aria-label="Keyboard shortcuts">
+          <div className="shortcuts-bar-head">
+            <div className="shortcuts-bar-title-group">
+              <strong className="shortcuts-bar-title">Keyboard shortcuts</strong>
+              <span className="shortcuts-bar-desc">
+                Turn off or require Alt+Shift to prevent accidental single-key triggers.
+              </span>
+            </div>
+            <div className="shortcuts-mode-control">
+              <span className="shortcuts-mode-label" id="single-key-shortcuts-label">
+                Single-key shortcuts
+              </span>
+              <div
+                className="shortcuts-mode-group"
+                role="group"
+                aria-labelledby="single-key-shortcuts-label"
+              >
+                {(
+                  [
+                    { value: "single", label: "Single key" },
+                    { value: "alt-shift", label: "Alt+Shift" },
+                    { value: "off", label: "Off" }
+                  ] as const
+                ).map(opt => {
+                  const active = singleKeyShortcutMode === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      className={`shortcuts-mode-btn${active ? " active" : ""}`}
+                      aria-pressed={active}
+                      onClick={() => {
+                        if (opt.value === singleKeyShortcutMode) return;
+                        setSingleKeyShortcutMode(opt.value);
+                        saveSingleKeyShortcutMode(opt.value);
+                        setShortcutModeAnnouncement(getSingleKeyShortcutModeAnnouncement(opt.value));
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
           <div className="shortcuts-row">
-            <span><b>O / W / B / E / M / L / C / H / S / J</b> Switch tools</span>
-            <span><b>[ / ]</b> Brush size (Restore / Cutout)</span>
-            <span><b>+ / -</b> Zoom</span>
-            <span><b>1 / 0</b> Actual / Fit</span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("O / W / B / E / M / L / C / H / S / J", singleKeyShortcutMode)}
+              </b>{" "}
+              Switch tools
+            </span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("[ / ]", singleKeyShortcutMode)}
+              </b>{" "}
+              Brush size (Restore / Cutout)
+            </span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("+ / -", singleKeyShortcutMode)}
+              </b>{" "}
+              Zoom
+            </span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("1 / 0", singleKeyShortcutMode)}
+              </b>{" "}
+              Actual / Fit
+            </span>
             <span><b>Space + Drag</b> Pan canvas</span>
             <span><b>Scroll</b> Zoom toward cursor</span>
           </div>
@@ -6861,7 +6957,12 @@ export default function App() {
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
             <span><b>Hold Tab</b> Preview original (Compare)</span>
-            <span><b>?</b> Toggle shortcuts</span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("?", singleKeyShortcutMode)}
+              </b>{" "}
+              Toggle shortcuts
+            </span>
           </div>
         </div>
       )}
@@ -7412,19 +7513,25 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  {fileName && (
-                    <div className="zoom-pill">
-                      <button onMouseDown={e => e.preventDefault()} onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} title="Zoom out (-)" aria-label="Zoom out">−</button>
-                      <span>{Math.round(zoom * 100)}%</span>
-                      <button onMouseDown={e => e.preventDefault()} onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} title="Zoom in (+)" aria-label="Zoom in">+</button>
-                      <button onMouseDown={e => e.preventDefault()} onClick={zoomToActualPixels} title="Actual size (1)">
-                        1:1<kbd className="zoom-key-hint" aria-hidden="true">1</kbd>
-                      </button>
-                      <button onMouseDown={e => e.preventDefault()} onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} title="Fit to screen (0)">
-                        Fit<kbd className="zoom-key-hint" aria-hidden="true">0</kbd>
-                      </button>
-                    </div>
-                  )}
+                  {fileName && (() => {
+                    const zoomOutHint = formatCharacterShortcutHint("-", singleKeyShortcutMode);
+                    const zoomInHint = formatCharacterShortcutHint("+", singleKeyShortcutMode);
+                    const actualHint = formatCharacterShortcutHint("1", singleKeyShortcutMode);
+                    const fitHint = formatCharacterShortcutHint("0", singleKeyShortcutMode);
+                    return (
+                      <div className="zoom-pill">
+                        <button onMouseDown={e => e.preventDefault()} onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} title={zoomOutHint ? `Zoom out (${zoomOutHint})` : "Zoom out"} aria-label="Zoom out">−</button>
+                        <span>{Math.round(zoom * 100)}%</span>
+                        <button onMouseDown={e => e.preventDefault()} onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} title={zoomInHint ? `Zoom in (${zoomInHint})` : "Zoom in"} aria-label="Zoom in">+</button>
+                        <button onMouseDown={e => e.preventDefault()} onClick={zoomToActualPixels} title={actualHint ? `Actual size (${actualHint})` : "Actual size"}>
+                          1:1{actualHint && <kbd className="zoom-key-hint" aria-hidden="true">{actualHint}</kbd>}
+                        </button>
+                        <button onMouseDown={e => e.preventDefault()} onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} title={fitHint ? `Fit to screen (${fitHint})` : "Fit to screen"}>
+                          Fit{fitHint && <kbd className="zoom-key-hint" aria-hidden="true">{fitHint}</kbd>}
+                        </button>
+                      </div>
+                    );
+                  })()}
                   {dimensions && <span>{dimensions}</span>}
                 </div>
               </div>
@@ -7772,11 +7879,12 @@ export default function App() {
                                     : t === "hand"
                                       ? "Hand"
                                       : "Color Range";
-                      const keyHint = TOOL_SHORTCUT_KEYS[t];
+                      const keyHint = formatCharacterShortcutHint(TOOL_SHORTCUT_KEYS[t], singleKeyShortcutMode);
+                      const isModHint = singleKeyShortcutMode === "alt-shift" && Boolean(keyHint);
                       return (
                         <button
                           key={t}
-                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${tool === t ? "active" : ""}${t === "hand" || t === "colorRange" ? " span-all" : ""}`}
+                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${isModHint ? "tool-btn-shortcut-mod " : ""}${tool === t ? "active" : ""}${t === "hand" || t === "colorRange" ? " span-all" : ""}`}
                           onClick={() => {
                             if (t !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
                               clearSegmentDraft();
@@ -7801,21 +7909,22 @@ export default function App() {
                   <div className="tool-pills tool-pills-2">
                     {(["clone", "heal"] as RetouchTool[]).map(t => {
                       const label = t === "clone" ? "Clone" : "Heal";
-                      const keyHint = TOOL_SHORTCUT_KEYS[t];
+                      const keyHint = formatCharacterShortcutHint(TOOL_SHORTCUT_KEYS[t], singleKeyShortcutMode);
+                      const isModHint = singleKeyShortcutMode === "alt-shift" && Boolean(keyHint);
                       return (
                         <button
                           key={t}
-                          className={`tool-btn tool-btn-shortcut ${tool === t ? "active" : ""}`}
+                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${isModHint ? "tool-btn-shortcut-mod " : ""}${tool === t ? "active" : ""}`}
                           onClick={() => {
                             setTool(t);
                             setPickingRetouchSource(false);
                             clearActiveSeed();
                           }}
                           disabled={!fileName || busy || showResult}
-                          title={`${label} (${keyHint})`}
+                          title={keyHint ? `${label} (${keyHint})` : label}
                         >
                           <span className="tool-btn-label">{label}</span>
-                          <kbd className="tool-key-hint" aria-hidden="true">{keyHint}</kbd>
+                          {keyHint && <kbd className="tool-key-hint" aria-hidden="true">{keyHint}</kbd>}
                         </button>
                       );
                     })}
@@ -7841,26 +7950,31 @@ export default function App() {
                         {pickingRetouchSource ? "Click canvas…" : "Pick source"}
                       </button>
                     </div>
-                    <label className="slider-field" title="Brush size ([ / ])">
-                      <span>
-                        <span className="slider-label-text">
-                          Brush size <kbd className="slider-key-hint" aria-hidden="true">[ / ]</kbd>
-                        </span>
-                        <b>{activeRetouchSettings.brush}px</b>
-                      </span>
-                      <input
-                        aria-label="Retouch Brush size"
-                        type="range"
-                        min={4}
-                        max={160}
-                        value={activeRetouchSettings.brush}
-                        onChange={e => {
-                          const val = Number(e.target.value);
-                          setRetouchSettings(prev => ({ ...prev, [tool]: { ...prev[tool], brush: val } }));
-                        }}
-                        disabled={!fileName || busy || showResult}
-                      />
-                    </label>
+                    {(() => {
+                      const brushHint = formatCharacterShortcutHint("[ / ]", singleKeyShortcutMode);
+                      return (
+                        <label className="slider-field" title={brushHint ? `Brush size (${brushHint})` : "Brush size"}>
+                          <span>
+                            <span className="slider-label-text">
+                              Brush size {brushHint && <kbd className="slider-key-hint" aria-hidden="true">{brushHint}</kbd>}
+                            </span>
+                            <b>{activeRetouchSettings.brush}px</b>
+                          </span>
+                          <input
+                            aria-label="Retouch Brush size"
+                            type="range"
+                            min={4}
+                            max={160}
+                            value={activeRetouchSettings.brush}
+                            onChange={e => {
+                              const val = Number(e.target.value);
+                              setRetouchSettings(prev => ({ ...prev, [tool]: { ...prev[tool], brush: val } }));
+                            }}
+                            disabled={!fileName || busy || showResult}
+                          />
+                        </label>
+                      );
+                    })()}
                     <label className="slider-field">
                       <span>Hardness <b>{activeRetouchSettings.hardness}%</b></span>
                       <input
@@ -8057,15 +8171,20 @@ export default function App() {
                   </div>
                 ) : tool === "brush" || tool === "eraser" ? (
                   <div className="insp-section">
-                    <label className="slider-field" title="Brush size ([ / ])">
-                      <span>
-                        <span className="slider-label-text">
-                          Brush size <kbd className="slider-key-hint" aria-hidden="true">[ / ]</kbd>
-                        </span>
-                        <b>{brush}px</b>
-                      </span>
-                      <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} disabled={!fileName || busy || showResult} />
-                    </label>
+                    {(() => {
+                      const brushHint = formatCharacterShortcutHint("[ / ]", singleKeyShortcutMode);
+                      return (
+                        <label className="slider-field" title={brushHint ? `Brush size (${brushHint})` : "Brush size"}>
+                          <span>
+                            <span className="slider-label-text">
+                              Brush size {brushHint && <kbd className="slider-key-hint" aria-hidden="true">{brushHint}</kbd>}
+                            </span>
+                            <b>{brush}px</b>
+                          </span>
+                          <input type="range" min="4" max="160" value={brush} onChange={e => setBrush(Number(e.target.value))} disabled={!fileName || busy || showResult} />
+                        </label>
+                      );
+                    })()}
                     <button type="button" className="link-btn" onClick={() => setShowAdvancedBrush(v => !v)}>
                       {showAdvancedBrush ? "▾ Hide brush options" : "▸ Brush options"}
                     </button>
