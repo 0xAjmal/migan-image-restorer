@@ -26,6 +26,31 @@ function parseRootTokens(source) {
   return tokens;
 }
 
+function findDuplicateRootTokens(source) {
+  const cleaned = stripComments(source);
+  const rootBlocks = [...cleaned.matchAll(/:root\s*\{([\s\S]*?)\}/g)];
+  const duplicates = [];
+  const propRegex = /(--[a-z0-9-]+)\s*:\s*([^;]+);/gi;
+  for (const rootMatch of rootBlocks) {
+    const seen = new Map();
+    const bodyStart = rootMatch.index + rootMatch[0].indexOf("{") + 1;
+    for (const match of rootMatch[1].matchAll(propRegex)) {
+      const token = match[1].trim();
+      const line = cleaned.slice(0, bodyStart + match.index).split("\n").length;
+      if (seen.has(token)) {
+        duplicates.push({
+          token,
+          firstLine: seen.get(token),
+          duplicateLine: line,
+        });
+      } else {
+        seen.set(token, line);
+      }
+    }
+  }
+  return duplicates;
+}
+
 function findUndefinedTokenRefs(source, definedTokens) {
   const cleaned = stripComments(source);
   const lines = cleaned.split("\n");
@@ -157,6 +182,10 @@ const checks = [
   { label: "input text (--text-bright on --surface-input)", fg: "--text-bright", bg: "--surface-input", min: 4.5 },
   { label: "primary button (--text-on-accent on --accent-primary)", fg: "--text-on-accent", bg: "--accent-primary", min: 4.5 },
   { label: "primary button hover (--text-on-accent on --accent-primary-hover)", fg: "--text-on-accent", bg: "--accent-primary-hover", min: 4.5 },
+  { label: ".danger-btn (--text-on-danger on --danger-bg)", fg: "--text-on-danger", bg: "--danger-bg", min: 4.5 },
+  { label: ".danger-btn:hover (--text-on-danger on --danger-bg-hover)", fg: "--text-on-danger", bg: "--danger-bg-hover", min: 4.5 },
+  { label: ".project-confirm-delete-btn (--text-on-surface-danger on --surface-danger)", fg: "--text-on-surface-danger", bg: "--surface-danger", min: 4.5 },
+  { label: ".project-confirm-delete-btn:hover (--text-on-surface-danger on --surface-danger-hover)", fg: "--text-on-surface-danger", bg: "--surface-danger-hover", min: 4.5 },
   { label: "error text (--status-error-text on --surface-status)", fg: "--status-error-text", bg: "--surface-status", min: 4.5 },
 
   // .seg-toggle, .save-status-badge, .recovery-banner, and Batch Workspace text (>= 4.5:1)
@@ -204,7 +233,20 @@ const checks = [
 
 let failures = 0;
 
-// 1. Audit undefined var(--...) references across src/style.css
+// 1. Audit duplicate CSS custom property declarations within any :root block
+const duplicateRootTokens = findDuplicateRootTokens(css);
+if (duplicateRootTokens.length > 0) {
+  for (const dup of duplicateRootTokens) {
+    console.error(
+      `FAIL  src/style.css:${dup.duplicateLine} redeclares CSS token "${dup.token}" in the same :root block (first declared at line ${dup.firstLine})`
+    );
+    failures++;
+  }
+} else {
+  console.log("PASS  Zero duplicate CSS tokens within any :root block.");
+}
+
+// 2. Audit undefined var(--...) references across src/style.css
 const undefinedRefs = findUndefinedTokenRefs(css, tokens);
 if (undefinedRefs.length > 0) {
   for (const ref of undefinedRefs) {
@@ -215,7 +257,7 @@ if (undefinedRefs.length > 0) {
   console.log("PASS  All CSS var(--...) references resolve to :root tokens.");
 }
 
-// 2. Audit raw hex color literals outside :root blocks
+// 3. Audit raw hex color literals outside :root blocks
 const rawHexes = findRawHexOutsideRoot(css);
 if (rawHexes.length > 0) {
   for (const finding of rawHexes) {
@@ -226,7 +268,7 @@ if (rawHexes.length > 0) {
   console.log("PASS  Zero raw hex color literals outside :root.");
 }
 
-// 3. Audit .batch-card-off rules for container/descendant opacity below 1
+// 4. Audit .batch-card-off rules for container/descendant opacity below 1
 const batchCardOffOpacityViolations = findBatchCardOffOpacityViolations(css, tokens);
 if (batchCardOffOpacityViolations.length > 0) {
   for (const violation of batchCardOffOpacityViolations) {
@@ -239,7 +281,7 @@ if (batchCardOffOpacityViolations.length > 0) {
   console.log("PASS  Zero .batch-card-off rules reduce opacity below 1.");
 }
 
-// 4. Audit WCAG contrast ratios for token pairs
+// 5. Audit WCAG contrast ratios for token pairs
 for (const check of checks) {
   const fgHex = tokens[check.fg];
   let bgHex = tokens[check.bg];
