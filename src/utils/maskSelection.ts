@@ -221,39 +221,6 @@ export function computeColorRangeMask(
 }
 
 /**
- * Applies a bounded MaskPatch onto a full-image grayscale mask RGBA buffer in place.
- * Preserves existing mask convention: 0 = fully selected, 255 = unmasked.
- */
-export function applyMaskPatchToRgba(
-  maskRgba: Uint8ClampedArray,
-  width: number,
-  height: number,
-  patch: MaskPatch,
-  mode: SelectionMode
-): void {
-  const { rect, data } = patch;
-  const fillVal = mode === "add" ? 0 : 255;
-  const x0 = Math.max(0, rect.x);
-  const y0 = Math.max(0, rect.y);
-  const x1 = Math.min(width, rect.x + rect.w);
-  const y1 = Math.min(height, rect.y + rect.h);
-
-  for (let y = y0; y < y1; y++) {
-    const patchRow = (y - rect.y) * rect.w;
-    const dstRow = y * width;
-    for (let x = x0; x < x1; x++) {
-      if (data[patchRow + (x - rect.x)] > 0) {
-        const off = (dstRow + x) * 4;
-        maskRgba[off] = fillVal;
-        maskRgba[off + 1] = fillVal;
-        maskRgba[off + 2] = fillVal;
-        maskRgba[off + 3] = 255;
-      }
-    }
-  }
-}
-
-/**
  * Applies a bounded MaskPatch directly onto a mask CanvasRenderingContext2D.
  */
 export function applyMaskPatchToCanvas(
@@ -645,43 +612,6 @@ export function applyMorphToRoiRgba(
       : null;
 
   return { rgba: out, localBounds };
-}
-
-/**
- * Applies a morphological operation (grow, shrink, smooth, fillHoles) to a grayscale mask RGBA buffer.
- * Preserves grayscale mask convention (0 = selected, 255 = unmasked).
- * Restricts computation to the affected bounding box for fast performance on large images.
- */
-export function applyMorphToMaskRgba(
-  maskRgba: Uint8ClampedArray,
-  width: number,
-  height: number,
-  op: MorphOp,
-  radius: number,
-  knownBounds?: Rect | null
-): { rgba: Uint8ClampedArray; dirtyRect: Rect | null } {
-  const out = new Uint8ClampedArray(maskRgba);
-  const bounds = knownBounds ?? computeMaskBoundsFromRgba(maskRgba, width, height);
-  const dirtyRect = computeMorphDirtyRect(bounds, width, height, op, radius);
-  if (!dirtyRect) {
-    return { rgba: out, dirtyRect: null };
-  }
-
-  const { x: rx, y: ry, w: rw, h: rh } = dirtyRect;
-  const roi = new Uint8ClampedArray(rw * rh * 4);
-  const rowBytes = rw * 4;
-  for (let y = 0; y < rh; y++) {
-    const srcStart = ((ry + y) * width + rx) * 4;
-    roi.set(maskRgba.subarray(srcStart, srcStart + rowBytes), y * rowBytes);
-  }
-
-  const { rgba: morphedRoi } = applyMorphToRoiRgba(roi, rw, rh, op, radius);
-  for (let y = 0; y < rh; y++) {
-    const dstStart = ((ry + y) * width + rx) * 4;
-    out.set(morphedRoi.subarray(y * rowBytes, (y + 1) * rowBytes), dstStart);
-  }
-
-  return { rgba: out, dirtyRect };
 }
 
 /**

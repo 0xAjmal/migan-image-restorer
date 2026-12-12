@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { MorphOp } from "../types/document";
 import {
-  applyMorphToMaskRgba,
+  applyMorphToCanvas,
   computeColorRangeMask,
   computeFloodFillMask,
   computeMaskBoundsFromRgba,
@@ -270,7 +270,22 @@ describe("maskWorker ROI-cropped morph protocol", () => {
     return roi;
   }
 
-  it("transfers only dirtyRect-sized ArrayBuffers and matches applyMorphToMaskRgba across all MorphOps", () => {
+  function createMockMaskCtx(backing: Uint8ClampedArray, width: number): CanvasRenderingContext2D {
+    return {
+      getImageData(x: number, y: number, w: number, h: number) {
+        return { data: extractRoiRgba(backing, width, { x, y, w, h }), width: w, height: h };
+      },
+      putImageData(img: { data: Uint8ClampedArray; width: number; height: number }, dx: number, dy: number) {
+        const rowBytes = img.width * 4;
+        for (let y = 0; y < img.height; y++) {
+          const dstStart = ((dy + y) * width + dx) * 4;
+          backing.set(img.data.subarray(y * rowBytes, (y + 1) * rowBytes), dstStart);
+        }
+      }
+    } as unknown as CanvasRenderingContext2D;
+  }
+
+  it("transfers only dirtyRect-sized ArrayBuffers and matches applyMorphToCanvas across all MorphOps", () => {
     const width = 640;
     const height = 480;
     const fullMask = new Uint8ClampedArray(width * height * 4);
@@ -329,10 +344,20 @@ describe("maskWorker ROI-cropped morph protocol", () => {
         expect(msg.rgba.byteLength).toBeLessThan(fullByteLength);
         expect(transfer).toEqual([msg.rgba]);
 
-        const expectedFull = applyMorphToMaskRgba(fullMask, width, height, op, radius, bounds);
-        const expectedRoi = extractRoiRgba(expectedFull.rgba, width, dirtyRect);
+        const expectedMask = fullMask.slice();
+        const expectedCanvas = applyMorphToCanvas(
+          createMockMaskCtx(expectedMask, width),
+          width,
+          height,
+          op,
+          radius,
+          bounds
+        );
+        const expectedRoi = extractRoiRgba(expectedMask, width, dirtyRect);
+        expect(expectedCanvas.dirtyRect).toEqual(dirtyRect);
         expect(new Uint8ClampedArray(msg.rgba)).toEqual(expectedRoi);
-        expect(msg.nextBounds).toEqual(computeMaskBoundsFromRgba(expectedFull.rgba, width, height));
+        expect(msg.nextBounds).toEqual(expectedCanvas.nextBounds);
+        expect(msg.nextBounds).toEqual(computeMaskBoundsFromRgba(expectedMask, width, height));
       }
     }
   });

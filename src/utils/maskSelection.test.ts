@@ -1,9 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { MorphOp } from "../types/document";
 import {
-  applyMaskPatchToRgba,
+  applyMaskPatchToCanvas,
   applyMorphToCanvas,
-  applyMorphToMaskRgba,
   applyMorphToRoiRgba,
   computeColorRangeMask,
   computeFloodFillMask,
@@ -11,6 +10,8 @@ import {
   computeMorphDirtyRect,
   mergeBounds
 } from "./maskSelection";
+
+type Rect = { x: number; y: number; w: number; h: number };
 
 function makeSolidRgba(w: number, h: number, r: number, g: number, b: number, a = 255): Uint8ClampedArray {
   const buf = new Uint8ClampedArray(w * h * 4);
@@ -58,6 +59,69 @@ function countSelectedPixels(maskRgba: Uint8ClampedArray): number {
   return count;
 }
 
+function extractRoiRgba(
+  fullRgba: Uint8ClampedArray,
+  width: number,
+  rect: Rect
+): Uint8ClampedArray {
+  const roi = new Uint8ClampedArray(rect.w * rect.h * 4);
+  const rowBytes = rect.w * 4;
+  for (let y = 0; y < rect.h; y++) {
+    const start = ((rect.y + y) * width + rect.x) * 4;
+    roi.set(fullRgba.subarray(start, start + rowBytes), y * rowBytes);
+  }
+  return roi;
+}
+
+function writeRoiRgba(
+  fullRgba: Uint8ClampedArray,
+  width: number,
+  roiRgba: Uint8ClampedArray,
+  rect: Rect
+): void {
+  const rowBytes = rect.w * 4;
+  for (let y = 0; y < rect.h; y++) {
+    const dstStart = ((rect.y + y) * width + rect.x) * 4;
+    fullRgba.set(roiRgba.subarray(y * rowBytes, (y + 1) * rowBytes), dstStart);
+  }
+}
+
+function createMockMaskCtx(
+  backing: Uint8ClampedArray,
+  width: number,
+  calls?: { getCalls?: Rect[]; putCalls?: Rect[] }
+): CanvasRenderingContext2D {
+  return {
+    getImageData(x: number, y: number, w: number, h: number) {
+      calls?.getCalls?.push({ x, y, w, h });
+      return { data: extractRoiRgba(backing, width, { x, y, w, h }), width: w, height: h };
+    },
+    putImageData(
+      img: { data: Uint8ClampedArray; width: number; height: number },
+      dx: number,
+      dy: number,
+      dirtyX?: number,
+      dirtyY?: number,
+      dirtyW?: number,
+      dirtyH?: number
+    ) {
+      const sx = dirtyX ?? 0;
+      const sy = dirtyY ?? 0;
+      const rw = dirtyW ?? img.width;
+      const rh = dirtyH ?? img.height;
+      const dstX = dx + sx;
+      const dstY = dy + sy;
+      calls?.putCalls?.push({ x: dstX, y: dstY, w: rw, h: rh });
+      const rowBytes = rw * 4;
+      for (let y = 0; y < rh; y++) {
+        const srcStart = ((sy + y) * img.width + sx) * 4;
+        const dstStart = ((dstY + y) * width + dstX) * 4;
+        backing.set(img.data.subarray(srcStart, srcStart + rowBytes), dstStart);
+      }
+    }
+  } as unknown as CanvasRenderingContext2D;
+}
+
 describe("computeFloodFillMask", () => {
   it("selects only the 4-connected contiguous region and stops at color barriers", () => {
     const w = 10;
@@ -72,7 +136,7 @@ describe("computeFloodFillMask", () => {
     expect(patch!.rect).toEqual({ x: 1, y: 1, w: 3, h: 3 });
 
     const mask = makeSolidRgba(w, h, 255, 255, 255);
-    applyMaskPatchToRgba(mask, w, h, patch!, "add");
+    applyMaskPatchToCanvas(createMockMaskCtx(mask, w), w, h, patch!, "add");
 
     expect(countSelectedPixels(mask)).toBe(9);
     expect(getMaskPixel(mask, w, 2, 2)).toBe(0);
@@ -134,7 +198,7 @@ describe("computeColorRangeMask & subtract mode", () => {
     expect(patch!.rect).toEqual({ x: 1, y: 1, w: 8, h: 8 });
 
     const mask = makeSolidRgba(w, h, 255, 255, 255);
-    applyMaskPatchToRgba(mask, w, h, patch!, "add");
+    applyMaskPatchToCanvas(createMockMaskCtx(mask, w), w, h, patch!, "add");
 
     expect(countSelectedPixels(mask)).toBe(8);
     expect(getMaskPixel(mask, w, 1, 1)).toBe(0);
@@ -153,7 +217,7 @@ describe("computeColorRangeMask & subtract mode", () => {
     const patch = computeFloodFillMask(img, w, h, 3, 3, 10);
     expect(patch).not.toBeNull();
 
-    applyMaskPatchToRgba(mask, w, h, patch!, "subtract");
+    applyMaskPatchToCanvas(createMockMaskCtx(mask, w), w, h, patch!, "subtract");
     // 3x3 = 9 pixels unmasked, 91 remain selected
     expect(countSelectedPixels(mask)).toBe(91);
     expect(getMaskPixel(mask, w, 3, 3)).toBe(255);
@@ -162,7 +226,7 @@ describe("computeColorRangeMask & subtract mode", () => {
   });
 });
 
-describe("applyMorphToMaskRgba", () => {
+describe("applyMorphToCanvas", () => {
   it("grows (dilates) a selected mask region by the specified radius", () => {
     const w = 15;
     const h = 15;
@@ -170,15 +234,15 @@ describe("applyMorphToMaskRgba", () => {
     // Single selected pixel at center (7, 7)
     fillRectRgba(mask, w, 7, 7, 1, 1, 0, 0, 0);
 
-    const { rgba, dirtyRect } = applyMorphToMaskRgba(mask, w, h, "grow", 2);
+    const { dirtyRect } = applyMorphToCanvas(createMockMaskCtx(mask, w), w, h, "grow", 2);
     expect(dirtyRect).not.toBeNull();
     // Distance <= 2 disk around (7,7): (7,5), (7,9), (5,7), (9,7) selected; (5,5) dist=sqrt(8)>2 unselected
-    expect(getMaskPixel(rgba, w, 7, 7)).toBe(0);
-    expect(getMaskPixel(rgba, w, 7, 5)).toBe(0);
-    expect(getMaskPixel(rgba, w, 9, 7)).toBe(0);
-    expect(getMaskPixel(rgba, w, 6, 6)).toBe(0);
-    expect(getMaskPixel(rgba, w, 5, 5)).toBe(255);
-    expect(getMaskPixel(rgba, w, 7, 4)).toBe(255);
+    expect(getMaskPixel(mask, w, 7, 7)).toBe(0);
+    expect(getMaskPixel(mask, w, 7, 5)).toBe(0);
+    expect(getMaskPixel(mask, w, 9, 7)).toBe(0);
+    expect(getMaskPixel(mask, w, 6, 6)).toBe(0);
+    expect(getMaskPixel(mask, w, 5, 5)).toBe(255);
+    expect(getMaskPixel(mask, w, 7, 4)).toBe(255);
   });
 
   it("shrinks (erodes) a selected mask region by the specified radius", () => {
@@ -188,13 +252,13 @@ describe("applyMorphToMaskRgba", () => {
     // 7x7 selected square from (4,4) to (10,10)
     fillRectRgba(mask, w, 4, 4, 7, 7, 0, 0, 0);
 
-    const { rgba } = applyMorphToMaskRgba(mask, w, h, "shrink", 2);
+    applyMorphToCanvas(createMockMaskCtx(mask, w), w, h, "shrink", 2);
     // Border 2px eroded: center (7,7) remains selected, (4,4) and (5,7) eroded to 255
-    expect(getMaskPixel(rgba, w, 7, 7)).toBe(0);
-    expect(getMaskPixel(rgba, w, 6, 6)).toBe(0);
-    expect(getMaskPixel(rgba, w, 4, 4)).toBe(255);
-    expect(getMaskPixel(rgba, w, 5, 7)).toBe(255);
-    expect(countSelectedPixels(rgba)).toBe(9); // inner 3x3 remains
+    expect(getMaskPixel(mask, w, 7, 7)).toBe(0);
+    expect(getMaskPixel(mask, w, 6, 6)).toBe(0);
+    expect(getMaskPixel(mask, w, 4, 4)).toBe(255);
+    expect(getMaskPixel(mask, w, 5, 7)).toBe(255);
+    expect(countSelectedPixels(mask)).toBe(9); // inner 3x3 remains
   });
 
   it("smooths away isolated 1px spikes while preserving solid interior", () => {
@@ -205,9 +269,9 @@ describe("applyMorphToMaskRgba", () => {
     fillRectRgba(mask, w, 4, 4, 8, 8, 0, 0, 0);
     fillRectRgba(mask, w, 1, 1, 1, 1, 0, 0, 0);
 
-    const { rgba } = applyMorphToMaskRgba(mask, w, h, "smooth", 2);
-    expect(getMaskPixel(rgba, w, 1, 1)).toBe(255);
-    expect(getMaskPixel(rgba, w, 7, 7)).toBe(0);
+    applyMorphToCanvas(createMockMaskCtx(mask, w), w, h, "smooth", 2);
+    expect(getMaskPixel(mask, w, 1, 1)).toBe(255);
+    expect(getMaskPixel(mask, w, 7, 7)).toBe(0);
   });
 
   it("fills enclosed interior holes without filling exterior background", () => {
@@ -219,15 +283,15 @@ describe("applyMorphToMaskRgba", () => {
     fillRectRgba(mask, w, 4, 4, 4, 4, 255, 255, 255);
 
     expect(getMaskPixel(mask, w, 5, 5)).toBe(255);
-    const { rgba } = applyMorphToMaskRgba(mask, w, h, "fillHoles", 1);
+    applyMorphToCanvas(createMockMaskCtx(mask, w), w, h, "fillHoles", 1);
 
     // Interior hole is now filled (0)
-    expect(getMaskPixel(rgba, w, 5, 5)).toBe(0);
-    expect(getMaskPixel(rgba, w, 4, 4)).toBe(0);
+    expect(getMaskPixel(mask, w, 5, 5)).toBe(0);
+    expect(getMaskPixel(mask, w, 4, 4)).toBe(0);
     // Exterior remains unmasked (255)
-    expect(getMaskPixel(rgba, w, 0, 0)).toBe(255);
-    expect(getMaskPixel(rgba, w, 11, 11)).toBe(255);
-    expect(countSelectedPixels(rgba)).toBe(64);
+    expect(getMaskPixel(mask, w, 0, 0)).toBe(255);
+    expect(getMaskPixel(mask, w, 11, 11)).toBe(255);
+    expect(countSelectedPixels(mask)).toBe(64);
   });
 
   it("computes tight bounds and stays fast on 2048x2048 buffers", () => {
@@ -245,16 +309,18 @@ describe("applyMorphToMaskRgba", () => {
     expect(floodMs).toBeLessThan(150);
 
     const mask = makeSolidRgba(w, h, 255, 255, 255);
-    applyMaskPatchToRgba(mask, w, h, patch!, "add");
+    const ctx = createMockMaskCtx(mask, w);
+    applyMaskPatchToCanvas(ctx, w, h, patch!, "add");
     const bounds = computeMaskBoundsFromRgba(mask, w, h);
     expect(bounds).toEqual({ x: 800, y: 800, w: 200, h: 200 });
 
     const t1 = performance.now();
-    const { rgba } = applyMorphToMaskRgba(mask, w, h, "grow", 4, bounds);
+    const { nextBounds } = applyMorphToCanvas(ctx, w, h, "grow", 4, bounds);
     const morphMs = performance.now() - t1;
     expect(morphMs).toBeLessThan(150);
-    expect(getMaskPixel(rgba, w, 796, 900)).toBe(0);
-    expect(getMaskPixel(rgba, w, 795, 900)).toBe(255);
+    expect(nextBounds).toEqual({ x: 796, y: 796, w: 208, h: 208 });
+    expect(getMaskPixel(mask, w, 796, 900)).toBe(0);
+    expect(getMaskPixel(mask, w, 795, 900)).toBe(255);
   });
 });
 
@@ -291,7 +357,7 @@ describe("dirty-rect tolerance restore and add-mode bounds", () => {
       const patch = computeFloodFillMask(img, w, h, 19, 14, tol);
       expect(patch).not.toBeNull();
       const mask = preMask.slice();
-      applyMaskPatchToRgba(mask, w, h, patch!, "add");
+      applyMaskPatchToCanvas(createMockMaskCtx(mask, w), w, h, patch!, "add");
 
       const incrementalBounds = mergeBounds(preSeedBounds, patch!.rect);
       const fullScanBounds = computeMaskBoundsFromRgba(mask, w, h);
@@ -313,7 +379,8 @@ describe("dirty-rect tolerance restore and add-mode bounds", () => {
     // Initial seed at tolerance 20
     const initialPatch = computeFloodFillMask(img, w, h, 19, 14, 20)!;
     const dirtyMask = preMask.slice();
-    applyMaskPatchToRgba(dirtyMask, w, h, initialPatch, "add");
+    const dirtyCtx = createMockMaskCtx(dirtyMask, w);
+    applyMaskPatchToCanvas(dirtyCtx, w, h, initialPatch, "add");
     let lastAppliedRect = initialPatch.rect;
 
     // Simulate dragging tolerance up (50), down (10), and up again (35) in both add and subtract modes
@@ -322,31 +389,17 @@ describe("dirty-rect tolerance restore and add-mode bounds", () => {
       const dirtyRect = mergeBounds(lastAppliedRect, nextPatch.rect);
 
       restoreRectRgba(dirtyMask, preMask, w, dirtyRect);
-      applyMaskPatchToRgba(dirtyMask, w, h, nextPatch, "add");
+      applyMaskPatchToCanvas(dirtyCtx, w, h, nextPatch, "add");
       lastAppliedRect = nextPatch.rect;
 
       const fullMask = preMask.slice();
-      applyMaskPatchToRgba(fullMask, w, h, nextPatch, "add");
+      applyMaskPatchToCanvas(createMockMaskCtx(fullMask, w), w, h, nextPatch, "add");
       expect(dirtyMask).toEqual(fullMask);
     }
   });
 });
 
 describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba, applyMorphToCanvas)", () => {
-  function extractRoiRgba(
-    fullRgba: Uint8ClampedArray,
-    width: number,
-    rect: { x: number; y: number; w: number; h: number }
-  ): Uint8ClampedArray {
-    const roi = new Uint8ClampedArray(rect.w * rect.h * 4);
-    const rowBytes = rect.w * 4;
-    for (let y = 0; y < rect.h; y++) {
-      const start = ((rect.y + y) * width + rect.x) * 4;
-      roi.set(fullRgba.subarray(start, start + rowBytes), y * rowBytes);
-    }
-    return roi;
-  }
-
   function paintHollowShape(
     buf: Uint8ClampedArray,
     width: number,
@@ -363,7 +416,7 @@ describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba
     }
   }
 
-  it("matches applyMorphToMaskRgba pixel-for-pixel across all MorphOps, radii, and canvas-edge positions", () => {
+  it("matches applyMorphToCanvas pixel-for-pixel across all MorphOps, radii, and canvas-edge positions", () => {
     const width = 96;
     const height = 72;
     const ops: MorphOp[] = ["grow", "shrink", "smooth", "fillHoles"];
@@ -383,7 +436,8 @@ describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba
 
       for (const op of ops) {
         for (const radius of radii) {
-          const expected = applyMorphToMaskRgba(baseMask, width, height, op, radius, bounds);
+          const canvasMask = baseMask.slice();
+          const expected = applyMorphToCanvas(createMockMaskCtx(canvasMask, width), width, height, op, radius);
           const dirtyRect = computeMorphDirtyRect(bounds, width, height, op, radius);
           expect(dirtyRect).toEqual(expected.dirtyRect);
           expect(dirtyRect).not.toBeNull();
@@ -392,10 +446,10 @@ describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba
           const roiResult = applyMorphToRoiRgba(roiInput, dirtyRect!.w, dirtyRect!.h, op, radius);
 
           // Compare every pixel inside dirtyRect against full-canvas output
-          const expectedRoi = extractRoiRgba(expected.rgba, width, dirtyRect!);
+          const expectedRoi = extractRoiRgba(canvasMask, width, dirtyRect!);
           expect(roiResult.rgba).toEqual(expectedRoi);
 
-          // Compare canvas-space nextBounds against full-canvas scan
+          // Compare canvas-space nextBounds against full-canvas scan and applyMorphToCanvas
           const nextBounds = roiResult.localBounds
             ? {
                 x: dirtyRect!.x + roiResult.localBounds.x,
@@ -404,13 +458,14 @@ describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba
                 h: roiResult.localBounds.h
               }
             : null;
-          expect(nextBounds).toEqual(computeMaskBoundsFromRgba(expected.rgba, width, height));
+          expect(nextBounds).toEqual(expected.nextBounds);
+          expect(nextBounds).toEqual(computeMaskBoundsFromRgba(canvasMask, width, height));
         }
       }
     }
   });
 
-  it("produces 0 pixel mismatches against applyMorphToMaskRgba on 4K and 64 MP fixtures with a 256x256 ROI", () => {
+  it("produces 0 pixel mismatches between applyMorphToRoiRgba and applyMorphToCanvas on 4K and 64 MP fixtures with a 256x256 ROI", () => {
     const ops: MorphOp[] = ["grow", "shrink", "smooth", "fillHoles"];
     const fixtures = [
       { name: "4K", width: 3840, height: 2160, roiX: 1600, roiY: 900 },
@@ -424,6 +479,7 @@ describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba
       fullMask.fill(255);
       paintHollowShape(fullMask, width, roiX, roiY, roiSize);
       const bounds = { x: roiX, y: roiY, w: roiSize, h: roiSize };
+      const mockCtx = createMockMaskCtx(fullMask, width);
 
       for (const op of ops) {
         const radius = 4;
@@ -433,10 +489,10 @@ describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba
 
         const roiInput = extractRoiRgba(fullMask, width, dirtyRect);
         const roiResult = applyMorphToRoiRgba(roiInput, dirtyRect.w, dirtyRect.h, op, radius);
-        const fullResult = applyMorphToMaskRgba(fullMask, width, height, op, radius, bounds);
+        const canvasResult = applyMorphToCanvas(mockCtx, width, height, op, radius, bounds);
 
-        expect(dirtyRect).toEqual(fullResult.dirtyRect);
-        const expectedRoi = extractRoiRgba(fullResult.rgba, width, dirtyRect);
+        expect(dirtyRect).toEqual(canvasResult.dirtyRect);
+        const expectedRoi = extractRoiRgba(fullMask, width, dirtyRect);
 
         let mismatches = 0;
         for (let i = 0; i < expectedRoi.length; i++) {
@@ -452,7 +508,8 @@ describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba
               h: roiResult.localBounds.h
             }
           : null;
-        // Verify bounds match scanning the ROI region in fullResult
+        // Verify bounds match both applyMorphToCanvas and scanning the ROI region
+        expect(nextBounds).toEqual(canvasResult.nextBounds);
         const expectedLocal = computeMaskBoundsFromRgba(expectedRoi, dirtyRect.w, dirtyRect.h);
         const expectedBounds = expectedLocal
           ? {
@@ -463,6 +520,9 @@ describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba
             }
           : null;
         expect(nextBounds).toEqual(expectedBounds);
+
+        // Restore dirtyRect before the next MorphOp so each op starts from the original fixture
+        writeRoiRgba(fullMask, width, roiInput, dirtyRect);
       }
     }
   }, 20_000);
@@ -474,23 +534,9 @@ describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba
     paintHollowShape(backing, width, 200, 180, 40);
     const knownBounds = { x: 200, y: 180, w: 40, h: 40 };
 
-    const getCalls: Array<{ x: number; y: number; w: number; h: number }> = [];
-    const putCalls: Array<{ x: number; y: number; w: number; h: number }> = [];
-
-    const mockCtx = {
-      getImageData(x: number, y: number, w: number, h: number) {
-        getCalls.push({ x, y, w, h });
-        return { data: extractRoiRgba(backing, width, { x, y, w, h }), width: w, height: h };
-      },
-      putImageData(img: { data: Uint8ClampedArray; width: number; height: number }, dx: number, dy: number) {
-        putCalls.push({ x: dx, y: dy, w: img.width, h: img.height });
-        const rowBytes = img.width * 4;
-        for (let y = 0; y < img.height; y++) {
-          const dstStart = ((dy + y) * width + dx) * 4;
-          backing.set(img.data.subarray(y * rowBytes, (y + 1) * rowBytes), dstStart);
-        }
-      }
-    } as unknown as CanvasRenderingContext2D;
+    const getCalls: Rect[] = [];
+    const putCalls: Rect[] = [];
+    const mockCtx = createMockMaskCtx(backing, width, { getCalls, putCalls });
 
     const expectedDirty = computeMorphDirtyRect(knownBounds, width, height, "grow", 3)!;
     const res = applyMorphToCanvas(mockCtx, width, height, "grow", 3, knownBounds);
