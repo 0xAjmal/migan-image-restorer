@@ -327,23 +327,56 @@ function canonicalizeValue(value: unknown): unknown {
   return sorted;
 }
 
-/**
- * Synchronous, deterministic, dependency-free hash of a BatchRecipe.
- * Recursively serializes every recipe field in canonical sorted-key order and produces a 16-char hex digest.
- */
-export function computeRecipeHash(recipe: BatchRecipe): string {
-  const canonical = JSON.stringify(canonicalizeValue(recipe));
-
+function hashStringHex16(input: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
-  for (let i = 0; i < canonical.length; i++) {
-    const ch = canonical.charCodeAt(i);
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
     h1 ^= ch;
     h1 = Math.imul(h1, 0x01000193);
     h2 ^= ch + ((i & 0xff) << 1);
     h2 = Math.imul(h2, 0x85ebca6b);
   }
   return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+let cachedLogoDataUrl: string | null = null;
+let cachedLogoDigest = "";
+
+/**
+ * Computes and caches a deterministic 16-char hex digest for watermark.logoDataUrl
+ * in a bounded single-entry cache keyed by the exact string value.
+ */
+export function computeWatermarkLogoDigest(logoDataUrl: string): string {
+  if (!logoDataUrl) return "";
+  if (logoDataUrl === cachedLogoDataUrl) {
+    return cachedLogoDigest;
+  }
+  const digest = hashStringHex16(logoDataUrl);
+  cachedLogoDataUrl = logoDataUrl;
+  cachedLogoDigest = digest;
+  return digest;
+}
+
+/**
+ * Synchronous, deterministic, dependency-free hash of a BatchRecipe.
+ * Recursively serializes every recipe field in canonical sorted-key order and produces a 16-char hex digest.
+ * Substitutes the cached digest for watermark.logoDataUrl so hashing stays O(1) with respect to logo size.
+ */
+export function computeRecipeHash(recipe: BatchRecipe): string {
+  const logoDataUrl = recipe.watermark?.logoDataUrl;
+  const recipeForHash =
+    typeof logoDataUrl === "string" && logoDataUrl.length > 0
+      ? {
+          ...recipe,
+          watermark: {
+            ...recipe.watermark,
+            logoDataUrl: computeWatermarkLogoDigest(logoDataUrl)
+          }
+        }
+      : recipe;
+  const canonical = JSON.stringify(canonicalizeValue(recipeForHash));
+  return hashStringHex16(canonical);
 }
 
 export function isBatchItemOutdated(item: BatchQueueItem, currentRecipeHash: string): boolean {
