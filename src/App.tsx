@@ -57,6 +57,8 @@ import {
 } from "./utils/brushCursor";
 import {
   extractImageFromClipboardEvent,
+  extractImageUrlFromClipboardEvent,
+  fetchImageFromUrl,
   getClipboardErrorMessage,
   readImageFromClipboard,
   writeCanvasToClipboard
@@ -115,6 +117,8 @@ import {
 } from "./utils/workspaceGuards";
 import { computeAspectLockedDimensions, parseDimensionDraft } from "./utils/exportValidation";
 import {
+  computeFitDimensions,
+  getUnsupportedFormatGuidance,
   isSupportedImageFile,
   resolveImageFormatLabel,
   resolveImageMimeType,
@@ -549,6 +553,14 @@ export default function App() {
     | { kind: "openProject"; projectId: string; label: string }
     | null
   >(null);
+  const [pendingOversizedImage, setPendingOversizedImage] = useState<{
+    file: File;
+    width: number;
+    height: number;
+    targetWidth: number;
+    targetHeight: number;
+  } | null>(null);
+  const [resizingOversized, setResizingOversized] = useState(false);
   const [projectSummaries, setProjectSummaries] = useState<SessionSummary[]>([]);
   const [storageUsage, setStorageUsage] = useState<{ totalBytes: number; budgetBytes: number }>({
     totalBytes: 0,
@@ -2251,7 +2263,32 @@ export default function App() {
       if (file) {
         e.preventDefault();
         openImageRef.current(file);
-      } else if (
+        return;
+      }
+      const imageUrl = extractImageUrlFromClipboardEvent(e);
+      if (imageUrl) {
+        e.preventDefault();
+        const startDocId = docIdRef.current;
+        setStatus("loading");
+        setMessage("Fetching pasted image URL…");
+        void fetchImageFromUrl(imageUrl)
+          .then(fetchedFile => {
+            if (docIdRef.current !== startDocId) return;
+            openImageRef.current(fetchedFile);
+          })
+          .catch(error => {
+            if (docIdRef.current !== startDocId) return;
+            setStatus("error");
+            setMessage(
+              getClipboardErrorMessage(
+                error,
+                "Could not load image from URL. Copy or save the image directly instead."
+              )
+            );
+          });
+        return;
+      }
+      if (
         e.clipboardData &&
         (e.clipboardData.items?.length || e.clipboardData.files?.length || e.clipboardData.types?.length)
       ) {
@@ -2403,13 +2440,17 @@ export default function App() {
 
   function openImage(file?: File, bypassDraftGuard = false) {
     if (!file) return;
+    setPendingOversizedImage(null);
     if (isKromaArchiveFile(file)) {
       void importKromaArchive(file);
       return;
     }
     if (!isSupportedImageFile(file)) {
       setStatus("error");
-      setMessage("Please choose a supported image file or .kroma project archive.");
+      setMessage(
+        getUnsupportedFormatGuidance(file) ??
+          "Please choose a supported image file or .kroma project archive."
+      );
       return;
     }
     const resolvedMime = resolveImageMimeType(file);
@@ -2425,8 +2466,18 @@ export default function App() {
     img.onload = async () => {
       URL.revokeObjectURL(url);
       if (img.naturalWidth * img.naturalHeight > MAX_SOURCE_PIXELS) {
+        const fitted = computeFitDimensions(img.naturalWidth, img.naturalHeight, MAX_SOURCE_PIXELS);
+        setPendingOversizedImage({
+          file,
+          width: img.naturalWidth,
+          height: img.naturalHeight,
+          targetWidth: fitted.width,
+          targetHeight: fitted.height
+        });
         setStatus("error");
-        setMessage(`Image (${img.naturalWidth.toLocaleString()} × ${img.naturalHeight.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser memory limit.`);
+        setMessage(
+          `Image (${img.naturalWidth.toLocaleString()} × ${img.naturalHeight.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser memory limit. Click Resize and Open to downscale to ${fitted.width.toLocaleString()} × ${fitted.height.toLocaleString()}.`
+        );
         return;
       }
 
@@ -2490,9 +2541,70 @@ export default function App() {
     img.onerror = () => {
       URL.revokeObjectURL(url);
       setStatus("error");
-      setMessage("Could not decode this image.");
+      setMessage(getUnsupportedFormatGuidance(file) ?? "Could not decode this image.");
     };
     img.src = url;
+  }
+
+  async function handleResizeAndOpenOversized() {
+    if (!pendingOversizedImage || resizingOversized || busy) return;
+    const pending = pendingOversizedImage;
+    const startDocId = docIdRef.current;
+    setResizingOversized(true);
+    setStatus("loading");
+    setMessage(
+      `Resizing ${pending.file.name} to ${pending.targetWidth.toLocaleString()} × ${pending.targetHeight.toLocaleString()}…`
+    );
+
+    const url = URL.createObjectURL(pending.file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("Could not decode image for resizing."));
+        el.src = url;
+      });
+      URL.revokeObjectURL(url);
+
+      if (docIdRef.current !== startDocId) return;
+
+      const offscreen = document.createElement("canvas");
+      offscreen.width = pending.targetWidth;
+      offscreen.height = pending.targetHeight;
+      const ctx = offscreen.getContext("2d");
+      if (!ctx) {
+        throw new Error("Could not allocate an offscreen canvas to resize this image.");
+      }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, 0, 0, pending.targetWidth, pending.targetHeight);
+
+      const sourceMime = resolveImageMimeType(pending.file);
+      const outputMime =
+        sourceMime === "image/jpeg" || sourceMime === "image/webp" ? sourceMime : "image/png";
+      const blob = await new Promise<Blob | null>(resolve => {
+        offscreen.toBlob(resolve, outputMime, outputMime === "image/png" ? undefined : 0.95);
+      });
+      if (!blob) {
+        throw new Error("Could not encode resized image.");
+      }
+      if (docIdRef.current !== startDocId) return;
+
+      const resizedFile = new File([blob], pending.file.name, {
+        type: outputMime,
+        lastModified: pending.file.lastModified
+      });
+      setPendingOversizedImage(null);
+      openImage(resizedFile, true);
+    } catch {
+      URL.revokeObjectURL(url);
+      if (docIdRef.current === startDocId) {
+        setStatus("error");
+        setMessage("Could not resize this image in the browser. Try resizing it externally before opening.");
+      }
+    } finally {
+      setResizingOversized(false);
+    }
   }
 
   async function handleOpenSample(sample: SampleImage) {
@@ -7215,6 +7327,47 @@ export default function App() {
                 disabled={!fileName || busy}
               >
                 Export image
+              </button>
+            </div>
+          </section>
+        )}
+
+        {pendingOversizedImage && workspace !== "batch" && (
+          <section
+            className="recovery-banner storage-warning oversized-image-banner"
+            aria-label="Oversized image resize options"
+            role="region"
+          >
+            <div className="recovery-info">
+              <span className="storage-warning-dot" aria-hidden="true" />
+              <div className="recovery-meta">
+                <strong className="recovery-title">
+                  Image exceeds {(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser limit
+                </strong>
+                <span className="recovery-details">
+                  {pendingOversizedImage.file.name} ({pendingOversizedImage.width.toLocaleString()} ×{" "}
+                  {pendingOversizedImage.height.toLocaleString()}) can be downscaled to{" "}
+                  {pendingOversizedImage.targetWidth.toLocaleString()} ×{" "}
+                  {pendingOversizedImage.targetHeight.toLocaleString()} to fit within memory limits.
+                </span>
+              </div>
+            </div>
+            <div className="recovery-actions">
+              <button
+                type="button"
+                className="primary small-btn"
+                onClick={() => { void handleResizeAndOpenOversized(); }}
+                disabled={busy || resizingOversized}
+              >
+                {resizingOversized ? "Resizing…" : "Resize and Open"}
+              </button>
+              <button
+                type="button"
+                className="subtle small-btn"
+                onClick={() => setPendingOversizedImage(null)}
+                disabled={resizingOversized}
+              >
+                Cancel
               </button>
             </div>
           </section>

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { MAX_SOURCE_PIXELS } from "../types/document";
 import {
+  computeFitDimensions,
+  getUnsupportedFormatGuidance,
   isSupportedImageFile,
   resolveImageFormatLabel,
   resolveImageMimeType,
@@ -103,5 +106,65 @@ describe("routeDroppedFiles", () => {
       { busy: false, batchRunning: false }
     );
     expect(result.action).toBe("unsupported");
+  });
+});
+
+describe("getUnsupportedFormatGuidance", () => {
+  it("returns format-specific conversion guidance for HEIC, HEIF, TIFF, PSD, and RAW files", () => {
+    const cases: Array<[File, RegExp]> = [
+      [makeFile("IMG_1234.HEIC", ""), /HEIC.*PNG, JPG, or WebP/i],
+      [makeFile("photo.bin", "image/heic"), /HEIC.*PNG, JPG, or WebP/i],
+      [makeFile("burst.heif", "image/heif"), /HEIF.*PNG, JPG, or WebP/i],
+      [makeFile("scan.tiff", "image/tiff"), /TIFF.*PNG, JPG, or WebP/i],
+      [makeFile("scan.tif", ""), /TIFF.*PNG, JPG, or WebP/i],
+      [makeFile("mockup.psd", "image/vnd.adobe.photoshop"), /PSD.*PNG, JPG, or WebP/i],
+      [makeFile("poster.psd", ""), /PSD.*PNG, JPG, or WebP/i],
+      [makeFile("shot.CR2", ""), /CR2.*PNG, JPG, or WebP/i],
+      [makeFile("shot.NEF", ""), /NEF.*PNG, JPG, or WebP/i],
+      [makeFile("shot.ARW", ""), /ARW.*PNG, JPG, or WebP/i],
+      [makeFile("shot.dng", "image/x-adobe-dng"), /DNG.*PNG, JPG, or WebP/i],
+      [makeFile("camera.bin", "image/x-nikon-nef"), /Camera RAW.*PNG, JPG, or WebP/i]
+    ];
+
+    for (const [file, pattern] of cases) {
+      expect(getUnsupportedFormatGuidance(file)).toMatch(pattern);
+    }
+  });
+
+  it("returns null for supported web formats and unrelated files", () => {
+    expect(getUnsupportedFormatGuidance(makeFile("photo.png", "image/png"))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("photo.jpg", "image/jpeg"))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("photo.webp", "image/webp"))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("notes.txt", "text/plain"))).toBeNull();
+  });
+});
+
+describe("computeFitDimensions", () => {
+  it("returns dimensions unchanged when already within the pixel limit", () => {
+    expect(computeFitDimensions(4000, 3000, MAX_SOURCE_PIXELS)).toEqual({
+      width: 4000,
+      height: 3000
+    });
+    expect(computeFitDimensions(8000, 8000, MAX_SOURCE_PIXELS)).toEqual({
+      width: 8000,
+      height: 8000
+    });
+  });
+
+  it("scales oversized dimensions proportionally while staying within MAX_SOURCE_PIXELS", () => {
+    const landscape = computeFitDimensions(12000, 8000, MAX_SOURCE_PIXELS);
+    expect(landscape.width * landscape.height).toBeLessThanOrEqual(MAX_SOURCE_PIXELS);
+    expect(landscape.width / landscape.height).toBeCloseTo(12000 / 8000, 2);
+
+    const portrait = computeFitDimensions(9000, 12000, MAX_SOURCE_PIXELS);
+    expect(portrait.width * portrait.height).toBeLessThanOrEqual(MAX_SOURCE_PIXELS);
+    expect(portrait.width / portrait.height).toBeCloseTo(9000 / 12000, 2);
+  });
+
+  it("clamps extreme aspect ratios without exceeding maxPixels", () => {
+    const strip = computeFitDimensions(100_000_000, 1, MAX_SOURCE_PIXELS);
+    expect(strip.width * strip.height).toBeLessThanOrEqual(MAX_SOURCE_PIXELS);
+    expect(strip.width).toBeGreaterThanOrEqual(1);
+    expect(strip.height).toBeGreaterThanOrEqual(1);
   });
 });
