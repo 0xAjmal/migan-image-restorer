@@ -100,6 +100,11 @@ import {
 } from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
 import {
+  computeScrollTopForCard,
+  shouldShowPinnedEditHistogram,
+  type ColorInspectorTab
+} from "./utils/editInspector";
+import {
   getWorkspaceReadyMessage,
   getWorkspaceTabLabel,
   inspectWorkspaceDraft,
@@ -639,14 +644,37 @@ export default function App() {
   const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
   const [straightenDeg, setStraightenDeg] = useState(0);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
-  const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl">("basic");
+  const [colorTab, setColorTab] = useState<ColorInspectorTab>("basic");
   const [colorChannel, setColorChannel] = useState<ChannelKey>("rgb");
   const [adjMaskOnly, setAdjMaskOnly] = useState(false);
   const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
+  const editInspScrollRef = useRef<HTMLDivElement | null>(null);
+  const colorAccordionRef = useRef<HTMLDivElement | null>(null);
   const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
   const hasUncommittedAdj = changedAdjCount > 0;
   const showEditColorChrome = activeEditSection === "color" || hasUncommittedAdj;
+  const showPinnedEditHistogram = shouldShowPinnedEditHistogram({
+    activeEditSection,
+    colorTab,
+    hasUncommittedAdj
+  });
+
+  useEffect(() => {
+    if (workspace !== "edit" || activeEditSection !== "color") return;
+    const scrollEl = editInspScrollRef.current;
+    const cardEl = colorAccordionRef.current;
+    if (!scrollEl || !cardEl) return;
+    const scrollRect = scrollEl.getBoundingClientRect();
+    const cardRect = cardEl.getBoundingClientRect();
+    const paddingTop = Number.parseFloat(window.getComputedStyle(scrollEl).paddingTop) || 0;
+    scrollEl.scrollTop = computeScrollTopForCard(
+      scrollEl.scrollTop,
+      cardRect.top,
+      scrollRect.top,
+      paddingTop
+    );
+  }, [workspace, activeEditSection, colorTab]);
   const [editShowBefore, setEditShowBefore] = useState(false);
   const [eyedropperTarget, setEyedropperTarget] = useState<EyedropperTarget>(null);
   const [customPresets, setCustomPresets] = useState<ColorPreset[]>(() => loadCustomPresets());
@@ -8174,12 +8202,12 @@ export default function App() {
 
             {workspace === "edit" && (
               <>
-                {showEditColorChrome && (
+                {showPinnedEditHistogram && (
                   <div className="insp-pinned-head">
                     <HistogramView data={histogram} />
                   </div>
                 )}
-                <div className="insp-scroll">
+                <div className="insp-scroll" ref={editInspScrollRef}>
                 <div className="insp-section accordion-card">
                   <button
                     type="button"
@@ -8404,7 +8432,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={colorAccordionRef}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -8569,8 +8597,6 @@ export default function App() {
 
                       {colorTab === "basic" && (
                         <>
-                          <HistogramView data={histogram} />
-
                           <div className="row-inputs check-grid-2">
                             <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
                             <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>
