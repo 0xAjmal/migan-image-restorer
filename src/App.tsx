@@ -2089,6 +2089,7 @@ export default function App() {
         const resultOpen = showResult || showResultRef.current;
         const action = resolveUndoRedoAction(direction, {
           workspace,
+          tool,
           busy: busy || batchRunning,
           showExport,
           showResult: resultOpen,
@@ -2111,6 +2112,8 @@ export default function App() {
           else if (action === "redo-edit") redoEdit();
         } else if (
           workspace === "restore" &&
+          tool !== "clone" &&
+          tool !== "heal" &&
           !e.altKey &&
           direction === "undo" &&
           !(busy || batchRunning) &&
@@ -6855,8 +6858,8 @@ export default function App() {
           <div className="shortcuts-row">
             <span><b>{primaryMod}+V</b> Paste image</span>
             <span><b>{primaryMod}+C</b> Copy image as PNG</span>
-            <span><b>{primaryMod}+Z / {primaryMod}+Y</b> Undo / Redo (mask, cutout, or edit)</span>
-            <span><b>{primaryMod}+Alt+Z / {primaryMod}+Alt+Y</b> Undo / Redo image edit (Restore)</span>
+            <span><b>{primaryMod}+Z / {primaryMod}+Y</b> Undo / Redo (mask, Clone / Heal, cutout, or edit)</span>
+            <span><b>{primaryMod}+Alt+Z / {primaryMod}+Alt+Y</b> Undo / Redo image edit (Restore mask tools)</span>
             <span><b>Alt + Click</b> Subtract Wand / Color Range · Sample Clone / Heal source</span>
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
@@ -6985,8 +6988,8 @@ export default function App() {
                   className="subtle small-btn toolbar-desktop-only"
                   onClick={undoEdit}
                   disabled={!canUndoEdit || anyBusy}
-                  title={formatEditHistoryTooltip("undo", undoEditLabel, workspace)}
-                  aria-label={formatEditHistoryTooltip("undo", undoEditLabel, workspace)}
+                  title={formatEditHistoryTooltip("undo", undoEditLabel, workspace, tool)}
+                  aria-label={formatEditHistoryTooltip("undo", undoEditLabel, workspace, tool)}
                 >
                   ↶ Undo
                 </button>
@@ -6994,8 +6997,8 @@ export default function App() {
                   className="subtle small-btn toolbar-desktop-only"
                   onClick={redoEdit}
                   disabled={!canRedoEdit || anyBusy}
-                  title={formatEditHistoryTooltip("redo", redoEditLabel, workspace)}
-                  aria-label={formatEditHistoryTooltip("redo", redoEditLabel, workspace)}
+                  title={formatEditHistoryTooltip("redo", redoEditLabel, workspace, tool)}
+                  aria-label={formatEditHistoryTooltip("redo", redoEditLabel, workspace, tool)}
                 >
                   ↷ Redo
                 </button>
@@ -8155,7 +8158,7 @@ export default function App() {
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : tool === "clone" || tool === "heal" ? (
-                    <div className="retouch-footer-note">Strokes commit directly to Edit History</div>
+                    <div className="retouch-footer-note">Strokes commit directly to Edit History ({primaryMod}+Z / {primaryMod}+Y to undo/redo)</div>
                   ) : (
                     <>
                       {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
