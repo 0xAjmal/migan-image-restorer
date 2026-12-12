@@ -5082,7 +5082,8 @@ export default function App() {
         }
       | undefined,
     config: {
-      downloadLabelPrefix: string;
+      downloadLabelPrefix?: string;
+      defaultDownloadLabel?: string;
       handleTileProgress?: boolean;
       extractResult: (msg: Record<string, unknown>) => TResult | undefined;
     }
@@ -5098,13 +5099,15 @@ export default function App() {
             const loaded = Number(msg.loaded) || 0;
             const total = Number(msg.total) || 0;
             const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "model";
+            const fallbackLabel = config.defaultDownloadLabel ?? "model";
+            const label = typeof msg.label === "string" && msg.label ? msg.label : fallbackLabel;
             if (total > 0) {
               const pct = Math.min(100, Math.round((loaded / total) * 100));
               const mbTotal = (total / 1048576).toFixed(1);
               const text = `Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`;
               if (options?.onProgress) {
-                options.onProgress(pct, `${config.downloadLabelPrefix} · ${pct}%`);
+                const prefix = config.downloadLabelPrefix ?? `Downloading ${fallbackLabel}`;
+                options.onProgress(pct, `${prefix} · ${pct}%`);
               } else {
                 setProgress(pct);
               }
@@ -5287,82 +5290,40 @@ export default function App() {
     payload: Record<string, unknown>,
     transfer: Transferable[]
   ): Promise<{ imageVersion: number; engine: Engine; cached: boolean }> {
-    return getRequestController().run<{ imageVersion: number; engine: Engine; cached: boolean }>(
-      payload,
-      transfer,
-      {
-        onMessage: (msg) => {
-          if (msg.type === "progress") {
-            const loaded = Number(msg.loaded) || 0;
-            const total = Number(msg.total) || 0;
-            const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "SlimSAM model";
-            if (total > 0) {
-              const pct = Math.min(100, Math.round((loaded / total) * 100));
-              const mbTotal = (total / 1048576).toFixed(1);
-              setProgress(pct);
-              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
-            } else {
-              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
-            }
-          } else if (msg.type === "status") {
-            setProgress(null);
-            setStatus("running");
-            if (typeof msg.message === "string") setMessage(msg.message);
-          } else if (msg.type === "segmentEncoded") {
-            return {
-              imageVersion: Number(msg.imageVersion),
-              engine: msg.engine as Engine,
-              cached: Boolean(msg.cached)
-            };
-          }
-          return undefined;
-        }
+    return runInferenceTask(payload, transfer, undefined, {
+      defaultDownloadLabel: "SlimSAM model",
+      handleTileProgress: false,
+      extractResult: (msg) => {
+        if (msg.type !== "segmentEncoded") return undefined;
+        return {
+          imageVersion: Number(msg.imageVersion),
+          engine: msg.engine as Engine,
+          cached: Boolean(msg.cached)
+        };
       }
-    );
+    });
   }
 
   function runSegmentDecodeTask(
     payload: Record<string, unknown>
   ): Promise<{ imageVersion: number; patch: MaskPatch | null; iouScore: number; engine: Engine }> {
-    return getRequestController().run<{ imageVersion: number; patch: MaskPatch | null; iouScore: number; engine: Engine }>(
-      payload,
-      [],
-      {
-        onMessage: (msg) => {
-          if (msg.type === "progress") {
-            const loaded = Number(msg.loaded) || 0;
-            const total = Number(msg.total) || 0;
-            const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "SlimSAM Decoder";
-            if (total > 0) {
-              const pct = Math.min(100, Math.round((loaded / total) * 100));
-              const mbTotal = (total / 1048576).toFixed(1);
-              setProgress(pct);
-              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
-            } else {
-              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
-            }
-          } else if (msg.type === "status") {
-            setProgress(null);
-            setStatus("running");
-            if (typeof msg.message === "string") setMessage(msg.message);
-          } else if (msg.type === "segmentDecoded") {
-            const rawPatch = msg.patch as { rect: Rect; data: ArrayBuffer } | null;
-            const patch: MaskPatch | null = rawPatch
-              ? { rect: rawPatch.rect, data: new Uint8Array(rawPatch.data) }
-              : null;
-            return {
-              imageVersion: Number(msg.imageVersion),
-              patch,
-              iouScore: Number(msg.iouScore) || 0,
-              engine: msg.engine as Engine
-            };
-          }
-          return undefined;
-        }
+    return runInferenceTask(payload, [], undefined, {
+      defaultDownloadLabel: "SlimSAM Decoder",
+      handleTileProgress: false,
+      extractResult: (msg) => {
+        if (msg.type !== "segmentDecoded") return undefined;
+        const rawPatch = msg.patch as { rect: Rect; data: ArrayBuffer } | null;
+        const patch: MaskPatch | null = rawPatch
+          ? { rect: rawPatch.rect, data: new Uint8Array(rawPatch.data) }
+          : null;
+        return {
+          imageVersion: Number(msg.imageVersion),
+          patch,
+          iouScore: Number(msg.iouScore) || 0,
+          engine: msg.engine as Engine
+        };
       }
-    );
+    });
   }
 
   async function runSegmentForPoints(
