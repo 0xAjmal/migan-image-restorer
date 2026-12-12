@@ -1319,6 +1319,21 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .danger-btn:hover:not(:disabled) { background: var(--danger-bg-hover); }
 .danger-btn:disabled { opacity: .5; cursor: not-allowed; }
 
+.upscale-preview-card { display: flex; flex-direction: column; gap: 4px; padding: 9px 10px; border: 1px solid var(--border-decorative); border-radius: 8px; background: var(--surface-card); }
+.upscale-preview-row { display: flex; flex-direction: column; gap: 2px; }
+.upscale-preview-label { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; color: var(--text-muted); }
+.upscale-preview-dims { font: 600 11px 'DM Mono', monospace; color: var(--text-heading); line-height: 1.35; word-break: break-word; }
+.upscale-preview-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font: 10px 'DM Mono', monospace; color: var(--text-secondary); }
+.upscale-custom-row { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border-decorative); border-radius: 8px; background: var(--surface-card); }
+.upscale-width-field { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text-secondary); }
+.upscale-width-field input { width: 104px; background: var(--surface-input); border: 1px solid var(--border-control); color: var(--text-bright); border-radius: 6px; padding: 5px 8px; font: 11px 'DM Mono', monospace; text-align: right; }
+.upscale-locked-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font: 10px 'DM Mono', monospace; color: var(--text-muted); }
+.upscale-locked-meta b { color: var(--text-heading); font-weight: 600; }
+.upscale-limit-warning { display: flex; flex-direction: column; gap: 6px; padding: 9px 10px; border: 1px solid var(--border-warning); border-radius: 8px; background: var(--surface-warning); color: var(--text-warning); }
+.upscale-limit-warning-title { font-size: 11px; font-weight: 600; color: var(--text-warning); }
+.upscale-limit-warning-body { margin: 0; font-size: 11px; line-height: 1.4; color: var(--text-warning-muted); }
+.upscale-fallback-btn { align-self: flex-start; }
+
 @media (max-width: 760px) {
   .app-shell { padding: 0 8px 88px; }
   .topbar { min-height: 0; padding: 6px 0; gap: 6px 8px; flex-wrap: wrap; }

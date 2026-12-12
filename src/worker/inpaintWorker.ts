@@ -36,9 +36,9 @@ import {
   selectBestMaskIndex,
   type SegmentPromptPoint
 } from "../utils/segmentMask";
+import { MAX_OUTPUT_PIXELS } from "../utils/upscaleSizing";
 import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache";
 
-const MAX_OUTPUT_PIXELS = 64_000_000; // ~256 MB RGBA cap for upscaled outputs
 export const MODEL_DOWNLOAD_TIMEOUT_MS = 120_000;
 export const SESSION_CREATE_TIMEOUT_MS = 90_000;
 export const INFERENCE_RUN_TIMEOUT_MS = 120_000;
