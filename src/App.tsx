@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
+import { ColorPresetSelect } from "./components/ColorPresetSelect";
+import { ColorToneControls } from "./components/ColorToneControls";
 import { DraftSwitchModal } from "./components/DraftSwitchModal";
 import { CurvesEditor } from "./components/CurvesEditor";
 import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
@@ -153,10 +155,10 @@ import {
   getAllPresets,
   loadCustomPresets,
   renameCustomPreset,
-  sanitizeAdjustments,
   saveCustomPresets,
   type ColorPreset
 } from "./utils/colorPresets";
+import { formatSignedValue } from "./utils/colorSliders";
 import {
   adjustBrushSize,
   BRUSH_MIN_SIZE,
@@ -275,10 +277,6 @@ function EyedropperIcon() {
       <path d="M19.428 4.572a2.5 2.5 0 0 0-3.536 0l-2.121 2.121-1.414-1.414-1.414 1.414 1.414 1.414-6.364 6.364a2 2 0 0 0-.512.88l-.707 2.828a.5.5 0 0 0 .606.606l2.828-.707a2 2 0 0 0 .88-.512l6.364-6.364 1.414 1.414 1.414-1.414-1.414-1.414 2.121-2.121a2.5 2.5 0 0 0 0-3.536z" />
     </svg>
   );
-}
-
-function formatSignedValue(v: number): string {
-  return v > 0 ? `+${v}` : String(v);
 }
 
 const MAX_COMMANDS = 100;
@@ -8417,39 +8415,23 @@ export default function App() {
                   {activeEditSection === "color" && (
                     <div className="accordion-body">
                       <div className="preset-row">
-                        <select
-                          aria-label="Color preset"
+                        <ColorPresetSelect
+                          adjustments={adj}
+                          presets={allPresets}
                           value={matchedPresetId}
-                          onChange={e => {
-                            const id = e.target.value;
+                          ariaLabel="Color preset"
+                          defaultLabel="Default"
+                          customLabel="Custom"
+                          onSelectDefault={() => {
                             setPresetEditorMode(null);
-                            if (!id) {
-                              setAdj(DEFAULT_ADJUSTMENTS);
-                              return;
-                            }
-                            const found = allPresets.find(p => p.id === id);
-                            if (found) {
-                              setAdj(sanitizeAdjustments(found.adjustments));
-                              setEditShowBefore(false);
-                            }
+                            setAdj(DEFAULT_ADJUSTMENTS);
                           }}
-                        >
-                          <option value="">
-                            {isDefaultAdj(adj) ? "Default" : "Custom"}
-                          </option>
-                          <optgroup label="Built-in Presets">
-                            {allPresets.filter(p => p.builtIn).map(p => (
-                              <option key={p.id} value={p.id}>{p.name}</option>
-                            ))}
-                          </optgroup>
-                          {customPresets.length > 0 && (
-                            <optgroup label="Saved Presets">
-                              {customPresets.map(p => (
-                                <option key={p.id} value={p.id}>{p.name}</option>
-                              ))}
-                            </optgroup>
-                          )}
-                        </select>
+                          onSelectPreset={nextAdj => {
+                            setPresetEditorMode(null);
+                            setAdj(nextAdj);
+                            setEditShowBefore(false);
+                          }}
+                        />
                         <button
                           type="button"
                           className="subtle small-btn"
@@ -8597,72 +8579,13 @@ export default function App() {
                             </div>
                           )}
 
-                          <div className="tone-group">
-                            <div className="tone-group-label">Tone Recovery</div>
-                            <div className="adj-sliders-col">
-                              <label className="slider-field">
-                                <span>Shadows <b className={adj.shadows !== 0 ? "changed" : ""}>{formatSignedValue(adj.shadows)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.shadows} onChange={e => setAdj(a => ({ ...a, shadows: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Highlights <b className={adj.highlights !== 0 ? "changed" : ""}>{formatSignedValue(adj.highlights)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.highlights} onChange={e => setAdj(a => ({ ...a, highlights: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Whites <b className={adj.whites !== 0 ? "changed" : ""}>{formatSignedValue(adj.whites)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.whites} onChange={e => setAdj(a => ({ ...a, whites: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Blacks <b className={adj.blacks !== 0 ? "changed" : ""}>{formatSignedValue(adj.blacks)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.blacks} onChange={e => setAdj(a => ({ ...a, blacks: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Vibrance <b className={adj.vibrance !== 0 ? "changed" : ""}>{formatSignedValue(adj.vibrance)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.vibrance} onChange={e => setAdj(a => ({ ...a, vibrance: Number(e.target.value) }))} />
-                              </label>
-                            </div>
-                          </div>
-
-                          <div className="tone-group">
-                            <div className="adj-sliders-col">
-                              <label className="slider-field">
-                                <span>Brightness <b className={adj.brightness !== 0 ? "changed" : ""}>{formatSignedValue(adj.brightness)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Contrast <b className={adj.contrast !== 0 ? "changed" : ""}>{formatSignedValue(adj.contrast)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Saturation <b className={adj.saturation !== 0 ? "changed" : ""}>{formatSignedValue(adj.saturation)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Exposure <b className={adj.exposure !== 0 ? "changed" : ""}>{formatSignedValue(adj.exposure)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Temp <b className={adj.temperature !== 0 ? "changed" : ""}>{formatSignedValue(adj.temperature)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Tint <b className={adj.tint !== 0 ? "changed" : ""}>{formatSignedValue(adj.tint)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Vignette <b className={adj.vignette !== 0 ? "changed" : ""}>{adj.vignette}%</b></span>
-                                <input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Blur <b className={adj.blur !== 0 ? "changed" : ""}>{adj.blur}px</b></span>
-                                <input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} />
-                              </label>
-                              <label className="slider-field">
-                                <span>Pixelate <b className={adj.pixelate > 1 ? "changed" : ""}>{adj.pixelate}px</b></span>
-                                <input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} />
-                              </label>
-                            </div>
-                          </div>
+                          <ColorToneControls
+                            adjustments={adj}
+                            onChange={patch => setAdj(a => ({ ...a, ...patch }))}
+                            layout="column"
+                            showChangedHighlight
+                            formatSigned
+                          />
                         </>
                       )}
 
