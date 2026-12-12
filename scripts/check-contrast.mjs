@@ -17,13 +17,23 @@ function parseRootTokens(source) {
     throw new Error("Could not find :root block in src/style.css");
   }
   const tokens = {};
+  const duplicates = [];
   const propRegex = /(--[a-z0-9-]+)\s*:\s*([^;]+);/gi;
   for (const rootMatch of rootBlocks) {
+    const bodyOffset = rootMatch.index + rootMatch[0].indexOf(rootMatch[1]);
+    const blockFirstSeenLine = {};
     for (const match of rootMatch[1].matchAll(propRegex)) {
-      tokens[match[1].trim()] = match[2].trim();
+      const name = match[1].trim();
+      const line = cleaned.slice(0, bodyOffset + match.index).split("\n").length;
+      if (name in blockFirstSeenLine) {
+        duplicates.push({ token: name, firstLine: blockFirstSeenLine[name], line });
+      } else {
+        blockFirstSeenLine[name] = line;
+      }
+      tokens[name] = match[2].trim();
     }
   }
-  return tokens;
+  return { tokens, duplicates };
 }
 
 function findUndefinedTokenRefs(source, definedTokens) {
@@ -138,7 +148,7 @@ function contrastRatio(hexA, hexB) {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-const tokens = parseRootTokens(css);
+const { tokens, duplicates: duplicateRootTokens } = parseRootTokens(css);
 
 const checks = [
   // WCAG 1.4.3 Contrast (Minimum) — Normal text >= 4.5:1
@@ -157,6 +167,10 @@ const checks = [
   { label: "input text (--text-bright on --surface-input)", fg: "--text-bright", bg: "--surface-input", min: 4.5 },
   { label: "primary button (--text-on-accent on --accent-primary)", fg: "--text-on-accent", bg: "--accent-primary", min: 4.5 },
   { label: "primary button hover (--text-on-accent on --accent-primary-hover)", fg: "--text-on-accent", bg: "--accent-primary-hover", min: 4.5 },
+  { label: ".danger-btn (--text-on-danger on --danger-bg)", fg: "--text-on-danger", bg: "--danger-bg", min: 4.5 },
+  { label: ".danger-btn:hover (--text-on-danger on --danger-bg-hover)", fg: "--text-on-danger", bg: "--danger-bg-hover", min: 4.5 },
+  { label: ".project-confirm-delete-btn (--text-on-surface-danger on --surface-danger)", fg: "--text-on-surface-danger", bg: "--surface-danger", min: 4.5 },
+  { label: ".project-confirm-delete-btn:hover (--text-on-surface-danger on --surface-danger-hover)", fg: "--text-on-surface-danger", bg: "--surface-danger-hover", min: 4.5 },
   { label: "error text (--status-error-text on --surface-status)", fg: "--status-error-text", bg: "--surface-status", min: 4.5 },
 
   // .seg-toggle, .save-status-badge, .recovery-banner, and Batch Workspace text (>= 4.5:1)
@@ -203,6 +217,18 @@ const checks = [
 ];
 
 let failures = 0;
+
+// 0. Audit duplicate :root token declarations
+if (duplicateRootTokens.length > 0) {
+  for (const dup of duplicateRootTokens) {
+    console.error(
+      `FAIL  src/style.css:${dup.line} redeclares :root token "${dup.token}" (first declared at line ${dup.firstLine})`
+    );
+    failures++;
+  }
+} else {
+  console.log("PASS  Zero duplicate :root token declarations.");
+}
 
 // 1. Audit undefined var(--...) references across src/style.css
 const undefinedRefs = findUndefinedTokenRefs(css, tokens);

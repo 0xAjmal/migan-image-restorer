@@ -88,7 +88,7 @@
   --surface-status-error: #241419;
   --surface-danger: #991b1b;
   --surface-danger-hover: #b91c1c;
-  --text-on-danger: #ffffff;
+  --text-on-surface-danger: #ffffff;
   --surface-warning: #221914;
   --border-warning: #68452e;
   --text-warning: #f5bd87;
@@ -328,10 +328,6 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 
 .modal-backdrop { position: fixed; inset: 0; background: var(--surface-backdrop); display: grid; place-items: center; z-index: 50; padding: 16px; }
 .modal-card { width: min(920px, 100%); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); display: flex; flex-direction: column; overflow: hidden; background: var(--surface-panel); border: 1px solid var(--border-decorative); border-radius: 14px; padding: 0; box-shadow: var(--shadow-modal); }
-.confirm-modal-card { width: min(440px, 100%); }
-.confirm-modal-body { padding: 14px 18px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
-.confirm-modal-body p { margin: 0; }
-.confirm-modal-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
 .modal-head { flex-shrink: 0; display: flex; justify-content: space-between; align-items: center; padding: 16px 18px 12px; margin-bottom: 0; border-bottom: 1px solid var(--border-decorative); }
 .modal-head strong { font: 700 15px Manrope; }
 .modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 18px; display: grid; grid-template-columns: minmax(260px, 5fr) minmax(0, 7fr); gap: 20px; align-items: start; align-content: start; scrollbar-width: thin; scrollbar-color: var(--surface-subtle-hover) transparent; }
@@ -866,7 +862,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .project-confirm-delete-btn {
   background: var(--surface-danger);
   border: 1px solid var(--surface-danger);
-  color: var(--text-on-danger);
+  color: var(--text-on-surface-danger);
 }
 .project-confirm-delete-btn:hover:not(:disabled) {
   background: var(--surface-danger-hover);

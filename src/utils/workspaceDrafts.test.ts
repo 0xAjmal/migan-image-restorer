@@ -83,6 +83,61 @@ describe("inspectWorkspaceDraft", () => {
     expect(draft?.canApply).toBe(true);
   });
 
+  it("detects singular and plural uncommitted Color & Tone adjustment drafts", () => {
+    const singularDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        changedAdjustmentCount: 1
+      })
+    );
+    expect(singularDraft).not.toBeNull();
+    expect(singularDraft?.kind).toBe("adjustments");
+    expect(singularDraft?.title).toBe("Uncommitted Color & Tone edits");
+    expect(singularDraft?.description).toContain("1 uncommitted Color & Tone adjustment.");
+    expect(singularDraft?.canApply).toBe(true);
+
+    const pluralDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        changedAdjustmentCount: 3
+      })
+    );
+    expect(pluralDraft).not.toBeNull();
+    expect(pluralDraft?.kind).toBe("adjustments");
+    expect(pluralDraft?.title).toBe("Uncommitted Color & Tone edits");
+    expect(pluralDraft?.description).toContain("3 uncommitted Color & Tone adjustments.");
+    expect(pluralDraft?.canApply).toBe(true);
+  });
+
+  it("returns null for zero adjustments or adjustments outside the Edit workspace", () => {
+    expect(
+      inspectWorkspaceDraft(baseInput({ workspace: "edit", changedAdjustmentCount: 0 }))
+    ).toBeNull();
+    expect(
+      inspectWorkspaceDraft(baseInput({ workspace: "restore", changedAdjustmentCount: 2 }))
+    ).toBeNull();
+  });
+
+  it("prioritizes crop and text drafts ahead of Color & Tone adjustments", () => {
+    const cropAndAdj = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasCropSelection: true,
+        changedAdjustmentCount: 2
+      })
+    );
+    expect(cropAndAdj?.kind).toBe("crop");
+
+    const textAndAdj = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        textActive: true,
+        changedAdjustmentCount: 2
+      })
+    );
+    expect(textAndAdj?.kind).toBe("text");
+  });
+
   it("detects uncommitted comparison preview and prioritizes it over Outpaint borders", () => {
     const draft = inspectWorkspaceDraft(
       baseInput({

@@ -1,6 +1,6 @@
 import type { WorkspaceTab } from "../types/document";
 
-export type WorkspaceDraftKind = "comparison" | "cutout" | "outpaint" | "crop" | "text";
+export type WorkspaceDraftKind = "comparison" | "cutout" | "outpaint" | "crop" | "text" | "adjustments";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
@@ -24,6 +24,7 @@ export interface WorkspaceDraftInspectionInput {
   cutoutActive: boolean;
   hasCropSelection: boolean;
   textActive: boolean;
+  changedAdjustmentCount?: number;
 }
 
 export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
@@ -103,6 +104,20 @@ export function inspectWorkspaceDraft(
       title: "Unapplied text overlay",
       description:
         "Your text overlay has not been committed to the image yet. Apply the text or discard it before switching tabs.",
+      canApply: true
+    };
+  }
+
+  const changedAdjustments = input.changedAdjustmentCount ?? 0;
+  if (input.workspace === "edit" && changedAdjustments > 0) {
+    const adjustmentLabel =
+      changedAdjustments === 1
+        ? "1 uncommitted Color & Tone adjustment"
+        : `${changedAdjustments} uncommitted Color & Tone adjustments`;
+    return {
+      kind: "adjustments",
+      title: "Uncommitted Color & Tone edits",
+      description: `You have ${adjustmentLabel}. Apply your edits or discard them before switching tabs.`,
       canApply: true
     };
   }
