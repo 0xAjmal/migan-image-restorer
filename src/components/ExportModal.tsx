@@ -9,6 +9,13 @@ import {
   type PrepareExportResult
 } from "../utils/exportOps";
 import {
+  DEFAULT_METADATA_POLICY,
+  formatMetadataPolicyDescription,
+  formatMetadataPolicyStatus,
+  type ExtractedMetadata,
+  type MetadataPolicy
+} from "../utils/imageMetadata";
+import {
   computeAspectLockedDimensions,
   isTargetSizeSupported,
   isTransparencySupported,
@@ -18,6 +25,7 @@ import {
   type PresetSelection
 } from "../utils/exportValidation";
 import { isAbortError } from "../worker/requestController";
+import { MetadataInspector } from "./MetadataInspector";
 
 export type { ExportFormat };
 
@@ -42,6 +50,9 @@ interface ExportModalProps {
   sourceCanvas: HTMLCanvasElement;
   defaultName: string;
   sourceHasTransparency?: boolean;
+  metadata?: ExtractedMetadata | null;
+  metadataPolicy?: MetadataPolicy;
+  onMetadataPolicyChange?: (policy: MetadataPolicy) => void;
   onClose: () => void;
   onSaveProjectArchive?: () => Promise<void>;
 }
@@ -62,6 +73,9 @@ export function ExportModal({
   sourceCanvas,
   defaultName,
   sourceHasTransparency = true,
+  metadata = null,
+  metadataPolicy: controlledMetadataPolicy,
+  onMetadataPolicyChange,
   onClose,
   onSaveProjectArchive
 }: ExportModalProps) {
@@ -77,6 +91,14 @@ export function ExportModal({
   const [bgMode, setBgMode] = useState<ExportBgMode>("transparent");
   const [customBg, setCustomBg] = useState("#ffffff");
   const [targetKb, setTargetKb] = useState<string>("");
+  const [internalMetadataPolicy, setInternalMetadataPolicy] = useState<MetadataPolicy>(
+    controlledMetadataPolicy ?? DEFAULT_METADATA_POLICY
+  );
+  const metadataPolicy = controlledMetadataPolicy ?? internalMetadataPolicy;
+  function handleMetadataPolicyChange(next: MetadataPolicy) {
+    setInternalMetadataPolicy(next);
+    onMetadataPolicyChange?.(next);
+  }
   const [fileName, setFileName] = useState(defaultName.replace(/\.[^.]+$/, "") || "migan-export");
   const [estimate, setEstimate] = useState<string>("Calculating…");
   const [exporting, setExporting] = useState(false);
@@ -110,8 +132,18 @@ export function ExportModal({
   const parsedTargetKb = targetSizeSupported && Number(targetKb) > 0 ? Number(targetKb) : 0;
 
   const settingsKey = useMemo(
-    () => JSON.stringify([width, height, resizeMode, effectiveBg, format, quality, parsedTargetKb]),
-    [width, height, resizeMode, effectiveBg, format, quality, parsedTargetKb]
+    () =>
+      JSON.stringify([
+        width,
+        height,
+        resizeMode,
+        effectiveBg,
+        format,
+        quality,
+        parsedTargetKb,
+        metadataPolicy
+      ]),
+    [width, height, resizeMode, effectiveBg, format, quality, parsedTargetKb, metadataPolicy]
   );
 
   useEffect(() => {
@@ -180,6 +212,8 @@ export function ExportModal({
             format,
             quality,
             targetKb: parsedTargetKb,
+            metadata,
+            metadataPolicy,
             signal: controller.signal
           },
           { cache: exportCacheRef.current! }
@@ -200,7 +234,19 @@ export function ExportModal({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [sourceCanvas, width, height, resizeMode, effectiveBg, format, quality, parsedTargetKb, settingsKey]);
+  }, [
+    sourceCanvas,
+    width,
+    height,
+    resizeMode,
+    effectiveBg,
+    format,
+    quality,
+    parsedTargetKb,
+    metadata,
+    metadataPolicy,
+    settingsKey
+  ]);
 
   function onWidthDraftChange(val: string) {
     lastEditedAxisRef.current = "width";
@@ -282,7 +328,8 @@ export function ExportModal({
       effectiveBg,
       format,
       quality,
-      parsedTargetKb
+      parsedTargetKb,
+      metadataPolicy
     ]);
     setExporting(true);
     try {
@@ -300,7 +347,9 @@ export function ExportModal({
             bgColor: effectiveBg,
             format,
             quality,
-            targetKb: parsedTargetKb
+            targetKb: parsedTargetKb,
+            metadata,
+            metadataPolicy
           },
           { cache: exportCacheRef.current! }
         );
@@ -423,6 +472,12 @@ export function ExportModal({
                 ? `Live preview · ${outWidth} × ${outHeight} px · ${formatLabel(format)}${captionQuality} · ${formatBytes(previewResult.blob.size)}${previewUpdating ? " · Updating…" : ""}`
                 : "Generating live preview…"}
             </div>
+            <MetadataInspector
+              metadata={metadata}
+              policy={metadataPolicy}
+              collapsible
+              defaultOpen
+            />
           </div>
 
           <div className="modal-grid">
@@ -536,6 +591,21 @@ export function ExportModal({
               </label>
             )}
 
+            <label className="field full">Metadata policy
+              <select
+                aria-label="Metadata policy"
+                value={metadataPolicy}
+                onChange={e => handleMetadataPolicyChange(e.target.value as MetadataPolicy)}
+              >
+                <option value="strip_gps">Strip GPS / Preserve Safe</option>
+                <option value="preserve_all">Preserve All Metadata</option>
+                <option value="strip_all">Strip All Metadata</option>
+              </select>
+              <span className="field-hint">
+                {formatMetadataPolicyDescription(metadataPolicy)}
+              </span>
+            </label>
+
             <label className="field full">Filename
               <input type="text" value={fileName} onChange={e => setFileName(e.target.value)} />
             </label>
@@ -565,7 +635,7 @@ export function ExportModal({
           <div className="modal-foot-row">
             <div className="est-meta">
               <span>Output: <b>{outWidth} × {outHeight} px</b> · Est. size: <b>{estimate}</b></span>
-              <small>Canvas export strips EXIF/ICC metadata.</small>
+              <small>{formatMetadataPolicyStatus(metadata, metadataPolicy, format)}</small>
             </div>
             <div className="row-inputs">
               {onSaveProjectArchive && (

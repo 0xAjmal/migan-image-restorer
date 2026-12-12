@@ -20,6 +20,11 @@ import {
 } from "../utils/batchRunner";
 import { formatBytes, type ExportFormat } from "../utils/exportImage";
 import {
+  formatMetadataPolicyDescription,
+  formatMetadataPolicyShortLabel,
+  type MetadataPolicy
+} from "../utils/imageMetadata";
+import {
   isTargetSizeSupported,
   isTransparencySupported,
   normalizeExportOptionsForFormat,
@@ -1785,6 +1790,10 @@ export function BatchWorkspace({
                 <span>Suffix</span>
                 <b className="accent">{recipe.export.suffix || "(none)"}</b>
               </div>
+              <div className="batch-kv">
+                <span>Metadata</span>
+                <b>{formatMetadataPolicyShortLabel(recipe.export.metadataPolicy)}</b>
+              </div>
               {targetSizeSupported && recipe.export.targetKb && (
                 <div className="batch-kv">
                   <span>Target size</span>
@@ -1905,6 +1914,27 @@ export function BatchWorkspace({
                     />
                   </div>
                 )}
+
+                <label className="field">
+                  Metadata policy
+                  <select
+                    aria-label="Batch metadata policy"
+                    value={recipe.export.metadataPolicy}
+                    disabled={running}
+                    onChange={e =>
+                      updateRecipe("export", {
+                        metadataPolicy: e.target.value as MetadataPolicy
+                      })
+                    }
+                  >
+                    <option value="strip_gps">Strip GPS / Preserve Safe</option>
+                    <option value="preserve_all">Preserve All Metadata</option>
+                    <option value="strip_all">Strip All Metadata</option>
+                  </select>
+                  <span className="field-hint">
+                    {formatMetadataPolicyDescription(recipe.export.metadataPolicy)}
+                  </span>
+                </label>
 
                 <label className="field">
                   Filename suffix

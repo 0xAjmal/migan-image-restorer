@@ -1,3 +1,4 @@
+import type { ExtractedMetadata } from "../utils/imageMetadata";
 import type { Rect } from "../utils/maskRoi";
 
 export interface Point {
@@ -38,6 +39,7 @@ export interface ImageDocument {
     width: number;
     height: number;
     format: string;
+    metadata?: ExtractedMetadata;
   };
   working: {
     width: number;
@@ -75,6 +77,7 @@ export interface PersistedSession {
       width: number;
       height: number;
       format: string;
+      metadata?: ExtractedMetadata;
     };
     working: ImageDocument["working"];
     operations: EditOperation[];

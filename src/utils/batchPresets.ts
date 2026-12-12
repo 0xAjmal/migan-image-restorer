@@ -14,6 +14,7 @@ import {
 } from "./batchRunner";
 import { sanitizeAdjustments } from "./colorPresets";
 import { type ExportFormat } from "./exportImage";
+import { DEFAULT_METADATA_POLICY, type MetadataPolicy } from "./imageMetadata";
 import { DEFAULT_ADJUSTMENTS, type ResizeMode } from "./imageOps";
 
 export const ACTIVE_RECIPE_STORAGE_KEY = "kroma:batch:active-recipe:v1";
@@ -47,7 +48,8 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
         targetKb: "",
         suffix: "-cutout",
         bgMode: "custom",
-        customBg: "#f4f4f5"
+        customBg: "#f4f4f5",
+        metadataPolicy: DEFAULT_METADATA_POLICY
       }
     }
   },
@@ -85,7 +87,8 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
         targetKb: "",
         suffix: "-social",
         bgMode: "transparent",
-        customBg: "#ffffff"
+        customBg: "#ffffff",
+        metadataPolicy: DEFAULT_METADATA_POLICY
       }
     }
   },
@@ -109,7 +112,8 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
         targetKb: "500",
         suffix: "-web",
         bgMode: "transparent",
-        customBg: "#ffffff"
+        customBg: "#ffffff",
+        metadataPolicy: DEFAULT_METADATA_POLICY
       }
     }
   }
@@ -127,6 +131,7 @@ const VALID_RESIZE_MODES = new Set<ResizeMode>(["fit", "fill", "stretch"]);
 const VALID_ROTATE_DEGS = new Set<BatchRotateDeg>([0, 90, 180, 270]);
 const VALID_EXPORT_FORMATS = new Set<ExportFormat>(["image/png", "image/jpeg", "image/webp"]);
 const VALID_BG_MODES = new Set<BatchBgMode>(["transparent", "white", "black", "custom"]);
+const VALID_METADATA_POLICIES = new Set<MetadataPolicy>(["strip_gps", "preserve_all", "strip_all"]);
 const VALID_WATERMARK_KINDS = new Set<BatchWatermarkKind>(["text", "logo"]);
 const VALID_WATERMARK_LAYOUTS = new Set<BatchWatermarkLayout>(["single", "tiled"]);
 const VALID_WATERMARK_POSITIONS = new Set<BatchWatermarkPosition>([
@@ -255,6 +260,10 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
     ? (expRaw.bgMode as BatchBgMode)
     : DEFAULT_BATCH_RECIPE.export.bgMode;
 
+  const metadataPolicy = VALID_METADATA_POLICIES.has(expRaw.metadataPolicy as MetadataPolicy)
+    ? (expRaw.metadataPolicy as MetadataPolicy)
+    : DEFAULT_BATCH_RECIPE.export.metadataPolicy;
+
   const rawStroke = asString(wmRaw.strokeColor, DEFAULT_BATCH_RECIPE.watermark.strokeColor, 16);
   const strokeColor =
     rawStroke === "none"
@@ -316,7 +325,8 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
       customBg: normalizeHexColor(
         asString(expRaw.customBg, DEFAULT_BATCH_RECIPE.export.customBg, 16),
         DEFAULT_BATCH_RECIPE.export.customBg
-      )
+      ),
+      metadataPolicy
     }
   };
 }

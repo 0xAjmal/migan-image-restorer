@@ -455,6 +455,62 @@ describe("prepareExportBlob", () => {
       expect(scaled.height).toBe(0);
     }
   });
+
+  it("subtracts metadata payload overhead during target-KB fitting so final injected JPEG stays within budget", async () => {
+    const src = makeCanvas(1080, 1080);
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.round(w), Math.round(h))
+    );
+
+    // Minimal valid JPEG SOI + EOI padded to size proportional to quality (q% -> q * 10 KB)
+    const encode = vi.fn(async (_c: HTMLCanvasElement, fmt: ExportFormat, q?: number) => {
+      const pct = Math.round((q ?? 1) * 100);
+      const bytes = new Uint8Array(pct * 10 * 1024);
+      bytes[0] = 0xff;
+      bytes[1] = 0xd8;
+      bytes[bytes.length - 2] = 0xff;
+      bytes[bytes.length - 1] = 0xd9;
+      return new Blob([bytes], { type: fmt });
+    });
+
+    // ~40 KB ICC profile metadata overhead
+    const icc = new Uint8Array(40 * 1024);
+    const metadata = {
+      sourceFormat: "image/jpeg",
+      icc,
+      summary: {
+        colorProfile: "Display P3 (ICC)",
+        hasGps: false,
+        hasExif: false,
+        hasIptc: false,
+        hasIcc: true,
+        hasXmp: false
+      },
+      totalBytes: icc.byteLength
+    };
+
+    const res = await prepareExportBlob(
+      {
+        sourceCanvas: src,
+        width: 1080,
+        height: 1080,
+        resizeMode: "fit",
+        bgColor: "#ffffff",
+        format: "image/jpeg",
+        quality: 92,
+        targetKb: 500,
+        metadata,
+        metadataPolicy: "strip_gps"
+      },
+      { resize, encode }
+    );
+
+    // Without overhead accounting q=50 would be 500 KB + 40 KB = 540 KB (> 500 KB).
+    // With overhead accounting q<=45 so final injected blob is <= 500 KB!
+    expect(res.effectiveQuality).toBeLessThanOrEqual(45);
+    expect(res.blob.size).toBeLessThanOrEqual(500 * 1024);
+    expect(res.note).toContain("Fitted to");
+  });
 });
 
 describe("resizeCanvas framing modes", () => {

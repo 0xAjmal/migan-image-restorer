@@ -1,4 +1,11 @@
 import { resizeCanvas, type ResizeMode } from "./imageOps";
+import {
+  DEFAULT_METADATA_POLICY,
+  estimateMetadataOverheadBytes,
+  injectImageMetadata,
+  type ExtractedMetadata,
+  type MetadataPolicy
+} from "./imageMetadata";
 
 export type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
 
@@ -43,6 +50,7 @@ export interface FitCanvasToTargetSizeOptions {
   format: ExportFormat;
   maxQualityPct: number;
   targetBytes: number;
+  metadataOverheadBytes?: number;
   baseWidth: number;
   baseHeight: number;
   resizeMode: ResizeMode;
@@ -77,13 +85,25 @@ export async function fitCanvasToTargetSize(
   } = options;
   const encode = options.encode ?? encodeCanvas;
   const resize = options.resize ?? resizeCanvas;
+  const overhead = Math.max(0, options.metadataOverheadBytes ?? 0);
+  const effectiveTargetBytes = Math.max(0, targetBytes - overhead);
 
-  if (targetBytes <= 0 || initialBlob.size <= targetBytes || format === "image/png") {
+  if (targetBytes <= 0 || initialBlob.size <= effectiveTargetBytes || format === "image/png") {
     return {
       blob: initialBlob,
       width: initialCanvas.width,
       height: initialCanvas.height,
       effectiveQuality: format === "image/png" ? null : maxQualityPct,
+      fitted: false
+    };
+  }
+
+  if (effectiveTargetBytes <= 0) {
+    return {
+      blob: initialBlob,
+      width: initialCanvas.width,
+      height: initialCanvas.height,
+      effectiveQuality: maxQualityPct,
       fitted: false
     };
   }
@@ -96,7 +116,7 @@ export async function fitCanvasToTargetSize(
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);
     const attempt = await encode(initialCanvas, format, mid / 100);
-    if (attempt.size <= targetBytes) {
+    if (attempt.size <= effectiveTargetBytes) {
       bestBlob = attempt;
       bestQuality = mid;
       lo = mid + 1;
@@ -133,7 +153,7 @@ export async function fitCanvasToTargetSize(
       scaled.height = 0;
       throw err;
     }
-    if (attempt.size <= targetBytes) {
+    if (attempt.size <= effectiveTargetBytes) {
       return {
         blob: attempt,
         width: scaled.width,
@@ -163,7 +183,9 @@ export async function encodeCanvasWithTargetSize(
   qualityPct: number,
   targetKb: number,
   resizeMode: ResizeMode = "fit",
-  effectiveBg = "transparent"
+  effectiveBg = "transparent",
+  metadata?: ExtractedMetadata | null,
+  metadataPolicy: MetadataPolicy = DEFAULT_METADATA_POLICY
 ): Promise<{ blob: Blob; width: number; height: number }> {
   let outCanvas = sourceCanvas;
   let ownsCanvas = false;
@@ -180,8 +202,17 @@ export async function encodeCanvasWithTargetSize(
       format === "image/png" ? undefined : qualityPct / 100
     );
     const targetBytes = targetKb > 0 ? targetKb * 1024 : 0;
+    const metadataOverheadBytes = estimateMetadataOverheadBytes(metadata, format, metadataPolicy);
 
-    if (targetBytes > 0 && initialBlob.size > targetBytes && format !== "image/png") {
+    let finalBlob = initialBlob;
+    let width = outCanvas.width;
+    let height = outCanvas.height;
+
+    if (
+      targetBytes > 0 &&
+      initialBlob.size + metadataOverheadBytes > targetBytes &&
+      format !== "image/png"
+    ) {
       const fit = await fitCanvasToTargetSize({
         sourceCanvas,
         initialCanvas: outCanvas,
@@ -189,6 +220,7 @@ export async function encodeCanvasWithTargetSize(
         format,
         maxQualityPct: qualityPct,
         targetBytes,
+        metadataOverheadBytes,
         baseWidth: sourceCanvas.width,
         baseHeight: sourceCanvas.height,
         resizeMode,
@@ -202,12 +234,17 @@ export async function encodeCanvasWithTargetSize(
         outCanvas = fit.allocatedCanvas;
         ownsCanvas = true;
       }
-      return { blob: fit.blob, width: fit.width, height: fit.height };
+      finalBlob = fit.blob;
+      width = fit.width;
+      height = fit.height;
     }
 
-    const width = outCanvas.width;
-    const height = outCanvas.height;
-    return { blob: initialBlob, width, height };
+    if (metadata && metadataPolicy !== "strip_all") {
+      const injected = await injectImageMetadata(finalBlob, format, metadata, metadataPolicy);
+      finalBlob = injected.blob;
+    }
+
+    return { blob: finalBlob, width, height };
   } finally {
     if (ownsCanvas) {
       outCanvas.width = 0;

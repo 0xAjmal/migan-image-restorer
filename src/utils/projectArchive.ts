@@ -7,6 +7,11 @@ import {
   type PersistedSession,
   type WorkspaceTab
 } from "../types/document";
+import {
+  deserializeExtractedMetadata,
+  serializeExtractedMetadata,
+  type SerializedExtractedMetadata
+} from "./imageMetadata";
 import { generateProjectId } from "./sessionStorage";
 import {
   createYieldState,
@@ -177,6 +182,7 @@ interface ArchiveManifest {
       width: number;
       height: number;
       format: string;
+      metadata?: SerializedExtractedMetadata;
     };
     working: {
       width: number;
@@ -292,7 +298,15 @@ export async function serializeProjectArchive(session: PersistedSession): Promis
     imgInfo: session.imgInfo,
     document: {
       id: session.document.id,
-      original: { ...session.document.original },
+      original: {
+        fileName: session.document.original.fileName,
+        width: session.document.original.width,
+        height: session.document.original.height,
+        format: session.document.original.format,
+        metadata: session.document.original.metadata
+          ? serializeExtractedMetadata(session.document.original.metadata)
+          : undefined
+      },
       working: { ...session.document.working },
       operations: [...session.document.operations],
       mask: {
@@ -482,7 +496,8 @@ export async function deserializeProjectArchive(
         fileName: m.document.original.fileName,
         width: m.document.original.width,
         height: m.document.original.height,
-        format: typeof m.document.original.format === "string" ? m.document.original.format : "image/png"
+        format: typeof m.document.original.format === "string" ? m.document.original.format : "image/png",
+        metadata: deserializeExtractedMetadata(m.document.original.metadata)
       },
       working: {
         width: m.document.working.width,
