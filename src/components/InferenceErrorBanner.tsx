@@ -1,5 +1,7 @@
+import { useEffect, useState } from "react";
 import type { InferenceErrorState } from "../types/inference";
 import { MODEL_CATALOG } from "../utils/modelCache";
+import { ERROR_ACTION_COPY } from "../utils/uiCopy";
 
 interface InferenceErrorBannerProps {
   error: InferenceErrorState;
@@ -14,7 +16,7 @@ interface InferenceErrorBannerProps {
 function getModelDisplayName(error: InferenceErrorState): string {
   if (error.modelKey && MODEL_CATALOG[error.modelKey]) {
     const entry = MODEL_CATALOG[error.modelKey];
-    return `${entry.name} (${entry.approxSize})`;
+    return `${entry.displayName} (${entry.approxSize})`;
   }
   return "AI model";
 }
@@ -29,9 +31,9 @@ function getOperationLabel(operation: InferenceErrorState["operation"]): string 
 function getErrorCopy(error: InferenceErrorState): { title: string; detail: string } {
   const modelLabel = getModelDisplayName(error);
   const opLabel = getOperationLabel(error.operation);
-  const roiSuffix =
+  const sizeSuffix =
     error.operation === "restore" && error.procRes
-      ? ` on the ${error.procRes}px region`
+      ? ` at the ${error.procRes}px processing limit`
       : "";
   const batchSuffix = error.batchItemName ? ` on ${error.batchItemName}` : "";
   const preservedCopy = error.batchItemName
@@ -41,34 +43,34 @@ function getErrorCopy(error: InferenceErrorState): { title: string; detail: stri
   switch (error.code) {
     case "webgpu_oom":
       return {
-        title: "WebGPU inference failed — out of memory",
-        detail: `${modelLabel} ran out of GPU memory${batchSuffix || roiSuffix}. ${preservedCopy}`
+        title: "Graphics memory limit reached",
+        detail: `${modelLabel} ran out of graphics memory${batchSuffix || sizeSuffix}. Switch to CPU mode or use a smaller processing size. ${preservedCopy}`
       };
     case "download_timeout":
       return {
         title: "Model download timed out",
-        detail: `${modelLabel} took too long to download${batchSuffix}. Retry or clear the cached entry and try again.`
+        detail: `${modelLabel} took too long to download${batchSuffix}. Retry or clear the local cache and try again.`
       };
     case "network_error":
       return {
-        title: "Model download failed",
-        detail: `Could not download ${modelLabel}${batchSuffix} (${error.rawMessage}). Check your connection and retry or clear the cache.`
+        title: "Could not download AI model",
+        detail: `${modelLabel} could not be downloaded${batchSuffix}. Check your connection and retry or clear the local cache.`
       };
     case "integrity_mismatch":
       return {
-        title: "Model cache verification failed",
-        detail: `${modelLabel} failed SHA-256 verification${batchSuffix}. Clear the cached file and retry the download.`
+        title: "Downloaded model file could not be verified",
+        detail: `${modelLabel} appears incomplete or corrupted${batchSuffix}. Clear the cached file and retry the download.`
       };
     case "memory_guard":
       return {
-        title: "Output exceeds browser memory guard",
-        detail: error.rawMessage
+        title: "Output size exceeds browser memory limit",
+        detail: "This output is too large for browser memory. Try a lower upscale factor or smaller canvas size."
       };
     case "inference_error":
     default:
       return {
-        title: `${opLabel} inference failed`,
-        detail: `${error.rawMessage}${batchSuffix}. ${preservedCopy}`
+        title: `${opLabel} could not complete`,
+        detail: `Something went wrong while running ${opLabel.toLowerCase()}${batchSuffix}. ${preservedCopy}`
       };
   }
 }
@@ -82,7 +84,17 @@ export function InferenceErrorBanner({
   onClearCacheAndRetry,
   onDismiss
 }: InferenceErrorBannerProps) {
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
+
+  useEffect(() => {
+    setShowTechnicalDetails(false);
+  }, [error]);
+
   const { title, detail } = getErrorCopy(error);
+  const technicalModelName =
+    error.modelKey && MODEL_CATALOG[error.modelKey]
+      ? MODEL_CATALOG[error.modelKey].technicalName
+      : null;
 
   const showWasmFallback = error.engine === "webgpu";
   const showLowerRoi =
@@ -106,7 +118,7 @@ export function InferenceErrorBanner({
     <section
       className="inference-error-banner"
       role="alert"
-      aria-label="Inference error recovery"
+      aria-label="Error recovery"
     >
       <div className="inference-error-info">
         <div className="inference-error-icon" aria-hidden="true">
@@ -126,6 +138,39 @@ export function InferenceErrorBanner({
         <div className="inference-error-meta">
           <strong className="inference-error-title">{title}</strong>
           <span className="inference-error-details">{detail}</span>
+          <button
+            type="button"
+            className="inference-error-tech-toggle"
+            aria-expanded={showTechnicalDetails}
+            onClick={() => setShowTechnicalDetails(v => !v)}
+          >
+            <svg
+              className={`models-tech-chevron ${showTechnicalDetails ? "open" : ""}`}
+              width="11"
+              height="11"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <polyline points="9 18 15 12 9 6" />
+            </svg>
+            <span>{ERROR_ACTION_COPY.technicalDetails}</span>
+          </button>
+          {showTechnicalDetails && (
+            <div className="inference-error-tech-panel">
+              <div className="inference-error-tech-meta">
+                <span>Code: {error.code}</span>
+                <span>Engine: {error.engine}</span>
+                {technicalModelName && <span>Model: {technicalModelName}</span>}
+                {error.procRes && <span>Limit: {error.procRes}px</span>}
+              </div>
+              <code className="inference-error-raw">{error.rawMessage}</code>
+            </div>
+          )}
         </div>
       </div>
 
@@ -137,7 +182,7 @@ export function InferenceErrorBanner({
             onClick={onSwitchToWasmAndRetry}
             disabled={busy}
           >
-            Switch to WASM &amp; Retry
+            {ERROR_ACTION_COPY.switchToCpuAndRetry}
           </button>
         )}
         {showLowerRoi && (
@@ -147,7 +192,7 @@ export function InferenceErrorBanner({
             onClick={onLowerRoiAndRetry}
             disabled={busy}
           >
-            Lower ROI to 1024px &amp; Retry
+            {ERROR_ACTION_COPY.use1024LimitAndRetry}
           </button>
         )}
         {showClearCache && (
@@ -157,7 +202,7 @@ export function InferenceErrorBanner({
             onClick={onClearCacheAndRetry}
             disabled={busy}
           >
-            Clear cache &amp; Retry
+            {ERROR_ACTION_COPY.clearCacheAndRetry}
           </button>
         )}
         <button
@@ -166,7 +211,7 @@ export function InferenceErrorBanner({
           onClick={onRetry}
           disabled={busy}
         >
-          Retry
+          {ERROR_ACTION_COPY.retry}
         </button>
         <button
           type="button"

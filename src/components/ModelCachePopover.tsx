@@ -7,6 +7,7 @@ import {
   type ModelKey
 } from "../utils/modelCache";
 import { isAbortError } from "../worker/requestController";
+import { RUNTIME_COPY } from "../utils/uiCopy";
 
 export interface ModelDownloadProgress {
   loaded: number;
@@ -61,6 +62,7 @@ export function ModelCachePopover({
   const [downloadingAll, setDownloadingAll] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [inspection, setInspection] = useState<ModelCacheInspection | null>(null);
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const cancelAllRef = useRef(false);
@@ -209,7 +211,7 @@ export function ModelCachePopover({
         aria-haspopup="dialog"
         aria-controls="models-cache-popover"
         onClick={() => setOpen(v => !v)}
-        title="Configure inference engine, ROI budget, and locally cached AI models"
+        title={RUNTIME_COPY.triggerTitle}
       >
         <svg
           width="14"
@@ -262,23 +264,23 @@ export function ModelCachePopover({
           </div>
 
           <div className="models-runtime-section">
-            <div className="models-section-label">Runtime settings</div>
+            <div className="models-section-label">{RUNTIME_COPY.sectionTitle}</div>
             <div className="models-runtime-grid">
               <label className="models-runtime-field">
-                <span>Engine</span>
+                <span>{RUNTIME_COPY.engineLabel}</span>
                 <select
                   value={engine}
                   onChange={e => onEngineChange(e.target.value as RuntimeEngine)}
                   disabled={busy}
                 >
                   <option value="webgpu" disabled={!webGpuSupported}>
-                    {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
+                    {webGpuSupported ? RUNTIME_COPY.engineGpu : RUNTIME_COPY.engineGpuUnavailable}
                   </option>
-                  <option value="wasm">WASM (CPU)</option>
+                  <option value="wasm">{RUNTIME_COPY.engineCpu}</option>
                 </select>
               </label>
-              <label className="models-runtime-field" title="Caps per-ROI inference dimensions">
-                <span>ROI budget</span>
+              <label className="models-runtime-field" title={RUNTIME_COPY.maxSizeTitle}>
+                <span>{RUNTIME_COPY.maxSizeLabel}</span>
                 <select
                   value={procRes}
                   onChange={e => onProcResChange(e.target.value as RuntimeProcRes)}
@@ -337,7 +339,13 @@ export function ModelCachePopover({
                 >
                   <div className="models-row-top">
                     <div className="models-row-meta">
-                      <span className="models-row-name">{entry.name}</span>
+                      <span className="models-row-name">{entry.displayName}</span>
+                      <span className="models-row-summary" title={entry.taskSummary}>
+                        {entry.taskSummary}
+                      </span>
+                      {showTechnicalDetails && (
+                        <span className="models-row-tech">{entry.technicalName}</span>
+                      )}
                       <span className="models-row-info">
                         <span
                           className={`models-status-pill ${
@@ -390,7 +398,7 @@ export function ModelCachePopover({
                       <div
                         className="models-row-progress-track"
                         role="progressbar"
-                        aria-label={`Downloading ${entry.name}`}
+                        aria-label={`Downloading ${entry.displayName}`}
                         aria-valuemin={0}
                         aria-valuemax={100}
                         aria-valuenow={pct ?? undefined}
@@ -408,8 +416,45 @@ export function ModelCachePopover({
             })}
           </div>
 
+          <div className="models-tech-section">
+            <button
+              type="button"
+              className="models-tech-toggle"
+              aria-expanded={showTechnicalDetails}
+              onClick={() => setShowTechnicalDetails(v => !v)}
+            >
+              <svg
+                className={`models-tech-chevron ${showTechnicalDetails ? "open" : ""}`}
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+              <span>{RUNTIME_COPY.technicalDetailsToggle}</span>
+            </button>
+            {showTechnicalDetails && (
+              <div className="models-tech-panel">
+                <div className="models-tech-row">
+                  <span>{RUNTIME_COPY.cacheKeyLabel}</span>
+                  <code>{MODEL_CACHE_NAME}</code>
+                </div>
+                <div className="models-tech-row">
+                  <span>Engine key</span>
+                  <code>{engine} · {procRes}px</code>
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="models-popover-foot">
-            <span className="models-cache-name">{MODEL_CACHE_NAME}</span>
+            <span className="models-cache-name">{RUNTIME_COPY.storageFooter}</span>
             <div className="models-popover-foot-actions">
               <button
                 type="button"
