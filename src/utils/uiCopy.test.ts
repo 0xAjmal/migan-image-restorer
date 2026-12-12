@@ -1,0 +1,89 @@
+import { describe, expect, it } from "vitest";
+import {
+  APP_BRAND_NAME,
+  APP_BRAND_UPPERCASE,
+  APP_FOOTER_COPY,
+  BATCH_CUTOUT_SUMMARY,
+  ENHANCE_MODE_COPY,
+  ENHANCE_MODE_ORDER,
+  ERROR_ACTION_COPY,
+  formatRestoreFailureMessage,
+  getEnhanceModeDescription,
+  getEnhanceModeLabel,
+  RUNTIME_COPY
+} from "./uiCopy";
+
+const FORBIDDEN_DEFAULT_JARGON = [
+  /MI-GAN/i,
+  /\bSPAN\b/,
+  /ClearReality/i,
+  /\bORMBG\b/i,
+  /\bWASM\b/i,
+  /ROI budget/i,
+  /SHA-256/i,
+  /migan-model-v2/i,
+  /CPU, No Grain/i,
+  /CPU, Non-AI/i
+];
+
+describe("uiCopy centralized plain-language registry", () => {
+  it("defines canonical Kroma Studio branding across brand constants and footer", () => {
+    expect(APP_BRAND_NAME).toBe("Kroma Studio");
+    expect(APP_BRAND_UPPERCASE).toBe("KROMA STUDIO");
+    expect(APP_FOOTER_COPY).toContain("Kroma Studio");
+    expect(APP_FOOTER_COPY).not.toMatch(/MI-GAN/i);
+  });
+
+  it("provides plain-language labels and one-line descriptions for all six Enhance modes", () => {
+    expect(ENHANCE_MODE_ORDER).toEqual([
+      "sharpen",
+      "sharpen_grain",
+      "denoise",
+      "face_restore",
+      "span2x",
+      "span4x"
+    ]);
+    for (const mode of ENHANCE_MODE_ORDER) {
+      const label = getEnhanceModeLabel(mode);
+      const description = getEnhanceModeDescription(mode);
+      expect(label.trim().length).toBeGreaterThan(0);
+      expect(description.trim().length).toBeGreaterThan(10);
+      expect(ENHANCE_MODE_COPY[mode]).toEqual({ label, description });
+    }
+    expect(getEnhanceModeLabel("span2x")).toBe("2× AI Upscale");
+    expect(getEnhanceModeLabel("span4x")).toBe("4× AI Upscale");
+  });
+
+  it("uses plain-language runtime, batch cutout, and error recovery copy", () => {
+    expect(BATCH_CUTOUT_SUMMARY).toBe("Automatic background removal");
+    expect(RUNTIME_COPY.engineLabel).toBe("Processing engine");
+    expect(RUNTIME_COPY.engineGpu).toBe("GPU (Recommended)");
+    expect(RUNTIME_COPY.engineCpu).toBe("CPU (Compatibility)");
+    expect(RUNTIME_COPY.maxSizeLabel).toBe("Max processing size");
+    expect(RUNTIME_COPY.storageFooter).toBe("Stored locally in browser");
+    expect(ERROR_ACTION_COPY.switchToCpuAndRetry).toBe("Switch to CPU mode & Retry");
+    expect(ERROR_ACTION_COPY.use1024LimitAndRetry).toBe("Use 1024px limit & Retry");
+  });
+
+  it("excludes legacy branding and ML/runtime jargon from all default visible copy", () => {
+    const visibleStrings: string[] = [
+      APP_BRAND_NAME,
+      APP_BRAND_UPPERCASE,
+      APP_FOOTER_COPY,
+      BATCH_CUTOUT_SUMMARY,
+      formatRestoreFailureMessage(),
+      ...Object.values(RUNTIME_COPY),
+      ...Object.values(ERROR_ACTION_COPY),
+      ...ENHANCE_MODE_ORDER.flatMap(mode => [
+        getEnhanceModeLabel(mode),
+        getEnhanceModeDescription(mode)
+      ])
+    ];
+
+    for (const text of visibleStrings) {
+      for (const pattern of FORBIDDEN_DEFAULT_JARGON) {
+        expect(text).not.toMatch(pattern);
+      }
+    }
+  });
+});

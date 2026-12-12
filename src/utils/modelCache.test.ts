@@ -45,6 +45,10 @@ describe("modelCache Cache Storage helpers", () => {
       expect(entry.url).toBe(manifestEntry.url);
       expect(entry.localFile).toBe(manifestEntry.localFile);
       expect(entry.sha256).toBe(manifestEntry.sha256);
+      expect(entry.displayName.trim().length).toBeGreaterThan(0);
+      expect(entry.taskSummary.trim().length).toBeGreaterThan(10);
+      expect(entry.technicalName).toBe(entry.name);
+      expect(entry.displayName).not.toMatch(/MI-GAN|SPAN|ClearReality|ORMBG|RealPLKSR|YuNet|CodeFormer|SlimSAM/);
     }
   });
 

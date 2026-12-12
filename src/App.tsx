@@ -9,6 +9,15 @@ import { HslPanel } from "./components/HslPanel";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
 import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
+import {
+  APP_BRAND_NAME,
+  APP_BRAND_UPPERCASE,
+  APP_FOOTER_COPY,
+  ENHANCE_MODE_ORDER,
+  formatRestoreFailureMessage,
+  getEnhanceModeDescription,
+  getEnhanceModeLabel
+} from "./utils/uiCopy";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
 import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
 import {
@@ -5296,7 +5305,10 @@ export default function App() {
             const loaded = Number(msg.loaded) || 0;
             const total = Number(msg.total) || 0;
             const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "SlimSAM model";
+            const label =
+              typeof msg.label === "string" && msg.label
+                ? msg.label
+                : MODEL_CATALOG.samEncoder.displayName;
             if (total > 0) {
               const pct = Math.min(100, Math.round((loaded / total) * 100));
               const mbTotal = (total / 1048576).toFixed(1);
@@ -5334,7 +5346,10 @@ export default function App() {
             const loaded = Number(msg.loaded) || 0;
             const total = Number(msg.total) || 0;
             const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "SlimSAM Decoder";
+            const label =
+              typeof msg.label === "string" && msg.label
+                ? msg.label
+                : MODEL_CATALOG.samDecoder.displayName;
             if (total > 0) {
               const pct = Math.min(100, Math.round((loaded / total) * 100));
               const mbTotal = (total / 1048576).toFixed(1);
@@ -6053,8 +6068,7 @@ export default function App() {
         defaultEngine: activeEngine,
         defaultModelKey: "migan",
         procRes: activeProcRes,
-        formatFailureMessage: detail =>
-          `Inference failed: ${detail}. Try WASM if WebGPU ran out of memory, or lower ROI budget.`
+        formatFailureMessage: () => formatRestoreFailureMessage()
       },
       async () => {
         for (let i = 0; i < clusters.length; i++) {
@@ -6795,8 +6809,8 @@ export default function App() {
     <main className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <img src="./logo.svg" alt="Kroma Studio" className="brand-logo" />
-          <div><strong>KROMA STUDIO</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
+          <img src="./logo.svg" alt={APP_BRAND_NAME} className="brand-logo" />
+          <div><strong>{APP_BRAND_UPPERCASE}</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
         </div>
         <nav className="nav-tabs" aria-label="Workspace modes">
           {(["restore", "edit", "expand", "enhance", "cutout", "batch"] as WorkspaceTab[]).map(tab => {
@@ -7332,16 +7346,16 @@ export default function App() {
               <div className="canvas-head">
                 <span>
                   {!fileName
-                    ? `${workspace === "expand" ? "OUTPAINT" : workspace.toUpperCase()} · READY`
+                    ? `${getWorkspaceTabLabel(workspace).toUpperCase()} · READY`
                     : showResult
                     ? "COMPARISON"
                     : eyedropperTarget
-                    ? `${workspace.toUpperCase()} · EYEDROPPER`
+                    ? `${getWorkspaceTabLabel(workspace).toUpperCase()} · EYEDROPPER`
                     : workspace === "edit" && editShowBefore
                     ? "EDIT · BEFORE"
                     : workspace === "cutout"
                     ? "CUTOUT · PREVIEW"
-                    : `${workspace.toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
+                    : `${getWorkspaceTabLabel(workspace).toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
                   {workspace === "edit" && fileName && !showResult && (
@@ -8880,7 +8894,7 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
+                  <small className="hint-text">Preview stays clean transparent; context fill is applied during AI outpaint generation.</small>
                 </div>
                 </div>
 
@@ -8909,19 +8923,13 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Enhancement Mode</div>
                   <select className="full-select" aria-label="Enhancement Mode" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
-                    <option value="sharpen">Sharpen (CPU, No Grain)</option>
-                    <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
-                    <option value="denoise">AI Denoise (1x)</option>
-                    <option value="face_restore">AI Face Restore (1x)</option>
-                    <option value="span2x">2× AI Upscale (SPAN)</option>
-                    <option value="span4x">4× AI Upscale (ClearReality)</option>
+                    {ENHANCE_MODE_ORDER.map(mode => (
+                      <option key={mode} value={mode}>
+                        {getEnhanceModeLabel(mode)}
+                      </option>
+                    ))}
                   </select>
-                  {enhanceMode === "denoise" && (
-                    <small className="hint-text">Removes sensor noise and JPEG artifacts locally at native resolution</small>
-                  )}
-                  {enhanceMode === "face_restore" && (
-                    <small className="hint-text">Detects and restores faces locally at native resolution</small>
-                  )}
+                  <small className="hint-text">{getEnhanceModeDescription(enhanceMode)}</small>
                   {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain" || enhanceMode === "denoise" || enhanceMode === "face_restore") && (
                     <div className="insp-sub">
                       {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") && (
@@ -9434,7 +9442,7 @@ export default function App() {
         </div>
       </section>
 
-      <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
+      <footer>{APP_FOOTER_COPY}</footer>
 
       {pendingWorkspaceTab && (
         <div
