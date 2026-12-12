@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { SessionSummary } from "../types/document";
 import { resolveReturnFocusTarget, trapFocusOnTab } from "../utils/focusTrap";
+import { isSafeRasterMimeType } from "../utils/projectArchive";
 import { formatRelativeTime } from "../utils/sessionStorage";
 
 function formatStorageMb(bytes: number): string {
@@ -23,7 +24,7 @@ function ProjectThumbnail({
   const [url, setUrl] = useState("");
 
   useEffect(() => {
-    if (!blob) {
+    if (!blob || !isSafeRasterMimeType(blob.type)) {
       setUrl("");
       return;
     }
