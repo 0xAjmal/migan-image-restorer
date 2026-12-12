@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   formatCacheSize,
   inspectModelCache,
@@ -61,6 +61,7 @@ export function ModelCachePopover({
   const [downloadingAll, setDownloadingAll] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [inspection, setInspection] = useState<ModelCacheInspection | null>(null);
+  const [mobilePopoverStyle, setMobilePopoverStyle] = useState<CSSProperties | undefined>(undefined);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const cancelAllRef = useRef(false);
@@ -99,6 +100,34 @@ export function ModelCachePopover({
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open || typeof window === "undefined") {
+      setMobilePopoverStyle(undefined);
+      return;
+    }
+
+    const updateMobilePosition = () => {
+      if (window.innerWidth > 760 || !triggerRef.current) {
+        setMobilePopoverStyle(undefined);
+        return;
+      }
+      const rect = triggerRef.current.getBoundingClientRect();
+      const viewportHeight = window.innerHeight;
+      const maxTop = Math.max(12, viewportHeight - 200);
+      const top = Math.max(12, Math.min(Math.round(rect.bottom + 8), maxTop));
+      const maxHeight = Math.max(160, Math.round(viewportHeight - top - 12));
+      setMobilePopoverStyle({ top: `${top}px`, maxHeight: `${maxHeight}px` });
+    };
+
+    updateMobilePosition();
+    window.addEventListener("resize", updateMobilePosition);
+    window.addEventListener("scroll", updateMobilePosition, { passive: true });
+    return () => {
+      window.removeEventListener("resize", updateMobilePosition);
+      window.removeEventListener("scroll", updateMobilePosition);
     };
   }, [open]);
 
@@ -233,6 +262,7 @@ export function ModelCachePopover({
           className="models-popover"
           role="dialog"
           aria-label="Engine and AI models"
+          style={mobilePopoverStyle}
         >
           <div className="models-popover-head">
             <div>
