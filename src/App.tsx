@@ -9,6 +9,13 @@ import { HslPanel } from "./components/HslPanel";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
 import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
+import { StatusToast } from "./components/StatusToast";
+import {
+  classifyStatusToastTone,
+  INITIAL_STATUS_MESSAGE,
+  shouldShowStatusToast,
+  type StatusToastTone
+} from "./utils/statusToast";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
 import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
 import {
@@ -747,7 +754,25 @@ export default function App() {
   const [webGpuSupported, setWebGpuSupported] = useState(false);
   const [engine, setEngine] = useState<Engine>("wasm");
   const [status, setStatus] = useState<Status>("idle");
-  const [message, setMessage] = useState("Open an image to begin.");
+  const [messageState, setMessageState] = useState<{ text: string; seq: number }>({
+    text: INITIAL_STATUS_MESSAGE,
+    seq: 0
+  });
+  const message = messageState.text;
+  const setMessage = useCallback((next: string | ((prev: string) => string)) => {
+    setMessageState(prev => {
+      const text = typeof next === "function" ? next(prev.text) : next;
+      return { text, seq: prev.seq + 1 };
+    });
+  }, []);
+  const [statusToast, setStatusToast] = useState<{
+    id: number;
+    message: string;
+    tone: StatusToastTone;
+  } | null>(null);
+  const lastToastSeqRef = useRef(0);
+  const [copyConfirmed, setCopyConfirmed] = useState(false);
+  const copyConfirmTimerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const [inferenceError, setInferenceError] = useState<InferenceErrorState | null>(null);
@@ -2980,6 +3005,14 @@ export default function App() {
       await writeCanvasToClipboard(targetCanvas);
       setStatus("ready");
       setMessage(sourceLabel ? `${sourceLabel} copied to clipboard as PNG.` : "Copied image to clipboard as PNG.");
+      if (copyConfirmTimerRef.current !== null) {
+        window.clearTimeout(copyConfirmTimerRef.current);
+      }
+      setCopyConfirmed(true);
+      copyConfirmTimerRef.current = window.setTimeout(() => {
+        copyConfirmTimerRef.current = null;
+        setCopyConfirmed(false);
+      }, 1500);
     } catch (error) {
       setStatus("error");
       setMessage(getClipboardErrorMessage(error, "Could not copy image to clipboard. Use Export to save a file."));
@@ -6770,6 +6803,33 @@ export default function App() {
   const compactSaveStatusLabel = saveStatus === "saved" ? "Saved" : saveStatusLabel;
 
   useEffect(() => {
+    if (showStatusLine) {
+      lastToastSeqRef.current = messageState.seq;
+      setStatusToast(null);
+      return;
+    }
+    if (messageState.seq === lastToastSeqRef.current) return;
+    lastToastSeqRef.current = messageState.seq;
+    if (shouldShowStatusToast(messageState.text, false)) {
+      setStatusToast({
+        id: messageState.seq,
+        message: messageState.text,
+        tone: classifyStatusToastTone(messageState.text)
+      });
+    } else {
+      setStatusToast(null);
+    }
+  }, [messageState, showStatusLine]);
+
+  useEffect(() => {
+    return () => {
+      if (copyConfirmTimerRef.current !== null) {
+        window.clearTimeout(copyConfirmTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!mobileToolbarMenuOpen) return;
     const onPointerDown = (event: MouseEvent) => {
       if (mobileToolbarMenuRef.current && !mobileToolbarMenuRef.current.contains(event.target as Node)) {
@@ -6824,7 +6884,27 @@ export default function App() {
           <button className="subtle small-btn" onClick={() => setShowShortcuts(s => !s)} title="Keyboard shortcuts (?)">?</button>
           {workspace !== "batch" && (
             <>
-              <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title={`Copy image as PNG (${primaryMod}+C)`}>Copy</button>
+              <button
+                className={`subtle small-btn copy-action-btn${copyConfirmed ? " copied" : ""}`}
+                onClick={() => void copyActiveImage()}
+                disabled={!fileName || busy}
+                title={`Copy image as PNG (${primaryMod}+C)`}
+              >
+                {copyConfirmed ? (
+                  <>
+                    <svg width="13" height="13" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                      <path
+                        fillRule="evenodd"
+                        clipRule="evenodd"
+                        d="M16.704 5.29a1 1 0 010 1.415l-7.25 7.25a1 1 0 01-1.414 0l-3.25-3.25a1 1 0 111.414-1.414l2.543 2.543 6.543-6.544a1 1 0 011.414 0z"
+                      />
+                    </svg>
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  "Copy"
+                )}
+              </button>
               <button
                 className="primary small-btn"
                 onClick={() => {
@@ -9531,43 +9611,55 @@ export default function App() {
         onDeleteProject={id => { void deleteSavedProject(id); }}
         onImportClick={() => kromaFileRef.current?.click()}
       />
-      {deletedProjectUndo && (
-        <div
-          className="undo-toast"
-          role="status"
-          aria-live="polite"
-          aria-atomic="true"
-        >
-          <div className="undo-toast-body">
-            <div className="undo-toast-msg">
-              <svg
-                width="15"
-                height="15"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-              </svg>
-              <span className="undo-toast-name">
-                Deleted <strong>{deletedProjectUndo.record.document.original.fileName}</strong>
-              </span>
-            </div>
-            <button
-              type="button"
-              className="undo-toast-btn"
-              onClick={() => void handleUndoDeleteProject()}
+      {((!showStatusLine && statusToast) || deletedProjectUndo) && (
+        <div className="toast-stack">
+          {!showStatusLine && statusToast && (
+            <StatusToast
+              id={statusToast.id}
+              message={statusToast.message}
+              tone={statusToast.tone}
+              onDismiss={() => setStatusToast(null)}
+            />
+          )}
+          {deletedProjectUndo && (
+            <div
+              className="undo-toast"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
             >
-              Undo
-            </button>
-          </div>
-          <div className="undo-toast-progress" aria-hidden="true">
-            <div key={deletedProjectUndo.token} className="undo-toast-progress-bar" />
-          </div>
+              <div className="undo-toast-body">
+                <div className="undo-toast-msg">
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                  </svg>
+                  <span className="undo-toast-name">
+                    Deleted <strong>{deletedProjectUndo.record.document.original.fileName}</strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="undo-toast-btn"
+                  onClick={() => void handleUndoDeleteProject()}
+                >
+                  Undo
+                </button>
+              </div>
+              <div className="undo-toast-progress" aria-hidden="true">
+                <div key={deletedProjectUndo.token} className="undo-toast-progress-bar" />
+              </div>
+            </div>
+          )}
         </div>
       )}
 
