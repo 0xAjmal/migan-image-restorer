@@ -49,8 +49,7 @@ describe("Content Security Policy in index.html", () => {
     expect(directives.get("connect-src")).toEqual([
       "'self'",
       "blob:",
-      "https://huggingface.co",
-      "https://*.hf.co"
+      "https:"
     ]);
     expect(directives.get("object-src")).toEqual(["'none'"]);
     expect(directives.get("base-uri")).toEqual(["'self'"]);

@@ -6,7 +6,8 @@ export type ClipboardErrorCode =
   | "no-image"
   | "encode-failed"
   | "read-failed"
-  | "write-failed";
+  | "write-failed"
+  | "fetch-failed";
 
 export class ClipboardError extends Error {
   readonly code: ClipboardErrorCode;
@@ -44,6 +45,7 @@ export interface ClipboardEventLike {
       getAsFile(): File | null;
     }>;
     files?: ArrayLike<File>;
+    getData?: (format: string) => string;
   } | null;
 }
 
@@ -139,8 +141,101 @@ export function extractImageFromClipboardEvent(event: ClipboardEventLike): File 
   return null;
 }
 
+function parseHttpsUrl(raw: string, isUriList = false): string | null {
+  if (!raw) return null;
+  let candidate = "";
+  if (isUriList) {
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      candidate = trimmed;
+      break;
+    }
+  } else {
+    candidate = raw.trim();
+  }
+
+  if (!candidate || /\s/.test(candidate)) return null;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:" || !parsed.hostname) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function filenameFromImageUrl(rawUrl: string, mimeType: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const segment = decodeURIComponent(parsed.pathname.split("/").pop() ?? "").trim();
+    if (segment && !segment.includes("/") && !segment.includes("\\")) {
+      return segment;
+    }
+  } catch {
+    // Fall through to generated filename.
+  }
+  return `pasted-image.${mimeToExtension(mimeType)}`;
+}
+
+export function extractImageUrlFromClipboardEvent(event: ClipboardEventLike): string | null {
+  const data = event.clipboardData;
+  if (!data || typeof data.getData !== "function") return null;
+
+  const uriList = data.getData("text/uri-list");
+  const fromUriList = parseHttpsUrl(uriList, true);
+  if (fromUriList) return fromUriList;
+
+  const plainText = data.getData("text/plain");
+  return parseHttpsUrl(plainText, false);
+}
+
+export async function fetchImageFromUrl(
+  rawUrl: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<File> {
+  const validUrl = parseHttpsUrl(rawUrl, false);
+  if (!validUrl) {
+    throw new ClipboardError(
+      "no-image",
+      "Only https:// image URLs can be pasted. Copy the image directly or paste an https:// URL."
+    );
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl(validUrl, { mode: "cors" });
+  } catch {
+    throw new ClipboardError(
+      "fetch-failed",
+      "Could not load image from URL (blocked by CORS or network error). Copy or save the image directly instead."
+    );
+  }
+
+  if (!response.ok) {
+    throw new ClipboardError(
+      "fetch-failed",
+      `Could not load image from URL (HTTP ${response.status}). Copy or save the image directly instead.`
+    );
+  }
+
+  const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (!contentType.startsWith("image/")) {
+    throw new ClipboardError(
+      "no-image",
+      "The pasted URL did not return an image. Copy the image directly or paste a direct image URL."
+    );
+  }
+
+  const blob = await response.blob();
+  const fileName = filenameFromImageUrl(validUrl, contentType);
+  return ensureNamedImageFile(blob, contentType, fileName);
+}
+
 export async function readImageFromClipboard(
-  nav: NavigatorClipboardLike | undefined = getDefaultNavigator()
+  nav: NavigatorClipboardLike | undefined = getDefaultNavigator(),
+  fetchImpl: typeof fetch = fetch
 ): Promise<File> {
   const pasteShortcut = formatPrimaryShortcut("V", nav);
   if (!canReadClipboardImage(nav)) {
@@ -160,6 +255,18 @@ export async function readImageFromClipboard(
         PREFERRED_IMAGE_TYPES.find(t => imageTypes.includes(t)) ?? imageTypes[0];
       const blob = await item.getType(chosenType);
       return ensureNamedImageFile(blob, chosenType);
+    }
+
+    for (const item of items) {
+      for (const textType of ["text/uri-list", "text/plain"] as const) {
+        if (!item.types.includes(textType)) continue;
+        const blob = await item.getType(textType);
+        const text = await blob.text();
+        const url = parseHttpsUrl(text, textType === "text/uri-list");
+        if (url) {
+          return await fetchImageFromUrl(url, fetchImpl);
+        }
+      }
     }
 
     throw new ClipboardError("no-image", "No image found on the clipboard.");

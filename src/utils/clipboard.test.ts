@@ -5,6 +5,8 @@ import {
   canvasToPngBlob,
   ClipboardError,
   extractImageFromClipboardEvent,
+  extractImageUrlFromClipboardEvent,
+  fetchImageFromUrl,
   getClipboardErrorMessage,
   readImageFromClipboard,
   writeCanvasToClipboard,
@@ -225,5 +227,127 @@ describe("canvasToPngBlob and writeCanvasToClipboard", () => {
       getClipboardErrorMessage(Object.assign(new Error("x"), { name: "NotAllowedError" }))
     ).toBe("Clipboard permission was denied.");
     expect(getClipboardErrorMessage("unknown", "Fallback msg")).toBe("Fallback msg");
+  });
+});
+
+describe("extractImageUrlFromClipboardEvent", () => {
+  function makeTextEvent(values: Record<string, string>): ClipboardEventLike {
+    return {
+      clipboardData: {
+        getData: (format: string) => values[format] ?? ""
+      }
+    };
+  }
+
+  it("extracts valid https:// URLs from text/uri-list (skipping comments) and text/plain", () => {
+    expect(
+      extractImageUrlFromClipboardEvent(
+        makeTextEvent({
+          "text/uri-list": "# comment line\nhttps://cdn.example.com/photo.png\nhttps://cdn.example.com/second.png"
+        })
+      )
+    ).toBe("https://cdn.example.com/photo.png");
+
+    expect(
+      extractImageUrlFromClipboardEvent(
+        makeTextEvent({
+          "text/plain": "  https://example.com/assets/hero.webp?w=1200  "
+        })
+      )
+    ).toBe("https://example.com/assets/hero.webp?w=1200");
+  });
+
+  it("rejects non-HTTPS URLs and plain text", () => {
+    expect(
+      extractImageUrlFromClipboardEvent(makeTextEvent({ "text/plain": "http://example.com/photo.png" }))
+    ).toBeNull();
+    expect(
+      extractImageUrlFromClipboardEvent(makeTextEvent({ "text/plain": "data:image/png;base64,AAAA" }))
+    ).toBeNull();
+    expect(
+      extractImageUrlFromClipboardEvent(makeTextEvent({ "text/plain": "javascript:alert(1)" }))
+    ).toBeNull();
+    expect(
+      extractImageUrlFromClipboardEvent(makeTextEvent({ "text/plain": "Check https://example.com/photo.png" }))
+    ).toBeNull();
+    expect(extractImageUrlFromClipboardEvent({ clipboardData: null })).toBeNull();
+  });
+});
+
+describe("fetchImageFromUrl and readImageFromClipboard URL fallback", () => {
+  it("fetches an https:// image with mode: cors and returns a named File", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe("https://images.example.com/gallery/cat.webp");
+      expect(init?.mode).toBe("cors");
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "content-type": "image/webp" }
+      });
+    });
+
+    const file = await fetchImageFromUrl("https://images.example.com/gallery/cat.webp", fetchMock);
+    expect(file).toBeInstanceOf(File);
+    expect(file.name).toBe("cat.webp");
+    expect(file.type).toBe("image/webp");
+  });
+
+  it("rejects non-HTTPS URLs without calling fetch", async () => {
+    const fetchMock = vi.fn();
+    await expect(fetchImageFromUrl("http://example.com/a.png", fetchMock)).rejects.toMatchObject({
+      code: "no-image"
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects non-image HTTP responses", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response("<html>not an image</html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" }
+      })
+    );
+
+    await expect(fetchImageFromUrl("https://example.com/page", fetchMock)).rejects.toMatchObject({
+      code: "no-image",
+      message: expect.stringContaining("did not return an image")
+    });
+  });
+
+  it("throws a CORS/network guidance ClipboardError when fetch rejects", async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+
+    await expect(
+      fetchImageFromUrl("https://blocked.example.com/photo.jpg", fetchMock)
+    ).rejects.toMatchObject({
+      code: "fetch-failed",
+      message: expect.stringMatching(/CORS.*copy or save/i)
+    });
+  });
+
+  it("falls back to fetching an https:// URL from clipboard text when no binary image exists", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200,
+        headers: { "content-type": "image/png" }
+      })
+    );
+    const nav: NavigatorClipboardLike = {
+      clipboard: {
+        read: async () => [
+          {
+            types: ["text/plain"],
+            getType: async () => new Blob(["https://cdn.example.com/remote.png"], { type: "text/plain" })
+          }
+        ]
+      }
+    };
+
+    const file = await readImageFromClipboard(nav, fetchMock);
+    expect(file).toBeInstanceOf(File);
+    expect(file.name).toBe("remote.png");
+    expect(file.type).toBe("image/png");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
