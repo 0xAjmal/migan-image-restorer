@@ -860,8 +860,10 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
   w: number,
   h: number,
   adj: AdjustmentValues,
-  maskRgba?: Uint8ClampedArray
+  maskRgba?: Uint8ClampedArray,
+  unadjustedRgba?: Uint8ClampedArray
 ): T {
+  const origRgba = unadjustedRgba ?? srcRgba;
   const bright = (adj.brightness / 100) * 255;
   const expGain = Math.pow(2, adj.exposure / 50);
   const contrastFactor = adj.contrast === 0 ? 1 : (259 * (adj.contrast * 2.55 + 255)) / (255 * (259 - adj.contrast * 2.55));
@@ -904,10 +906,10 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
       const maskAlpha = maskRgba ? 1 - maskRgba[idx] / 255 : 1;
 
       if (maskAlpha <= 0) {
-        out[idx] = srcRgba[idx];
-        out[idx + 1] = srcRgba[idx + 1];
-        out[idx + 2] = srcRgba[idx + 2];
-        out[idx + 3] = srcRgba[idx + 3];
+        out[idx] = origRgba[idx];
+        out[idx + 1] = origRgba[idx + 1];
+        out[idx + 2] = origRgba[idx + 2];
+        out[idx + 3] = origRgba[idx + 3];
         continue;
       }
 
@@ -1021,11 +1023,11 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
         out[idx + 1] = ng;
         out[idx + 2] = nb;
       } else {
-        out[idx] = Math.round(srcRgba[idx] * (1 - maskAlpha) + nr * maskAlpha);
-        out[idx + 1] = Math.round(srcRgba[idx + 1] * (1 - maskAlpha) + ng * maskAlpha);
-        out[idx + 2] = Math.round(srcRgba[idx + 2] * (1 - maskAlpha) + nb * maskAlpha);
+        out[idx] = Math.round(origRgba[idx] * (1 - maskAlpha) + nr * maskAlpha);
+        out[idx + 1] = Math.round(origRgba[idx + 1] * (1 - maskAlpha) + ng * maskAlpha);
+        out[idx + 2] = Math.round(origRgba[idx + 2] * (1 - maskAlpha) + nb * maskAlpha);
       }
-      out[idx + 3] = srcRgba[idx + 3];
+      out[idx + 3] = origRgba[idx + 3];
     }
   }
   return out;
@@ -1036,10 +1038,11 @@ export function applyPixelAdjustments(
   w: number,
   h: number,
   adj: AdjustmentValues,
-  maskRgba?: Uint8ClampedArray
+  maskRgba?: Uint8ClampedArray,
+  unadjustedRgba?: Uint8ClampedArray
 ): Uint8ClampedArray<ArrayBuffer> {
   const out = new Uint8ClampedArray(srcRgba.length);
-  return applyPixelAdjustmentsInto(srcRgba, out, w, h, adj, maskRgba);
+  return applyPixelAdjustmentsInto(srcRgba, out, w, h, adj, maskRgba, unadjustedRgba);
 }
 
 export function createPreviewAdjustmentContext(
@@ -1193,7 +1196,7 @@ export function createPreviewAdjustmentContext(
     }
 
     const activeMask = maskCanvas ? ensureMask(maskCanvas) : undefined;
-    applyPixelAdjustmentsInto(srcRgba, outputImageData.data, width, height, scaledAdj, activeMask);
+    applyPixelAdjustmentsInto(srcRgba, outputImageData.data, width, height, scaledAdj, activeMask, baseSrcData.data);
     outputCtx.putImageData(outputImageData, 0, 0);
     return outputCanvas;
   }
@@ -1263,6 +1266,11 @@ export function applyCanvasAdjustments(
 ): HTMLCanvasElement {
   const w = src.width;
   const h = src.height;
+  const origRgba =
+    maskCanvas && adj.blur > 0
+      ? src.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data
+      : undefined;
+
   const working = document.createElement("canvas");
   working.width = w;
   working.height = h;
@@ -1273,7 +1281,7 @@ export function applyCanvasAdjustments(
 
   const srcData = wctx.getImageData(0, 0, w, h);
   const maskData = maskCanvas ? maskCanvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data : undefined;
-  const adjusted = applyPixelAdjustments(srcData.data, w, h, adj, maskData);
+  const adjusted = applyPixelAdjustments(srcData.data, w, h, adj, maskData, origRgba);
 
   const out = document.createElement("canvas");
   out.width = w;

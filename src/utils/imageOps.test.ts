@@ -956,4 +956,88 @@ describe("Unified CPU LUT pipeline: Levels, Curves, HSL, Auto Tone & Presets", (
     tweakedHsl.orange.l = 12;
     expect(adjustmentsEqual(reloaded[0].adjustments, { ...advancedAdj, hsl: tweakedHsl })).toBe(false);
   });
+
+  it("isolates applyCanvasAdjustments blur strictly inside masked pixels", () => {
+    const w = 2;
+    const h = 1;
+    // Pixel 0: sharp red (250, 10, 10); Pixel 1: sharp blue (10, 10, 250)
+    const origPixels = new Uint8ClampedArray([250, 10, 10, 255, 10, 10, 250, 255]);
+    // Simulated blurred working canvas: both pixels averaged to (130, 10, 130)
+    const blurredPixels = new Uint8ClampedArray([130, 10, 130, 255, 130, 10, 130, 255]);
+    // Mask: pixel 0 masked (R=0 -> apply blur), pixel 1 unmasked (R=255 -> preserve original)
+    const maskPixels = new Uint8ClampedArray([0, 0, 0, 255, 255, 255, 255, 255]);
+
+    let outPixels: Uint8ClampedArray | null = null;
+    const origCreateElement = globalThis.document?.createElement;
+    const origImageData = globalThis.ImageData;
+
+    class MockImageData {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(data: Uint8ClampedArray, width: number, height: number) {
+        this.data = data;
+        this.width = width;
+        this.height = height;
+      }
+    }
+
+    vi.stubGlobal("ImageData", MockImageData);
+    vi.stubGlobal("document", {
+      createElement: () => {
+        let activeFilter = "none";
+        let pixels = new Uint8ClampedArray(w * h * 4);
+        return {
+          width: w,
+          height: h,
+          getContext: () => ({
+            get filter() {
+              return activeFilter;
+            },
+            set filter(v: string) {
+              activeFilter = v;
+            },
+            drawImage: () => {
+              pixels = activeFilter.includes("blur(") ? new Uint8ClampedArray(blurredPixels) : new Uint8ClampedArray(origPixels);
+            },
+            getImageData: () => ({ data: pixels, width: w, height: h }),
+            putImageData: (img: { data: Uint8ClampedArray }) => {
+              outPixels = new Uint8ClampedArray(img.data);
+            }
+          })
+        };
+      }
+    });
+
+    try {
+      const srcCanvas = {
+        width: w,
+        height: h,
+        getContext: () => ({
+          getImageData: () => ({ data: new Uint8ClampedArray(origPixels), width: w, height: h })
+        })
+      } as unknown as HTMLCanvasElement;
+
+      const maskCanvas = {
+        width: w,
+        height: h,
+        getContext: () => ({
+          getImageData: () => ({ data: new Uint8ClampedArray(maskPixels), width: w, height: h })
+        })
+      } as unknown as HTMLCanvasElement;
+
+      applyCanvasAdjustments(srcCanvas, { ...DEFAULT_ADJUSTMENTS, blur: 8 }, maskCanvas);
+      expect(outPixels).not.toBeNull();
+      // Masked pixel 0 gets blurred value (130, 10, 130)
+      expect(Array.from(outPixels!.slice(0, 4))).toEqual([130, 10, 130, 255]);
+      // Unmasked pixel 1 preserves original unblurred value (10, 10, 250)
+      expect(Array.from(outPixels!.slice(4, 8))).toEqual([10, 10, 250, 255]);
+    } finally {
+      vi.unstubAllGlobals();
+      if (origImageData) globalThis.ImageData = origImageData;
+      if (origCreateElement && globalThis.document) {
+        globalThis.document.createElement = origCreateElement;
+      }
+    }
+  });
 });

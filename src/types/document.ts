@@ -23,7 +23,9 @@ export type EditOperation =
   | { id: string; kind: "restore"; label: string; regions: number }
   | { id: string; kind: "retouch"; label: string; tool: "clone" | "heal" }
   | { id: string; kind: "enhance"; label: string; scale: number }
-  | { id: string; kind: "cutout"; label: string };
+  | { id: string; kind: "cutout"; label: string }
+  | { id: string; kind: "annotate"; label: string; count: number }
+  | { id: string; kind: "redact"; label: string; count: number; mode: "pixelate" | "blur" | "blackout" };
 
 export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout" | "batch";
 

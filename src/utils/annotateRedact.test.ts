@@ -1,0 +1,291 @@
+import { describe, expect, it } from "vitest";
+import {
+  applyBlackoutRgba,
+  applyBlockAveragedPixelateRgba,
+  applyRedactionsToRgba,
+  applyRegionClippedBlurRgba,
+  buildRedactionMask,
+  computeBrushBounds,
+  DEFAULT_BLACKOUT_RGB,
+  faceToRedactionRegion,
+  getToggleBadgeCenter,
+  hitTestAnnotation,
+  hitTestRedaction,
+  moveAnnotation,
+  moveRedaction,
+  normalizeBox,
+  resizeAnnotation,
+  resizeRedaction,
+  type AnnotationItem,
+  type RedactionRegion
+} from "./annotateRedact";
+import type { DetectedFace } from "./faceRestore";
+
+function makeCheckerRgba(width: number, height: number): Uint8ClampedArray {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 4;
+      const hi = ((x + y) & 1) === 0;
+      data[idx] = hi ? 240 : 20;
+      data[idx + 1] = hi ? 180 : 40;
+      data[idx + 2] = hi ? 120 : 60;
+      data[idx + 3] = 255;
+    }
+  }
+  return data;
+}
+
+describe("annotateRedact geometry helpers", () => {
+  it("normalizes and clamps bounding boxes", () => {
+    expect(normalizeBox({ x: 50, y: 80 }, { x: 10, y: 20 }, 100, 100)).toEqual({
+      x: 10,
+      y: 20,
+      w: 40,
+      h: 60
+    });
+    expect(normalizeBox({ x: -10, y: -5 }, { x: 150, y: 120 }, 100, 100)).toEqual({
+      x: 0,
+      y: 0,
+      w: 100,
+      h: 100
+    });
+  });
+
+  it("hit-tests, moves, and resizes annotations cleanly", () => {
+    const rectItem: AnnotationItem = {
+      id: "a1",
+      kind: "rect",
+      x1: 20,
+      y1: 30,
+      x2: 120,
+      y2: 90,
+      strokeColor: "#70dfb9",
+      fillColor: "#70dfb9",
+      fillEnabled: false,
+      strokeWidth: 4,
+      opacity: 100
+    };
+    const arrowItem: AnnotationItem = {
+      id: "a2",
+      kind: "arrow",
+      x1: 10,
+      y1: 10,
+      x2: 80,
+      y2: 10,
+      strokeColor: "#ff5965",
+      fillColor: "#ff5965",
+      fillEnabled: false,
+      strokeWidth: 4,
+      opacity: 100
+    };
+
+    expect(hitTestAnnotation({ x: 120, y: 90 }, [rectItem], 1, "a1")).toEqual({
+      id: "a1",
+      handle: "se"
+    });
+    expect(hitTestAnnotation({ x: 60, y: 60 }, [rectItem], 1, null)).toEqual({
+      id: "a1",
+      handle: "move"
+    });
+    expect(hitTestAnnotation({ x: 80, y: 10 }, [arrowItem], 1, "a2")).toEqual({
+      id: "a2",
+      handle: "end"
+    });
+
+    const moved = moveAnnotation(rectItem, 100, 50, 180, 160);
+    expect(moved.x1).toBe(80);
+    expect(moved.x2).toBe(180);
+    expect(moved.y1).toBe(80);
+    expect(moved.y2).toBe(140);
+
+    const resized = resizeAnnotation(rectItem, "se", { x: 150, y: 110 }, 200, 200);
+    expect(resized.x2).toBe(150);
+    expect(resized.y2).toBe(110);
+  });
+
+  it("hit-tests redaction toggle badges before body or handles and clamps move/resize", () => {
+    const region: RedactionRegion = {
+      id: "face-1",
+      kind: "box",
+      rect: { x: 40, y: 40, w: 60, h: 80 },
+      active: true,
+      source: "face"
+    };
+    const badge = getToggleBadgeCenter(region.rect);
+    expect(hitTestRedaction(badge, [region], 1, "face-1")).toEqual({
+      id: "face-1",
+      handle: "toggle"
+    });
+    expect(hitTestRedaction({ x: 100, y: 120 }, [region], 1, "face-1")).toEqual({
+      id: "face-1",
+      handle: "se"
+    });
+    expect(hitTestRedaction({ x: 70, y: 80 }, [region], 1, null)).toEqual({
+      id: "face-1",
+      handle: "move"
+    });
+
+    const moved = moveRedaction(region, 200, -100, 160, 160);
+    expect(moved.rect).toEqual({ x: 100, y: 0, w: 60, h: 80 });
+
+    const resized = resizeRedaction(region, "nw", { x: 20, y: 10 }, 160, 160);
+    expect(resized.rect).toEqual({ x: 20, y: 10, w: 80, h: 110 });
+  });
+
+  it("converts a YuNet DetectedFace into a padded, clamped active RedactionRegion", () => {
+    const face: DetectedFace = {
+      x1: 100,
+      y1: 50,
+      x2: 200,
+      y2: 150,
+      score: 0.96,
+      landmarks: [
+        { x: 130, y: 80 },
+        { x: 170, y: 80 },
+        { x: 150, y: 105 },
+        { x: 135, y: 130 },
+        { x: 165, y: 130 }
+      ]
+    };
+    const region = faceToRedactionRegion(face, 0, 300, 300);
+    expect(region.id).toBe("face-1");
+    expect(region.active).toBe(true);
+    expect(region.source).toBe("face");
+    expect(region.rect.x).toBe(92);
+    expect(region.rect.y).toBe(42);
+    expect(region.rect.w).toBe(116);
+    expect(region.rect.h).toBe(116);
+  });
+});
+
+describe("annotateRedact pixel-level redaction", () => {
+  it("computes true block-averaged pixelation strictly inside active regions", () => {
+    const w = 16;
+    const h = 16;
+    const src = makeCheckerRgba(w, h);
+    const region: RedactionRegion = {
+      id: "r1",
+      kind: "box",
+      rect: { x: 4, y: 4, w: 8, h: 8 },
+      active: true,
+      source: "manual"
+    };
+    const mask = buildRedactionMask(w, h, [region]);
+    const out = applyBlockAveragedPixelateRgba(src, w, h, 4, mask);
+
+    // Every pixel inside the 4..11 x 4..11 box is a 4x4 block containing 8 hi + 8 lo pixels:
+    // average R = (240+20)/2 = 130, G = (180+40)/2 = 110, B = (120+60)/2 = 90
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const inside = x >= 4 && x < 12 && y >= 4 && y < 12;
+        if (inside) {
+          expect(out[idx]).toBe(130);
+          expect(out[idx + 1]).toBe(110);
+          expect(out[idx + 2]).toBe(90);
+          expect(out[idx + 3]).toBe(255);
+        } else {
+          expect(out[idx]).toBe(src[idx]);
+          expect(out[idx + 1]).toBe(src[idx + 1]);
+          expect(out[idx + 2]).toBe(src[idx + 2]);
+          expect(out[idx + 3]).toBe(src[idx + 3]);
+        }
+      }
+    }
+  });
+
+  it("applies region-clipped blur without altering a single pixel outside the region", () => {
+    const w = 32;
+    const h = 32;
+    const src = makeCheckerRgba(w, h);
+    const region: RedactionRegion = {
+      id: "r-blur",
+      kind: "box",
+      rect: { x: 8, y: 8, w: 16, h: 16 },
+      active: true,
+      source: "manual"
+    };
+    const mask = buildRedactionMask(w, h, [region]);
+    const out = applyRegionClippedBlurRgba(src, w, h, 6, mask);
+
+    let interiorModified = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const inside = x >= 8 && x < 24 && y >= 8 && y < 24;
+        if (!inside) {
+          expect(out[idx]).toBe(src[idx]);
+          expect(out[idx + 1]).toBe(src[idx + 1]);
+          expect(out[idx + 2]).toBe(src[idx + 2]);
+          expect(out[idx + 3]).toBe(src[idx + 3]);
+        } else {
+          // Checkerboard extremes (240 / 20) should converge strongly toward the mean (~130)
+          if (Math.abs(out[idx] - src[idx]) > 40) interiorModified++;
+        }
+      }
+    }
+    expect(interiorModified).toBeGreaterThan(200);
+  });
+
+  it("applies solid blackout strictly inside ellipse and brush regions and skips inactive regions", () => {
+    const w = 32;
+    const h = 32;
+    const src = makeCheckerRgba(w, h);
+    const regions: RedactionRegion[] = [
+      {
+        id: "ellipse-1",
+        kind: "ellipse",
+        rect: { x: 4, y: 4, w: 12, h: 12 },
+        active: true,
+        source: "manual"
+      },
+      {
+        id: "inactive-box",
+        kind: "box",
+        rect: { x: 20, y: 20, w: 10, h: 10 },
+        active: false,
+        source: "face"
+      },
+      {
+        id: "brush-1",
+        kind: "brush",
+        rect: computeBrushBounds([{ x: 24, y: 8 }, { x: 28, y: 8 }], 6, w, h),
+        points: [{ x: 24, y: 8 }, { x: 28, y: 8 }],
+        brushSize: 6,
+        active: true,
+        source: "manual"
+      }
+    ];
+    const out = applyRedactionsToRgba(src, w, h, regions, "blackout", 18);
+
+    // Center of ellipse (10, 10) must be blacked out
+    const ellipseCenterIdx = (10 * w + 10) * 4;
+    expect([out[ellipseCenterIdx], out[ellipseCenterIdx + 1], out[ellipseCenterIdx + 2]]).toEqual([
+      DEFAULT_BLACKOUT_RGB[0],
+      DEFAULT_BLACKOUT_RGB[1],
+      DEFAULT_BLACKOUT_RGB[2]
+    ]);
+
+    // Corner of ellipse bounding box (4, 4) lies outside the inscribed ellipse -> untouched
+    const ellipseCornerIdx = (4 * w + 4) * 4;
+    expect(out[ellipseCornerIdx]).toBe(src[ellipseCornerIdx]);
+
+    // Brush stroke center (26, 8) must be blacked out
+    const brushIdx = (8 * w + 26) * 4;
+    expect(out[brushIdx]).toBe(DEFAULT_BLACKOUT_RGB[0]);
+
+    // Inactive face region (25, 25) must remain completely untouched
+    const inactiveIdx = (25 * w + 25) * 4;
+    expect(out[inactiveIdx]).toBe(src[inactiveIdx]);
+    expect(out[inactiveIdx + 1]).toBe(src[inactiveIdx + 1]);
+    expect(out[inactiveIdx + 2]).toBe(src[inactiveIdx + 2]);
+  });
+
+  it("applyBlackoutRgba respects custom RGB fill", () => {
+    const src = new Uint8ClampedArray([200, 100, 50, 255, 200, 100, 50, 255]);
+    const mask = new Uint8Array([255, 0]);
+    const out = applyBlackoutRgba(src, 2, 1, mask, [0, 0, 0]);
+    expect(Array.from(out)).toEqual([0, 0, 0, 255, 200, 100, 50, 255]);
+  });
+});

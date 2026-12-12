@@ -27,6 +27,29 @@ import {
   type WorkspaceTab
 } from "./types/document";
 import {
+  applyRedactionsToRgba,
+  computeBrushBounds,
+  faceToRedactionRegion,
+  hitTestAnnotation,
+  hitTestRedaction,
+  MIN_SHAPE_SIZE,
+  moveAnnotation,
+  moveRedaction,
+  normalizeBox,
+  renderAnnotationsToContext,
+  renderRedactionOverlay,
+  resizeAnnotation,
+  resizeRedaction,
+  type AnnotationHandle,
+  type AnnotationItem,
+  type AnnotationTool,
+  type RedactStyle,
+  type RedactTool,
+  type RedactionHandle,
+  type RedactionRegion
+} from "./utils/annotateRedact";
+import type { DetectedFace } from "./utils/faceRestore";
+import {
   BUILTIN_BATCH_PRESETS,
   deleteUserBatchPreset,
   loadActiveBatchRecipe,
@@ -256,7 +279,7 @@ const DEFAULT_RETOUCH_SETTINGS: Record<RetouchTool, RetouchToolSettings> = {
   clone: { brush: 24, hardness: 75, opacity: 100, aligned: true, blendMode: "normal" },
   heal: { brush: 24, hardness: 65, opacity: 100, aligned: true, blendMode: "normal" }
 };
-type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "frame";
+type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "frame" | "annotate" | "redact";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
@@ -267,6 +290,8 @@ type EyedropperTarget =
   | "frameColor"
   | "expandSolid"
   | "cutoutCustomBg"
+  | "annotateStroke"
+  | "annotateFill"
   | null;
 
 function EyedropperIcon() {
@@ -674,6 +699,51 @@ export default function App() {
   const [framePad, setFramePad] = useState(24);
   const [frameRadius, setFrameRadius] = useState(0);
   const [frameColor, setFrameColor] = useState("#10131a");
+
+  // Edit Annotate states
+  const [annotateTool, setAnnotateTool] = useState<AnnotationTool>("arrow");
+  const [annotateStrokeColor, setAnnotateStrokeColor] = useState("#70dfb9");
+  const [annotateFillColor, setAnnotateFillColor] = useState("#70dfb9");
+  const [annotateFillEnabled, setAnnotateFillEnabled] = useState(false);
+  const [annotateStrokeWidth, setAnnotateStrokeWidth] = useState(4);
+  const [annotateOpacity, setAnnotateOpacity] = useState(100);
+  const [annotateItems, setAnnotateItems] = useState<AnnotationItem[]>([]);
+  const annotateItemsRef = useRef<AnnotationItem[]>([]);
+  const [annotateSelectedId, setAnnotateSelectedId] = useState<string | null>(null);
+  const annotateSelectedIdRef = useRef<string | null>(null);
+  const annotateHistoryRef = useRef<AnnotationItem[][]>([[]]);
+  const annotateHistoryIdxRef = useRef(0);
+  const [annotateCanUndo, setAnnotateCanUndo] = useState(false);
+  const [annotateCanRedo, setAnnotateCanRedo] = useState(false);
+  const [annotateCursor, setAnnotateCursor] = useState("crosshair");
+  const annotateDragRef = useRef<
+    | { mode: "create"; item: AnnotationItem; startPoint: Point }
+    | { mode: "move"; id: string; startPoint: Point; origItem: AnnotationItem }
+    | { mode: "resize"; id: string; handle: AnnotationHandle; origItem: AnnotationItem }
+    | null
+  >(null);
+
+  // Edit Redact states
+  const [redactTool, setRedactTool] = useState<RedactTool>("box");
+  const [redactStyle, setRedactStyle] = useState<RedactStyle>("pixelate");
+  const [redactStrength, setRedactStrength] = useState(18);
+  const [redactBrushSize, setRedactBrushSize] = useState(32);
+  const [redactRegions, setRedactRegions] = useState<RedactionRegion[]>([]);
+  const redactRegionsRef = useRef<RedactionRegion[]>([]);
+  const [redactSelectedId, setRedactSelectedId] = useState<string | null>(null);
+  const redactSelectedIdRef = useRef<string | null>(null);
+  const redactHistoryRef = useRef<RedactionRegion[][]>([[]]);
+  const redactHistoryIdxRef = useRef(0);
+  const [redactCanUndo, setRedactCanUndo] = useState(false);
+  const [redactCanRedo, setRedactCanRedo] = useState(false);
+  const [redactFacesSummary, setRedactFacesSummary] = useState<string | null>(null);
+  const [redactCursor, setRedactCursor] = useState("crosshair");
+  const redactDragRef = useRef<
+    | { mode: "create"; region: RedactionRegion; startPoint: Point }
+    | { mode: "move"; id: string; startPoint: Point; origRegion: RedactionRegion }
+    | { mode: "resize"; id: string; handle: RedactionHandle; origRegion: RedactionRegion }
+    | null
+  >(null);
 
   // Expand / Outpaint workspace states
   const [expandLeft, setExpandLeft] = useState(0);
@@ -1347,6 +1417,25 @@ export default function App() {
       setCropCursor("crosshair");
       setCropWInput("");
       setCropHInput("");
+      annotateItemsRef.current = [];
+      setAnnotateItems([]);
+      annotateSelectedIdRef.current = null;
+      setAnnotateSelectedId(null);
+      annotateHistoryRef.current = [[]];
+      annotateHistoryIdxRef.current = 0;
+      setAnnotateCanUndo(false);
+      setAnnotateCanRedo(false);
+      annotateDragRef.current = null;
+      redactRegionsRef.current = [];
+      setRedactRegions([]);
+      redactSelectedIdRef.current = null;
+      setRedactSelectedId(null);
+      redactHistoryRef.current = [[]];
+      redactHistoryIdxRef.current = 0;
+      setRedactCanUndo(false);
+      setRedactCanRedo(false);
+      setRedactFacesSummary(null);
+      redactDragRef.current = null;
       if (!preserveViewport) {
         setZoom(1);
         setPan({ x: 0, y: 0 });
@@ -3285,9 +3374,190 @@ export default function App() {
   const canPaintCutout = workspace === "cutout" && cutoutActive && !showResult;
   const canPaint = workspace === "restore" || canPaintCutout;
   const canCrop = workspace === "edit" && cropMode && !showResult;
+  const canAnnotate = workspace === "edit" && activeEditSection === "annotate" && !showResult && Boolean(fileName);
+  const canRedact = workspace === "edit" && activeEditSection === "redact" && !showResult && Boolean(fileName);
+  const canInteractiveEdit = canCrop || canAnnotate || canRedact;
   const isHandPan =
     (workspace === "restore" && !showResult && tool === "hand") ||
     (workspace === "edit" && cropMode && !showResult && cropPanMode);
+
+  const renderAnnotateOverlay = useCallback((items: readonly AnnotationItem[], selectedId: string | null) => {
+    const overlay = overlayCanvas.current;
+    if (!overlay) return;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    if (items.length > 0) {
+      renderAnnotationsToContext(ctx, items, selectedId, getOverlayRenderedScale());
+    }
+  }, [getOverlayRenderedScale]);
+
+  const renderRedactOverlayCanvas = useCallback((regions: readonly RedactionRegion[], selectedId: string | null) => {
+    const overlay = overlayCanvas.current;
+    if (!overlay) return;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    if (regions.length > 0) {
+      renderRedactionOverlay(ctx, regions, selectedId, getOverlayRenderedScale());
+    }
+  }, [getOverlayRenderedScale]);
+
+  const syncAnnotateHistoryFlags = useCallback(() => {
+    setAnnotateCanUndo(annotateHistoryIdxRef.current > 0);
+    setAnnotateCanRedo(annotateHistoryIdxRef.current < annotateHistoryRef.current.length - 1);
+  }, []);
+
+  const commitAnnotateStage = useCallback((nextItems: AnnotationItem[], nextSelectedId: string | null) => {
+    const snapshot = nextItems.map(item => (item.points ? { ...item, points: [...item.points] } : { ...item }));
+    const nextStack = annotateHistoryRef.current.slice(0, annotateHistoryIdxRef.current + 1);
+    nextStack.push(snapshot);
+    if (nextStack.length > 50) nextStack.shift();
+    annotateHistoryRef.current = nextStack;
+    annotateHistoryIdxRef.current = nextStack.length - 1;
+    annotateItemsRef.current = snapshot;
+    setAnnotateItems(snapshot);
+    annotateSelectedIdRef.current = nextSelectedId;
+    setAnnotateSelectedId(nextSelectedId);
+    syncAnnotateHistoryFlags();
+  }, [syncAnnotateHistoryFlags]);
+
+  const undoAnnotateStage = useCallback(() => {
+    if (annotateHistoryIdxRef.current <= 0) return;
+    annotateHistoryIdxRef.current -= 1;
+    const snap = annotateHistoryRef.current[annotateHistoryIdxRef.current] ?? [];
+    annotateItemsRef.current = snap;
+    setAnnotateItems(snap);
+    annotateSelectedIdRef.current = null;
+    setAnnotateSelectedId(null);
+    syncAnnotateHistoryFlags();
+  }, [syncAnnotateHistoryFlags]);
+
+  const redoAnnotateStage = useCallback(() => {
+    if (annotateHistoryIdxRef.current >= annotateHistoryRef.current.length - 1) return;
+    annotateHistoryIdxRef.current += 1;
+    const snap = annotateHistoryRef.current[annotateHistoryIdxRef.current] ?? [];
+    annotateItemsRef.current = snap;
+    setAnnotateItems(snap);
+    annotateSelectedIdRef.current = null;
+    setAnnotateSelectedId(null);
+    syncAnnotateHistoryFlags();
+  }, [syncAnnotateHistoryFlags]);
+
+  const resetAnnotateStage = useCallback(() => {
+    annotateDragRef.current = null;
+    annotateItemsRef.current = [];
+    setAnnotateItems([]);
+    annotateSelectedIdRef.current = null;
+    setAnnotateSelectedId(null);
+    annotateHistoryRef.current = [[]];
+    annotateHistoryIdxRef.current = 0;
+    syncAnnotateHistoryFlags();
+    renderAnnotateOverlay([], null);
+  }, [renderAnnotateOverlay, syncAnnotateHistoryFlags]);
+
+  const deleteSelectedAnnotation = useCallback(() => {
+    const selId = annotateSelectedIdRef.current;
+    if (!selId) return;
+    const next = annotateItemsRef.current.filter(i => i.id !== selId);
+    commitAnnotateStage(next, null);
+  }, [commitAnnotateStage]);
+
+  const syncRedactHistoryFlags = useCallback(() => {
+    setRedactCanUndo(redactHistoryIdxRef.current > 0);
+    setRedactCanRedo(redactHistoryIdxRef.current < redactHistoryRef.current.length - 1);
+  }, []);
+
+  const commitRedactStage = useCallback((nextRegions: RedactionRegion[], nextSelectedId: string | null) => {
+    const snapshot = nextRegions.map(r => (r.points ? { ...r, rect: { ...r.rect }, points: [...r.points] } : { ...r, rect: { ...r.rect } }));
+    const nextStack = redactHistoryRef.current.slice(0, redactHistoryIdxRef.current + 1);
+    nextStack.push(snapshot);
+    if (nextStack.length > 50) nextStack.shift();
+    redactHistoryRef.current = nextStack;
+    redactHistoryIdxRef.current = nextStack.length - 1;
+    redactRegionsRef.current = snapshot;
+    setRedactRegions(snapshot);
+    redactSelectedIdRef.current = nextSelectedId;
+    setRedactSelectedId(nextSelectedId);
+    syncRedactHistoryFlags();
+  }, [syncRedactHistoryFlags]);
+
+  const undoRedactStage = useCallback(() => {
+    if (redactHistoryIdxRef.current <= 0) return;
+    redactHistoryIdxRef.current -= 1;
+    const snap = redactHistoryRef.current[redactHistoryIdxRef.current] ?? [];
+    redactRegionsRef.current = snap;
+    setRedactRegions(snap);
+    redactSelectedIdRef.current = null;
+    setRedactSelectedId(null);
+    syncRedactHistoryFlags();
+  }, [syncRedactHistoryFlags]);
+
+  const redoRedactStage = useCallback(() => {
+    if (redactHistoryIdxRef.current >= redactHistoryRef.current.length - 1) return;
+    redactHistoryIdxRef.current += 1;
+    const snap = redactHistoryRef.current[redactHistoryIdxRef.current] ?? [];
+    redactRegionsRef.current = snap;
+    setRedactRegions(snap);
+    redactSelectedIdRef.current = null;
+    setRedactSelectedId(null);
+    syncRedactHistoryFlags();
+  }, [syncRedactHistoryFlags]);
+
+  const resetRedactStage = useCallback(() => {
+    redactDragRef.current = null;
+    redactRegionsRef.current = [];
+    setRedactRegions([]);
+    redactSelectedIdRef.current = null;
+    setRedactSelectedId(null);
+    redactHistoryRef.current = [[]];
+    redactHistoryIdxRef.current = 0;
+    setRedactFacesSummary(null);
+    syncRedactHistoryFlags();
+    renderRedactOverlayCanvas([], null);
+  }, [renderRedactOverlayCanvas, syncRedactHistoryFlags]);
+
+  const deleteSelectedRedaction = useCallback(() => {
+    const selId = redactSelectedIdRef.current;
+    if (!selId) return;
+    const next = redactRegionsRef.current.filter(r => r.id !== selId);
+    commitRedactStage(next, null);
+  }, [commitRedactStage]);
+
+  useEffect(() => {
+    if (canAnnotate) {
+      renderAnnotateOverlay(annotateItems, annotateSelectedId);
+    } else if (canRedact) {
+      renderRedactOverlayCanvas(redactRegions, redactSelectedId);
+    }
+  }, [canAnnotate, canRedact, annotateItems, annotateSelectedId, redactRegions, redactSelectedId, canvasDisplayScale, zoom, renderAnnotateOverlay, renderRedactOverlayCanvas]);
+
+  useEffect(() => {
+    if (!canRedact) return;
+    const activeRegions = redactRegions.filter(r => r.active);
+    const pCanvas = previewCanvas.current;
+    const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!pCanvas || !base || base.width <= 0 || base.height <= 0) return;
+    if (activeRegions.length === 0) {
+      if (isDefaultAdj(adj)) {
+        const pctx = pCanvas.getContext("2d");
+        pctx?.clearRect(0, 0, pCanvas.width, pCanvas.height);
+      }
+      return;
+    }
+    const raf = requestAnimationFrame(() => {
+      const bctx = base.getContext("2d", { willReadFrequently: true });
+      if (!bctx) return;
+      const srcData = bctx.getImageData(0, 0, base.width, base.height);
+      const redacted = applyRedactionsToRgba(srcData.data, base.width, base.height, activeRegions, redactStyle, redactStrength);
+      if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
+        pCanvas.width = base.width;
+        pCanvas.height = base.height;
+      }
+      pCanvas.getContext("2d")!.putImageData(new ImageData(redacted, base.width, base.height), 0, 0);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [canRedact, redactRegions, redactStyle, redactStrength, docVersion, adj]);
 
   cancelAccidentalStrokeRef.current = () => {
     drawingRef.current = false;
@@ -3315,6 +3585,12 @@ export default function App() {
       } else {
         paintOverlay(null);
       }
+    } else if (canAnnotate) {
+      annotateDragRef.current = null;
+      renderAnnotateOverlay(annotateItemsRef.current, annotateSelectedIdRef.current);
+    } else if (canRedact) {
+      redactDragRef.current = null;
+      renderRedactOverlayCanvas(redactRegionsRef.current, redactSelectedIdRef.current);
     } else if (canPaintCutout) {
       replayCutoutTouchup(cutoutCommandIdxRef.current);
     } else if (!canPaintCutout && (tool === "brush" || tool === "eraser")) {
@@ -3850,7 +4126,7 @@ export default function App() {
         spaceDown,
         showResult,
         canPaint,
-        canCrop,
+        canCrop: canInteractiveEdit,
         isHandPan,
         isTextOverlayTarget
       })
@@ -3961,6 +4237,25 @@ export default function App() {
     } else if (target === "cutoutCustomBg") {
       setCutoutSolidColor(hex);
       label = "Cutout backdrop";
+    } else if (target === "annotateStroke") {
+      setAnnotateStrokeColor(hex);
+      if (annotateSelectedIdRef.current) {
+        const next = annotateItemsRef.current.map(i =>
+          i.id === annotateSelectedIdRef.current ? { ...i, strokeColor: hex } : i
+        );
+        commitAnnotateStage(next, annotateSelectedIdRef.current);
+      }
+      label = "Annotation stroke";
+    } else if (target === "annotateFill") {
+      setAnnotateFillColor(hex);
+      setAnnotateFillEnabled(true);
+      if (annotateSelectedIdRef.current) {
+        const next = annotateItemsRef.current.map(i =>
+          i.id === annotateSelectedIdRef.current ? { ...i, fillColor: hex, fillEnabled: true } : i
+        );
+        commitAnnotateStage(next, annotateSelectedIdRef.current);
+      }
+      label = "Annotation fill";
     }
     setEyedropperTarget(null);
     setMessage(`Sampled ${hex} for ${label}.`);
@@ -4027,7 +4322,7 @@ export default function App() {
       handleEyedropperSample(p, eyedropperTarget);
       return;
     }
-    if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canCrop)) {
+    if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canInteractiveEdit)) {
       return;
     }
 
@@ -4174,6 +4469,98 @@ export default function App() {
       return;
     }
 
+    if (canAnnotate) {
+      const hit = hitTestAnnotation(p, annotateItemsRef.current, getOverlayRenderedScale(), annotateSelectedIdRef.current);
+      if (hit) {
+        const targetItem = annotateItemsRef.current.find(i => i.id === hit.id);
+        if (targetItem) {
+          annotateSelectedIdRef.current = hit.id;
+          setAnnotateSelectedId(hit.id);
+          if (hit.handle === "move") {
+            annotateDragRef.current = { mode: "move", id: hit.id, startPoint: p, origItem: targetItem };
+            setAnnotateCursor("grabbing");
+          } else {
+            annotateDragRef.current = { mode: "resize", id: hit.id, handle: hit.handle, origItem: targetItem };
+            setAnnotateCursor("nwse-resize");
+          }
+          renderAnnotateOverlay(annotateItemsRef.current, hit.id);
+          return;
+        }
+      }
+      const nextCalloutNum =
+        annotateItemsRef.current.filter(i => i.kind === "callout").length + 1;
+      const newItem: AnnotationItem = {
+        id: `ann-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: annotateTool,
+        x1: p.x,
+        y1: p.y,
+        x2: annotateTool === "callout" ? p.x + 18 : p.x,
+        y2: p.y,
+        points: annotateTool === "highlighter" ? [p] : undefined,
+        strokeColor: annotateStrokeColor,
+        fillColor: annotateFillColor,
+        fillEnabled: annotateFillEnabled,
+        strokeWidth: annotateStrokeWidth,
+        opacity: annotateOpacity,
+        calloutNumber: annotateTool === "callout" ? nextCalloutNum : undefined
+      };
+      annotateDragRef.current = { mode: "create", item: newItem, startPoint: p };
+      annotateSelectedIdRef.current = newItem.id;
+      setAnnotateSelectedId(newItem.id);
+      renderAnnotateOverlay([...annotateItemsRef.current, newItem], newItem.id);
+      return;
+    }
+
+    if (canRedact) {
+      const hit = hitTestRedaction(p, redactRegionsRef.current, getOverlayRenderedScale(), redactSelectedIdRef.current);
+      if (hit && hit.handle === "toggle") {
+        drawingRef.current = false;
+        activeDrawingPointerIdRef.current = null;
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // Ignore if capture was not active.
+        }
+        const next = redactRegionsRef.current.map(r =>
+          r.id === hit.id ? { ...r, active: !r.active } : r
+        );
+        commitRedactStage(next, hit.id);
+        return;
+      }
+      if (hit) {
+        const targetRegion = redactRegionsRef.current.find(r => r.id === hit.id);
+        if (targetRegion) {
+          redactSelectedIdRef.current = hit.id;
+          setRedactSelectedId(hit.id);
+          if (hit.handle === "move") {
+            redactDragRef.current = { mode: "move", id: hit.id, startPoint: p, origRegion: targetRegion };
+            setRedactCursor("grabbing");
+          } else {
+            redactDragRef.current = { mode: "resize", id: hit.id, handle: hit.handle, origRegion: targetRegion };
+            setRedactCursor("nwse-resize");
+          }
+          renderRedactOverlayCanvas(redactRegionsRef.current, hit.id);
+          return;
+        }
+      }
+      const cw = maskCanvas.current.width;
+      const ch = maskCanvas.current.height;
+      const newRegion: RedactionRegion = {
+        id: `red-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: redactTool,
+        rect: redactTool === "brush" ? computeBrushBounds([p], redactBrushSize, cw, ch) : { x: Math.round(p.x), y: Math.round(p.y), w: 0, h: 0 },
+        points: redactTool === "brush" ? [p] : undefined,
+        brushSize: redactTool === "brush" ? redactBrushSize : undefined,
+        active: true,
+        source: "manual"
+      };
+      redactDragRef.current = { mode: "create", region: newRegion, startPoint: p };
+      redactSelectedIdRef.current = newRegion.id;
+      setRedactSelectedId(newRegion.id);
+      renderRedactOverlayCanvas([...redactRegionsRef.current, newRegion], newRegion.id);
+      return;
+    }
+
     if (tool === "brush" || tool === "eraser") {
       lastPtRef.current = p;
       activeStrokeRef.current = [p];
@@ -4208,6 +4595,16 @@ export default function App() {
         const target = hitTestCrop(p, cropRectRef.current, getOverlayRenderedScale());
         const nextCursor = cursorForCropTarget(target, false);
         setCropCursor(prev => (prev === nextCursor ? prev : nextCursor));
+      } else if (canAnnotate && !spaceDown && maskCanvas.current) {
+        const p = pointerPosition(e);
+        const hit = hitTestAnnotation(p, annotateItemsRef.current, getOverlayRenderedScale(), annotateSelectedIdRef.current);
+        const nextCursor = !hit ? "crosshair" : hit.handle === "move" ? "grab" : "nwse-resize";
+        setAnnotateCursor(prev => (prev === nextCursor ? prev : nextCursor));
+      } else if (canRedact && !spaceDown && maskCanvas.current) {
+        const p = pointerPosition(e);
+        const hit = hitTestRedaction(p, redactRegionsRef.current, getOverlayRenderedScale(), redactSelectedIdRef.current);
+        const nextCursor = !hit ? "crosshair" : hit.handle === "toggle" ? "pointer" : hit.handle === "move" ? "grab" : "nwse-resize";
+        setRedactCursor(prev => (prev === nextCursor ? prev : nextCursor));
       } else if (!canPaintCutout && canPaint && (tool === "clone" || tool === "heal") && retouchSourceRef.current && maskCanvas.current) {
         const p = pointerPosition(e);
         retouchHoverPtRef.current = p;
@@ -4288,6 +4685,72 @@ export default function App() {
           next = createCropRectFromDrag(drag.startPoint, p, cw, ch, activeRatio);
         }
         updateActiveCropRect(next);
+      }
+      return;
+    }
+
+    if (canAnnotate) {
+      const drag = annotateDragRef.current;
+      const cw = maskCanvas.current.width;
+      const ch = maskCanvas.current.height;
+      if (!drag) return;
+      if (drag.mode === "create") {
+        if (drag.item.kind === "highlighter") {
+          const pts = drag.item.points ?? [drag.startPoint];
+          const last = pts[pts.length - 1];
+          if (!last || (p.x - last.x) ** 2 + (p.y - last.y) ** 2 >= 4) {
+            pts.push(p);
+          }
+          drag.item = { ...drag.item, x2: p.x, y2: p.y, points: pts };
+        } else {
+          drag.item = { ...drag.item, x2: p.x, y2: p.y };
+        }
+        renderAnnotateOverlay([...annotateItemsRef.current, drag.item], drag.item.id);
+      } else if (drag.mode === "move") {
+        const moved = moveAnnotation(drag.origItem, p.x - drag.startPoint.x, p.y - drag.startPoint.y, cw, ch);
+        const next = annotateItemsRef.current.map(i => (i.id === drag.id ? moved : i));
+        annotateItemsRef.current = next;
+        renderAnnotateOverlay(next, drag.id);
+      } else if (drag.mode === "resize") {
+        const resized = resizeAnnotation(drag.origItem, drag.handle, p, cw, ch);
+        const next = annotateItemsRef.current.map(i => (i.id === drag.id ? resized : i));
+        annotateItemsRef.current = next;
+        renderAnnotateOverlay(next, drag.id);
+      }
+      return;
+    }
+
+    if (canRedact) {
+      const drag = redactDragRef.current;
+      const cw = maskCanvas.current.width;
+      const ch = maskCanvas.current.height;
+      if (!drag) return;
+      if (drag.mode === "create") {
+        if (drag.region.kind === "brush") {
+          const pts = drag.region.points ?? [drag.startPoint];
+          const last = pts[pts.length - 1];
+          if (!last || (p.x - last.x) ** 2 + (p.y - last.y) ** 2 >= 4) {
+            pts.push(p);
+          }
+          drag.region = {
+            ...drag.region,
+            points: pts,
+            rect: computeBrushBounds(pts, drag.region.brushSize ?? redactBrushSize, cw, ch)
+          };
+        } else {
+          drag.region = { ...drag.region, rect: normalizeBox(drag.startPoint, p, cw, ch) };
+        }
+        renderRedactOverlayCanvas([...redactRegionsRef.current, drag.region], drag.region.id);
+      } else if (drag.mode === "move") {
+        const moved = moveRedaction(drag.origRegion, p.x - drag.startPoint.x, p.y - drag.startPoint.y, cw, ch);
+        const next = redactRegionsRef.current.map(r => (r.id === drag.id ? moved : r));
+        redactRegionsRef.current = next;
+        renderRedactOverlayCanvas(next, drag.id);
+      } else if (drag.mode === "resize") {
+        const resized = resizeRedaction(drag.origRegion, drag.handle, p, cw, ch);
+        const next = redactRegionsRef.current.map(r => (r.id === drag.id ? resized : r));
+        redactRegionsRef.current = next;
+        renderRedactOverlayCanvas(next, drag.id);
       }
       return;
     }
@@ -4396,6 +4859,58 @@ export default function App() {
       }
       const nextTarget = hitTestCrop(p, cropRectRef.current, getOverlayRenderedScale());
       setCropCursor(cursorForCropTarget(nextTarget, false));
+      return;
+    }
+
+    if (canAnnotate) {
+      const drag = annotateDragRef.current;
+      annotateDragRef.current = null;
+      if (!drag) return;
+      if (drag.mode === "create") {
+        const dist = Math.hypot(drag.item.x2 - drag.item.x1, drag.item.y2 - drag.item.y1);
+        const valid =
+          drag.item.kind === "callout" ||
+          drag.item.kind === "highlighter" ||
+          dist >= MIN_SHAPE_SIZE;
+        if (valid) {
+          const next = [...annotateItemsRef.current, drag.item];
+          commitAnnotateStage(next, drag.item.id);
+          setMessage(`Added ${drag.item.kind} annotation (${next.length} staged). Click Apply to commit.`);
+        } else {
+          annotateSelectedIdRef.current = null;
+          setAnnotateSelectedId(null);
+          renderAnnotateOverlay(annotateItemsRef.current, null);
+        }
+      } else {
+        commitAnnotateStage(annotateItemsRef.current, drag.id);
+      }
+      setAnnotateCursor("crosshair");
+      return;
+    }
+
+    if (canRedact) {
+      const drag = redactDragRef.current;
+      redactDragRef.current = null;
+      if (!drag) return;
+      if (drag.mode === "create") {
+        const valid =
+          drag.region.kind === "brush"
+            ? Boolean(drag.region.points && drag.region.points.length > 0)
+            : drag.region.rect.w >= MIN_SHAPE_SIZE && drag.region.rect.h >= MIN_SHAPE_SIZE;
+        if (valid) {
+          const next = [...redactRegionsRef.current, drag.region];
+          commitRedactStage(next, drag.region.id);
+          const activeCount = next.filter(r => r.active).length;
+          setMessage(`${activeCount} active redaction ${activeCount === 1 ? "region" : "regions"}. Click Apply to permanently overwrite.`);
+        } else {
+          redactSelectedIdRef.current = null;
+          setRedactSelectedId(null);
+          renderRedactOverlayCanvas(redactRegionsRef.current, null);
+        }
+      } else {
+        commitRedactStage(redactRegionsRef.current, drag.id);
+      }
+      setRedactCursor("crosshair");
       return;
     }
 
@@ -4997,6 +5512,168 @@ export default function App() {
     const out = applyFrameToCanvas(base, framePad, frameRadius, frameColor);
     pushDocumentState(out, { id: String(Date.now()), kind: "crop", label: `Frame (+${framePad}px)`, crop: { x: 0, y: 0, w: out.width, h: out.height } });
     setMessage(`Frame applied (${out.width} × ${out.height} px).`);
+  }
+
+  function applyAnnotations() {
+    const base = getCommittedCanvas();
+    const items = annotateItemsRef.current;
+    if (!base || items.length === 0) return;
+    const out = document.createElement("canvas");
+    out.width = base.width;
+    out.height = base.height;
+    const ctx = out.getContext("2d")!;
+    ctx.drawImage(base, 0, 0);
+    renderAnnotationsToContext(ctx, items, null, 1);
+    const count = items.length;
+    pushDocumentState(
+      out,
+      { id: String(Date.now()), kind: "annotate", label: `Annotate (${count})`, count },
+      docStatesRef.current[docStateIdxRef.current]?.crop,
+      undefined,
+      { preserveViewport: true }
+    );
+    setMessage(`Committed ${count} ${count === 1 ? "annotation" : "annotations"} to Edit History.`);
+  }
+
+  function applyRedactions() {
+    const base = getCommittedCanvas();
+    const activeRegions = redactRegionsRef.current.filter(r => r.active);
+    if (!base || activeRegions.length === 0) return;
+    const bctx = base.getContext("2d", { willReadFrequently: true })!;
+    const srcData = bctx.getImageData(0, 0, base.width, base.height);
+    const redacted = applyRedactionsToRgba(
+      srcData.data,
+      base.width,
+      base.height,
+      activeRegions,
+      redactStyle,
+      redactStrength
+    );
+    const out = document.createElement("canvas");
+    out.width = base.width;
+    out.height = base.height;
+    out.getContext("2d")!.putImageData(new ImageData(redacted, base.width, base.height), 0, 0);
+    clearEditPreviewCanvas();
+    const count = activeRegions.length;
+    const modeLabel = redactStyle === "pixelate" ? "Pixelate" : redactStyle === "blur" ? "Blur" : "Blackout";
+    pushDocumentState(
+      out,
+      { id: String(Date.now()), kind: "redact", label: `Redact ${modeLabel} (${count})`, count, mode: redactStyle },
+      docStatesRef.current[docStateIdxRef.current]?.crop,
+      undefined,
+      { preserveViewport: true }
+    );
+    setMessage(`Permanently redacted ${count} ${count === 1 ? "region" : "regions"} (${modeLabel}).`);
+  }
+
+  function runDetectFacesTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[]
+  ): Promise<{ faces: DetectedFace[]; engine: Engine }> {
+    return getRequestController().run<{ faces: DetectedFace[]; engine: Engine }>(
+      payload,
+      transfer,
+      {
+        onMessage: (msg) => {
+          if (msg.type === "progress") {
+            const loaded = Number(msg.loaded) || 0;
+            const total = Number(msg.total) || 0;
+            const mbLoaded = (loaded / 1048576).toFixed(1);
+            const label = typeof msg.label === "string" && msg.label ? msg.label : "YuNet face detector";
+            if (total > 0) {
+              const pct = Math.min(100, Math.round((loaded / total) * 100));
+              const mbTotal = (total / 1048576).toFixed(1);
+              setProgress(pct);
+              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
+            } else {
+              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
+            }
+          } else if (msg.type === "status") {
+            setProgress(null);
+            setStatus("running");
+            if (typeof msg.message === "string") setMessage(msg.message);
+          } else if (msg.type === "facesDetected") {
+            return {
+              faces: (msg.faces as DetectedFace[]) ?? [],
+              engine: msg.engine as Engine
+            };
+          }
+          return undefined;
+        }
+      }
+    );
+  }
+
+  async function handleDetectFaces() {
+    const base = getCommittedCanvas();
+    if (!base || busy) return;
+    const runEpoch = cancelEpochRef.current;
+    const activeDocId = docIdRef.current;
+    const activeEngine = engine;
+    const ortPath = new URL("ort/", window.location.href).href;
+
+    setBusy(true);
+    setStatus("running");
+    setProgress(null);
+    setInferenceError(null);
+    setMessage("Detecting faces locally with YuNet…");
+
+    try {
+      const bctx = base.getContext("2d", { willReadFrequently: true })!;
+      const imgData = bctx.getImageData(0, 0, base.width, base.height);
+      const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
+      const res = await runDetectFacesTask(
+        {
+          type: "detectFaces",
+          ortPath,
+          engine: activeEngine,
+          width: base.width,
+          height: base.height,
+          imageRgba: rgbaCopy
+        },
+        [rgbaCopy]
+      );
+      if (cancelEpochRef.current !== runEpoch || activeDocId !== docIdRef.current) return;
+
+      const manualRegions = redactRegionsRef.current.filter(r => r.source !== "face");
+      const faceRegions = res.faces.map((face, idx) =>
+        faceToRedactionRegion(face, idx, base.width, base.height)
+      );
+      const merged = [...manualRegions, ...faceRegions];
+      commitRedactStage(merged, faceRegions[0]?.id ?? null);
+      const count = faceRegions.length;
+      const summary =
+        count === 0 ? "No faces detected" : count === 1 ? "1 face found" : `${count} faces found`;
+      setRedactFacesSummary(summary);
+      setModelCacheRefreshToken(t => t + 1);
+      setStatus("ready");
+      setMessage(
+        count === 0
+          ? "No faces detected. Draw manual Box, Ellipse, or Brush regions to redact."
+          : `${summary}. Click any checkmark badge to include or exclude a face, then click Apply.`
+      );
+    } catch (err) {
+      if (isAbortError(err) || cancelEpochRef.current !== runEpoch) {
+        setStatus("ready");
+        setMessage("Face detection cancelled.");
+        return;
+      }
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
+      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
+      setStatus("error");
+      setMessage(rawMessage);
+      setInferenceError({
+        code: errCode,
+        operation: "enhance",
+        modelKey: "faceDetect",
+        engine: errEngine,
+        rawMessage
+      });
+    } finally {
+      setBusy(false);
+      setProgress(null);
+    }
   }
 
   // Expand / Outpaint workspace (automatic transparent-border preview from committed state)
@@ -6693,7 +7370,8 @@ export default function App() {
   hasUnsavedChangesRef.current = hasUnsavedChanges;
 
   const hasPendingEditAdjustments = Boolean(fileName) && !isDefaultAdj(adj);
-  const hasEditPreview = workspace === "edit" && !showResult && hasPendingEditAdjustments;
+  const hasActiveRedactPreview = canRedact && redactRegions.some(r => r.active);
+  const hasEditPreview = workspace === "edit" && !showResult && (hasPendingEditAdjustments || hasActiveRedactPreview);
 
   const exportSource = useMemo(() => {
     if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
@@ -6762,7 +7440,18 @@ export default function App() {
   };
 
   const toggleEditSection = (section: EditSection) => {
-    setActiveEditSection(prev => (prev === section ? null : section));
+    setActiveEditSection(prev => {
+      const next = prev === section ? null : section;
+      if (next === "annotate" || next === "redact") {
+        setCropMode(false);
+        setCropRect(null);
+        cropDragRef.current = null;
+      }
+      if (next !== "annotate" && next !== "redact" && !cropMode) {
+        paintOverlay(null);
+      }
+      return next;
+    });
   };
 
   const showUndoRedoActions = workspace !== "batch" && Boolean(fileName);
@@ -7483,7 +8172,7 @@ export default function App() {
                     className={`overlay-canvas ${
                       (eyedropperTarget || (isRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
-                        : spaceDown || isHandPan || (!canPaint && !canCrop)
+                        : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit)
                           ? "panning"
                           : brushCursorEnabled
                             ? "brush-cursor-active"
@@ -7496,13 +8185,24 @@ export default function App() {
                           ? 0
                           : showMask ||
                               Boolean(cropRect) ||
+                              canAnnotate ||
+                              canRedact ||
                               isRetouchTool ||
                               (workspace === "restore" &&
                                 tool === "object" &&
                                 (segmentPoints.length > 0 || Boolean(segmentPreviewPatch)))
                             ? 1
                             : 0,
-                      cursor: spaceDown || isHandPan || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
+                      cursor:
+                        spaceDown || isHandPan || (!canPaint && !canInteractiveEdit)
+                          ? undefined
+                          : canCrop
+                            ? cropCursor
+                            : canAnnotate
+                              ? annotateCursor
+                              : canRedact
+                                ? redactCursor
+                                : undefined
                     }}
                     onContextMenu={e => {
                       if (workspace === "restore" && !showResult && tool === "object") {
@@ -8766,6 +9466,300 @@ export default function App() {
                         <label className="engine-select">Rad<input type="number" min={0} max={200} value={frameRadius} onChange={e => setFrameRadius(Number(e.target.value))} style={{ width: 52 }} /></label>
                         <input type="color" value={frameColor} onChange={e => setFrameColor(e.target.value)} />
                         <button className="subtle small-btn" onClick={applyFrame} disabled={!fileName || busy}>Frame</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="insp-section accordion-card">
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "annotate"}
+                    onClick={() => toggleEditSection("annotate")}
+                  >
+                    <span className="insp-title">Annotate</span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "annotate" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "annotate" && (
+                    <div className="accordion-body">
+                      <div className="edit-tool-grid">
+                        {(
+                          [
+                            ["arrow", "Arrow"],
+                            ["rect", "Box"],
+                            ["ellipse", "Ellipse"],
+                            ["line", "Line"],
+                            ["highlighter", "Highlight"],
+                            ["callout", "Callout"]
+                          ] as const
+                        ).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            className={`edit-tool-btn ${annotateTool === id ? "active" : ""}`}
+                            onClick={() => setAnnotateTool(id)}
+                            disabled={!fileName || busy}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="row-inputs" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "nowrap", gap: 6 }}>
+                        <span className="row-inputs" style={{ gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
+                          <label className="engine-select" style={{ gap: 4 }}>
+                            Stroke
+                            <input
+                              type="color"
+                              value={annotateStrokeColor}
+                              onChange={e => {
+                                const hex = e.target.value;
+                                setAnnotateStrokeColor(hex);
+                                if (annotateSelectedIdRef.current) {
+                                  const next = annotateItemsRef.current.map(i =>
+                                    i.id === annotateSelectedIdRef.current ? { ...i, strokeColor: hex } : i
+                                  );
+                                  commitAnnotateStage(next, annotateSelectedIdRef.current);
+                                }
+                              }}
+                              title="Stroke color"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            className={`subtle small-btn ${eyedropperTarget === "annotateStroke" ? "active" : ""}`}
+                            onClick={() => setEyedropperTarget(t => (t === "annotateStroke" ? null : "annotateStroke"))}
+                            disabled={!fileName || busy}
+                            title="Pick stroke color from canvas"
+                            aria-label="Pick stroke color from canvas"
+                            style={{ padding: "5px 6px" }}
+                          >
+                            <EyedropperIcon />
+                          </button>
+                        </span>
+                        <span className="row-inputs" style={{ gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
+                          <label className="check-pill" style={{ padding: "4px 7px" }}>
+                            <input
+                              type="checkbox"
+                              checked={annotateFillEnabled}
+                              onChange={e => {
+                                const checked = e.target.checked;
+                                setAnnotateFillEnabled(checked);
+                                if (annotateSelectedIdRef.current) {
+                                  const next = annotateItemsRef.current.map(i =>
+                                    i.id === annotateSelectedIdRef.current ? { ...i, fillEnabled: checked } : i
+                                  );
+                                  commitAnnotateStage(next, annotateSelectedIdRef.current);
+                                }
+                              }}
+                            />
+                            Fill
+                          </label>
+                          <input
+                            type="color"
+                            value={annotateFillColor}
+                            disabled={!annotateFillEnabled}
+                            onChange={e => {
+                              const hex = e.target.value;
+                              setAnnotateFillColor(hex);
+                              if (annotateSelectedIdRef.current) {
+                                const next = annotateItemsRef.current.map(i =>
+                                  i.id === annotateSelectedIdRef.current ? { ...i, fillColor: hex } : i
+                                );
+                                commitAnnotateStage(next, annotateSelectedIdRef.current);
+                              }
+                            }}
+                            title="Fill color"
+                          />
+                          <button
+                            type="button"
+                            className={`subtle small-btn ${eyedropperTarget === "annotateFill" ? "active" : ""}`}
+                            onClick={() => setEyedropperTarget(t => (t === "annotateFill" ? null : "annotateFill"))}
+                            disabled={!fileName || busy}
+                            title="Pick fill color from canvas"
+                            aria-label="Pick fill color from canvas"
+                            style={{ padding: "5px 6px" }}
+                          >
+                            <EyedropperIcon />
+                          </button>
+                        </span>
+                      </div>
+
+                      <label className="slider-field">
+                        <span>Stroke width <b>{annotateStrokeWidth}px</b></span>
+                        <input
+                          type="range"
+                          min={1}
+                          max={24}
+                          value={annotateStrokeWidth}
+                          onChange={e => {
+                            const w = Number(e.target.value);
+                            setAnnotateStrokeWidth(w);
+                            if (annotateSelectedIdRef.current) {
+                              const next = annotateItemsRef.current.map(i =>
+                                i.id === annotateSelectedIdRef.current ? { ...i, strokeWidth: w } : i
+                              );
+                              commitAnnotateStage(next, annotateSelectedIdRef.current);
+                            }
+                          }}
+                        />
+                      </label>
+
+                      <label className="slider-field">
+                        <span>Opacity <b>{annotateOpacity}%</b></span>
+                        <input
+                          type="range"
+                          min={10}
+                          max={100}
+                          value={annotateOpacity}
+                          onChange={e => {
+                            const op = Number(e.target.value);
+                            setAnnotateOpacity(op);
+                            if (annotateSelectedIdRef.current) {
+                              const next = annotateItemsRef.current.map(i =>
+                                i.id === annotateSelectedIdRef.current ? { ...i, opacity: op } : i
+                              );
+                              commitAnnotateStage(next, annotateSelectedIdRef.current);
+                            }
+                          }}
+                        />
+                      </label>
+
+                      <div className="row-inputs">
+                        <button type="button" className="subtle small-btn" onClick={undoAnnotateStage} disabled={!annotateCanUndo || busy}>Undo</button>
+                        <button type="button" className="subtle small-btn" onClick={redoAnnotateStage} disabled={!annotateCanRedo || busy}>Redo</button>
+                        <button type="button" className="subtle small-btn" onClick={deleteSelectedAnnotation} disabled={!annotateSelectedId || busy}>Delete</button>
+                        <button type="button" className="subtle small-btn" onClick={resetAnnotateStage} disabled={annotateItems.length === 0 || busy}>Reset</button>
+                      </div>
+
+                      <div className="edit-split-actions">
+                        <button type="button" className="subtle small-btn" onClick={resetAnnotateStage} disabled={annotateItems.length === 0 || busy}>Cancel</button>
+                        <button type="button" className="primary small-btn" onClick={applyAnnotations} disabled={annotateItems.length === 0 || busy}>Apply</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="insp-section accordion-card">
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "redact"}
+                    onClick={() => toggleEditSection("redact")}
+                  >
+                    <span className="insp-title">Redact</span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "redact" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "redact" && (
+                    <div className="accordion-body">
+                      <div className="redact-detect-block">
+                        <button
+                          type="button"
+                          className="primary redact-detect-btn"
+                          onClick={() => void handleDetectFaces()}
+                          disabled={!fileName || busy || showResult}
+                        >
+                          Detect faces
+                        </button>
+                        {redactFacesSummary && (
+                          <p className="redact-face-count">{redactFacesSummary}</p>
+                        )}
+                      </div>
+
+                      <div className="edit-tool-grid">
+                        {(
+                          [
+                            ["box", "Box"],
+                            ["ellipse", "Ellipse"],
+                            ["brush", "Brush"]
+                          ] as const
+                        ).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            className={`edit-tool-btn ${redactTool === id ? "active" : ""}`}
+                            onClick={() => setRedactTool(id)}
+                            disabled={!fileName || busy}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {redactTool === "brush" && (
+                        <label className="slider-field">
+                          <span>Brush size <b>{redactBrushSize}px</b></span>
+                          <input
+                            type="range"
+                            min={8}
+                            max={120}
+                            value={redactBrushSize}
+                            onChange={e => setRedactBrushSize(Number(e.target.value))}
+                          />
+                        </label>
+                      )}
+
+                      <div className="redact-style-pills" role="group" aria-label="Redaction style">
+                        {(
+                          [
+                            ["pixelate", "Pixelate"],
+                            ["blur", "Blur"],
+                            ["blackout", "Blackout"]
+                          ] as const
+                        ).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            className={`redact-style-pill ${redactStyle === id ? "active" : ""}`}
+                            onClick={() => setRedactStyle(id)}
+                            disabled={!fileName || busy}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {redactStyle !== "blackout" && (
+                        <label className="slider-field">
+                          <span>Strength <b className="redact-strength-val">{redactStrength}px</b></span>
+                          <input
+                            type="range"
+                            aria-label="Redaction strength"
+                            min={4}
+                            max={40}
+                            value={redactStrength}
+                            onChange={e => setRedactStrength(Number(e.target.value))}
+                          />
+                        </label>
+                      )}
+
+                      {redactRegions.length > 0 && (
+                        <div className="row-inputs">
+                          <button type="button" className="subtle small-btn" onClick={undoRedactStage} disabled={!redactCanUndo || busy}>Undo</button>
+                          <button type="button" className="subtle small-btn" onClick={redoRedactStage} disabled={!redactCanRedo || busy}>Redo</button>
+                          <button type="button" className="subtle small-btn" onClick={deleteSelectedRedaction} disabled={!redactSelectedId || busy}>Delete</button>
+                          <button type="button" className="subtle small-btn" onClick={resetRedactStage} disabled={busy}>Clear</button>
+                        </div>
+                      )}
+
+                      <div className="edit-split-actions">
+                        <button
+                          type="button"
+                          className="subtle small-btn"
+                          onClick={resetRedactStage}
+                          disabled={redactRegions.length === 0 || busy}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="primary small-btn"
+                          onClick={applyRedactions}
+                          disabled={!redactRegions.some(r => r.active) || busy}
+                        >
+                          Apply
+                        </button>
                       </div>
                     </div>
                   )}
