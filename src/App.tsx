@@ -7331,17 +7331,15 @@ export default function App() {
             <div className="canvas-frame">
               <div className="canvas-head">
                 <span>
-                  {!fileName
-                    ? `${workspace === "expand" ? "OUTPAINT" : workspace.toUpperCase()} · READY`
-                    : showResult
-                    ? "COMPARISON"
-                    : eyedropperTarget
-                    ? `${workspace.toUpperCase()} · EYEDROPPER`
-                    : workspace === "edit" && editShowBefore
-                    ? "EDIT · BEFORE"
-                    : workspace === "cutout"
-                    ? "CUTOUT · PREVIEW"
-                    : `${workspace.toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
+                  {(() => {
+                    const workspaceLabel = workspace === "expand" ? "OUTPAINT" : workspace.toUpperCase();
+                    if (!fileName) return `${workspaceLabel} · READY`;
+                    if (showResult) return "COMPARISON";
+                    if (eyedropperTarget) return `${workspaceLabel} · EYEDROPPER`;
+                    if (workspace === "edit" && editShowBefore) return "EDIT · BEFORE";
+                    if (workspace === "cutout") return "CUTOUT · PREVIEW";
+                    return `${workspaceLabel} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`;
+                  })()}
                 </span>
                 <div className="head-right">
                   {workspace === "edit" && fileName && !showResult && (
@@ -8807,7 +8805,7 @@ export default function App() {
 
             {workspace === "expand" && (
               <>
-                <div className="insp-scroll">
+                <div className="insp-scroll insp-scroll--outpaint">
                 <div className="insp-section">
                   <div className="insp-title">Aspect Ratio & Quick Presets</div>
                   <div className="tool-pills">
@@ -8825,7 +8823,7 @@ export default function App() {
 
                 <div className="insp-section">
                   <div className="insp-title">Custom Borders (px)</div>
-                  <div className="adj-sliders">
+                  <div className="outpaint-border-grid">
                     <label>Left<input type="number" min={0} max={2048} value={expandLeft} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandLeft(v); previewOutpaint(v, expandRight, expandTop, expandBottom, anchorX, anchorY); }} /></label>
                     <label>Right<input type="number" min={0} max={2048} value={expandRight} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandRight(v); previewOutpaint(expandLeft, v, expandTop, expandBottom, anchorX, anchorY); }} /></label>
                     <label>Top<input type="number" min={0} max={2048} value={expandTop} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandTop(v); previewOutpaint(expandLeft, expandRight, v, expandBottom, anchorX, anchorY); }} /></label>
@@ -8880,7 +8878,7 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
+                  <small className="hint-text">Red overlay marks areas to generate. Context fill applies when you generate.</small>
                 </div>
                 </div>
 
@@ -8992,13 +8990,27 @@ export default function App() {
             {workspace === "cutout" && (
               <>
                 <div className="insp-scroll">
-                {!cutoutActive && (
-                  <div className="cutout-prerun-notice">
-                    Run Remove background to unlock backdrop, shadow, edge, touch-up, and mask controls.
+                {!cutoutActive ? (
+                  <div className="insp-section cutout-prerun-card">
+                    <div className="insp-title">Ready to Remove Background</div>
+                    <p className="cutout-prerun-desc">
+                      Isolate the subject on-device to unlock post-cutout editing controls:
+                    </p>
+                    <ul className="cutout-prerun-list">
+                      <li><strong>Backdrop</strong> — Transparent, solid, gradient, image, or blur</li>
+                      <li><strong>Drop Shadow</strong> — Blur, opacity, and X/Y offset</li>
+                      <li><strong>Edge Refinement</strong> — Edge feather and alpha threshold</li>
+                      <li><strong>Touch-up Brush</strong> — Paint to keep or remove details</li>
+                      <li><strong>Use as Mask</strong> — Send subject or background to Edit, Restore, or Enhance</li>
+                    </ul>
+                    <small className="hint-text">
+                      Click Remove background below to get started.
+                    </small>
                   </div>
-                )}
+                ) : (
+                  <>
                 <div
-                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
                   <div className="insp-title">Backdrop</div>
@@ -9183,7 +9195,7 @@ export default function App() {
                 </div>
 
                 <div
-                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
                   <div className="cutout-card-head">
@@ -9257,7 +9269,7 @@ export default function App() {
                 </div>
 
                 <div
-                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
                   <div className="insp-title">Edge Refinement</div>
@@ -9288,7 +9300,7 @@ export default function App() {
                 </div>
 
                 <div
-                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
                   <div className="insp-title">Touch-up Brush</div>
@@ -9354,7 +9366,7 @@ export default function App() {
                 </div>
 
                 <div
-                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
                   <div className="cutout-card-head">
@@ -9390,6 +9402,8 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                  </>
+                )}
                 </div>
 
                 <div className="insp-actions">
