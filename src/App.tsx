@@ -147,6 +147,21 @@ import {
   type ResizeMode
 } from "./utils/imageOps";
 import {
+  buildTransparentCornerMask,
+  composeGeometryHomography,
+  computeHorizonAngleDeg,
+  createDefaultDewarpQuad,
+  hitTestPerspectiveHandle,
+  isDewarpQuadModified,
+  PERSPECTIVE_CORNER_KEYS,
+  scaleQuad,
+  validateQuad,
+  warpPerspectiveCanvas,
+  type EdgeFillMode,
+  type PerspectiveCornerKey,
+  type Quad
+} from "./utils/perspective";
+import {
   createCustomPreset,
   deleteCustomPreset,
   findMatchingPresetId,
@@ -638,6 +653,28 @@ export default function App() {
   const [resizeLock, setResizeLock] = useState(true);
   const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
   const [straightenDeg, setStraightenDeg] = useState(0);
+  const [verticalKeystone, setVerticalKeystone] = useState(0);
+  const [horizontalKeystone, setHorizontalKeystone] = useState(0);
+  const [edgeFill, setEdgeFill] = useState<EdgeFillMode>("auto-crop");
+  const [horizonMode, setHorizonMode] = useState(false);
+  const [horizonLine, setHorizonLine] = useState<{ start: Point; end: Point } | null>(null);
+  const [dewarpEnabled, setDewarpEnabled] = useState(false);
+  const [dewarpQuad, setDewarpQuad] = useState<Quad | null>(null);
+  const dewarpQuadRef = useRef<Quad | null>(null);
+  const [geometryShowBefore, setGeometryShowBefore] = useState(false);
+  const [geometryError, setGeometryError] = useState<string | null>(null);
+  const [geometryCursor, setGeometryCursor] = useState<string>("crosshair");
+  const geometryDragRef = useRef<
+    | { mode: "corner"; corner: PerspectiveCornerKey; cornerIndex: number }
+    | { mode: "horizon"; start: Point }
+    | null
+  >(null);
+  const geometryProxySourceRef = useRef<{
+    docVersion: number;
+    canvas: HTMLCanvasElement;
+    width: number;
+    height: number;
+  } | null>(null);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
   const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl">("basic");
   const [colorChannel, setColorChannel] = useState<ChannelKey>("rgb");
@@ -1460,10 +1497,58 @@ export default function App() {
     return () => {
       disposePreviewContext();
       clearEditPreviewCanvas();
+      geometryProxySourceRef.current = null;
     };
   }, [workspace, showResult, fileName, docVersion, disposePreviewContext, clearEditPreviewCanvas]);
 
-  // Live preview of ALL Edit adjustments on a dedicated non-destructive preview canvas layer
+  const resetGeometryDraft = useCallback((keepModes = false) => {
+    setStraightenDeg(0);
+    setVerticalKeystone(0);
+    setHorizontalKeystone(0);
+    setHorizonLine(null);
+    setGeometryShowBefore(false);
+    setGeometryError(null);
+    geometryDragRef.current = null;
+    if (!keepModes) {
+      setHorizonMode(false);
+      setDewarpEnabled(false);
+      dewarpQuadRef.current = null;
+      setDewarpQuad(null);
+    } else {
+      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+      if (base) {
+        const def = createDefaultDewarpQuad(base.width, base.height);
+        dewarpQuadRef.current = def;
+        setDewarpQuad(def);
+      }
+    }
+  }, []);
+
+  // Reset uncommitted geometry state when document changes or leaving Edit workspace
+  useEffect(() => {
+    resetGeometryDraft(false);
+    geometryProxySourceRef.current = null;
+  }, [fileName, docVersion, resetGeometryDraft]);
+
+  const committedGeoCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? null;
+  const hasModifiedDewarp =
+    dewarpEnabled &&
+    Boolean(committedGeoCanvas) &&
+    isDewarpQuadModified(dewarpQuad, committedGeoCanvas!.width, committedGeoCanvas!.height);
+  const hasGeometryDraft =
+    Boolean(fileName) &&
+    (Math.abs(straightenDeg) > 1e-6 ||
+      Math.abs(verticalKeystone) > 1e-6 ||
+      Math.abs(horizontalKeystone) > 1e-6 ||
+      hasModifiedDewarp);
+  const showGeometryOverlay =
+    workspace === "edit" &&
+    !showResult &&
+    Boolean(fileName) &&
+    !geometryShowBefore &&
+    (hasGeometryDraft || dewarpEnabled || horizonMode);
+
+  // Live preview of ALL Edit adjustments and Geometry transforms on a dedicated non-destructive preview canvas layer
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) {
       cancelPreviewFrame();
@@ -1476,7 +1561,10 @@ export default function App() {
 
     cancelPreviewFrame();
 
-    if (isDefaultAdj(adj) || editShowBefore) {
+    const activeAdj = !isDefaultAdj(adj) && !editShowBefore;
+    const activeGeo = hasGeometryDraft && !geometryShowBefore;
+
+    if (!activeAdj && !activeGeo) {
       clearEditPreviewCanvas();
       const stage = stageRef.current;
       const { width, height } = computePreviewProxyDimensions(
@@ -1494,6 +1582,7 @@ export default function App() {
       setHistogram(baseBuf ? computeHistogram(baseBuf) : null);
       return;
     }
+
     previewRafRef.current = requestAnimationFrame(() => {
       previewRafRef.current = null;
       const currentState = docStatesRef.current[docStateIdxRef.current];
@@ -1508,19 +1597,76 @@ export default function App() {
         stage?.clientHeight,
         window.devicePixelRatio || 1
       );
-      if (!previewCtxRef.current) {
-        previewCtxRef.current = createPreviewAdjustmentContext();
-      }
-      previewCtxRef.current.syncSource(currentState.canvas, width, height);
-      const preview = previewCtxRef.current.render(
-        adj,
-        adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
-      );
-      if (!preview) return;
 
-      const outBuf = previewCtxRef.current.outputBuffer;
-      if (outBuf) {
-        setHistogram(computeHistogram(outBuf));
+      let sourceForGeo: HTMLCanvasElement | null = null;
+      if (activeAdj) {
+        if (!previewCtxRef.current) {
+          previewCtxRef.current = createPreviewAdjustmentContext();
+        }
+        previewCtxRef.current.syncSource(currentState.canvas, width, height);
+        const preview = previewCtxRef.current.render(
+          adj,
+          adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
+        );
+        if (!preview) return;
+        const outBuf = previewCtxRef.current.outputBuffer;
+        if (outBuf) {
+          setHistogram(computeHistogram(outBuf));
+        }
+        sourceForGeo = preview;
+      } else {
+        const cached = geometryProxySourceRef.current;
+        if (
+          cached &&
+          cached.docVersion === docVersion &&
+          cached.width === width &&
+          cached.height === height
+        ) {
+          sourceForGeo = cached.canvas;
+        } else {
+          const proxyCanvas = document.createElement("canvas");
+          proxyCanvas.width = width;
+          proxyCanvas.height = height;
+          const pCtx = proxyCanvas.getContext("2d", { willReadFrequently: true })!;
+          pCtx.imageSmoothingEnabled = true;
+          pCtx.imageSmoothingQuality = "high";
+          pCtx.drawImage(currentState.canvas, 0, 0, width, height);
+          geometryProxySourceRef.current = {
+            docVersion,
+            canvas: proxyCanvas,
+            width,
+            height
+          };
+          sourceForGeo = proxyCanvas;
+        }
+      }
+
+      if (!sourceForGeo) return;
+
+      let finalPreview: HTMLCanvasElement = sourceForGeo;
+      if (activeGeo) {
+        const scaleX = sourceForGeo.width / Math.max(1, currentState.canvas.width);
+        const scaleY = sourceForGeo.height / Math.max(1, currentState.canvas.height);
+        const proxyQuad = dewarpEnabled && dewarpQuad ? scaleQuad(dewarpQuad, scaleX, scaleY) : null;
+        const composed = composeGeometryHomography(sourceForGeo.width, sourceForGeo.height, {
+          straightenDeg,
+          verticalKeystone,
+          horizontalKeystone,
+          dewarpEnabled,
+          dewarpQuad: proxyQuad,
+          edgeFill
+        });
+        if (!composed.valid) {
+          setGeometryError(composed.error ?? "Invalid perspective corners.");
+          return;
+        }
+        setGeometryError(null);
+        finalPreview = warpPerspectiveCanvas(
+          sourceForGeo,
+          composed.dstToSrc,
+          composed.outWidth,
+          composed.outHeight
+        );
       }
 
       if (currentPreview.width !== currentState.canvas.width || currentPreview.height !== currentState.canvas.height) {
@@ -1531,23 +1677,66 @@ export default function App() {
       pCtx.imageSmoothingEnabled = true;
       pCtx.imageSmoothingQuality = "high";
       pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
-      pCtx.drawImage(
-        preview,
-        0,
-        0,
-        preview.width,
-        preview.height,
-        0,
-        0,
-        currentPreview.width,
-        currentPreview.height
-      );
+
+      if (activeGeo) {
+        // Aspect-fit centered inside previewCanvas so non-uniform inscribed crops and expanded boxes never distort
+        const fitScale = Math.min(
+          currentPreview.width / Math.max(1, finalPreview.width),
+          currentPreview.height / Math.max(1, finalPreview.height)
+        );
+        const drawW = finalPreview.width * fitScale;
+        const drawH = finalPreview.height * fitScale;
+        const drawX = (currentPreview.width - drawW) / 2;
+        const drawY = (currentPreview.height - drawH) / 2;
+        pCtx.drawImage(
+          finalPreview,
+          0,
+          0,
+          finalPreview.width,
+          finalPreview.height,
+          drawX,
+          drawY,
+          drawW,
+          drawH
+        );
+      } else {
+        pCtx.drawImage(
+          finalPreview,
+          0,
+          0,
+          finalPreview.width,
+          finalPreview.height,
+          0,
+          0,
+          currentPreview.width,
+          currentPreview.height
+        );
+      }
     });
 
     return () => {
       cancelPreviewFrame();
     };
-  }, [adj, adjMaskOnly, editShowBefore, workspace, showResult, fileName, docVersion, maskVersion, cancelPreviewFrame, clearEditPreviewCanvas]);
+  }, [
+    adj,
+    adjMaskOnly,
+    editShowBefore,
+    hasGeometryDraft,
+    geometryShowBefore,
+    straightenDeg,
+    verticalKeystone,
+    horizontalKeystone,
+    dewarpEnabled,
+    dewarpQuad,
+    edgeFill,
+    workspace,
+    showResult,
+    fileName,
+    docVersion,
+    maskVersion,
+    cancelPreviewFrame,
+    clearEditPreviewCanvas
+  ]);
 
   const clearCutoutState = useCallback(
     (restoreBase: boolean, preserveResult = false) => {
@@ -2687,6 +2876,9 @@ export default function App() {
     if (cropMode || cropRect) {
       cancelCrop();
     }
+    if (hasGeometryDraft || dewarpEnabled || horizonMode) {
+      resetGeometryDraft(false);
+    }
     if (textActive) {
       setTextActive(false);
     }
@@ -2726,6 +2918,9 @@ export default function App() {
       applyCrop();
     } else if (cropMode || cropRect) {
       cancelCrop();
+    }
+    if (hasGeometryDraft) {
+      void applyGeometry();
     }
     if (textActive && textInput.trim().length > 0) {
       applyText();
@@ -3180,6 +3375,196 @@ export default function App() {
     }
   }
 
+  function drawGeometryOverlay(
+    ctx: CanvasRenderingContext2D,
+    cw: number,
+    ch: number,
+    renderedScale: number = getOverlayRenderedScale()
+  ) {
+    const invScale = 1 / Math.max(0.01, renderedScale);
+    const quad = dewarpEnabled ? dewarpQuadRef.current ?? dewarpQuad : null;
+    const isQuadInvalid = Boolean(geometryError);
+    const accent = isQuadInvalid ? "#ff6b72" : "#70dfb9";
+    const gridColor = isQuadInvalid ? "rgba(255, 107, 114, 0.35)" : "rgba(112, 223, 185, 0.38)";
+    const crossColor = isQuadInvalid ? "rgba(255, 107, 114, 0.2)" : "rgba(112, 223, 185, 0.22)";
+
+    ctx.save();
+
+    if (quad) {
+      // Dim region outside the 4-corner quadrilateral
+      ctx.fillStyle = "rgba(8, 12, 18, 0.45)";
+      ctx.beginPath();
+      ctx.rect(0, 0, cw, ch);
+      ctx.moveTo(quad[0].x, quad[0].y);
+      ctx.lineTo(quad[1].x, quad[1].y);
+      ctx.lineTo(quad[2].x, quad[2].y);
+      ctx.lineTo(quad[3].x, quad[3].y);
+      ctx.closePath();
+      ctx.fill("evenodd");
+
+      // Rule-of-thirds + center crosshair inside the quad
+      const lerpPt = (a: Point, b: Point, t: number): Point => ({
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t
+      });
+      ctx.strokeStyle = gridColor;
+      ctx.lineWidth = Math.max(0.75, invScale);
+      ctx.beginPath();
+      for (const t of [1 / 3, 2 / 3]) {
+        const top = lerpPt(quad[0], quad[1], t);
+        const bot = lerpPt(quad[3], quad[2], t);
+        ctx.moveTo(top.x, top.y);
+        ctx.lineTo(bot.x, bot.y);
+
+        const left = lerpPt(quad[0], quad[3], t);
+        const right = lerpPt(quad[1], quad[2], t);
+        ctx.moveTo(left.x, left.y);
+        ctx.lineTo(right.x, right.y);
+      }
+      ctx.stroke();
+
+      ctx.strokeStyle = crossColor;
+      ctx.beginPath();
+      const topMid = lerpPt(quad[0], quad[1], 0.5);
+      const botMid = lerpPt(quad[3], quad[2], 0.5);
+      const leftMid = lerpPt(quad[0], quad[3], 0.5);
+      const rightMid = lerpPt(quad[1], quad[2], 0.5);
+      ctx.moveTo(topMid.x, topMid.y);
+      ctx.lineTo(botMid.x, botMid.y);
+      ctx.moveTo(leftMid.x, leftMid.y);
+      ctx.lineTo(rightMid.x, rightMid.y);
+      ctx.stroke();
+
+      // Quad perimeter
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = Math.max(1.5, 1.75 * invScale);
+      ctx.beginPath();
+      ctx.moveTo(quad[0].x, quad[0].y);
+      ctx.lineTo(quad[1].x, quad[1].y);
+      ctx.lineTo(quad[2].x, quad[2].y);
+      ctx.lineTo(quad[3].x, quad[3].y);
+      ctx.closePath();
+      ctx.stroke();
+
+      // 4 circular draggable corner handles
+      const handleRadius = Math.max(4, 6.5 * invScale);
+      const strokeW = Math.max(1.2, 2 * invScale);
+      for (let i = 0; i < 4; i++) {
+        const pt = quad[i];
+        const hx = Math.max(handleRadius + strokeW, Math.min(cw - handleRadius - strokeW, pt.x));
+        const hy = Math.max(handleRadius + strokeW, Math.min(ch - handleRadius - strokeW, pt.y));
+        ctx.beginPath();
+        ctx.arc(hx, hy, handleRadius, 0, Math.PI * 2);
+        ctx.fillStyle = accent;
+        ctx.fill();
+        ctx.lineWidth = strokeW;
+        ctx.strokeStyle = "#0b0f15";
+        ctx.stroke();
+      }
+    } else if (hasGeometryDraft || horizonMode) {
+      // Alignment grid over the canvas during live straighten/keystone/horizon leveling
+      ctx.strokeStyle = gridColor;
+      ctx.lineWidth = Math.max(0.75, invScale);
+      ctx.beginPath();
+      for (let i = 1; i <= 2; i++) {
+        const gx = (cw * i) / 3;
+        const gy = (ch * i) / 3;
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, ch);
+        ctx.moveTo(0, gy);
+        ctx.lineTo(cw, gy);
+      }
+      ctx.stroke();
+
+      // Fine center crosshair
+      ctx.strokeStyle = crossColor;
+      ctx.beginPath();
+      ctx.moveTo(cw / 2, 0);
+      ctx.lineTo(cw / 2, ch);
+      ctx.moveTo(0, ch / 2);
+      ctx.lineTo(cw, ch / 2);
+      ctx.stroke();
+
+      // Outer frame highlight
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = Math.max(1.25, 1.5 * invScale);
+      const inset = ctx.lineWidth / 2;
+      ctx.strokeRect(inset, inset, cw - ctx.lineWidth, ch - ctx.lineWidth);
+    }
+
+    // 2-point Horizon Line overlay
+    if (horizonMode && horizonLine) {
+      const { start, end } = horizonLine;
+      ctx.strokeStyle = "#70dfb9";
+      ctx.lineWidth = Math.max(1.5, 2 * invScale);
+      ctx.beginPath();
+      ctx.moveTo(start.x, start.y);
+      ctx.lineTo(end.x, end.y);
+      ctx.stroke();
+
+      const ptR = Math.max(4, 5.5 * invScale);
+      for (const pt of [start, end]) {
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, ptR, 0, Math.PI * 2);
+        ctx.fillStyle = "#70dfb9";
+        ctx.fill();
+        ctx.lineWidth = Math.max(1, 1.8 * invScale);
+        ctx.strokeStyle = "#0b0f15";
+        ctx.stroke();
+      }
+
+      const midX = (start.x + end.x) / 2;
+      const midY = (start.y + end.y) / 2 - 14 * invScale;
+      const label = `${straightenDeg > 0 ? "+" : ""}${straightenDeg.toFixed(1)}°`;
+      const fontSize = Math.max(10, 12 * invScale);
+      ctx.font = `600 ${fontSize}px 'DM Mono', monospace`;
+      const tw = ctx.measureText(label).width;
+      const padX = 6 * invScale;
+      const padY = 4 * invScale;
+      const bx = Math.max(4, Math.min(cw - tw - padX * 2 - 4, midX - tw / 2 - padX));
+      const by = Math.max(4, Math.min(ch - fontSize - padY * 2 - 4, midY - fontSize - padY));
+      ctx.fillStyle = "rgba(11, 15, 21, 0.88)";
+      ctx.fillRect(bx, by, tw + padX * 2, fontSize + padY * 2);
+      ctx.strokeStyle = "#70dfb9";
+      ctx.lineWidth = Math.max(1, invScale);
+      ctx.strokeRect(bx, by, tw + padX * 2, fontSize + padY * 2);
+      ctx.fillStyle = "#70dfb9";
+      ctx.textBaseline = "top";
+      ctx.fillText(label, bx + padX, by + padY);
+    }
+
+    ctx.restore();
+  }
+
+  useEffect(() => {
+    if (workspace !== "edit" || showResult || !fileName || cropMode) return;
+    const overlay = overlayCanvas.current;
+    if (!overlay) return;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    if (showGeometryOverlay) {
+      drawGeometryOverlay(ctx, overlay.width, overlay.height);
+    }
+  }, [
+    workspace,
+    showResult,
+    fileName,
+    cropMode,
+    showGeometryOverlay,
+    hasGeometryDraft,
+    dewarpEnabled,
+    dewarpQuad,
+    horizonMode,
+    horizonLine,
+    straightenDeg,
+    verticalKeystone,
+    horizontalKeystone,
+    geometryError,
+    zoom,
+    docVersion
+  ]);
+
   function updateActiveCropRect(next: Rect | null, syncInputs = true) {
     cropRectRef.current = next;
     setCropRect(next);
@@ -3285,6 +3670,8 @@ export default function App() {
   const canPaintCutout = workspace === "cutout" && cutoutActive && !showResult;
   const canPaint = workspace === "restore" || canPaintCutout;
   const canCrop = workspace === "edit" && cropMode && !showResult;
+  const canGeometry =
+    workspace === "edit" && !showResult && Boolean(fileName) && !cropMode && (dewarpEnabled || horizonMode);
   const isHandPan =
     (workspace === "restore" && !showResult && tool === "hand") ||
     (workspace === "edit" && cropMode && !showResult && cropPanMode);
@@ -4027,7 +4414,7 @@ export default function App() {
       handleEyedropperSample(p, eyedropperTarget);
       return;
     }
-    if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canCrop)) {
+    if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canCrop && !canGeometry)) {
       return;
     }
 
@@ -4157,6 +4544,29 @@ export default function App() {
       return;
     }
 
+    if (canGeometry) {
+      if (horizonMode) {
+        geometryDragRef.current = { mode: "horizon", start: p };
+        setHorizonLine({ start: p, end: p });
+        setGeometryCursor("crosshair");
+      } else if (dewarpEnabled && dewarpQuadRef.current) {
+        const hit = hitTestPerspectiveHandle(p, dewarpQuadRef.current, getOverlayRenderedScale());
+        if (hit) {
+          geometryDragRef.current = {
+            mode: "corner",
+            corner: hit,
+            cornerIndex: PERSPECTIVE_CORNER_KEYS.indexOf(hit)
+          };
+          setGeometryCursor("grabbing");
+        } else {
+          drawingRef.current = false;
+        }
+      } else {
+        drawingRef.current = false;
+      }
+      return;
+    }
+
     if (canCrop) {
       const renderedScale = getOverlayRenderedScale();
       const current = cropRectRef.current;
@@ -4203,7 +4613,16 @@ export default function App() {
     syncBrushCursor();
     if (panningRef.current) return;
     if (!drawingRef.current || !maskCanvas.current) {
-      if (canCrop && !spaceDown && maskCanvas.current) {
+      if (canGeometry && !spaceDown && maskCanvas.current) {
+        const p = pointerPosition(e);
+        if (horizonMode) {
+          setGeometryCursor(prev => (prev === "crosshair" ? prev : "crosshair"));
+        } else if (dewarpEnabled && dewarpQuadRef.current) {
+          const hit = hitTestPerspectiveHandle(p, dewarpQuadRef.current, getOverlayRenderedScale());
+          const nextCursor = hit ? "grab" : "default";
+          setGeometryCursor(prev => (prev === nextCursor ? prev : nextCursor));
+        }
+      } else if (canCrop && !spaceDown && maskCanvas.current) {
         const p = pointerPosition(e);
         const target = hitTestCrop(p, cropRectRef.current, getOverlayRenderedScale());
         const nextCursor = cursorForCropTarget(target, false);
@@ -4270,6 +4689,34 @@ export default function App() {
       cutoutLastPtRef.current = p;
       cutoutActiveStrokeRef.current.push(p);
       drawCutoutTouchupStroke([prev, p]);
+      return;
+    }
+
+    if (canGeometry) {
+      const drag = geometryDragRef.current;
+      const cw = maskCanvas.current.width;
+      const ch = maskCanvas.current.height;
+      if (drag?.mode === "horizon") {
+        setHorizonLine({ start: drag.start, end: p });
+        const nextDeg = computeHorizonAngleDeg(drag.start, p);
+        setStraightenDeg(nextDeg);
+      } else if (drag?.mode === "corner" && dewarpQuadRef.current) {
+        const clampedPt: Point = {
+          x: Math.max(0, Math.min(cw, p.x)),
+          y: Math.max(0, Math.min(ch, p.y))
+        };
+        const prevQuad = dewarpQuadRef.current;
+        const nextQuad: Quad = [
+          drag.cornerIndex === 0 ? clampedPt : prevQuad[0],
+          drag.cornerIndex === 1 ? clampedPt : prevQuad[1],
+          drag.cornerIndex === 2 ? clampedPt : prevQuad[2],
+          drag.cornerIndex === 3 ? clampedPt : prevQuad[3]
+        ];
+        dewarpQuadRef.current = nextQuad;
+        setDewarpQuad(nextQuad);
+        const check = validateQuad(nextQuad);
+        setGeometryError(check.valid ? null : (check.reason ?? "Invalid perspective corners."));
+      }
       return;
     }
 
@@ -4370,6 +4817,22 @@ export default function App() {
     }
 
     const mctx = maskCanvas.current.getContext("2d")!;
+
+    if (canGeometry) {
+      const drag = geometryDragRef.current;
+      geometryDragRef.current = null;
+      if (drag?.mode === "horizon") {
+        const finalDeg = computeHorizonAngleDeg(drag.start, p);
+        setStraightenDeg(finalDeg);
+        setHorizonLine(null);
+        setHorizonMode(false);
+        setMessage(`Horizon leveled to ${finalDeg > 0 ? "+" : ""}${finalDeg.toFixed(1)}°. Click Apply to commit.`);
+      } else if (drag?.mode === "corner") {
+        const hit = hitTestPerspectiveHandle(p, dewarpQuadRef.current, getOverlayRenderedScale());
+        setGeometryCursor(hit ? "grab" : "default");
+      }
+      return;
+    }
 
     if (canCrop) {
       const drag = cropDragRef.current;
@@ -4634,6 +5097,7 @@ export default function App() {
       outpaintCanvasModified,
       cutoutActive,
       hasCropSelection: cropRect !== null,
+      hasGeometryDraft,
       textActive
     });
   }
@@ -4667,6 +5131,8 @@ export default function App() {
       useResultAsInput();
     } else if (draft.kind === "crop") {
       applyCrop();
+    } else if (draft.kind === "geometry") {
+      void applyGeometry();
     } else if (draft.kind === "text") {
       applyText();
     }
@@ -4723,6 +5189,7 @@ export default function App() {
     }
 
     setTextActive(false);
+    resetGeometryDraft(false);
     cropDragRef.current = null;
     cropRectRef.current = null;
     setCropMode(false);
@@ -4891,18 +5358,216 @@ export default function App() {
   function applyRotate(deg: number) {
     const base = getCommittedCanvas();
     if (!base) return;
+    resetGeometryDraft(false);
     const rotated = rotateCanvas(base, deg);
     pushDocumentState(rotated, { id: String(Date.now()), kind: "crop", label: `Rotate ${deg}°`, crop: { x: 0, y: 0, w: rotated.width, h: rotated.height } });
-    setStraightenDeg(0);
     setMessage(`Rotated image by ${deg}°.`);
   }
 
   function applyFlip(h: boolean, v: boolean) {
     const base = getCommittedCanvas();
     if (!base) return;
+    resetGeometryDraft(false);
     const flipped = flipCanvas(base, h, v);
     pushDocumentState(flipped, { id: String(Date.now()), kind: "crop", label: h ? "Flip horizontal" : "Flip vertical", crop: { x: 0, y: 0, w: flipped.width, h: flipped.height } });
     setMessage(`Flipped image ${h ? "horizontally" : "vertically"}.`);
+  }
+
+  function toggleDewarpMode() {
+    if (cropMode) cancelCrop();
+    setHorizonMode(false);
+    setHorizonLine(null);
+    setDewarpEnabled(prev => {
+      const next = !prev;
+      if (next) {
+        const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+        if (base) {
+          const quad = dewarpQuadRef.current ?? createDefaultDewarpQuad(base.width, base.height);
+          dewarpQuadRef.current = quad;
+          setDewarpQuad(quad);
+        }
+        setMessage("4-Corner Dewarp active: drag the four corner handles to rectify the print.");
+      } else {
+        setGeometryError(null);
+      }
+      return next;
+    });
+  }
+
+  function toggleHorizonMode() {
+    if (cropMode) cancelCrop();
+    setHorizonMode(prev => {
+      const next = !prev;
+      if (next) {
+        setHorizonLine(null);
+        setMessage("Horizon Line active: drag across a tilted horizon or vertical edge to level.");
+      } else {
+        setHorizonLine(null);
+      }
+      return next;
+    });
+  }
+
+  async function applyGeometry(): Promise<boolean> {
+    const base = getCommittedCanvas();
+    if (!base || !hasGeometryDraft || busy) return false;
+
+    const composed = composeGeometryHomography(base.width, base.height, {
+      straightenDeg,
+      verticalKeystone,
+      horizontalKeystone,
+      dewarpEnabled,
+      dewarpQuad,
+      edgeFill
+    });
+    if (!composed.valid) {
+      setGeometryError(composed.error ?? "Invalid perspective corners.");
+      return false;
+    }
+
+    cancelPreviewFrame();
+    clearEditPreviewCanvas();
+    const warped = warpPerspectiveCanvas(
+      base,
+      composed.dstToSrc,
+      composed.outWidth,
+      composed.outHeight
+    );
+
+    const parts: string[] = [];
+    if (Math.abs(straightenDeg) > 1e-6) {
+      parts.push(`Straighten ${straightenDeg > 0 ? "+" : ""}${straightenDeg.toFixed(1)}°`);
+    }
+    if (Math.abs(verticalKeystone) > 1e-6 || Math.abs(horizontalKeystone) > 1e-6) {
+      parts.push("Keystone");
+    }
+    if (hasModifiedDewarp) {
+      parts.push("4-Corner Dewarp");
+    }
+    const opLabel = parts.length > 0 ? parts.join(" + ") : "Geometry transform";
+
+    if (edgeFill === "ai-fill") {
+      const { mask, hasTransparentPixels, bounds } = buildTransparentCornerMask(warped);
+      if (hasTransparentPixels && bounds) {
+        const clusters = extractRoiClusters(mask, bounds, Number(procRes));
+        if (clusters.length > 0) {
+          const activeDocId = docIdRef.current;
+          const runCancelEpoch = cancelEpochRef.current;
+          setInferenceError(null);
+          setBusy(true);
+          setStatus("loading");
+          setProgress(null);
+
+          const outCanvas = document.createElement("canvas");
+          outCanvas.width = warped.width;
+          outCanvas.height = warped.height;
+          const outCtx = outCanvas.getContext("2d", { willReadFrequently: true })!;
+          outCtx.drawImage(warped, 0, 0);
+
+          const ortPath = new URL("ort/", window.location.href).href;
+          let succeeded = false;
+
+          await runSingleImageInference(
+            activeDocId,
+            {
+              operation: "restore",
+              defaultEngine: engine,
+              defaultModelKey: "migan",
+              procRes,
+              formatFailureMessage: detail =>
+                `AI Fill failed: ${detail}. Try Auto-crop or Transparent edge mode, or switch to WASM.`
+            },
+            async () => {
+              for (let i = 0; i < clusters.length; i++) {
+                if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
+                const { roi, inferW, inferH } = clusters[i];
+                setMessage(`AI filling exposed corners (${i + 1} / ${clusters.length})…`);
+
+                const roiImgCanvas = document.createElement("canvas");
+                roiImgCanvas.width = inferW;
+                roiImgCanvas.height = inferH;
+                const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
+                roiImgCtx.drawImage(warped, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+
+                const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
+                fillTransparentForInpaint(roiImgData, "edge");
+
+                const roiMaskCanvas = document.createElement("canvas");
+                roiMaskCanvas.width = inferW;
+                roiMaskCanvas.height = inferH;
+                const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+                rmCtx.imageSmoothingEnabled = false;
+                rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+
+                const imgBuf = roiImgData.data.buffer;
+                const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
+
+                const res = await runWorkerTask(
+                  { type: "run", ortPath, engine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
+                  [imgBuf, maskBuf]
+                );
+                if (docIdRef.current !== activeDocId) return;
+
+                const rawRoi = document.createElement("canvas");
+                rawRoi.width = res.width;
+                rawRoi.height = res.height;
+                rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(
+                  new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+                  0,
+                  0
+                );
+
+                const roiScaled = document.createElement("canvas");
+                roiScaled.width = roi.w;
+                roiScaled.height = roi.h;
+                roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
+
+                const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
+                const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
+                const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
+
+                for (let p = 0; p < origRoi.data.length; p += 4) {
+                  if (rawMaskRoi.data[p] < 128) {
+                    origRoi.data[p] = repRoi.data[p];
+                    origRoi.data[p + 1] = repRoi.data[p + 1];
+                    origRoi.data[p + 2] = repRoi.data[p + 2];
+                    origRoi.data[p + 3] = 255;
+                  }
+                }
+                outCtx.putImageData(origRoi, roi.x, roi.y);
+              }
+              succeeded = true;
+            }
+          );
+
+          setBusy(false);
+          setProgress(null);
+          if (succeeded && docIdRef.current === activeDocId) {
+            setStatus("idle");
+            resetGeometryDraft(false);
+            pushDocumentState(outCanvas, {
+              id: String(Date.now()),
+              kind: "crop",
+              label: `${opLabel} (AI Fill)`,
+              crop: { x: 0, y: 0, w: outCanvas.width, h: outCanvas.height }
+            });
+            setMessage(`Applied ${opLabel} with AI corner fill (${outCanvas.width} × ${outCanvas.height} px).`);
+            return true;
+          }
+          return false;
+        }
+      }
+    }
+
+    resetGeometryDraft(false);
+    pushDocumentState(warped, {
+      id: String(Date.now()),
+      kind: "crop",
+      label: opLabel,
+      crop: { x: 0, y: 0, w: warped.width, h: warped.height }
+    });
+    setMessage(`Applied ${opLabel} (${warped.width} × ${warped.height} px).`);
+    return true;
   }
 
   function handleAutoTone() {
@@ -6650,11 +7315,12 @@ export default function App() {
         hasDocument: Boolean(fileName),
         hasEditAdjustments: !isDefaultAdj(adj),
         hasCropDraft: cropMode && Boolean(cropRect),
+        hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive
       }),
-    [fileName, adj, cropMode, cropRect, textActive, textInput, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
+    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
   );
 
   const hasUnsavedChanges = useMemo(
@@ -6663,6 +7329,7 @@ export default function App() {
         hasDocument: Boolean(fileName),
         hasEditAdjustments: !isDefaultAdj(adj),
         hasCropDraft: cropMode && Boolean(cropRect),
+        hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive,
@@ -6677,6 +7344,7 @@ export default function App() {
       adj,
       cropMode,
       cropRect,
+      hasGeometryDraft,
       textActive,
       textInput,
       expandLeft,
@@ -6693,7 +7361,10 @@ export default function App() {
   hasUnsavedChangesRef.current = hasUnsavedChanges;
 
   const hasPendingEditAdjustments = Boolean(fileName) && !isDefaultAdj(adj);
-  const hasEditPreview = workspace === "edit" && !showResult && hasPendingEditAdjustments;
+  const hasGeometryPreview = workspace === "edit" && !showResult && hasGeometryDraft && !geometryShowBefore;
+  const hasEditPreview =
+    (workspace === "edit" && !showResult && hasPendingEditAdjustments && !editShowBefore) ||
+    hasGeometryPreview;
 
   const exportSource = useMemo(() => {
     if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
@@ -7483,7 +8154,7 @@ export default function App() {
                     className={`overlay-canvas ${
                       (eyedropperTarget || (isRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
-                        : spaceDown || isHandPan || (!canPaint && !canCrop)
+                        : spaceDown || isHandPan || (!canPaint && !canCrop && !canGeometry)
                           ? "panning"
                           : brushCursorEnabled
                             ? "brush-cursor-active"
@@ -7496,13 +8167,21 @@ export default function App() {
                           ? 0
                           : showMask ||
                               Boolean(cropRect) ||
+                              showGeometryOverlay ||
                               isRetouchTool ||
                               (workspace === "restore" &&
                                 tool === "object" &&
                                 (segmentPoints.length > 0 || Boolean(segmentPreviewPatch)))
                             ? 1
                             : 0,
-                      cursor: spaceDown || isHandPan || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
+                      cursor:
+                        spaceDown || isHandPan || (!canPaint && !canCrop && !canGeometry)
+                          ? undefined
+                          : canCrop
+                            ? cropCursor
+                            : canGeometry
+                              ? geometryCursor
+                              : undefined
                     }}
                     onContextMenu={e => {
                       if (workspace === "restore" && !showResult && tool === "object") {
@@ -8384,21 +9063,196 @@ export default function App() {
                     aria-expanded={activeEditSection === "rotate"}
                     onClick={() => toggleEditSection("rotate")}
                   >
-                    <span className="insp-title">Rotate & Flip</span>
+                    <span className="insp-title">
+                      Rotate &amp; Perspective
+                      {hasGeometryDraft && <span className="edit-unsaved-dot" style={{ display: "inline-block", marginLeft: 6 }} aria-hidden="true" />}
+                    </span>
                     <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "rotate" ? "▾" : "▸"}</span>
                   </button>
                   {activeEditSection === "rotate" && (
                     <div className="accordion-body">
-                      <div className="row-inputs">
-                        <button className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>↻ 90°</button>
-                        <button className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
-                        <button className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy}>↺ 270°</button>
-                        <button className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy}>Flip H</button>
-                        <button className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
+                      <div className="geo-cardinal-grid">
+                        <button type="button" className="subtle small-btn" onClick={() => applyRotate(90)} disabled={!fileName || busy}>90°</button>
+                        <button type="button" className="subtle small-btn" onClick={() => applyRotate(180)} disabled={!fileName || busy}>180°</button>
+                        <button type="button" className="subtle small-btn" onClick={() => applyRotate(270)} disabled={!fileName || busy}>270°</button>
+                        <button type="button" className="subtle small-btn" onClick={() => applyFlip(true, false)} disabled={!fileName || busy}>Flip H</button>
+                        <button type="button" className="subtle small-btn" onClick={() => applyFlip(false, true)} disabled={!fileName || busy}>Flip V</button>
                       </div>
-                      <div className="row-inputs">
-                        <input type="number" min={-45} max={45} value={straightenDeg} onChange={e => setStraightenDeg(Number(e.target.value))} style={{ width: 64 }} />
-                        <button className="subtle small-btn" onClick={() => applyRotate(straightenDeg)} disabled={!fileName || busy || straightenDeg === 0}>Straighten°</button>
+
+                      <div className="slider-field">
+                        <div className="geo-slider-head">
+                          <label htmlFor="straighten-slider">Straighten</label>
+                          <span className="geo-num-wrap">
+                            <input
+                              id="straighten-number"
+                              aria-label="Straighten degrees"
+                              type="number"
+                              className="geo-num-input"
+                              min={-45}
+                              max={45}
+                              step={0.1}
+                              value={straightenDeg}
+                              disabled={!fileName || busy}
+                              onChange={e => {
+                                const parsed = parseFloat(e.target.value);
+                                if (Number.isFinite(parsed)) {
+                                  setStraightenDeg(Math.max(-45, Math.min(45, Math.round(parsed * 10) / 10)));
+                                } else {
+                                  setStraightenDeg(0);
+                                }
+                              }}
+                            />
+                            <span className="geo-num-unit">°</span>
+                          </span>
+                        </div>
+                        <input
+                          id="straighten-slider"
+                          type="range"
+                          min={-45}
+                          max={45}
+                          step={0.1}
+                          value={straightenDeg}
+                          disabled={!fileName || busy}
+                          onChange={e => setStraightenDeg(parseFloat(e.target.value))}
+                        />
+                        <button
+                          type="button"
+                          className={`geo-toggle-btn ${horizonMode ? "active" : ""}`}
+                          aria-pressed={horizonMode}
+                          disabled={!fileName || busy}
+                          onClick={toggleHorizonMode}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M2 12h20" />
+                            <path d="M6 9v6" />
+                            <path d="M12 8v8" />
+                            <path d="M18 9v6" />
+                          </svg>
+                          <span>Horizon Line</span>
+                        </button>
+                      </div>
+
+                      <div className="slider-field">
+                        <span>Edge Fill</span>
+                        <div className="seg-toggle seg-toggle-3" role="group" aria-label="Edge Fill mode">
+                          <button
+                            type="button"
+                            className={edgeFill === "auto-crop" ? "active" : ""}
+                            aria-pressed={edgeFill === "auto-crop"}
+                            disabled={!fileName || busy}
+                            onClick={() => setEdgeFill("auto-crop")}
+                          >
+                            Auto-crop
+                          </button>
+                          <button
+                            type="button"
+                            className={edgeFill === "ai-fill" ? "active" : ""}
+                            aria-pressed={edgeFill === "ai-fill"}
+                            disabled={!fileName || busy}
+                            onClick={() => setEdgeFill("ai-fill")}
+                          >
+                            AI Fill
+                          </button>
+                          <button
+                            type="button"
+                            className={edgeFill === "transparent" ? "active" : ""}
+                            aria-pressed={edgeFill === "transparent"}
+                            disabled={!fileName || busy}
+                            onClick={() => setEdgeFill("transparent")}
+                          >
+                            Transparent
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="geo-subgroup">
+                        <span className="geo-subgroup-title">Perspective</span>
+                        <label className="slider-field">
+                          <span>
+                            Vertical Keystone
+                            <b>{formatSignedValue(verticalKeystone)}</b>
+                          </span>
+                          <input
+                            id="v-keystone-slider"
+                            type="range"
+                            min={-45}
+                            max={45}
+                            step={1}
+                            value={verticalKeystone}
+                            disabled={!fileName || busy}
+                            onChange={e => setVerticalKeystone(Number(e.target.value))}
+                          />
+                        </label>
+                        <label className="slider-field">
+                          <span>
+                            Horizontal Keystone
+                            <b>{formatSignedValue(horizontalKeystone)}</b>
+                          </span>
+                          <input
+                            id="h-keystone-slider"
+                            type="range"
+                            min={-45}
+                            max={45}
+                            step={1}
+                            value={horizontalKeystone}
+                            disabled={!fileName || busy}
+                            onChange={e => setHorizontalKeystone(Number(e.target.value))}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className={`geo-toggle-btn ${dewarpEnabled ? "active" : ""}`}
+                          aria-pressed={dewarpEnabled}
+                          disabled={!fileName || busy}
+                          onClick={toggleDewarpMode}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M5 4l14 3-2 13-14-2z" />
+                            <circle cx="5" cy="4" r="1.5" fill="currentColor" />
+                            <circle cx="19" cy="7" r="1.5" fill="currentColor" />
+                            <circle cx="17" cy="20" r="1.5" fill="currentColor" />
+                            <circle cx="3" cy="18" r="1.5" fill="currentColor" />
+                          </svg>
+                          <span>4-Corner Dewarp</span>
+                        </button>
+                        {geometryError && (
+                          <div className="geo-error-note" role="alert">
+                            {geometryError}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="geo-action-bar">
+                        <button
+                          type="button"
+                          className={`subtle small-btn geo-before-btn ${geometryShowBefore ? "active" : ""}`}
+                          disabled={!fileName || busy || !hasGeometryDraft}
+                          onPointerDown={() => setGeometryShowBefore(true)}
+                          onPointerUp={() => setGeometryShowBefore(false)}
+                          onPointerLeave={() => setGeometryShowBefore(false)}
+                          onPointerCancel={() => setGeometryShowBefore(false)}
+                          onBlur={() => setGeometryShowBefore(false)}
+                        >
+                          Before
+                        </button>
+                        <div className="geo-action-right">
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            disabled={!fileName || busy || (!hasGeometryDraft && !dewarpEnabled && !horizonMode)}
+                            onClick={() => resetGeometryDraft(false)}
+                          >
+                            Reset
+                          </button>
+                          <button
+                            type="button"
+                            className="primary small-btn"
+                            disabled={!fileName || busy || !hasGeometryDraft || Boolean(geometryError)}
+                            onClick={() => { void applyGeometry(); }}
+                          >
+                            Apply
+                          </button>
+                        </div>
                       </div>
                     </div>
                   )}

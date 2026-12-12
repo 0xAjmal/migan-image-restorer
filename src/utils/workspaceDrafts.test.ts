@@ -71,6 +71,18 @@ describe("inspectWorkspaceDraft", () => {
     expect(draft?.canApply).toBe(true);
   });
 
+  it("detects active Geometry draft with Apply & switch enabled", () => {
+    const draft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasGeometryDraft: true
+      })
+    );
+    expect(draft).not.toBeNull();
+    expect(draft?.kind).toBe("geometry");
+    expect(draft?.canApply).toBe(true);
+  });
+
   it("detects active Text overlay with Apply & switch enabled", () => {
     const draft = inspectWorkspaceDraft(
       baseInput({

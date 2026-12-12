@@ -90,6 +90,7 @@ describe("workspaceGuards", () => {
     it("returns true when any uncommitted draft is active", () => {
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasEditAdjustments: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasCropDraft: true })).toBe(true);
+      expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasGeometryDraft: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasTextDraft: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasOutpaintDraft: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasCutoutDraft: true })).toBe(true);
