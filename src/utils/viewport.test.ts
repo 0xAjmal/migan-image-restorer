@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   computeActualPixelsZoom,
-  shouldInterceptTabOriginal,
   shouldPreserveViewportOnLoad,
   shouldStartStagePan,
   shouldUpdateCompareSplit
@@ -99,25 +98,9 @@ describe("shouldUpdateCompareSplit", () => {
     expect(shouldUpdateCompareSplit({ button: 2, spaceDown: false, holdingOriginal: false })).toBe(false);
     expect(shouldUpdateCompareSplit({ button: 0, spaceDown: false, holdingOriginal: true })).toBe(false);
   });
-});
-
-describe("shouldInterceptTabOriginal", () => {
-  const base = {
-    key: "Tab",
-    showResult: true,
-    hasImage: true,
-    showExport: false,
-    isEditable: false,
-    hasModifier: false
-  };
-
-  it("intercepts Tab only during comparison mode when no modal or editable field is active", () => {
-    expect(shouldInterceptTabOriginal(base)).toBe(true);
-    expect(shouldInterceptTabOriginal({ ...base, key: "Enter" })).toBe(false);
-    expect(shouldInterceptTabOriginal({ ...base, showResult: false })).toBe(false);
-    expect(shouldInterceptTabOriginal({ ...base, hasImage: false })).toBe(false);
-    expect(shouldInterceptTabOriginal({ ...base, showExport: true })).toBe(false);
-    expect(shouldInterceptTabOriginal({ ...base, isEditable: true })).toBe(false);
-    expect(shouldInterceptTabOriginal({ ...base, hasModifier: true })).toBe(false);
+  it("blocks divider drags while holdingOriginal is active from the Hold Original button", () => {
+    expect(shouldUpdateCompareSplit({ button: 0, spaceDown: false, holdingOriginal: true })).toBe(false);
+    expect(shouldUpdateCompareSplit({ button: 0, spaceDown: true, holdingOriginal: true })).toBe(false);
+    expect(shouldUpdateCompareSplit({ button: 0, spaceDown: false, holdingOriginal: false })).toBe(true);
   });
 });

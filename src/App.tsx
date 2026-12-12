@@ -222,7 +222,6 @@ import {
 import { createZipBlob } from "./utils/zipPackager";
 import {
   computeActualPixelsZoom,
-  shouldInterceptTabOriginal,
   shouldPreserveViewportOnLoad,
   shouldStartStagePan,
   shouldUpdateCompareSplit
@@ -816,6 +815,7 @@ export default function App() {
   const applyCropRef = useRef<() => void>(() => {});
   const cancelCropRef = useRef<() => void>(() => {});
   const nudgeCropRef = useRef<(dx: number, dy: number) => void>(() => {});
+  const handleBackToEditorRef = useRef<() => void>(() => {});
 
   const syncHistoryFlags = useCallback(() => {
     setCanUndo(commandIdxRef.current > 0);
@@ -2019,6 +2019,11 @@ export default function App() {
           setPresetEditorMode(null);
           return;
         }
+        if (showResult && !busy) {
+          e.preventDefault();
+          handleBackToEditorRef.current();
+          return;
+        }
         return;
       }
       const inActiveCrop = workspace === "edit" && cropMode && !showResult && !busy && !showExport && !textActive;
@@ -2051,23 +2056,6 @@ export default function App() {
           nudgeCropRef.current(0, step);
           return;
         }
-      }
-      if (
-        !showProjectsDrawer &&
-        shouldInterceptTabOriginal({
-          key: e.key,
-          showResult,
-          hasImage: Boolean(fileName),
-          showExport,
-          isEditable: editable,
-          hasModifier: e.ctrlKey || e.metaKey || e.altKey
-        })
-      ) {
-        e.preventDefault();
-        if (!e.repeat) {
-          setHoldingOriginal(true);
-        }
-        return;
       }
       if (e.code === "Space" && Boolean(fileName) && !showExport && !showProjectsDrawer && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
@@ -2193,8 +2181,6 @@ export default function App() {
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === "Space") {
         resetSpacePan();
-      } else if (e.key === "Tab") {
-        setHoldingOriginal(false);
       } else if (e.key === "Alt") {
         setAltDown(false);
       }
@@ -6760,6 +6746,7 @@ export default function App() {
     }
     scheduleAutosave(400);
   };
+  handleBackToEditorRef.current = handleBackToEditor;
 
   const toggleEditSection = (section: EditSection) => {
     setActiveEditSection(prev => (prev === section ? null : section));
@@ -6860,7 +6847,7 @@ export default function App() {
             <span><b>Alt + Click</b> Subtract Wand / Color Range · Sample Clone / Heal source</span>
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
-            <span><b>Hold Tab</b> Preview original (Compare)</span>
+            <span><b>Esc</b> Exit comparison mode</span>
             <span><b>?</b> Toggle shortcuts</span>
           </div>
         </div>
@@ -7384,7 +7371,7 @@ export default function App() {
                         type="button"
                         className={`hold-original-btn ${holdingOriginal ? "active-mini" : ""}`}
                         aria-pressed={holdingOriginal}
-                        title="Hold to view original image (Tab)"
+                        title="Hold to view original image (Space or Enter when focused)"
                         onMouseDown={e => e.preventDefault()}
                         onPointerDown={e => {
                           if (e.button !== 0) return;
@@ -7408,7 +7395,6 @@ export default function App() {
                         onBlur={() => setHoldingOriginal(false)}
                       >
                         Hold Original
-                        <kbd className="kbd-hint">Tab</kbd>
                       </button>
                     </div>
                   )}
@@ -7728,7 +7714,7 @@ export default function App() {
                   {isCoarsePointer
                     ? "Pinch to zoom · Two-finger drag or Hand tool to pan"
                     : showResult
-                      ? "Scroll to zoom toward cursor · Space + drag to pan · Hold Tab for original"
+                      ? "Scroll to zoom toward cursor · Space + drag to pan · Esc to exit comparison"
                       : canPaintCutout
                         ? "Touch-up ready · [ / ] brush size · Ctrl+Z undo stroke · Space + drag to pan"
                         : "Scroll to zoom toward cursor · Space + drag to pan"}

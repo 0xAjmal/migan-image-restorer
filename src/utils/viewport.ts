@@ -64,19 +64,3 @@ export interface CompareSplitContext {
 export function shouldUpdateCompareSplit(ctx: CompareSplitContext): boolean {
   return ctx.button === 0 && !ctx.spaceDown && !ctx.holdingOriginal;
 }
-
-export interface TabOriginalContext {
-  key: string;
-  showResult: boolean;
-  hasImage: boolean;
-  showExport: boolean;
-  isEditable: boolean;
-  hasModifier: boolean;
-}
-
-export function shouldInterceptTabOriginal(ctx: TabOriginalContext): boolean {
-  if (ctx.key !== "Tab") return false;
-  if (!ctx.showResult || !ctx.hasImage || ctx.showExport) return false;
-  if (ctx.isEditable || ctx.hasModifier) return false;
-  return true;
-}
