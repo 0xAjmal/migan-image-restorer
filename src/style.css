@@ -88,7 +88,7 @@
   --surface-status-error: #241419;
   --surface-danger: #991b1b;
   --surface-danger-hover: #b91c1c;
-  --text-on-danger: #ffffff;
+  --text-on-surface-danger: #ffffff;
   --surface-warning: #221914;
   --border-warning: #68452e;
   --text-warning: #f5bd87;
@@ -866,7 +866,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .project-confirm-delete-btn {
   background: var(--surface-danger);
   border: 1px solid var(--surface-danger);
-  color: var(--text-on-danger);
+  color: var(--text-on-surface-danger);
 }
 .project-confirm-delete-btn:hover:not(:disabled) {
   background: var(--surface-danger-hover);
