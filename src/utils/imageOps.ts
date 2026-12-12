@@ -87,8 +87,6 @@ export function createDefaultLevels(): LevelsAdjustment {
   };
 }
 
-export const DEFAULT_LEVELS: LevelsAdjustment = createDefaultLevels();
-
 export function createDefaultCurvePoints(): CurvePoint[] {
   return [
     { x: 0, y: 0 },
@@ -105,8 +103,6 @@ export function createDefaultCurves(): CurvesAdjustment {
   };
 }
 
-export const DEFAULT_CURVES: CurvesAdjustment = createDefaultCurves();
-
 export const DEFAULT_HSL_BAND: Readonly<HslBandAdjustment> = { h: 0, s: 0, l: 0 };
 
 export function createDefaultHsl(): HslAdjustment {
@@ -121,8 +117,6 @@ export function createDefaultHsl(): HslAdjustment {
     magenta: { ...DEFAULT_HSL_BAND }
   };
 }
-
-export const DEFAULT_HSL: HslAdjustment = createDefaultHsl();
 
 export function isDefaultChannelLevels(ch?: ChannelLevels | null): boolean {
   if (!ch) return true;

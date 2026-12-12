@@ -3,7 +3,6 @@ import { SESSION_SCHEMA_VERSION, type PersistedSession } from "../types/document
 import {
   ACTIVE_SESSION_KEY,
   clearAllSessions,
-  clearSessionRecord,
   deleteSessionById,
   estimateSessionBytes,
   extractSessionSummary,

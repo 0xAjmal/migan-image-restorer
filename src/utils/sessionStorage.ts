@@ -799,10 +799,6 @@ export async function deleteSessionById(
   }
 }
 
-export async function clearSessionRecord(overrideFactory?: IDBFactory | null): Promise<boolean> {
-  return deleteSessionById(ACTIVE_SESSION_KEY, overrideFactory);
-}
-
 export async function clearAllSessions(overrideFactory?: IDBFactory | null): Promise<boolean> {
   let db: IDBDatabase;
   try {
@@ -816,25 +812,6 @@ export async function clearAllSessions(overrideFactory?: IDBFactory | null): Pro
     return true;
   } catch {
     return false;
-  } finally {
-    db.close();
-  }
-}
-export async function listSessionRecords(
-  overrideFactory?: IDBFactory | null
-): Promise<PersistedSession[]> {
-  let db: IDBDatabase;
-  try {
-    db = await openSessionDb(overrideFactory);
-  } catch {
-    return [];
-  }
-
-  try {
-    const records = await getAllRecords(db);
-    return records.sort((a, b) => b.savedAt - a.savedAt);
-  } catch {
-    return [];
   } finally {
     db.close();
   }
