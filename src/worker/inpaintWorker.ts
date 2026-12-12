@@ -1018,35 +1018,20 @@ async function handleFaceRestore(
       );
     };
 
-    try {
-      detectOutputs = await runDetect(detectSession, detectEngine);
-    } catch (err) {
-      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
-        throw err;
-      }
-      if (detectEngine === "webgpu") {
-        const reason = err instanceof Error ? err.message : String(err);
-        self.postMessage({
-          type: "status",
-          requestId,
-          message: `WebGPU face detection failed (${reason}); falling back to WASM…`
-        });
-        const fallback = await getSession(
-          requestId,
-          msg.ortPath,
-          "wasm",
-          FACE_DETECT_MODEL,
-          sessionCreateTimeoutMs
-        );
-        detectSession = fallback.session;
-        detectEngine = fallback.effectiveEngine;
-        onEngineResolved?.(detectEngine);
-        throwIfCancelled(requestId);
-        detectOutputs = await runDetect(detectSession, detectEngine);
-      } else {
-        throw err;
-      }
-    }
+    ({ output: detectOutputs, session: detectSession, effectiveEngine: detectEngine } = await runWithWasmFallback(
+      {
+        requestId,
+        ortPath: msg.ortPath,
+        asset: FACE_DETECT_MODEL,
+        session: detectSession,
+        effectiveEngine: detectEngine,
+        failureLabel: "WebGPU face detection failed",
+        sessionCreateTimeoutMs,
+        onEngineResolved,
+        skipOnCancelOrTimeout: true
+      },
+      runDetect
+    ));
 
     throwIfCancelled(requestId);
 
@@ -1142,35 +1127,20 @@ async function handleFaceRestore(
         );
       };
 
-      try {
-        restoreOutputs = await runRestore(restoreSession, restoreEngine);
-      } catch (err) {
-        if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
-          throw err;
-        }
-        if (restoreEngine === "webgpu") {
-          const reason = err instanceof Error ? err.message : String(err);
-          self.postMessage({
-            type: "status",
-            requestId,
-            message: `WebGPU face restoration failed (${reason}); falling back to WASM…`
-          });
-          const fallback = await getSession(
-            requestId,
-            msg.ortPath,
-            "wasm",
-            FACE_RESTORE_MODEL,
-            sessionCreateTimeoutMs
-          );
-          restoreSession = fallback.session;
-          restoreEngine = fallback.effectiveEngine;
-          onEngineResolved?.(restoreEngine);
-          throwIfCancelled(requestId);
-          restoreOutputs = await runRestore(restoreSession, restoreEngine);
-        } else {
-          throw err;
-        }
-      }
+      ({ output: restoreOutputs, session: restoreSession, effectiveEngine: restoreEngine } = await runWithWasmFallback(
+        {
+          requestId,
+          ortPath: msg.ortPath,
+          asset: FACE_RESTORE_MODEL,
+          session: restoreSession,
+          effectiveEngine: restoreEngine,
+          failureLabel: "WebGPU face restoration failed",
+          sessionCreateTimeoutMs,
+          onEngineResolved,
+          skipOnCancelOrTimeout: true
+        },
+        runRestore
+      ));
 
       throwIfCancelled(requestId);
 
@@ -1463,34 +1433,20 @@ async function handleSegmentEncode(
       return result;
     };
 
-    try {
-      outMap = await runEncode(session, effectiveEngine);
-    } catch (err) {
-      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
-        throw err;
-      }
-      if (effectiveEngine === "webgpu") {
-        const reason = err instanceof Error ? err.message : String(err);
-        self.postMessage({
-          type: "status",
-          requestId,
-          message: `WebGPU execution failed (${reason}); falling back to WASM…`
-        });
-        const fallback = await getSession(
-          requestId,
-          msg.ortPath,
-          "wasm",
-          SAM_ENCODER_MODEL,
-          sessionCreateTimeoutMs
-        );
-        session = fallback.session;
-        effectiveEngine = fallback.effectiveEngine;
-        onEngineResolved?.(effectiveEngine);
-        outMap = await runEncode(session, effectiveEngine);
-      } else {
-        throw err;
-      }
-    }
+    ({ output: outMap, session, effectiveEngine } = await runWithWasmFallback(
+      {
+        requestId,
+        ortPath: msg.ortPath,
+        asset: SAM_ENCODER_MODEL,
+        session,
+        effectiveEngine,
+        failureLabel: "WebGPU execution failed",
+        sessionCreateTimeoutMs,
+        onEngineResolved,
+        skipOnCancelOrTimeout: true
+      },
+      runEncode
+    ));
 
     throwIfCancelled(requestId);
 
@@ -1614,34 +1570,20 @@ async function handleSegmentDecode(
       return result;
     };
 
-    try {
-      outMap = await runDecode(session, effectiveEngine);
-    } catch (err) {
-      if (err instanceof WorkerCancelledError || err instanceof WorkerTimeoutError || isCancelled(requestId)) {
-        throw err;
-      }
-      if (effectiveEngine === "webgpu") {
-        const reason = err instanceof Error ? err.message : String(err);
-        self.postMessage({
-          type: "status",
-          requestId,
-          message: `WebGPU execution failed (${reason}); falling back to WASM…`
-        });
-        const fallback = await getSession(
-          requestId,
-          msg.ortPath,
-          "wasm",
-          SAM_DECODER_MODEL,
-          sessionCreateTimeoutMs
-        );
-        session = fallback.session;
-        effectiveEngine = fallback.effectiveEngine;
-        onEngineResolved?.(effectiveEngine);
-        outMap = await runDecode(session, effectiveEngine);
-      } else {
-        throw err;
-      }
-    }
+    ({ output: outMap, session, effectiveEngine } = await runWithWasmFallback(
+      {
+        requestId,
+        ortPath: msg.ortPath,
+        asset: SAM_DECODER_MODEL,
+        session,
+        effectiveEngine,
+        failureLabel: "WebGPU execution failed",
+        sessionCreateTimeoutMs,
+        onEngineResolved,
+        skipOnCancelOrTimeout: true
+      },
+      runDecode
+    ));
 
     const iouName = session.outputNames.includes("iou_scores") ? "iou_scores" : session.outputNames[0];
     const maskName = session.outputNames.includes("pred_masks") ? "pred_masks" : session.outputNames[1];
