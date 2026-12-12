@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ColorPresetSelect } from "./ColorPresetSelect";
+import { ColorToneControls } from "./ColorToneControls";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
   BATCH_MAX_ENHANCEMENT_STEPS,
@@ -25,7 +27,7 @@ import {
   normalizeExportOptionsForFormat,
   parseDimensionDraft
 } from "../utils/exportValidation";
-import { findMatchingPresetId, sanitizeAdjustments, type ColorPreset } from "../utils/colorPresets";
+import { type ColorPreset } from "../utils/colorPresets";
 import {
   DEFAULT_ADJUSTMENTS,
   isDefaultCurves,
@@ -1162,42 +1164,22 @@ export function BatchWorkspace({
               {recipe.color.enabled ? summarizeAdjustments(recipe.color.adjustments) : "Off · skipped on run"}
             </p>
             <div className="preset-bar">
-              <select
-                aria-label="Batch color preset"
+              <ColorPresetSelect
+                adjustments={recipe.color.adjustments}
+                presets={colorPresets}
+                ariaLabel="Batch color preset"
                 className="full-select"
-                value={findMatchingPresetId(recipe.color.adjustments, colorPresets)}
                 disabled={running}
-                onChange={e => {
-                  const id = e.target.value;
-                  if (!id) {
-                    updateRecipe("color", { adjustments: { ...DEFAULT_ADJUSTMENTS } });
-                    return;
-                  }
-                  const preset = colorPresets.find(p => p.id === id);
-                  if (preset) {
-                    updateRecipe("color", {
-                      enabled: true,
-                      adjustments: sanitizeAdjustments(preset.adjustments)
-                    });
-                  }
-                }}
-              >
-                <option value="">
-                  {isDefaultAdjustments(recipe.color.adjustments) ? "Preset: Default" : "Preset: Custom"}
-                </option>
-                <optgroup label="Built-in Presets">
-                  {colorPresets.filter(p => p.builtIn).map(p => (
-                    <option key={p.id} value={p.id}>{p.name}</option>
-                  ))}
-                </optgroup>
-                {colorPresets.some(p => !p.builtIn) && (
-                  <optgroup label="Saved Presets">
-                    {colorPresets.filter(p => !p.builtIn).map(p => (
-                      <option key={p.id} value={p.id}>{p.name}</option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
+                defaultLabel="Preset: Default"
+                customLabel="Preset: Custom"
+                onSelectDefault={() => updateRecipe("color", { adjustments: { ...DEFAULT_ADJUSTMENTS } })}
+                onSelectPreset={nextAdj =>
+                  updateRecipe("color", {
+                    enabled: true,
+                    adjustments: nextAdj
+                  })
+                }
+              />
             </div>
             <button
               type="button"
@@ -1228,67 +1210,15 @@ export function BatchWorkspace({
                     Reset
                   </button>
                 </div>
-                <div className="tone-group-label">Tone Recovery</div>
-                <div className="adj-sliders">
-                  <label>
-                    Shadows <b>{recipe.color.adjustments.shadows}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.shadows} disabled={running} onChange={e => updateAdj({ shadows: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Highlights <b>{recipe.color.adjustments.highlights}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.highlights} disabled={running} onChange={e => updateAdj({ highlights: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Whites <b>{recipe.color.adjustments.whites}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.whites} disabled={running} onChange={e => updateAdj({ whites: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Blacks <b>{recipe.color.adjustments.blacks}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.blacks} disabled={running} onChange={e => updateAdj({ blacks: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Vibrance <b>{recipe.color.adjustments.vibrance}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.vibrance} disabled={running} onChange={e => updateAdj({ vibrance: Number(e.target.value) })} />
-                  </label>
-                </div>
-                <div className="adj-sliders">
-                  <label>
-                    Brightness <b>{recipe.color.adjustments.brightness}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.brightness} disabled={running} onChange={e => updateAdj({ brightness: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Contrast <b>{recipe.color.adjustments.contrast}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.contrast} disabled={running} onChange={e => updateAdj({ contrast: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Saturation <b>{recipe.color.adjustments.saturation}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.saturation} disabled={running} onChange={e => updateAdj({ saturation: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Exposure <b>{recipe.color.adjustments.exposure}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.exposure} disabled={running} onChange={e => updateAdj({ exposure: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Warmth <b>{recipe.color.adjustments.temperature}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.temperature} disabled={running} onChange={e => updateAdj({ temperature: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Tint <b>{recipe.color.adjustments.tint}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.tint} disabled={running} onChange={e => updateAdj({ tint: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Vignette <b>{recipe.color.adjustments.vignette}%</b>
-                    <input type="range" min={0} max={100} value={recipe.color.adjustments.vignette} disabled={running} onChange={e => updateAdj({ vignette: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Blur <b>{recipe.color.adjustments.blur}px</b>
-                    <input type="range" min={0} max={20} value={recipe.color.adjustments.blur} disabled={running} onChange={e => updateAdj({ blur: Number(e.target.value) })} />
-                  </label>
-                  <label>
-                    Pixelate <b>{recipe.color.adjustments.pixelate}px</b>
-                    <input type="range" min={1} max={40} value={recipe.color.adjustments.pixelate} disabled={running} onChange={e => updateAdj({ pixelate: Number(e.target.value) })} />
-                  </label>
-                </div>
+                <ColorToneControls
+                  adjustments={recipe.color.adjustments}
+                  onChange={updateAdj}
+                  layout="grid"
+                  disabled={running}
+                  showChangedHighlight={false}
+                  formatSigned={false}
+                  labelOverrides={{ temperature: "Warmth" }}
+                />
               </div>
             )}
           </div>
