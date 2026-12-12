@@ -4,7 +4,8 @@ import {
   extractHealRoiBuffers,
   HEAL_BOUNDARY_RING_PX,
   HealCancelledError,
-  poissonHealRoi
+  poissonHealRoi,
+  poissonHealRoiChunked
 } from "./healing";
 
 function makeSolidRgba(w: number, h: number, r: number, g: number, b: number, a = 255): Uint8ClampedArray<ArrayBuffer> {
@@ -209,5 +210,156 @@ describe("poissonHealRoi", () => {
         shouldCancel: () => true
       })
     ).toThrow(HealCancelledError);
+  });
+
+  it("handles ROI edge pixels, transparent boundaries, partial masks, and isolated deg === 0 pixels identically in sync and chunked modes", async () => {
+    const w = 32;
+    const h = 28;
+    const target = new Uint8ClampedArray(w * h * 4);
+    const source = new Uint8ClampedArray(w * h * 4);
+    const maskAlpha = new Uint8Array(w * h);
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        const off = idx * 4;
+        target[off] = (140 + x * 3 + y * 2) & 255;
+        target[off + 1] = (110 + x * 2 + y * 3) & 255;
+        target[off + 2] = (90 + x + y * 4) & 255;
+        target[off + 3] = 255;
+
+        source[off] = (60 + ((x * 5 + y * 7) % 40)) & 255;
+        source[off + 1] = (80 + ((x * 3 + y * 11) % 40)) & 255;
+        source[off + 2] = (100 + ((x * 7 + y * 5) % 40)) & 255;
+        source[off + 3] = 255;
+
+        // Touch all four ROI edges (x=0, x=w-1, y=0, y=h-1) with partial and full mask weights
+        if (x <= 5 || x >= w - 4 || y <= 3 || y >= h - 3 || (x >= 10 && x <= 22 && y >= 8 && y <= 20)) {
+          maskAlpha[idx] = (x + y) % 3 === 0 ? 128 : 255;
+        }
+      }
+    }
+
+    // Create a transparent target boundary and transparent source pixels
+    for (let x = 12; x <= 16; x++) {
+      target[(10 * w + x) * 4 + 3] = 0;
+      source[(18 * w + x) * 4 + 3] = 0;
+    }
+
+    // Create an isolated interior pixel (deg === 0): opaque pixel surrounded by 4 transparent target neighbors
+    const isoX = 25;
+    const isoY = 14;
+    maskAlpha[isoY * w + isoX] = 255;
+    target[(isoY * w + (isoX - 1)) * 4 + 3] = 0;
+    target[(isoY * w + (isoX + 1)) * 4 + 3] = 0;
+    target[((isoY - 1) * w + isoX) * 4 + 3] = 0;
+    target[((isoY + 1) * w + isoX) * 4 + 3] = 0;
+
+    for (const blendMode of ["normal", "luminance"] as const) {
+      const syncProgress: Array<[number, number]> = [];
+      const chunkedProgress: Array<[number, number]> = [];
+
+      const syncOut = poissonHealRoi({
+        targetRgba: target,
+        sourceRgba: source,
+        maskAlpha,
+        width: w,
+        height: h,
+        blendMode,
+        maxIterations: 120,
+        onProgress: (c, t) => syncProgress.push([c, t])
+      });
+
+      const chunkedOut = await poissonHealRoiChunked({
+        targetRgba: target,
+        sourceRgba: source,
+        maskAlpha,
+        width: w,
+        height: h,
+        blendMode,
+        maxIterations: 120,
+        onProgress: (c, t) => chunkedProgress.push([c, t])
+      });
+
+      expect(chunkedOut).toEqual(syncOut);
+      expect(chunkedProgress).toEqual(syncProgress);
+    }
+  });
+
+  it("returns unchanged target copy for empty masks in both sync and chunked modes", async () => {
+    const w = 12;
+    const h = 12;
+    const target = makeSolidRgba(w, h, 120, 130, 140, 255);
+    const source = makeSolidRgba(w, h, 40, 50, 60, 255);
+    const maskAlpha = new Uint8Array(w * h);
+
+    const syncOut = poissonHealRoi({
+      targetRgba: target,
+      sourceRgba: source,
+      maskAlpha,
+      width: w,
+      height: h,
+      blendMode: "normal"
+    });
+    const chunkedOut = await poissonHealRoiChunked({
+      targetRgba: target,
+      sourceRgba: source,
+      maskAlpha,
+      width: w,
+      height: h,
+      blendMode: "normal"
+    });
+
+    expect(syncOut).toEqual(target);
+    expect(chunkedOut).toEqual(syncOut);
+  });
+
+  it("cancels poissonHealRoiChunked immediately and mid-solve after yielding", async () => {
+    const w = 48;
+    const h = 48;
+    const target = makeSolidRgba(w, h, 210, 195, 180, 255);
+    const source = makeSolidRgba(w, h, 70, 70, 70, 255);
+    const maskAlpha = new Uint8Array(w * h);
+    for (let y = 8; y < h - 8; y++) {
+      for (let x = 8; x < w - 8; x++) {
+        const off = (y * w + x) * 4;
+        target[off] = 20;
+        target[off + 1] = 20;
+        target[off + 2] = 20;
+        maskAlpha[y * w + x] = 255;
+      }
+    }
+
+    await expect(
+      poissonHealRoiChunked({
+        targetRgba: target,
+        sourceRgba: source,
+        maskAlpha,
+        width: w,
+        height: h,
+        blendMode: "normal",
+        shouldCancel: () => true
+      })
+    ).rejects.toThrow(HealCancelledError);
+
+    let cancelFlag = false;
+    let progressCalls = 0;
+    await expect(
+      poissonHealRoiChunked({
+        targetRgba: target,
+        sourceRgba: source,
+        maskAlpha,
+        width: w,
+        height: h,
+        blendMode: "normal",
+        maxIterations: 320,
+        shouldCancel: () => cancelFlag,
+        onProgress: () => {
+          progressCalls++;
+          cancelFlag = true;
+        }
+      })
+    ).rejects.toThrow(HealCancelledError);
+    expect(progressCalls).toBe(1);
   });
 });

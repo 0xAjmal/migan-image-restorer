@@ -915,6 +915,80 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(outRgba[centerOff + 3]).toBe(255);
   });
 
+  it("cancels chunked handleHeal cooperatively mid-solve and preserves warm sessions", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    await dispatch(makeInpaintMsg(1, "webgpu"));
+    const [miganSession] = createdSessions;
+    cacheMatchMock.mockClear();
+    digestSpy.mockClear();
+    createMock.mockClear();
+
+    const w = 64;
+    const h = 64;
+    const target = new Uint8ClampedArray(w * h * 4);
+    const source = new Uint8ClampedArray(w * h * 4);
+    const maskAlpha = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      target[i * 4] = 210;
+      target[i * 4 + 1] = 195;
+      target[i * 4 + 2] = 180;
+      target[i * 4 + 3] = 255;
+
+      source[i * 4] = 75;
+      source[i * 4 + 1] = 85;
+      source[i * 4 + 2] = 95;
+      source[i * 4 + 3] = 255;
+    }
+    for (let y = 8; y < h - 8; y++) {
+      for (let x = 8; x < w - 8; x++) {
+        const off = (y * w + x) * 4;
+        target[off] = 25;
+        target[off + 1] = 25;
+        target[off + 2] = 25;
+        maskAlpha[y * w + x] = 255;
+      }
+    }
+
+    let cancelledOnce = false;
+    const healPromise = workerSelf.onmessage!({
+      data: {
+        type: "heal",
+        requestId: 31,
+        width: w,
+        height: h,
+        blendMode: "normal",
+        targetRgba: target.buffer,
+        sourceRgba: source.buffer,
+        maskAlpha: maskAlpha.buffer,
+        maxIterations: 320
+      }
+    } as MessageEvent);
+
+    // Queue cancel on the next macrotask turn so it runs between yielded SOR chunks
+    await new Promise<void>(resolve => {
+      setTimeout(() => {
+        if (!cancelledOnce) {
+          cancelledOnce = true;
+          void workerSelf.onmessage!({ data: { type: "cancel", requestId: 31 } } as MessageEvent);
+        }
+        resolve();
+      }, 0);
+    });
+
+    await healPromise;
+
+    expect(postedMessages.some(m => m.requestId === 31 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 31 && m.type === "result")).toBe(false);
+
+    // Warm MIGAN session is still cached.
+    await dispatch(makeInpaintMsg(32, "webgpu"));
+    expect(cacheMatchMock).not.toHaveBeenCalled();
+    expect(digestSpy).not.toHaveBeenCalled();
+    expect(createMock).not.toHaveBeenCalled();
+    expect(miganSession.release).not.toHaveBeenCalled();
+  });
+
   it("reports a timeout error code when InferenceSession.create hangs past sessionCreateTimeoutMs", async () => {
     await loadWorker({ webgpuAvailable: true });
 

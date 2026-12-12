@@ -1,7 +1,7 @@
 import * as ort from "onnxruntime-web";
 import type { InferenceErrorCode, InferenceOperation } from "../types/inference";
 import { applySharpenAndGrainChunked } from "../utils/compositing";
-import { HealCancelledError, poissonHealRoi, type HealBlendMode } from "../utils/healing";
+import { HealCancelledError, poissonHealRoiChunked, type HealBlendMode } from "../utils/healing";
 import {
   hasTransparency,
   resizeAlphaFloat32ToUint8,
@@ -1259,7 +1259,7 @@ async function handleHeal(msg: HealRequest) {
   throwIfCancelled(requestId);
 
   try {
-    const outRgba = poissonHealRoi({
+    const outRgba = await poissonHealRoiChunked({
       targetRgba: new Uint8ClampedArray(targetRgba),
       sourceRgba: new Uint8ClampedArray(sourceRgba),
       maskAlpha: new Uint8Array(maskAlpha),

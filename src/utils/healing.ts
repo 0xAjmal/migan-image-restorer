@@ -7,6 +7,27 @@ const DEFAULT_MAX_ITERATIONS = 320;
 const DEFAULT_OMEGA = 1.78;
 const CONVERGENCE_EPSILON = 0.05;
 const PROGRESS_STEP_ITERS = 24;
+const CHUNK_TIME_BUDGET_MS = 16;
+
+// Precomputed reciprocals for neighbor degrees 0..4 (d === 0 is skipped).
+const INV_DEG = new Float64Array([0, 1, 0.5, 1 / 3, 0.25]);
+const MASK_LEFT = 1;
+const MASK_RIGHT = 2;
+const MASK_UP = 4;
+const MASK_DOWN = 8;
+const MASK_ALL = MASK_LEFT | MASK_RIGHT | MASK_UP | MASK_DOWN;
+
+function nowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => {
+    setTimeout(resolve, 0);
+  });
+}
 
 export interface PoissonHealInput {
   targetRgba: Uint8ClampedArray;
@@ -119,6 +140,464 @@ function clampByte(v: number): number {
   return Math.round(v);
 }
 
+interface InteriorPixels {
+  inside: Uint8Array;
+  interiorIndices: Int32Array;
+  interiorCount: number;
+}
+
+function collectInteriorPixels(
+  targetRgba: Uint8ClampedArray,
+  sourceRgba: Uint8ClampedArray,
+  maskAlpha: Uint8Array,
+  pixels: number
+): InteriorPixels | null {
+  // Build interior membership mask: 1 = solve pixel, 0 = Dirichlet boundary / transparent
+  const inside = new Uint8Array(pixels);
+  let interiorCount = 0;
+  for (let i = 0; i < pixels; i++) {
+    const off = i * 4;
+    if (maskAlpha[i] > 0 && targetRgba[off + 3] > 0 && sourceRgba[off + 3] > 0) {
+      inside[i] = 1;
+      interiorCount++;
+    }
+  }
+
+  if (interiorCount === 0) {
+    return null;
+  }
+
+  // Compact list of interior pixel indices for fast SOR sweeps
+  const interiorIndices = new Int32Array(interiorCount);
+  let ptr = 0;
+  for (let i = 0; i < pixels; i++) {
+    if (inside[i] === 1) {
+      interiorIndices[ptr++] = i;
+    }
+  }
+
+  return { inside, interiorIndices, interiorCount };
+}
+
+interface LuminanceSolveState {
+  solY: Float32Array;
+  rhsY: Float32Array;
+  deg: Uint8Array;
+  neighborMask: Uint8Array;
+}
+
+function prepareLuminanceSolve(
+  targetRgba: Uint8ClampedArray,
+  sourceRgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  pixels: number,
+  inside: Uint8Array,
+  interiorIndices: Int32Array,
+  interiorCount: number
+): LuminanceSolveState {
+  // Solve Poisson on luminance channel Y (BT.601), preserving target Cb/Cr chrominance
+  const tgtY = new Float32Array(pixels);
+  const srcY = new Float32Array(pixels);
+  for (let i = 0; i < pixels; i++) {
+    const off = i * 4;
+    tgtY[i] = 0.299 * targetRgba[off] + 0.587 * targetRgba[off + 1] + 0.114 * targetRgba[off + 2];
+    srcY[i] = 0.299 * sourceRgba[off] + 0.587 * sourceRgba[off + 1] + 0.114 * sourceRgba[off + 2];
+  }
+
+  const solY = new Float32Array(tgtY);
+  const rhsY = new Float32Array(interiorCount);
+  const deg = new Uint8Array(interiorCount);
+  const neighborMask = new Uint8Array(interiorCount);
+
+  for (let k = 0; k < interiorCount; k++) {
+    const idx = interiorIndices[k];
+    const x = idx % w;
+    const y = (idx - x) / w;
+    const gP = srcY[idx];
+    let d = 0;
+    let b = 0;
+    let mask = 0;
+
+    if (x > 0) {
+      const n = idx - 1;
+      if (targetRgba[n * 4 + 3] > 0) {
+        d++;
+        if (sourceRgba[n * 4 + 3] > 0) b += gP - srcY[n];
+        if (inside[n] === 0) b += tgtY[n];
+        else mask |= MASK_LEFT;
+      }
+    }
+    if (x < w - 1) {
+      const n = idx + 1;
+      if (targetRgba[n * 4 + 3] > 0) {
+        d++;
+        if (sourceRgba[n * 4 + 3] > 0) b += gP - srcY[n];
+        if (inside[n] === 0) b += tgtY[n];
+        else mask |= MASK_RIGHT;
+      }
+    }
+    if (y > 0) {
+      const n = idx - w;
+      if (targetRgba[n * 4 + 3] > 0) {
+        d++;
+        if (sourceRgba[n * 4 + 3] > 0) b += gP - srcY[n];
+        if (inside[n] === 0) b += tgtY[n];
+        else mask |= MASK_UP;
+      }
+    }
+    if (y < h - 1) {
+      const n = idx + w;
+      if (targetRgba[n * 4 + 3] > 0) {
+        d++;
+        if (sourceRgba[n * 4 + 3] > 0) b += gP - srcY[n];
+        if (inside[n] === 0) b += tgtY[n];
+        else mask |= MASK_DOWN;
+      }
+    }
+
+    deg[k] = d;
+    rhsY[k] = b;
+    neighborMask[k] = mask;
+  }
+
+  return { solY, rhsY, deg, neighborMask };
+}
+
+function sweepLuminanceSor(
+  solY: Float32Array,
+  rhsY: Float32Array,
+  deg: Uint8Array,
+  neighborMask: Uint8Array,
+  interiorIndices: Int32Array,
+  interiorCount: number,
+  w: number,
+  omega: number
+): number {
+  let maxDelta = 0;
+  for (let k = 0; k < interiorCount; k++) {
+    const mask = neighborMask[k];
+    const idx = interiorIndices[k];
+
+    if (mask === MASK_ALL) {
+      const sum = rhsY[k] + solY[idx - 1] + solY[idx + 1] + solY[idx - w] + solY[idx + w];
+      const prev = solY[idx];
+      const next = prev + omega * (sum * 0.25 - prev);
+      const delta = Math.abs(next - prev);
+      if (delta > maxDelta) maxDelta = delta;
+      solY[idx] = next;
+    } else {
+      const d = deg[k];
+      if (d === 0) continue;
+      let sum = rhsY[k];
+      if (mask & MASK_LEFT) sum += solY[idx - 1];
+      if (mask & MASK_RIGHT) sum += solY[idx + 1];
+      if (mask & MASK_UP) sum += solY[idx - w];
+      if (mask & MASK_DOWN) sum += solY[idx + w];
+
+      const prev = solY[idx];
+      const next = prev + omega * (sum * INV_DEG[d] - prev);
+      const delta = Math.abs(next - prev);
+      if (delta > maxDelta) maxDelta = delta;
+      solY[idx] = next;
+    }
+  }
+  return maxDelta;
+}
+
+function compositeLuminanceResult(
+  out: Uint8ClampedArray<ArrayBuffer>,
+  targetRgba: Uint8ClampedArray,
+  maskAlpha: Uint8Array,
+  solY: Float32Array,
+  interiorIndices: Int32Array,
+  interiorCount: number
+): void {
+  for (let k = 0; k < interiorCount; k++) {
+    const idx = interiorIndices[k];
+    const off = idx * 4;
+    const weight = maskAlpha[idx] / 255;
+    const rT = targetRgba[off];
+    const gT = targetRgba[off + 1];
+    const bT = targetRgba[off + 2];
+
+    // Preserve target Cb/Cr and replace Y with solved luminance
+    const cb = -0.168736 * rT - 0.331264 * gT + 0.5 * bT;
+    const cr = 0.5 * rT - 0.418688 * gT - 0.081312 * bT;
+    const ySolved = Math.max(0, Math.min(255, solY[idx]));
+
+    const rH = Math.max(0, Math.min(255, ySolved + 1.402 * cr));
+    const gH = Math.max(0, Math.min(255, ySolved - 0.344136 * cb - 0.714136 * cr));
+    const bH = Math.max(0, Math.min(255, ySolved + 1.772 * cb));
+
+    out[off] = clampByte(rT * (1 - weight) + rH * weight);
+    out[off + 1] = clampByte(gT * (1 - weight) + gH * weight);
+    out[off + 2] = clampByte(bT * (1 - weight) + bH * weight);
+    out[off + 3] = targetRgba[off + 3];
+  }
+}
+
+interface NormalSolveState {
+  solR: Float32Array;
+  solG: Float32Array;
+  solB: Float32Array;
+  rhsR: Float32Array;
+  rhsG: Float32Array;
+  rhsB: Float32Array;
+  deg: Uint8Array;
+  neighborMask: Uint8Array;
+}
+
+function prepareNormalSolve(
+  targetRgba: Uint8ClampedArray,
+  sourceRgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  pixels: number,
+  inside: Uint8Array,
+  interiorIndices: Int32Array,
+  interiorCount: number
+): NormalSolveState {
+  // Normal mode: solve RGB channels in gradient domain
+  const solR = new Float32Array(pixels);
+  const solG = new Float32Array(pixels);
+  const solB = new Float32Array(pixels);
+  for (let i = 0; i < pixels; i++) {
+    const off = i * 4;
+    solR[i] = targetRgba[off];
+    solG[i] = targetRgba[off + 1];
+    solB[i] = targetRgba[off + 2];
+  }
+
+  const rhsR = new Float32Array(interiorCount);
+  const rhsG = new Float32Array(interiorCount);
+  const rhsB = new Float32Array(interiorCount);
+  const deg = new Uint8Array(interiorCount);
+  const neighborMask = new Uint8Array(interiorCount);
+
+  for (let k = 0; k < interiorCount; k++) {
+    const idx = interiorIndices[k];
+    const x = idx % w;
+    const y = (idx - x) / w;
+    const pOff = idx * 4;
+    const gR = sourceRgba[pOff];
+    const gG = sourceRgba[pOff + 1];
+    const gB = sourceRgba[pOff + 2];
+
+    let d = 0;
+    let bR = 0;
+    let bG = 0;
+    let bB = 0;
+    let mask = 0;
+
+    if (x > 0) {
+      const n = idx - 1;
+      const nOff = n * 4;
+      if (targetRgba[nOff + 3] > 0) {
+        d++;
+        if (sourceRgba[nOff + 3] > 0) {
+          bR += gR - sourceRgba[nOff];
+          bG += gG - sourceRgba[nOff + 1];
+          bB += gB - sourceRgba[nOff + 2];
+        }
+        if (inside[n] === 0) {
+          bR += targetRgba[nOff];
+          bG += targetRgba[nOff + 1];
+          bB += targetRgba[nOff + 2];
+        } else {
+          mask |= MASK_LEFT;
+        }
+      }
+    }
+    if (x < w - 1) {
+      const n = idx + 1;
+      const nOff = n * 4;
+      if (targetRgba[nOff + 3] > 0) {
+        d++;
+        if (sourceRgba[nOff + 3] > 0) {
+          bR += gR - sourceRgba[nOff];
+          bG += gG - sourceRgba[nOff + 1];
+          bB += gB - sourceRgba[nOff + 2];
+        }
+        if (inside[n] === 0) {
+          bR += targetRgba[nOff];
+          bG += targetRgba[nOff + 1];
+          bB += targetRgba[nOff + 2];
+        } else {
+          mask |= MASK_RIGHT;
+        }
+      }
+    }
+    if (y > 0) {
+      const n = idx - w;
+      const nOff = n * 4;
+      if (targetRgba[nOff + 3] > 0) {
+        d++;
+        if (sourceRgba[nOff + 3] > 0) {
+          bR += gR - sourceRgba[nOff];
+          bG += gG - sourceRgba[nOff + 1];
+          bB += gB - sourceRgba[nOff + 2];
+        }
+        if (inside[n] === 0) {
+          bR += targetRgba[nOff];
+          bG += targetRgba[nOff + 1];
+          bB += targetRgba[nOff + 2];
+        } else {
+          mask |= MASK_UP;
+        }
+      }
+    }
+    if (y < h - 1) {
+      const n = idx + w;
+      const nOff = n * 4;
+      if (targetRgba[nOff + 3] > 0) {
+        d++;
+        if (sourceRgba[nOff + 3] > 0) {
+          bR += gR - sourceRgba[nOff];
+          bG += gG - sourceRgba[nOff + 1];
+          bB += gB - sourceRgba[nOff + 2];
+        }
+        if (inside[n] === 0) {
+          bR += targetRgba[nOff];
+          bG += targetRgba[nOff + 1];
+          bB += targetRgba[nOff + 2];
+        } else {
+          mask |= MASK_DOWN;
+        }
+      }
+    }
+
+    deg[k] = d;
+    rhsR[k] = bR;
+    rhsG[k] = bG;
+    rhsB[k] = bB;
+    neighborMask[k] = mask;
+  }
+
+  return { solR, solG, solB, rhsR, rhsG, rhsB, deg, neighborMask };
+}
+
+function sweepNormalSor(
+  solR: Float32Array,
+  solG: Float32Array,
+  solB: Float32Array,
+  rhsR: Float32Array,
+  rhsG: Float32Array,
+  rhsB: Float32Array,
+  deg: Uint8Array,
+  neighborMask: Uint8Array,
+  interiorIndices: Int32Array,
+  interiorCount: number,
+  w: number,
+  omega: number
+): number {
+  let maxDelta = 0;
+  for (let k = 0; k < interiorCount; k++) {
+    const mask = neighborMask[k];
+    const idx = interiorIndices[k];
+
+    if (mask === MASK_ALL) {
+      const sumR = rhsR[k] + solR[idx - 1] + solR[idx + 1] + solR[idx - w] + solR[idx + w];
+      const sumG = rhsG[k] + solG[idx - 1] + solG[idx + 1] + solG[idx - w] + solG[idx + w];
+      const sumB = rhsB[k] + solB[idx - 1] + solB[idx + 1] + solB[idx - w] + solB[idx + w];
+
+      const prevR = solR[idx];
+      const prevG = solG[idx];
+      const prevB = solB[idx];
+
+      const nextR = prevR + omega * (sumR * 0.25 - prevR);
+      const nextG = prevG + omega * (sumG * 0.25 - prevG);
+      const nextB = prevB + omega * (sumB * 0.25 - prevB);
+
+      const dR = Math.abs(nextR - prevR);
+      const dG = Math.abs(nextG - prevG);
+      const dB = Math.abs(nextB - prevB);
+      if (dR > maxDelta) maxDelta = dR;
+      if (dG > maxDelta) maxDelta = dG;
+      if (dB > maxDelta) maxDelta = dB;
+
+      solR[idx] = nextR;
+      solG[idx] = nextG;
+      solB[idx] = nextB;
+    } else {
+      const d = deg[k];
+      if (d === 0) continue;
+      let sumR = rhsR[k];
+      let sumG = rhsG[k];
+      let sumB = rhsB[k];
+
+      if (mask & MASK_LEFT) {
+        sumR += solR[idx - 1];
+        sumG += solG[idx - 1];
+        sumB += solB[idx - 1];
+      }
+      if (mask & MASK_RIGHT) {
+        sumR += solR[idx + 1];
+        sumG += solG[idx + 1];
+        sumB += solB[idx + 1];
+      }
+      if (mask & MASK_UP) {
+        sumR += solR[idx - w];
+        sumG += solG[idx - w];
+        sumB += solB[idx - w];
+      }
+      if (mask & MASK_DOWN) {
+        sumR += solR[idx + w];
+        sumG += solG[idx + w];
+        sumB += solB[idx + w];
+      }
+
+      const invD = INV_DEG[d];
+      const prevR = solR[idx];
+      const prevG = solG[idx];
+      const prevB = solB[idx];
+
+      const nextR = prevR + omega * (sumR * invD - prevR);
+      const nextG = prevG + omega * (sumG * invD - prevG);
+      const nextB = prevB + omega * (sumB * invD - prevB);
+
+      const dR = Math.abs(nextR - prevR);
+      const dG = Math.abs(nextG - prevG);
+      const dB = Math.abs(nextB - prevB);
+      if (dR > maxDelta) maxDelta = dR;
+      if (dG > maxDelta) maxDelta = dG;
+      if (dB > maxDelta) maxDelta = dB;
+
+      solR[idx] = nextR;
+      solG[idx] = nextG;
+      solB[idx] = nextB;
+    }
+  }
+  return maxDelta;
+}
+
+function compositeNormalResult(
+  out: Uint8ClampedArray<ArrayBuffer>,
+  targetRgba: Uint8ClampedArray,
+  maskAlpha: Uint8Array,
+  solR: Float32Array,
+  solG: Float32Array,
+  solB: Float32Array,
+  interiorIndices: Int32Array,
+  interiorCount: number
+): void {
+  for (let k = 0; k < interiorCount; k++) {
+    const idx = interiorIndices[k];
+    const off = idx * 4;
+    const weight = maskAlpha[idx] / 255;
+    const invWeight = 1 - weight;
+
+    const rH = Math.max(0, Math.min(255, solR[idx]));
+    const gH = Math.max(0, Math.min(255, solG[idx]));
+    const bH = Math.max(0, Math.min(255, solB[idx]));
+
+    out[off] = clampByte(targetRgba[off] * invWeight + rH * weight);
+    out[off + 1] = clampByte(targetRgba[off + 1] * invWeight + gH * weight);
+    out[off + 2] = clampByte(targetRgba[off + 2] * invWeight + bH * weight);
+    out[off + 3] = targetRgba[off + 3];
+  }
+}
+
 /**
  * Deterministic gradient-domain Poisson seamless healing solver over an ROI.
  * Solves discrete Poisson equation with Gauss-Seidel SOR on the interior pixels where
@@ -144,91 +623,26 @@ export function poissonHealRoi(input: PoissonHealInput): Uint8ClampedArray<Array
     return out;
   }
 
-  // Build interior membership mask: 1 = solve pixel, 0 = Dirichlet boundary / transparent
-  const inside = new Uint8Array(pixels);
-  let interiorCount = 0;
-  for (let i = 0; i < pixels; i++) {
-    const off = i * 4;
-    if (maskAlpha[i] > 0 && targetRgba[off + 3] > 0 && sourceRgba[off + 3] > 0) {
-      inside[i] = 1;
-      interiorCount++;
-    }
-  }
-
-  if (interiorCount === 0) {
+  const interior = collectInteriorPixels(targetRgba, sourceRgba, maskAlpha, pixels);
+  if (!interior) {
     return out;
   }
 
-  // Compact list of interior pixel indices for fast SOR sweeps
-  const interiorIndices = new Int32Array(interiorCount);
-  let ptr = 0;
-  for (let i = 0; i < pixels; i++) {
-    if (inside[i] === 1) {
-      interiorIndices[ptr++] = i;
-    }
-  }
-
+  const { inside, interiorIndices, interiorCount } = interior;
   const iters = Math.max(1, Math.floor(maxIterations));
   const omega = DEFAULT_OMEGA;
 
   if (blendMode === "luminance") {
-    // Solve Poisson on luminance channel Y (BT.601), preserving target Cb/Cr chrominance
-    const tgtY = new Float32Array(pixels);
-    const srcY = new Float32Array(pixels);
-    for (let i = 0; i < pixels; i++) {
-      const off = i * 4;
-      tgtY[i] = 0.299 * targetRgba[off] + 0.587 * targetRgba[off + 1] + 0.114 * targetRgba[off + 2];
-      srcY[i] = 0.299 * sourceRgba[off] + 0.587 * sourceRgba[off + 1] + 0.114 * sourceRgba[off + 2];
-    }
-
-    const solY = new Float32Array(tgtY);
-    const rhsY = new Float32Array(interiorCount);
-    const deg = new Uint8Array(interiorCount);
-
-    for (let k = 0; k < interiorCount; k++) {
-      const idx = interiorIndices[k];
-      const x = idx % w;
-      const y = (idx - x) / w;
-      const gP = srcY[idx];
-      let d = 0;
-      let b = 0;
-
-      if (x > 0) {
-        const n = idx - 1;
-        if (targetRgba[n * 4 + 3] > 0) {
-          d++;
-          if (sourceRgba[n * 4 + 3] > 0) b += gP - srcY[n];
-          if (inside[n] === 0) b += tgtY[n];
-        }
-      }
-      if (x < w - 1) {
-        const n = idx + 1;
-        if (targetRgba[n * 4 + 3] > 0) {
-          d++;
-          if (sourceRgba[n * 4 + 3] > 0) b += gP - srcY[n];
-          if (inside[n] === 0) b += tgtY[n];
-        }
-      }
-      if (y > 0) {
-        const n = idx - w;
-        if (targetRgba[n * 4 + 3] > 0) {
-          d++;
-          if (sourceRgba[n * 4 + 3] > 0) b += gP - srcY[n];
-          if (inside[n] === 0) b += tgtY[n];
-        }
-      }
-      if (y < h - 1) {
-        const n = idx + w;
-        if (targetRgba[n * 4 + 3] > 0) {
-          d++;
-          if (sourceRgba[n * 4 + 3] > 0) b += gP - srcY[n];
-          if (inside[n] === 0) b += tgtY[n];
-        }
-      }
-
-      deg[k] = d;
-      rhsY[k] = b;
-    }
+    const { solY, rhsY, deg, neighborMask } = prepareLuminanceSolve(
+      targetRgba,
+      sourceRgba,
+      w,
+      h,
+      pixels,
+      inside,
+      interiorIndices,
+      interiorCount
+    );
 
     for (let iter = 0; iter < iters; iter++) {
       if (iter % PROGRESS_STEP_ITERS === 0) {
@@ -236,26 +650,16 @@ export function poissonHealRoi(input: PoissonHealInput): Uint8ClampedArray<Array
         if (iter > 0) onProgress?.(iter, iters);
       }
 
-      let maxDelta = 0;
-      for (let k = 0; k < interiorCount; k++) {
-        const d = deg[k];
-        if (d === 0) continue;
-        const idx = interiorIndices[k];
-        const x = idx % w;
-        const y = (idx - x) / w;
-        let sum = rhsY[k];
-
-        if (x > 0 && inside[idx - 1] === 1) sum += solY[idx - 1];
-        if (x < w - 1 && inside[idx + 1] === 1) sum += solY[idx + 1];
-        if (y > 0 && inside[idx - w] === 1) sum += solY[idx - w];
-        if (y < h - 1 && inside[idx + w] === 1) sum += solY[idx + w];
-
-        const prev = solY[idx];
-        const next = prev + omega * (sum / d - prev);
-        const delta = Math.abs(next - prev);
-        if (delta > maxDelta) maxDelta = delta;
-        solY[idx] = next;
-      }
+      const maxDelta = sweepLuminanceSor(
+        solY,
+        rhsY,
+        deg,
+        neighborMask,
+        interiorIndices,
+        interiorCount,
+        w,
+        omega
+      );
 
       if (maxDelta < CONVERGENCE_EPSILON) break;
     }
@@ -263,136 +667,20 @@ export function poissonHealRoi(input: PoissonHealInput): Uint8ClampedArray<Array
     if (shouldCancel?.()) throw new HealCancelledError();
     onProgress?.(iters, iters);
 
-    for (let k = 0; k < interiorCount; k++) {
-      const idx = interiorIndices[k];
-      const off = idx * 4;
-      const weight = maskAlpha[idx] / 255;
-      const rT = targetRgba[off];
-      const gT = targetRgba[off + 1];
-      const bT = targetRgba[off + 2];
-
-      // Preserve target Cb/Cr and replace Y with solved luminance
-      const cb = -0.168736 * rT - 0.331264 * gT + 0.5 * bT;
-      const cr = 0.5 * rT - 0.418688 * gT - 0.081312 * bT;
-      const ySolved = Math.max(0, Math.min(255, solY[idx]));
-
-      const rH = Math.max(0, Math.min(255, ySolved + 1.402 * cr));
-      const gH = Math.max(0, Math.min(255, ySolved - 0.344136 * cb - 0.714136 * cr));
-      const bH = Math.max(0, Math.min(255, ySolved + 1.772 * cb));
-
-      out[off] = clampByte(rT * (1 - weight) + rH * weight);
-      out[off + 1] = clampByte(gT * (1 - weight) + gH * weight);
-      out[off + 2] = clampByte(bT * (1 - weight) + bH * weight);
-      out[off + 3] = targetRgba[off + 3];
-    }
-
+    compositeLuminanceResult(out, targetRgba, maskAlpha, solY, interiorIndices, interiorCount);
     return out;
   }
 
-  // Normal mode: solve RGB channels in gradient domain
-  const solR = new Float32Array(pixels);
-  const solG = new Float32Array(pixels);
-  const solB = new Float32Array(pixels);
-  for (let i = 0; i < pixels; i++) {
-    const off = i * 4;
-    solR[i] = targetRgba[off];
-    solG[i] = targetRgba[off + 1];
-    solB[i] = targetRgba[off + 2];
-  }
-
-  const rhsR = new Float32Array(interiorCount);
-  const rhsG = new Float32Array(interiorCount);
-  const rhsB = new Float32Array(interiorCount);
-  const deg = new Uint8Array(interiorCount);
-
-  for (let k = 0; k < interiorCount; k++) {
-    const idx = interiorIndices[k];
-    const x = idx % w;
-    const y = (idx - x) / w;
-    const pOff = idx * 4;
-    const gR = sourceRgba[pOff];
-    const gG = sourceRgba[pOff + 1];
-    const gB = sourceRgba[pOff + 2];
-
-    let d = 0;
-    let bR = 0;
-    let bG = 0;
-    let bB = 0;
-
-    if (x > 0) {
-      const n = idx - 1;
-      const nOff = n * 4;
-      if (targetRgba[nOff + 3] > 0) {
-        d++;
-        if (sourceRgba[nOff + 3] > 0) {
-          bR += gR - sourceRgba[nOff];
-          bG += gG - sourceRgba[nOff + 1];
-          bB += gB - sourceRgba[nOff + 2];
-        }
-        if (inside[n] === 0) {
-          bR += targetRgba[nOff];
-          bG += targetRgba[nOff + 1];
-          bB += targetRgba[nOff + 2];
-        }
-      }
-    }
-    if (x < w - 1) {
-      const n = idx + 1;
-      const nOff = n * 4;
-      if (targetRgba[nOff + 3] > 0) {
-        d++;
-        if (sourceRgba[nOff + 3] > 0) {
-          bR += gR - sourceRgba[nOff];
-          bG += gG - sourceRgba[nOff + 1];
-          bB += gB - sourceRgba[nOff + 2];
-        }
-        if (inside[n] === 0) {
-          bR += targetRgba[nOff];
-          bG += targetRgba[nOff + 1];
-          bB += targetRgba[nOff + 2];
-        }
-      }
-    }
-    if (y > 0) {
-      const n = idx - w;
-      const nOff = n * 4;
-      if (targetRgba[nOff + 3] > 0) {
-        d++;
-        if (sourceRgba[nOff + 3] > 0) {
-          bR += gR - sourceRgba[nOff];
-          bG += gG - sourceRgba[nOff + 1];
-          bB += gB - sourceRgba[nOff + 2];
-        }
-        if (inside[n] === 0) {
-          bR += targetRgba[nOff];
-          bG += targetRgba[nOff + 1];
-          bB += targetRgba[nOff + 2];
-        }
-      }
-    }
-    if (y < h - 1) {
-      const n = idx + w;
-      const nOff = n * 4;
-      if (targetRgba[nOff + 3] > 0) {
-        d++;
-        if (sourceRgba[nOff + 3] > 0) {
-          bR += gR - sourceRgba[nOff];
-          bG += gG - sourceRgba[nOff + 1];
-          bB += gB - sourceRgba[nOff + 2];
-        }
-        if (inside[n] === 0) {
-          bR += targetRgba[nOff];
-          bG += targetRgba[nOff + 1];
-          bB += targetRgba[nOff + 2];
-        }
-      }
-    }
-
-    deg[k] = d;
-    rhsR[k] = bR;
-    rhsG[k] = bG;
-    rhsB[k] = bB;
-  }
+  const { solR, solG, solB, rhsR, rhsG, rhsB, deg, neighborMask } = prepareNormalSolve(
+    targetRgba,
+    sourceRgba,
+    w,
+    h,
+    pixels,
+    inside,
+    interiorIndices,
+    interiorCount
+  );
 
   for (let iter = 0; iter < iters; iter++) {
     if (iter % PROGRESS_STEP_ITERS === 0) {
@@ -400,58 +688,20 @@ export function poissonHealRoi(input: PoissonHealInput): Uint8ClampedArray<Array
       if (iter > 0) onProgress?.(iter, iters);
     }
 
-    let maxDelta = 0;
-    for (let k = 0; k < interiorCount; k++) {
-      const d = deg[k];
-      if (d === 0) continue;
-      const idx = interiorIndices[k];
-      const x = idx % w;
-      const y = (idx - x) / w;
-      let sumR = rhsR[k];
-      let sumG = rhsG[k];
-      let sumB = rhsB[k];
-
-      if (x > 0 && inside[idx - 1] === 1) {
-        sumR += solR[idx - 1];
-        sumG += solG[idx - 1];
-        sumB += solB[idx - 1];
-      }
-      if (x < w - 1 && inside[idx + 1] === 1) {
-        sumR += solR[idx + 1];
-        sumG += solG[idx + 1];
-        sumB += solB[idx + 1];
-      }
-      if (y > 0 && inside[idx - w] === 1) {
-        sumR += solR[idx - w];
-        sumG += solG[idx - w];
-        sumB += solB[idx - w];
-      }
-      if (y < h - 1 && inside[idx + w] === 1) {
-        sumR += solR[idx + w];
-        sumG += solG[idx + w];
-        sumB += solB[idx + w];
-      }
-
-      const invD = 1 / d;
-      const prevR = solR[idx];
-      const prevG = solG[idx];
-      const prevB = solB[idx];
-
-      const nextR = prevR + omega * (sumR * invD - prevR);
-      const nextG = prevG + omega * (sumG * invD - prevG);
-      const nextB = prevB + omega * (sumB * invD - prevB);
-
-      const dR = Math.abs(nextR - prevR);
-      const dG = Math.abs(nextG - prevG);
-      const dB = Math.abs(nextB - prevB);
-      if (dR > maxDelta) maxDelta = dR;
-      if (dG > maxDelta) maxDelta = dG;
-      if (dB > maxDelta) maxDelta = dB;
-
-      solR[idx] = nextR;
-      solG[idx] = nextG;
-      solB[idx] = nextB;
-    }
+    const maxDelta = sweepNormalSor(
+      solR,
+      solG,
+      solB,
+      rhsR,
+      rhsG,
+      rhsB,
+      deg,
+      neighborMask,
+      interiorIndices,
+      interiorCount,
+      w,
+      omega
+    );
 
     if (maxDelta < CONVERGENCE_EPSILON) break;
   }
@@ -459,21 +709,142 @@ export function poissonHealRoi(input: PoissonHealInput): Uint8ClampedArray<Array
   if (shouldCancel?.()) throw new HealCancelledError();
   onProgress?.(iters, iters);
 
-  for (let k = 0; k < interiorCount; k++) {
-    const idx = interiorIndices[k];
-    const off = idx * 4;
-    const weight = maskAlpha[idx] / 255;
-    const invWeight = 1 - weight;
+  compositeNormalResult(out, targetRgba, maskAlpha, solR, solG, solB, interiorIndices, interiorCount);
+  return out;
+}
 
-    const rH = Math.max(0, Math.min(255, solR[idx]));
-    const gH = Math.max(0, Math.min(255, solG[idx]));
-    const bH = Math.max(0, Math.min(255, solB[idx]));
+/**
+ * Async chunked version of `poissonHealRoi` that yields to the macrotask queue between
+ * SOR sweep chunks so worker event loops can process cooperative cancel messages mid-solve.
+ * Produces bit-for-bit identical RGBA output to `poissonHealRoi`.
+ */
+export async function poissonHealRoiChunked(
+  input: PoissonHealInput
+): Promise<Uint8ClampedArray<ArrayBuffer>> {
+  const {
+    targetRgba,
+    sourceRgba,
+    maskAlpha,
+    width: w,
+    height: h,
+    blendMode,
+    maxIterations = DEFAULT_MAX_ITERATIONS,
+    shouldCancel,
+    onProgress
+  } = input;
 
-    out[off] = clampByte(targetRgba[off] * invWeight + rH * weight);
-    out[off + 1] = clampByte(targetRgba[off + 1] * invWeight + gH * weight);
-    out[off + 2] = clampByte(targetRgba[off + 2] * invWeight + bH * weight);
-    out[off + 3] = targetRgba[off + 3];
+  if (shouldCancel?.()) throw new HealCancelledError();
+
+  const pixels = w * h;
+  const out = new Uint8ClampedArray(targetRgba);
+  if (pixels <= 0 || w <= 0 || h <= 0) {
+    return out;
   }
 
+  const interior = collectInteriorPixels(targetRgba, sourceRgba, maskAlpha, pixels);
+  if (!interior) {
+    return out;
+  }
+
+  const { inside, interiorIndices, interiorCount } = interior;
+  const iters = Math.max(1, Math.floor(maxIterations));
+  const omega = DEFAULT_OMEGA;
+
+  if (blendMode === "luminance") {
+    const { solY, rhsY, deg, neighborMask } = prepareLuminanceSolve(
+      targetRgba,
+      sourceRgba,
+      w,
+      h,
+      pixels,
+      inside,
+      interiorIndices,
+      interiorCount
+    );
+
+    let lastYieldAt = nowMs();
+    for (let iter = 0; iter < iters; iter++) {
+      const isProgressStep = iter % PROGRESS_STEP_ITERS === 0;
+      if (iter > 0 && (isProgressStep || nowMs() - lastYieldAt >= CHUNK_TIME_BUDGET_MS)) {
+        await yieldToEventLoop();
+        lastYieldAt = nowMs();
+        if (shouldCancel?.()) throw new HealCancelledError();
+        if (isProgressStep) {
+          onProgress?.(iter, iters);
+          if (shouldCancel?.()) throw new HealCancelledError();
+        }
+      } else if (isProgressStep) {
+        if (shouldCancel?.()) throw new HealCancelledError();
+      }
+
+      const maxDelta = sweepLuminanceSor(
+        solY,
+        rhsY,
+        deg,
+        neighborMask,
+        interiorIndices,
+        interiorCount,
+        w,
+        omega
+      );
+
+      if (maxDelta < CONVERGENCE_EPSILON) break;
+    }
+
+    if (shouldCancel?.()) throw new HealCancelledError();
+    onProgress?.(iters, iters);
+
+    compositeLuminanceResult(out, targetRgba, maskAlpha, solY, interiorIndices, interiorCount);
+    return out;
+  }
+
+  const { solR, solG, solB, rhsR, rhsG, rhsB, deg, neighborMask } = prepareNormalSolve(
+    targetRgba,
+    sourceRgba,
+    w,
+    h,
+    pixels,
+    inside,
+    interiorIndices,
+    interiorCount
+  );
+
+  let lastYieldAt = nowMs();
+  for (let iter = 0; iter < iters; iter++) {
+    const isProgressStep = iter % PROGRESS_STEP_ITERS === 0;
+    if (iter > 0 && (isProgressStep || nowMs() - lastYieldAt >= CHUNK_TIME_BUDGET_MS)) {
+      await yieldToEventLoop();
+      lastYieldAt = nowMs();
+      if (shouldCancel?.()) throw new HealCancelledError();
+      if (isProgressStep) {
+        onProgress?.(iter, iters);
+        if (shouldCancel?.()) throw new HealCancelledError();
+      }
+    } else if (isProgressStep) {
+      if (shouldCancel?.()) throw new HealCancelledError();
+    }
+
+    const maxDelta = sweepNormalSor(
+      solR,
+      solG,
+      solB,
+      rhsR,
+      rhsG,
+      rhsB,
+      deg,
+      neighborMask,
+      interiorIndices,
+      interiorCount,
+      w,
+      omega
+    );
+
+    if (maxDelta < CONVERGENCE_EPSILON) break;
+  }
+
+  if (shouldCancel?.()) throw new HealCancelledError();
+  onProgress?.(iters, iters);
+
+  compositeNormalResult(out, targetRgba, maskAlpha, solR, solG, solB, interiorIndices, interiorCount);
   return out;
 }
