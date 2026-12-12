@@ -403,10 +403,6 @@ export function saveUserBatchPresets(
   }
 }
 
-export function getAllBatchPresets(storage: Storage | null = getDefaultStorage()): BatchPreset[] {
-  return [...BUILTIN_BATCH_PRESETS, ...loadUserBatchPresets(storage)];
-}
-
 export function upsertUserBatchPreset(
   name: string,
   recipe: BatchRecipe,
