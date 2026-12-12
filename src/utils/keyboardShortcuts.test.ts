@@ -310,6 +310,66 @@ describe("resolveUndoRedoAction", () => {
     ).toBe("none");
   });
 
+  it("routes Ctrl+Z and Ctrl+Y directly to document edits in Restore for clone and heal tools even when mask steps exist", () => {
+    for (const tool of ["clone", "heal"] as const) {
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 2, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-edit");
+
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, commandIdx: 0, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
+      ).toBe("redo-edit");
+
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, altKey: true, commandIdx: 2, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-edit");
+
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, altKey: true, commandIdx: 0, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
+      ).toBe("redo-edit");
+    }
+  });
+
+  it("returns none instead of falling back to mask history for clone and heal when edit history is exhausted", () => {
+    for (const tool of ["clone", "heal"] as const) {
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 2, commandCount: 2, docStateIdx: 0, docStateCount: 1 }))
+      ).toBe("none");
+
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, commandIdx: 0, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("none");
+    }
+  });
+
+  it("ignores clone and heal undo/redo in Restore when busy or when export/result overlays are open", () => {
+    for (const tool of ["clone", "heal"] as const) {
+      const activeRetouch = { workspace: "restore" as const, tool, commandIdx: 1, commandCount: 2, docStateIdx: 1, docStateCount: 2 };
+      expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeRetouch, busy: true }))).toBe("none");
+      expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeRetouch, busy: true }))).toBe("none");
+      expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeRetouch, showExport: true }))).toBe("none");
+      expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeRetouch, showExport: true }))).toBe("none");
+      expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeRetouch, showResult: true }))).toBe("none");
+      expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeRetouch, showResult: true }))).toBe("none");
+    }
+  });
+
+  it("keeps mask tools routed to mask history in Restore", () => {
+    for (const tool of ["object", "wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as const) {
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 1, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-mask");
+
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, commandIdx: 1, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
+      ).toBe("redo-mask");
+
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 0, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("none");
+    }
+  });
+
   it("routes undo and redo directly to document edits in Edit, Outpaint, Enhance, and Cutout", () => {
     for (const workspace of ["edit", "expand", "enhance", "cutout"] as const) {
       expect(
@@ -449,5 +509,18 @@ describe("formatEditHistoryTooltip", () => {
     expect(formatEditHistoryTooltip("undo", "   ")).toBe("Undo edit (Ctrl+Z)");
     expect(formatEditHistoryTooltip("undo", null, "restore")).toBe("Undo edit (Ctrl+Alt+Z)");
     expect(formatEditHistoryTooltip("redo", undefined, "restore")).toBe("Redo edit (Ctrl+Alt+Y)");
+  });
+
+  it("uses Ctrl+Z and Ctrl+Y in Restore when clone or heal is active and keeps Ctrl+Alt+Z/Y for mask tools", () => {
+    for (const tool of ["clone", "heal"] as const) {
+      expect(formatEditHistoryTooltip("undo", "Clone Stamp", "restore", tool)).toBe("Undo edit: Clone Stamp (Ctrl+Z)");
+      expect(formatEditHistoryTooltip("redo", "Healing Brush", "restore", tool)).toBe("Redo edit: Healing Brush (Ctrl+Y)");
+      expect(formatEditHistoryTooltip("undo", null, "restore", tool)).toBe("Undo edit (Ctrl+Z)");
+      expect(formatEditHistoryTooltip("redo", undefined, "restore", tool)).toBe("Redo edit (Ctrl+Y)");
+    }
+    for (const tool of ["object", "wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as const) {
+      expect(formatEditHistoryTooltip("undo", "Rotate 90°", "restore", tool)).toBe("Undo edit: Rotate 90° (Ctrl+Alt+Z)");
+      expect(formatEditHistoryTooltip("redo", "Rotate 90°", "restore", tool)).toBe("Redo edit: Rotate 90° (Ctrl+Alt+Y)");
+    }
   });
 });
