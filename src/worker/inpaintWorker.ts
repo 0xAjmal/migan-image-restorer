@@ -236,6 +236,18 @@ interface FaceRestoreRequest {
   inferenceTimeoutMs?: number;
 }
 
+interface DetectFacesRequest {
+  type: "detectFaces";
+  requestId: number;
+  ortPath: string;
+  engine: Engine;
+  width: number;
+  height: number;
+  imageRgba: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
+}
+
 interface SharpenRequest {
   type: "sharpen";
   requestId: number;
@@ -323,6 +335,7 @@ type WorkerRequest =
   | InpaintRequest
   | EnhanceRequest
   | FaceRestoreRequest
+  | DetectFacesRequest
   | SharpenRequest
   | HealRequest
   | CutoutRequest
@@ -965,31 +978,23 @@ async function handleEnhance(msg: EnhanceRequest, onEngineResolved?: (engine: En
   );
 }
 
-async function handleFaceRestore(
-  msg: FaceRestoreRequest,
+async function runYuNetFaceDetection(
+  requestId: number,
+  ortPath: string,
+  requestedEngine: Engine,
+  srcRgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  sessionCreateTimeoutMs: number,
+  inferenceTimeoutMs: number,
   onEngineResolved?: (engine: Engine) => void,
   onModelKeyChange?: (key: ModelKey) => void
-) {
-  const { width: w, height: h, requestId, fidelityPct, blendPct } = msg;
-  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
-  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
-  const pixels = w * h;
-  if (pixels > MAX_OUTPUT_PIXELS) {
-    throw new Error(
-      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
-    );
-  }
-
-  throwIfCancelled(requestId);
-  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
-  const maskRgba = msg.maskRgba ? new Uint8ClampedArray(msg.maskRgba) : undefined;
-
-  // Stage 1: Local ONNX face detection (YuNet)
+): Promise<{ faces: ReturnType<typeof decodeYuNetDetections>; effectiveEngine: Engine }> {
   onModelKeyChange?.("faceDetect");
   let { session: detectSession, effectiveEngine: detectEngine } = await getSession(
     requestId,
-    msg.ortPath,
-    msg.engine,
+    ortPath,
+    requestedEngine,
     FACE_DETECT_MODEL,
     sessionCreateTimeoutMs
   );
@@ -1033,7 +1038,7 @@ async function handleFaceRestore(
         });
         const fallback = await getSession(
           requestId,
-          msg.ortPath,
+          ortPath,
           "wasm",
           FACE_DETECT_MODEL,
           sessionCreateTimeoutMs
@@ -1075,6 +1080,82 @@ async function handleFaceRestore(
       }
     }
   }
+
+  return { faces, effectiveEngine: detectEngine };
+}
+
+async function handleDetectFaces(
+  msg: DetectFacesRequest,
+  onEngineResolved?: (engine: Engine) => void,
+  onModelKeyChange?: (key: ModelKey) => void
+) {
+  const { width: w, height: h, requestId } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
+
+  throwIfCancelled(requestId);
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+
+  const { faces, effectiveEngine } = await runYuNetFaceDetection(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    srcRgba,
+    w,
+    h,
+    sessionCreateTimeoutMs,
+    inferenceTimeoutMs,
+    onEngineResolved,
+    onModelKeyChange
+  );
+
+  throwIfCancelled(requestId);
+  self.postMessage({
+    type: "facesDetected",
+    requestId,
+    faces,
+    engine: effectiveEngine
+  });
+}
+
+async function handleFaceRestore(
+  msg: FaceRestoreRequest,
+  onEngineResolved?: (engine: Engine) => void,
+  onModelKeyChange?: (key: ModelKey) => void
+) {
+  const { width: w, height: h, requestId, fidelityPct, blendPct } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
+
+  throwIfCancelled(requestId);
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+  const maskRgba = msg.maskRgba ? new Uint8ClampedArray(msg.maskRgba) : undefined;
+
+  // Stage 1: Local ONNX face detection (YuNet)
+  const { faces, effectiveEngine: detectEngine } = await runYuNetFaceDetection(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    srcRgba,
+    w,
+    h,
+    sessionCreateTimeoutMs,
+    inferenceTimeoutMs,
+    onEngineResolved,
+    onModelKeyChange
+  );
 
   throwIfCancelled(requestId);
   if (faces.length === 0) {
@@ -1793,6 +1874,10 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     operation = "enhance";
     modelKey = "faceDetect";
     activeEngine = msg.engine;
+  } else if (msg.type === "detectFaces") {
+    operation = "enhance";
+    modelKey = "faceDetect";
+    activeEngine = msg.engine;
   } else if (msg.type === "sharpen") {
     operation = "enhance";
     activeEngine = "wasm";
@@ -1830,6 +1915,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleEnhance(msg, onEngineResolved);
     } else if (msg.type === "faceRestore") {
       await handleFaceRestore(msg, onEngineResolved, onModelKeyChange);
+    } else if (msg.type === "detectFaces") {
+      await handleDetectFaces(msg, onEngineResolved, onModelKeyChange);
     } else if (msg.type === "sharpen") {
       await handleSharpen(msg);
     } else if (msg.type === "heal") {

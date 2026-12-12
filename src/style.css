@@ -1319,6 +1319,23 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .danger-btn:hover:not(:disabled) { background: var(--danger-bg-hover); }
 .danger-btn:disabled { opacity: .5; cursor: not-allowed; }
 
+.edit-tool-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.edit-tool-btn { padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border-decorative); background: var(--surface-card); color: var(--text-secondary); font-size: 12px; font-weight: 500; cursor: pointer; transition: border-color .15s, background .15s, color .15s; }
+.edit-tool-btn:hover:not(:disabled) { color: var(--text-primary); border-color: var(--border-control); }
+.edit-tool-btn.active { background: var(--accent-primary-soft); border-color: var(--border-accent-mid); color: var(--accent-primary); font-weight: 600; }
+.edit-tool-btn:disabled { opacity: .5; cursor: not-allowed; }
+.redact-detect-block { display: flex; flex-direction: column; gap: 6px; }
+.redact-detect-btn { width: 100%; justify-content: center; padding: 8px 12px; font-size: 12px; font-weight: 600; }
+.redact-face-count { margin: 0; font-family: "DM Mono", monospace; font-size: 11px; color: var(--text-secondary); text-align: center; }
+.redact-style-pills { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 3px; border-radius: 999px; background: var(--surface-bg); border: 1px solid var(--border-decorative); }
+.redact-style-pill { padding: 5px 6px; border-radius: 999px; border: none; background: transparent; color: var(--text-secondary); font-size: 11px; font-weight: 500; cursor: pointer; transition: background .15s, color .15s; }
+.redact-style-pill:hover:not(:disabled) { color: var(--text-primary); }
+.redact-style-pill.active { background: var(--accent-primary-soft); color: var(--accent-primary); font-weight: 600; }
+.redact-style-pill:disabled { opacity: .5; cursor: not-allowed; }
+.redact-strength-val { font-family: "DM Mono", monospace; color: var(--accent-primary); }
+.edit-split-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding-top: 4px; }
+.edit-split-actions button { width: 100%; justify-content: center; }
+
 @media (max-width: 760px) {
   .app-shell { padding: 0 8px 88px; }
   .topbar { min-height: 0; padding: 6px 0; gap: 6px 8px; flex-wrap: wrap; }
