@@ -13,7 +13,26 @@ interface HslPanelProps {
   onHslChange: (next: HslAdjustment) => void;
 }
 
-type HslProp = "h" | "s" | "l";
+export type HslProp = "h" | "s" | "l";
+
+export function resetHslBandMode(
+  current: HslAdjustment,
+  band: HslBandKey,
+  mode: HslProp
+): HslAdjustment | null {
+  const prevBand = current[band] ?? DEFAULT_HSL_BAND;
+  const defaultVal = DEFAULT_HSL_BAND[mode];
+  if (prevBand[mode] === defaultVal) {
+    return null;
+  }
+  return {
+    ...current,
+    [band]: {
+      ...prevBand,
+      [mode]: defaultVal
+    }
+  };
+}
 
 const HSL_MODES: readonly { key: HslProp; label: string }[] = [
   { key: "h", label: "Hue" },
@@ -49,6 +68,13 @@ export function HslPanel({ hsl, onHslChange }: HslPanelProps) {
         [mode]: value
       }
     });
+  };
+
+  const resetBand = (band: HslBandKey) => {
+    const next = resetHslBandMode(current, band, mode);
+    if (next) {
+      onHslChange(next);
+    }
   };
 
   const resetMode = () => {
@@ -96,7 +122,7 @@ export function HslPanel({ hsl, onHslChange }: HslPanelProps) {
           const val = current[band]?.[mode] ?? 0;
           return (
             <label key={band} className="slider-field hsl-slider-field">
-              <span>
+              <span title="Double-click to reset" onDoubleClick={() => resetBand(band)}>
                 <span className="hsl-band-name">
                   <span className={`hsl-dot hsl-dot-${band}`} aria-hidden="true" />
                   {BAND_LABELS[band]}
@@ -108,8 +134,10 @@ export function HslPanel({ hsl, onHslChange }: HslPanelProps) {
                 min={-100}
                 max={100}
                 value={val}
+                title="Double-click to reset"
                 aria-label={`${BAND_LABELS[band]} ${HSL_MODES.find(m => m.key === mode)?.label ?? mode}`}
                 onChange={e => updateBand(band, Number(e.target.value))}
+                onDoubleClick={() => resetBand(band)}
               />
             </label>
           );

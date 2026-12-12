@@ -221,6 +221,43 @@ export const DEFAULT_ADJUSTMENTS: AdjustmentValues = {
   pixelate: 1
 };
 
+export type NumericAdjustmentKey =
+  | "shadows"
+  | "highlights"
+  | "whites"
+  | "blacks"
+  | "vibrance"
+  | "brightness"
+  | "contrast"
+  | "saturation"
+  | "exposure"
+  | "temperature"
+  | "tint"
+  | "vignette"
+  | "blur"
+  | "pixelate";
+
+export const NUMERIC_ADJUSTMENT_KEYS: readonly NumericAdjustmentKey[] = [
+  "shadows",
+  "highlights",
+  "whites",
+  "blacks",
+  "vibrance",
+  "brightness",
+  "contrast",
+  "saturation",
+  "exposure",
+  "temperature",
+  "tint",
+  "vignette",
+  "blur",
+  "pixelate"
+] as const;
+
+export function getDefaultAdjustmentValue(key: NumericAdjustmentKey): number {
+  return DEFAULT_ADJUSTMENTS[key];
+}
+
 export function countModifiedAdjustments(a: AdjustmentValues): number {
   let count = 0;
   if (a.shadows !== 0) count += 1;
