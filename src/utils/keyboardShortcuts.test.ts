@@ -171,6 +171,8 @@ describe("resolveToolShortcut", () => {
     expect(resolveToolShortcut({ key: "C" })).toBe("colorRange");
     expect(resolveToolShortcut({ key: "h" })).toBe("hand");
     expect(resolveToolShortcut({ key: "H" })).toBe("hand");
+    expect(resolveToolShortcut({ key: "d" })).toBe("dustScratch");
+    expect(resolveToolShortcut({ key: "D" })).toBe("dustScratch");
     expect(resolveToolShortcut({ key: "s" })).toBe("clone");
     expect(resolveToolShortcut({ key: "S" })).toBe("clone");
     expect(resolveToolShortcut({ key: "j" })).toBe("heal");
@@ -184,6 +186,7 @@ describe("resolveToolShortcut", () => {
       lasso: "L",
       colorRange: "C",
       hand: "H",
+      dustScratch: "D",
       clone: "S",
       heal: "J"
     });

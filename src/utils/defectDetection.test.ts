@@ -1,0 +1,178 @@
+import { describe, expect, it } from "vitest";
+import { detectDustAndScratches } from "./defectDetection";
+
+function createFlatRgba(width: number, height: number, luma = 120): Uint8ClampedArray {
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    const off = i * 4;
+    rgba[off] = luma;
+    rgba[off + 1] = luma;
+    rgba[off + 2] = luma;
+    rgba[off + 3] = 255;
+  }
+  return rgba;
+}
+
+function paintRect(
+  rgba: Uint8ClampedArray,
+  width: number,
+  x0: number,
+  y0: number,
+  w: number,
+  h: number,
+  luma: number
+) {
+  for (let y = y0; y < y0 + h; y++) {
+    for (let x = x0; x < x0 + w; x++) {
+      const off = (y * width + x) * 4;
+      rgba[off] = luma;
+      rgba[off + 1] = luma;
+      rgba[off + 2] = luma;
+      rgba[off + 3] = 255;
+    }
+  }
+}
+
+function getPatchBit(
+  patch: { rect: { x: number; y: number; w: number; h: number }; data: Uint8Array },
+  x: number,
+  y: number
+): number {
+  const lx = x - patch.rect.x;
+  const ly = y - patch.rect.y;
+  if (lx < 0 || ly < 0 || lx >= patch.rect.w || ly >= patch.rect.h) return 0;
+  return patch.data[ly * patch.rect.w + lx];
+}
+
+describe("detectDustAndScratches", () => {
+  it("detects bright and dark synthetic dust specks and respects polarity", () => {
+    const w = 96;
+    const h = 96;
+    const rgba = createFlatRgba(w, h, 120);
+    // Bright speck at (20, 20), 3x3
+    paintRect(rgba, w, 20, 20, 3, 3, 245);
+    // Dark speck at (68, 60), 3x3
+    paintRect(rgba, w, 68, 60, 3, 3, 15);
+
+    const both = detectDustAndScratches(rgba, w, h, {
+      polarity: "both",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: false
+    });
+    expect(both.patch).not.toBeNull();
+    expect(both.regionCount).toBe(2);
+    expect(getPatchBit(both.patch!, 21, 21)).toBe(1);
+    expect(getPatchBit(both.patch!, 69, 61)).toBe(1);
+    // Tightly bounded around the two specks
+    expect(both.patch!.rect).toEqual({ x: 20, y: 20, w: 51, h: 43 });
+
+    const brightOnly = detectDustAndScratches(rgba, w, h, {
+      polarity: "bright",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: false
+    });
+    expect(brightOnly.patch).not.toBeNull();
+    expect(brightOnly.regionCount).toBe(1);
+    expect(getPatchBit(brightOnly.patch!, 21, 21)).toBe(1);
+    expect(getPatchBit(brightOnly.patch!, 69, 61)).toBe(0);
+    expect(brightOnly.patch!.rect).toEqual({ x: 20, y: 20, w: 3, h: 3 });
+
+    const darkOnly = detectDustAndScratches(rgba, w, h, {
+      polarity: "dark",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: false
+    });
+    expect(darkOnly.patch).not.toBeNull();
+    expect(darkOnly.regionCount).toBe(1);
+    expect(getPatchBit(darkOnly.patch!, 21, 21)).toBe(0);
+    expect(getPatchBit(darkOnly.patch!, 69, 61)).toBe(1);
+    expect(darkOnly.patch!.rect).toEqual({ x: 68, y: 60, w: 3, h: 3 });
+  });
+
+  it("detects faint hairline scratches via directional line-opening when scratchBoost is enabled", () => {
+    const w = 128;
+    const h = 128;
+    const rgba = createFlatRgba(w, h, 110);
+
+    // Faint diagonal hairline scratch (+28 luma: below unboosted threshold at sensitivity 62, above boosted threshold)
+    for (let i = 0; i < 40; i++) {
+      const x = 30 + i;
+      const y = 25 + i;
+      const off = (y * w + x) * 4;
+      rgba[off] = 138;
+      rgba[off + 1] = 138;
+      rgba[off + 2] = 138;
+    }
+
+    const withoutBoost = detectDustAndScratches(rgba, w, h, {
+      polarity: "bright",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: false
+    });
+    expect(withoutBoost.regionCount).toBe(0);
+    expect(withoutBoost.patch).toBeNull();
+
+    const withBoost = detectDustAndScratches(rgba, w, h, {
+      polarity: "bright",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: true
+    });
+    expect(withBoost.patch).not.toBeNull();
+    expect(withBoost.regionCount).toBe(1);
+    expect(getPatchBit(withBoost.patch!, 45, 40)).toBe(1);
+    expect(getPatchBit(withBoost.patch!, 10, 10)).toBe(0);
+  });
+
+  it("ignores large bright patches exceeding maxSize and returns empty at sensitivity 0", () => {
+    const w = 96;
+    const h = 96;
+    const rgba = createFlatRgba(w, h, 100);
+    // Large 24x24 white block (not a small dust speck)
+    paintRect(rgba, w, 30, 30, 24, 24, 240);
+    // Tiny 2x2 dust speck
+    paintRect(rgba, w, 10, 10, 2, 2, 240);
+
+    const detected = detectDustAndScratches(rgba, w, h, {
+      polarity: "bright",
+      sensitivity: 62,
+      maxSize: 4,
+      scratchBoost: false
+    });
+    expect(detected.patch).not.toBeNull();
+    expect(getPatchBit(detected.patch!, 10, 10)).toBe(1);
+    // Interior of large 24x24 block should not be flagged as dust
+    expect(getPatchBit(detected.patch!, 42, 42)).toBe(0);
+
+    const zeroSens = detectDustAndScratches(rgba, w, h, {
+      polarity: "both",
+      sensitivity: 0,
+      maxSize: 6,
+      scratchBoost: true
+    });
+    expect(zeroSens).toEqual({ patch: null, regionCount: 0 });
+  });
+
+  it("restricts detection to scopeRect when provided", () => {
+    const w = 96;
+    const h = 96;
+    const rgba = createFlatRgba(w, h, 120);
+    paintRect(rgba, w, 15, 15, 3, 3, 250);
+    paintRect(rgba, w, 70, 70, 3, 3, 250);
+
+    const scoped = detectDustAndScratches(rgba, w, h, {
+      polarity: "bright",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: false,
+      scopeRect: { x: 50, y: 50, w: 40, h: 40 }
+    });
+    expect(scoped.patch).not.toBeNull();
+    expect(scoped.regionCount).toBe(1);
+    expect(scoped.patch!.rect).toEqual({ x: 70, y: 70, w: 3, h: 3 });
+  });
+});

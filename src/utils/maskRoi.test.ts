@@ -103,6 +103,54 @@ describe("extractRoiClusters", () => {
     expect(clusters[3].roi.y).toBe(696 - 256);
     expect(elapsedMs).toBeLessThan(500);
   });
+
+  it("tiles oversized scattered speckle clusters at native resolution with overlap and non-overlapping writeRects", () => {
+    const w = 4000;
+    const h = 3000;
+    const specks: { x: number; y: number; w: number; h: number }[] = [];
+    // Scatter small dust specks across the 4000x3000 canvas spaced 350px apart
+    // so 256px padding merges them into one full-canvas bounding region.
+    for (let y = 120; y < 2900; y += 350) {
+      for (let x = 120; x < 3900; x += 350) {
+        specks.push({ x, y, w: 4, h: 4 });
+      }
+    }
+    const canvas = createMockMaskCanvas(w, h, specks);
+    const clusters = extractRoiClusters(canvas, { x: 0, y: 0, w, h }, 1024);
+
+    // Must split into multiple native-resolution tiles instead of 1 downscaled ROI
+    expect(clusters.length).toBeGreaterThan(4);
+    for (const c of clusters) {
+      expect(c.downscaled).toBe(false);
+      expect(c.inferW).toBe(c.roi.w);
+      expect(c.inferH).toBe(c.roi.h);
+      expect(Math.max(c.roi.w, c.roi.h)).toBeLessThanOrEqual(1024);
+      expect(c.writeRect).toBeDefined();
+      const wr = c.writeRect!;
+      expect(wr.x).toBeGreaterThanOrEqual(c.roi.x);
+      expect(wr.y).toBeGreaterThanOrEqual(c.roi.y);
+      expect(wr.x + wr.w).toBeLessThanOrEqual(c.roi.x + c.roi.w);
+      expect(wr.y + wr.h).toBeLessThanOrEqual(c.roi.y + c.roi.h);
+    }
+
+    // Verify writeRects are pairwise non-overlapping and cover every dust speck
+    for (let i = 0; i < clusters.length; i++) {
+      const a = clusters[i].writeRect!;
+      for (let j = i + 1; j < clusters.length; j++) {
+        const b = clusters[j].writeRect!;
+        const overlaps =
+          a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+        expect(overlaps).toBe(false);
+      }
+    }
+    for (const s of specks) {
+      const covered = clusters.some(c => {
+        const wr = c.writeRect!;
+        return s.x >= wr.x && s.x < wr.x + wr.w && s.y >= wr.y && s.y < wr.y + wr.h;
+      });
+      expect(covered).toBe(true);
+    }
+  });
 });
 
 describe("mergeOverlappingRects", () => {

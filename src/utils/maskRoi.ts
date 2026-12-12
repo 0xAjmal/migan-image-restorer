@@ -7,6 +7,8 @@ export interface Rect {
 
 export interface RoiCluster {
   roi: Rect;
+  /** Optional non-overlapping core region inside `roi` to composite for tiled clusters. */
+  writeRect?: Rect;
   inferW: number;
   inferH: number;
   downscaled: boolean;
@@ -124,6 +126,7 @@ export function extractRoiClusters(
 
   const visited = new Uint8Array(gw * gh);
   const paddedRects: Rect[] = [];
+  const componentRects: Rect[] = [];
   const queue = new Int32Array(gw * gh);
 
   for (let idx = 0; idx < gw * gh; idx++) {
@@ -164,6 +167,7 @@ export function extractRoiClusters(
     const py1 = Math.min(fullH, by + (maxGy + 1) * CELL);
     const compW = px1 - px0;
     const compH = py1 - py0;
+    componentRects.push({ x: px0, y: py0, w: compW, h: compH });
     const pad = Math.max(256, Math.round(Math.max(compW, compH) * 0.75));
 
     const rx = Math.max(0, px0 - pad);
@@ -175,14 +179,121 @@ export function extractRoiClusters(
 
   const mergedRects = mergeOverlappingRects(paddedRects);
 
-  return mergedRects.map(roi => {
+  const hasOccupiedInRect = (r: Rect): boolean => {
+    const gx0 = Math.max(0, Math.floor((r.x - bx) / CELL));
+    const gy0 = Math.max(0, Math.floor((r.y - by) / CELL));
+    const gx1 = Math.min(gw - 1, Math.floor((r.x + r.w - 1 - bx) / CELL));
+    const gy1 = Math.min(gh - 1, Math.floor((r.y + r.h - 1 - by) / CELL));
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const rowOff = gy * gw;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        if (occupied[rowOff + gx]) return true;
+      }
+    }
+    return false;
+  };
+
+  const buildAxisTiles = (start: number, length: number, tileDim: number, overlap: number) => {
+    if (length <= tileDim) {
+      return [{ roiStart: start, roiSize: length, writeStart: start, writeSize: length }];
+    }
+    const stride = Math.max(1, tileDim - overlap);
+    const count = Math.max(2, Math.ceil((length - overlap) / stride));
+    const roiStarts: number[] = [];
+    for (let i = 0; i < count; i++) {
+      const pos =
+        i === count - 1
+          ? start + length - tileDim
+          : start + Math.round((i * (length - tileDim)) / (count - 1));
+      roiStarts.push(pos);
+    }
+    const spans: Array<{ roiStart: number; roiSize: number; writeStart: number; writeSize: number }> = [];
+    for (let i = 0; i < count; i++) {
+      const writeStart =
+        i === 0 ? start : Math.floor((roiStarts[i] + roiStarts[i - 1] + tileDim) / 2);
+      const writeEnd =
+        i === count - 1
+          ? start + length
+          : Math.floor((roiStarts[i + 1] + roiStarts[i] + tileDim) / 2);
+      spans.push({
+        roiStart: roiStarts[i],
+        roiSize: tileDim,
+        writeStart,
+        writeSize: Math.max(1, writeEnd - writeStart)
+      });
+    }
+    return spans;
+  };
+
+  const tileDim = Math.max(64, Math.floor(maxInferDim));
+  const overlap = Math.min(128, Math.floor(tileDim / 4));
+  const maxTileableComp = Math.max(1, tileDim - overlap);
+
+  const clusters: RoiCluster[] = [];
+  for (const roi of mergedRects) {
     const maxDim = Math.max(roi.w, roi.h);
-    const scale = maxDim > maxInferDim ? maxInferDim / maxDim : 1;
-    return {
+    if (maxDim <= maxInferDim) {
+      clusters.push({
+        roi,
+        inferW: roi.w,
+        inferH: roi.h,
+        downscaled: false
+      });
+      continue;
+    }
+
+    // Tile oversized multi-component clusters (e.g. scattered dust specks) at native resolution
+    let compCount = 0;
+    let maxCompDim = 0;
+    for (let i = 0; i < componentRects.length; i++) {
+      const c = componentRects[i];
+      if (rectsOverlap(roi, c)) {
+        compCount++;
+        const cd = Math.max(c.w, c.h);
+        if (cd > maxCompDim) maxCompDim = cd;
+      }
+    }
+
+    if (compCount >= 2 && maxCompDim <= maxTileableComp) {
+      const xSpans = buildAxisTiles(roi.x, roi.w, tileDim, overlap);
+      const ySpans = buildAxisTiles(roi.y, roi.h, tileDim, overlap);
+      for (let iy = 0; iy < ySpans.length; iy++) {
+        const ys = ySpans[iy];
+        for (let ix = 0; ix < xSpans.length; ix++) {
+          const xs = xSpans[ix];
+          const writeRect: Rect = {
+            x: xs.writeStart,
+            y: ys.writeStart,
+            w: xs.writeSize,
+            h: ys.writeSize
+          };
+          if (!hasOccupiedInRect(writeRect)) continue;
+          const tileRoi: Rect = {
+            x: xs.roiStart,
+            y: ys.roiStart,
+            w: xs.roiSize,
+            h: ys.roiSize
+          };
+          clusters.push({
+            roi: tileRoi,
+            writeRect,
+            inferW: tileRoi.w,
+            inferH: tileRoi.h,
+            downscaled: false
+          });
+        }
+      }
+      continue;
+    }
+
+    const scale = maxInferDim / maxDim;
+    clusters.push({
       roi,
       inferW: Math.max(1, Math.round(roi.w * scale)),
       inferH: Math.max(1, Math.round(roi.h * scale)),
-      downscaled: scale < 1
-    };
-  });
+      downscaled: true
+    });
+  }
+
+  return clusters;
 }

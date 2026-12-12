@@ -63,6 +63,12 @@ import {
 } from "./utils/clipboard";
 import { applyCloneDab, applyCloneStrokeSegment, compositeMaskedRegion } from "./utils/compositing";
 import {
+  detectDustAndScratches,
+  type DefectDetectionOptions,
+  type DefectDetectionResult,
+  type DefectPolarity
+} from "./utils/defectDetection";
+import {
   computeHealRoi,
   extractHealRoiBuffers,
   HEAL_BOUNDARY_RING_PX,
@@ -514,6 +520,21 @@ export default function App() {
   const segmentPointsRef = useRef<SegmentPromptPoint[]>([]);
   const segmentPreviewPatchRef = useRef<MaskPatch | null>(null);
   const segmentEmbeddingVersionRef = useRef<number | null>(null);
+  const dustPreMaskRef = useRef<HTMLCanvasElement | null>(null);
+  const dustPreBoundsRef = useRef<Rect | null>(null);
+  const dustPreviewPatchRef = useRef<MaskPatch | null>(null);
+  const dustLastPreviewRectRef = useRef<Rect | null>(null);
+  const dustPendingParamsRef = useRef<{
+    polarity: DefectPolarity;
+    sensitivity: number;
+    maxSize: number;
+    scratchBoost: boolean;
+    mode: SelectionMode;
+    scopeToMask: boolean;
+  } | null>(null);
+  const dustInFlightRef = useRef(false);
+  const dustInFlightReqIdRef = useRef(0);
+  const dustRafRef = useRef<number | null>(null);
   const previewCtxRef = useRef<PreviewAdjustmentContext | null>(null);
   const previewRafRef = useRef<number | null>(null);
 
@@ -622,6 +643,15 @@ export default function App() {
   const [segmentPoints, setSegmentPoints] = useState<SegmentPromptPoint[]>([]);
   const [segmentPreviewPatch, setSegmentPreviewPatch] = useState<MaskPatch | null>(null);
   const [segmentEmbeddingCached, setSegmentEmbeddingCached] = useState(false);
+  const [dustPolarity, setDustPolarity] = useState<DefectPolarity>("both");
+  const [dustSensitivity, setDustSensitivity] = useState(62);
+  const [dustMaxSize, setDustMaxSize] = useState(6);
+  const [dustScratchBoost, setDustScratchBoost] = useState(true);
+  const [dustScopeToMask, setDustScopeToMask] = useState(false);
+  const [dustCanScopeToMask, setDustCanScopeToMask] = useState(false);
+  const [dustRegionCount, setDustRegionCount] = useState(0);
+  const [dustScanning, setDustScanning] = useState(false);
+  const [dustHasPreview, setDustHasPreview] = useState(false);
   const [showMask, setShowMask] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showAdvancedBrush, setShowAdvancedBrush] = useState(false);
@@ -1168,6 +1198,38 @@ export default function App() {
     [invalidateMaskProxy, scheduleAutosave, syncHistoryFlags]
   );
 
+  const clearDustDraft = useCallback(
+    (restoreCanvas = true) => {
+      maskReqIdRef.current += 1;
+      dustPendingParamsRef.current = null;
+      dustInFlightRef.current = false;
+      dustInFlightReqIdRef.current = 0;
+      if (dustRafRef.current !== null) {
+        cancelAnimationFrame(dustRafRef.current);
+        dustRafRef.current = null;
+      }
+      const preMask = dustPreMaskRef.current;
+      const preBounds = dustPreBoundsRef.current;
+      dustPreMaskRef.current = null;
+      dustPreBoundsRef.current = null;
+      dustPreviewPatchRef.current = null;
+      dustLastPreviewRectRef.current = null;
+      setDustHasPreview(false);
+      setDustScanning(false);
+      setDustRegionCount(0);
+      setDustCanScopeToMask(false);
+      if (restoreCanvas && preMask && maskCanvas.current) {
+        const mctx = maskCanvas.current.getContext("2d", { willReadFrequently: true });
+        if (mctx) {
+          mctx.drawImage(preMask, 0, 0);
+        }
+        setMaskBounds(preBounds);
+        paintOverlay(null);
+      }
+    },
+    [paintOverlay, setMaskBounds]
+  );
+
   const clearActiveSeed = useCallback(() => {
     maskReqIdRef.current += 1;
     lastSeedRef.current = null;
@@ -1179,7 +1241,10 @@ export default function App() {
       cancelAnimationFrame(toleranceRafRef.current);
       toleranceRafRef.current = null;
     }
-  }, []);
+    if (dustPreMaskRef.current || dustPreviewPatchRef.current || dustInFlightRef.current || dustRafRef.current !== null) {
+      clearDustDraft(false);
+    }
+  }, [clearDustDraft]);
 
   const clearSegmentDraft = useCallback(() => {
     segmentPointsRef.current = [];
@@ -2139,9 +2204,25 @@ export default function App() {
             if (nextTool !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
               clearSegmentDraft();
             }
+            if (nextTool !== "dustScratch" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
+              clearDustDraft(true);
+            }
             setTool(nextTool);
             setPickingRetouchSource(false);
-            clearActiveSeed();
+            if (nextTool === "dustScratch") {
+              clearActiveSeed();
+              setDustScopeToMask(false);
+              scheduleDustPreview({
+                polarity: dustPolarity,
+                sensitivity: dustSensitivity,
+                maxSize: dustMaxSize,
+                scratchBoost: dustScratchBoost,
+                mode: selectionMode,
+                scopeToMask: false
+              });
+            } else {
+              clearActiveSeed();
+            }
             return;
           }
           const brushDir = resolveBrushShortcut(e);
@@ -2233,7 +2314,13 @@ export default function App() {
     compareLayout,
     tool,
     pickingRetouchSource,
-    clearActiveSeed
+    clearActiveSeed,
+    clearDustDraft,
+    dustPolarity,
+    dustSensitivity,
+    dustMaxSize,
+    dustScratchBoost,
+    selectionMode
   ]);
 
   useEffect(() => {
@@ -3758,6 +3845,246 @@ export default function App() {
     }
   }
 
+  function computeDefectDetection(
+    base: HTMLCanvasElement,
+    options: DefectDetectionOptions,
+    requestId: number,
+    retried = false
+  ): Promise<DefectDetectionResult> {
+    const pixelCount = base.width * base.height;
+    if (pixelCount <= SELECTION_WORKER_PIXELS || typeof Worker === "undefined") {
+      const { width, height, data } = base
+        .getContext("2d", { willReadFrequently: true })!
+        .getImageData(0, 0, base.width, base.height);
+      return Promise.resolve(detectDustAndScratches(data, width, height, options));
+    }
+
+    return new Promise((resolve, reject) => {
+      const worker = getMaskWorker();
+      const imageVersion = sourceImageVersionRef.current;
+      syncWorkerSourceImage(worker, base, imageVersion);
+      const onMessage = (event: MessageEvent) => {
+        const msg = event.data;
+        if (msg.requestId !== requestId) return;
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+        if (msg.type === "patchResult") {
+          resolve({
+            patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
+            regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
+          });
+        } else if (msg.type === "error") {
+          if (msg.code === "IMAGE_VERSION_MISMATCH") {
+            workerImageVersionRef.current = -1;
+            if (!retried && sourceImageVersionRef.current === imageVersion) {
+              computeDefectDetection(base, options, requestId, true).then(resolve, reject);
+              return;
+            }
+          }
+          reject(new Error(msg.message));
+        }
+      };
+      const onError = (err: ErrorEvent) => {
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+        workerImageVersionRef.current = -1;
+        reject(new Error(err.message || "Mask worker failed."));
+      };
+      worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
+      worker.postMessage({
+        type: "detectDefects",
+        requestId,
+        imageVersion,
+        polarity: options.polarity,
+        sensitivity: options.sensitivity,
+        maxSize: options.maxSize,
+        scratchBoost: options.scratchBoost,
+        scopeRect: options.scopeRect ?? null
+      });
+    });
+  }
+
+  function ensureDustPreMaskSnapshot(): boolean {
+    const mask = maskCanvas.current;
+    if (!mask) return false;
+    if (!dustPreMaskRef.current) {
+      const snap = document.createElement("canvas");
+      snap.width = mask.width;
+      snap.height = mask.height;
+      snap.getContext("2d")!.drawImage(mask, 0, 0);
+      dustPreMaskRef.current = snap;
+      const preBounds = maskBoundsRef.current ? { ...maskBoundsRef.current } : null;
+      dustPreBoundsRef.current = preBounds;
+      setDustCanScopeToMask(Boolean(preBounds));
+      if (!showMaskRef.current) {
+        showMaskRef.current = true;
+        setShowMask(true);
+      }
+    }
+    return true;
+  }
+
+  async function flushPendingDustPreview() {
+    if (dustInFlightRef.current) return;
+    const params = dustPendingParamsRef.current;
+    if (!params) return;
+    dustPendingParamsRef.current = null;
+
+    const base = imageCanvas.current;
+    const mask = maskCanvas.current;
+    if (!base || !mask || busyRef.current || showResultRef.current) {
+      setDustScanning(false);
+      return;
+    }
+    if (!ensureDustPreMaskSnapshot()) {
+      setDustScanning(false);
+      return;
+    }
+    const preMask = dustPreMaskRef.current!;
+    const preBounds = dustPreBoundsRef.current;
+
+    const requestId = ++maskReqIdRef.current;
+    const activeDocId = docIdRef.current;
+    dustInFlightRef.current = true;
+    dustInFlightReqIdRef.current = requestId;
+    setDustScanning(true);
+
+    try {
+      const scopeRect = params.scopeToMask && preBounds ? preBounds : null;
+      const result = await computeDefectDetection(
+        base,
+        {
+          polarity: params.polarity,
+          sensitivity: params.sensitivity,
+          maxSize: params.maxSize,
+          scratchBoost: params.scratchBoost,
+          scopeRect
+        },
+        requestId
+      );
+      if (
+        requestId !== maskReqIdRef.current ||
+        activeDocId !== docIdRef.current ||
+        dustPreMaskRef.current !== preMask
+      ) {
+        return;
+      }
+
+      const mctx = mask.getContext("2d", { willReadFrequently: true })!;
+      const prevRect = dustLastPreviewRectRef.current;
+      const nextRect = result.patch ? clampRect(result.patch.rect, mask.width, mask.height) : null;
+      const dirtyRect =
+        prevRect && nextRect ? mergeBounds(prevRect, nextRect) : prevRect ?? nextRect;
+
+      if (dirtyRect) {
+        mctx.drawImage(
+          preMask,
+          dirtyRect.x,
+          dirtyRect.y,
+          dirtyRect.w,
+          dirtyRect.h,
+          dirtyRect.x,
+          dirtyRect.y,
+          dirtyRect.w,
+          dirtyRect.h
+        );
+      }
+
+      let appliedRect: Rect | null = null;
+      if (result.patch) {
+        appliedRect = applyMaskPatchToCanvas(mctx, mask.width, mask.height, result.patch, params.mode);
+      }
+      dustPreviewPatchRef.current = result.patch;
+      dustLastPreviewRectRef.current = appliedRect;
+      setDustRegionCount(result.regionCount);
+      setDustHasPreview(Boolean(result.patch));
+
+      if (appliedRect) {
+        if (params.mode === "add") {
+          setMaskBounds(mergeBounds(preBounds, appliedRect));
+        } else {
+          recomputeBoundsFromMask(preBounds);
+        }
+      } else {
+        setMaskBounds(preBounds);
+      }
+      paintOverlay(dirtyRect ?? null);
+    } catch {
+      // Ignore superseded or failed live-preview scans
+    } finally {
+      if (dustInFlightReqIdRef.current === requestId) {
+        dustInFlightRef.current = false;
+        dustInFlightReqIdRef.current = 0;
+        setDustScanning(false);
+      }
+      if (dustPendingParamsRef.current !== null && activeDocId === docIdRef.current) {
+        void flushPendingDustPreview();
+      }
+    }
+  }
+
+  function scheduleDustPreview(params: {
+    polarity: DefectPolarity;
+    sensitivity: number;
+    maxSize: number;
+    scratchBoost: boolean;
+    mode: SelectionMode;
+    scopeToMask: boolean;
+  }) {
+    if (!imageCanvas.current || !maskCanvas.current || busyRef.current || showResultRef.current) {
+      return;
+    }
+    dustPendingParamsRef.current = params;
+    setDustScanning(true);
+    if (dustInFlightRef.current) {
+      return;
+    }
+    if (dustRafRef.current === null) {
+      dustRafRef.current = requestAnimationFrame(() => {
+        dustRafRef.current = null;
+        void flushPendingDustPreview();
+      });
+    }
+  }
+
+  function resetDustPreview() {
+    if (busy) return;
+    clearDustDraft(true);
+    setDustPolarity("both");
+    setDustSensitivity(62);
+    setDustMaxSize(6);
+    setDustScratchBoost(true);
+    setDustScopeToMask(false);
+    setMessage("Dust & Scratches preview reset.");
+  }
+
+  function applyDustPreviewMask() {
+    const patch = dustPreviewPatchRef.current;
+    const mask = maskCanvas.current;
+    if (!patch || !mask || busy) return;
+    const appliedRect = dustLastPreviewRectRef.current ?? clampRect(patch.rect, mask.width, mask.height);
+    const preBounds = dustPreBoundsRef.current;
+    const count = dustRegionCount;
+    const mode = selectionMode;
+    if (appliedRect) {
+      if (mode === "add") {
+        setMaskBounds(mergeBounds(preBounds, appliedRect));
+      } else {
+        recomputeBoundsFromMask(preBounds);
+      }
+    }
+    pushCommand({ kind: "patch", rect: patch.rect, data: patch.data, mode });
+    clearDustDraft(false);
+    paintOverlay(null);
+    setStatus("ready");
+    setMessage(
+      mode === "add"
+        ? `Applied ${count} detected defect region${count === 1 ? "" : "s"} to mask · Ready for Restore or Eraser refinement.`
+        : `Subtracted ${count} detected defect region${count === 1 ? "" : "s"} from mask.`
+    );
+  }
+
   async function runMorphOp(op: MorphOp) {
     const mask = maskCanvas.current;
     if (!mask || !fileName || busy || showResult) return;
@@ -3767,6 +4094,9 @@ export default function App() {
       return;
     }
 
+    if (dustPreMaskRef.current || dustPreviewPatchRef.current) {
+      clearDustDraft(true);
+    }
     clearActiveSeed();
     const requestId = ++maskReqIdRef.current;
     const activeDocId = docIdRef.current;
@@ -4040,6 +4370,10 @@ export default function App() {
         e.button === 2 || e.altKey ? 0 : segmentPromptMode === "include" ? 1 : 0;
       const nextPoints: SegmentPromptPoint[] = [...segmentPointsRef.current, { x: p.x, y: p.y, label }];
       void runSegmentForPoints(nextPoints);
+      return;
+    }
+
+    if (!canPaintCutout && canPaint && tool === "dustScratch") {
       return;
     }
 
@@ -4721,6 +5055,9 @@ export default function App() {
     if (workspace === "restore" && nextTab !== "restore" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
       clearSegmentDraft();
     }
+    if (workspace === "restore" && nextTab !== "restore" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
+      clearDustDraft(true);
+    }
 
     setTextActive(false);
     cropDragRef.current = null;
@@ -4784,6 +5121,9 @@ export default function App() {
   function invertMask() {
     const mask = maskCanvas.current;
     if (!mask) return;
+    if (dustPreMaskRef.current || dustPreviewPatchRef.current) {
+      clearDustDraft(true);
+    }
     clearActiveSeed();
     drawCommand(mask.getContext("2d")!, { kind: "invert" }, mask.width, mask.height);
     recomputeBoundsFromMask();
@@ -6020,6 +6360,10 @@ export default function App() {
     const mask = maskCanvas.current;
     if (!image || !mask || !fileName || busy) return;
 
+    if (dustPreviewPatchRef.current) {
+      applyDustPreviewMask();
+    }
+
     const activeEngine = overrides?.engine ?? engine;
     const activeProcRes = overrides?.procRes ?? procRes;
 
@@ -6059,7 +6403,7 @@ export default function App() {
       async () => {
         for (let i = 0; i < clusters.length; i++) {
           if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
-          const { roi, inferW, inferH, downscaled } = clusters[i];
+          const { roi, writeRect, inferW, inferH, downscaled } = clusters[i];
           setMessage(
             `Restoring region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`
           );
@@ -6107,16 +6451,20 @@ export default function App() {
           fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
           fmCtx.filter = "none";
 
-          const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
-          const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
-          const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
-          const maskRoi = fmCtx.getImageData(0, 0, roi.w, roi.h);
+          const target = writeRect ?? roi;
+          const localX = target.x - roi.x;
+          const localY = target.y - roi.y;
+
+          const origRoi = outCtx.getImageData(target.x, target.y, target.w, target.h);
+          const repRoi = roiScaled.getContext("2d")!.getImageData(localX, localY, target.w, target.h);
+          const rawMaskRoi = mask.getContext("2d")!.getImageData(target.x, target.y, target.w, target.h);
+          const maskRoi = fmCtx.getImageData(localX, localY, target.w, target.h);
           // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
           for (let p = 0; p < maskRoi.data.length; p += 4) {
             if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
           }
           const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
-          outCtx.putImageData(new ImageData(blended, roi.w, roi.h), roi.x, roi.y);
+          outCtx.putImageData(new ImageData(blended, target.w, target.h), target.x, target.y);
         }
 
         if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
@@ -6845,7 +7193,7 @@ export default function App() {
       {showShortcuts && (
         <div className="shortcuts-bar" role="region" aria-label="Keyboard shortcuts">
           <div className="shortcuts-row">
-            <span><b>O / W / B / E / M / L / C / H / S / J</b> Switch tools</span>
+            <span><b>O / W / B / E / M / L / C / H / D / S / J</b> Switch tools</span>
             <span><b>[ / ]</b> Brush size (Restore / Cutout)</span>
             <span><b>+ / -</b> Zoom</span>
             <span><b>1 / 0</b> Actual / Fit</span>
@@ -7341,7 +7689,7 @@ export default function App() {
                     ? "EDIT · BEFORE"
                     : workspace === "cutout"
                     ? "CUTOUT · PREVIEW"
-                    : `${workspace.toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
+                    : `${workspace.toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool === "dustScratch" ? "DUST & SCRATCHES" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
                   {workspace === "edit" && fileName && !showResult && (
@@ -7755,7 +8103,7 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
                   <div className="tool-pills">
-                    {(["object", "wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as Tool[]).map(t => {
+                    {(["object", "wand", "brush", "eraser", "box", "lasso", "colorRange", "hand", "dustScratch"] as Tool[]).map(t => {
                       const label =
                         t === "object"
                           ? "Object"
@@ -7771,19 +8119,35 @@ export default function App() {
                                     ? "Lasso"
                                     : t === "hand"
                                       ? "Hand"
-                                      : "Color Range";
+                                      : t === "dustScratch"
+                                        ? "Dust & Scratches"
+                                        : "Color Range";
                       const keyHint = TOOL_SHORTCUT_KEYS[t];
                       return (
                         <button
                           key={t}
-                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${tool === t ? "active" : ""}${t === "hand" || t === "colorRange" ? " span-all" : ""}`}
+                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${tool === t ? "active" : ""}${t === "hand" || t === "colorRange" || t === "dustScratch" ? " span-all" : ""}`}
                           onClick={() => {
                             if (t !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
                               clearSegmentDraft();
                             }
+                            if (t !== "dustScratch" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
+                              clearDustDraft(true);
+                            }
                             setTool(t);
                             setPickingRetouchSource(false);
                             clearActiveSeed();
+                            if (t === "dustScratch") {
+                              setDustScopeToMask(false);
+                              scheduleDustPreview({
+                                polarity: dustPolarity,
+                                sensitivity: dustSensitivity,
+                                maxSize: dustMaxSize,
+                                scratchBoost: dustScratchBoost,
+                                mode: selectionMode,
+                                scopeToMask: false
+                              });
+                            }
                           }}
                           disabled={!fileName || busy || showResult}
                           title={keyHint ? `${label} (${keyHint})` : label}
@@ -7807,6 +8171,12 @@ export default function App() {
                           key={t}
                           className={`tool-btn tool-btn-shortcut ${tool === t ? "active" : ""}`}
                           onClick={() => {
+                            if (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current) {
+                              clearSegmentDraft();
+                            }
+                            if (dustPreMaskRef.current || dustPreviewPatchRef.current) {
+                              clearDustDraft(true);
+                            }
                             setTool(t);
                             setPickingRetouchSource(false);
                             clearActiveSeed();
@@ -8002,6 +8372,187 @@ export default function App() {
                         ? "Local SAM embedding cached · Left-click include, right-click exclude."
                         : "Click an object to encode locally · Left-click include, right-click exclude."}
                     </p>
+                  </div>
+                ) : tool === "dustScratch" ? (
+                  <div className="insp-section">
+                    <div className="dust-options-head">
+                      <div className="insp-title">Dust &amp; Scratches Options</div>
+                      <span className="dust-region-count">
+                        {dustScanning ? "Scanning…" : `${dustRegionCount} region${dustRegionCount === 1 ? "" : "s"}`}
+                      </span>
+                    </div>
+                    <div className="dust-polarity-row">
+                      <span className="dust-polarity-label">Polarity</span>
+                      <div className="seg-toggle seg-toggle-3" role="group" aria-label="Defect polarity">
+                        {(["both", "bright", "dark"] as DefectPolarity[]).map(pol => (
+                          <button
+                            key={pol}
+                            type="button"
+                            className={dustPolarity === pol ? "active" : ""}
+                            onClick={() => {
+                              setDustPolarity(pol);
+                              scheduleDustPreview({
+                                polarity: pol,
+                                sensitivity: dustSensitivity,
+                                maxSize: dustMaxSize,
+                                scratchBoost: dustScratchBoost,
+                                mode: selectionMode,
+                                scopeToMask: dustScopeToMask
+                              });
+                            }}
+                            disabled={!fileName || busy || showResult}
+                          >
+                            {pol === "both" ? "Both" : pol === "bright" ? "Bright" : "Dark"}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <label className="slider-field">
+                      <span>Sensitivity <b>{dustSensitivity}%</b></span>
+                      <input
+                        aria-label="Sensitivity"
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={dustSensitivity}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setDustSensitivity(val);
+                          scheduleDustPreview({
+                            polarity: dustPolarity,
+                            sensitivity: val,
+                            maxSize: dustMaxSize,
+                            scratchBoost: dustScratchBoost,
+                            mode: selectionMode,
+                            scopeToMask: dustScopeToMask
+                          });
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <label className="slider-field">
+                      <span>Max defect size <b>{dustMaxSize}px</b></span>
+                      <input
+                        aria-label="Max defect size"
+                        type="range"
+                        min={1}
+                        max={16}
+                        value={dustMaxSize}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setDustMaxSize(val);
+                          scheduleDustPreview({
+                            polarity: dustPolarity,
+                            sensitivity: dustSensitivity,
+                            maxSize: val,
+                            scratchBoost: dustScratchBoost,
+                            mode: selectionMode,
+                            scopeToMask: dustScopeToMask
+                          });
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <div className="dust-boost-row">
+                      <label className="check-inline">
+                        <input
+                          type="checkbox"
+                          checked={dustScratchBoost}
+                          onChange={e => {
+                            const checked = e.target.checked;
+                            setDustScratchBoost(checked);
+                            scheduleDustPreview({
+                              polarity: dustPolarity,
+                              sensitivity: dustSensitivity,
+                              maxSize: dustMaxSize,
+                              scratchBoost: checked,
+                              mode: selectionMode,
+                              scopeToMask: dustScopeToMask
+                            });
+                          }}
+                          disabled={!fileName || busy || showResult}
+                        />
+                        <span>Scratch boost</span>
+                      </label>
+                      <div className="seg-toggle" role="group" aria-label="Mask action">
+                        <button
+                          type="button"
+                          className={selectionMode === "add" ? "active" : ""}
+                          onClick={() => {
+                            setSelectionMode("add");
+                            scheduleDustPreview({
+                              polarity: dustPolarity,
+                              sensitivity: dustSensitivity,
+                              maxSize: dustMaxSize,
+                              scratchBoost: dustScratchBoost,
+                              mode: "add",
+                              scopeToMask: dustScopeToMask
+                            });
+                          }}
+                          disabled={!fileName || busy || showResult}
+                        >
+                          Add
+                        </button>
+                        <button
+                          type="button"
+                          className={selectionMode === "subtract" ? "active" : ""}
+                          onClick={() => {
+                            setSelectionMode("subtract");
+                            scheduleDustPreview({
+                              polarity: dustPolarity,
+                              sensitivity: dustSensitivity,
+                              maxSize: dustMaxSize,
+                              scratchBoost: dustScratchBoost,
+                              mode: "subtract",
+                              scopeToMask: dustScopeToMask
+                            });
+                          }}
+                          disabled={!fileName || busy || showResult}
+                        >
+                          Subtract
+                        </button>
+                      </div>
+                    </div>
+                    {dustCanScopeToMask && (
+                      <label className="check-inline">
+                        <input
+                          type="checkbox"
+                          checked={dustScopeToMask}
+                          onChange={e => {
+                            const checked = e.target.checked;
+                            setDustScopeToMask(checked);
+                            scheduleDustPreview({
+                              polarity: dustPolarity,
+                              sensitivity: dustSensitivity,
+                              maxSize: dustMaxSize,
+                              scratchBoost: dustScratchBoost,
+                              mode: selectionMode,
+                              scopeToMask: checked
+                            });
+                          }}
+                          disabled={!fileName || busy || showResult}
+                        />
+                        <span>Limit to active region</span>
+                      </label>
+                    )}
+                    <div className="dust-actions-row">
+                      <button
+                        type="button"
+                        className="subtle small-btn"
+                        onClick={resetDustPreview}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        className="primary small-btn"
+                        onClick={applyDustPreviewMask}
+                        disabled={!fileName || busy || showResult || !dustHasPreview}
+                      >
+                        Apply to mask
+                      </button>
+                    </div>
                   </div>
                 ) : tool === "hand" ? (
                   <div className="insp-section">
