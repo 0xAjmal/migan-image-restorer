@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MorphOp } from "../types/document";
+import { detectDustAndScratches } from "../utils/defectDetection";
 import {
   applyMorphToMaskRgba,
   computeColorRangeMask,
@@ -334,6 +335,102 @@ describe("maskWorker ROI-cropped morph protocol", () => {
         expect(new Uint8ClampedArray(msg.rgba)).toEqual(expectedRoi);
         expect(msg.nextBounds).toEqual(computeMaskBoundsFromRgba(expectedFull.rgba, width, height));
       }
+    }
+  });
+});
+
+describe("maskWorker detectDefects protocol", () => {
+  function makeSpeckledRgba(width: number, height: number): Uint8ClampedArray {
+    const buf = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0; i < width * height; i++) {
+      const off = i * 4;
+      buf[off] = 110;
+      buf[off + 1] = 110;
+      buf[off + 2] = 110;
+      buf[off + 3] = 255;
+    }
+    // Bright speck
+    for (let y = 12; y < 15; y++) {
+      for (let x = 14; x < 17; x++) {
+        const off = (y * width + x) * 4;
+        buf[off] = 245;
+        buf[off + 1] = 245;
+        buf[off + 2] = 245;
+      }
+    }
+    // Dark speck
+    for (let y = 36; y < 39; y++) {
+      for (let x = 42; x < 45; x++) {
+        const off = (y * width + x) * 4;
+        buf[off] = 15;
+        buf[off + 1] = 15;
+        buf[off + 2] = 15;
+      }
+    }
+    return buf;
+  }
+
+  it("handles detectDefects from cached image with transferable patchResult and regionCount, and recovers after IMAGE_VERSION_MISMATCH", () => {
+    const responses: Array<{ msg: MaskWorkerResponse; transfer?: Transferable[] }> = [];
+    const handler = createMaskWorkerHandler((msg, transfer) => responses.push({ msg, transfer }));
+
+    const width = 64;
+    const height = 64;
+    const rgba = makeSpeckledRgba(width, height);
+
+    // Request before setSourceImage -> IMAGE_VERSION_MISMATCH
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 201,
+      imageVersion: 3,
+      polarity: "both",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: true
+    });
+
+    expect(responses).toHaveLength(1);
+    expect(responses[0].msg.type).toBe("error");
+    if (responses[0].msg.type === "error") {
+      expect(responses[0].msg.requestId).toBe(201);
+      expect(responses[0].msg.code).toBe("IMAGE_VERSION_MISMATCH");
+    }
+
+    // Recover by syncing source image and retrying
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 3,
+      imageRgba: rgba.slice().buffer,
+      width,
+      height
+    });
+
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 202,
+      imageVersion: 3,
+      polarity: "both",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: true
+    });
+
+    expect(responses).toHaveLength(2);
+    const { msg, transfer } = responses[1];
+    expect(msg.type).toBe("patchResult");
+    const expected = detectDustAndScratches(rgba, width, height, {
+      polarity: "both",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: true
+    });
+    if (msg.type === "patchResult") {
+      expect(msg.requestId).toBe(202);
+      expect(msg.regionCount).toBe(expected.regionCount);
+      expect(msg.regionCount).toBe(2);
+      expect(msg.rect).toEqual(expected.patch!.rect);
+      expect(new Uint8Array(msg.data!)).toEqual(expected.patch!.data);
+      expect(transfer).toEqual([msg.data]);
     }
   });
 });

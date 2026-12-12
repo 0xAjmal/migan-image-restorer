@@ -1,4 +1,5 @@
 import type { MorphOp } from "../types/document";
+import { detectDustAndScratches, type DefectPolarity } from "../utils/defectDetection";
 import type { Rect } from "../utils/maskRoi";
 import {
   applyMorphToRoiRgba,
@@ -34,6 +35,16 @@ export type MaskWorkerRequest =
       tolerance: number;
     }
   | {
+      type: "detectDefects";
+      requestId: number;
+      imageVersion: number;
+      polarity: DefectPolarity;
+      sensitivity: number;
+      maxSize: number;
+      scratchBoost: boolean;
+      scopeRect?: Rect | null;
+    }
+  | {
       type: "morph";
       requestId: number;
       roiRgba: ArrayBuffer;
@@ -48,6 +59,7 @@ export type MaskWorkerResponse =
       requestId: number;
       rect: Rect | null;
       data: ArrayBuffer | null;
+      regionCount?: number;
     }
   | {
       type: "morphResult";
@@ -93,7 +105,7 @@ export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
         return;
       }
 
-      if (msg.type === "floodFill" || msg.type === "colorRange") {
+      if (msg.type === "floodFill" || msg.type === "colorRange" || msg.type === "detectDefects") {
         if (!cachedImage || cachedImage.imageVersion !== msg.imageVersion) {
           postMessage({
             type: "error",
@@ -103,6 +115,42 @@ export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
               ? `Mask worker image version mismatch (requested ${msg.imageVersion}, cached ${cachedImage.imageVersion}).`
               : `Mask worker has no cached source image for version ${msg.imageVersion}.`
           });
+          return;
+        }
+
+        if (msg.type === "detectDefects") {
+          const { patch, regionCount } = detectDustAndScratches(
+            cachedImage.rgba,
+            cachedImage.width,
+            cachedImage.height,
+            {
+              polarity: msg.polarity,
+              sensitivity: msg.sensitivity,
+              maxSize: msg.maxSize,
+              scratchBoost: msg.scratchBoost,
+              scopeRect: msg.scopeRect
+            }
+          );
+          if (patch) {
+            postMessage(
+              {
+                type: "patchResult",
+                requestId: msg.requestId,
+                rect: patch.rect,
+                data: patch.data.buffer,
+                regionCount
+              },
+              [patch.data.buffer]
+            );
+          } else {
+            postMessage({
+              type: "patchResult",
+              requestId: msg.requestId,
+              rect: null,
+              data: null,
+              regionCount: 0
+            });
+          }
           return;
         }
 
