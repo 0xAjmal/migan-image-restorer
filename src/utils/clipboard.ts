@@ -1,3 +1,4 @@
+import { isAllowedRasterImageMimeType, normalizeImageMimeType } from "./fileImport";
 import { formatPrimaryShortcut, type NavigatorPlatformLike } from "./platform";
 
 export type ClipboardErrorCode =
@@ -50,7 +51,7 @@ export interface ClipboardEventLike {
 const PREFERRED_IMAGE_TYPES = ["image/png", "image/webp", "image/jpeg", "image/bmp", "image/gif"];
 
 function mimeToExtension(mimeType: string): string {
-  const normalized = mimeType.toLowerCase().split(";")[0].trim();
+  const normalized = normalizeImageMimeType(mimeType);
   switch (normalized) {
     case "image/jpeg":
     case "image/jpg":
@@ -61,6 +62,8 @@ function mimeToExtension(mimeType: string): string {
       return "bmp";
     case "image/gif":
       return "gif";
+    case "image/avif":
+      return "avif";
     case "image/png":
     default:
       return "png";
@@ -118,10 +121,13 @@ export function extractImageFromClipboardEvent(event: ClipboardEventLike): File 
   if (data.items) {
     for (let i = 0; i < data.items.length; i++) {
       const item = data.items[i];
-      if (item.kind === "file" && item.type.startsWith("image/")) {
+      if (item.kind === "file" && isAllowedRasterImageMimeType(item.type)) {
         const file = item.getAsFile();
         if (file) {
-          return ensureNamedImageFile(file, item.type, file.name);
+          if (file.type.trim().length > 0 && !isAllowedRasterImageMimeType(file.type)) {
+            continue;
+          }
+          return ensureNamedImageFile(file, normalizeImageMimeType(item.type), file.name);
         }
       }
     }
@@ -130,8 +136,8 @@ export function extractImageFromClipboardEvent(event: ClipboardEventLike): File 
   if (data.files) {
     for (let i = 0; i < data.files.length; i++) {
       const file = data.files[i];
-      if (file.type.startsWith("image/")) {
-        return ensureNamedImageFile(file, file.type, file.name);
+      if (isAllowedRasterImageMimeType(file.type)) {
+        return ensureNamedImageFile(file, normalizeImageMimeType(file.type), file.name);
       }
     }
   }
@@ -153,13 +159,22 @@ export async function readImageFromClipboard(
   try {
     const items = await nav!.clipboard!.read!();
     for (const item of items) {
-      const imageTypes = item.types.filter(t => t.startsWith("image/"));
+      const imageTypes = item.types.filter(isAllowedRasterImageMimeType);
       if (imageTypes.length === 0) continue;
 
-      const chosenType =
-        PREFERRED_IMAGE_TYPES.find(t => imageTypes.includes(t)) ?? imageTypes[0];
+      let chosenType = imageTypes[0];
+      for (const preferred of PREFERRED_IMAGE_TYPES) {
+        const match = imageTypes.find(t => normalizeImageMimeType(t) === preferred);
+        if (match) {
+          chosenType = match;
+          break;
+        }
+      }
       const blob = await item.getType(chosenType);
-      return ensureNamedImageFile(blob, chosenType);
+      if (blob.type.trim().length > 0 && !isAllowedRasterImageMimeType(blob.type)) {
+        continue;
+      }
+      return ensureNamedImageFile(blob, normalizeImageMimeType(chosenType));
     }
 
     throw new ClipboardError("no-image", "No image found on the clipboard.");

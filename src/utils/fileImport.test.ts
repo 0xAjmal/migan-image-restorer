@@ -38,6 +38,40 @@ describe("image file detection and MIME fallback", () => {
     expect(resolveImageMimeType(makeFile("custom.bin", "image/avif; charset=binary"))).toBe("image/avif");
     expect(resolveImageFormatLabel(makeFile("custom.bin", "image/avif"))).toBe("AVIF");
   });
+
+  it("rejects image/svg+xml and other non-raster MIME types even with raster filenames", () => {
+    const svgMarkup =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#000"/></svg>';
+    const svgFile = new File([svgMarkup], "sample.svg", { type: "image/svg+xml" });
+    const spoofedPngSvg = new File([svgMarkup], "sample.png", { type: "image/svg+xml" });
+    const parameterizedSvg = new File([svgMarkup], "sample.png", {
+      type: "IMAGE/SVG+XML; charset=utf-8"
+    });
+    const emptyTypeSvg = new File([svgMarkup], "sample.svg", { type: "" });
+    const tiffFile = makeFile("scan.tiff", "image/tiff");
+    const icoFile = makeFile("favicon.ico", "image/x-icon");
+
+    expect(isSupportedImageFile(svgFile)).toBe(false);
+    expect(isSupportedImageFile(spoofedPngSvg)).toBe(false);
+    expect(isSupportedImageFile(parameterizedSvg)).toBe(false);
+    expect(isSupportedImageFile(emptyTypeSvg)).toBe(false);
+    expect(isSupportedImageFile(tiffFile)).toBe(false);
+    expect(isSupportedImageFile(icoFile)).toBe(false);
+
+    expect(resolveImageMimeType(svgFile)).not.toBe("image/svg+xml");
+    expect(resolveImageMimeType(spoofedPngSvg)).not.toBe("image/svg+xml");
+    expect(resolveImageMimeType(parameterizedSvg)).not.toBe("image/svg+xml");
+    expect(resolveImageMimeType(emptyTypeSvg)).not.toBe("image/svg+xml");
+  });
+
+  it("accepts all allowlisted raster MIME types including with MIME parameters", () => {
+    expect(isSupportedImageFile(makeFile("a.png", "image/png; charset=binary"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("b.jpg", "image/jpeg"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("c.webp", "image/webp"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("d.bmp", "image/bmp"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("e.gif", "image/gif"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("f.avif", "image/avif; charset=binary"))).toBe(true);
+  });
 });
 
 describe("routeDroppedFiles", () => {
@@ -103,5 +137,29 @@ describe("routeDroppedFiles", () => {
       { busy: false, batchRunning: false }
     );
     expect(result.action).toBe("unsupported");
+  });
+
+  it("rejects image/svg+xml files in multi-file drops even with .png filenames", () => {
+    const svgMarkup =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#000"/></svg>';
+    const svg1 = new File([svgMarkup], "sample.svg", { type: "image/svg+xml" });
+    const svg2 = new File([svgMarkup], "sample-2.svg", { type: "image/svg+xml" });
+    const spoofedPng = new File([svgMarkup], "spoofed.png", { type: "image/svg+xml" });
+
+    expect(routeDroppedFiles([svg1, svg2], { busy: false, batchRunning: false }).action).toBe(
+      "unsupported"
+    );
+    expect(routeDroppedFiles([svg1, spoofedPng], { busy: false, batchRunning: false }).action).toBe(
+      "unsupported"
+    );
+
+    const validPng = makeFile("valid.png", "image/png");
+    expect(
+      routeDroppedFiles([svg1, validPng, spoofedPng], { busy: false, batchRunning: false })
+    ).toEqual({
+      action: "open-batch",
+      files: [validPng],
+      skippedCount: 2
+    });
   });
 });
