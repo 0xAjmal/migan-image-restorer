@@ -135,6 +135,7 @@ import {
   expandCanvasForOutpaint,
   fillTransparentForInpaint,
   flipCanvas,
+  getDefaultAdjustmentValue,
   isDefaultAdjustments,
   resizeCanvas,
   rgbToHex,
@@ -143,6 +144,7 @@ import {
   type ChannelKey,
   type ExpandBgMode,
   type HistogramData,
+  type NumericAdjustmentKey,
   type PreviewAdjustmentContext,
   type ResizeMode
 } from "./utils/imageOps";
@@ -639,6 +641,10 @@ export default function App() {
   const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
   const [straightenDeg, setStraightenDeg] = useState(0);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
+  const resetAdjSlider = useCallback((key: NumericAdjustmentKey) => {
+    const defaultVal = getDefaultAdjustmentValue(key);
+    setAdj(a => (a[key] === defaultVal ? a : { ...a, [key]: defaultVal }));
+  }, []);
   const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl">("basic");
   const [colorChannel, setColorChannel] = useState<ChannelKey>("rgb");
   const [adjMaskOnly, setAdjMaskOnly] = useState(false);
@@ -8601,24 +8607,24 @@ export default function App() {
                             <div className="tone-group-label">Tone Recovery</div>
                             <div className="adj-sliders-col">
                               <label className="slider-field">
-                                <span>Shadows <b className={adj.shadows !== 0 ? "changed" : ""}>{formatSignedValue(adj.shadows)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.shadows} onChange={e => setAdj(a => ({ ...a, shadows: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("shadows")}>Shadows <b className={adj.shadows !== 0 ? "changed" : ""}>{formatSignedValue(adj.shadows)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.shadows} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, shadows: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("shadows")} />
                               </label>
                               <label className="slider-field">
-                                <span>Highlights <b className={adj.highlights !== 0 ? "changed" : ""}>{formatSignedValue(adj.highlights)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.highlights} onChange={e => setAdj(a => ({ ...a, highlights: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("highlights")}>Highlights <b className={adj.highlights !== 0 ? "changed" : ""}>{formatSignedValue(adj.highlights)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.highlights} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, highlights: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("highlights")} />
                               </label>
                               <label className="slider-field">
-                                <span>Whites <b className={adj.whites !== 0 ? "changed" : ""}>{formatSignedValue(adj.whites)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.whites} onChange={e => setAdj(a => ({ ...a, whites: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("whites")}>Whites <b className={adj.whites !== 0 ? "changed" : ""}>{formatSignedValue(adj.whites)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.whites} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, whites: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("whites")} />
                               </label>
                               <label className="slider-field">
-                                <span>Blacks <b className={adj.blacks !== 0 ? "changed" : ""}>{formatSignedValue(adj.blacks)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.blacks} onChange={e => setAdj(a => ({ ...a, blacks: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("blacks")}>Blacks <b className={adj.blacks !== 0 ? "changed" : ""}>{formatSignedValue(adj.blacks)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.blacks} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, blacks: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("blacks")} />
                               </label>
                               <label className="slider-field">
-                                <span>Vibrance <b className={adj.vibrance !== 0 ? "changed" : ""}>{formatSignedValue(adj.vibrance)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.vibrance} onChange={e => setAdj(a => ({ ...a, vibrance: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("vibrance")}>Vibrance <b className={adj.vibrance !== 0 ? "changed" : ""}>{formatSignedValue(adj.vibrance)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.vibrance} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, vibrance: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("vibrance")} />
                               </label>
                             </div>
                           </div>
@@ -8626,40 +8632,40 @@ export default function App() {
                           <div className="tone-group">
                             <div className="adj-sliders-col">
                               <label className="slider-field">
-                                <span>Brightness <b className={adj.brightness !== 0 ? "changed" : ""}>{formatSignedValue(adj.brightness)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.brightness} onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("brightness")}>Brightness <b className={adj.brightness !== 0 ? "changed" : ""}>{formatSignedValue(adj.brightness)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.brightness} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, brightness: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("brightness")} />
                               </label>
                               <label className="slider-field">
-                                <span>Contrast <b className={adj.contrast !== 0 ? "changed" : ""}>{formatSignedValue(adj.contrast)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.contrast} onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("contrast")}>Contrast <b className={adj.contrast !== 0 ? "changed" : ""}>{formatSignedValue(adj.contrast)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.contrast} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, contrast: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("contrast")} />
                               </label>
                               <label className="slider-field">
-                                <span>Saturation <b className={adj.saturation !== 0 ? "changed" : ""}>{formatSignedValue(adj.saturation)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.saturation} onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("saturation")}>Saturation <b className={adj.saturation !== 0 ? "changed" : ""}>{formatSignedValue(adj.saturation)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.saturation} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, saturation: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("saturation")} />
                               </label>
                               <label className="slider-field">
-                                <span>Exposure <b className={adj.exposure !== 0 ? "changed" : ""}>{formatSignedValue(adj.exposure)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.exposure} onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("exposure")}>Exposure <b className={adj.exposure !== 0 ? "changed" : ""}>{formatSignedValue(adj.exposure)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.exposure} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, exposure: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("exposure")} />
                               </label>
                               <label className="slider-field">
-                                <span>Temp <b className={adj.temperature !== 0 ? "changed" : ""}>{formatSignedValue(adj.temperature)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.temperature} onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("temperature")}>Temp <b className={adj.temperature !== 0 ? "changed" : ""}>{formatSignedValue(adj.temperature)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.temperature} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, temperature: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("temperature")} />
                               </label>
                               <label className="slider-field">
-                                <span>Tint <b className={adj.tint !== 0 ? "changed" : ""}>{formatSignedValue(adj.tint)}</b></span>
-                                <input type="range" min={-100} max={100} value={adj.tint} onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("tint")}>Tint <b className={adj.tint !== 0 ? "changed" : ""}>{formatSignedValue(adj.tint)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.tint} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("tint")} />
                               </label>
                               <label className="slider-field">
-                                <span>Vignette <b className={adj.vignette !== 0 ? "changed" : ""}>{adj.vignette}%</b></span>
-                                <input type="range" min={0} max={100} value={adj.vignette} onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("vignette")}>Vignette <b className={adj.vignette !== 0 ? "changed" : ""}>{adj.vignette}%</b></span>
+                                <input type="range" min={0} max={100} value={adj.vignette} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("vignette")} />
                               </label>
                               <label className="slider-field">
-                                <span>Blur <b className={adj.blur !== 0 ? "changed" : ""}>{adj.blur}px</b></span>
-                                <input type="range" min={0} max={20} value={adj.blur} onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("blur")}>Blur <b className={adj.blur !== 0 ? "changed" : ""}>{adj.blur}px</b></span>
+                                <input type="range" min={0} max={20} value={adj.blur} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, blur: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("blur")} />
                               </label>
                               <label className="slider-field">
-                                <span>Pixelate <b className={adj.pixelate > 1 ? "changed" : ""}>{adj.pixelate}px</b></span>
-                                <input type="range" min={1} max={40} value={adj.pixelate} onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("pixelate")}>Pixelate <b className={adj.pixelate > 1 ? "changed" : ""}>{adj.pixelate}px</b></span>
+                                <input type="range" min={1} max={40} value={adj.pixelate} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, pixelate: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("pixelate")} />
                               </label>
                             </div>
                           </div>

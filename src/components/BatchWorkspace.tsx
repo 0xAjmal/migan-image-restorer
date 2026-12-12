@@ -28,10 +28,12 @@ import {
 import { findMatchingPresetId, sanitizeAdjustments, type ColorPreset } from "../utils/colorPresets";
 import {
   DEFAULT_ADJUSTMENTS,
+  getDefaultAdjustmentValue,
   isDefaultCurves,
   isDefaultHsl,
   isDefaultLevels,
   type AdjustmentValues,
+  type NumericAdjustmentKey,
   type ResizeMode
 } from "../utils/imageOps";
 
@@ -314,6 +316,13 @@ export function BatchWorkspace({
         adjustments: { ...recipe.color.adjustments, ...patch }
       }
     });
+  }
+
+  function resetBatchAdj(key: NumericAdjustmentKey) {
+    if (running) return;
+    const defaultVal = getDefaultAdjustmentValue(key);
+    if (recipe.color.adjustments[key] === defaultVal) return;
+    updateAdj({ [key]: defaultVal });
   }
 
   function updateTransform(patch: Partial<BatchRecipe["transform"]>) {
@@ -1230,63 +1239,63 @@ export function BatchWorkspace({
                 </div>
                 <div className="tone-group-label">Tone Recovery</div>
                 <div className="adj-sliders">
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("shadows")}>
                     Shadows <b>{recipe.color.adjustments.shadows}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.shadows} disabled={running} onChange={e => updateAdj({ shadows: Number(e.target.value) })} />
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.shadows} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ shadows: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("shadows"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("highlights")}>
                     Highlights <b>{recipe.color.adjustments.highlights}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.highlights} disabled={running} onChange={e => updateAdj({ highlights: Number(e.target.value) })} />
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.highlights} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ highlights: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("highlights"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("whites")}>
                     Whites <b>{recipe.color.adjustments.whites}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.whites} disabled={running} onChange={e => updateAdj({ whites: Number(e.target.value) })} />
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.whites} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ whites: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("whites"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("blacks")}>
                     Blacks <b>{recipe.color.adjustments.blacks}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.blacks} disabled={running} onChange={e => updateAdj({ blacks: Number(e.target.value) })} />
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.blacks} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ blacks: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("blacks"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("vibrance")}>
                     Vibrance <b>{recipe.color.adjustments.vibrance}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.vibrance} disabled={running} onChange={e => updateAdj({ vibrance: Number(e.target.value) })} />
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.vibrance} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ vibrance: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("vibrance"); }} />
                   </label>
                 </div>
                 <div className="adj-sliders">
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("brightness")}>
                     Brightness <b>{recipe.color.adjustments.brightness}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.brightness} disabled={running} onChange={e => updateAdj({ brightness: Number(e.target.value) })} />
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.brightness} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ brightness: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("brightness"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("contrast")}>
                     Contrast <b>{recipe.color.adjustments.contrast}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.contrast} disabled={running} onChange={e => updateAdj({ contrast: Number(e.target.value) })} />
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.contrast} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ contrast: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("contrast"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("saturation")}>
                     Saturation <b>{recipe.color.adjustments.saturation}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.saturation} disabled={running} onChange={e => updateAdj({ saturation: Number(e.target.value) })} />
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.saturation} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ saturation: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("saturation"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("exposure")}>
                     Exposure <b>{recipe.color.adjustments.exposure}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.exposure} disabled={running} onChange={e => updateAdj({ exposure: Number(e.target.value) })} />
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.exposure} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ exposure: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("exposure"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("temperature")}>
                     Warmth <b>{recipe.color.adjustments.temperature}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.temperature} disabled={running} onChange={e => updateAdj({ temperature: Number(e.target.value) })} />
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.temperature} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ temperature: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("temperature"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("tint")}>
                     Tint <b>{recipe.color.adjustments.tint}</b>
-                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.tint} disabled={running} onChange={e => updateAdj({ tint: Number(e.target.value) })} />
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.tint} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ tint: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("tint"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("vignette")}>
                     Vignette <b>{recipe.color.adjustments.vignette}%</b>
-                    <input type="range" min={0} max={100} value={recipe.color.adjustments.vignette} disabled={running} onChange={e => updateAdj({ vignette: Number(e.target.value) })} />
+                    <input type="range" min={0} max={100} value={recipe.color.adjustments.vignette} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ vignette: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("vignette"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("blur")}>
                     Blur <b>{recipe.color.adjustments.blur}px</b>
-                    <input type="range" min={0} max={20} value={recipe.color.adjustments.blur} disabled={running} onChange={e => updateAdj({ blur: Number(e.target.value) })} />
+                    <input type="range" min={0} max={20} value={recipe.color.adjustments.blur} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ blur: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("blur"); }} />
                   </label>
-                  <label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("pixelate")}>
                     Pixelate <b>{recipe.color.adjustments.pixelate}px</b>
-                    <input type="range" min={1} max={40} value={recipe.color.adjustments.pixelate} disabled={running} onChange={e => updateAdj({ pixelate: Number(e.target.value) })} />
+                    <input type="range" min={1} max={40} value={recipe.color.adjustments.pixelate} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ pixelate: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("pixelate"); }} />
                   </label>
                 </div>
               </div>
