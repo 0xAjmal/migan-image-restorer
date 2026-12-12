@@ -1,0 +1,442 @@
+import { encodeCanvas, formatBytes, type ExportFormat } from "./exportImage";
+import { prepareExportBlob, type PrepareExportDeps, type PrepareExportResult } from "./exportOps";
+import { clampDimension } from "./exportValidation";
+import { resizeCanvas, type ResizeMode } from "./imageOps";
+import {
+  buildDeterministicOutputName,
+  createZipBlob,
+  deduplicateFilenames,
+  type ZipEntryInput
+} from "./zipPackager";
+
+export interface ExportPresetDefinition {
+  id: string;
+  label: string;
+  shortLabel: string;
+  slug: string;
+  aspectLabel: string;
+  w?: number;
+  h?: number;
+}
+
+export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
+  {
+    id: "current",
+    label: "Current working size",
+    shortLabel: "Current size",
+    slug: "original",
+    aspectLabel: "Orig"
+  },
+  {
+    id: "ig-post",
+    label: "Instagram Post (1080 × 1080)",
+    shortLabel: "Instagram Post",
+    slug: "instagram-post",
+    aspectLabel: "1:1",
+    w: 1080,
+    h: 1080
+  },
+  {
+    id: "ig-portrait",
+    label: "Instagram Portrait (1080 × 1350)",
+    shortLabel: "Instagram Portrait",
+    slug: "instagram-portrait",
+    aspectLabel: "4:5",
+    w: 1080,
+    h: 1350
+  },
+  {
+    id: "ig-story",
+    label: "Instagram Story (1080 × 1920)",
+    shortLabel: "Instagram Story",
+    slug: "instagram-story",
+    aspectLabel: "9:16",
+    w: 1080,
+    h: 1920
+  },
+  {
+    id: "yt-thumb",
+    label: "YouTube Thumbnail (1280 × 720)",
+    shortLabel: "YouTube Thumbnail",
+    slug: "youtube-thumbnail",
+    aspectLabel: "16:9",
+    w: 1280,
+    h: 720
+  },
+  {
+    id: "x-post",
+    label: "X / Twitter Post (1600 × 900)",
+    shortLabel: "X / Twitter Post",
+    slug: "x-twitter-post",
+    aspectLabel: "16:9",
+    w: 1600,
+    h: 900
+  },
+  {
+    id: "full-hd",
+    label: "Full HD (1920 × 1080)",
+    shortLabel: "Full HD",
+    slug: "full-hd",
+    aspectLabel: "16:9",
+    w: 1920,
+    h: 1080
+  },
+  {
+    id: "uhd-4k",
+    label: "4K UHD (3840 × 2160)",
+    shortLabel: "4K UHD",
+    slug: "4k-uhd",
+    aspectLabel: "16:9",
+    w: 3840,
+    h: 2160
+  }
+];
+
+export const SOCIAL_PACK_PRESET_IDS: ReadonlyArray<string> = [
+  "ig-post",
+  "ig-portrait",
+  "ig-story",
+  "yt-thumb"
+];
+
+export const HD_4K_PACK_PRESET_IDS: ReadonlyArray<string> = ["full-hd", "uhd-4k"];
+
+export const SCALE_MULTIPLIERS = [1, 2, 3] as const;
+export type ScaleMultiplier = (typeof SCALE_MULTIPLIERS)[number];
+
+export interface ExportPackVariant {
+  id: string;
+  label: string;
+  slug: string;
+  width: number;
+  height: number;
+}
+
+export interface ExportPackProgress {
+  phase: "rendering" | "packaging";
+  current: number;
+  completed: number;
+  total: number;
+  variantLabel?: string;
+}
+
+export interface ExportPackEntryResult {
+  variantId: string;
+  label: string;
+  fileName: string;
+  width: number;
+  height: number;
+  size: number;
+  effectiveQuality: number | null;
+  note: string;
+}
+
+export interface ExportImagePackOptions {
+  sourceCanvas: HTMLCanvasElement;
+  variants: ReadonlyArray<ExportPackVariant>;
+  baseName: string;
+  resizeMode: ResizeMode;
+  bgColor: string;
+  format: ExportFormat;
+  quality: number;
+  targetKb?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: ExportPackProgress) => void;
+}
+
+export interface ExportImagePackDeps {
+  prepareExport?: (
+    options: Parameters<typeof prepareExportBlob>[0],
+    deps?: PrepareExportDeps
+  ) => Promise<PrepareExportResult>;
+  resize?: typeof resizeCanvas;
+  encode?: typeof encodeCanvas;
+  createZip?: typeof createZipBlob;
+}
+
+export interface ExportImagePackResult {
+  zipBlob: Blob;
+  archiveName: string;
+  entries: ExportPackEntryResult[];
+  totalBytes: number;
+  summaryNote: string;
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+}
+
+function disposeCanvas(canvas: HTMLCanvasElement, sourceCanvas: HTMLCanvasElement): void {
+  if (canvas === sourceCanvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+export function buildPresetVariant(
+  preset: ExportPresetDefinition,
+  sourceWidth: number,
+  sourceHeight: number
+): ExportPackVariant {
+  return {
+    id: `preset:${preset.id}`,
+    label: preset.shortLabel,
+    slug: preset.slug,
+    width: clampDimension(preset.w ?? sourceWidth),
+    height: clampDimension(preset.h ?? sourceHeight)
+  };
+}
+
+export function buildScaleVariant(
+  sourceWidth: number,
+  sourceHeight: number,
+  scale: ScaleMultiplier
+): ExportPackVariant {
+  const width = clampDimension(sourceWidth * scale);
+  const height = clampDimension(sourceHeight * scale);
+  return {
+    id: `scale:${scale}x`,
+    label: `${scale}x scale`,
+    slug: `${scale}x`,
+    width,
+    height
+  };
+}
+
+export function sanitizeArchiveBaseName(rawName: string): string {
+  const cleaned = rawName
+    .replace(/^.*[\\/]/, "")
+    .replace(/\.[^.]+$/, "")
+    .replace(/[\x00-\x1f<>:"/\\|?*]+/g, "_")
+    .trim();
+  return cleaned || "migan-export";
+}
+
+export function buildPackVariantFilename(
+  baseName: string,
+  variant: Pick<ExportPackVariant, "slug">,
+  actualWidth: number,
+  actualHeight: number,
+  format: ExportFormat
+): string {
+  const safeSlug = variant.slug
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const suffix = `-${safeSlug || "variant"}-${actualWidth}x${actualHeight}`;
+  return buildDeterministicOutputName(baseName, suffix, format);
+}
+
+export function summarizePackTargetNotes(
+  entries: ReadonlyArray<Pick<ExportPackEntryResult, "note">>,
+  targetKb: number
+): string {
+  const total = entries.length;
+  if (total === 0) return "";
+
+  let fittedCount = 0;
+  let exceededCount = 0;
+  let pngUnsupportedCount = 0;
+  let otherCount = 0;
+
+  for (const entry of entries) {
+    const note = entry.note.trim();
+    if (!note) continue;
+    if (note.startsWith("Fitted to ")) {
+      fittedCount += 1;
+    } else if (note.includes("still exceeds")) {
+      exceededCount += 1;
+    } else if (note.includes("lossless PNG cannot target file size")) {
+      pngUnsupportedCount += 1;
+    } else {
+      otherCount += 1;
+    }
+  }
+
+  if (fittedCount === 0 && exceededCount === 0 && pngUnsupportedCount === 0 && otherCount === 0) {
+    return "";
+  }
+
+  const targetLabel = targetKb > 0 ? `${targetKb} KB` : "target size";
+  const parts: string[] = [];
+
+  if (pngUnsupportedCount > 0) {
+    parts.push(
+      `Lossless PNG cannot target ${targetLabel} (${pngUnsupportedCount} of ${total} exceeded limit)`
+    );
+  }
+  if (fittedCount > 0) {
+    parts.push(
+      `${fittedCount} of ${total} ${fittedCount === 1 ? "variant" : "variants"} fitted to ${targetLabel}`
+    );
+  }
+  if (exceededCount > 0) {
+    parts.push(
+      `${exceededCount} of ${total} ${exceededCount === 1 ? "variant" : "variants"} still exceeded ${targetLabel}`
+    );
+  }
+  if (otherCount > 0 && parts.length === 0) {
+    parts.push(`${otherCount} of ${total} variants reported export adjustments`);
+  }
+
+  return `${parts.join("; ")}.`;
+}
+
+/**
+ * Sequentially renders each selected variant via `prepareExportBlob`, immediately disposes
+ * temporary resized canvases after each encode, bypasses the 1-slot preview `exportCache`,
+ * and packages all variants into a single collision-free STORE ZIP archive.
+ */
+export async function exportImagePack(
+  options: ExportImagePackOptions,
+  deps: ExportImagePackDeps = {}
+): Promise<ExportImagePackResult> {
+  const {
+    sourceCanvas,
+    variants,
+    baseName,
+    resizeMode,
+    bgColor,
+    format,
+    quality,
+    targetKb = 0,
+    signal,
+    onProgress
+  } = options;
+
+  throwIfAborted(signal);
+  if (variants.length === 0) {
+    throw new Error("Select at least one size variant to export a pack.");
+  }
+
+  const prepareExport = deps.prepareExport ?? prepareExportBlob;
+  const baseResize = deps.resize ?? resizeCanvas;
+  const baseEncode = deps.encode ?? encodeCanvas;
+  const createZip = deps.createZip ?? createZipBlob;
+
+  const total = variants.length;
+  const rawNames: string[] = [];
+  const blobs: Blob[] = [];
+  const rawEntries: Omit<ExportPackEntryResult, "fileName">[] = [];
+  let totalBytes = 0;
+
+  for (let i = 0; i < total; i++) {
+    throwIfAborted(signal);
+    const variant = variants[i];
+    const targetWidth = clampDimension(variant.width);
+    const targetHeight = clampDimension(variant.height);
+
+    onProgress?.({
+      phase: "rendering",
+      current: i + 1,
+      completed: i,
+      total,
+      variantLabel: variant.label
+    });
+
+    const allocatedCanvases: HTMLCanvasElement[] = [];
+    const trackedResize: typeof resizeCanvas = (src, w, h, mode, bg) => {
+      throwIfAborted(signal);
+      const canvas = baseResize(src, w, h, mode, bg);
+      if (canvas !== sourceCanvas) {
+        allocatedCanvases.push(canvas);
+      }
+      return canvas;
+    };
+
+    const trackedEncode: typeof encodeCanvas = async (canvas, fmt, q) => {
+      throwIfAborted(signal);
+      const encoded = await baseEncode(canvas, fmt, q);
+      throwIfAborted(signal);
+      return encoded;
+    };
+
+    let result: PrepareExportResult;
+    try {
+      // Intentionally omit `cache` so pack exports bypass the 1-slot preview exportCache.
+      result = await prepareExport(
+        {
+          sourceCanvas,
+          width: targetWidth,
+          height: targetHeight,
+          resizeMode,
+          bgColor,
+          format,
+          quality,
+          targetKb,
+          signal
+        },
+        {
+          resize: trackedResize,
+          encode: trackedEncode
+        }
+      );
+    } finally {
+      for (const canvas of allocatedCanvases) {
+        disposeCanvas(canvas, sourceCanvas);
+      }
+    }
+
+    throwIfAborted(signal);
+
+    const fileName = buildPackVariantFilename(baseName, variant, result.width, result.height, format);
+    rawNames.push(fileName);
+    blobs.push(result.blob);
+    totalBytes += result.blob.size;
+    rawEntries.push({
+      variantId: variant.id,
+      label: variant.label,
+      width: result.width,
+      height: result.height,
+      size: result.blob.size,
+      effectiveQuality: result.effectiveQuality,
+      note: result.note
+    });
+  }
+
+  throwIfAborted(signal);
+
+  onProgress?.({
+    phase: "packaging",
+    current: total,
+    completed: total,
+    total
+  });
+
+  const uniqueNames = deduplicateFilenames(rawNames);
+  const zipInputs: ZipEntryInput[] = uniqueNames.map((name, idx) => ({
+    name,
+    blob: blobs[idx]
+  }));
+
+  const zipBlob = await createZip(zipInputs);
+  throwIfAborted(signal);
+
+  const entries: ExportPackEntryResult[] = rawEntries.map((entry, idx) => ({
+    ...entry,
+    fileName: uniqueNames[idx]
+  }));
+
+  const targetSummary = summarizePackTargetNotes(entries, targetKb);
+  const packSummary = `Exported ${entries.length} ${entries.length === 1 ? "size" : "sizes"} in ZIP archive (${formatBytes(zipBlob.size)}).`;
+  const summaryNote = targetSummary ? `${packSummary} ${targetSummary}` : packSummary;
+
+  const safeBase = sanitizeArchiveBaseName(baseName);
+  return {
+    zipBlob,
+    archiveName: `${safeBase}-pack.zip`,
+    entries,
+    totalBytes,
+    summaryNote
+  };
+}
