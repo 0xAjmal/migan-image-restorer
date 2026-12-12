@@ -268,7 +268,13 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
     cutout: {
       enabled: asBool(cutoutRaw.enabled, DEFAULT_BATCH_RECIPE.cutout.enabled),
       threshold: clampNumber(cutoutRaw.threshold, 0, 100, DEFAULT_BATCH_RECIPE.cutout.threshold),
-      feather: clampNumber(cutoutRaw.feather, 0, 20, DEFAULT_BATCH_RECIPE.cutout.feather)
+      feather: clampNumber(cutoutRaw.feather, 0, 20, DEFAULT_BATCH_RECIPE.cutout.feather),
+      ...(cutoutRaw.shiftEdge !== undefined
+        ? { shiftEdge: clampNumber(cutoutRaw.shiftEdge, -10, 10, 0) }
+        : {}),
+      ...(cutoutRaw.decontaminate !== undefined
+        ? { decontaminate: clampNumber(cutoutRaw.decontaminate, 0, 100, 0) }
+        : {})
     },
     enhancement: {
       enabled: asBool(enhRaw.enabled, DEFAULT_BATCH_RECIPE.enhancement.enabled),

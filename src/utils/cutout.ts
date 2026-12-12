@@ -200,11 +200,108 @@ export function boxBlurAlphaInto(
 export interface RefineAlphaScratch {
   blurTmp?: Uint8ClampedArray;
   blurDst?: Uint8ClampedArray;
+  morphDeque?: Int32Array;
+}
+
+/**
+ * Fast O(w*h) separable 1D sliding-window morphological erode (shiftPx < 0) or dilate (shiftPx > 0)
+ * using a monotonic deque with clamped border replication. Writes into caller-supplied `tmp` and `dst`
+ * without per-frame allocations when `deque` (length >= Math.max(w, h)) is provided.
+ */
+export function morphShiftAlphaInto(
+  src: Uint8ClampedArray,
+  tmp: Uint8ClampedArray,
+  dst: Uint8ClampedArray,
+  w: number,
+  h: number,
+  shiftPx: number,
+  deque?: Int32Array
+): Uint8ClampedArray {
+  const total = w * h;
+  if (total <= 0) return dst;
+  const r = Number.isFinite(shiftPx) ? Math.round(Math.abs(shiftPx)) : 0;
+  if (r <= 0) {
+    if (dst !== src) {
+      dst.set(src.length === total ? src : src.subarray(0, total));
+    }
+    return dst;
+  }
+
+  const isDilate = shiftPx > 0;
+  const maxDim = Math.max(w, h);
+  const dq = deque && deque.length >= maxDim ? deque : new Int32Array(maxDim);
+
+  // Horizontal pass: src -> tmp
+  const initEndX = Math.min(w - 1, r);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let head = 0;
+    let tail = 0;
+    for (let k = 0; k <= initEndX; k++) {
+      const v = src[row + k];
+      if (isDilate) {
+        while (head < tail && src[row + dq[tail - 1]] <= v) tail--;
+      } else {
+        while (head < tail && src[row + dq[tail - 1]] >= v) tail--;
+      }
+      dq[tail++] = k;
+    }
+    for (let x = 0; x < w; x++) {
+      if (x > 0) {
+        const addX = x + r;
+        if (addX < w) {
+          const v = src[row + addX];
+          if (isDilate) {
+            while (head < tail && src[row + dq[tail - 1]] <= v) tail--;
+          } else {
+            while (head < tail && src[row + dq[tail - 1]] >= v) tail--;
+          }
+          dq[tail++] = addX;
+        }
+        if (dq[head] < x - r) head++;
+      }
+      tmp[row + x] = src[row + dq[head]];
+    }
+  }
+
+  // Vertical pass: tmp -> dst
+  const initEndY = Math.min(h - 1, r);
+  for (let x = 0; x < w; x++) {
+    let head = 0;
+    let tail = 0;
+    for (let k = 0; k <= initEndY; k++) {
+      const v = tmp[k * w + x];
+      if (isDilate) {
+        while (head < tail && tmp[dq[tail - 1] * w + x] <= v) tail--;
+      } else {
+        while (head < tail && tmp[dq[tail - 1] * w + x] >= v) tail--;
+      }
+      dq[tail++] = k;
+    }
+    for (let y = 0; y < h; y++) {
+      if (y > 0) {
+        const addY = y + r;
+        if (addY < h) {
+          const v = tmp[addY * w + x];
+          if (isDilate) {
+            while (head < tail && tmp[dq[tail - 1] * w + x] <= v) tail--;
+          } else {
+            while (head < tail && tmp[dq[tail - 1] * w + x] >= v) tail--;
+          }
+          dq[tail++] = addY;
+        }
+        if (dq[head] < y - r) head++;
+      }
+      dst[y * w + x] = tmp[dq[head] * w + x];
+    }
+  }
+
+  return dst;
 }
 
 /**
  * Refines a raw [0..255] alpha matte into caller-supplied `outMatte` without per-frame allocations
- * when `scratch.blurTmp` and `scratch.blurDst` are provided.
+ * when `scratch.blurTmp`, `scratch.blurDst`, and `scratch.morphDeque` are provided.
  */
 export function refineAlphaMatteInto(
   rawAlpha: Uint8ClampedArray,
@@ -214,7 +311,8 @@ export function refineAlphaMatteInto(
   thresholdPct: number,
   featherPx: number,
   touchupRgba?: Uint8ClampedArray,
-  scratch?: RefineAlphaScratch
+  scratch?: RefineAlphaScratch,
+  shiftEdgePx = 0
 ): Uint8ClampedArray {
   const total = width * height;
   const t = Math.max(0, Math.min(100, thresholdPct)) / 100;
@@ -239,6 +337,12 @@ export function refineAlphaMatteInto(
       else if (a >= high) outMatte[i] = 255;
       else outMatte[i] = Math.round((a * invRange) * 255);
     }
+  }
+
+  if (Number.isFinite(shiftEdgePx) && Math.round(Math.abs(shiftEdgePx)) > 0) {
+    const morphTmp =
+      scratch?.blurTmp && scratch.blurTmp.length >= total ? scratch.blurTmp : new Uint8ClampedArray(total);
+    morphShiftAlphaInto(outMatte, morphTmp, outMatte, width, height, shiftEdgePx, scratch?.morphDeque);
   }
 
   if (featherPx > 0) {
@@ -267,8 +371,9 @@ export function refineAlphaMatteInto(
 /**
  * Refines a raw [0..255] alpha matte using:
  * 1. Endpoint-preserving alpha threshold (50% = identity, <50% expands subject, >50% chokes fringe).
- * 2. Separable 2-pass feather blur when `featherPx > 0`.
- * 3. Optional Keep/Remove touch-up RGBA buffer (R channel = target alpha 0|255, A channel = brush strength 0..255).
+ * 2. Optional morphological shift edge (erode when <0, dilate when >0).
+ * 3. Separable 2-pass feather blur when `featherPx > 0`.
+ * 4. Optional Keep/Remove touch-up RGBA buffer (R channel = target alpha 0|255, A channel = brush strength 0..255).
  */
 export function refineAlphaMatte(
   rawAlpha: Uint8ClampedArray,
@@ -276,10 +381,173 @@ export function refineAlphaMatte(
   height: number,
   thresholdPct: number,
   featherPx: number,
-  touchupRgba?: Uint8ClampedArray
+  touchupRgba?: Uint8ClampedArray,
+  shiftEdgePx = 0
 ): Uint8ClampedArray {
   const matte = new Uint8ClampedArray(width * height);
-  return refineAlphaMatteInto(rawAlpha, matte, width, height, thresholdPct, featherPx, touchupRgba);
+  return refineAlphaMatteInto(rawAlpha, matte, width, height, thresholdPct, featherPx, touchupRgba, undefined, shiftEdgePx);
+}
+
+export const DEFAULT_DECONTAMINATE_RADIUS = 6;
+
+export interface DecontaminateScratch {
+  accumTmp?: Int32Array;
+}
+
+/**
+ * Separable O(w*h) alpha-weighted foreground color decontamination writing into caller-supplied `out`.
+ * Estimates unmixed foreground RGB from nearby opaque subject pixels and blends it into semi-transparent
+ * boundary pixels (`1 <= matte[p] <= 254`). Fully opaque (`255`) and fully transparent (`0`) pixels
+ * and all alpha channels are left untouched.
+ */
+export function decontaminateForegroundRgbaInto<T extends Uint8ClampedArray>(
+  srcRgba: Uint8ClampedArray,
+  matte: Uint8ClampedArray,
+  out: T,
+  w: number,
+  h: number,
+  amountPct: number,
+  radius: number = DEFAULT_DECONTAMINATE_RADIUS,
+  scratch?: DecontaminateScratch
+): T {
+  const total = w * h;
+  const byteLen = total * 4;
+  const clampedAmount = Number.isFinite(amountPct) ? Math.max(0, Math.min(100, amountPct)) : 0;
+  if (total <= 0 || clampedAmount <= 0 || !Number.isFinite(radius) || radius <= 0) {
+    if (out !== srcRgba && total > 0) {
+      out.set(srcRgba.length === byteLen ? srcRgba : srcRgba.subarray(0, byteLen));
+    }
+    return out;
+  }
+
+  const r = Math.max(1, Math.min(64, Math.round(radius)));
+  const strength = clampedAmount / 100;
+  const invStrength = 1 - strength;
+  const tmp =
+    scratch?.accumTmp && scratch.accumTmp.length >= byteLen ? scratch.accumTmp : new Int32Array(byteLen);
+
+  // Horizontal pass: accumulate alpha-weighted RGB and weight in exact Int32 sums
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    let sumW = 0;
+
+    for (let k = -r; k <= r; k++) {
+      const sx = k < 0 ? 0 : k >= w ? w - 1 : k;
+      const p = row + sx;
+      const idx = p * 4;
+      const effA = srcRgba[idx + 3] === 255 ? matte[p] : Math.round((matte[p] * srcRgba[idx + 3]) / 255);
+      const wt = effA === 255 ? 255 : Math.floor((effA * effA * effA) / 65025);
+      if (wt > 0) {
+        sumR += srcRgba[idx] * wt;
+        sumG += srcRgba[idx + 1] * wt;
+        sumB += srcRgba[idx + 2] * wt;
+        sumW += wt;
+      }
+    }
+
+    for (let x = 0; x < w; x++) {
+      const outIdx = (row + x) * 4;
+      tmp[outIdx] = sumR;
+      tmp[outIdx + 1] = sumG;
+      tmp[outIdx + 2] = sumB;
+      tmp[outIdx + 3] = sumW;
+
+      const remX = x - r < 0 ? 0 : x - r;
+      const addX = x + r + 1 >= w ? w - 1 : x + r + 1;
+      if (addX !== remX) {
+        const remP = row + remX;
+        const remIdx = remP * 4;
+        const remA = srcRgba[remIdx + 3] === 255 ? matte[remP] : Math.round((matte[remP] * srcRgba[remIdx + 3]) / 255);
+        const remW = remA === 255 ? 255 : Math.floor((remA * remA * remA) / 65025);
+        if (remW > 0) {
+          sumR -= srcRgba[remIdx] * remW;
+          sumG -= srcRgba[remIdx + 1] * remW;
+          sumB -= srcRgba[remIdx + 2] * remW;
+          sumW -= remW;
+        }
+
+        const addP = row + addX;
+        const addIdx = addP * 4;
+        const addA = srcRgba[addIdx + 3] === 255 ? matte[addP] : Math.round((matte[addP] * srcRgba[addIdx + 3]) / 255);
+        const addW = addA === 255 ? 255 : Math.floor((addA * addA * addA) / 65025);
+        if (addW > 0) {
+          sumR += srcRgba[addIdx] * addW;
+          sumG += srcRgba[addIdx + 1] * addW;
+          sumB += srcRgba[addIdx + 2] * addW;
+          sumW += addW;
+        }
+      }
+    }
+  }
+
+  // Vertical pass: finish 2D weighted box sum and blend into semi-transparent boundary pixels only
+  for (let x = 0; x < w; x++) {
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    let sumW = 0;
+
+    for (let k = -r; k <= r; k++) {
+      const sy = k < 0 ? 0 : k >= h ? h - 1 : k;
+      const tIdx = (sy * w + x) * 4;
+      sumR += tmp[tIdx];
+      sumG += tmp[tIdx + 1];
+      sumB += tmp[tIdx + 2];
+      sumW += tmp[tIdx + 3];
+    }
+
+    for (let y = 0; y < h; y++) {
+      const p = y * w + x;
+      const idx = p * 4;
+      const m = matte[p];
+      if (m > 0 && m < 255 && sumW > 0) {
+        const estR = sumR / sumW;
+        const estG = sumG / sumW;
+        const estB = sumB / sumW;
+        out[idx] = Math.round(srcRgba[idx] * invStrength + estR * strength);
+        out[idx + 1] = Math.round(srcRgba[idx + 1] * invStrength + estG * strength);
+        out[idx + 2] = Math.round(srcRgba[idx + 2] * invStrength + estB * strength);
+        out[idx + 3] = srcRgba[idx + 3];
+      } else {
+        out[idx] = srcRgba[idx];
+        out[idx + 1] = srcRgba[idx + 1];
+        out[idx + 2] = srcRgba[idx + 2];
+        out[idx + 3] = srcRgba[idx + 3];
+      }
+
+      const remY = y - r < 0 ? 0 : y - r;
+      const addY = y + r + 1 >= h ? h - 1 : y + r + 1;
+      if (addY !== remY) {
+        const remIdx = (remY * w + x) * 4;
+        const addIdx = (addY * w + x) * 4;
+        sumR += tmp[addIdx] - tmp[remIdx];
+        sumG += tmp[addIdx + 1] - tmp[remIdx + 1];
+        sumB += tmp[addIdx + 2] - tmp[remIdx + 2];
+        sumW += tmp[addIdx + 3] - tmp[remIdx + 3];
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Convenience wrapper allocating an exclusively owned ArrayBuffer-backed RGBA buffer with
+ * foreground color decontamination applied to semi-transparent matte pixels.
+ */
+export function decontaminateForegroundRgba(
+  srcRgba: Uint8ClampedArray,
+  matte: Uint8ClampedArray,
+  w: number,
+  h: number,
+  amountPct: number,
+  radius: number = DEFAULT_DECONTAMINATE_RADIUS
+): Uint8ClampedArray<ArrayBuffer> {
+  const out = new Uint8ClampedArray(w * h * 4);
+  return decontaminateForegroundRgbaInto(srcRgba, matte, out, w, h, amountPct, radius);
 }
 
 /**
@@ -318,6 +586,16 @@ export function scaleFeatherForProxy(featherPx: number, scale: number): number {
   const safeScale = Number.isFinite(scale) && scale > 0 ? Math.min(1, scale) : 1;
   if (safeScale >= 1) return featherPx;
   return Math.max(1, featherPx * safeScale);
+}
+
+/**
+ * Scales signed full-resolution Shift edge radius to proxy space while preserving sign and
+ * keeping at least a 1px shift when `shiftEdgePx !== 0` so subtle edge shifts remain visible.
+ */
+export function scaleShiftEdgeForProxy(shiftEdgePx: number, scale: number): number {
+  if (!Number.isFinite(shiftEdgePx) || shiftEdgePx === 0) return 0;
+  const sign = shiftEdgePx < 0 ? -1 : 1;
+  return sign * scaleFeatherForProxy(Math.abs(shiftEdgePx), scale);
 }
 
 /**
@@ -589,7 +867,9 @@ export interface CutoutPreviewContext {
     thresholdPct: number,
     touchupCanvas?: HTMLCanvasElement | null,
     compositeOptions?: CutoutCompositeOptions,
-    backgroundCanvas?: HTMLCanvasElement | null
+    backgroundCanvas?: HTMLCanvasElement | null,
+    shiftEdgePx?: number,
+    decontaminatePct?: number
   ): HTMLCanvasElement | null;
   dispose(): void;
 }
@@ -619,6 +899,9 @@ export function createCutoutPreviewContext(
   let matte: Uint8ClampedArray | null = null;
   let blurTmp: Uint8ClampedArray | null = null;
   let blurDst: Uint8ClampedArray | null = null;
+  let morphDeque: Int32Array | null = null;
+  let decontamRgba: Uint8ClampedArray | null = null;
+  let decontamTmp: Int32Array | null = null;
   let shadowAlpha: Uint8ClampedArray | null = null;
   let outputImageData: ImageData | null = null;
 
@@ -630,8 +913,12 @@ export function createCutoutPreviewContext(
   let matteValid = false;
   let lastFeatherPx = Number.NaN;
   let lastThresholdPct = Number.NaN;
+  let lastShiftEdgePx = Number.NaN;
   let lastMatteTouchupCanvas: HTMLCanvasElement | null = null;
   let lastMatteTouchupVersion = -1;
+
+  let decontamValid = false;
+  let lastDecontaminatePct = Number.NaN;
 
   let blurredSourceRgba: Uint8ClampedArray | null = null;
   let lastBlurRadius = -1;
@@ -653,6 +940,9 @@ export function createCutoutPreviewContext(
       matte &&
       blurTmp &&
       blurDst &&
+      morphDeque &&
+      decontamRgba &&
+      decontamTmp &&
       shadowAlpha
     ) {
       return;
@@ -676,6 +966,9 @@ export function createCutoutPreviewContext(
     matte = new Uint8ClampedArray(total);
     blurTmp = new Uint8ClampedArray(total);
     blurDst = new Uint8ClampedArray(total);
+    morphDeque = new Int32Array(Math.max(nextW, nextH));
+    decontamRgba = new Uint8ClampedArray(total * 4);
+    decontamTmp = new Int32Array(total * 4);
     shadowAlpha = new Uint8ClampedArray(total);
 
     if (touchupProxyCanvas) {
@@ -695,6 +988,7 @@ export function createCutoutPreviewContext(
     lastTouchupCanvas = null;
 
     matteValid = false;
+    decontamValid = false;
     blurredSourceRgba = null;
     lastBlurRadius = -1;
 
@@ -743,6 +1037,7 @@ export function createCutoutPreviewContext(
         : resizeAlphaUint8(rawAlpha, srcCanvas.width, srcCanvas.height, nextW, nextH);
 
     matteValid = false;
+    decontamValid = false;
     blurredSourceRgba = null;
     lastBlurRadius = -1;
   }
@@ -839,6 +1134,7 @@ export function createCutoutPreviewContext(
     touchupValid = false;
     touchupVersion += 1;
     matteValid = false;
+    decontamValid = false;
   }
 
   function render(
@@ -846,7 +1142,9 @@ export function createCutoutPreviewContext(
     thresholdPct: number,
     touchupCanvas?: HTMLCanvasElement | null,
     compositeOptions?: CutoutCompositeOptions,
-    backgroundCanvas?: HTMLCanvasElement | null
+    backgroundCanvas?: HTMLCanvasElement | null,
+    shiftEdgePx = 0,
+    decontaminatePct = 0
   ): HTMLCanvasElement | null {
     if (
       !baseSrcData ||
@@ -857,6 +1155,9 @@ export function createCutoutPreviewContext(
       !matte ||
       !blurTmp ||
       !blurDst ||
+      !morphDeque ||
+      !decontamRgba ||
+      !decontamTmp ||
       !shadowAlpha
     ) {
       return null;
@@ -867,25 +1168,63 @@ export function createCutoutPreviewContext(
       !matteValid ||
       lastFeatherPx !== featherPx ||
       lastThresholdPct !== thresholdPct ||
+      lastShiftEdgePx !== shiftEdgePx ||
       lastMatteTouchupCanvas !== nextTouchupCanvas ||
       lastMatteTouchupVersion !== touchupVersion;
 
     if (needsMatteRefine) {
       const scaledFeather = scaleFeatherForProxy(featherPx, scale);
+      const scaledShiftEdge = scaleShiftEdgeForProxy(shiftEdgePx, scale);
       const activeTouchup = nextTouchupCanvas ? ensureTouchup(nextTouchupCanvas) : undefined;
-      refineAlphaMatteInto(proxyRawAlpha, matte, width, height, thresholdPct, scaledFeather, activeTouchup, {
-        blurTmp,
-        blurDst
-      });
+      refineAlphaMatteInto(
+        proxyRawAlpha,
+        matte,
+        width,
+        height,
+        thresholdPct,
+        scaledFeather,
+        activeTouchup,
+        {
+          blurTmp,
+          blurDst,
+          morphDeque
+        },
+        scaledShiftEdge
+      );
       matteValid = true;
+      decontamValid = false;
       lastFeatherPx = featherPx;
       lastThresholdPct = thresholdPct;
+      lastShiftEdgePx = shiftEdgePx;
       lastMatteTouchupCanvas = nextTouchupCanvas;
       lastMatteTouchupVersion = touchupVersion;
     }
 
+    let fgRgba: Uint8ClampedArray = baseSrcData.data;
+    if (decontaminatePct > 0) {
+      if (!decontamValid || lastDecontaminatePct !== decontaminatePct) {
+        const scaledDecontamRadius = scaleFeatherForProxy(DEFAULT_DECONTAMINATE_RADIUS, scale);
+        decontaminateForegroundRgbaInto(
+          baseSrcData.data,
+          matte,
+          decontamRgba,
+          width,
+          height,
+          decontaminatePct,
+          scaledDecontamRadius,
+          { accumTmp: decontamTmp }
+        );
+        decontamValid = true;
+        lastDecontaminatePct = decontaminatePct;
+      }
+      fgRgba = decontamRgba;
+    } else {
+      decontamValid = false;
+      lastDecontaminatePct = 0;
+    }
+
     if (!compositeOptions) {
-      applyAlphaMatteToRgbaInto(baseSrcData.data, matte, outputImageData.data, width * height);
+      applyAlphaMatteToRgbaInto(fgRgba, matte, outputImageData.data, width * height);
     } else {
       const safeScale = Number.isFinite(scale) && scale > 0 ? Math.min(1, scale) : 1;
       const backdrop = compositeOptions.backdrop;
@@ -915,7 +1254,7 @@ export function createCutoutPreviewContext(
         : undefined;
 
       compositeCutoutRgbaInto(
-        baseSrcData.data,
+        fgRgba,
         matte,
         outputImageData.data,
         width,
@@ -964,6 +1303,9 @@ export function createCutoutPreviewContext(
     matte = null;
     blurTmp = null;
     blurDst = null;
+    morphDeque = null;
+    decontamRgba = null;
+    decontamTmp = null;
     shadowAlpha = null;
     outputImageData = null;
     touchupRgba = null;
@@ -973,8 +1315,11 @@ export function createCutoutPreviewContext(
     matteValid = false;
     lastFeatherPx = Number.NaN;
     lastThresholdPct = Number.NaN;
+    lastShiftEdgePx = Number.NaN;
     lastMatteTouchupCanvas = null;
     lastMatteTouchupVersion = -1;
+    decontamValid = false;
+    lastDecontaminatePct = Number.NaN;
     blurredSourceRgba = null;
     lastBlurRadius = -1;
     bgRgba = null;

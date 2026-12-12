@@ -1,6 +1,6 @@
 import { WorkerInferenceError, type WorkerErrorPayload } from "../types/inference";
 import { applySharpenAndGrain } from "./compositing";
-import { applyAlphaMatteToRgba, refineAlphaMatte } from "./cutout";
+import { applyAlphaMatteToRgba, decontaminateForegroundRgba, refineAlphaMatte } from "./cutout";
 import { encodeCanvasWithTargetSize, type ExportFormat } from "./exportImage";
 import {
   applyCanvasAdjustments,
@@ -69,6 +69,8 @@ export interface BatchRecipe {
     enabled: boolean;
     threshold: number;
     feather: number;
+    shiftEdge?: number;
+    decontaminate?: number;
   };
   enhancement: {
     enabled: boolean;
@@ -986,14 +988,22 @@ export class BatchQueueRunner {
           if (signal.aborted) throw new BatchCancelledError();
 
           const rawAlpha = new Uint8ClampedArray(cutoutRes.alpha);
+          const shiftEdge = recipe.cutout.shiftEdge ?? 0;
+          const decontaminate = recipe.cutout.decontaminate ?? 0;
           const refinedMatte = refineAlphaMatte(
             rawAlpha,
             cutoutRes.width,
             cutoutRes.height,
             recipe.cutout.threshold,
-            recipe.cutout.feather
+            recipe.cutout.feather,
+            undefined,
+            shiftEdge
           );
-          const cutoutRgba = applyAlphaMatteToRgba(srcRgba, refinedMatte);
+          const fgRgba =
+            decontaminate > 0
+              ? decontaminateForegroundRgba(srcRgba, refinedMatte, cutoutRes.width, cutoutRes.height, decontaminate)
+              : srcRgba;
+          const cutoutRgba = applyAlphaMatteToRgba(fgRgba, refinedMatte);
           const next = createCanvasFromRgbaFn(
             cutoutRgba.buffer as ArrayBuffer,
             cutoutRes.width,
