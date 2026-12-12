@@ -503,69 +503,6 @@ export function blurRgba(srcRgba: Uint8ClampedArray, w: number, h: number, radiu
   return boxBlurRgbaPass(boxBlurRgbaPass(srcRgba, w, h, passRadius), w, h, passRadius);
 }
 
-/**
- * Generates an opaque linear or radial gradient backdrop RGBA buffer.
- * Linear angles follow the CSS linear-gradient convention (0deg = bottom-to-top, 90deg = left-to-right, 135deg = top-left to bottom-right).
- */
-export function generateGradientBackdrop(
-  w: number,
-  h: number,
-  startColor: string,
-  endColor: string,
-  type: CutoutGradientType = "linear",
-  angleDeg: number = 135
-): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(w * h * 4);
-  const [sr, sg, sb] = parseHexColor(startColor, [253, 243, 231]);
-  const [er, eg, eb] = parseHexColor(endColor, [224, 145, 109]);
-  const dr = er - sr;
-  const dg = eg - sg;
-  const db = eb - sb;
-
-  if (type === "radial") {
-    const cx = (w - 1) / 2;
-    const cy = (h - 1) / 2;
-    const maxDist = Math.max(1e-6, Math.hypot(cx, cy));
-    for (let y = 0; y < h; y++) {
-      const dy = y - cy;
-      const row = y * w;
-      for (let x = 0; x < w; x++) {
-        const t = Math.min(1, Math.hypot(x - cx, dy) / maxDist);
-        const idx = (row + x) * 4;
-        out[idx] = Math.round(sr + dr * t);
-        out[idx + 1] = Math.round(sg + dg * t);
-        out[idx + 2] = Math.round(sb + db * t);
-        out[idx + 3] = 255;
-      }
-    }
-    return out;
-  }
-
-  const rad = (angleDeg * Math.PI) / 180;
-  const dirX = Math.sin(rad);
-  const dirY = -Math.cos(rad);
-  const halfExtent = Math.max(1e-6, 0.5 * (Math.abs(dirX) + Math.abs(dirY)));
-  const invW = w > 1 ? 1 / (w - 1) : 0;
-  const invH = h > 1 ? 1 / (h - 1) : 0;
-
-  for (let y = 0; y < h; y++) {
-    const ny = h > 1 ? y * invH - 0.5 : 0;
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const nx = w > 1 ? x * invW - 0.5 : 0;
-      const proj = nx * dirX + ny * dirY;
-      const t = Math.max(0, Math.min(1, (proj + halfExtent) / (2 * halfExtent)));
-      const idx = (row + x) * 4;
-      out[idx] = Math.round(sr + dr * t);
-      out[idx + 1] = Math.round(sg + dg * t);
-      out[idx + 2] = Math.round(sb + db * t);
-      out[idx + 3] = 255;
-    }
-  }
-
-  return out;
-}
-
 export interface CutoutPreviewContextOptions {
   createCanvas?: () => HTMLCanvasElement;
 }
@@ -1066,19 +1003,6 @@ export function createDropShadowAlphaInto(
   }
 
   return outAlpha;
-}
-
-/**
- * Generates an offset, blurred single-channel [0..255] drop shadow alpha buffer from a refined subject matte.
- */
-export function createDropShadowAlpha(
-  matte: Uint8ClampedArray,
-  w: number,
-  h: number,
-  shadow: CutoutDropShadowOptions
-): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(w * h);
-  return createDropShadowAlphaInto(matte, out, w, h, shadow);
 }
 
 export interface CompositeCutoutScratch {

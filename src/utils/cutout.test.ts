@@ -7,9 +7,7 @@ import {
   compositeCutoutRgba,
   compositeCutoutRgbaInto,
   createCutoutPreviewContext,
-  createDropShadowAlpha,
   createDropShadowAlphaInto,
-  generateGradientBackdrop,
   hasTransparency,
   matteToMaskCanvasRgba,
   parseHexColor,
@@ -463,13 +461,33 @@ describe("createCutoutPreviewContext", () => {
   });
 
   it("generates and composites linear and radial gradient backdrops", () => {
-    const linear = generateGradientBackdrop(3, 1, "#000000", "#ffffff", "linear", 90);
+    const emptySrc3x1 = new Uint8ClampedArray(3 * 4);
+    const zeroMatte3x1 = new Uint8ClampedArray(3);
+    const linear = compositeCutoutRgbaInto(emptySrc3x1, zeroMatte3x1, new Uint8ClampedArray(3 * 4), 3, 1, {
+      backdrop: {
+        mode: "gradient",
+        gradientType: "linear",
+        gradientStart: "#000000",
+        gradientEnd: "#ffffff",
+        gradientAngle: 90
+      }
+    });
     expect(Array.from(linear.slice(0, 4))).toEqual([0, 0, 0, 255]);
     expect(linear[4]).toBeGreaterThan(100);
     expect(linear[4]).toBeLessThan(155);
     expect(Array.from(linear.slice(8, 12))).toEqual([255, 255, 255, 255]);
 
-    const radial = generateGradientBackdrop(3, 3, "#ff0000", "#0000ff", "radial", 0);
+    const emptySrc3x3 = new Uint8ClampedArray(3 * 3 * 4);
+    const zeroMatte3x3 = new Uint8ClampedArray(3 * 3);
+    const radial = compositeCutoutRgbaInto(emptySrc3x3, zeroMatte3x3, new Uint8ClampedArray(3 * 3 * 4), 3, 3, {
+      backdrop: {
+        mode: "gradient",
+        gradientType: "radial",
+        gradientStart: "#ff0000",
+        gradientEnd: "#0000ff",
+        gradientAngle: 0
+      }
+    });
     // Center pixel (1,1) = index 4 should be start color (#ff0000)
     expect(Array.from(radial.slice(16, 20))).toEqual([255, 0, 0, 255]);
     // Corner pixel (0,0) = index 0 should be end color (#0000ff)
@@ -534,7 +552,7 @@ describe("createCutoutPreviewContext", () => {
     matte[1 * w + 1] = 255;
 
     const shadow = { enabled: true, opacity: 50, blur: 0, offsetX: 2, offsetY: 1, color: "#000000" };
-    const shadowAlpha = createDropShadowAlpha(matte, w, h, shadow);
+    const shadowAlpha = createDropShadowAlphaInto(matte, new Uint8ClampedArray(w * h), w, h, shadow);
     // Offset (+2, +1) moves (1,1) to (3,2)
     expect(shadowAlpha[2 * w + 3]).toBe(128);
     expect(shadowAlpha[1 * w + 1]).toBe(0);
@@ -681,7 +699,7 @@ describe("createCutoutPreviewContext", () => {
 
     // createDropShadowAlphaInto clears stale shadow pixels when reused
     const shadow = { enabled: true, opacity: 60, blur: 2, offsetX: 1, offsetY: 1 };
-    const expectedShadow = createDropShadowAlpha(matte, w, h, shadow);
+    const expectedShadow = createDropShadowAlphaInto(matte, new Uint8ClampedArray(total), w, h, shadow);
     scratch.shadowAlpha.fill(255);
     const actualShadow = createDropShadowAlphaInto(matte, scratch.shadowAlpha, w, h, shadow, scratch);
     expect(actualShadow).toBe(scratch.shadowAlpha);
