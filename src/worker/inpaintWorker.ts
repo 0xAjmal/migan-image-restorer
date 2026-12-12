@@ -19,12 +19,15 @@ import {
   blendRestoredFaceOntoImage,
   blendRestoredRgba,
   decodeYuNetDetections,
+  doesAlignedFaceOverlapMask,
   estimateSimilarityTransform,
   extractAlignedFaceTensor,
   FACE_RESTORE_INPUT_SIZE,
   FFHQ_TEMPLATE_512,
   prepareYuNetInput,
   YUNET_INPUT_SIZE,
+  type DetectedFace,
+  type FaceRestoreTarget,
   type YuNetRawOutputs
 } from "../utils/faceRestore";
 import { verifyIntegrity } from "../utils/sha256";
@@ -221,6 +224,18 @@ interface EnhanceRequest {
   maskRgba?: ArrayBuffer;
 }
 
+interface FaceDetectRequest {
+  type: "faceDetect";
+  requestId: number;
+  ortPath: string;
+  engine: Engine;
+  width: number;
+  height: number;
+  imageRgba: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
+}
+
 interface FaceRestoreRequest {
   type: "faceRestore";
   requestId: number;
@@ -232,6 +247,7 @@ interface FaceRestoreRequest {
   blendPct: number;
   imageRgba: ArrayBuffer;
   maskRgba?: ArrayBuffer;
+  faces?: FaceRestoreTarget[];
   sessionCreateTimeoutMs?: number;
   inferenceTimeoutMs?: number;
 }
@@ -322,6 +338,7 @@ interface CancelRequest {
 type WorkerRequest =
   | InpaintRequest
   | EnhanceRequest
+  | FaceDetectRequest
   | FaceRestoreRequest
   | SharpenRequest
   | HealRequest
@@ -965,31 +982,23 @@ async function handleEnhance(msg: EnhanceRequest, onEngineResolved?: (engine: En
   );
 }
 
-async function handleFaceRestore(
-  msg: FaceRestoreRequest,
+async function runYuNetFaceDetection(
+  requestId: number,
+  ortPath: string,
+  requestedEngine: Engine,
+  srcRgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  sessionCreateTimeoutMs: number,
+  inferenceTimeoutMs: number,
   onEngineResolved?: (engine: Engine) => void,
   onModelKeyChange?: (key: ModelKey) => void
-) {
-  const { width: w, height: h, requestId, fidelityPct, blendPct } = msg;
-  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
-  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
-  const pixels = w * h;
-  if (pixels > MAX_OUTPUT_PIXELS) {
-    throw new Error(
-      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
-    );
-  }
-
-  throwIfCancelled(requestId);
-  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
-  const maskRgba = msg.maskRgba ? new Uint8ClampedArray(msg.maskRgba) : undefined;
-
-  // Stage 1: Local ONNX face detection (YuNet)
+): Promise<{ faces: DetectedFace[]; effectiveEngine: Engine }> {
   onModelKeyChange?.("faceDetect");
   let { session: detectSession, effectiveEngine: detectEngine } = await getSession(
     requestId,
-    msg.ortPath,
-    msg.engine,
+    ortPath,
+    requestedEngine,
     FACE_DETECT_MODEL,
     sessionCreateTimeoutMs
   );
@@ -1005,7 +1014,6 @@ async function handleFaceRestore(
   const { data: yunetData, scale: yunetScale } = prepareYuNetInput(srcRgba, w, h, YUNET_INPUT_SIZE);
   const detectInTensor = new ort.Tensor("float32", yunetData, [1, 3, YUNET_INPUT_SIZE, YUNET_INPUT_SIZE]);
   let detectOutputs: Record<string, ort.Tensor> | undefined;
-  let faces: ReturnType<typeof decodeYuNetDetections> = [];
 
   try {
     const runDetect = async (activeSession: ort.InferenceSession, eng: Engine) => {
@@ -1033,7 +1041,7 @@ async function handleFaceRestore(
         });
         const fallback = await getSession(
           requestId,
-          msg.ortPath,
+          ortPath,
           "wasm",
           FACE_DETECT_MODEL,
           sessionCreateTimeoutMs
@@ -1066,7 +1074,8 @@ async function handleFaceRestore(
       rawHeads[head] = tensor.data as Float32Array;
     }
 
-    faces = decodeYuNetDetections(rawHeads as YuNetRawOutputs, w, h, yunetScale);
+    const faces = decodeYuNetDetections(rawHeads as YuNetRawOutputs, w, h, yunetScale);
+    return { faces, effectiveEngine: detectEngine };
   } finally {
     detectInTensor.dispose();
     if (detectOutputs) {
@@ -1075,12 +1084,153 @@ async function handleFaceRestore(
       }
     }
   }
+}
+
+async function handleFaceDetect(
+  msg: FaceDetectRequest,
+  onEngineResolved?: (engine: Engine) => void,
+  onModelKeyChange?: (key: ModelKey) => void
+) {
+  const { width: w, height: h, requestId } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
 
   throwIfCancelled(requestId);
-  if (faces.length === 0) {
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+  const { faces, effectiveEngine } = await runYuNetFaceDetection(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    srcRgba,
+    w,
+    h,
+    sessionCreateTimeoutMs,
+    inferenceTimeoutMs,
+    onEngineResolved,
+    onModelKeyChange
+  );
+
+  throwIfCancelled(requestId);
+  self.postMessage({
+    type: "faceDetected",
+    requestId,
+    faces,
+    width: w,
+    height: h,
+    engine: effectiveEngine
+  });
+}
+
+async function handleFaceRestore(
+  msg: FaceRestoreRequest,
+  onEngineResolved?: (engine: Engine) => void,
+  onModelKeyChange?: (key: ModelKey) => void
+) {
+  const { width: w, height: h, requestId, fidelityPct, blendPct } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
+
+  throwIfCancelled(requestId);
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+  const maskRgba = msg.maskRgba ? new Uint8ClampedArray(msg.maskRgba) : undefined;
+
+  let preferredRestoreEngine: Engine = msg.engine;
+  let targets: FaceRestoreTarget[];
+
+  if (Array.isArray(msg.faces)) {
+    targets = msg.faces.map(target => ({
+      face: target.face,
+      fidelityPct: Number.isFinite(target.fidelityPct) ? target.fidelityPct : fidelityPct,
+      blendPct: Number.isFinite(target.blendPct) ? target.blendPct : blendPct
+    }));
+  } else {
+    // Stage 1: Local ONNX face detection (YuNet) when caller did not provide pre-detected faces
+    const detected = await runYuNetFaceDetection(
+      requestId,
+      msg.ortPath,
+      msg.engine,
+      srcRgba,
+      w,
+      h,
+      sessionCreateTimeoutMs,
+      inferenceTimeoutMs,
+      onEngineResolved,
+      onModelKeyChange
+    );
+    preferredRestoreEngine = detected.effectiveEngine;
+    targets = detected.faces.map(face => ({
+      face,
+      fidelityPct,
+      blendPct
+    }));
+  }
+
+  throwIfCancelled(requestId);
+  if (targets.length === 0) {
     const unchanged = new Uint8ClampedArray(srcRgba);
     self.postMessage(
-      { type: "result", requestId, rgba: unchanged.buffer, width: w, height: h, facesDetected: 0 },
+      {
+        type: "result",
+        requestId,
+        rgba: unchanged.buffer,
+        width: w,
+        height: h,
+        facesDetected: 0,
+        facesRestored: 0,
+        facesSkippedByMask: 0
+      },
+      { transfer: [unchanged.buffer] }
+    );
+    return;
+  }
+
+  // Pre-compute alignment and skip faces with zero masked pixels BEFORE loading CodeFormer
+  const activeWork: Array<{
+    target: FaceRestoreTarget;
+    srcToAligned: ReturnType<typeof estimateSimilarityTransform>;
+  }> = [];
+  let facesSkippedByMask = 0;
+
+  for (const target of targets) {
+    const srcToAligned = estimateSimilarityTransform(
+      target.face.landmarks,
+      FFHQ_TEMPLATE_512,
+      target.face,
+      FACE_RESTORE_INPUT_SIZE
+    );
+    if (maskRgba && !doesAlignedFaceOverlapMask(srcToAligned, maskRgba, w, h, FACE_RESTORE_INPUT_SIZE)) {
+      facesSkippedByMask += 1;
+      continue;
+    }
+    activeWork.push({ target, srcToAligned });
+  }
+
+  throwIfCancelled(requestId);
+  if (activeWork.length === 0) {
+    const unchanged = new Uint8ClampedArray(srcRgba);
+    self.postMessage(
+      {
+        type: "result",
+        requestId,
+        rgba: unchanged.buffer,
+        width: w,
+        height: h,
+        facesDetected: targets.length,
+        facesRestored: 0,
+        facesSkippedByMask
+      },
       { transfer: [unchanged.buffer] }
     );
     return;
@@ -1091,7 +1241,7 @@ async function handleFaceRestore(
   let { session: restoreSession, effectiveEngine: restoreEngine } = await getSession(
     requestId,
     msg.ortPath,
-    detectEngine,
+    preferredRestoreEngine,
     FACE_RESTORE_MODEL,
     sessionCreateTimeoutMs
   );
@@ -1099,20 +1249,20 @@ async function handleFaceRestore(
   throwIfCancelled(requestId);
 
   const outRgba = new Uint8ClampedArray(srcRgba);
-  const clampedFidelity = Math.max(0, Math.min(1, fidelityPct / 100));
 
-  for (let i = 0; i < faces.length; i++) {
+  for (let i = 0; i < activeWork.length; i++) {
     throwIfCancelled(requestId);
-    const face = faces[i];
+    const { target, srcToAligned } = activeWork[i];
+    const clampedFidelity = Math.max(0, Math.min(1, target.fidelityPct / 100));
+    const faceBlendPct = Math.max(0, Math.min(100, target.blendPct));
     self.postMessage({
       type: "tileProgress",
       requestId,
       current: i + 1,
-      total: faces.length,
-      message: `Restoring face ${i + 1} / ${faces.length} (${restoreEngine.toUpperCase()})…`
+      total: activeWork.length,
+      message: `Restoring face ${i + 1} / ${activeWork.length} (${restoreEngine.toUpperCase()})…`
     });
 
-    const srcToAligned = estimateSimilarityTransform(face.landmarks, FFHQ_TEMPLATE_512, face, FACE_RESTORE_INPUT_SIZE);
     const cropTensorData = extractAlignedFaceTensor(srcRgba, w, h, srcToAligned, FACE_RESTORE_INPUT_SIZE);
 
     const xTensor = new ort.Tensor("float32", cropTensorData, [1, 3, FACE_RESTORE_INPUT_SIZE, FACE_RESTORE_INPUT_SIZE]);
@@ -1138,7 +1288,7 @@ async function handleFaceRestore(
         return runWithTimeout(
           activeSession.run(buildFeeds(activeSession)),
           inferenceTimeoutMs,
-          `Face restoration inference ${i + 1}/${faces.length} (${eng.toUpperCase()})`
+          `Face restoration inference ${i + 1}/${activeWork.length} (${eng.toUpperCase()})`
         );
       };
 
@@ -1195,7 +1345,7 @@ async function handleFaceRestore(
         h,
         yTensor.data as Float32Array,
         srcToAligned,
-        blendPct,
+        faceBlendPct,
         maskRgba,
         FACE_RESTORE_INPUT_SIZE
       );
@@ -1212,7 +1362,16 @@ async function handleFaceRestore(
 
   throwIfCancelled(requestId);
   self.postMessage(
-    { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h, facesDetected: faces.length },
+    {
+      type: "result",
+      requestId,
+      rgba: outRgba.buffer,
+      width: w,
+      height: h,
+      facesDetected: targets.length,
+      facesRestored: activeWork.length,
+      facesSkippedByMask
+    },
     { transfer: [outRgba.buffer] }
   );
 }
@@ -1789,9 +1948,13 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     operation = "enhance";
     modelKey = msg.modelKey;
     activeEngine = msg.engine;
-  } else if (msg.type === "faceRestore") {
+  } else if (msg.type === "faceDetect") {
     operation = "enhance";
     modelKey = "faceDetect";
+    activeEngine = msg.engine;
+  } else if (msg.type === "faceRestore") {
+    operation = "enhance";
+    modelKey = Array.isArray(msg.faces) ? "faceRestore" : "faceDetect";
     activeEngine = msg.engine;
   } else if (msg.type === "sharpen") {
     operation = "enhance";
@@ -1828,6 +1991,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleInpaint(msg, onEngineResolved);
     } else if (msg.type === "enhance") {
       await handleEnhance(msg, onEngineResolved);
+    } else if (msg.type === "faceDetect") {
+      await handleFaceDetect(msg, onEngineResolved, onModelKeyChange);
     } else if (msg.type === "faceRestore") {
       await handleFaceRestore(msg, onEngineResolved, onModelKeyChange);
     } else if (msg.type === "sharpen") {

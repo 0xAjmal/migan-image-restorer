@@ -1811,6 +1811,195 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(detectSession.release).not.toHaveBeenCalled();
     expect(restoreSession.release).not.toHaveBeenCalled();
   });
+
+  it("handles standalone faceDetect with YuNet only and never loads CodeFormer", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFaces: 3 });
+
+    const w = 64;
+    const h = 64;
+    await dispatch({
+      type: "faceDetect",
+      requestId: 501,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("faceDetect");
+    expect(createdSessions.some(s => s.id.includes("faceRestore"))).toBe(false);
+
+    const detectedMsg = postedMessages.find(m => m.requestId === 501 && m.type === "faceDetected");
+    expect(detectedMsg).toBeDefined();
+    expect(Array.isArray(detectedMsg?.faces)).toBe(true);
+    expect((detectedMsg?.faces as unknown[]).length).toBe(3);
+  });
+
+  it("routes per-face fidelityPct and blendPct when faces targets are supplied and skips YuNet", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFaces: 3 });
+
+    const w = 128;
+    const h = 128;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      rgba[i * 4] = 40;
+      rgba[i * 4 + 1] = 40;
+      rgba[i * 4 + 2] = 40;
+      rgba[i * 4 + 3] = 255;
+    }
+
+    const makeFace = (cx: number, cy: number, half = 16) => ({
+      x1: cx - half,
+      y1: cy - half,
+      x2: cx + half,
+      y2: cy + half,
+      score: 0.95,
+      landmarks: [
+        { x: cx - 5, y: cy - 3 },
+        { x: cx + 5, y: cy - 3 },
+        { x: cx, y: cy + 1 },
+        { x: cx - 4, y: cy + 6 },
+        { x: cx + 4, y: cy + 6 }
+      ]
+    });
+
+    const faceLeft = makeFace(32, 64, 16);
+    const faceRight = makeFace(96, 64, 16);
+
+    await dispatch({
+      type: "faceRestore",
+      requestId: 502,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      width: w,
+      height: h,
+      fidelityPct: 70,
+      blendPct: 85,
+      imageRgba: rgba.buffer,
+      faces: [
+        { face: faceLeft, fidelityPct: 25, blendPct: 100 },
+        { face: faceRight, fidelityPct: 90, blendPct: 50 }
+      ]
+    });
+
+    // Only CodeFormer should be loaded; YuNet should be skipped completely.
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("faceRestore");
+    const restoreSession = createdSessions[0];
+    expect(restoreSession.run).toHaveBeenCalledTimes(2);
+
+    const wCall0 = (restoreSession.run.mock.calls[0][0] as unknown as Record<string, { data: Float64Array }>).w.data[0];
+    const wCall1 = (restoreSession.run.mock.calls[1][0] as unknown as Record<string, { data: Float64Array }>).w.data[0];
+    expect(wCall0).toBeCloseTo(0.25, 4);
+    expect(wCall1).toBeCloseTo(0.9, 4);
+
+    // Tile progress should count only the 2 selected faces.
+    const progressMsgs = postedMessages.filter(m => m.requestId === 502 && m.type === "tileProgress");
+    expect(progressMsgs).toHaveLength(2);
+    expect(progressMsgs[0]).toMatchObject({ current: 1, total: 2 });
+    expect(progressMsgs[1]).toMatchObject({ current: 2, total: 2 });
+
+    // Result pixels: left face blended at 100% (~255), right face blended at 50% (~148).
+    const resultMsg = postedMessages.find(m => m.requestId === 502 && m.type === "result");
+    expect(resultMsg).toBeDefined();
+    expect(resultMsg?.facesRestored).toBe(2);
+    const outRgba = new Uint8ClampedArray(resultMsg!.rgba as ArrayBuffer);
+    const leftCenterR = outRgba[(64 * w + 32) * 4];
+    const rightCenterR = outRgba[(64 * w + 96) * 4];
+    expect(leftCenterR).toBe(255);
+    expect(rightCenterR).toBeGreaterThan(120);
+    expect(rightCenterR).toBeLessThan(180);
+  });
+
+  it("skips CodeFormer inference for masked-out faces and avoids loading CodeFormer when all faces are outside mask", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    const w = 128;
+    const h = 128;
+    const makeFace = (cx: number, cy: number, half = 14) => ({
+      x1: cx - half,
+      y1: cy - half,
+      x2: cx + half,
+      y2: cy + half,
+      score: 0.95,
+      landmarks: [
+        { x: cx - 5, y: cy - 3 },
+        { x: cx + 5, y: cy - 3 },
+        { x: cx, y: cy + 1 },
+        { x: cx - 4, y: cy + 6 },
+        { x: cx + 4, y: cy + 6 }
+      ]
+    });
+
+    const faceLeft = makeFace(24, 64, 14);
+    const faceRight = makeFace(104, 64, 14);
+
+    // Case 1: Completely unmasked buffer (all R=255) -> 0 faces overlap -> CodeFormer never loaded.
+    const emptyMask = new Uint8ClampedArray(w * h * 4).fill(255);
+    await dispatch({
+      type: "faceRestore",
+      requestId: 503,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      width: w,
+      height: h,
+      fidelityPct: 70,
+      blendPct: 85,
+      imageRgba: new Uint8ClampedArray(w * h * 4).fill(40).buffer,
+      maskRgba: emptyMask.buffer,
+      faces: [
+        { face: faceLeft, fidelityPct: 70, blendPct: 85 },
+        { face: faceRight, fidelityPct: 70, blendPct: 85 }
+      ]
+    });
+
+    expect(createdSessions).toHaveLength(0);
+    const res1 = postedMessages.find(m => m.requestId === 503 && m.type === "result");
+    expect(res1).toMatchObject({ facesDetected: 2, facesRestored: 0, facesSkippedByMask: 2 });
+
+    // Case 2: Mask painted only over right face -> CodeFormer runs exactly once (for right face only).
+    const rightOnlyMask = new Uint8ClampedArray(w * h * 4).fill(255);
+    for (let y = 56; y <= 72; y++) {
+      for (let x = 96; x <= 112; x++) {
+        const idx = (y * w + x) * 4;
+        rightOnlyMask[idx] = 0;
+        rightOnlyMask[idx + 1] = 0;
+        rightOnlyMask[idx + 2] = 0;
+      }
+    }
+
+    await dispatch({
+      type: "faceRestore",
+      requestId: 504,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      width: w,
+      height: h,
+      fidelityPct: 70,
+      blendPct: 100,
+      imageRgba: new Uint8ClampedArray(w * h * 4).fill(40).buffer,
+      maskRgba: rightOnlyMask.buffer,
+      faces: [
+        { face: faceLeft, fidelityPct: 30, blendPct: 100 },
+        { face: faceRight, fidelityPct: 80, blendPct: 100 }
+      ]
+    });
+
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("faceRestore");
+    expect(createdSessions[0].run).toHaveBeenCalledTimes(1);
+    const wUsed = (createdSessions[0].run.mock.calls[0][0] as unknown as Record<string, { data: Float64Array }>).w.data[0];
+    expect(wUsed).toBeCloseTo(0.8, 4);
+
+    const progressMsgs = postedMessages.filter(m => m.requestId === 504 && m.type === "tileProgress");
+    expect(progressMsgs).toHaveLength(1);
+    expect(progressMsgs[0]).toMatchObject({ current: 1, total: 1 });
+
+    const res2 = postedMessages.find(m => m.requestId === 504 && m.type === "result");
+    expect(res2).toMatchObject({ facesDetected: 2, facesRestored: 1, facesSkippedByMask: 1 });
+  });
 });
 
 describe("classifyWorkerError", () => {
