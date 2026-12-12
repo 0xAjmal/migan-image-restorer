@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import {
   buildCurveLut,
   createDefaultCurvePoints,
@@ -96,6 +96,41 @@ function pointsMatch(a: CurvePoint[], b: CurvePoint[]): boolean {
   return true;
 }
 
+const MAX_CURVE_POINTS = 16;
+const MIN_INSERT_GAP = 4;
+
+export function findCurveInsertPoint(
+  points: CurvePoint[],
+  selectedIdx: number
+): CurvePoint | null {
+  if (points.length >= MAX_CURVE_POINTS) return null;
+  const pts = normalizeCurvePoints(points);
+  if (pts.length >= MAX_CURVE_POINTS) return null;
+
+  const safeIdx = Math.max(0, Math.min(pts.length - 1, Math.trunc(selectedIdx)));
+  let chosenSegIdx = -1;
+
+  if (safeIdx < pts.length - 1 && pts[safeIdx + 1].x - pts[safeIdx].x >= MIN_INSERT_GAP) {
+    chosenSegIdx = safeIdx;
+  } else if (safeIdx > 0 && pts[safeIdx].x - pts[safeIdx - 1].x >= MIN_INSERT_GAP) {
+    chosenSegIdx = safeIdx - 1;
+  } else {
+    let bestGap = MIN_INSERT_GAP - 1;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const gap = pts[i + 1].x - pts[i].x;
+      if (gap > bestGap) {
+        bestGap = gap;
+        chosenSegIdx = i;
+      }
+    }
+  }
+
+  if (chosenSegIdx < 0) return null;
+  const midX = Math.round((pts[chosenSegIdx].x + pts[chosenSegIdx + 1].x) / 2);
+  const lut = buildCurveLut(pts);
+  return { x: midX, y: lut[midX] };
+}
+
 export function CurvesEditor({
   data,
   curves,
@@ -104,6 +139,8 @@ export function CurvesEditor({
   onCurvesChange
 }: CurvesEditorProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const knotRefs = useRef<(SVGGElement | null)[]>([]);
+  const pendingFocusIdxRef = useRef<number | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number>(0);
   const dragIdxRef = useRef<number | null>(null);
 
@@ -115,6 +152,25 @@ export function CurvesEditor({
 
   const safeSelectedIdx = Math.max(0, Math.min(points.length - 1, selectedIdx));
   const selectedPoint = points[safeSelectedIdx] ?? { x: 128, y: 128 };
+  const nextInsertPoint = useMemo(
+    () => findCurveInsertPoint(points, safeSelectedIdx),
+    [points, safeSelectedIdx]
+  );
+
+  knotRefs.current.length = points.length;
+
+  useEffect(() => {
+    pendingFocusIdxRef.current = null;
+  }, [activeChannel]);
+
+  useEffect(() => {
+    const targetIdx = pendingFocusIdxRef.current;
+    if (targetIdx === null) return;
+    pendingFocusIdxRef.current = null;
+    if (targetIdx >= 0 && targetIdx < points.length) {
+      knotRefs.current[targetIdx]?.focus();
+    }
+  }, [points, safeSelectedIdx]);
 
   const activeStroke = CHANNELS.find(c => c.key === activeChannel)?.stroke ?? "#f8fafc";
 
@@ -185,13 +241,27 @@ export function CurvesEditor({
   const removeKnot = (idx: number) => {
     if (points.length <= 2 || idx === 0 || idx === points.length - 1) return;
     const next = points.filter((_, i) => i !== idx);
+    const fallbackIdx = Math.max(0, idx - 1);
+    pendingFocusIdxRef.current = fallbackIdx;
     commitPoints(next);
-    setSelectedIdx(Math.max(0, idx - 1));
+    setSelectedIdx(fallbackIdx);
+  };
+
+  const insertPoint = (fromIdx: number = safeSelectedIdx) => {
+    const pt = findCurveInsertPoint(points, fromIdx);
+    if (!pt) return;
+    const next = [...points, pt].sort((a, b) => a.x - b.x);
+    const addedIdx = next.findIndex(p => p.x === pt.x && p.y === pt.y);
+    const targetIdx = addedIdx >= 0 ? addedIdx : 0;
+    pendingFocusIdxRef.current = targetIdx;
+    commitPoints(next);
+    setSelectedIdx(targetIdx);
   };
 
   const handleSvgPointerDown = (e: PointerEvent<SVGSVGElement>) => {
     if ((e.target as Element).closest("[data-curve-knot]")) return;
-    if (points.length >= 16) return;
+    if (points.length >= MAX_CURVE_POINTS) return;
+    pendingFocusIdxRef.current = null;
     const pt = clientToCurve(e.clientX, e.clientY);
     // Avoid adding on top of an existing knot
     const nearIdx = points.findIndex(p => Math.abs(p.x - pt.x) < 6);
@@ -228,6 +298,7 @@ export function CurvesEditor({
 
   const handleKnotPointerDown = (idx: number, e: PointerEvent<SVGGElement>) => {
     e.stopPropagation();
+    pendingFocusIdxRef.current = null;
     setSelectedIdx(idx);
     dragIdxRef.current = idx;
     if (svgRef.current) {
@@ -251,6 +322,9 @@ export function CurvesEditor({
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
       updateKnot(idx, pt.x, pt.y - step);
+    } else if (e.key === "Enter" || e.key === "+" || e.key === "=") {
+      e.preventDefault();
+      insertPoint(idx);
     } else if (e.key === "Delete" || e.key === "Backspace") {
       e.preventDefault();
       removeKnot(idx);
@@ -261,15 +335,17 @@ export function CurvesEditor({
 
   return (
     <div className="curves-panel">
-      <div className="channel-bar">
+      <div className="channel-bar" style={{ flexWrap: "wrap", rowGap: 4 }}>
         <div className="channel-pills" role="group" aria-label="Curve channel">
           {CHANNELS.map(ch => (
             <button
               key={ch.key}
               type="button"
               className={`channel-pill ${activeChannel === ch.key ? "active" : ""}`}
+              style={{ padding: "3px 6px" }}
               aria-pressed={activeChannel === ch.key}
               onClick={() => {
+                pendingFocusIdxRef.current = null;
                 onChannelChange(ch.key);
                 setSelectedIdx(0);
               }}
@@ -279,17 +355,29 @@ export function CurvesEditor({
             </button>
           ))}
         </div>
-        <button
-          type="button"
-          className="link-btn"
-          onClick={() => {
-            commitPoints(createDefaultCurvePoints());
-            setSelectedIdx(0);
-          }}
-          disabled={isDefaultCurvePoints(points)}
-        >
-          Reset
-        </button>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <button
+            type="button"
+            className="link-btn"
+            style={{ whiteSpace: "nowrap" }}
+            onClick={() => insertPoint(safeSelectedIdx)}
+            disabled={nextInsertPoint === null}
+          >
+            Add point
+          </button>
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => {
+              pendingFocusIdxRef.current = null;
+              commitPoints(createDefaultCurvePoints());
+              setSelectedIdx(0);
+            }}
+            disabled={isDefaultCurvePoints(points)}
+          >
+            Reset
+          </button>
+        </div>
       </div>
 
       <div className="curves-graph">
@@ -301,7 +389,7 @@ export function CurvesEditor({
           onPointerMove={handleSvgPointerMove}
           onPointerUp={handleSvgPointerUp}
           role="application"
-          aria-label={`${activeChannel.toUpperCase()} tone curve editor. Click to add a control point, drag to adjust, double-click or press Delete to remove an interior point.`}
+          aria-label={`${activeChannel.toUpperCase()} tone curve editor. Click, use Add point, or press Enter or + on a knot to add a control point; drag or use arrow keys to adjust; double-click or press Delete to remove an interior point.`}
         >
           {histPaths && (
             <g aria-hidden="true">
@@ -351,7 +439,10 @@ export function CurvesEditor({
             const cy = 255 - pt.y;
             return (
               <g
-                key={`${idx}-${pt.x}`}
+                key={idx}
+                ref={el => {
+                  knotRefs.current[idx] = el;
+                }}
                 data-curve-knot="true"
                 className="curve-knot"
                 tabIndex={0}
@@ -392,6 +483,7 @@ export function CurvesEditor({
               type="button"
               className={`curve-preset-pill ${activePresetId === preset.id ? "active" : ""}`}
               onClick={() => {
+                pendingFocusIdxRef.current = null;
                 commitPoints(preset.points.map(p => ({ ...p })));
                 setSelectedIdx(Math.min(1, preset.points.length - 1));
               }}
