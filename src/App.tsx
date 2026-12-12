@@ -103,7 +103,8 @@ import {
   getWorkspaceReadyMessage,
   getWorkspaceTabLabel,
   inspectWorkspaceDraft,
-  type ActiveWorkspaceDraft
+  type ActiveWorkspaceDraft,
+  type WorkspaceDraftInspectionInput
 } from "./utils/workspaceDrafts";
 import {
   computeHasUnsavedChanges,
@@ -642,7 +643,6 @@ export default function App() {
   const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl">("basic");
   const [colorChannel, setColorChannel] = useState<ChannelKey>("rgb");
   const [adjMaskOnly, setAdjMaskOnly] = useState(false);
-  const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
   const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
   const hasUncommittedAdj = changedAdjCount > 0;
@@ -1982,11 +1982,6 @@ export default function App() {
       const activeEl = document.activeElement;
       if (e.key === "Escape") {
         if (showExport || showProjectsDrawer) return;
-        if (pendingWorkspaceTab) {
-          e.preventDefault();
-          setPendingWorkspaceTab(null);
-          return;
-        }
         if (textActive) {
           e.preventDefault();
           setTextActive(false);
@@ -2219,7 +2214,6 @@ export default function App() {
     fileName,
     textActive,
     showExport,
-    pendingWorkspaceTab,
     pendingSwitch,
     showProjectsDrawer,
     showShortcuts,
@@ -4613,7 +4607,9 @@ export default function App() {
   cancelCropRef.current = cancelCrop;
   nudgeCropRef.current = nudgeCrop;
 
-  function getActiveWorkspaceDraft(): ActiveWorkspaceDraft | null {
+  function getActiveWorkspaceDraft(
+    overrides?: Partial<WorkspaceDraftInspectionInput>
+  ): ActiveWorkspaceDraft | null {
     const committed = docStatesRef.current[docStateIdxRef.current];
     const base = imageCanvas.current;
     const outpaintCanvasModified = Boolean(
@@ -4634,7 +4630,9 @@ export default function App() {
       outpaintCanvasModified,
       cutoutActive,
       hasCropSelection: cropRect !== null,
-      textActive
+      textActive,
+      changedAdjustmentCount: !isDefaultAdj(adj) ? changedAdjCount : 0,
+      ...overrides
     });
   }
 
@@ -4654,8 +4652,26 @@ export default function App() {
 
   function handleDiscardAndSwitch() {
     if (!pendingSwitch) return;
-    const { targetTab } = pendingSwitch;
+    const { targetTab, draft } = pendingSwitch;
     setPendingSwitch(null);
+    if (draft.kind === "crop") {
+      cancelCrop();
+      const nextDraft = getActiveWorkspaceDraft({ hasCropSelection: false });
+      if (nextDraft) {
+        setPendingSwitch({ targetTab, draft: nextDraft });
+        return;
+      }
+    } else if (draft.kind === "text") {
+      setTextActive(false);
+      const nextDraft = getActiveWorkspaceDraft({ textActive: false });
+      if (nextDraft) {
+        setPendingSwitch({ targetTab, draft: nextDraft });
+        return;
+      }
+    } else if (draft.kind === "adjustments") {
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setEditShowBefore(false);
+    }
     switchWorkspace(targetTab);
   }
 
@@ -4667,8 +4683,21 @@ export default function App() {
       useResultAsInput();
     } else if (draft.kind === "crop") {
       applyCrop();
+      const nextDraft = getActiveWorkspaceDraft({ hasCropSelection: false });
+      if (nextDraft) {
+        setPendingSwitch({ targetTab, draft: nextDraft });
+        return;
+      }
     } else if (draft.kind === "text") {
       applyText();
+      const nextDraft = getActiveWorkspaceDraft({ textActive: false });
+      if (nextDraft) {
+        setPendingSwitch({ targetTab, draft: nextDraft });
+        return;
+      }
+    } else if (draft.kind === "adjustments") {
+      const applied = applyAdjustments();
+      if (!applied) return;
     }
     switchWorkspace(targetTab, { skipDraftCleanup: true });
   }
@@ -4747,12 +4776,6 @@ export default function App() {
 
   function switchWorkspace(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
     if (nextTab === workspace) return;
-
-    if (workspace === "edit" && nextTab !== "edit" && fileName && !isDefaultAdj(adj)) {
-      setPendingWorkspaceTab(nextTab);
-      return;
-    }
-
     performWorkspaceSwitch(nextTab, options);
   }
 
@@ -9436,85 +9459,6 @@ export default function App() {
 
       <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
 
-      {pendingWorkspaceTab && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setPendingWorkspaceTab(null)}
-        >
-          <div
-            className="modal-card confirm-modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="uncommitted-edit-title"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <strong id="uncommitted-edit-title">Uncommitted Color & Tone edits</strong>
-              <button
-                type="button"
-                className="subtle small-btn"
-                onClick={() => setPendingWorkspaceTab(null)}
-                aria-label="Close dialog"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="confirm-modal-body">
-              <p>
-                You have {changedAdjCount === 1 ? "1 uncommitted color adjustment" : `${changedAdjCount} uncommitted color adjustments`}. Apply or discard before switching to{" "}
-                {pendingWorkspaceTab === "restore"
-                  ? "Restore"
-                  : pendingWorkspaceTab === "expand"
-                  ? "Outpaint"
-                  : pendingWorkspaceTab === "enhance"
-                  ? "Enhance"
-                  : pendingWorkspaceTab === "cutout"
-                  ? "Cutout"
-                  : "Batch"}
-                ?
-              </p>
-            </div>
-            <div className="modal-foot">
-              <div className="confirm-modal-actions">
-                <button
-                  type="button"
-                  className="subtle small-btn"
-                  onClick={() => setPendingWorkspaceTab(null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="subtle small-btn danger-link"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    setAdj(DEFAULT_ADJUSTMENTS);
-                    setEditShowBefore(false);
-                    setPendingWorkspaceTab(null);
-                    performWorkspaceSwitch(target);
-                  }}
-                >
-                  Discard
-                </button>
-                <button
-                  type="button"
-                  className="primary small-btn"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    const applied = applyAdjustments();
-                    setPendingWorkspaceTab(null);
-                    if (applied) {
-                      performWorkspaceSwitch(target);
-                    }
-                  }}
-                >
-                  Apply & switch
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
       <ProjectsDrawer
         open={showProjectsDrawer}
         returnFocusRef={projectsToggleBtnRef}
