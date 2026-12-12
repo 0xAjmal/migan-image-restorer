@@ -120,4 +120,235 @@ describe("decodeSamLogitsToMaskPatch", () => {
     const predMasks = new Float32Array(3 * 8 * 8).fill(-1);
     expect(decodeSamLogitsToMaskPatch(predMasks, 0, 8, 8, 16, 16, 16, 16, 0, 16)).toBeNull();
   });
+
+  function decodeSamLogitsReference(
+    predMasks: Float32Array,
+    maskIndex: number,
+    maskW: number,
+    maskH: number,
+    resizedW: number,
+    resizedH: number,
+    targetW: number,
+    targetH: number,
+    threshold: number = 0,
+    encoderSize: number = 1024
+  ) {
+    if (targetW <= 0 || targetH <= 0 || maskW <= 0 || maskH <= 0 || encoderSize <= 0) {
+      return null;
+    }
+    const planeLen = maskW * maskH;
+    const planeOffset = maskIndex * planeLen;
+    if (planeOffset < 0 || planeOffset + planeLen > predMasks.length) {
+      return null;
+    }
+
+    const validMaskW = (resizedW / encoderSize) * maskW;
+    const validMaskH = (resizedH / encoderSize) * maskH;
+    const xScale = validMaskW / targetW;
+    const yScale = validMaskH / targetH;
+    const maxSrcX = Math.max(0, maskW - 1);
+    const maxSrcY = Math.max(0, maskH - 1);
+
+    const matched = new Uint8Array(targetW * targetH);
+    let minX = targetW;
+    let maxX = -1;
+    let minY = targetH;
+    let maxY = -1;
+
+    for (let y = 0; y < targetH; y++) {
+      const srcY = Math.max(0, Math.min(maxSrcY, (y + 0.5) * yScale - 0.5));
+      const y0 = Math.floor(srcY);
+      const y1 = Math.min(maxSrcY, y0 + 1);
+      const fy = srcY - y0;
+      const wy0 = 1 - fy;
+      const row0 = planeOffset + y0 * maskW;
+      const row1 = planeOffset + y1 * maskW;
+      const dstRow = y * targetW;
+
+      for (let x = 0; x < targetW; x++) {
+        const srcX = Math.max(0, Math.min(maxSrcX, (x + 0.5) * xScale - 0.5));
+        const x0 = Math.floor(srcX);
+        const x1 = Math.min(maxSrcX, x0 + 1);
+        const fx = srcX - x0;
+        const wx0 = 1 - fx;
+
+        const logit =
+          predMasks[row0 + x0] * wx0 * wy0 +
+          predMasks[row0 + x1] * fx * wy0 +
+          predMasks[row1 + x0] * wx0 * fy +
+          predMasks[row1 + x1] * fx * fy;
+
+        if (logit > threshold) {
+          matched[dstRow + x] = 1;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+
+    if (maxX < minX || maxY < minY) return null;
+
+    const rw = maxX - minX + 1;
+    const rh = maxY - minY + 1;
+    const data = new Uint8Array(rw * rh);
+    for (let row = 0; row < rh; row++) {
+      const srcStart = (minY + row) * targetW + minX;
+      data.set(matched.subarray(srcStart, srcStart + rw), row * rw);
+    }
+    return { rect: { x: minX, y: minY, w: rw, h: rh }, data };
+  }
+
+  function expectBitExactParity(
+    predMasks: Float32Array,
+    maskIndex: number,
+    maskW: number,
+    maskH: number,
+    resizedW: number,
+    resizedH: number,
+    targetW: number,
+    targetH: number,
+    threshold: number = 0,
+    encoderSize: number = 1024
+  ) {
+    const actual = decodeSamLogitsToMaskPatch(
+      predMasks,
+      maskIndex,
+      maskW,
+      maskH,
+      resizedW,
+      resizedH,
+      targetW,
+      targetH,
+      threshold,
+      encoderSize
+    );
+    const expected = decodeSamLogitsReference(
+      predMasks,
+      maskIndex,
+      maskW,
+      maskH,
+      resizedW,
+      resizedH,
+      targetW,
+      targetH,
+      threshold,
+      encoderSize
+    );
+    if (expected === null) {
+      expect(actual).toBeNull();
+      return;
+    }
+    expect(actual).not.toBeNull();
+    expect(actual!.rect).toEqual(expected.rect);
+    expect(actual!.data.byteOffset).toBe(0);
+    expect(actual!.data.buffer.byteLength).toBe(expected.rect.w * expected.rect.h);
+    expect(actual!.data.length).toBe(expected.data.length);
+    let firstMismatch = -1;
+    for (let i = 0; i < expected.data.length; i++) {
+      if (actual!.data[i] !== expected.data[i]) {
+        firstMismatch = i;
+        break;
+      }
+    }
+    expect(firstMismatch).toBe(-1);
+  }
+
+  it("matches full-frame reference bit-for-bit across all 4 image edges and corners", () => {
+    const maskW = 32;
+    const maskH = 32;
+    const targetW = 197;
+    const targetH = 131;
+    const { resizedW, resizedH } = computeSamResizeGeometry(targetW, targetH, 128);
+
+    const edgeCells: Array<[number, number]> = [
+      [0, 0], // top-left corner
+      [maskW - 1, 0], // top-right edge
+      [0, 20], // left edge near bottom of valid region
+      [maskW - 1, 20], // right edge near bottom of valid region
+      [15, 0], // top edge
+      [15, 21] // bottom valid edge
+    ];
+
+    for (const [cx, cy] of edgeCells) {
+      const predMasks = new Float32Array(maskW * maskH).fill(-3);
+      predMasks[cy * maskW + cx] = 4.5;
+      expectBitExactParity(predMasks, 0, maskW, maskH, resizedW, resizedH, targetW, targetH, 0, 128);
+    }
+  });
+
+  it("excludes positive logits in padded bottom and right regions for landscape and portrait images", () => {
+    // Landscape: padded bottom
+    const maskW = 16;
+    const maskH = 16;
+    const landscapeMasks = new Float32Array(maskW * maskH).fill(-2);
+    // Valid height is 8 rows (0..7); put positive logits only in padded rows 10..15
+    for (let y = 10; y < maskH; y++) {
+      for (let x = 0; x < maskW; x++) {
+        landscapeMasks[y * maskW + x] = 8;
+      }
+    }
+    expectBitExactParity(landscapeMasks, 0, maskW, maskH, 64, 32, 120, 60, 0, 64);
+
+    // Portrait: padded right
+    const portraitMasks = new Float32Array(maskW * maskH).fill(-2);
+    // Valid width is 8 cols (0..7); put positive logits only in padded cols 10..15
+    for (let y = 0; y < maskH; y++) {
+      for (let x = 10; x < maskW; x++) {
+        portraitMasks[y * maskW + x] = 8;
+      }
+    }
+    expectBitExactParity(portraitMasks, 0, maskW, maskH, 32, 64, 60, 120, 0, 64);
+
+    // Portrait with active object inside valid region + spurious positive logits in right padding
+    portraitMasks[5 * maskW + 3] = 5;
+    portraitMasks[6 * maskW + 4] = 3;
+    expectBitExactParity(portraitMasks, 0, maskW, maskH, 32, 64, 60, 120, 0, 64);
+  });
+
+  it("guards against non-positive resizedW/resizedH and handles full-frame and threshold edge cases", () => {
+    const maskW = 16;
+    const maskH = 16;
+
+    // Non-positive resizedW / resizedH (zero xScale / yScale) with positive cell at (0, 0)
+    const zeroScaleMasks = new Float32Array(maskW * maskH).fill(-1);
+    zeroScaleMasks[0] = 2;
+    expectBitExactParity(zeroScaleMasks, 0, maskW, maskH, 0, 32, 40, 20, 0, 64);
+    expectBitExactParity(zeroScaleMasks, 0, maskW, maskH, 32, 0, 40, 20, 0, 64);
+    expectBitExactParity(zeroScaleMasks, 0, maskW, maskH, 0, 0, 40, 20, 0, 64);
+
+    // Full-frame positive mask (exercises direct candidate buffer return path)
+    const fullMasks = new Float32Array(maskW * maskH).fill(3);
+    expectBitExactParity(fullMasks, 0, maskW, maskH, 64, 48, 80, 60, 0, 64);
+
+    // Values exactly equal to threshold should return null
+    const exactThresholdMasks = new Float32Array(maskW * maskH).fill(0);
+    expectBitExactParity(exactThresholdMasks, 0, maskW, maskH, 64, 64, 32, 32, 0, 64);
+
+    // Non-zero threshold with subtle positive peak that may be diluted by neighbors
+    const subtleMasks = new Float32Array(maskW * maskH).fill(-10);
+    subtleMasks[7 * maskW + 7] = 1.5;
+    expectBitExactParity(subtleMasks, 0, maskW, maskH, 64, 64, 64, 64, 1.0, 64);
+  });
+
+  it("matches full-frame reference bit-for-bit on a 4K image with an 8% object", () => {
+    const targetW = 3840;
+    const targetH = 2160;
+    const maskW = 256;
+    const maskH = 256;
+    const { resizedW, resizedH } = computeSamResizeGeometry(targetW, targetH, 1024);
+    const predMasks = new Float32Array(maskW * maskH).fill(-4);
+
+    // ~8% object centered in the valid 256x144 logit region with varied gradients
+    for (let y = 52; y < 92; y++) {
+      for (let x = 92; x < 164; x++) {
+        const dx = (x - 128) / 36;
+        const dy = (y - 72) / 20;
+        predMasks[y * maskW + x] = 3.5 - 4 * (dx * dx + dy * dy);
+      }
+    }
+
+    expectBitExactParity(predMasks, 0, maskW, maskH, resizedW, resizedH, targetW, targetH, 0, 1024);
+  });
 });

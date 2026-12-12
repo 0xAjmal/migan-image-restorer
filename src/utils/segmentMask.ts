@@ -187,13 +187,68 @@ export function decodeSamLogitsToMaskPatch(
   const maxSrcX = Math.max(0, maskW - 1);
   const maxSrcY = Math.max(0, maskH - 1);
 
-  const matched = new Uint8Array(targetW * targetH);
+  // Determine reachable logit cells sampled by target pixels 0..targetW-1 and 0..targetH-1.
+  const minSrcX = Math.max(0, Math.min(maxSrcX, 0.5 * xScale - 0.5));
+  const maxReachSrcX = Math.max(0, Math.min(maxSrcX, (targetW - 1 + 0.5) * xScale - 0.5));
+  const scanMinX = Math.floor(minSrcX);
+  const scanMaxX = Math.min(maxSrcX, Math.ceil(maxReachSrcX));
+
+  const minSrcY = Math.max(0, Math.min(maxSrcY, 0.5 * yScale - 0.5));
+  const maxReachSrcY = Math.max(0, Math.min(maxSrcY, (targetH - 1 + 0.5) * yScale - 0.5));
+  const scanMinY = Math.floor(minSrcY);
+  const scanMaxY = Math.min(maxSrcY, Math.ceil(maxReachSrcY));
+
+  let logitMinX = maskW;
+  let logitMaxX = -1;
+  let logitMinY = maskH;
+  let logitMaxY = -1;
+
+  for (let ly = scanMinY; ly <= scanMaxY; ly++) {
+    const rowOffset = planeOffset + ly * maskW;
+    for (let lx = scanMinX; lx <= scanMaxX; lx++) {
+      if (predMasks[rowOffset + lx] > threshold) {
+        if (lx < logitMinX) logitMinX = lx;
+        if (lx > logitMaxX) logitMaxX = lx;
+        if (ly < logitMinY) logitMinY = ly;
+        if (ly > logitMaxY) logitMaxY = ly;
+      }
+    }
+  }
+
+  // Bilinear interpolation of values at or below threshold cannot exceed threshold.
+  if (logitMaxX < logitMinX || logitMaxY < logitMinY) {
+    return null;
+  }
+
+  // Project active logit bounds into target pixel coordinates, expanding to cover
+  // every target pixel whose 4-tap bilinear support touches an active cell.
+  const candMinX =
+    logitMinX === 0 || xScale <= 0
+      ? 0
+      : Math.max(0, Math.min(targetW - 1, Math.floor((logitMinX - 0.5) / xScale - 0.5)));
+  const candMaxX =
+    logitMaxX >= maxSrcX || xScale <= 0
+      ? targetW - 1
+      : Math.max(candMinX, Math.min(targetW - 1, Math.ceil((logitMaxX + 1.5) / xScale - 0.5)));
+
+  const candMinY =
+    logitMinY === 0 || yScale <= 0
+      ? 0
+      : Math.max(0, Math.min(targetH - 1, Math.floor((logitMinY - 0.5) / yScale - 0.5)));
+  const candMaxY =
+    logitMaxY >= maxSrcY || yScale <= 0
+      ? targetH - 1
+      : Math.max(candMinY, Math.min(targetH - 1, Math.ceil((logitMaxY + 1.5) / yScale - 0.5)));
+
+  const candW = candMaxX - candMinX + 1;
+  const candH = candMaxY - candMinY + 1;
+  const matched = new Uint8Array(candW * candH);
   let minX = targetW;
   let maxX = -1;
   let minY = targetH;
   let maxY = -1;
 
-  for (let y = 0; y < targetH; y++) {
+  for (let y = candMinY; y <= candMaxY; y++) {
     const srcY = Math.max(0, Math.min(maxSrcY, (y + 0.5) * yScale - 0.5));
     const y0 = Math.floor(srcY);
     const y1 = Math.min(maxSrcY, y0 + 1);
@@ -201,9 +256,9 @@ export function decodeSamLogitsToMaskPatch(
     const wy0 = 1 - fy;
     const row0 = planeOffset + y0 * maskW;
     const row1 = planeOffset + y1 * maskW;
-    const dstRow = y * targetW;
+    const dstRow = (y - candMinY) * candW;
 
-    for (let x = 0; x < targetW; x++) {
+    for (let x = candMinX; x <= candMaxX; x++) {
       const srcX = Math.max(0, Math.min(maxSrcX, (x + 0.5) * xScale - 0.5));
       const x0 = Math.floor(srcX);
       const x1 = Math.min(maxSrcX, x0 + 1);
@@ -217,7 +272,7 @@ export function decodeSamLogitsToMaskPatch(
         predMasks[row1 + x1] * fx * fy;
 
       if (logit > threshold) {
-        matched[dstRow + x] = 1;
+        matched[dstRow + (x - candMinX)] = 1;
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
         if (y < minY) minY = y;
@@ -230,9 +285,15 @@ export function decodeSamLogitsToMaskPatch(
 
   const rw = maxX - minX + 1;
   const rh = maxY - minY + 1;
+  if (rw === candW && rh === candH) {
+    return { rect: { x: minX, y: minY, w: rw, h: rh }, data: matched };
+  }
+
   const data = new Uint8Array(rw * rh);
+  const offsetX = minX - candMinX;
+  const offsetY = minY - candMinY;
   for (let row = 0; row < rh; row++) {
-    const srcStart = (minY + row) * targetW + minX;
+    const srcStart = (offsetY + row) * candW + offsetX;
     data.set(matched.subarray(srcStart, srcStart + rw), row * rw);
   }
   return { rect: { x: minX, y: minY, w: rw, h: rh }, data };
