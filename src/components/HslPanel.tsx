@@ -3,7 +3,6 @@ import {
   DEFAULT_HSL_BAND,
   HSL_BAND_KEYS,
   createDefaultHsl,
-  isDefaultHsl,
   type HslAdjustment,
   type HslBandKey
 } from "../utils/imageOps";
@@ -85,7 +84,7 @@ export function HslPanel({ hsl, onHslChange }: HslPanelProps) {
           type="button"
           className="link-btn"
           onClick={resetMode}
-          disabled={!hasModeChange && isDefaultHsl(hsl)}
+          disabled={!hasModeChange}
         >
           Reset
         </button>

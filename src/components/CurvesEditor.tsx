@@ -351,7 +351,7 @@ export function CurvesEditor({
             const cy = 255 - pt.y;
             return (
               <g
-                key={`${idx}-${pt.x}`}
+                key={idx}
                 data-curve-knot="true"
                 className="curve-knot"
                 tabIndex={0}
