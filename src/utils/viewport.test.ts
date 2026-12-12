@@ -64,10 +64,16 @@ describe("shouldStartStagePan", () => {
     expect(shouldStartStagePan({ ...base, button: 1, showResult: true })).toBe(true);
   });
 
-  it("does not pan on primary click when painting, cropping, or comparing without Space", () => {
+  it("does not pan on primary click when painting, cropping, outpainting, or comparing without Space", () => {
     expect(shouldStartStagePan(base)).toBe(false);
     expect(shouldStartStagePan({ ...base, canPaint: false, canCrop: true })).toBe(false);
+    expect(shouldStartStagePan({ ...base, canPaint: false, canCrop: false, canOutpaint: true })).toBe(false);
     expect(shouldStartStagePan({ ...base, showResult: true, canPaint: false })).toBe(false);
+  });
+
+  it("pans on Space + primary click or middle-click while Outpaint is active", () => {
+    expect(shouldStartStagePan({ ...base, canPaint: false, canOutpaint: true, spaceDown: true })).toBe(true);
+    expect(shouldStartStagePan({ ...base, canPaint: false, canOutpaint: true, button: 1 })).toBe(true);
   });
 
   it("pans on primary click in non-painting edit preview unless clicking text overlay", () => {

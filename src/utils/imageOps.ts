@@ -1282,22 +1282,32 @@ export function applyCanvasAdjustments(
   return out;
 }
 
+export interface OutpaintBorders {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
 /**
  * Creates a clean transparent-border preview canvas + auto-masked border for Outpaint.
- * The preview and BEFORE comparison stay transparent; `fillCanvasForOutpaint` applies
+ * Preserves exact non-negative pixel offsets on each side.
+ * The preview and BEFORE comparison stay transparent; `fillTransparentForInpaint` applies
  * Edge Extend or Solid Color only inside the buffer sent to MI-GAN.
  */
 export function expandCanvasForOutpaint(
   src: HTMLCanvasElement,
-  targetW: number,
-  targetH: number,
-  anchorX: 0 | 1 | 2,
-  anchorY: 0 | 1 | 2
+  borders: OutpaintBorders
 ): { canvas: HTMLCanvasElement; mask: HTMLCanvasElement; offsetX: number; offsetY: number } {
-  const w = Math.max(src.width, Math.round(targetW));
-  const h = Math.max(src.height, Math.round(targetH));
-  const offsetX = Math.round(((w - src.width) * anchorX) / 2);
-  const offsetY = Math.round(((h - src.height) * anchorY) / 2);
+  const left = Math.max(0, Math.round(Number.isFinite(borders.left) ? borders.left : 0));
+  const right = Math.max(0, Math.round(Number.isFinite(borders.right) ? borders.right : 0));
+  const top = Math.max(0, Math.round(Number.isFinite(borders.top) ? borders.top : 0));
+  const bottom = Math.max(0, Math.round(Number.isFinite(borders.bottom) ? borders.bottom : 0));
+
+  const w = src.width + left + right;
+  const h = src.height + top + bottom;
+  const offsetX = left;
+  const offsetY = top;
 
   const canvas = document.createElement("canvas");
   canvas.width = w;
