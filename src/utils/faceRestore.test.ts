@@ -4,11 +4,15 @@ import {
   blendRestoredRgba,
   computeFaceFeatherWeight,
   decodeYuNetDetections,
+  doesAlignedFaceOverlapMask,
   estimateSimilarityTransform,
   extractAlignedFaceTensor,
+  faceOverlapsMask,
   FFHQ_TEMPLATE_512,
+  hitTestDetectedFace,
   invertAffine2x3,
   prepareYuNetInput,
+  type DetectedFace,
   type YuNetRawOutputs
 } from "./faceRestore";
 
@@ -195,5 +199,106 @@ describe("similarity transform, crop extraction, and feathered paste-back", () =
     // Feather weight sanity
     expect(computeFaceFeatherWeight(0, 16, size)).toBe(0);
     expect(computeFaceFeatherWeight(16, 16, size)).toBe(1);
+  });
+});
+
+describe("mask-overlap pre-filtering", () => {
+  function makeUnmaskedBuffer(w: number, h: number): Uint8ClampedArray {
+    const mask = new Uint8ClampedArray(w * h * 4);
+    mask.fill(255);
+    return mask;
+  }
+
+  function paintMaskPixel(mask: Uint8ClampedArray, w: number, x: number, y: number, red = 0): void {
+    const idx = (y * w + x) * 4;
+    mask[idx] = red;
+    mask[idx + 1] = red;
+    mask[idx + 2] = red;
+    mask[idx + 3] = 255;
+  }
+
+  function makeFaceAt(cx: number, cy: number, halfSize: number): DetectedFace {
+    const scale = (halfSize * 2) / 512;
+    const tx = cx - 256 * scale;
+    const ty = cy - 256 * scale;
+    const landmarks = FFHQ_TEMPLATE_512.map(p => ({
+      x: p.x * scale + tx,
+      y: p.y * scale + ty
+    })) as DetectedFace["landmarks"];
+    return {
+      x1: cx - halfSize,
+      y1: cy - halfSize,
+      x2: cx + halfSize,
+      y2: cy + halfSize,
+      score: 0.95,
+      landmarks
+    };
+  }
+
+  it("returns false when maskRgba is completely unmasked (all R=255)", () => {
+    const w = 128;
+    const h = 128;
+    const mask = makeUnmaskedBuffer(w, h);
+    const face = makeFaceAt(64, 64, 24);
+    expect(faceOverlapsMask(face, mask, w, h)).toBe(false);
+  });
+
+  it("returns true when a masked pixel (R<255) falls inside the feathered face footprint", () => {
+    const w = 128;
+    const h = 128;
+    const mask = makeUnmaskedBuffer(w, h);
+    const face = makeFaceAt(32, 32, 16);
+    paintMaskPixel(mask, w, 32, 32, 128);
+    expect(faceOverlapsMask(face, mask, w, h)).toBe(true);
+  });
+
+  it("returns false when masked pixels lie outside the face's inverse-warp footprint", () => {
+    const w = 128;
+    const h = 128;
+    const mask = makeUnmaskedBuffer(w, h);
+    const leftFace = makeFaceAt(24, 64, 16);
+    const rightFace = makeFaceAt(104, 64, 16);
+    // Paint mask only on the right face
+    for (let y = 56; y <= 72; y++) {
+      for (let x = 96; x <= 112; x++) {
+        paintMaskPixel(mask, w, x, y, 0);
+      }
+    }
+    expect(faceOverlapsMask(leftFace, mask, w, h)).toBe(false);
+    expect(faceOverlapsMask(rightFace, mask, w, h)).toBe(true);
+  });
+
+  it("ignores masked pixels strictly on the zero-feather outer border of the aligned crop", () => {
+    const w = 64;
+    const h = 64;
+    const size = 32;
+    const srcToAligned = { a: 1, b: 0, tx: -16, c: 0, d: 1, ty: -16 };
+    const mask = makeUnmaskedBuffer(w, h);
+    // Pixel (16, 16) maps to aligned (0, 0), where computeFaceFeatherWeight === 0
+    paintMaskPixel(mask, w, 16, 16, 0);
+    expect(doesAlignedFaceOverlapMask(srcToAligned, mask, w, h, size)).toBe(false);
+
+    // Pixel (32, 32) maps to aligned (16, 16), where feather weight === 1
+    paintMaskPixel(mask, w, 32, 32, 0);
+    expect(doesAlignedFaceOverlapMask(srcToAligned, mask, w, h, size)).toBe(true);
+  });
+});
+
+describe("hitTestDetectedFace", () => {
+  const faces = [
+    { x1: 20, y1: 40, x2: 120, y2: 140 }, // large box (area 10000)
+    { x1: 50, y1: 60, x2: 90, y2: 100 }, // nested smaller box (area 1600)
+    { x1: 200, y1: 40, x2: 260, y2: 100 } // separate box
+  ];
+
+  it("returns matching face index inside box and prefers smaller box when overlapping", () => {
+    expect(hitTestDetectedFace({ x: 30, y: 50 }, faces, 1)).toBe(0);
+    expect(hitTestDetectedFace({ x: 70, y: 80 }, faces, 1)).toBe(1);
+    expect(hitTestDetectedFace({ x: 230, y: 70 }, faces, 1)).toBe(2);
+    expect(hitTestDetectedFace({ x: 160, y: 70 }, faces, 1)).toBe(-1);
+  });
+
+  it("hits the top-left numbered badge area above a face box", () => {
+    expect(hitTestDetectedFace({ x: 205, y: 28 }, faces, 1)).toBe(2);
   });
 });

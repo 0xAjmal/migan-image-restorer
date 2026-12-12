@@ -100,6 +100,12 @@ import {
 } from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
 import {
+  faceOverlapsMask,
+  hitTestDetectedFace,
+  type DetectedFace,
+  type FaceRestoreTarget
+} from "./utils/faceRestore";
+import {
   getWorkspaceReadyMessage,
   getWorkspaceTabLabel,
   inspectWorkspaceDraft,
@@ -694,6 +700,23 @@ export default function App() {
   const [denoiseBlend, setDenoiseBlend] = useState(85);
   const [faceRestoreFidelity, setFaceRestoreFidelity] = useState(70);
   const [faceRestoreBlend, setFaceRestoreBlend] = useState(85);
+  const [detectedFaces, setDetectedFaces] = useState<
+    Array<{
+      id: number;
+      face: DetectedFace;
+      selected: boolean;
+      fidelityOverride: number | null;
+      blendOverride: number | null;
+    }>
+  >([]);
+  const [faceDetectCompleted, setFaceDetectCompleted] = useState(false);
+  const [focusedFaceId, setFocusedFaceId] = useState<number | null>(null);
+  const [hoveredFaceId, setHoveredFaceId] = useState<number | null>(null);
+  const [showGlobalFaceDefaults, setShowGlobalFaceDefaults] = useState(false);
+  const detectedFacesRef = useRef(detectedFaces);
+  detectedFacesRef.current = detectedFaces;
+  const hoveredFaceIdRef = useRef<number | null>(null);
+  hoveredFaceIdRef.current = hoveredFaceId;
 
   // Cutout workspace states
   const [cutoutBackdrop, setCutoutBackdrop] = useState<CutoutBackdropMode>("transparent");
@@ -909,6 +932,13 @@ export default function App() {
     setSegmentEmbeddingCached(false);
     setSegmentPoints([]);
     setSegmentPreviewPatch(null);
+    detectedFacesRef.current = [];
+    hoveredFaceIdRef.current = null;
+    setDetectedFaces([]);
+    setFaceDetectCompleted(false);
+    setFocusedFaceId(null);
+    setHoveredFaceId(null);
+    setShowGlobalFaceDefaults(false);
     requestControllerRef.current?.postNotification({ type: "clearSegmentEmbedding" });
     if (maskWorkerRef.current) {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
@@ -3169,6 +3199,211 @@ export default function App() {
     });
   }, [workspace, showResult, fileName, tool, segmentPoints, segmentPreviewPatch, zoom, showMask, paintOverlay]);
 
+  const isFacePickerOverlayActive =
+    workspace === "enhance" &&
+    enhanceMode === "face_restore" &&
+    !showResult &&
+    Boolean(fileName) &&
+    detectedFaces.length > 0;
+
+  const maskExcludedFaceIds = useMemo(() => {
+    const excluded = new Set<number>();
+    if (!enhanceMaskOnly || !hasMask || detectedFaces.length === 0) return excluded;
+    const mask = maskCanvas.current;
+    if (!mask || mask.width <= 0 || mask.height <= 0) return excluded;
+    const mctx = mask.getContext("2d", { willReadFrequently: true });
+    if (!mctx) return excluded;
+    const maskRgba = mctx.getImageData(0, 0, mask.width, mask.height).data;
+    for (const item of detectedFaces) {
+      if (!faceOverlapsMask(item.face, maskRgba, mask.width, mask.height)) {
+        excluded.add(item.id);
+      }
+    }
+    return excluded;
+  }, [detectedFaces, enhanceMaskOnly, hasMask, maskVersion, docVersion]);
+
+  const maskExcludedFaceIdsRef = useRef<Set<number>>(maskExcludedFaceIds);
+  maskExcludedFaceIdsRef.current = maskExcludedFaceIds;
+
+  const activeFaceRestoreItems = useMemo(
+    () => detectedFaces.filter(item => item.selected && !maskExcludedFaceIds.has(item.id)),
+    [detectedFaces, maskExcludedFaceIds]
+  );
+
+  const focusedFaceItem = useMemo(
+    () => (focusedFaceId !== null ? detectedFaces.find(item => item.id === focusedFaceId) ?? null : null),
+    [detectedFaces, focusedFaceId]
+  );
+
+  function drawFacePickerOverlay(
+    ctx: CanvasRenderingContext2D,
+    cw: number,
+    ch: number,
+    items: typeof detectedFaces,
+    activeFocusedId: number | null,
+    activeHoveredId: number | null,
+    excludedByMask: ReadonlySet<number>,
+    renderedScale: number = getOverlayRenderedScale()
+  ) {
+    if (items.length === 0) return;
+    const invScale = 1 / Math.max(0.01, renderedScale);
+    const borderW = Math.max(1.25, 1.75 * invScale);
+    const focusBorderW = Math.max(1.5, 2.25 * invScale);
+    const handleSize = Math.max(4, 6 * invScale);
+    const halfHandle = handleSize / 2;
+    const fontSize = Math.max(10, Math.round(11 * invScale));
+    const badgePadX = Math.max(4, 5 * invScale);
+    const badgeH = Math.max(16, 18 * invScale);
+
+    ctx.save();
+    // Draw unfocused/excluded boxes first, then focused box last so it stays on top
+    const ordered = [...items].sort((a, b) => {
+      if (a.id === activeFocusedId) return 1;
+      if (b.id === activeFocusedId) return -1;
+      return a.id - b.id;
+    });
+
+    for (const item of ordered) {
+      const { x1, y1, x2, y2 } = item.face;
+      const bw = Math.max(1, x2 - x1);
+      const bh = Math.max(1, y2 - y1);
+      const isMaskExcluded = excludedByMask.has(item.id);
+      const isIncluded = item.selected && !isMaskExcluded;
+      const isFocused = item.id === activeFocusedId;
+      const isHovered = item.id === activeHoveredId;
+
+      ctx.save();
+      if (isIncluded) {
+        ctx.strokeStyle = isFocused || isHovered ? "#8cebc9" : "#70dfb9";
+        ctx.lineWidth = isFocused ? focusBorderW : borderW;
+        if (isFocused) {
+          ctx.shadowColor = "rgba(112, 223, 185, 0.45)";
+          ctx.shadowBlur = 12 * invScale;
+        }
+        ctx.strokeRect(x1, y1, bw, bh);
+        ctx.shadowBlur = 0;
+
+        if (isFocused) {
+          const corners = [
+            { x: x1, y: y1 },
+            { x: x2, y: y1 },
+            { x: x1, y: y2 },
+            { x: x2, y: y2 }
+          ];
+          ctx.fillStyle = "#0b0f15";
+          ctx.strokeStyle = "#70dfb9";
+          ctx.lineWidth = Math.max(1, 1.25 * invScale);
+          for (const c of corners) {
+            const hx = Math.max(0, Math.min(cw - handleSize, c.x - halfHandle));
+            const hy = Math.max(0, Math.min(ch - handleSize, c.y - halfHandle));
+            ctx.fillRect(hx, hy, handleSize, handleSize);
+            ctx.strokeRect(hx, hy, handleSize, handleSize);
+          }
+        }
+      } else {
+        ctx.strokeStyle = isHovered ? "#bdc7d5" : "#8e9cb0";
+        ctx.lineWidth = isFocused ? focusBorderW : borderW;
+        ctx.setLineDash([5 * invScale, 4 * invScale]);
+        ctx.strokeRect(x1, y1, bw, bh);
+        ctx.setLineDash([]);
+      }
+
+      // Numbered badge anchored to top-left of face box
+      const label = String(item.id + 1);
+      ctx.font = `600 ${fontSize}px 'DM Mono', ui-monospace, monospace`;
+      ctx.textBaseline = "middle";
+      const textW = ctx.measureText(label).width;
+      const badgeW = Math.max(badgeH, textW + badgePadX * 2);
+      const badgeX = Math.max(0, Math.min(cw - badgeW, x1));
+      const badgeY = y1 >= badgeH ? y1 - badgeH : Math.min(ch - badgeH, y1);
+
+      if (isIncluded) {
+        ctx.fillStyle = isFocused || isHovered ? "#8cebc9" : "#70dfb9";
+        ctx.fillRect(badgeX, badgeY, badgeW, badgeH);
+        ctx.fillStyle = "#0a1914";
+      } else {
+        ctx.fillStyle = "#19222d";
+        ctx.fillRect(badgeX, badgeY, badgeW, badgeH);
+        ctx.strokeStyle = isFocused ? "#8e9cb0" : "#506176";
+        ctx.lineWidth = Math.max(1, 1 * invScale);
+        ctx.strokeRect(badgeX, badgeY, badgeW, badgeH);
+        ctx.fillStyle = isHovered ? "#dce5ef" : "#9aa8b9";
+      }
+      ctx.fillText(label, badgeX + (badgeW - textW) / 2, badgeY + badgeH / 2 + 0.5 * invScale);
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  useEffect(() => {
+    if (isFacePickerOverlayActive) {
+      paintOverlay(null, (ctx, cw, ch) => {
+        drawFacePickerOverlay(
+          ctx,
+          cw,
+          ch,
+          detectedFaces,
+          focusedFaceId,
+          hoveredFaceId,
+          maskExcludedFaceIds
+        );
+      });
+    } else if (workspace === "enhance" && !showResult && fileName) {
+      paintOverlay(null);
+    }
+  }, [
+    isFacePickerOverlayActive,
+    workspace,
+    showResult,
+    fileName,
+    detectedFaces,
+    focusedFaceId,
+    hoveredFaceId,
+    maskExcludedFaceIds,
+    zoom,
+    canvasDisplayScale,
+    showMask,
+    dimensions,
+    paintOverlay
+  ]);
+
+  function toggleFaceSelected(faceId: number) {
+    if (maskExcludedFaceIds.has(faceId)) {
+      setFocusedFaceId(faceId);
+      setMessage(`Face ${faceId + 1} is outside the painted mask and will be skipped.`);
+      return;
+    }
+    setDetectedFaces(prev =>
+      prev.map(item => (item.id === faceId ? { ...item, selected: !item.selected } : item))
+    );
+  }
+
+  function selectAllDetectedFaces() {
+    setDetectedFaces(prev => prev.map(item => ({ ...item, selected: true })));
+  }
+
+  function clearDetectedFaceSelection() {
+    setDetectedFaces(prev => prev.map(item => ({ ...item, selected: false })));
+  }
+
+  function updateFocusedFaceOverride(field: "fidelityOverride" | "blendOverride", value: number) {
+    if (focusedFaceId === null) return;
+    setDetectedFaces(prev =>
+      prev.map(item => (item.id === focusedFaceId ? { ...item, [field]: value } : item))
+    );
+  }
+
+  function resetFocusedFaceToGlobal() {
+    if (focusedFaceId === null) return;
+    setDetectedFaces(prev =>
+      prev.map(item =>
+        item.id === focusedFaceId
+          ? { ...item, fidelityOverride: null, blendOverride: null }
+          : item
+      )
+    );
+  }
+
   function renderCropOverlay(r: Rect | null) {
     const overlay = overlayCanvas.current;
     if (!overlay) return;
@@ -4027,6 +4262,36 @@ export default function App() {
       handleEyedropperSample(p, eyedropperTarget);
       return;
     }
+    if (isFacePickerOverlayActive && !spaceDown && !isHandPan && e.button === 0) {
+      const p = pointerPosition(e);
+      const hitIdx = hitTestDetectedFace(
+        p,
+        detectedFacesRef.current.map(item => item.face),
+        getOverlayRenderedScale()
+      );
+      if (hitIdx >= 0) {
+        e.stopPropagation();
+        const hitItem = detectedFacesRef.current[hitIdx];
+        if (hitItem) {
+          if (maskExcludedFaceIdsRef.current.has(hitItem.id)) {
+            setFocusedFaceId(hitItem.id);
+            setMessage(`Face ${hitItem.id + 1} is outside the painted mask and will be skipped.`);
+          } else {
+            const nextSelected = !hitItem.selected;
+            setDetectedFaces(prev =>
+              prev.map(item => (item.id === hitItem.id ? { ...item, selected: nextSelected } : item))
+            );
+            setFocusedFaceId(hitItem.id);
+            setMessage(
+              nextSelected
+                ? `Face ${hitItem.id + 1} included and focused for tuning.`
+                : `Face ${hitItem.id + 1} excluded from restoration.`
+            );
+          }
+        }
+        return;
+      }
+    }
     if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canCrop)) {
       return;
     }
@@ -4212,6 +4477,18 @@ export default function App() {
         const p = pointerPosition(e);
         retouchHoverPtRef.current = p;
         renderRetouchOverlay(p);
+      } else if (isFacePickerOverlayActive && !spaceDown && !isHandPan) {
+        const p = pointerPosition(e);
+        const hitIdx = hitTestDetectedFace(
+          p,
+          detectedFacesRef.current.map(item => item.face),
+          getOverlayRenderedScale()
+        );
+        const nextHovered = hitIdx >= 0 ? (detectedFacesRef.current[hitIdx]?.id ?? null) : null;
+        if (hoveredFaceIdRef.current !== nextHovered) {
+          hoveredFaceIdRef.current = nextHovered;
+          setHoveredFaceId(nextHovered);
+        }
       }
       return;
     }
@@ -5243,7 +5520,14 @@ export default function App() {
       onProgress?: (pct: number, label: string) => void;
       onStatus?: (msg: string) => void;
     }
-  ): Promise<{ rgba: ArrayBuffer; width: number; height: number; facesDetected?: number }> {
+  ): Promise<{
+    rgba: ArrayBuffer;
+    width: number;
+    height: number;
+    facesDetected?: number;
+    facesRestored?: number;
+    facesSkippedByMask?: number;
+  }> {
     return runInferenceTask(payload, transfer, options, {
       downloadLabelPrefix: "Downloading model",
       handleTileProgress: true,
@@ -5253,7 +5537,33 @@ export default function App() {
           rgba: msg.rgba as ArrayBuffer,
           width: Number(msg.width),
           height: Number(msg.height),
-          facesDetected: typeof msg.facesDetected === "number" ? msg.facesDetected : undefined
+          facesDetected: typeof msg.facesDetected === "number" ? msg.facesDetected : undefined,
+          facesRestored: typeof msg.facesRestored === "number" ? msg.facesRestored : undefined,
+          facesSkippedByMask: typeof msg.facesSkippedByMask === "number" ? msg.facesSkippedByMask : undefined
+        };
+      }
+    });
+  }
+
+  function runFaceDetectTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[],
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (pct: number, label: string) => void;
+      onStatus?: (msg: string) => void;
+    }
+  ): Promise<{ faces: DetectedFace[]; width: number; height: number; engine: Engine }> {
+    return runInferenceTask(payload, transfer, options, {
+      downloadLabelPrefix: "Downloading face detector",
+      handleTileProgress: false,
+      extractResult: (msg) => {
+        if (msg.type !== "faceDetected") return undefined;
+        return {
+          faces: Array.isArray(msg.faces) ? (msg.faces as DetectedFace[]) : [],
+          width: Number(msg.width),
+          height: Number(msg.height),
+          engine: msg.engine as Engine
         };
       }
     });
@@ -6133,6 +6443,79 @@ export default function App() {
     );
   }
 
+  async function detectFaces(overrides?: { engine?: Engine }) {
+    const source = getCommittedCanvas();
+    if (!source || !fileName || busy) return;
+
+    const activeEngine = overrides?.engine ?? engine;
+    const activeDocId = docIdRef.current;
+    const startImageVersion = sourceImageVersionRef.current;
+    setInferenceError(null);
+    setBusy(true);
+    setStatus("loading");
+    setProgress(null);
+    setMessage("Detecting faces locally (~0.2 MB YuNet)…");
+
+    const w = source.width;
+    const h = source.height;
+    const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
+    const ortPath = new URL("ort/", window.location.href).href;
+
+    await runSingleImageInference(
+      activeDocId,
+      {
+        operation: "enhance",
+        defaultEngine: activeEngine,
+        defaultModelKey: "faceDetect",
+        handleAbort: true,
+        reportBannerError: true,
+        formatFailureMessage: detail => `Face detection failed: ${detail}`
+      },
+      async () => {
+        const res = await runFaceDetectTask(
+          {
+            type: "faceDetect",
+            ortPath,
+            engine: activeEngine,
+            width: w,
+            height: h,
+            imageRgba: imgBuf
+          },
+          [imgBuf]
+        );
+        if (docIdRef.current !== activeDocId || sourceImageVersionRef.current !== startImageVersion) {
+          return;
+        }
+
+        const nextItems = res.faces.map((face, idx) => ({
+          id: idx,
+          face,
+          selected: true,
+          fidelityOverride: null as number | null,
+          blendOverride: null as number | null
+        }));
+        detectedFacesRef.current = nextItems;
+        hoveredFaceIdRef.current = null;
+        setDetectedFaces(nextItems);
+        setFaceDetectCompleted(true);
+        setFocusedFaceId(nextItems.length > 0 ? 0 : null);
+        setHoveredFaceId(null);
+        setInferenceError(null);
+        setModelCacheRefreshToken(t => t + 1);
+        setStatus("ready");
+        setProgress(null);
+
+        if (nextItems.length === 0) {
+          setMessage("No faces detected in this image. CodeFormer was not loaded.");
+        } else if (nextItems.length === 1) {
+          setMessage("Detected 1 face. Ready to restore in one click.");
+        } else {
+          setMessage(`Detected ${nextItems.length} faces. Click any face box or chip to toggle or tune.`);
+        }
+      }
+    );
+  }
+
   async function enhance(overrides?: { engine?: Engine }) {
     const source = getCommittedCanvas();
     if (!source || !fileName || busy) return;
@@ -6208,6 +6591,27 @@ export default function App() {
         setMessage("Paint a mask in Restore before applying mask-only enhancement.");
         return;
       }
+
+      let faceTargets: FaceRestoreTarget[] | undefined;
+      if (enhanceMode === "face_restore" && faceDetectCompleted) {
+        faceTargets = activeFaceRestoreItems.map(item => ({
+          face: item.face,
+          fidelityPct: item.fidelityOverride ?? faceRestoreFidelity,
+          blendPct: item.blendOverride ?? faceRestoreBlend
+        }));
+        if (faceTargets.length === 0) {
+          setStatus("ready");
+          setMessage(
+            detectedFaces.length === 0
+              ? "No faces detected in this image."
+              : enhanceMaskOnly && maskExcludedFaceIds.size > 0
+                ? "No selected faces overlap the painted mask."
+                : "Select at least one face to restore."
+          );
+          return;
+        }
+      }
+
       const activeDocId = docIdRef.current;
       const mode = enhanceMode;
       setInferenceError(null);
@@ -6259,7 +6663,8 @@ export default function App() {
                   fidelityPct: faceRestoreFidelity,
                   blendPct: faceRestoreBlend,
                   imageRgba: imgBuf,
-                  maskRgba: maskBuf
+                  maskRgba: maskBuf,
+                  faces: faceTargets
                 },
             transfer
           );
@@ -6275,14 +6680,22 @@ export default function App() {
             return;
           }
 
+          if (mode === "face_restore" && res.facesRestored === 0 && (res.facesSkippedByMask ?? 0) > 0) {
+            setStatus("ready");
+            setProgress(null);
+            setMessage("All selected faces are outside the painted mask. Image was left unchanged.");
+            return;
+          }
+
           const outCanvas = document.createElement("canvas");
           outCanvas.width = res.width;
           outCanvas.height = res.height;
           outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+          const restoredCount = res.facesRestored ?? res.facesDetected ?? 1;
           const doneMsg =
             mode === "denoise"
               ? "AI Denoise (1x) complete. Compare or commit result."
-              : `Restored ${res.facesDetected ?? 1} ${(res.facesDetected ?? 1) === 1 ? "face" : "faces"} (1x). Compare or commit result.`;
+              : `Restored ${restoredCount} ${restoredCount === 1 ? "face" : "faces"} (1x). Compare or commit result.`;
           await showComparison(source, outCanvas, doneMsg, "enhance");
         }
       );
@@ -7497,12 +7910,20 @@ export default function App() {
                           : showMask ||
                               Boolean(cropRect) ||
                               isRetouchTool ||
+                              isFacePickerOverlayActive ||
                               (workspace === "restore" &&
                                 tool === "object" &&
                                 (segmentPoints.length > 0 || Boolean(segmentPreviewPatch)))
                             ? 1
                             : 0,
-                      cursor: spaceDown || isHandPan || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
+                      cursor:
+                        isFacePickerOverlayActive && !spaceDown && !isHandPan && hoveredFaceId !== null
+                          ? "pointer"
+                          : spaceDown || isHandPan || (!canPaint && !canCrop)
+                            ? undefined
+                            : canCrop
+                              ? cropCursor
+                              : undefined
                     }}
                     onContextMenu={e => {
                       if (workspace === "restore" && !showResult && tool === "object") {
@@ -7521,6 +7942,10 @@ export default function App() {
                       if (isRetouchTool && !drawingRef.current) {
                         retouchHoverPtRef.current = null;
                         renderRetouchOverlay(null);
+                      }
+                      if (hoveredFaceIdRef.current !== null) {
+                        hoveredFaceIdRef.current = null;
+                        setHoveredFaceId(null);
                       }
                     }}
                   />
@@ -8907,7 +9332,20 @@ export default function App() {
               <>
                 <div className="insp-scroll">
                 <div className="insp-section">
-                  <div className="insp-title">Enhancement Mode</div>
+                  <div className="face-picker-mode-head">
+                    <div className="insp-title">Enhancement Mode</div>
+                    {enhanceMode === "face_restore" && (
+                      <button
+                        type="button"
+                        className="subtle small-btn face-detect-trigger"
+                        onClick={() => void detectFaces()}
+                        disabled={!fileName || busy}
+                        title="Run fast local YuNet face detection (~0.2 MB) without loading CodeFormer"
+                      >
+                        {faceDetectCompleted ? "Re-detect" : "Detect faces"}
+                      </button>
+                    )}
+                  </div>
                   <select className="full-select" aria-label="Enhancement Mode" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
                     <option value="sharpen">Sharpen (CPU, No Grain)</option>
                     <option value="sharpen_grain">Sharpen + Grain (CPU, Non-AI)</option>
@@ -8920,7 +9358,11 @@ export default function App() {
                     <small className="hint-text">Removes sensor noise and JPEG artifacts locally at native resolution</small>
                   )}
                   {enhanceMode === "face_restore" && (
-                    <small className="hint-text">Detects and restores faces locally at native resolution</small>
+                    <small className="hint-text">
+                      {faceDetectCompleted
+                        ? "Click a face box on the canvas to toggle, or select a chip below to tune."
+                        : "Detect faces first (~0.2 MB YuNet) to preview, toggle, and tune faces before loading CodeFormer."}
+                    </small>
                   )}
                   {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain" || enhanceMode === "denoise" || enhanceMode === "face_restore") && (
                     <div className="insp-sub">
@@ -8937,8 +9379,198 @@ export default function App() {
                       )}
                       {enhanceMode === "face_restore" && (
                         <>
-                          <label className="slider-field"><span>Fidelity <b>{faceRestoreFidelity}%</b></span><input type="range" min={0} max={100} value={faceRestoreFidelity} onChange={e => setFaceRestoreFidelity(Number(e.target.value))} /></label>
-                          <label className="slider-field"><span>Blend <b>{faceRestoreBlend}%</b></span><input type="range" min={0} max={100} value={faceRestoreBlend} onChange={e => setFaceRestoreBlend(Number(e.target.value))} /></label>
+                          {faceDetectCompleted && detectedFaces.length === 0 && (
+                            <div className="face-picker-empty-notice" role="status">
+                              No faces detected in this image. CodeFormer (~180 MB) was not loaded.
+                            </div>
+                          )}
+
+                          {detectedFaces.length > 0 && (
+                            <div className="face-picker-block">
+                              <div className="face-picker-header">
+                                <span className="face-picker-count">
+                                  Detected faces ({activeFaceRestoreItems.length} of {detectedFaces.length} selected)
+                                </span>
+                                <div className="face-picker-bulk-actions">
+                                  <button
+                                    type="button"
+                                    className="link-btn"
+                                    onClick={selectAllDetectedFaces}
+                                    disabled={busy}
+                                  >
+                                    Select all
+                                  </button>
+                                  <span className="face-picker-sep" aria-hidden="true">·</span>
+                                  <button
+                                    type="button"
+                                    className="link-btn face-picker-clear-btn"
+                                    onClick={clearDetectedFaceSelection}
+                                    disabled={busy}
+                                  >
+                                    Clear
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="face-chip-grid" role="list" aria-label="Detected faces">
+                                {detectedFaces.map(item => {
+                                  const isMaskExcluded = maskExcludedFaceIds.has(item.id);
+                                  const isIncluded = item.selected && !isMaskExcluded;
+                                  const isFocused = focusedFaceId === item.id;
+                                  const hasOverride = item.fidelityOverride !== null || item.blendOverride !== null;
+                                  const statusLabel = isMaskExcluded
+                                    ? "Mask"
+                                    : isFocused
+                                      ? "Focus"
+                                      : isIncluded
+                                        ? "Incl."
+                                        : "Skip";
+                                  return (
+                                    <div
+                                      key={item.id}
+                                      role="listitem"
+                                      className={`face-chip ${isFocused ? "is-focused" : ""} ${!isIncluded ? "is-excluded" : ""} ${isMaskExcluded ? "is-masked-out" : ""}`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        className="face-chip-check"
+                                        aria-label={`Include Face ${item.id + 1}`}
+                                        checked={isIncluded}
+                                        disabled={busy || isMaskExcluded}
+                                        onChange={() => toggleFaceSelected(item.id)}
+                                      />
+                                      <button
+                                        type="button"
+                                        className="face-chip-focus-btn"
+                                        aria-label={`Focus Face ${item.id + 1} (${statusLabel})`}
+                                        aria-pressed={isFocused}
+                                        disabled={busy}
+                                        onClick={() => setFocusedFaceId(item.id)}
+                                      >
+                                        <span className="face-chip-num">
+                                          {item.id + 1}
+                                          {hasOverride && <span className="face-chip-custom-dot" aria-hidden="true" />}
+                                        </span>
+                                        <span className="face-chip-status">{statusLabel}</span>
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {focusedFaceItem ? (
+                            <>
+                              <div className="face-override-card">
+                                <div className="face-override-head">
+                                  <span className="face-override-title">
+                                    Face {focusedFaceItem.id + 1} overrides
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="link-btn"
+                                    onClick={resetFocusedFaceToGlobal}
+                                    disabled={
+                                      busy ||
+                                      (focusedFaceItem.fidelityOverride === null &&
+                                        focusedFaceItem.blendOverride === null)
+                                    }
+                                  >
+                                    Reset to global
+                                  </button>
+                                </div>
+                                {maskExcludedFaceIds.has(focusedFaceItem.id) ? (
+                                  <small className="face-override-note">
+                                    Outside painted mask — CodeFormer inference will be skipped.
+                                  </small>
+                                ) : !focusedFaceItem.selected ? (
+                                  <small className="face-override-note">
+                                    Excluded — re-enable this face to include it in restoration.
+                                  </small>
+                                ) : null}
+                                <label className="slider-field">
+                                  <span>
+                                    Fidelity{" "}
+                                    <b>{focusedFaceItem.fidelityOverride ?? faceRestoreFidelity}%</b>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={100}
+                                    aria-label={`Face ${focusedFaceItem.id + 1} Fidelity`}
+                                    value={focusedFaceItem.fidelityOverride ?? faceRestoreFidelity}
+                                    onChange={e =>
+                                      updateFocusedFaceOverride("fidelityOverride", Number(e.target.value))
+                                    }
+                                    disabled={busy}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>
+                                    Blend{" "}
+                                    <b>{focusedFaceItem.blendOverride ?? faceRestoreBlend}%</b>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={100}
+                                    aria-label={`Face ${focusedFaceItem.id + 1} Blend`}
+                                    value={focusedFaceItem.blendOverride ?? faceRestoreBlend}
+                                    onChange={e =>
+                                      updateFocusedFaceOverride("blendOverride", Number(e.target.value))
+                                    }
+                                    disabled={busy}
+                                  />
+                                </label>
+                              </div>
+
+                              <div className="face-global-summary-wrap">
+                                <button
+                                  type="button"
+                                  className="face-global-summary"
+                                  aria-expanded={showGlobalFaceDefaults}
+                                  onClick={() => setShowGlobalFaceDefaults(v => !v)}
+                                >
+                                  <span className="face-global-label">Global defaults</span>
+                                  <span className="face-global-values">
+                                    Fidelity {faceRestoreFidelity}% · Blend {faceRestoreBlend}%
+                                  </span>
+                                </button>
+                                {showGlobalFaceDefaults && (
+                                  <div className="face-global-sliders">
+                                    <label className="slider-field">
+                                      <span>Global Fidelity <b>{faceRestoreFidelity}%</b></span>
+                                      <input
+                                        type="range"
+                                        min={0}
+                                        max={100}
+                                        value={faceRestoreFidelity}
+                                        onChange={e => setFaceRestoreFidelity(Number(e.target.value))}
+                                        disabled={busy}
+                                      />
+                                    </label>
+                                    <label className="slider-field">
+                                      <span>Global Blend <b>{faceRestoreBlend}%</b></span>
+                                      <input
+                                        type="range"
+                                        min={0}
+                                        max={100}
+                                        value={faceRestoreBlend}
+                                        onChange={e => setFaceRestoreBlend(Number(e.target.value))}
+                                        disabled={busy}
+                                      />
+                                    </label>
+                                  </div>
+                                )}
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <label className="slider-field"><span>Fidelity <b>{faceRestoreFidelity}%</b></span><input type="range" min={0} max={100} value={faceRestoreFidelity} onChange={e => setFaceRestoreFidelity(Number(e.target.value))} /></label>
+                              <label className="slider-field"><span>Blend <b>{faceRestoreBlend}%</b></span><input type="range" min={0} max={100} value={faceRestoreBlend} onChange={e => setFaceRestoreBlend(Number(e.target.value))} /></label>
+                            </>
+                          )}
                         </>
                       )}
                       <div className="row-inputs">
@@ -8973,6 +9605,32 @@ export default function App() {
                 <div className="insp-actions">
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                  ) : enhanceMode === "face_restore" && !faceDetectCompleted ? (
+                    <>
+                      {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
+                      <button
+                        className={`${showResult ? "subtle" : "primary"} full-btn`}
+                        onClick={() => void detectFaces()}
+                        disabled={!fileName}
+                      >
+                        Detect faces
+                      </button>
+                    </>
+                  ) : enhanceMode === "face_restore" ? (
+                    <>
+                      {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
+                      <button
+                        className={`${showResult ? "subtle" : "primary"} full-btn`}
+                        onClick={() => void enhance()}
+                        disabled={!fileName || activeFaceRestoreItems.length === 0}
+                      >
+                        {showResult
+                          ? "Re-run Face Restore"
+                          : activeFaceRestoreItems.length === 1
+                            ? "✨ Restore 1 face"
+                            : `✨ Restore ${activeFaceRestoreItems.length} faces`}
+                      </button>
+                    </>
                   ) : (
                     <>
                       {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}

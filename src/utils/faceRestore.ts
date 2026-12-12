@@ -21,6 +21,12 @@ export interface DetectedFace {
   landmarks: [Point2D, Point2D, Point2D, Point2D, Point2D];
 }
 
+export interface FaceRestoreTarget {
+  face: DetectedFace;
+  fidelityPct: number;
+  blendPct: number;
+}
+
 /** 2x3 affine matrix: x' = a*x + b*y + tx, y' = c*x + d*y + ty */
 export interface Affine2x3 {
   a: number;
@@ -462,24 +468,25 @@ export function computeFaceFeatherWeight(ux: number, uy: number, size = FACE_RES
   return edgeSmooth * radSmooth;
 }
 
+export interface AlignedFaceBounds {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
 /**
- * Inverse-warps a restored [-1, 1] float32 [1, 3, cropSize, cropSize] face tensor back onto
- * `dstRgba` using a feathered mask, respecting `blendPct` (0..100) and optional `maskRgba`.
- * Preserves destination alpha channel.
+ * Computes the clamped integer bounding box in destination image coordinates
+ * covered by inverse-warping an aligned `[0, cropSize - 1]` face crop.
+ * Returns `null` if the inverse-warped quad lies completely outside `[0, dstW) x [0, dstH)`.
  */
-export function blendRestoredFaceOntoImage(
-  dstRgba: Uint8ClampedArray,
+export function computeAlignedFaceBounds(
+  srcToAligned: Affine2x3,
   dstW: number,
   dstH: number,
-  restoredNchw: Float32Array,
-  srcToAligned: Affine2x3,
-  blendPct: number,
-  maskRgba?: Uint8ClampedArray,
   cropSize = FACE_RESTORE_INPUT_SIZE
-): void {
-  const blend = clamp(blendPct / 100, 0, 1);
-  if (blend <= 0) return;
-
+): AlignedFaceBounds | null {
+  if (dstW <= 0 || dstH <= 0 || cropSize <= 0) return null;
   const alignedToSrc = invertAffine2x3(srcToAligned);
   const maxC = cropSize - 1;
   const corners = [
@@ -506,8 +513,129 @@ export function blendRestoredFaceOntoImage(
   const y0 = Math.max(0, Math.floor(minY));
   const x1 = Math.min(dstW - 1, Math.ceil(maxX));
   const y1 = Math.min(dstH - 1, Math.ceil(maxY));
-  if (x0 > x1 || y0 > y1) return;
+  if (x0 > x1 || y0 > y1) return null;
+  return { x0, y0, x1, y1 };
+}
 
+/**
+ * Returns `true` if any pixel inside the face's feathered inverse-warp footprint
+ * intersects a masked pixel (`maskRgba[i] < 255`, where R=0 is masked and R=255 is unmasked).
+ * Used to skip 512x512 CodeFormer inference for masked-out faces.
+ */
+export function doesAlignedFaceOverlapMask(
+  srcToAligned: Affine2x3,
+  maskRgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  cropSize = FACE_RESTORE_INPUT_SIZE
+): boolean {
+  const bounds = computeAlignedFaceBounds(srcToAligned, width, height, cropSize);
+  if (!bounds) return false;
+  const maxC = cropSize - 1;
+  const { x0, y0, x1, y1 } = bounds;
+
+  for (let y = y0; y <= y1; y++) {
+    const rowOffset = y * width;
+    for (let x = x0; x <= x1; x++) {
+      const dstIdx = (rowOffset + x) * 4;
+      if (maskRgba[dstIdx] >= 255) continue;
+
+      const ux = srcToAligned.a * x + srcToAligned.b * y + srcToAligned.tx;
+      const uy = srcToAligned.c * x + srcToAligned.d * y + srcToAligned.ty;
+      if (ux < 0 || uy < 0 || ux > maxC || uy > maxC) continue;
+
+      if (computeFaceFeatherWeight(ux, uy, cropSize) > 0) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Convenience wrapper that computes the 5-point similarity alignment for a `DetectedFace`
+ * and checks whether its inverse-warp footprint overlaps any masked pixel (`maskRgba[i] < 255`).
+ */
+export function faceOverlapsMask(
+  face: DetectedFace,
+  maskRgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  cropSize = FACE_RESTORE_INPUT_SIZE
+): boolean {
+  const srcToAligned = estimateSimilarityTransform(face.landmarks, FFHQ_TEMPLATE_512, face, cropSize);
+  return doesAlignedFaceOverlapMask(srcToAligned, maskRgba, width, height, cropSize);
+}
+
+/**
+ * Hit-tests a point in image pixel coordinates against detected face bounding boxes
+ * (including their top-left numbered badge area). When multiple boxes overlap, prefers
+ * the smallest bounding box area so smaller/foreground faces remain selectable.
+ * Returns the 0-based index into `faces`, or `-1` if no face is hit.
+ */
+export function hitTestDetectedFace(
+  point: Point2D,
+  faces: ReadonlyArray<Pick<DetectedFace, "x1" | "y1" | "x2" | "y2">>,
+  renderedScale = 1
+): number {
+  const invScale = 1 / Math.max(0.01, renderedScale);
+  const pad = 4 * invScale;
+  const badgeW = 22 * invScale;
+  const badgeH = 20 * invScale;
+
+  let bestIdx = -1;
+  let bestArea = Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < faces.length; i++) {
+    const f = faces[i];
+    const inBox =
+      point.x >= f.x1 - pad &&
+      point.x <= f.x2 + pad &&
+      point.y >= f.y1 - pad &&
+      point.y <= f.y2 + pad;
+    const badgeTop = Math.max(0, f.y1 - badgeH);
+    const inBadge =
+      point.x >= f.x1 - pad &&
+      point.x <= f.x1 + badgeW + pad &&
+      point.y >= badgeTop - pad &&
+      point.y <= f.y1 + pad;
+
+    if (inBox || inBadge) {
+      const area = Math.max(1, (f.x2 - f.x1) * (f.y2 - f.y1));
+      if (area < bestArea) {
+        bestArea = area;
+        bestIdx = i;
+      }
+    }
+  }
+
+  return bestIdx;
+}
+
+/**
+ * Inverse-warps a restored [-1, 1] float32 [1, 3, cropSize, cropSize] face tensor back onto
+ * `dstRgba` using a feathered mask, respecting `blendPct` (0..100) and optional `maskRgba`.
+ * Preserves destination alpha channel.
+ */
+export function blendRestoredFaceOntoImage(
+  dstRgba: Uint8ClampedArray,
+  dstW: number,
+  dstH: number,
+  restoredNchw: Float32Array,
+  srcToAligned: Affine2x3,
+  blendPct: number,
+  maskRgba?: Uint8ClampedArray,
+  cropSize = FACE_RESTORE_INPUT_SIZE
+): void {
+  const blend = clamp(blendPct / 100, 0, 1);
+  if (blend <= 0) return;
+
+  const bounds = computeAlignedFaceBounds(srcToAligned, dstW, dstH, cropSize);
+  if (!bounds) return;
+
+  const maxC = cropSize - 1;
+  const { x0, y0, x1, y1 } = bounds;
   const planeSize = cropSize * cropSize;
 
   for (let y = y0; y <= y1; y++) {
