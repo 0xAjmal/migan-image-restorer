@@ -2,11 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   computeSamResizeGeometry,
   decodeSamLogitsToMaskPatch,
+  getObjectOptionsHintText,
+  getObjectResetStatusMessage,
   preprocessRgbaForSam,
   SAM_IMAGE_MEAN,
   SAM_IMAGE_STD,
   scalePromptPointsForSam,
-  selectBestMaskIndex
+  selectBestMaskIndex,
+  shouldClearSegmentDraftOnToolChange
 } from "./segmentMask";
 
 describe("computeSamResizeGeometry", () => {
@@ -119,5 +122,46 @@ describe("decodeSamLogitsToMaskPatch", () => {
   it("returns null when no logits exceed threshold", () => {
     const predMasks = new Float32Array(3 * 8 * 8).fill(-1);
     expect(decodeSamLogitsToMaskPatch(predMasks, 0, 8, 8, 16, 16, 16, 16, 0, 16)).toBeNull();
+  });
+});
+
+describe("shouldClearSegmentDraftOnToolChange", () => {
+  it("clears draft when leaving object for clone, heal, or any selection tool", () => {
+    expect(shouldClearSegmentDraftOnToolChange("object", "clone", true)).toBe(true);
+    expect(shouldClearSegmentDraftOnToolChange("object", "heal", true)).toBe(true);
+    expect(shouldClearSegmentDraftOnToolChange("object", "brush", false)).toBe(true);
+    expect(shouldClearSegmentDraftOnToolChange("object", "wand", true)).toBe(true);
+    expect(shouldClearSegmentDraftOnToolChange("object", "hand", false)).toBe(true);
+  });
+
+  it("preserves draft when staying on or switching to object", () => {
+    expect(shouldClearSegmentDraftOnToolChange("object", "object", true)).toBe(false);
+    expect(shouldClearSegmentDraftOnToolChange("brush", "object", false)).toBe(false);
+  });
+
+  it("clears stray draft if switching between non-object tools while a draft exists", () => {
+    expect(shouldClearSegmentDraftOnToolChange("brush", "clone", true)).toBe(true);
+    expect(shouldClearSegmentDraftOnToolChange("brush", "clone", false)).toBe(false);
+  });
+});
+
+describe("Object Options plain-language copy", () => {
+  const forbiddenTerms = /\b(sam|embedding|encode|left-click|right-click)\b/i;
+
+  it("uses plain, device-agnostic helper copy without ML jargon or mouse-only wording", () => {
+    for (const isReady of [false, true]) {
+      const hint = getObjectOptionsHintText(isReady);
+      expect(hint).not.toMatch(forbiddenTerms);
+      expect(hint).toMatch(/Include/);
+      expect(hint).toMatch(/Exclude/);
+    }
+  });
+
+  it("uses plain-language reset status copy without internal ML terms", () => {
+    for (const isReady of [false, true]) {
+      const msg = getObjectResetStatusMessage(isReady);
+      expect(msg).not.toMatch(forbiddenTerms);
+      expect(msg).toMatch(/reset/i);
+    }
   });
 });

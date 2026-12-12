@@ -237,3 +237,34 @@ export function decodeSamLogitsToMaskPatch(
   }
   return { rect: { x: minX, y: minY, w: rw, h: rh }, data };
 }
+
+/**
+ * Returns true when switching Restore tools should clear any active Object Select
+ * draft points, preview patch, and canvas overlay pixels.
+ */
+export function shouldClearSegmentDraftOnToolChange(
+  currentTool: string,
+  nextTool: string,
+  hasDraft: boolean
+): boolean {
+  if (nextTool === "object") return false;
+  return currentTool === "object" || hasDraft;
+}
+
+/**
+ * Plain, device-agnostic helper text for the Object Options inspector card.
+ */
+export function getObjectOptionsHintText(isReady: boolean): string {
+  return isReady
+    ? "Ready for quick points. Refine with Include or Exclude, then apply."
+    : "Select an object on the canvas. Refine with Include or Exclude, then apply.";
+}
+
+/**
+ * Plain-language status message when resetting an Object Select draft.
+ */
+export function getObjectResetStatusMessage(isReady: boolean): string {
+  return isReady
+    ? "Object selection reset · Ready for your next selection."
+    : "Object selection reset.";
+}
