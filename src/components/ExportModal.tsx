@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useModalFocus } from "../hooks/useModalFocus";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
 import { type ResizeMode } from "../utils/imageOps";
 import { createExportCache, type ExportCache } from "../utils/exportCache";
@@ -44,6 +45,7 @@ interface ExportModalProps {
   sourceHasTransparency?: boolean;
   onClose: () => void;
   onSaveProjectArchive?: () => Promise<void>;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 interface CachedExport {
@@ -63,7 +65,8 @@ export function ExportModal({
   defaultName,
   sourceHasTransparency = true,
   onClose,
-  onSaveProjectArchive
+  onSaveProjectArchive,
+  returnFocusRef
 }: ExportModalProps) {
   const [format, setFormat] = useState<ExportFormat>("image/png");
   const [selectedPreset, setSelectedPreset] = useState<PresetSelection>("0");
@@ -93,6 +96,8 @@ export function ExportModal({
   const cachedExportRef = useRef<CachedExport | null>(null);
   const isMountedRef = useRef(true);
   const lastEditedAxisRef = useRef<"width" | "height" | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const aspect = useMemo(() => sourceCanvas.width / Math.max(1, sourceCanvas.height), [sourceCanvas]);
   const targetSizeSupported = isTargetSizeSupported(format);
@@ -146,16 +151,13 @@ export function ExportModal({
     exportCacheRef.current = createExportCache();
   }
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  useModalFocus({
+    open: true,
+    containerRef: dialogRef,
+    initialFocusRef: closeBtnRef,
+    returnFocusRef,
+    onClose
+  });
 
   useEffect(() => {
     const cache = exportCacheRef.current;
@@ -395,10 +397,26 @@ export function ExportModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+      <div
+        ref={dialogRef}
+        className="modal-card"
+        onClick={e => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="export-modal-title"
+        tabIndex={-1}
+      >
         <div className="modal-head">
           <strong id="export-modal-title">Export Image</strong>
-          <button className="subtle small-btn" onClick={onClose} aria-label="Close export modal">✕</button>
+          <button
+            ref={closeBtnRef}
+            type="button"
+            className="subtle small-btn"
+            onClick={onClose}
+            aria-label="Close export modal"
+          >
+            ✕
+          </button>
         </div>
 
         <div className="modal-body">

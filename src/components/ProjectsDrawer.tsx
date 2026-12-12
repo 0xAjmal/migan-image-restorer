@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { SessionSummary } from "../types/document";
-import { resolveReturnFocusTarget, trapFocusOnTab } from "../utils/focusTrap";
+import { useModalFocus } from "../hooks/useModalFocus";
 import { formatRelativeTime } from "../utils/sessionStorage";
 
 function formatStorageMb(bytes: number): string {
@@ -81,8 +81,6 @@ export function ProjectsDrawer({
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const drawerRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
-  const wasOpenRef = useRef(false);
 
   useEffect(() => {
     if (!open) {
@@ -94,35 +92,13 @@ export function ProjectsDrawer({
     return () => clearInterval(timer);
   }, [open]);
 
-  useEffect(() => {
-    if (open) {
-      if (!wasOpenRef.current) {
-        const active = document.activeElement;
-        previousFocusRef.current = active instanceof HTMLElement ? active : null;
-        wasOpenRef.current = true;
-        const target = closeBtnRef.current ?? drawerRef.current;
-        target?.focus();
-      }
-    } else if (wasOpenRef.current) {
-      wasOpenRef.current = false;
-      const returnTarget = resolveReturnFocusTarget(
-        previousFocusRef.current,
-        returnFocusRef?.current
-      );
-      previousFocusRef.current = null;
-      returnTarget?.focus();
-    }
-  }, [open, returnFocusRef]);
-
-  useEffect(() => {
-    if (!open) return;
-    closeBtnRef.current?.focus();
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [open]);
+  useModalFocus({
+    open,
+    containerRef: drawerRef,
+    initialFocusRef: closeBtnRef,
+    returnFocusRef,
+    onClose
+  });
 
   useEffect(() => {
     if (!confirmingDeleteId) return;
@@ -139,23 +115,6 @@ export function ProjectsDrawer({
       setConfirmingDeleteId(null);
     }
   }, [disabled, projects, confirmingDeleteId]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-        return;
-      }
-      if (e.key === "Tab") {
-        trapFocusOnTab(e, drawerRef.current);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose]);
 
   if (!open) return null;
 

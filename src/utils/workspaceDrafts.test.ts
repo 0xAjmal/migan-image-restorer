@@ -83,6 +83,49 @@ describe("inspectWorkspaceDraft", () => {
     expect(draft?.canApply).toBe(true);
   });
 
+  it("detects uncommitted Color & Tone edits on Edit workspace with Apply & switch enabled", () => {
+    const singleDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        changedAdjCount: 1
+      })
+    );
+    expect(singleDraft).not.toBeNull();
+    expect(singleDraft?.kind).toBe("color");
+    expect(singleDraft?.title).toBe("Uncommitted Color & Tone edits");
+    expect(singleDraft?.description).toContain("1 uncommitted Color & Tone adjustment");
+    expect(singleDraft?.canApply).toBe(true);
+
+    const multiDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        changedAdjCount: 3
+      })
+    );
+    expect(multiDraft?.kind).toBe("color");
+    expect(multiDraft?.description).toContain("3 uncommitted Color & Tone adjustments");
+    expect(multiDraft?.canApply).toBe(true);
+  });
+
+  it("ignores Color & Tone adjustments outside Edit or when unchanged, and prioritizes Crop/Text overlays", () => {
+    expect(
+      inspectWorkspaceDraft(baseInput({ workspace: "edit", changedAdjCount: 0 }))
+    ).toBeNull();
+    expect(
+      inspectWorkspaceDraft(baseInput({ workspace: "restore", changedAdjCount: 2 }))
+    ).toBeNull();
+
+    const cropOverColor = inspectWorkspaceDraft(
+      baseInput({ workspace: "edit", hasCropSelection: true, changedAdjCount: 2 })
+    );
+    expect(cropOverColor?.kind).toBe("crop");
+
+    const textOverColor = inspectWorkspaceDraft(
+      baseInput({ workspace: "edit", textActive: true, changedAdjCount: 2 })
+    );
+    expect(textOverColor?.kind).toBe("text");
+  });
+
   it("detects uncommitted comparison preview and prioritizes it over Outpaint borders", () => {
     const draft = inspectWorkspaceDraft(
       baseInput({

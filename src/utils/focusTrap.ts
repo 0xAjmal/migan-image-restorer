@@ -116,6 +116,99 @@ export function trapFocusOnTab(
   return false;
 }
 
+export interface ModalKeyEventLike extends TabKeyEventLike {
+  stopPropagation?: () => void;
+}
+
+export interface ModalKeyDownOptions {
+  container: FocusContainerLike | null | undefined;
+  onClose: () => void;
+  onKeyDown?: (event: ModalKeyEventLike) => void;
+  activeElement?: unknown;
+}
+
+export interface BodyScrollDocumentLike {
+  body: {
+    style: {
+      overflow: string;
+    };
+  };
+}
+
+export function resolveInitialFocusTarget<T extends FocusableElementLike = HTMLElement>(
+  preferred: T | null | undefined,
+  container: FocusContainerLike | null | undefined
+): FocusableElementLike | null {
+  if (preferred && preferred.isConnected !== false && isElementFocusable(preferred)) {
+    return preferred;
+  }
+  const focusables = getFocusableElements(container);
+  if (focusables.length > 0) {
+    return focusables[0];
+  }
+  if (container && container.isConnected !== false) {
+    return container;
+  }
+  return null;
+}
+
+export function handleModalKeyDown(
+  event: ModalKeyEventLike,
+  options: ModalKeyDownOptions
+): boolean {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation?.();
+    options.onClose();
+    return true;
+  }
+
+  if (event.key === "Tab") {
+    return trapFocusOnTab(event, options.container, options.activeElement);
+  }
+
+  options.onKeyDown?.(event);
+  return false;
+}
+
+const bodyScrollLockState = new WeakMap<
+  BodyScrollDocumentLike,
+  { count: number; previousOverflow: string }
+>();
+
+export function acquireBodyScrollLock(
+  doc: BodyScrollDocumentLike | null | undefined = typeof document !== "undefined" ? document : null
+): () => void {
+  if (!doc?.body?.style) {
+    return () => {};
+  }
+
+  let state = bodyScrollLockState.get(doc);
+  if (!state) {
+    state = {
+      count: 0,
+      previousOverflow: doc.body.style.overflow
+    };
+    bodyScrollLockState.set(doc, state);
+  }
+
+  state.count += 1;
+  doc.body.style.overflow = "hidden";
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = bodyScrollLockState.get(doc);
+    if (!current) return;
+    current.count = Math.max(0, current.count - 1);
+    if (current.count === 0) {
+      doc.body.style.overflow = current.previousOverflow;
+      bodyScrollLockState.delete(doc);
+    }
+  };
+}
+
 export function resolveReturnFocusTarget<T extends FocusableElementLike = HTMLElement>(
   previousFocus: T | null | undefined,
   fallback?: T | null | undefined

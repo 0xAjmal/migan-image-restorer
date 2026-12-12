@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useModalFocus } from "../hooks/useModalFocus";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
   BATCH_MAX_ENHANCEMENT_STEPS,
@@ -199,6 +200,7 @@ export function BatchWorkspace({
   // Preset save UI state
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetNameInput, setPresetNameInput] = useState("");
+  const [confirmingDeletePresetId, setConfirmingDeletePresetId] = useState<string | null>(null);
 
   // Custom hex draft input so users can type partial hex codes smoothly
   const [customHexDraft, setCustomHexDraft] = useState(recipe.export.customBg.toUpperCase());
@@ -212,6 +214,10 @@ export function BatchWorkspace({
   const [previewSplit, setPreviewSplit] = useState(50);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const draggingSplitRef = useRef(false);
+  const previewDialogRef = useRef<HTMLDivElement | null>(null);
+  const previewCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previewBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const previewReturnFocusRef = useRef<HTMLElement | null>(null);
 
   const previewItem =
     previewItemId
@@ -247,16 +253,19 @@ export function BatchWorkspace({
     };
   }, [previewItem]);
 
-  useEffect(() => {
-    if (!previewItem) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setPreviewItemId(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [previewItem]);
+  const isPreviewOpen = Boolean(previewItem && previewItem.outputThumbnailUrl);
+
+  if (previewItem) {
+    previewReturnFocusRef.current = previewBtnRefs.current.get(previewItem.id) ?? previewReturnFocusRef.current;
+  }
+
+  useModalFocus({
+    open: isPreviewOpen,
+    containerRef: previewDialogRef,
+    initialFocusRef: previewCloseBtnRef,
+    returnFocusRef: previewReturnFocusRef,
+    onClose: () => setPreviewItemId(null)
+  });
 
   function updateSplitFromClientX(clientX: number) {
     const el = splitContainerRef.current;
@@ -297,6 +306,21 @@ export function BatchWorkspace({
   const userPresets = presets.filter(p => !p.builtIn);
   const activePreset = presets.find(p => p.id === activePresetId);
   const canDeleteActivePreset = Boolean(activePreset && !activePreset.builtIn);
+
+  useEffect(() => {
+    if (!confirmingDeletePresetId) return;
+    const timer = setTimeout(() => setConfirmingDeletePresetId(null), 5000);
+    return () => clearTimeout(timer);
+  }, [confirmingDeletePresetId]);
+
+  useEffect(() => {
+    if (
+      confirmingDeletePresetId &&
+      (running || savingPreset || !canDeleteActivePreset || confirmingDeletePresetId !== activePresetId)
+    ) {
+      setConfirmingDeletePresetId(null);
+    }
+  }, [confirmingDeletePresetId, running, savingPreset, canDeleteActivePreset, activePresetId]);
 
   function updateRecipe<K extends keyof BatchRecipe>(key: K, patch: Partial<BatchRecipe[K]>) {
     onRecipeChange({
@@ -560,6 +584,16 @@ export function BatchWorkspace({
                           <span className="batch-status-pill done">Done</span>
                         )}
                         <button
+                          ref={el => {
+                            if (el) {
+                              previewBtnRefs.current.set(item.id, el);
+                              if (item.id === previewItemId) {
+                                previewReturnFocusRef.current = el;
+                              }
+                            } else {
+                              previewBtnRefs.current.delete(item.id);
+                            }
+                          }}
                           type="button"
                           className="subtle batch-preview-btn"
                           onClick={() => {
@@ -663,10 +697,12 @@ export function BatchWorkspace({
             onClick={() => setPreviewItemId(null)}
           >
             <div
+              ref={previewDialogRef}
               className="batch-preview-modal"
               role="dialog"
               aria-modal="true"
               aria-labelledby="batch-preview-title"
+              tabIndex={-1}
               onClick={e => e.stopPropagation()}
             >
               <div className="batch-preview-head">
@@ -676,7 +712,18 @@ export function BatchWorkspace({
                     {previewItem.outputWidth ?? previewItem.width} × {previewItem.outputHeight ?? previewItem.height}
                   </span>
                 </div>
-                <span className="batch-preview-tag">BEFORE / AFTER</span>
+                <div className="batch-preview-head-actions">
+                  <span className="batch-preview-tag">BEFORE / AFTER</span>
+                  <button
+                    ref={previewCloseBtnRef}
+                    type="button"
+                    className="subtle small-btn"
+                    onClick={() => setPreviewItemId(null)}
+                    aria-label="Close preview"
+                  >
+                    ✕
+                  </button>
+                </div>
               </div>
 
               <div
@@ -827,25 +874,57 @@ export function BatchWorkspace({
               className="subtle batch-preset-btn"
               disabled={running}
               onClick={() => {
+                setConfirmingDeletePresetId(null);
                 setPresetNameInput(activePreset && !activePreset.builtIn ? activePreset.name : "");
                 setSavingPreset(v => !v);
               }}
             >
               Save
             </button>
-            {canDeleteActivePreset && (
+            {canDeleteActivePreset && confirmingDeletePresetId !== activePresetId && (
               <button
                 type="button"
                 className="batch-remove-btn"
                 disabled={running}
                 aria-label={`Delete preset ${activePreset?.name ?? ""}`}
                 title="Delete saved preset"
-                onClick={() => onDeletePreset(activePresetId)}
+                onClick={() => {
+                  setSavingPreset(false);
+                  setConfirmingDeletePresetId(activePresetId);
+                }}
               >
                 ×
               </button>
             )}
           </div>
+
+          {canDeleteActivePreset && confirmingDeletePresetId === activePresetId && (
+            <div className="batch-preset-confirm-row">
+              <span className="batch-preset-confirm-label" title={activePreset?.name}>
+                Delete preset?
+              </span>
+              <div className="batch-confirm-group">
+                <button
+                  type="button"
+                  className="batch-confirm-btn"
+                  disabled={running}
+                  onClick={() => {
+                    setConfirmingDeletePresetId(null);
+                    onDeletePreset(activePresetId);
+                  }}
+                >
+                  Confirm delete
+                </button>
+                <button
+                  type="button"
+                  className="batch-text-btn"
+                  onClick={() => setConfirmingDeletePresetId(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
 
           {savingPreset && (
             <form

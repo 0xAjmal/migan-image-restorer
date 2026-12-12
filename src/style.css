@@ -328,10 +328,6 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 
 .modal-backdrop { position: fixed; inset: 0; background: var(--surface-backdrop); display: grid; place-items: center; z-index: 50; padding: 16px; }
 .modal-card { width: min(920px, 100%); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); display: flex; flex-direction: column; overflow: hidden; background: var(--surface-panel); border: 1px solid var(--border-decorative); border-radius: 14px; padding: 0; box-shadow: var(--shadow-modal); }
-.confirm-modal-card { width: min(440px, 100%); }
-.confirm-modal-body { padding: 14px 18px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
-.confirm-modal-body p { margin: 0; }
-.confirm-modal-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
 .modal-head { flex-shrink: 0; display: flex; justify-content: space-between; align-items: center; padding: 16px 18px 12px; margin-bottom: 0; border-bottom: 1px solid var(--border-decorative); }
 .modal-head strong { font: 700 15px Manrope; }
 .modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 18px; display: grid; grid-template-columns: minmax(260px, 5fr) minmax(0, 7fr); gap: 20px; align-items: start; align-content: start; scrollbar-width: thin; scrollbar-color: var(--surface-subtle-hover) transparent; }
@@ -981,8 +977,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-stage-count{color:var(--accent-primary);font-variant-numeric:tabular-nums}
 .batch-text-btn{background:transparent;color:var(--text-muted);padding:3px 6px;font:11px 'DM Sans';font-weight:500;text-transform:none;letter-spacing:0}
 .batch-text-btn:hover:not(:disabled){color:var(--text-primary)}
-.batch-confirm-group{display:inline-flex;align-items:center;gap:6px;text-transform:none;letter-spacing:0}
-.batch-confirm-btn,.confirm-danger-btn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.36);color:var(--status-amber-text);border-radius:6px;padding:4px 10px;font:500 11px 'DM Sans';text-transform:none;letter-spacing:0;transition:background .15s,border-color .15s}
+.batch-confirm-group{display:inline-flex;align-items:center;gap:6px;text-transform:none;letter-spacing:0;flex-shrink:0}
+.batch-confirm-btn,.confirm-danger-btn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.36);color:var(--status-amber-text);border-radius:6px;padding:4px 10px;font:500 11px 'DM Sans';text-transform:none;letter-spacing:0;white-space:nowrap;transition:background .15s,border-color .15s}
 .batch-confirm-btn:hover:not(:disabled),.confirm-danger-btn:hover:not(:disabled){background:rgba(245,158,11,.22);border-color:rgba(245,158,11,.55)}
 .batch-notice-bar{margin:12px 18px 0;padding:8px 14px;border-radius:8px;background:var(--surface-amber-notice);border:1px solid rgba(245,158,11,.32);display:flex;align-items:center;gap:10px;font-size:12px;color:var(--text-amber-notice);line-height:1.4}
 .batch-notice-dot{width:6px;height:6px;border-radius:50%;background:var(--status-amber-dot);flex-shrink:0}
@@ -1032,6 +1028,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-preview-backdrop{position:absolute;inset:0;background:rgba(5,7,11,.68);backdrop-filter:blur(2px);display:flex;align-items:center;justify-content:center;padding:18px;z-index:20}
 .batch-preview-modal{width:min(460px,100%);background:var(--surface-panel);border:1px solid var(--border-control);border-radius:12px;box-shadow:var(--shadow-modal);overflow:hidden;display:flex;flex-direction:column}
 .batch-preview-head{padding:11px 15px;border-bottom:1px solid var(--border-decorative);display:flex;align-items:center;justify-content:space-between;gap:10px}
+.batch-preview-head-actions{display:inline-flex;align-items:center;gap:8px;flex-shrink:0}
 .batch-preview-title-wrap{display:flex;align-items:baseline;gap:8px;min-width:0}
 .batch-preview-title-wrap strong{font-size:13px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .batch-preview-dims{font:11px 'DM Mono';color:var(--text-muted);flex-shrink:0}
@@ -1056,6 +1053,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-preset-btn{padding:6px 11px;font-size:12px;flex-shrink:0}
 .batch-preset-save-row{display:flex;align-items:center;gap:6px}
 .batch-preset-save-row input{flex:1;min-width:0;padding:5px 8px;border-radius:7px;background:var(--surface-input);border:1px solid var(--border-control);color:var(--text-bright);font-size:12px}
+.batch-preset-confirm-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:8px;background:var(--surface-panel);border:1px solid var(--border-decorative)}
+.batch-preset-confirm-label{font-size:11px;color:var(--text-secondary);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .batch-card{gap:8px;transition:background .15s,border-color .15s}
 .batch-card-off{background:var(--surface-panel);border-color:var(--border-decorative-subtle)}
 .batch-card-off .insp-title{color:var(--text-secondary)}
