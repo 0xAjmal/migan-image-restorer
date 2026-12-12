@@ -268,4 +268,124 @@ describe("createExportCache", () => {
     expect(resize).toHaveBeenCalledTimes(2);
     expect(encode).toHaveBeenCalledTimes(2);
   });
+
+  it("caches fitted results keyed by all export parameters and targetBytes", () => {
+    const cache = createExportCache();
+    const source = makeCanvas(3840, 2160, "uhd");
+    const base = {
+      sourceCanvas: source,
+      width: 3840,
+      height: 2160,
+      resizeMode: "fit" as const,
+      effectiveBg: "#ffffff",
+      format: "image/webp" as const,
+      quality: 92,
+      targetBytes: 500 * 1024
+    };
+    const fitted = {
+      blob: makeBlob("fitted-500k", "image/webp"),
+      width: 2611,
+      height: 1469,
+      effectiveQuality: 55,
+      note: "Fitted to 480 KB (2611 × 1469) at 55% quality."
+    };
+
+    cache.setFittedResult(base, fitted);
+
+    expect(cache.getFittedResult(base)).toEqual(fitted);
+    expect(cache.getFittedResult(base)?.blob).toBe(fitted.blob);
+    // Any key field change must miss
+    expect(cache.getFittedResult({ ...base, width: 1920 })).toBeUndefined();
+    expect(cache.getFittedResult({ ...base, height: 1080 })).toBeUndefined();
+    expect(cache.getFittedResult({ ...base, resizeMode: "fill" })).toBeUndefined();
+    expect(cache.getFittedResult({ ...base, effectiveBg: "transparent" })).toBeUndefined();
+    expect(cache.getFittedResult({ ...base, format: "image/jpeg" })).toBeUndefined();
+    expect(cache.getFittedResult({ ...base, quality: 85 })).toBeUndefined();
+    expect(cache.getFittedResult({ ...base, targetBytes: 1024 * 1024 })).toBeUndefined();
+  });
+
+  it("caps fitted results at 8 entries using LRU eviction", () => {
+    const cache = createExportCache();
+    const source = makeCanvas(3840, 2160, "uhd");
+    const makeParams = (targetKb: number) => ({
+      sourceCanvas: source,
+      width: 3840,
+      height: 2160,
+      resizeMode: "fit" as const,
+      effectiveBg: "#ffffff",
+      format: "image/webp" as const,
+      quality: 90,
+      targetBytes: targetKb * 1024
+    });
+
+    for (let i = 1; i <= 8; i++) {
+      cache.setFittedResult(makeParams(i * 100), {
+        blob: makeBlob(`fit-${i}`, "image/webp"),
+        width: 1000,
+        height: 1000,
+        effectiveQuality: 55,
+        note: `fit-${i}`
+      });
+    }
+
+    // Touch entry 1 so entry 2 becomes the least-recently-used entry.
+    expect(cache.getFittedResult(makeParams(100))?.note).toBe("fit-1");
+
+    // Insert entry 9 -> evicts entry 2, keeps entry 1 and entries 3..9.
+    cache.setFittedResult(makeParams(900), {
+      blob: makeBlob("fit-9", "image/webp"),
+      width: 1000,
+      height: 1000,
+      effectiveQuality: 55,
+      note: "fit-9"
+    });
+
+    expect(cache.getFittedResult(makeParams(200))).toBeUndefined();
+    expect(cache.getFittedResult(makeParams(100))?.note).toBe("fit-1");
+    for (let i = 3; i <= 9; i++) {
+      expect(cache.getFittedResult(makeParams(i * 100))?.note).toBe(`fit-${i}`);
+    }
+  });
+
+  it("evicts fitted results on clear() and when sourceCanvas changes", () => {
+    const cache = createExportCache();
+    const srcA = makeCanvas(3840, 2160, "A");
+    const srcB = makeCanvas(3840, 2160, "B");
+    const paramsA = {
+      sourceCanvas: srcA,
+      width: 3840,
+      height: 2160,
+      resizeMode: "fit" as const,
+      effectiveBg: "#ffffff",
+      format: "image/jpeg" as const,
+      quality: 90,
+      targetBytes: 500 * 1024
+    };
+    const fittedA = {
+      blob: makeBlob("fit-A", "image/jpeg"),
+      width: 2611,
+      height: 1469,
+      effectiveQuality: 55,
+      note: "fit-A"
+    };
+
+    cache.setFittedResult(paramsA, fittedA);
+    expect(cache.getFittedResult(paramsA)?.blob).toBe(fittedA.blob);
+
+    // Switching sourceCanvas via getPreparedCanvas evicts srcA's fitted entries.
+    cache.getPreparedCanvas({
+      sourceCanvas: srcB,
+      width: 3840,
+      height: 2160,
+      resizeMode: "fit",
+      effectiveBg: "transparent"
+    });
+    expect(cache.getFittedResult(paramsA)).toBeUndefined();
+
+    // Re-populate and verify clear() evicts fitted entries.
+    cache.setFittedResult(paramsA, fittedA);
+    expect(cache.getFittedResult(paramsA)?.blob).toBe(fittedA.blob);
+    cache.clear();
+    expect(cache.getFittedResult(paramsA)).toBeUndefined();
+  });
 });

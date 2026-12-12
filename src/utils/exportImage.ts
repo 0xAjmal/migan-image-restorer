@@ -88,20 +88,29 @@ export async function fitCanvasToTargetSize(
     };
   }
 
-  let lo = 10;
-  let hi = maxQualityPct;
   let bestBlob: Blob | null = null;
   let bestQuality: number | null = null;
 
-  while (lo <= hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    const attempt = await encode(initialCanvas, format, mid / 100);
-    if (attempt.size <= targetBytes) {
-      bestBlob = attempt;
-      bestQuality = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
+  if (maxQualityPct > 10) {
+    const floorQuality = 10;
+    const floorAttempt = await encode(initialCanvas, format, floorQuality / 100);
+    if (floorAttempt.size <= targetBytes) {
+      bestBlob = floorAttempt;
+      bestQuality = floorQuality;
+
+      let lo = floorQuality + 1;
+      let hi = maxQualityPct - 1;
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const attempt = await encode(initialCanvas, format, mid / 100);
+        if (attempt.size <= targetBytes) {
+          bestBlob = attempt;
+          bestQuality = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
     }
   }
 
