@@ -227,6 +227,9 @@ a:focus-visible,
 .adj-sliders label { display: flex; flex-direction: column; gap: 3px; font-size: 10px; color: var(--text-secondary); }
 .adj-sliders b { color: var(--accent-primary); font: 10px 'DM Mono'; margin-left: 4px; }
 .adj-sliders input { width: 100%; accent-color: var(--accent-primary); }
+.outpaint-border-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.outpaint-border-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 10px; color: var(--text-secondary); min-width: 0; }
+.outpaint-border-grid input[type=number] { width: 100%; min-width: 0; min-height: var(--target-min-size); background: var(--surface-input); border: 1px solid var(--border-control); color: var(--text-bright); border-radius: 6px; padding: 6px 8px; font: 11px 'DM Mono'; }
 .anchor-grid { display: grid; grid-template-columns: repeat(3, var(--target-min-size)); gap: 4px; flex-shrink: 0; }
 .anchor-cell { width: var(--target-min-size); height: var(--target-min-size); min-width: var(--target-min-size); min-height: var(--target-min-size); padding: 0; border-radius: 4px; background: var(--surface-subtle); border: 1px solid var(--border-control); }
 .anchor-cell:hover:not(.active) { border-color: var(--border-upload); }
@@ -395,7 +398,9 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .studio-main .canvas-frame { margin: 0; }
 .inspector { border-left: 1px solid var(--border-decorative-subtle); background: var(--surface-subbar); display: flex; flex-direction: column; max-height: clamp(404px, calc(100vh - 236px), 640px); overflow: hidden; }
 .insp-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+.insp-scroll.insp-scroll--outpaint { padding: 10px 14px; gap: 8px; }
 .insp-section { flex-shrink: 0; border: 1px solid var(--border-decorative); border-radius: 10px; padding: 11px; background: var(--surface-card); display: flex; flex-direction: column; gap: 9px; }
+.insp-scroll.insp-scroll--outpaint .insp-section { padding: 10px 11px; gap: 8px; }
 .insp-title { font: 700 11px Manrope; color: var(--text-heading); letter-spacing: .3px; }
 .accordion-card { padding: 0; gap: 0; overflow: hidden; }
 .accordion-trigger { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 11px; background: transparent; color: var(--text-heading); border-radius: 9px; text-align: left; }
@@ -1132,14 +1137,11 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .cutout-color-row input[type=color]{width:34px;height:24px;border:1px solid var(--border-control);border-radius:6px;background:transparent;padding:1px;cursor:pointer}
 .cutout-action-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .cutout-action-row button{width:100%}
-.cutout-prerun-notice{flex-shrink:0;border:1px solid var(--border-decorative);border-radius:10px;padding:10px 11px;background:var(--surface-card);font-size:11px;line-height:1.45;color:var(--text-muted)}
+.cutout-prerun-card{gap:10px}
+.cutout-prerun-desc{margin:0;font-size:11px;line-height:1.45;color:var(--text-secondary)}
+.cutout-prerun-list{margin:0;padding-left:15px;display:flex;flex-direction:column;gap:6px;font-size:11px;line-height:1.4;color:var(--text-muted)}
+.cutout-prerun-list strong{color:var(--text-heading);font-weight:600}
 .insp-section[aria-disabled="true"] input:disabled,.insp-section[aria-disabled="true"] select:disabled{cursor:not-allowed;opacity:.55}
-.insp-section--locked{opacity:.52;transition:opacity .15s}
-.insp-section--locked button:disabled,.insp-section--locked input:disabled,.insp-section--locked select:disabled{opacity:1;cursor:not-allowed}
-.insp-section--locked .cutout-swatch-field{cursor:not-allowed}
-.insp-section--locked .slider-field b{color:var(--text-muted)}
-.insp-section--locked .slider-field input{accent-color:var(--text-muted)}
-.insp-section--locked .tool-btn.active{background:var(--surface-tool);color:var(--text-secondary);border-color:var(--border-control)}
 
 /* Inline Inference Error Recovery Banner */
 .inference-error-banner{margin:12px 14px 0;padding:10px 14px;border:1px solid var(--border-inference-error);border-radius:11px;background:var(--surface-inference-error);display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
