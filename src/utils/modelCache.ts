@@ -16,6 +16,7 @@ export type ModelKey =
 export interface ModelCatalogEntry {
   key: ModelKey;
   name: string;
+  description: string;
   approxSize: string;
   label: string;
   localFile: string;
@@ -27,73 +28,82 @@ export interface ModelCatalogEntry {
 export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   migan: {
     key: "migan",
-    name: "MI-GAN",
+    name: "Object Removal (MI-GAN)",
+    description: "Removes brushed objects and fills outpaint borders",
     approxSize: "~28 MB",
-    label: "MI-GAN model (~28 MB)",
+    label: "Object Removal (MI-GAN) (~28 MB)",
     ...modelManifest.migan,
     maxBytes: 28_079_181
   },
   span2x: {
     key: "span2x",
-    name: "2x Upscale SPAN",
+    name: "2x Upscale",
+    description: "Doubles image resolution with AI detail",
     approxSize: "~1.6 MB",
-    label: "2x Upscale SPAN (~1.6 MB)",
+    label: "2x Upscale (~1.6 MB)",
     ...modelManifest.span2x,
     maxBytes: 1_659_067
   },
   span4x: {
     key: "span4x",
-    name: "4x ClearReality SPAN",
+    name: "4x Upscale",
+    description: "Quadruples image resolution with AI detail",
     approxSize: "~1.6 MB",
-    label: "4x ClearReality SPAN (~1.6 MB)",
+    label: "4x Upscale (~1.6 MB)",
     ...modelManifest.span4x,
     maxBytes: 1_718_947
   },
   cutout: {
     key: "cutout",
-    name: "ORMBG Cutout",
+    name: "Background Cutout",
+    description: "Separates subjects from backgrounds",
     approxSize: "~42 MB",
-    label: "ORMBG Cutout (~42 MB)",
+    label: "Background Cutout (~42 MB)",
     ...modelManifest.cutout,
     maxBytes: 44_315_205
   },
   denoise: {
     key: "denoise",
-    name: "1× AI Denoise RealPLKSR",
+    name: "AI Denoise",
+    description: "Reduces image noise while preserving detail",
     approxSize: "~28.5 MB",
-    label: "1× AI Denoise RealPLKSR (~28.5 MB)",
+    label: "AI Denoise (~28.5 MB)",
     ...modelManifest.denoise,
     maxBytes: 29_874_321
   },
   faceDetect: {
     key: "faceDetect",
-    name: "YuNet Face Detector",
+    name: "Face Detection",
+    description: "Locates faces before restoration",
     approxSize: "~0.2 MB",
-    label: "YuNet Face Detector (~0.2 MB)",
+    label: "Face Detection (~0.2 MB)",
     ...modelManifest.faceDetect,
     maxBytes: 232_589
   },
   faceRestore: {
     key: "faceRestore",
-    name: "CodeFormer Face Restorer",
+    name: "Face Restoration",
+    description: "Restores blurry or degraded facial details",
     approxSize: "~180 MB",
-    label: "CodeFormer Face Restorer (~180 MB)",
+    label: "Face Restoration (~180 MB)",
     ...modelManifest.faceRestore,
     maxBytes: 188_577_164
   },
   samEncoder: {
     key: "samEncoder",
-    name: "SlimSAM Encoder",
+    name: "Smart Selection (Image Encoder)",
+    description: "Analyzes image regions for click-to-select",
     approxSize: "~8.5 MB",
-    label: "SlimSAM Encoder (~8.5 MB)",
+    label: "Smart Selection (Image Encoder) (~8.5 MB)",
     ...modelManifest.samEncoder,
     maxBytes: 8_882_165
   },
   samDecoder: {
     key: "samDecoder",
-    name: "SlimSAM Decoder",
+    name: "Smart Selection (Mask Decoder)",
+    description: "Generates selection masks from your clicks",
     approxSize: "~4.7 MB",
-    label: "SlimSAM Decoder (~4.7 MB)",
+    label: "Smart Selection (Mask Decoder) (~4.7 MB)",
     ...modelManifest.samDecoder,
     maxBytes: 4_903_810
   }
@@ -114,9 +124,11 @@ export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
 export interface ModelCacheEntryStatus {
   key: ModelKey;
   name: string;
+  description: string;
   approxSize: string;
   label: string;
   url: string;
+  maxBytes: number;
   cached: boolean;
   sizeBytes: number | null;
 }
@@ -132,6 +144,27 @@ export function formatCacheSize(bytes: number): string {
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function formatApproxCacheSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `~${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `~${(bytes / 1024).toFixed(1)} KB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb < 10) return `~${mb.toFixed(1)} MB`;
+  return `~${Math.round(mb)} MB`;
+}
+
+export function getRemainingDownloadBytes(
+  entries: readonly Pick<ModelCacheEntryStatus, "cached" | "maxBytes">[]
+): number {
+  let total = 0;
+  for (const entry of entries) {
+    if (!entry.cached && Number.isFinite(entry.maxBytes) && entry.maxBytes > 0) {
+      total += entry.maxBytes;
+    }
+  }
+  return total;
 }
 
 async function getResponseByteLength(res: Response): Promise<number | null> {
@@ -161,9 +194,11 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
       entries: MODEL_CATALOG_LIST.map(entry => ({
         key: entry.key,
         name: entry.name,
+        description: entry.description,
         approxSize: entry.approxSize,
         label: entry.label,
         url: entry.url,
+        maxBytes: entry.maxBytes,
         cached: false,
         sizeBytes: null
       })),
@@ -186,9 +221,11 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
         entries.push({
           key: model.key,
           name: model.name,
+          description: model.description,
           approxSize: model.approxSize,
           label: model.label,
           url: model.url,
+          maxBytes: model.maxBytes,
           cached: true,
           sizeBytes
         });
@@ -196,9 +233,11 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
         entries.push({
           key: model.key,
           name: model.name,
+          description: model.description,
           approxSize: model.approxSize,
           label: model.label,
           url: model.url,
+          maxBytes: model.maxBytes,
           cached: false,
           sizeBytes: null
         });
@@ -212,9 +251,11 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
       entries: MODEL_CATALOG_LIST.map(entry => ({
         key: entry.key,
         name: entry.name,
+        description: entry.description,
         approxSize: entry.approxSize,
         label: entry.label,
         url: entry.url,
+        maxBytes: entry.maxBytes,
         cached: false,
         sizeBytes: null
       })),
