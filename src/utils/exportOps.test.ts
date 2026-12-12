@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createExportCache } from "./exportCache";
-import { formatBytes as formatBytesFromImage } from "./exportImage";
+import { fitCanvasToTargetSize, formatBytes as formatBytesFromImage } from "./exportImage";
 import { formatBytes, prepareExportBlob, type ExportFormat } from "./exportOps";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
 
@@ -454,6 +454,217 @@ describe("prepareExportBlob", () => {
       expect(scaled.width).toBe(0);
       expect(scaled.height).toBe(0);
     }
+  });
+
+  it("probes 10% quality floor once on 4K downscale-required export before entering downscale loop", async () => {
+    const src = makeCanvas(3840, 2160);
+    const fullResQualities: Array<number | undefined> = [];
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)))
+    );
+    const encode = vi.fn(async (c: HTMLCanvasElement, fmt: ExportFormat, q?: number) => {
+      if (c.width === 3840 && c.height === 2160) {
+        fullResQualities.push(q);
+        return makeBlob(750 * 1024, fmt);
+      }
+      const areaRatio = (c.width * c.height) / (3840 * 2160);
+      // Fits at scale = 0.85 * 0.8^3 = 0.4352 (4th downscale step)
+      const bytes = Math.round(2500 * 1024 * areaRatio);
+      return makeBlob(bytes, fmt);
+    });
+
+    const fit = await fitCanvasToTargetSize({
+      sourceCanvas: src,
+      initialCanvas: src,
+      initialBlob: makeBlob(1400 * 1024, "image/webp"),
+      format: "image/webp",
+      maxQualityPct: 92,
+      targetBytes: 500 * 1024,
+      baseWidth: 3840,
+      baseHeight: 2160,
+      resizeMode: "fit",
+      effectiveBg: "transparent",
+      encode,
+      resize
+    });
+
+    // Exactly 1 full-res floor probe at 10% (0.10), then 4 downscale encodes (5 total inside fitCanvasToTargetSize).
+    expect(fullResQualities).toEqual([0.1]);
+    expect(encode).toHaveBeenCalledTimes(5);
+    expect(fit.fitted).toBe(true);
+    expect(fit.effectiveQuality).toBe(55);
+    expect(fit.blob.size).toBeLessThanOrEqual(500 * 1024);
+    if (fit.allocatedCanvas) {
+      fit.allocatedCanvas.width = 0;
+      fit.allocatedCanvas.height = 0;
+    }
+  });
+
+  it("skips full-resolution quality probes when maxQualityPct is 10", async () => {
+    const src = makeCanvas(3840, 2160);
+    const fullResQualities: Array<number | undefined> = [];
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)))
+    );
+    const encode = vi.fn(async (c: HTMLCanvasElement, fmt: ExportFormat, q?: number) => {
+      if (c.width === 3840 && c.height === 2160) {
+        fullResQualities.push(q);
+        return makeBlob(750 * 1024, fmt);
+      }
+      return makeBlob(400 * 1024, fmt);
+    });
+
+    const fit = await fitCanvasToTargetSize({
+      sourceCanvas: src,
+      initialCanvas: src,
+      initialBlob: makeBlob(750 * 1024, "image/jpeg"),
+      format: "image/jpeg",
+      maxQualityPct: 10,
+      targetBytes: 500 * 1024,
+      baseWidth: 3840,
+      baseHeight: 2160,
+      resizeMode: "fit",
+      effectiveBg: "#ffffff",
+      encode,
+      resize
+    });
+
+    expect(fullResQualities).toEqual([]);
+    expect(encode).toHaveBeenCalledTimes(1);
+    expect(fit.fitted).toBe(true);
+    expect(fit.width).toBe(Math.round(3840 * 0.85));
+    expect(fit.height).toBe(Math.round(2160 * 0.85));
+    if (fit.allocatedCanvas) {
+      fit.allocatedCanvas.width = 0;
+      fit.allocatedCanvas.height = 0;
+    }
+  });
+
+  it("finds the exact highest fitting integer quality across floor, interior, and upper boundaries", async () => {
+    const src = makeCanvas(1920, 1080);
+    const maxQualityPct = 92;
+
+    for (const targetQuality of [10, 11, 50, 91]) {
+      const targetBytes = targetQuality * 10 * 1024;
+      const encode = vi.fn(async (_c: HTMLCanvasElement, fmt: ExportFormat, q?: number) => {
+        const pct = Math.round((q ?? 1) * 100);
+        return makeBlob(pct * 10 * 1024, fmt);
+      });
+
+      const fit = await fitCanvasToTargetSize({
+        sourceCanvas: src,
+        initialCanvas: src,
+        initialBlob: makeBlob(maxQualityPct * 10 * 1024, "image/jpeg"),
+        format: "image/jpeg",
+        maxQualityPct,
+        targetBytes,
+        baseWidth: 1920,
+        baseHeight: 1080,
+        resizeMode: "fit",
+        effectiveBg: "#ffffff",
+        encode
+      });
+
+      expect(fit.fitted).toBe(true);
+      expect(fit.effectiveQuality).toBe(targetQuality);
+      expect(fit.blob.size).toBe(targetBytes);
+      expect(fit.width).toBe(1920);
+      expect(fit.height).toBe(1080);
+    }
+  });
+
+  it("reuses cached fitted results with 0 additional encodes when toggling targetKb presets", async () => {
+    const src = makeCanvas(3840, 2160);
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)))
+    );
+    const encode = vi.fn(async (c: HTMLCanvasElement, fmt: ExportFormat, q?: number) => {
+      const areaRatio = (c.width * c.height) / (3840 * 2160);
+      const qualityFactor = 0.6 + (q ?? 0.5) * 1.4;
+      return makeBlob(Math.round(1400 * 1024 * areaRatio * qualityFactor), fmt);
+    });
+    const cache = createExportCache({ resize, encode });
+
+    const baseOpts = {
+      sourceCanvas: src,
+      width: 3840,
+      height: 2160,
+      resizeMode: "fit" as const,
+      bgColor: "#ffffff",
+      format: "image/webp" as const,
+      quality: 92
+    };
+
+    // 1. Under 500 KB (fits via downscale)
+    const first500 = await prepareExportBlob({ ...baseOpts, targetKb: 500 }, { cache, resize, encode });
+    expect(first500.blob.size).toBeLessThanOrEqual(500 * 1024);
+
+    // 2. Under 1 MB (1024 KB)
+    const first1Mb = await prepareExportBlob({ ...baseOpts, targetKb: 1024 }, { cache, resize, encode });
+    expect(first1Mb.blob.size).toBeLessThanOrEqual(1024 * 1024);
+
+    const encodesAfterWarmup = encode.mock.calls.length;
+    const resizesAfterWarmup = resize.mock.calls.length;
+
+    // 3. Switch back to Under 500 KB -> fitted cache hit
+    const second500 = await prepareExportBlob({ ...baseOpts, targetKb: 500 }, { cache, resize, encode });
+    // 4. Download Under 500 KB -> fitted cache hit
+    const third500 = await prepareExportBlob({ ...baseOpts, targetKb: 500 }, { cache, resize, encode });
+
+    expect(second500).toEqual(first500);
+    expect(second500.blob).toBe(first500.blob);
+    expect(third500).toEqual(first500);
+    expect(third500.blob).toBe(first500.blob);
+    expect(encode).toHaveBeenCalledTimes(encodesAfterWarmup);
+    expect(resize).toHaveBeenCalledTimes(resizesAfterWarmup);
+  });
+
+  it("aborts during the 10% floor probe without polluting ExportCache", async () => {
+    const src = makeCanvas(3840, 2160);
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)))
+    );
+    const controller = new AbortController();
+    let calls = 0;
+    const encode = vi.fn(async (_c: HTMLCanvasElement, fmt: ExportFormat, q?: number) => {
+      calls += 1;
+      if (calls === 2) {
+        expect(q).toBe(0.1);
+        controller.abort();
+      }
+      return makeBlob(900 * 1024, fmt);
+    });
+    const cache = createExportCache({ resize, encode });
+
+    const baseOpts = {
+      sourceCanvas: src,
+      width: 3840,
+      height: 2160,
+      resizeMode: "fit" as const,
+      bgColor: "#ffffff",
+      format: "image/jpeg" as const,
+      quality: 92,
+      targetKb: 500
+    };
+
+    await expect(
+      prepareExportBlob({ ...baseOpts, signal: controller.signal }, { cache, resize, encode })
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    expect(encode).toHaveBeenCalledTimes(2);
+    expect(resize).toHaveBeenCalledTimes(1);
+    expect(
+      cache.getFittedResult({
+        sourceCanvas: src,
+        width: 3840,
+        height: 2160,
+        resizeMode: "fit",
+        effectiveBg: "#ffffff",
+        format: "image/jpeg",
+        quality: 92,
+        targetBytes: 500 * 1024
+      })
+    ).toBeUndefined();
   });
 });
 

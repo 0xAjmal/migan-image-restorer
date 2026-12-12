@@ -73,6 +73,27 @@ export async function prepareExportBlob(
   const clampedQuality = Math.max(10, Math.min(100, Math.round(quality)));
   const targetBytes = targetKb > 0 ? targetKb * 1024 : 0;
 
+  const fittedCacheParams =
+    cache && targetBytes > 0 && format !== "image/png"
+      ? {
+          sourceCanvas,
+          width,
+          height,
+          resizeMode,
+          effectiveBg: bgColor,
+          format,
+          quality: clampedQuality,
+          targetBytes
+        }
+      : null;
+
+  if (cache && fittedCacheParams) {
+    const cachedFitted = cache.getFittedResult(fittedCacheParams);
+    if (cachedFitted) {
+      return cachedFitted;
+    }
+  }
+
   let outCanvas: HTMLCanvasElement;
   let effectiveQuality: number | null = format === "image/png" ? null : clampedQuality;
   let blob: Blob;
@@ -130,6 +151,7 @@ export async function prepareExportBlob(
         }
       });
       try {
+        throwIfAborted(signal);
         if (fit.fitted && fit.effectiveQuality !== null) {
           blob = fit.blob;
           outWidth = fit.width;
@@ -138,6 +160,15 @@ export async function prepareExportBlob(
           note = `Fitted to ${formatBytes(blob.size)} (${outWidth} × ${outHeight}) at ${effectiveQuality}% quality.`;
         } else {
           note = `Smallest possible output (${formatBytes(blob.size)}) still exceeds ${targetKb} KB.`;
+        }
+        if (cache && fittedCacheParams) {
+          cache.setFittedResult(fittedCacheParams, {
+            blob,
+            width: outWidth,
+            height: outHeight,
+            effectiveQuality,
+            note
+          });
         }
       } finally {
         if (fit.allocatedCanvas) {
