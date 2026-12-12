@@ -18,7 +18,18 @@ import {
   type BatchWatermarkLayout,
   type BatchWatermarkPosition
 } from "../utils/batchRunner";
-import { formatBytes, type ExportFormat } from "../utils/exportImage";
+import {
+  encodeCanvas,
+  extensionForFormat,
+  formatBytes,
+  type ExportFormat
+} from "../utils/exportImage";
+import {
+  clampSplitPercent,
+  composeComparisonCanvas,
+  decodeBlobToCanvas,
+  releaseCanvas
+} from "../utils/comparisonExport";
 import {
   isTargetSizeSupported,
   isTransparencySupported,
@@ -210,6 +221,8 @@ export function BatchWorkspace({
   const [previewItemId, setPreviewItemId] = useState<string | null>(null);
   const [previewBeforeUrl, setPreviewBeforeUrl] = useState<string | null>(null);
   const [previewSplit, setPreviewSplit] = useState(50);
+  const [exportingComparison, setExportingComparison] = useState(false);
+  const [comparisonError, setComparisonError] = useState<string | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const draggingSplitRef = useRef(false);
 
@@ -235,6 +248,7 @@ export function BatchWorkspace({
   }
 
   useEffect(() => {
+    setComparisonError(null);
     if (!previewItem) {
       setPreviewBeforeUrl(null);
       return;
@@ -246,6 +260,60 @@ export function BatchWorkspace({
       URL.revokeObjectURL(url);
     };
   }, [previewItem]);
+
+  async function handleDownloadComparison(item: BatchQueueItem) {
+    if (!item.outputBlob || exportingComparison) return;
+    setExportingComparison(true);
+    setComparisonError(null);
+    let beforeCanvas: HTMLCanvasElement | null = null;
+    let afterCanvas: HTMLCanvasElement | null = null;
+    let composedCanvas: HTMLCanvasElement | null = null;
+    try {
+      [beforeCanvas, afterCanvas] = await Promise.all([
+        decodeBlobToCanvas(item.file),
+        decodeBlobToCanvas(item.outputBlob)
+      ]);
+      const exportSettings = recipe.export;
+      const bgColor =
+        exportSettings.format === "image/jpeg" && exportSettings.bgMode === "transparent"
+          ? "#ffffff"
+          : exportSettings.bgMode === "transparent"
+          ? "transparent"
+          : exportSettings.bgMode === "white"
+          ? "#ffffff"
+          : exportSettings.bgMode === "black"
+          ? "#000000"
+          : exportSettings.customBg;
+      composedCanvas = composeComparisonCanvas(beforeCanvas, afterCanvas, {
+        layout: "split",
+        splitPct: clampSplitPercent(previewSplit),
+        showLabels: true,
+        beforeLabel: "BEFORE",
+        afterLabel: "AFTER",
+        bgColor
+      });
+      const quality =
+        exportSettings.format === "image/png"
+          ? undefined
+          : Math.max(10, Math.min(100, Math.round(exportSettings.quality))) / 100;
+      const blob = await encodeCanvas(composedCanvas, exportSettings.format, quality);
+      const ext = extensionForFormat(exportSettings.format);
+      const baseName = (item.outputName || item.name).replace(/\.[^.]+$/, "") || "batch-item";
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${baseName}-comparison.${ext}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      setComparisonError("Could not export comparison image.");
+    } finally {
+      releaseCanvas(composedCanvas);
+      releaseCanvas(beforeCanvas);
+      releaseCanvas(afterCanvas);
+      setExportingComparison(false);
+    }
+  }
 
   useEffect(() => {
     if (!previewItem) return;
@@ -736,9 +804,23 @@ export function BatchWorkspace({
               </div>
 
               <div className="batch-preview-foot">
+                {comparisonError && (
+                  <span className="batch-preview-error" role="alert">
+                    {comparisonError}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="subtle batch-preview-action"
+                  disabled={!previewItem.outputBlob || exportingComparison}
+                  onClick={() => void handleDownloadComparison(previewItem)}
+                >
+                  {exportingComparison ? "Exporting…" : "Download comparison"}
+                </button>
                 <button
                   type="button"
                   className="primary batch-preview-action"
+                  disabled={exportingComparison}
                   onClick={() => onDownloadItem(previewItem.id)}
                 >
                   Download file
