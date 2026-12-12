@@ -1023,3 +1023,288 @@ describe("sessionStorage dual-store summaries", () => {
     expect(lib.summaries[0].estimatedBytes).toBe(estimateSessionBytes(loaded!));
   });
 });
+
+describe("sessionStorage write transaction error handling", () => {
+  function createFaultyDualStoreFactory(options: {
+    initialSessions?: Array<[string, PersistedSession]>;
+    initialSummaries?: Array<[string, unknown]>;
+    throwOn?: {
+      storeName: string;
+      op: "put" | "delete" | "clear";
+      error?: Error;
+    };
+    failRequestOn?: {
+      storeName: string;
+      op: "put" | "delete" | "clear";
+      error?: Error;
+    };
+    omitAbort?: boolean;
+    syncOnAbort?: boolean;
+  }) {
+    const stores = new Map<string, Map<string, unknown>>([
+      [SESSION_STORE_NAME, new Map(options.initialSessions ?? [])],
+      [SESSION_SUMMARY_STORE_NAME, new Map(options.initialSummaries ?? [])]
+    ]);
+    let abortCalls = 0;
+    let onAbortInvocations = 0;
+    let closeCalls = 0;
+
+    const factory = {
+      open(_name: string, _version?: number) {
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: {
+              contains: (storeName: string) => stores.has(storeName)
+            },
+            createObjectStore: () => ({}),
+            close: () => {
+              closeCalls += 1;
+            },
+            transaction(storeNames: string | string[], mode: string) {
+              const allowed = Array.isArray(storeNames) ? storeNames : [storeNames];
+              const snapshots = new Map<string, Map<string, unknown>>();
+              if (mode === "readwrite") {
+                for (const name of allowed) {
+                  const existing = stores.get(name);
+                  if (existing) snapshots.set(name, new Map(existing));
+                }
+              }
+
+              let aborted = false;
+              let pendingOps = 0;
+
+              const tx: Record<string, unknown> = {
+                error: null,
+                objectStore(name: string) {
+                  const map = stores.get(name)!;
+                  const scheduleComplete = () => {
+                    queueMicrotask(() => {
+                      if (!aborted && pendingOps === 0 && typeof tx.oncomplete === "function") {
+                        (tx.oncomplete as () => void)();
+                      }
+                    });
+                  };
+
+                  return {
+                    get(key: string) {
+                      const getReq: Record<string, unknown> = {};
+                      queueMicrotask(() => {
+                        getReq.result = map.get(key);
+                        if (typeof getReq.onsuccess === "function") (getReq.onsuccess as () => void)();
+                      });
+                      return getReq;
+                    },
+                    put(record: { id: string }) {
+                      if (options.throwOn?.storeName === name && options.throwOn.op === "put") {
+                        throw options.throwOn.error ?? new Error("Sync put failure");
+                      }
+                      pendingOps += 1;
+                      const putReq: Record<string, unknown> = {};
+                      queueMicrotask(() => {
+                        pendingOps -= 1;
+                        if (aborted) return;
+                        if (options.failRequestOn?.storeName === name && options.failRequestOn.op === "put") {
+                          const err = options.failRequestOn.error ?? new Error("Async put request failure");
+                          putReq.error = err;
+                          if (typeof putReq.onerror === "function") (putReq.onerror as () => void)();
+                          // Also fire oncomplete afterwards to ensure settled guard prevents double settlement
+                          if (typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
+                          return;
+                        }
+                        map.set(record.id, record);
+                        if (typeof putReq.onsuccess === "function") (putReq.onsuccess as () => void)();
+                        scheduleComplete();
+                      });
+                      return putReq;
+                    },
+                    delete(key: string) {
+                      if (options.throwOn?.storeName === name && options.throwOn.op === "delete") {
+                        throw options.throwOn.error ?? new Error("Sync delete failure");
+                      }
+                      pendingOps += 1;
+                      const delReq: Record<string, unknown> = {};
+                      queueMicrotask(() => {
+                        pendingOps -= 1;
+                        if (aborted) return;
+                        if (options.failRequestOn?.storeName === name && options.failRequestOn.op === "delete") {
+                          const err = options.failRequestOn.error ?? new Error("Async delete request failure");
+                          delReq.error = err;
+                          if (typeof delReq.onerror === "function") (delReq.onerror as () => void)();
+                          if (typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
+                          return;
+                        }
+                        map.delete(key);
+                        if (typeof delReq.onsuccess === "function") (delReq.onsuccess as () => void)();
+                        scheduleComplete();
+                      });
+                      return delReq;
+                    },
+                    clear() {
+                      if (options.throwOn?.storeName === name && options.throwOn.op === "clear") {
+                        throw options.throwOn.error ?? new Error("Sync clear failure");
+                      }
+                      pendingOps += 1;
+                      const clearReq: Record<string, unknown> = {};
+                      queueMicrotask(() => {
+                        pendingOps -= 1;
+                        if (aborted) return;
+                        if (options.failRequestOn?.storeName === name && options.failRequestOn.op === "clear") {
+                          const err = options.failRequestOn.error ?? new Error("Async clear request failure");
+                          clearReq.error = err;
+                          if (typeof clearReq.onerror === "function") (clearReq.onerror as () => void)();
+                          if (typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
+                          return;
+                        }
+                        map.clear();
+                        if (typeof clearReq.onsuccess === "function") (clearReq.onsuccess as () => void)();
+                        scheduleComplete();
+                      });
+                      return clearReq;
+                    }
+                  };
+                }
+              };
+
+              if (!options.omitAbort) {
+                tx.abort = () => {
+                  abortCalls += 1;
+                  if (aborted) return;
+                  aborted = true;
+                  for (const [snapName, snap] of snapshots) {
+                    stores.set(snapName, new Map(snap));
+                  }
+                  const fireAbort = () => {
+                    onAbortInvocations += 1;
+                    if (typeof tx.onabort === "function") (tx.onabort as () => void)();
+                  };
+                  if (options.syncOnAbort) {
+                    fireAbort();
+                  } else {
+                    queueMicrotask(fireAbort);
+                  }
+                };
+              }
+
+              return tx;
+            }
+          };
+          req.result = db;
+          if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+        });
+        return req;
+      }
+    } as unknown as IDBFactory;
+
+    return {
+      factory,
+      stores,
+      getAbortCalls: () => abortCalls,
+      getOnAbortInvocations: () => onAbortInvocations,
+      getCloseCalls: () => closeCalls
+    };
+  }
+
+  it("aborts and rolls back deleteSessionById on synchronous mid-transaction error", async () => {
+    const proj: PersistedSession = {
+      ...makeSession([4_000], 0),
+      id: "del-proj",
+      document: { ...makeSession([4_000], 0).document, id: "del-proj" }
+    };
+    const faulty = createFaultyDualStoreFactory({
+      initialSessions: [[proj.id, proj]],
+      initialSummaries: [[proj.id, { ...extractSessionSummary(proj), editStateCount: 1 }]],
+      throwOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "delete" },
+      syncOnAbort: true
+    });
+
+    const result = await deleteSessionById(proj.id, faulty.factory);
+    expect(result).toBe(false);
+    expect(faulty.getAbortCalls()).toBe(1);
+    expect(faulty.getOnAbortInvocations()).toBe(1);
+    expect(faulty.getCloseCalls()).toBe(1);
+    // Partial delete in sessions store was rolled back by tx.abort()
+    expect(faulty.stores.get(SESSION_STORE_NAME)?.has(proj.id)).toBe(true);
+    expect(faulty.stores.get(SESSION_SUMMARY_STORE_NAME)?.has(proj.id)).toBe(true);
+  });
+
+  it("aborts and rolls back clearAllSessions on synchronous mid-transaction error", async () => {
+    const proj: PersistedSession = {
+      ...makeSession([4_000], 0),
+      id: "clear-proj",
+      document: { ...makeSession([4_000], 0).document, id: "clear-proj" }
+    };
+    const faulty = createFaultyDualStoreFactory({
+      initialSessions: [[proj.id, proj]],
+      initialSummaries: [[proj.id, { ...extractSessionSummary(proj), editStateCount: 1 }]],
+      throwOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "clear" }
+    });
+
+    const result = await clearAllSessions(faulty.factory);
+    expect(result).toBe(false);
+    expect(faulty.getAbortCalls()).toBe(1);
+    expect(faulty.getCloseCalls()).toBe(1);
+    expect(faulty.stores.get(SESSION_STORE_NAME)?.has(proj.id)).toBe(true);
+    expect(faulty.stores.get(SESSION_SUMMARY_STORE_NAME)?.has(proj.id)).toBe(true);
+  });
+
+  it("aborts and rolls back migrateLegacyActiveSession on synchronous mid-transaction error", async () => {
+    const legacy = makeSession([5_000], 0);
+    const faulty = createFaultyDualStoreFactory({
+      initialSessions: [[ACTIVE_SESSION_KEY, legacy]],
+      initialSummaries: [[ACTIVE_SESSION_KEY, { ...extractSessionSummary(legacy), editStateCount: 1 }]],
+      throwOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "put" }
+    });
+
+    const migratedId = await migrateLegacyActiveSession(faulty.factory);
+    expect(migratedId).toBeNull();
+    expect(faulty.getAbortCalls()).toBe(1);
+    expect(faulty.getCloseCalls()).toBe(1);
+    // Legacy record must remain intact after rollback
+    expect(faulty.stores.get(SESSION_STORE_NAME)?.has(ACTIVE_SESSION_KEY)).toBe(true);
+    expect(faulty.stores.get(SESSION_STORE_NAME)?.size).toBe(1);
+  });
+
+  it("handles request-level onerror cleanly without double settlement in delete, clear, and migration", async () => {
+    const legacy = makeSession([4_000], 0);
+
+    const delFaulty = createFaultyDualStoreFactory({
+      initialSessions: [[ACTIVE_SESSION_KEY, legacy]],
+      initialSummaries: [[ACTIVE_SESSION_KEY, { ...extractSessionSummary(legacy), editStateCount: 1 }]],
+      failRequestOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "delete" }
+    });
+    expect(await deleteSessionById(ACTIVE_SESSION_KEY, delFaulty.factory)).toBe(false);
+
+    const clearFaulty = createFaultyDualStoreFactory({
+      initialSessions: [[ACTIVE_SESSION_KEY, legacy]],
+      initialSummaries: [[ACTIVE_SESSION_KEY, { ...extractSessionSummary(legacy), editStateCount: 1 }]],
+      failRequestOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "clear" }
+    });
+    expect(await clearAllSessions(clearFaulty.factory)).toBe(false);
+
+    const migrateFaulty = createFaultyDualStoreFactory({
+      initialSessions: [[ACTIVE_SESSION_KEY, legacy]],
+      initialSummaries: [[ACTIVE_SESSION_KEY, { ...extractSessionSummary(legacy), editStateCount: 1 }]],
+      failRequestOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "delete" }
+    });
+    expect(await migrateLegacyActiveSession(migrateFaulty.factory)).toBeNull();
+  });
+
+  it("settles cleanly on synchronous error when minimal IDB mock omits tx.abort()", async () => {
+    const proj: PersistedSession = {
+      ...makeSession([4_000], 0),
+      id: "no-abort-proj",
+      document: { ...makeSession([4_000], 0).document, id: "no-abort-proj" }
+    };
+    const faulty = createFaultyDualStoreFactory({
+      initialSessions: [[proj.id, proj]],
+      initialSummaries: [[proj.id, { ...extractSessionSummary(proj), editStateCount: 1 }]],
+      throwOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "delete" },
+      omitAbort: true
+    });
+
+    expect(await deleteSessionById(proj.id, faulty.factory)).toBe(false);
+    expect(faulty.getAbortCalls()).toBe(0);
+    expect(faulty.getCloseCalls()).toBe(1);
+  });
+});
