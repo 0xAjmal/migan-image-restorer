@@ -1,3 +1,5 @@
+import type { RetouchTileCache } from "./retouchTileCache";
+
 /**
  * Pure RGBA compositing helper: blends `repaired` over `original` using `mask`
  * (mask R channel: 0 = full repair, 255 = preserve original) while preserving original alpha.
@@ -946,6 +948,223 @@ export function applyCloneStrokeSegment(
       opacity,
       maskAlpha,
       baseRgba
+    });
+    if (dirty) {
+      if (dirty.x < minX) minX = dirty.x;
+      if (dirty.y < minY) minY = dirty.y;
+      if (dirty.x + dirty.w - 1 > maxX) maxX = dirty.x + dirty.w - 1;
+      if (dirty.y + dirty.h - 1 > maxY) maxY = dirty.y + dirty.h - 1;
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return null;
+  return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
+}
+
+export interface TileCloneDabOptions {
+  dstX: number;
+  dstY: number;
+  srcX: number;
+  srcY: number;
+  radius: number;
+  hardness: number;
+  opacity: number;
+}
+
+/**
+ * Sparse tile-backed clone stamp dab helper.
+ * Samples strictly from immutable pre-stroke tiles, caps opacity across overlapping dabs
+ * via monotonic `maskAlpha` updates, preserves transparent pixels identically to `applyCloneDab`,
+ * and allocates only tiles intersecting the dab and its source offset.
+ */
+export function applyCloneDabToTileCache(
+  cache: RetouchTileCache,
+  options: TileCloneDabOptions
+): DirtyRect | null {
+  const w = cache.width;
+  const h = cache.height;
+  const { dstX, dstY, srcX, srcY, radius, hardness, opacity } = options;
+  if (w <= 0 || h <= 0 || radius <= 0 || opacity <= 0) {
+    return null;
+  }
+
+  const clampedHardness = Math.max(0, Math.min(100, hardness)) / 100;
+  const clampedOpacity = Math.max(0, Math.min(100, opacity)) / 100;
+  const r = Math.max(0.5, radius);
+  const rSq = r * r;
+  const offsetX = Math.round(srcX - dstX);
+  const offsetY = Math.round(srcY - dstY);
+
+  const minX = Math.max(0, Math.floor(dstX - r), -offsetX);
+  const maxX = Math.min(w - 1, Math.ceil(dstX + r), w - 1 - offsetX);
+  const minY = Math.max(0, Math.floor(dstY - r), -offsetY);
+  const maxY = Math.min(h - 1, Math.ceil(dstY + r), h - 1 - offsetY);
+  if (minX > maxX || minY > maxY) {
+    return null;
+  }
+
+  const tileSize = cache.tileSize;
+  const minDstTx = Math.floor(minX / tileSize);
+  const maxDstTx = Math.floor(maxX / tileSize);
+  const minDstTy = Math.floor(minY / tileSize);
+  const maxDstTy = Math.floor(maxY / tileSize);
+
+  let dirtyMinX = w;
+  let dirtyMinY = h;
+  let dirtyMaxX = -1;
+  let dirtyMaxY = -1;
+
+  for (let dstTy = minDstTy; dstTy <= maxDstTy; dstTy++) {
+    const dstTileY0 = dstTy * tileSize;
+    const dstTileH = cache.tileHeight(dstTy);
+    const tileMinY = Math.max(minY, dstTileY0);
+    const tileMaxY = Math.min(maxY, dstTileY0 + dstTileH - 1);
+
+    for (let dstTx = minDstTx; dstTx <= maxDstTx; dstTx++) {
+      const dstTileX0 = dstTx * tileSize;
+      const dstTileW = cache.tileWidth(dstTx);
+      const tileMinX = Math.max(minX, dstTileX0);
+      const tileMaxX = Math.min(maxX, dstTileX0 + dstTileW - 1);
+
+      // Skip tiles that do not intersect the dab circle
+      const nearX = Math.max(tileMinX, Math.min(dstX, tileMaxX));
+      const nearY = Math.max(tileMinY, Math.min(dstY, tileMaxY));
+      const nearDx = nearX - dstX;
+      const nearDy = nearY - dstY;
+      if (nearDx * nearDx + nearDy * nearDy > rSq) {
+        continue;
+      }
+
+      const baseTile = cache.getPreStrokeTile(dstTx, dstTy);
+      let workingTile = cache.getWorkingTile(dstTx, dstTy);
+      let maskTile = cache.getMaskTile(dstTx, dstTy);
+
+      for (let y = tileMinY; y <= tileMaxY; y++) {
+        const sy = y + offsetY;
+        const dy = y - dstY;
+        const dySq = dy * dy;
+        const dstLocalRow = (y - dstTileY0) * dstTileW;
+
+        const srcTy = Math.floor(sy / tileSize);
+        const srcLocalY = sy - srcTy * tileSize;
+        let lastSrcTx = -1;
+        let srcTile: Uint8ClampedArray | null = null;
+        let srcTileX0 = 0;
+        let srcLocalRow = 0;
+
+        for (let x = tileMinX; x <= tileMaxX; x++) {
+          const dx = x - dstX;
+          const distSq = dx * dx + dySq;
+          if (distSq > rSq) continue;
+
+          const dstPix = dstLocalRow + (x - dstTileX0);
+          const dstOff = dstPix * 4;
+          const dstA = baseTile[dstOff + 3];
+          if (dstA === 0) continue;
+
+          const sx = x + offsetX;
+          const srcTx = Math.floor(sx / tileSize);
+          if (srcTx !== lastSrcTx) {
+            lastSrcTx = srcTx;
+            srcTile = cache.getPreStrokeTile(srcTx, srcTy);
+            srcTileX0 = srcTx * tileSize;
+            srcLocalRow = srcLocalY * cache.tileWidth(srcTx);
+          }
+          const srcOff = (srcLocalRow + (sx - srcTileX0)) * 4;
+          const srcA = srcTile![srcOff + 3];
+          if (srcA === 0) continue;
+
+          const normDist = Math.sqrt(distSq) / r;
+          let falloff = 1;
+          if (normDist > clampedHardness) {
+            const denom = Math.max(1e-5, 1 - clampedHardness);
+            const t = Math.min(1, (normDist - clampedHardness) / denom);
+            falloff = 1 - t * t * (3 - 2 * t);
+          }
+
+          const srcAlphaScale = srcA < 255 ? srcA / 255 : 1;
+          const weight = falloff * clampedOpacity * srcAlphaScale;
+          if (weight <= 0) continue;
+
+          const nextMask = Math.round(weight * 255);
+          const prevMask = maskTile ? maskTile[dstPix] : 0;
+          if (nextMask <= prevMask) continue;
+
+          if (!maskTile) {
+            maskTile = cache.getOrCreateMaskTile(dstTx, dstTy);
+          }
+          if (!workingTile) {
+            workingTile = cache.getOrCreateWorkingTile(dstTx, dstTy);
+          }
+
+          maskTile[dstPix] = nextMask;
+          const effectiveW = nextMask / 255;
+          const invW = 1 - effectiveW;
+          workingTile[dstOff] = Math.round(baseTile[dstOff] * invW + srcTile![srcOff] * effectiveW);
+          workingTile[dstOff + 1] = Math.round(baseTile[dstOff + 1] * invW + srcTile![srcOff + 1] * effectiveW);
+          workingTile[dstOff + 2] = Math.round(baseTile[dstOff + 2] * invW + srcTile![srcOff + 2] * effectiveW);
+          workingTile[dstOff + 3] = dstA;
+
+          if (x < dirtyMinX) dirtyMinX = x;
+          if (x > dirtyMaxX) dirtyMaxX = x;
+          if (y < dirtyMinY) dirtyMinY = y;
+          if (y > dirtyMaxY) dirtyMaxY = y;
+        }
+      }
+    }
+  }
+
+  if (dirtyMaxX < dirtyMinX || dirtyMaxY < dirtyMinY) {
+    return null;
+  }
+  return {
+    x: dirtyMinX,
+    y: dirtyMinY,
+    w: dirtyMaxX - dirtyMinX + 1,
+    h: dirtyMaxY - dirtyMinY + 1
+  };
+}
+
+/**
+ * Applies interpolated clone dabs along a stroke segment from `(x0, y0)` to `(x1, y1)`
+ * into a sparse `RetouchTileCache`, returning the union dirty rect.
+ */
+export function applyCloneStrokeSegmentToTileCache(
+  cache: RetouchTileCache,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  offsetX: number,
+  offsetY: number,
+  brushDiameter: number,
+  hardness: number,
+  opacity: number
+): DirtyRect | null {
+  const radius = Math.max(0.5, brushDiameter / 2);
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const dist = Math.hypot(dx, dy);
+  const step = Math.max(1, radius * 0.28);
+  const steps = Math.max(1, Math.ceil(dist / step));
+
+  let minX = cache.width;
+  let minY = cache.height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let i = 0; i <= steps; i++) {
+    const t = steps === 0 ? 1 : i / steps;
+    const cx = x0 + dx * t;
+    const cy = y0 + dy * t;
+    const dirty = applyCloneDabToTileCache(cache, {
+      dstX: cx,
+      dstY: cy,
+      srcX: cx + offsetX,
+      srcY: cy + offsetY,
+      radius,
+      hardness,
+      opacity
     });
     if (dirty) {
       if (dirty.x < minX) minX = dirty.x;

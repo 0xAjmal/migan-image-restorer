@@ -61,13 +61,18 @@ import {
   readImageFromClipboard,
   writeCanvasToClipboard
 } from "./utils/clipboard";
-import { applyCloneDab, applyCloneStrokeSegment, compositeMaskedRegion } from "./utils/compositing";
+import {
+  applyCloneDabToTileCache,
+  applyCloneStrokeSegmentToTileCache,
+  compositeMaskedRegion
+} from "./utils/compositing";
 import {
   computeHealRoi,
-  extractHealRoiBuffers,
+  extractHealRoiBuffersFromTileCache,
   HEAL_BOUNDARY_RING_PX,
   type HealBlendMode
 } from "./utils/healing";
+import { createCanvasTileReader, RetouchTileCache } from "./utils/retouchTileCache";
 import {
   CROP_PRESETS,
   MIN_CROP_SIZE,
@@ -504,9 +509,8 @@ export default function App() {
     height: number;
     offsetX: number;
     offsetY: number;
-    preStrokeRgba: Uint8ClampedArray;
-    workingRgba: Uint8ClampedArray;
-    maskAlpha: Uint8Array;
+    committedCanvas: HTMLCanvasElement;
+    tileCache: RetouchTileCache;
     strokeBounds: Rect | null;
     lastPt: Point;
     docId: number;
@@ -879,6 +883,24 @@ export default function App() {
   const getCommittedCanvas = useCallback((): HTMLCanvasElement | null => {
     return docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
   }, []);
+
+  const restoreRetouchRegion = useCallback(
+    (baseCanvas: HTMLCanvasElement, committedCanvas: HTMLCanvasElement, bounds: Rect | null) => {
+      if (!bounds || bounds.w <= 0 || bounds.h <= 0) return;
+      const x0 = Math.max(0, Math.floor(bounds.x));
+      const y0 = Math.max(0, Math.floor(bounds.y));
+      const x1 = Math.min(baseCanvas.width, Math.ceil(bounds.x + bounds.w));
+      const y1 = Math.min(baseCanvas.height, Math.ceil(bounds.y + bounds.h));
+      const rw = x1 - x0;
+      const rh = y1 - y0;
+      if (rw <= 0 || rh <= 0) return;
+      const bctx = baseCanvas.getContext("2d");
+      if (!bctx) return;
+      bctx.clearRect(x0, y0, rw, rh);
+      bctx.drawImage(committedCanvas, x0, y0, rw, rh, x0, y0, rw, rh);
+    },
+    []
+  );
 
   const clearEditPreviewCanvas = useCallback(() => {
     const preview = previewCanvas.current;
@@ -3326,11 +3348,7 @@ export default function App() {
       const active = retouchActiveRef.current;
       retouchActiveRef.current = null;
       if (active && imageCanvas.current) {
-        const bctx = imageCanvas.current.getContext("2d");
-        if (bctx) {
-          const imgData = new ImageData(new Uint8ClampedArray(active.preStrokeRgba), active.width, active.height);
-          bctx.putImageData(imgData, 0, 0);
-        }
+        restoreRetouchRegion(imageCanvas.current, active.committedCanvas, active.strokeBounds);
       }
       renderRetouchOverlay();
     }
@@ -4072,8 +4090,23 @@ export default function App() {
 
       const base = imageCanvas.current;
       if (!base) return;
-      const bctx = base.getContext("2d", { willReadFrequently: true });
+      const bctx = base.getContext("2d");
       if (!bctx) return;
+
+      const w = base.width;
+      const h = base.height;
+      if (w <= 0 || h <= 0) return;
+
+      let committedCanvas = getCommittedCanvas();
+      if (!committedCanvas || committedCanvas === base) {
+        const clone = document.createElement("canvas");
+        clone.width = w;
+        clone.height = h;
+        clone.getContext("2d")!.drawImage(base, 0, 0);
+        committedCanvas = clone;
+      }
+      const committedCtx = committedCanvas.getContext("2d", { willReadFrequently: true });
+      if (!committedCtx) return;
 
       clearActiveSeed();
       drawingRef.current = true;
@@ -4096,32 +4129,20 @@ export default function App() {
         }
       }
 
-      const w = base.width;
-      const h = base.height;
-      const preStrokeRgba = new Uint8ClampedArray(bctx.getImageData(0, 0, w, h).data);
-      const workingRgba = new Uint8ClampedArray(preStrokeRgba);
-      const maskAlpha = new Uint8Array(w * h);
-
-      const dirty = applyCloneDab(preStrokeRgba, workingRgba, {
-        width: w,
-        height: h,
+      const tileCache = new RetouchTileCache(w, h, createCanvasTileReader(committedCtx));
+      const dirty = applyCloneDabToTileCache(tileCache, {
         dstX: p.x,
         dstY: p.y,
         srcX: p.x + offsetX,
         srcY: p.y + offsetY,
         radius: Math.max(0.5, settings.brush / 2),
         hardness: settings.hardness,
-        opacity: settings.opacity,
-        maskAlpha,
-        baseRgba: preStrokeRgba
+        opacity: settings.opacity
       });
 
       if (dirty) {
         const patch = new ImageData(dirty.w, dirty.h);
-        for (let row = 0; row < dirty.h; row++) {
-          const srcStart = ((dirty.y + row) * w + dirty.x) * 4;
-          patch.data.set(workingRgba.subarray(srcStart, srcStart + dirty.w * 4), row * dirty.w * 4);
-        }
+        tileCache.readWorkingRect(dirty, patch.data);
         bctx.putImageData(patch, dirty.x, dirty.y);
       }
 
@@ -4131,9 +4152,8 @@ export default function App() {
         height: h,
         offsetX,
         offsetY,
-        preStrokeRgba,
-        workingRgba,
-        maskAlpha,
+        committedCanvas,
+        tileCache,
         strokeBounds: dirty,
         lastPt: p,
         docId: docIdRef.current
@@ -4227,11 +4247,8 @@ export default function App() {
       if (dx * dx + dy * dy < 2) return;
 
       const settings = active.tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
-      const dirty = applyCloneStrokeSegment(
-        active.preStrokeRgba,
-        active.workingRgba,
-        active.width,
-        active.height,
+      const dirty = applyCloneStrokeSegmentToTileCache(
+        active.tileCache,
         prev.x,
         prev.y,
         p.x,
@@ -4240,9 +4257,7 @@ export default function App() {
         active.offsetY,
         settings.brush,
         settings.hardness,
-        settings.opacity,
-        active.maskAlpha,
-        active.preStrokeRgba
+        settings.opacity
       );
       active.lastPt = p;
       retouchHoverPtRef.current = p;
@@ -4251,10 +4266,7 @@ export default function App() {
         const bctx = base.getContext("2d");
         if (bctx) {
           const patch = new ImageData(dirty.w, dirty.h);
-          for (let row = 0; row < dirty.h; row++) {
-            const srcStart = ((dirty.y + row) * active.width + dirty.x) * 4;
-            patch.data.set(active.workingRgba.subarray(srcStart, srcStart + dirty.w * 4), row * dirty.w * 4);
-          }
+          active.tileCache.readWorkingRect(dirty, patch.data);
           bctx.putImageData(patch, dirty.x, dirty.y);
         }
       }
@@ -4418,19 +4430,16 @@ export default function App() {
       }
 
       if (active.tool === "clone") {
-        const scratch = document.createElement("canvas");
-        scratch.width = active.width;
-        scratch.height = active.height;
-        const sctx = scratch.getContext("2d")!;
-        sctx.putImageData(new ImageData(new Uint8ClampedArray(active.workingRgba), active.width, active.height), 0, 0);
-        pushDocumentState(
-          scratch,
-          { id: String(Date.now()), kind: "retouch", label: "Clone Stamp", tool: "clone" },
-          currentCrop,
-          existingMaskCopy,
-          { preserveViewport: true }
-        );
-        setMessage("Committed Clone Stamp stroke to Edit History.");
+        if (imageCanvas.current) {
+          pushDocumentState(
+            imageCanvas.current,
+            { id: String(Date.now()), kind: "retouch", label: "Clone Stamp", tool: "clone" },
+            currentCrop,
+            existingMaskCopy,
+            { preserveViewport: true }
+          );
+          setMessage("Committed Clone Stamp stroke to Edit History.");
+        }
         renderRetouchOverlay(p);
         return;
       }
@@ -4440,11 +4449,8 @@ export default function App() {
         renderRetouchOverlay(p);
         return;
       }
-      const { targetRgba, sourceRgba, maskAlpha } = extractHealRoiBuffers(
-        active.preStrokeRgba,
-        active.width,
-        active.height,
-        active.maskAlpha,
+      const { targetRgba, sourceRgba, maskAlpha } = extractHealRoiBuffersFromTileCache(
+        active.tileCache,
         roi,
         active.offsetX,
         active.offsetY
@@ -4473,6 +4479,9 @@ export default function App() {
           );
 
           if (runEpoch !== cancelEpochRef.current || active.docId !== docIdRef.current) {
+            if (active.docId === docIdRef.current && imageCanvas.current) {
+              restoreRetouchRegion(imageCanvas.current, active.committedCanvas, active.strokeBounds);
+            }
             return;
           }
 
@@ -4480,7 +4489,7 @@ export default function App() {
           scratch.width = active.width;
           scratch.height = active.height;
           const sctx = scratch.getContext("2d")!;
-          sctx.putImageData(new ImageData(new Uint8ClampedArray(active.preStrokeRgba), active.width, active.height), 0, 0);
+          sctx.drawImage(active.committedCanvas, 0, 0);
           sctx.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), roi.x, roi.y);
 
           pushDocumentState(
@@ -4495,14 +4504,7 @@ export default function App() {
           setMessage("Committed Healing Brush stroke to Edit History.");
         } catch (err) {
           if (active.docId === docIdRef.current && imageCanvas.current) {
-            const bctx = imageCanvas.current.getContext("2d");
-            if (bctx) {
-              bctx.putImageData(
-                new ImageData(new Uint8ClampedArray(active.preStrokeRgba), active.width, active.height),
-                0,
-                0
-              );
-            }
+            restoreRetouchRegion(imageCanvas.current, active.committedCanvas, active.strokeBounds);
           }
           if (isAbortError(err) || runEpoch !== cancelEpochRef.current) {
             setStatus("ready");

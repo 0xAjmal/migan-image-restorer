@@ -1,4 +1,5 @@
 import type { Rect } from "./maskRoi";
+import type { RetouchTileCache } from "./retouchTileCache";
 
 export type HealBlendMode = "normal" | "luminance";
 
@@ -105,6 +106,101 @@ export function extractHealRoiBuffers(
         sourceRgba[dstOff + 3] = sA;
         if (tA > 0 && sA > 0) {
           maskAlpha[dstIdx] = fullMaskAlpha[imgRow + imgX];
+        }
+      }
+    }
+  }
+
+  return { targetRgba, sourceRgba, maskAlpha };
+}
+
+/**
+ * Extracts tightly-scoped target RGBA, offset-shifted source RGBA, and stroke alpha mask
+ * buffers for a healing ROI directly from a sparse `RetouchTileCache`.
+ * Lazily fetches any untouched boundary-ring tiles without allocating full-canvas buffers.
+ */
+export function extractHealRoiBuffersFromTileCache(
+  cache: RetouchTileCache,
+  roi: Rect,
+  offsetX: number,
+  offsetY: number
+): {
+  targetRgba: Uint8ClampedArray<ArrayBuffer>;
+  sourceRgba: Uint8ClampedArray<ArrayBuffer>;
+  maskAlpha: Uint8Array<ArrayBuffer>;
+} {
+  const { x: rx, y: ry, w: rw, h: rh } = roi;
+  const pixels = rw * rh;
+  const targetRgba = new Uint8ClampedArray(pixels * 4);
+  const sourceRgba = new Uint8ClampedArray(pixels * 4);
+  const maskAlpha = new Uint8Array(pixels);
+  const offX = Math.round(offsetX);
+  const offY = Math.round(offsetY);
+  const imageWidth = cache.width;
+  const imageHeight = cache.height;
+  const tileSize = cache.tileSize;
+
+  for (let y = 0; y < rh; y++) {
+    const imgY = ry + y;
+    const dstRow = y * rw;
+    const dstTy = Math.floor(imgY / tileSize);
+    const dstLocalY = imgY - dstTy * tileSize;
+
+    const srcY = imgY + offY;
+    const srcYValid = srcY >= 0 && srcY < imageHeight;
+    const srcTy = srcYValid ? Math.floor(srcY / tileSize) : -1;
+    const srcLocalY = srcYValid ? srcY - srcTy * tileSize : 0;
+
+    let lastDstTx = -1;
+    let dstPreTile: Uint8ClampedArray | null = null;
+    let dstMaskTile: Uint8Array | undefined;
+    let dstTileX0 = 0;
+    let dstLocalRow = 0;
+
+    let lastSrcTx = -1;
+    let srcPreTile: Uint8ClampedArray | null = null;
+    let srcTileX0 = 0;
+    let srcLocalRow = 0;
+
+    for (let x = 0; x < rw; x++) {
+      const imgX = rx + x;
+      const dstIdx = dstRow + x;
+      const dstOff = dstIdx * 4;
+
+      const dstTx = Math.floor(imgX / tileSize);
+      if (dstTx !== lastDstTx) {
+        lastDstTx = dstTx;
+        dstPreTile = cache.getPreStrokeTile(dstTx, dstTy);
+        dstMaskTile = cache.getMaskTile(dstTx, dstTy);
+        dstTileX0 = dstTx * tileSize;
+        dstLocalRow = dstLocalY * cache.tileWidth(dstTx);
+      }
+
+      const dstPix = dstLocalRow + (imgX - dstTileX0);
+      const imgOff = dstPix * 4;
+      const tA = dstPreTile![imgOff + 3];
+      targetRgba[dstOff] = dstPreTile![imgOff];
+      targetRgba[dstOff + 1] = dstPreTile![imgOff + 1];
+      targetRgba[dstOff + 2] = dstPreTile![imgOff + 2];
+      targetRgba[dstOff + 3] = tA;
+
+      const srcX = imgX + offX;
+      if (srcYValid && srcX >= 0 && srcX < imageWidth) {
+        const srcTx = Math.floor(srcX / tileSize);
+        if (srcTx !== lastSrcTx) {
+          lastSrcTx = srcTx;
+          srcPreTile = cache.getPreStrokeTile(srcTx, srcTy);
+          srcTileX0 = srcTx * tileSize;
+          srcLocalRow = srcLocalY * cache.tileWidth(srcTx);
+        }
+        const srcOff = (srcLocalRow + (srcX - srcTileX0)) * 4;
+        const sA = srcPreTile![srcOff + 3];
+        sourceRgba[dstOff] = srcPreTile![srcOff];
+        sourceRgba[dstOff + 1] = srcPreTile![srcOff + 1];
+        sourceRgba[dstOff + 2] = srcPreTile![srcOff + 2];
+        sourceRgba[dstOff + 3] = sA;
+        if (tA > 0 && sA > 0 && dstMaskTile) {
+          maskAlpha[dstIdx] = dstMaskTile[dstPix];
         }
       }
     }
