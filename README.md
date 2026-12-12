@@ -12,7 +12,7 @@ A local-first browser image editor and AI restoration studio powered by MI-GAN, 
 
 ## Run locally
 
-Requirements: Node.js 20+ recommended.
+Requirements: Node.js 20.19+ or 22.12+ (Node 22 recommended).
 
 ```bash
 npm install
