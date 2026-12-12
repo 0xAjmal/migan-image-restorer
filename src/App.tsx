@@ -143,9 +143,20 @@ import {
   type ChannelKey,
   type ExpandBgMode,
   type HistogramData,
+  type OutpaintBorders,
   type PreviewAdjustmentContext,
   type ResizeMode
 } from "./utils/imageOps";
+import {
+  computeOutpaintOverlayBox,
+  cursorForOutpaintTarget,
+  distributeOutpaintByAnchor,
+  hasOutpaintPadding,
+  inferOutpaintAnchor,
+  moveOutpaintSource,
+  resizeOutpaintBorders,
+  type OutpaintHandle
+} from "./utils/outpaintGeometry";
 import {
   createCustomPreset,
   deleteCustomPreset,
@@ -684,6 +695,22 @@ export default function App() {
   const [anchorY, setAnchorY] = useState<0 | 1 | 2>(1);
   const [expandBg, setExpandBg] = useState<ExpandBgMode>("edge");
   const [expandSolid, setExpandSolid] = useState("#000000");
+  const [outpaintDraftBorders, setOutpaintDraftBorders] = useState<OutpaintBorders | null>(null);
+  const [outpaintDragMode, setOutpaintDragMode] = useState<"idle" | "resize" | "move">("idle");
+  const [outpaintClamped, setOutpaintClamped] = useState(false);
+  const outpaintDragRef = useRef<{
+    mode: "resize" | "move";
+    handle?: OutpaintHandle;
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    renderedScale: number;
+    startBorders: OutpaintBorders;
+    lastBorders: OutpaintBorders;
+    srcW: number;
+    srcH: number;
+    clamped: boolean;
+  } | null>(null);
 
   // Inference & Enhance states
   const [procRes, setProcRes] = useState<ProcRes>("2048");
@@ -2691,6 +2718,10 @@ export default function App() {
       setTextActive(false);
     }
     if (expandLeft + expandRight + expandTop + expandBottom > 0) {
+      outpaintDragRef.current = null;
+      setOutpaintDraftBorders(null);
+      setOutpaintDragMode("idle");
+      setOutpaintClamped(false);
       setExpandLeft(0);
       setExpandRight(0);
       setExpandTop(0);
@@ -3285,12 +3316,19 @@ export default function App() {
   const canPaintCutout = workspace === "cutout" && cutoutActive && !showResult;
   const canPaint = workspace === "restore" || canPaintCutout;
   const canCrop = workspace === "edit" && cropMode && !showResult;
+  const canOutpaint = workspace === "expand" && Boolean(fileName) && !showResult;
   const isHandPan =
     (workspace === "restore" && !showResult && tool === "hand") ||
     (workspace === "edit" && cropMode && !showResult && cropPanMode);
 
   cancelAccidentalStrokeRef.current = () => {
     drawingRef.current = false;
+    if (outpaintDragRef.current) {
+      outpaintDragRef.current = null;
+      setOutpaintDraftBorders(null);
+      setOutpaintDragMode("idle");
+      setOutpaintClamped(false);
+    }
     const ptrId = activeDrawingPointerIdRef.current;
     activeDrawingPointerIdRef.current = null;
     if (ptrId !== null && overlayCanvas.current?.hasPointerCapture?.(ptrId)) {
@@ -3851,6 +3889,7 @@ export default function App() {
         showResult,
         canPaint,
         canCrop,
+        canOutpaint,
         isHandPan,
         isTextOverlayTarget
       })
@@ -4685,6 +4724,10 @@ export default function App() {
 
     if (!options?.skipDraftCleanup) {
       if (workspace === "expand" && nextTab !== "expand") {
+        outpaintDragRef.current = null;
+        setOutpaintDraftBorders(null);
+        setOutpaintDragMode("idle");
+        setOutpaintClamped(false);
         const committed = docStatesRef.current[docStateIdxRef.current];
         const base = imageCanvas.current;
         const hasOutpaintDraft =
@@ -5001,34 +5044,74 @@ export default function App() {
 
   // Expand / Outpaint workspace (automatic transparent-border preview from committed state)
   const previewOutpaint = useCallback(
-    (l: number, r: number, t: number, b: number, ax: 0 | 1 | 2, ay: 0 | 1 | 2) => {
+    (l: number, r: number, t: number, b: number): boolean => {
       const state = docStatesRef.current[docStateIdxRef.current];
-      if (!state) return;
+      if (!state) return false;
       const src = state.canvas;
-      if (l === 0 && r === 0 && t === 0 && b === 0) {
+      const left = Math.max(0, Math.round(Number.isFinite(l) ? l : 0));
+      const right = Math.max(0, Math.round(Number.isFinite(r) ? r : 0));
+      const top = Math.max(0, Math.round(Number.isFinite(t) ? t : 0));
+      const bottom = Math.max(0, Math.round(Number.isFinite(b) ? b : 0));
+      if (left === 0 && right === 0 && top === 0 && bottom === 0) {
         loadWorkingCanvas(src, state.crop);
-        return;
+        setStatus("ready");
+        setMessage("Outpaint borders reset to 0 px.");
+        return true;
       }
-      const targetW = src.width + l + r;
-      const targetH = src.height + t + b;
+      const targetW = src.width + left + right;
+      const targetH = src.height + top + bottom;
       if (targetW * targetH > MAX_SOURCE_PIXELS) {
         setStatus("error");
         setMessage(`Expanded canvas (${targetW} × ${targetH}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`);
-        return;
+        return false;
       }
-      const { canvas, mask } = expandCanvasForOutpaint(
-        src,
-        targetW,
-        targetH,
-        l + r > 0 ? (l === 0 ? 0 : r === 0 ? 2 : ax) : 1,
-        t + b > 0 ? (t === 0 ? 0 : b === 0 ? 2 : ay) : 1
-      );
-      loadWorkingCanvas(canvas, state.crop, mask);
+      const { canvas, mask } = expandCanvasForOutpaint(src, { left, right, top, bottom });
+      loadWorkingCanvas(canvas, state.crop, mask, { preserveViewport: true });
       setStatus("ready");
       setMessage(`Outpaint preview: ${targetW.toLocaleString()} × ${targetH.toLocaleString()} px. Click Generate Outpaint to fill.`);
+      return true;
     },
     [loadWorkingCanvas]
   );
+
+  function updateOutpaintBorderInput(side: keyof OutpaintBorders, rawValue: number) {
+    const state = docStatesRef.current[docStateIdxRef.current];
+    if (!state) return;
+    const src = state.canvas;
+    const requested = Math.max(0, Math.round(Number.isFinite(rawValue) ? rawValue : 0));
+    const next: OutpaintBorders = {
+      left: expandLeft,
+      right: expandRight,
+      top: expandTop,
+      bottom: expandBottom,
+      [side]: requested
+    };
+    let clamped = false;
+    const targetW = src.width + next.left + next.right;
+    const targetH = src.height + next.top + next.bottom;
+    if (targetW * targetH > MAX_SOURCE_PIXELS) {
+      clamped = true;
+      if (side === "left" || side === "right") {
+        const maxW = Math.max(src.width, Math.floor(MAX_SOURCE_PIXELS / Math.max(1, targetH)));
+        const opposite = side === "left" ? next.right : next.left;
+        next[side] = Math.max(0, maxW - src.width - opposite);
+      } else {
+        const maxH = Math.max(src.height, Math.floor(MAX_SOURCE_PIXELS / Math.max(1, targetW)));
+        const opposite = side === "top" ? next.bottom : next.top;
+        next[side] = Math.max(0, maxH - src.height - opposite);
+      }
+    }
+    setExpandLeft(next.left);
+    setExpandRight(next.right);
+    setExpandTop(next.top);
+    setExpandBottom(next.bottom);
+    previewOutpaint(next.left, next.right, next.top, next.bottom);
+    if (clamped) {
+      const clampedW = src.width + next.left + next.right;
+      const clampedH = src.height + next.top + next.bottom;
+      setMessage(`Clamped to ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit (${clampedW.toLocaleString()} × ${clampedH.toLocaleString()} px).`);
+    }
+  }
 
   function applyOutpaintRatio(targetRatio: number, label: string) {
     const state = docStatesRef.current[docStateIdxRef.current];
@@ -5042,24 +5125,164 @@ export default function App() {
     } else if (curRatio > targetRatio) {
       addH = Math.max(0, Math.round(src.width / targetRatio) - src.height);
     }
-    const l = anchorX === 0 ? 0 : anchorX === 2 ? addW : Math.floor(addW / 2);
-    const r = addW - l;
-    const t = anchorY === 0 ? 0 : anchorY === 2 ? addH : Math.floor(addH / 2);
-    const b = addH - t;
+    const { left: l, right: r, top: t, bottom: b } = distributeOutpaintByAnchor(addW, addH, anchorX, anchorY);
+    if ((src.width + l + r) * (src.height + t + b) > MAX_SOURCE_PIXELS) {
+      setStatus("error");
+      setMessage(`Preset ${label} (${src.width + addW} × ${src.height + addH}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`);
+      return;
+    }
     setExpandLeft(l);
     setExpandRight(r);
     setExpandTop(t);
     setExpandBottom(b);
-    previewOutpaint(l, r, t, b, anchorX, anchorY);
+    previewOutpaint(l, r, t, b);
     setMessage(`Preset ${label}: ${src.width + addW} × ${src.height + addH} px ready.`);
   }
 
   function applyUniformExpand(px: number) {
+    const state = docStatesRef.current[docStateIdxRef.current];
+    if (state) {
+      const src = state.canvas;
+      if ((src.width + px * 2) * (src.height + px * 2) > MAX_SOURCE_PIXELS) {
+        setStatus("error");
+        setMessage(`Expanded canvas (${src.width + px * 2} × ${src.height + px * 2}) exceeds ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`);
+        return;
+      }
+    }
+    outpaintDragRef.current = null;
+    setOutpaintDraftBorders(null);
+    setOutpaintDragMode("idle");
+    setOutpaintClamped(false);
+    setAnchorX(1);
+    setAnchorY(1);
     setExpandLeft(px);
     setExpandRight(px);
     setExpandTop(px);
     setExpandBottom(px);
-    previewOutpaint(px, px, px, px, 1, 1);
+    previewOutpaint(px, px, px, px);
+  }
+
+  function startOutpaintDrag(
+    e: React.PointerEvent<HTMLElement>,
+    mode: "resize" | "move",
+    handle?: OutpaintHandle
+  ) {
+    if (!canOutpaint || busy || spaceDown || Boolean(eyedropperTarget) || e.button !== 0) {
+      return;
+    }
+    if (
+      e.pointerType === "touch" &&
+      (pinchActiveRef.current || suppressSingleTouchUntilAllUpRef.current || activeTouchPointersRef.current.size > 1)
+    ) {
+      return;
+    }
+    const state = docStatesRef.current[docStateIdxRef.current];
+    if (!state) return;
+    const src = state.canvas;
+    const startBorders: OutpaintBorders = {
+      left: expandLeft,
+      right: expandRight,
+      top: expandTop,
+      bottom: expandBottom
+    };
+    if (mode === "move" && !hasOutpaintPadding(startBorders)) {
+      return;
+    }
+
+    e.stopPropagation();
+    e.preventDefault();
+    if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+      document.activeElement.blur();
+    }
+    const renderedScale = getOverlayRenderedScale();
+    drawingRef.current = true;
+    strokeStartTimeRef.current = performance.now();
+    activeDrawingPointerIdRef.current = e.pointerId;
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    outpaintDragRef.current = {
+      mode,
+      handle,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      renderedScale,
+      startBorders,
+      lastBorders: startBorders,
+      srcW: src.width,
+      srcH: src.height,
+      clamped: false
+    };
+    setOutpaintDragMode(mode);
+    setOutpaintDraftBorders(startBorders);
+    setOutpaintClamped(false);
+  }
+
+  function moveOutpaintDrag(e: React.PointerEvent<HTMLElement>) {
+    if (e.pointerType === "touch" && (pinchActiveRef.current || suppressSingleTouchUntilAllUpRef.current)) {
+      return;
+    }
+    const drag = outpaintDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+
+    const dx = (e.clientX - drag.startClientX) / drag.renderedScale;
+    const dy = (e.clientY - drag.startClientY) / drag.renderedScale;
+
+    if (drag.mode === "move") {
+      const next = moveOutpaintSource(drag.startBorders, dx, dy);
+      drag.lastBorders = next;
+      drag.clamped = false;
+      setOutpaintDraftBorders(next);
+      setOutpaintClamped(false);
+      return;
+    }
+
+    if (drag.handle) {
+      const res = resizeOutpaintBorders(
+        drag.startBorders,
+        drag.handle,
+        dx,
+        dy,
+        drag.srcW,
+        drag.srcH,
+        MAX_SOURCE_PIXELS
+      );
+      drag.lastBorders = res.borders;
+      drag.clamped = res.clamped;
+      setOutpaintDraftBorders(res.borders);
+      setOutpaintClamped(res.clamped);
+    }
+  }
+
+  function endOutpaintDrag(e: React.PointerEvent<HTMLElement>) {
+    const drag = outpaintDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    outpaintDragRef.current = null;
+    drawingRef.current = false;
+    if (activeDrawingPointerIdRef.current === e.pointerId) {
+      activeDrawingPointerIdRef.current = null;
+    }
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore if capture was already released.
+      }
+    }
+    const final = drag.lastBorders;
+    setOutpaintDraftBorders(null);
+    setOutpaintDragMode("idle");
+    setOutpaintClamped(false);
+    setExpandLeft(final.left);
+    setExpandRight(final.right);
+    setExpandTop(final.top);
+    setExpandBottom(final.bottom);
+    previewOutpaint(final.left, final.right, final.top, final.bottom);
+    if (drag.clamped) {
+      const clampedW = drag.srcW + final.left + final.right;
+      const clampedH = drag.srcH + final.top + final.bottom;
+      setMessage(`Clamped to ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit (${clampedW.toLocaleString()} × ${clampedH.toLocaleString()} px).`);
+    }
   }
 
   function getRequestController(): WorkerRequestController {
@@ -7425,13 +7648,19 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  {dimensions && <span>{dimensions}</span>}
+                  {dimensions && (
+                    <span>
+                      {canOutpaint && outpaintDraftBorders && docStatesRef.current[docStateIdxRef.current]
+                        ? `${(docStatesRef.current[docStateIdxRef.current].canvas.width + outpaintDraftBorders.left + outpaintDraftBorders.right).toLocaleString()} × ${(docStatesRef.current[docStateIdxRef.current].canvas.height + outpaintDraftBorders.top + outpaintDraftBorders.bottom).toLocaleString()}`
+                        : dimensions}
+                    </span>
+                  )}
                 </div>
               </div>
 
               <div
                 ref={stageRef}
-                className={`canvas-stage${fileName ? " has-image" : ""}${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || isHandPan || (!showResult && !canPaint && !canCrop)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
+                className={`canvas-stage${fileName ? " has-image" : ""}${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || isHandPan || (!showResult && !canPaint && !canCrop && !canOutpaint)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
                 onMouseDown={e => { if (e.button === 1 && fileName) e.preventDefault(); }}
                 onPointerDown={startStagePointer}
                 onPointerMove={moveStagePointer}
@@ -7461,7 +7690,12 @@ export default function App() {
               >
                 <div
                   className="canvas-viewport"
-                  style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+                  style={
+                    {
+                      transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                      "--stage-zoom": zoom
+                    } as React.CSSProperties
+                  }
                 >
                   <canvas ref={maskCanvas} hidden />
                   <canvas
@@ -7483,7 +7717,7 @@ export default function App() {
                     className={`overlay-canvas ${
                       (eyedropperTarget || (isRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
-                        : spaceDown || isHandPan || (!canPaint && !canCrop)
+                        : spaceDown || isHandPan || (!canPaint && !canCrop && !canOutpaint)
                           ? "panning"
                           : brushCursorEnabled
                             ? "brush-cursor-active"
@@ -7502,7 +7736,7 @@ export default function App() {
                                 (segmentPoints.length > 0 || Boolean(segmentPreviewPatch)))
                             ? 1
                             : 0,
-                      cursor: spaceDown || isHandPan || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
+                      cursor: spaceDown || isHandPan || (!canPaint && !canCrop && !canOutpaint) ? undefined : canCrop ? cropCursor : canOutpaint ? "default" : undefined
                     }}
                     onContextMenu={e => {
                       if (workspace === "restore" && !showResult && tool === "object") {
@@ -7524,6 +7758,97 @@ export default function App() {
                       }
                     }}
                   />
+                  {canOutpaint && (() => {
+                    const committed = docStatesRef.current[docStateIdxRef.current];
+                    if (!committed) return null;
+                    const srcW = committed.canvas.width;
+                    const srcH = committed.canvas.height;
+                    const baseBorders: OutpaintBorders = {
+                      left: expandLeft,
+                      right: expandRight,
+                      top: expandTop,
+                      bottom: expandBottom
+                    };
+                    const activeBorders = outpaintDraftBorders ?? baseBorders;
+                    const box = computeOutpaintOverlayBox(baseBorders, activeBorders, srcW, srcH, outpaintDragMode);
+                    const interactive = !spaceDown && !eyedropperTarget && !busy;
+                    const canMoveSource = interactive && hasOutpaintPadding(activeBorders);
+                    const totalW = srcW + activeBorders.left + activeBorders.right;
+                    const totalH = srcH + activeBorders.top + activeBorders.bottom;
+                    const edgeHandles: readonly OutpaintHandle[] = ["n", "s", "e", "w"];
+                    const allHandles: readonly OutpaintHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+                    return (
+                      <div
+                        className={`outpaint-overlay${interactive ? "" : " passthrough"}${outpaintDragMode !== "idle" ? " is-dragging" : ""}`}
+                        data-testid="outpaint-overlay"
+                      >
+                        <div
+                          className={`outpaint-frame${outpaintClamped ? " is-clamped" : ""}`}
+                          style={{
+                            left: `${box.frame.leftPct}%`,
+                            top: `${box.frame.topPct}%`,
+                            width: `${box.frame.widthPct}%`,
+                            height: `${box.frame.heightPct}%`
+                          }}
+                        >
+                          {edgeHandles.map(handle => (
+                            <div
+                              key={`edge-${handle}`}
+                              className={`outpaint-edge outpaint-edge-${handle}`}
+                              data-outpaint-edge={handle}
+                              style={{ cursor: cursorForOutpaintTarget(handle, outpaintDragMode === "resize") }}
+                              onPointerDown={e => startOutpaintDrag(e, "resize", handle)}
+                              onPointerMove={moveOutpaintDrag}
+                              onPointerUp={endOutpaintDrag}
+                              onPointerCancel={endOutpaintDrag}
+                              onLostPointerCapture={endOutpaintDrag}
+                            />
+                          ))}
+                          {allHandles.map(handle => (
+                            <div
+                              key={`handle-${handle}`}
+                              className={`outpaint-handle outpaint-handle-${handle}`}
+                              data-outpaint-handle={handle}
+                              role="slider"
+                              aria-label={`Resize outpaint ${handle} border`}
+                              style={{ cursor: cursorForOutpaintTarget(handle, outpaintDragMode === "resize") }}
+                              onPointerDown={e => startOutpaintDrag(e, "resize", handle)}
+                              onPointerMove={moveOutpaintDrag}
+                              onPointerUp={endOutpaintDrag}
+                              onPointerCancel={endOutpaintDrag}
+                              onLostPointerCapture={endOutpaintDrag}
+                            >
+                              <span className="outpaint-handle-knob" />
+                            </div>
+                          ))}
+                          {outpaintDragMode !== "idle" && (
+                            <div className={`outpaint-readout${outpaintClamped ? " is-clamped" : ""}`}>
+                              {outpaintDragMode === "move"
+                                ? `L ${activeBorders.left} · R ${activeBorders.right} · T ${activeBorders.top} · B ${activeBorders.bottom}`
+                                : `${totalW.toLocaleString()} × ${totalH.toLocaleString()} px${outpaintClamped ? ` · Max ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP` : ""}`}
+                            </div>
+                          )}
+                        </div>
+                        <div
+                          className={`outpaint-source-box${hasOutpaintPadding(activeBorders) ? " has-padding" : ""}${outpaintDragMode === "move" ? " is-moving" : ""}`}
+                          data-testid="outpaint-source-box"
+                          style={{
+                            left: `${box.source.leftPct}%`,
+                            top: `${box.source.topPct}%`,
+                            width: `${box.source.widthPct}%`,
+                            height: `${box.source.heightPct}%`,
+                            pointerEvents: canMoveSource ? "auto" : "none",
+                            cursor: canMoveSource ? cursorForOutpaintTarget("move", outpaintDragMode === "move") : "default"
+                          }}
+                          onPointerDown={e => startOutpaintDrag(e, "move")}
+                          onPointerMove={moveOutpaintDrag}
+                          onPointerUp={endOutpaintDrag}
+                          onPointerCancel={endOutpaintDrag}
+                          onLostPointerCapture={endOutpaintDrag}
+                        />
+                      </div>
+                    );
+                  })()}
                   {workspace === "edit" && textActive && fileName && !showResult && (() => {
                     const effectiveTextStroke = textStrokeEnabled ? textStroke : "none";
                     const safeTextSize = Number.isFinite(textSize) ? textSize : 12;
@@ -8805,7 +9130,16 @@ export default function App() {
               </>
             )}
 
-            {workspace === "expand" && (
+            {workspace === "expand" && (() => {
+              const activeBorders: OutpaintBorders = outpaintDraftBorders ?? {
+                left: expandLeft,
+                right: expandRight,
+                top: expandTop,
+                bottom: expandBottom
+              };
+              const activeOutpaintAnchor = inferOutpaintAnchor(activeBorders, { x: anchorX, y: anchorY });
+              const hasAnyExpand = hasOutpaintPadding(activeBorders);
+              return (
               <>
                 <div className="insp-scroll">
                 <div className="insp-section">
@@ -8826,10 +9160,10 @@ export default function App() {
                 <div className="insp-section">
                   <div className="insp-title">Custom Borders (px)</div>
                   <div className="adj-sliders">
-                    <label>Left<input type="number" min={0} max={2048} value={expandLeft} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandLeft(v); previewOutpaint(v, expandRight, expandTop, expandBottom, anchorX, anchorY); }} /></label>
-                    <label>Right<input type="number" min={0} max={2048} value={expandRight} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandRight(v); previewOutpaint(expandLeft, v, expandTop, expandBottom, anchorX, anchorY); }} /></label>
-                    <label>Top<input type="number" min={0} max={2048} value={expandTop} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandTop(v); previewOutpaint(expandLeft, expandRight, v, expandBottom, anchorX, anchorY); }} /></label>
-                    <label>Bottom<input type="number" min={0} max={2048} value={expandBottom} disabled={!fileName || busy} onChange={e => { const v = Math.max(0, Number(e.target.value) || 0); setExpandBottom(v); previewOutpaint(expandLeft, expandRight, expandTop, v, anchorX, anchorY); }} /></label>
+                    <label>Left<input type="number" min={0} max={2048} value={activeBorders.left} disabled={!fileName || busy} onChange={e => updateOutpaintBorderInput("left", Number(e.target.value))} /></label>
+                    <label>Right<input type="number" min={0} max={2048} value={activeBorders.right} disabled={!fileName || busy} onChange={e => updateOutpaintBorderInput("right", Number(e.target.value))} /></label>
+                    <label>Top<input type="number" min={0} max={2048} value={activeBorders.top} disabled={!fileName || busy} onChange={e => updateOutpaintBorderInput("top", Number(e.target.value))} /></label>
+                    <label>Bottom<input type="number" min={0} max={2048} value={activeBorders.bottom} disabled={!fileName || busy} onChange={e => updateOutpaintBorderInput("bottom", Number(e.target.value))} /></label>
                   </div>
                 </div>
 
@@ -8837,10 +9171,13 @@ export default function App() {
                   <div className="insp-title">Anchor & Context Fill</div>
                   <div className="row-inputs">
                     <div className="anchor-grid">
-                      {[0, 1, 2].map(ay => [0, 1, 2].map(ax => (
+                      {[0, 1, 2].map(ay => [0, 1, 2].map(ax => {
+                        const isActiveAnchor = activeOutpaintAnchor !== null && activeOutpaintAnchor.x === ax && activeOutpaintAnchor.y === ay;
+                        return (
                         <button
                           key={`${ax}-${ay}`}
-                          className={`anchor-cell ${anchorX === ax && anchorY === ay ? "active" : ""}`}
+                          className={`anchor-cell ${isActiveAnchor ? "active" : ""}`}
+                          aria-pressed={isActiveAnchor}
                           onClick={() => {
                             const nx = ax as 0 | 1 | 2;
                             const ny = ay as 0 | 1 | 2;
@@ -8848,16 +9185,14 @@ export default function App() {
                             setAnchorY(ny);
                             const addW = expandLeft + expandRight;
                             const addH = expandTop + expandBottom;
-                            const l = nx === 0 ? 0 : nx === 2 ? addW : Math.floor(addW / 2);
-                            const r = addW - l;
-                            const t = ny === 0 ? 0 : ny === 2 ? addH : Math.floor(addH / 2);
-                            const b = addH - t;
+                            const { left: l, right: r, top: t, bottom: b } = distributeOutpaintByAnchor(addW, addH, nx, ny);
                             setExpandLeft(l); setExpandRight(r); setExpandTop(t); setExpandBottom(b);
-                            previewOutpaint(l, r, t, b, nx, ny);
+                            previewOutpaint(l, r, t, b);
                           }}
                           title={`Anchor (${ax},${ay})`}
                         />
-                      )))}
+                        );
+                      }))}
                     </div>
                     <select value={expandBg} onChange={e => setExpandBg(e.target.value as ExpandBgMode)}>
                       <option value="edge">Edge Extend</option>
@@ -8880,7 +9215,7 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <small className="hint-text">Preview stays clean transparent; context fill is applied during MI-GAN generation.</small>
+                  <small className="hint-text">Drag handles on the canvas to expand or drag inside the image to reposition. Context fill is applied during MI-GAN generation.</small>
                 </div>
                 </div>
 
@@ -8893,7 +9228,7 @@ export default function App() {
                       <button
                         className={`${showResult ? "subtle" : "primary"} full-btn`}
                         onClick={() => void restore()}
-                        disabled={!fileName || (expandLeft + expandRight + expandTop + expandBottom === 0)}
+                        disabled={!fileName || !hasAnyExpand}
                       >
                         {showResult ? "Re-run Outpaint" : "✦ Generate Outpaint"}
                       </button>
@@ -8901,7 +9236,8 @@ export default function App() {
                   )}
                 </div>
               </>
-            )}
+              );
+            })()}
 
             {workspace === "enhance" && (
               <>

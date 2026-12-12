@@ -18,6 +18,7 @@ import {
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
   evaluateMonotoneCurve,
+  expandCanvasForOutpaint,
   isDefaultAdjustments,
   MAX_PREVIEW_PROXY_EDGE,
   rgbToHex,
@@ -957,3 +958,128 @@ describe("Unified CPU LUT pipeline: Levels, Curves, HSL, Auto Tone & Presets", (
     expect(adjustmentsEqual(reloaded[0].adjustments, { ...advancedAdj, hsl: tweakedHsl })).toBe(false);
   });
 });
+
+describe("expandCanvasForOutpaint", () => {
+  interface RecordedCanvas {
+    width: number;
+    height: number;
+    drawCalls: Array<{ x: number; y: number }>;
+    fillRects: Array<{ fillStyle: string; x: number; y: number; w: number; h: number }>;
+  }
+
+  function stubOutpaintDocument() {
+    const created: RecordedCanvas[] = [];
+    vi.stubGlobal("document", {
+      createElement: () => {
+        const rec: RecordedCanvas = { width: 0, height: 0, drawCalls: [], fillRects: [] };
+        let fillStyle = "";
+        const ctx = {
+          get fillStyle() {
+            return fillStyle;
+          },
+          set fillStyle(v: string) {
+            fillStyle = v;
+          },
+          drawImage: (_src: unknown, x: number, y: number) => {
+            rec.drawCalls.push({ x, y });
+          },
+          fillRect: (x: number, y: number, w: number, h: number) => {
+            rec.fillRects.push({ fillStyle, x, y, w, h });
+          }
+        };
+        created.push(rec);
+        return {
+          get width() {
+            return rec.width;
+          },
+          set width(w: number) {
+            rec.width = w;
+          },
+          get height() {
+            return rec.height;
+          },
+          set height(h: number) {
+            rec.height = h;
+          },
+          getContext: () => ctx
+        } as unknown as HTMLCanvasElement;
+      }
+    });
+    return created;
+  }
+
+  it("honors exact asymmetric pixel offsets and applies 6px mask inset on every expanded side", () => {
+    const created = stubOutpaintDocument();
+    try {
+      const src = { width: 200, height: 100 } as unknown as HTMLCanvasElement;
+      const result = expandCanvasForOutpaint(src, { left: 100, right: 300, top: 40, bottom: 120 });
+
+      expect(result.offsetX).toBe(100);
+      expect(result.offsetY).toBe(40);
+      expect(result.canvas.width).toBe(600);
+      expect(result.canvas.height).toBe(260);
+      expect(result.mask.width).toBe(600);
+      expect(result.mask.height).toBe(260);
+
+      // Canvas drew source at exact (100, 40)
+      expect(created[0].drawCalls).toEqual([{ x: 100, y: 40 }]);
+
+      // Mask filled black everywhere, then white inset by 6px on all 4 expanded sides
+      expect(created[1].fillRects).toEqual([
+        { fillStyle: "black", x: 0, y: 0, w: 600, h: 260 },
+        { fillStyle: "white", x: 106, y: 46, w: 188, h: 88 }
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("applies 6px mask inset only on sides with positive borders", () => {
+    const created = stubOutpaintDocument();
+    try {
+      const src = { width: 200, height: 100 } as unknown as HTMLCanvasElement;
+      const result = expandCanvasForOutpaint(src, { left: 100, right: 0, top: 0, bottom: 80 });
+
+      expect(result.offsetX).toBe(100);
+      expect(result.offsetY).toBe(0);
+      expect(result.canvas.width).toBe(300);
+      expect(result.canvas.height).toBe(180);
+
+      // Left and bottom expanded -> insetL = 6, insetR = 0, insetT = 0, insetB = 6
+      expect(created[1].fillRects[1]).toEqual({
+        fillStyle: "white",
+        x: 106,
+        y: 0,
+        w: 194,
+        h: 94
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("clamps negative borders to zero and caps mask inset on very small images", () => {
+    const created = stubOutpaintDocument();
+    try {
+      const src = { width: 12, height: 8 } as unknown as HTMLCanvasElement;
+      const result = expandCanvasForOutpaint(src, { left: -20, right: 30, top: 10, bottom: -5 });
+
+      expect(result.offsetX).toBe(0);
+      expect(result.offsetY).toBe(10);
+      expect(result.canvas.width).toBe(42);
+      expect(result.canvas.height).toBe(18);
+
+      // insetR = min(6, floor(12/4)) = 3; insetT = min(6, floor(8/4)) = 2
+      expect(created[1].fillRects[1]).toEqual({
+        fillStyle: "white",
+        x: 0,
+        y: 12,
+        w: 9,
+        h: 6
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
