@@ -31,9 +31,11 @@ import {
   isDefaultCurves,
   isDefaultHsl,
   isDefaultLevels,
+  isDefaultLut,
   type AdjustmentValues,
   type ResizeMode
 } from "../utils/imageOps";
+import { type Lut3DMetadata } from "../utils/lutStorage";
 
 interface BatchWorkspaceProps {
   items: BatchQueueItem[];
@@ -41,6 +43,7 @@ interface BatchWorkspaceProps {
   presets: BatchPreset[];
   activePresetId: string;
   colorPresets: ColorPreset[];
+  lutLibrary: Lut3DMetadata[];
   engine: "webgpu" | "wasm";
   running: boolean;
   zipping: boolean;
@@ -55,6 +58,9 @@ interface BatchWorkspaceProps {
   onSelectPreset: (presetId: string) => void;
   onSavePreset: (name: string) => void;
   onDeletePreset: (presetId: string) => void;
+  onExportRecipeBundle: () => Promise<void>;
+  onImportRecipeBundle: (file: File) => Promise<void>;
+  onImportLutFile: (file: File, options?: { targetId?: string }) => Promise<void>;
   onDownloadItem: (id: string) => void;
   onRunBatch: () => void;
   onCancelBatch: () => void;
@@ -83,6 +89,7 @@ function summarizeAdjustments(adj: AdjustmentValues): string {
   if (!isDefaultLevels(adj.levels)) parts.push("Levels");
   if (!isDefaultCurves(adj.curves)) parts.push("Curves");
   if (!isDefaultHsl(adj.hsl)) parts.push("HSL");
+  if (!isDefaultLut(adj.lut) && adj.lut) parts.push(`LUT: ${adj.lut.name} (${adj.lut.intensity}%)`);
   return parts.join(" · ");
 }
 
@@ -123,6 +130,7 @@ export function BatchWorkspace({
   presets,
   activePresetId,
   colorPresets,
+  lutLibrary,
   engine,
   running,
   zipping,
@@ -137,6 +145,9 @@ export function BatchWorkspace({
   onSelectPreset,
   onSavePreset,
   onDeletePreset,
+  onExportRecipeBundle,
+  onImportRecipeBundle,
+  onImportLutFile,
   onDownloadItem,
   onRunBatch,
   onCancelBatch,
@@ -153,6 +164,11 @@ export function BatchWorkspace({
   );
   const [logoUploadError, setLogoUploadError] = useState<string | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const recipeBundleInputRef = useRef<HTMLInputElement | null>(null);
+  const batchLutInputRef = useRef<HTMLInputElement | null>(null);
+  const batchLutReattachInputRef = useRef<HTMLInputElement | null>(null);
+  const [recipeBundleError, setRecipeBundleError] = useState<string | null>(null);
+  const [batchLutError, setBatchLutError] = useState<string | null>(null);
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [widthDraft, setWidthDraft] = useState(String(recipe.transform.width));
   const [heightDraft, setHeightDraft] = useState(String(recipe.transform.height));
@@ -847,6 +863,54 @@ export function BatchWorkspace({
             )}
           </div>
 
+          <div className="batch-preset-transfer-row">
+            <input
+              ref={recipeBundleInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="sr-only"
+              aria-label="Import batch recipe JSON bundle"
+              onChange={e => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (!file) return;
+                setRecipeBundleError(null);
+                void onImportRecipeBundle(file).catch(err => {
+                  setRecipeBundleError(
+                    err instanceof Error ? err.message : "Failed to import batch recipe bundle."
+                  );
+                });
+              }}
+            />
+            <button
+              type="button"
+              className="subtle small-btn"
+              disabled={running}
+              onClick={() => recipeBundleInputRef.current?.click()}
+              title="Import a batch recipe and any embedded 3D LUTs from a JSON bundle"
+            >
+              Import Recipe
+            </button>
+            <button
+              type="button"
+              className="subtle small-btn"
+              disabled={running}
+              onClick={() => {
+                setRecipeBundleError(null);
+                void onExportRecipeBundle();
+              }}
+              title="Export the current batch recipe and referenced 3D LUT as a portable JSON bundle"
+            >
+              Export Recipe
+            </button>
+          </div>
+
+          {recipeBundleError && (
+            <div className="lut-error-banner" role="alert">
+              {recipeBundleError}
+            </div>
+          )}
+
           {savingPreset && (
             <form
               className="batch-preset-save-row"
@@ -1199,6 +1263,147 @@ export function BatchWorkspace({
                 )}
               </select>
             </div>
+            {(() => {
+              const activeBatchLut = recipe.color.adjustments.lut;
+              const matchedBatchLut = activeBatchLut
+                ? lutLibrary.find(item => item.id === activeBatchLut.id) ?? null
+                : null;
+              const missingBatchLut = Boolean(activeBatchLut?.id && !matchedBatchLut);
+              return (
+                <div className="batch-lut-box">
+                  <input
+                    ref={batchLutInputRef}
+                    type="file"
+                    accept=".cube"
+                    className="sr-only"
+                    aria-label="Import .cube 3D LUT for batch color"
+                    onChange={e => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!file) return;
+                      setBatchLutError(null);
+                      void onImportLutFile(file).catch(err => {
+                        setBatchLutError(
+                          err instanceof Error ? err.message : "Failed to import .cube LUT."
+                        );
+                      });
+                    }}
+                  />
+                  <input
+                    ref={batchLutReattachInputRef}
+                    type="file"
+                    accept=".cube"
+                    className="sr-only"
+                    aria-label="Re-attach missing .cube LUT for batch color"
+                    onChange={e => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!file || !activeBatchLut?.id) return;
+                      setBatchLutError(null);
+                      void onImportLutFile(file, { targetId: activeBatchLut.id }).catch(err => {
+                        setBatchLutError(
+                          err instanceof Error ? err.message : "Failed to re-attach .cube LUT."
+                        );
+                      });
+                    }}
+                  />
+                  <div className="lut-select-row">
+                    <select
+                      aria-label="Batch 3D LUT"
+                      className="full-select"
+                      value={matchedBatchLut ? matchedBatchLut.id : ""}
+                      disabled={running}
+                      onChange={e => {
+                        const nextId = e.target.value;
+                        setBatchLutError(null);
+                        if (!nextId) {
+                          const nextAdj = { ...recipe.color.adjustments };
+                          delete nextAdj.lut;
+                          updateRecipe("color", { adjustments: nextAdj });
+                          return;
+                        }
+                        const chosen = lutLibrary.find(item => item.id === nextId);
+                        if (chosen) {
+                          updateRecipe("color", {
+                            enabled: true,
+                            adjustments: {
+                              ...recipe.color.adjustments,
+                              lut: {
+                                id: chosen.id,
+                                name: chosen.name,
+                                contentHash: chosen.contentHash,
+                                intensity: activeBatchLut ? activeBatchLut.intensity : 100
+                              }
+                            }
+                          });
+                        }
+                      }}
+                    >
+                      <option value="">3D LUT: None</option>
+                      {lutLibrary.map(item => (
+                        <option key={item.id} value={item.id}>
+                          3D LUT: {item.name} ({item.size}³)
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      disabled={running}
+                      onClick={() => batchLutInputRef.current?.click()}
+                      title="Import a .cube 3D LUT into your library and apply to this batch recipe"
+                    >
+                      .cube
+                    </button>
+                  </div>
+                  {missingBatchLut && activeBatchLut && (
+                    <div className="lut-warning-badge" role="status">
+                      <span>Missing LUT: {activeBatchLut.name}</span>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        disabled={running}
+                        onClick={() => batchLutReattachInputRef.current?.click()}
+                      >
+                        Re-attach .cube
+                      </button>
+                    </div>
+                  )}
+                  {batchLutError && (
+                    <div className="lut-error-banner" role="alert">
+                      {batchLutError}
+                    </div>
+                  )}
+                  {activeBatchLut && (
+                    <label className="slider-field">
+                      <span>
+                        LUT Intensity <b>{activeBatchLut.intensity}%</b>
+                      </span>
+                      <input
+                        type="range"
+                        aria-label="Batch LUT Intensity"
+                        min={0}
+                        max={100}
+                        value={activeBatchLut.intensity}
+                        disabled={running}
+                        onChange={e =>
+                          updateRecipe("color", {
+                            enabled: true,
+                            adjustments: {
+                              ...recipe.color.adjustments,
+                              lut: {
+                                ...activeBatchLut,
+                                intensity: Number(e.target.value)
+                              }
+                            }
+                          })
+                        }
+                      />
+                    </label>
+                  )}
+                </div>
+              );
+            })()}
             <button
               type="button"
               className="link-btn"

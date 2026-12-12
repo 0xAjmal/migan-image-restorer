@@ -12,9 +12,15 @@ import {
   type BatchWatermarkLayout,
   type BatchWatermarkPosition
 } from "./batchRunner";
-import { sanitizeAdjustments } from "./colorPresets";
+import {
+  encodeEmbeddedLutPayloads,
+  ingestEmbeddedLutPayloads,
+  sanitizeAdjustments
+} from "./colorPresets";
 import { type ExportFormat } from "./exportImage";
 import { DEFAULT_ADJUSTMENTS, type ResizeMode } from "./imageOps";
+import { type EmbeddedLutPayload } from "./lut3d";
+import { ensureLutHydrated, type LutStorageOptions } from "./lutStorage";
 
 export const ACTIVE_RECIPE_STORAGE_KEY = "kroma:batch:active-recipe:v1";
 export const USER_PRESETS_STORAGE_KEY = "kroma:batch:user-presets:v1";
@@ -447,4 +453,84 @@ export function deleteUserBatchPreset(
   const next = existing.filter(p => p.id !== id);
   saveUserBatchPresets(next, storage);
   return next;
+}
+
+export const BATCH_RECIPE_BUNDLE_KIND = "kroma-batch-recipe-bundle" as const;
+export const BATCH_RECIPE_BUNDLE_VERSION = 1 as const;
+
+export interface BatchRecipeBundle {
+  kind: typeof BATCH_RECIPE_BUNDLE_KIND;
+  version: typeof BATCH_RECIPE_BUNDLE_VERSION;
+  exportedAt: string;
+  name: string;
+  recipe: BatchRecipe;
+  luts: EmbeddedLutPayload[];
+}
+
+export async function exportBatchRecipeBundle(
+  name: string,
+  recipe: BatchRecipe,
+  options?: LutStorageOptions
+): Promise<BatchRecipeBundle> {
+  const sanitized = sanitizeBatchRecipe(recipe);
+  const lutId = sanitized.color.adjustments.lut?.id;
+  const luts = await encodeEmbeddedLutPayloads(lutId ? [lutId] : [], options);
+  return {
+    kind: BATCH_RECIPE_BUNDLE_KIND,
+    version: BATCH_RECIPE_BUNDLE_VERSION,
+    exportedAt: new Date().toISOString(),
+    name: name.trim().slice(0, 60) || "Batch Recipe",
+    recipe: sanitized,
+    luts
+  };
+}
+
+export async function importBatchRecipeBundle(
+  rawInput: string | unknown,
+  options?: LutStorageOptions
+): Promise<{
+  name: string;
+  recipe: BatchRecipe;
+  importedLutCount: number;
+  missingLutIds: string[];
+}> {
+  let parsed: unknown = rawInput;
+  if (typeof rawInput === "string") {
+    try {
+      parsed = JSON.parse(rawInput);
+    } catch {
+      throw new Error("Invalid JSON file. Could not parse batch recipe bundle.");
+    }
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Invalid batch recipe bundle format.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.kind !== BATCH_RECIPE_BUNDLE_KIND || obj.version !== BATCH_RECIPE_BUNDLE_VERSION) {
+    throw new Error("Unsupported recipe bundle format. Expected a Kroma Studio batch recipe bundle.");
+  }
+  if (!obj.recipe || typeof obj.recipe !== "object") {
+    throw new Error("Batch recipe bundle is missing recipe data.");
+  }
+
+  const importedLutCount = await ingestEmbeddedLutPayloads(obj.luts, options);
+  const recipe = sanitizeBatchRecipe(obj.recipe);
+  const name =
+    typeof obj.name === "string" && obj.name.trim()
+      ? obj.name.trim().slice(0, 60)
+      : "Imported Recipe";
+
+  const missingLutIds: string[] = [];
+  const lutId = recipe.color.adjustments.lut?.id;
+  if (lutId) {
+    const found = await ensureLutHydrated(lutId, options);
+    if (!found) missingLutIds.push(lutId);
+  }
+
+  return {
+    name,
+    recipe,
+    importedLutCount,
+    missingLutIds
+  };
 }
