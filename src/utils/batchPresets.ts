@@ -13,6 +13,7 @@ import {
   type BatchWatermarkPosition
 } from "./batchRunner";
 import { sanitizeAdjustments } from "./colorPresets";
+import { DEFAULT_CUTOUT_OUTLINE, DEFAULT_CUTOUT_TRIM } from "./cutout";
 import { type ExportFormat } from "./exportImage";
 import { DEFAULT_ADJUSTMENTS, type ResizeMode } from "./imageOps";
 
@@ -33,7 +34,13 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
     builtIn: true,
     recipe: {
       ...DEFAULT_BATCH_RECIPE,
-      cutout: { enabled: true, threshold: 50, feather: 1.5 },
+      cutout: {
+        enabled: true,
+        threshold: 50,
+        feather: 1.5,
+        outline: { ...DEFAULT_CUTOUT_OUTLINE },
+        trimToSubject: { ...DEFAULT_CUTOUT_TRIM }
+      },
       color: { enabled: false, adjustments: { ...DEFAULT_ADJUSTMENTS } },
       enhancement: {
         enabled: false,
@@ -264,11 +271,27 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
   const rawTargetKb = asString(expRaw.targetKb, DEFAULT_BATCH_RECIPE.export.targetKb, 10).trim();
   const targetKb = rawTargetKb === "" || /^\d+$/.test(rawTargetKb) ? rawTargetKb : "";
 
+  const cutoutOutlineRaw = isRecord(cutoutRaw.outline) ? cutoutRaw.outline : {};
+  const cutoutTrimRaw = isRecord(cutoutRaw.trimToSubject) ? cutoutRaw.trimToSubject : {};
+
   return {
     cutout: {
       enabled: asBool(cutoutRaw.enabled, DEFAULT_BATCH_RECIPE.cutout.enabled),
       threshold: clampNumber(cutoutRaw.threshold, 0, 100, DEFAULT_BATCH_RECIPE.cutout.threshold),
-      feather: clampNumber(cutoutRaw.feather, 0, 20, DEFAULT_BATCH_RECIPE.cutout.feather)
+      feather: clampNumber(cutoutRaw.feather, 0, 20, DEFAULT_BATCH_RECIPE.cutout.feather),
+      outline: {
+        enabled: asBool(cutoutOutlineRaw.enabled, DEFAULT_CUTOUT_OUTLINE.enabled),
+        width: Math.round(clampNumber(cutoutOutlineRaw.width, 0, 64, DEFAULT_CUTOUT_OUTLINE.width)),
+        color: normalizeHexColor(
+          asString(cutoutOutlineRaw.color, DEFAULT_CUTOUT_OUTLINE.color, 16),
+          DEFAULT_CUTOUT_OUTLINE.color
+        ),
+        opacity: Math.round(clampNumber(cutoutOutlineRaw.opacity, 0, 100, DEFAULT_CUTOUT_OUTLINE.opacity))
+      },
+      trimToSubject: {
+        enabled: asBool(cutoutTrimRaw.enabled, DEFAULT_CUTOUT_TRIM.enabled),
+        padding: Math.round(clampNumber(cutoutTrimRaw.padding, 0, 256, DEFAULT_CUTOUT_TRIM.padding))
+      }
     },
     enhancement: {
       enabled: asBool(enhRaw.enabled, DEFAULT_BATCH_RECIPE.enhancement.enabled),

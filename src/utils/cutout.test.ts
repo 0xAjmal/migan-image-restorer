@@ -4,13 +4,23 @@ import {
   applyAlphaMatteToRgbaInto,
   blurRgba,
   boxBlurAlphaInto,
+  compositeCutoutResult,
   compositeCutoutRgba,
   compositeCutoutRgbaInto,
+  computeCenterTransform,
+  computeFitTransform,
+  computeMatteBounds,
+  computeTrimRect,
   createCutoutPreviewContext,
   createDropShadowAlpha,
   createDropShadowAlphaInto,
+  createOutlineAlphaInto,
+  DEFAULT_CUTOUT_TRANSFORM,
   generateGradientBackdrop,
   hasTransparency,
+  isIdentityCutoutTransform,
+  mapPointToCutoutCanvas,
+  mapPointToCutoutSource,
   matteToMaskCanvasRgba,
   parseHexColor,
   refineAlphaMatte,
@@ -866,5 +876,239 @@ describe("createCutoutPreviewContext", () => {
     // Changing threshold invalidates cached matte and picks up updated alpha
     ctx.render(0, 51, null, { backdrop: { mode: "solid", solidColor: "#112233" } });
     expect(Array.from(ctx.outputBuffer!.slice(4, 8))).toEqual([0, 255, 0, 255]);
+  });
+
+  it("maps points forward and backward accurately across translation, scale, rotation, and flip", () => {
+    const t = {
+      offsetX: 18,
+      offsetY: -12,
+      scale: 1.35,
+      rotationDeg: -27,
+      flipH: true,
+      flipV: false
+    };
+    expect(isIdentityCutoutTransform(DEFAULT_CUTOUT_TRANSFORM)).toBe(true);
+    expect(isIdentityCutoutTransform(t)).toBe(false);
+
+    const w = 200;
+    const h = 150;
+    const srcPt = { x: 64, y: 102 };
+    const canvasPt = mapPointToCutoutCanvas(srcPt, w, h, t);
+    const roundTrip = mapPointToCutoutSource(canvasPt, w, h, t);
+    expect(roundTrip.x).toBeCloseTo(srcPt.x, 5);
+    expect(roundTrip.y).toBeCloseTo(srcPt.y, 5);
+
+    // Center & Fit helpers center an off-center subject onto canvas center
+    const offCenterBounds = { x: 10, y: 20, width: 40, height: 30 };
+    const centered = computeCenterTransform(offCenterBounds, w, h, { ...DEFAULT_CUTOUT_TRANSFORM, scale: 1.5 });
+    const mappedCenter = mapPointToCutoutCanvas(
+      { x: offCenterBounds.x + offCenterBounds.width / 2, y: offCenterBounds.y + offCenterBounds.height / 2 },
+      w,
+      h,
+      centered
+    );
+    expect(Math.abs(mappedCenter.x - w / 2)).toBeLessThanOrEqual(1);
+    expect(Math.abs(mappedCenter.y - h / 2)).toBeLessThanOrEqual(1);
+
+    const fitted = computeFitTransform(offCenterBounds, w, h, DEFAULT_CUTOUT_TRANSFORM, 0.8);
+    expect(fitted.scale).toBeGreaterThan(1);
+    const fittedCenter = mapPointToCutoutCanvas(
+      { x: offCenterBounds.x + offCenterBounds.width / 2, y: offCenterBounds.y + offCenterBounds.height / 2 },
+      w,
+      h,
+      fitted
+    );
+    expect(Math.abs(fittedCenter.x - w / 2)).toBeLessThanOrEqual(1);
+    expect(Math.abs(fittedCenter.y - h / 2)).toBeLessThanOrEqual(1);
+  });
+
+  it("transforms subject pixels with translation and flip while preserving identity parity", () => {
+    const w = 10;
+    const h = 10;
+    const srcRgba = new Uint8ClampedArray(w * h * 4);
+    const matte = new Uint8ClampedArray(w * h);
+    // 2x2 red square at (2, 2)
+    for (let y = 2; y <= 3; y++) {
+      for (let x = 2; x <= 3; x++) {
+        const p = y * w + x;
+        matte[p] = 255;
+        srcRgba[p * 4] = 220;
+        srcRgba[p * 4 + 1] = 40;
+        srcRgba[p * 4 + 2] = 60;
+        srcRgba[p * 4 + 3] = 255;
+      }
+    }
+
+    // Identity matches applyAlphaMatteToRgba bit-for-bit
+    const identityOut = compositeCutoutRgba(srcRgba, matte, w, h, {
+      backdrop: { mode: "transparent" },
+      transform: DEFAULT_CUTOUT_TRANSFORM,
+      outline: { enabled: false, width: 10, color: "#ffffff", opacity: 100 }
+    });
+    expect(Array.from(identityOut)).toEqual(Array.from(applyAlphaMatteToRgba(srcRgba, matte)));
+
+    // Translate +3px right, +2px down -> square moves to (5, 4)
+    const moved = compositeCutoutRgba(srcRgba, matte, w, h, {
+      backdrop: { mode: "transparent" },
+      transform: { ...DEFAULT_CUTOUT_TRANSFORM, offsetX: 3, offsetY: 2 }
+    });
+    expect(moved[(2 * w + 2) * 4 + 3]).toBe(0);
+    expect(moved[(4 * w + 5) * 4]).toBe(220);
+    expect(moved[(4 * w + 5) * 4 + 3]).toBe(255);
+
+    // Horizontal flip mirrors (2,2)-(3,3) around center x=5 to (6,2)-(7,3)
+    const flipped = compositeCutoutRgba(srcRgba, matte, w, h, {
+      backdrop: { mode: "transparent" },
+      transform: { ...DEFAULT_CUTOUT_TRANSFORM, flipH: true }
+    });
+    expect(flipped[(2 * w + 2) * 4 + 3]).toBe(0);
+    expect(flipped[(2 * w + 7) * 4]).toBe(220);
+    expect(flipped[(2 * w + 7) * 4 + 3]).toBe(255);
+  });
+
+  it("renders smooth circular sticker outline behind subject and above drop shadow", () => {
+    const w = 21;
+    const h = 21;
+    const srcRgba = new Uint8ClampedArray(w * h * 4);
+    const matte = new Uint8ClampedArray(w * h);
+    // 3x3 green square centered at (10, 10)
+    for (let y = 9; y <= 11; y++) {
+      for (let x = 9; x <= 11; x++) {
+        const p = y * w + x;
+        matte[p] = 255;
+        srcRgba[p * 4] = 20;
+        srcRgba[p * 4 + 1] = 200;
+        srcRgba[p * 4 + 2] = 80;
+        srcRgba[p * 4 + 3] = 255;
+      }
+    }
+
+    const outlineBuf = new Uint8ClampedArray(w * h);
+    createOutlineAlphaInto(matte, outlineBuf, w, h, 3);
+    // 2px outside subject is solid outline
+    expect(outlineBuf[10 * w + 13]).toBe(255);
+    // Far corner is 0
+    expect(outlineBuf[0]).toBe(0);
+
+    // Composite white outline + black drop shadow offset right by +4px
+    const out = compositeCutoutRgba(srcRgba, matte, w, h, {
+      backdrop: { mode: "transparent" },
+      outline: { enabled: true, width: 3, color: "#ffffff", opacity: 100 },
+      shadow: { enabled: true, opacity: 80, blur: 0, offsetX: 4, offsetY: 0, color: "#000000" }
+    });
+
+    // Center pixel is subject green (above outline)
+    const centerIdx = (10 * w + 10) * 4;
+    expect(out[centerIdx]).toBe(20);
+    expect(out[centerIdx + 1]).toBe(200);
+    expect(out[centerIdx + 2]).toBe(80);
+    expect(out[centerIdx + 3]).toBe(255);
+
+    // Pixel 2px to the right of subject (x=13) is pure white outline (above shadow)
+    const outlineIdx = (10 * w + 13) * 4;
+    expect(out[outlineIdx]).toBe(255);
+    expect(out[outlineIdx + 1]).toBe(255);
+    expect(out[outlineIdx + 2]).toBe(255);
+    expect(out[outlineIdx + 3]).toBe(255);
+
+    // Pixel at x=17 (4px right of outline edge at x=14) has drop shadow following the outlined silhouette
+    const shadowIdx = (10 * w + 17) * 4;
+    expect(out[shadowIdx]).toBe(0);
+    expect(out[shadowIdx + 3]).toBeGreaterThan(150);
+  });
+
+  it("trims to subject bounds with padding (padded on transparent, clamped on opaque, safe on empty matte)", () => {
+    const w = 20;
+    const h = 20;
+    const srcRgba = new Uint8ClampedArray(w * h * 4);
+    const matte = new Uint8ClampedArray(w * h);
+    // Subject at x=1..4, y=2..5 (4x4)
+    for (let y = 2; y <= 5; y++) {
+      for (let x = 1; x <= 4; x++) {
+        const p = y * w + x;
+        matte[p] = 255;
+        srcRgba[p * 4] = 100;
+        srcRgba[p * 4 + 1] = 150;
+        srcRgba[p * 4 + 2] = 200;
+        srcRgba[p * 4 + 3] = 255;
+      }
+    }
+
+    // Transparent backdrop with 4px padding: extends beyond left edge cleanly -> 4 + 8 = 12x12
+    const trimmedTrans = compositeCutoutResult(srcRgba, matte, w, h, {
+      backdrop: { mode: "transparent" },
+      trim: { enabled: true, padding: 4 }
+    });
+    expect(trimmedTrans.width).toBe(12);
+    expect(trimmedTrans.height).toBe(12);
+    // Top-left padding pixel is transparent, subject starts at (4, 4)
+    expect(trimmedTrans.rgba[3]).toBe(0);
+    expect(trimmedTrans.rgba[(4 * 12 + 4) * 4]).toBe(100);
+    expect(trimmedTrans.rgba[(4 * 12 + 4) * 4 + 3]).toBe(255);
+
+    // Solid backdrop with 4px padding: clamped to [0..20, 0..20] -> x=0..9 (width 9), y=0..10 (height 10)
+    const trimmedSolid = compositeCutoutResult(srcRgba, matte, w, h, {
+      backdrop: { mode: "solid", solidColor: "#ffffff" },
+      trim: { enabled: true, padding: 4 }
+    });
+    expect(trimmedSolid.width).toBe(9);
+    expect(trimmedSolid.height).toBe(10);
+    expect(trimmedSolid.rgba[0]).toBe(255);
+    expect(trimmedSolid.rgba[3]).toBe(255);
+
+    // Empty matte: skips cropping and keeps original dimensions safely
+    const emptyMatte = new Uint8ClampedArray(w * h);
+    const emptyTrimRect = computeTrimRect(emptyMatte, w, h, 10, false);
+    expect(emptyTrimRect).toEqual({ x: 0, y: 0, width: w, height: h });
+    const emptyRes = compositeCutoutResult(srcRgba, emptyMatte, w, h, {
+      backdrop: { mode: "transparent" },
+      trim: { enabled: true, padding: 10 }
+    });
+    expect(emptyRes.width).toBe(w);
+    expect(emptyRes.height).toBe(h);
+    expect(computeMatteBounds(emptyMatte, w, h)).toBeNull();
+  });
+
+  it("reuses preallocated buffers in createCutoutPreviewContext across transform and outline scrubs", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0
+    };
+    const ctx = createCutoutPreviewContext({ createCanvas: createMockCanvasFactory(metrics) });
+    const w = 12;
+    const h = 12;
+    const srcPixels = new Uint8ClampedArray(w * h * 4);
+    const rawAlpha = new Uint8ClampedArray(w * h);
+    for (let y = 4; y <= 7; y++) {
+      for (let x = 4; x <= 7; x++) {
+        const p = y * w + x;
+        rawAlpha[p] = 255;
+        srcPixels[p * 4] = 200;
+        srcPixels[p * 4 + 1] = 80;
+        srcPixels[p * 4 + 2] = 40;
+        srcPixels[p * 4 + 3] = 255;
+      }
+    }
+    const srcCanvas = createPixelCanvas(w, h, srcPixels);
+    ctx.syncSource(srcCanvas, rawAlpha, w, h);
+
+    const canvasesAfterSync = metrics.canvasesCreated;
+    const createImageDataAfterSync = metrics.createImageDataCalls;
+
+    for (let step = 1; step <= 5; step++) {
+      ctx.render(0, 50, null, {
+        backdrop: { mode: "solid", solidColor: "#222222" },
+        transform: { ...DEFAULT_CUTOUT_TRANSFORM, offsetX: step, scale: 1 + step * 0.05 },
+        outline: { enabled: true, width: step, color: "#ffffff", opacity: 100 },
+        shadow: { enabled: true, opacity: 40, blur: 2, offsetX: 1, offsetY: 2 }
+      });
+    }
+
+    expect(metrics.canvasesCreated).toBe(canvasesAfterSync);
+    expect(metrics.createImageDataCalls).toBe(createImageDataAfterSync);
+    expect(ctx.getSourceMatteBounds()).toEqual({ x: 4, y: 4, width: 4, height: 4 });
   });
 });

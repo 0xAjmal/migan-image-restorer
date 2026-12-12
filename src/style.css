@@ -1132,6 +1132,17 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .cutout-color-row input[type=color]{width:34px;height:24px;border:1px solid var(--border-control);border-radius:6px;background:transparent;padding:1px;cursor:pointer}
 .cutout-action-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .cutout-action-row button{width:100%}
+.cutout-mode-toggle{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:4px;background:var(--surface-input);border:1px solid var(--border-control);border-radius:9px}
+.cutout-mode-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:6px 8px;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--text-secondary);font:600 11px 'DM Sans',sans-serif;cursor:pointer;transition:background .14s,color .14s,border-color .14s;white-space:nowrap}
+.cutout-mode-btn:hover:not(:disabled){color:var(--text-bright);background:var(--surface-subtle)}
+.cutout-mode-btn.active{background:var(--accent-primary-soft);color:var(--accent-primary);border-color:var(--border-accent-mid)}
+.cutout-mode-btn:disabled{opacity:.5;cursor:not-allowed}
+.cutout-transform-actions{display:grid;grid-template-columns:repeat(5,1fr);gap:4px}
+.cutout-transform-actions .tool-btn{padding:5px 3px;font-size:10px;text-align:center;white-space:nowrap}
+.cutout-trim-meta{display:flex;align-items:center;justify-content:space-between;font:10px 'DM Mono';color:var(--text-muted);padding-top:2px}
+.cutout-trim-meta b{color:var(--accent-primary);font-weight:500}
+.batch-sub-divider{height:1px;background:var(--border-decorative-subtle);margin:4px 0}
+.batch-sub-label{font:600 11px 'DM Sans',sans-serif;color:var(--text-secondary)}
 .cutout-prerun-notice{flex-shrink:0;border:1px solid var(--border-decorative);border-radius:10px;padding:10px 11px;background:var(--surface-card);font-size:11px;line-height:1.45;color:var(--text-muted)}
 .insp-section[aria-disabled="true"] input:disabled,.insp-section[aria-disabled="true"] select:disabled{cursor:not-allowed;opacity:.55}
 .insp-section--locked{opacity:.52;transition:opacity .15s}

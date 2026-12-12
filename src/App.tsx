@@ -88,14 +88,26 @@ import {
 } from "./utils/cropGeometry";
 import {
   blurRgba,
-  compositeCutoutRgba,
+  compositeCutoutResult,
+  computeCenterTransform,
+  computeFitTransform,
+  computeTransformedSubjectCorners,
   createCutoutPreviewContext,
+  DEFAULT_CUTOUT_OUTLINE,
+  DEFAULT_CUTOUT_TRANSFORM,
+  DEFAULT_CUTOUT_TRIM,
+  mapPointToCutoutCanvas,
+  mapPointToCutoutSource,
   matteToMaskCanvasRgba,
   refineAlphaMatte,
   type CutoutBackdropMode,
+  type CutoutBounds,
   type CutoutCompositeOptions,
   type CutoutGradientType,
+  type CutoutOutlineOptions,
   type CutoutPreviewContext,
+  type CutoutTransformOptions,
+  type CutoutTrimOptions,
   type MaskHandoffSelection
 } from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
@@ -715,14 +727,37 @@ export default function App() {
   const [cutoutThreshold, setCutoutThreshold] = useState(50);
   const [cutoutBrushMode, setCutoutBrushMode] = useState<CutoutBrushMode>("keep");
   const [cutoutBrushSize, setCutoutBrushSize] = useState(24);
+  const [cutoutInteractionMode, setCutoutInteractionMode] = useState<"transform" | "brush">("transform");
+  const [cutoutTransform, setCutoutTransform] = useState<CutoutTransformOptions>(() => ({ ...DEFAULT_CUTOUT_TRANSFORM }));
+  const [cutoutOutline, setCutoutOutline] = useState<CutoutOutlineOptions>(() => ({ ...DEFAULT_CUTOUT_OUTLINE }));
+  const [cutoutTrim, setCutoutTrim] = useState<CutoutTrimOptions>(() => ({ ...DEFAULT_CUTOUT_TRIM }));
+  const [cutoutTransformCursor, setCutoutTransformCursor] = useState<string>("grab");
   const [cutoutActive, setCutoutActive] = useState(false);
   const [cutoutHasTouchup, setCutoutHasTouchup] = useState(false);
   const [canUndoCutout, setCanUndoCutout] = useState(false);
   const [canRedoCutout, setCanRedoCutout] = useState(false);
 
+  const cutoutTransformRef = useRef<CutoutTransformOptions>(cutoutTransform);
+  cutoutTransformRef.current = cutoutTransform;
+  const cutoutOutlineRef = useRef<CutoutOutlineOptions>(cutoutOutline);
+  cutoutOutlineRef.current = cutoutOutline;
+  const cutoutTrimRef = useRef<CutoutTrimOptions>(cutoutTrim);
+  cutoutTrimRef.current = cutoutTrim;
+  const cutoutSnapGuidesRef = useRef<{ x: boolean; y: boolean }>({ x: false, y: false });
+  const cutoutTransformDragRef = useRef<{
+    kind: "move" | "scale-tl" | "scale-tr" | "scale-br" | "scale-bl" | "rotate";
+    startPt: Point;
+    startTransform: CutoutTransformOptions;
+    subjectCenter: Point;
+    startVisualCenter: Point;
+  } | null>(null);
+
   const cutoutOptionsRef = useRef<CutoutCompositeOptions>({
     backdrop: { mode: "transparent" },
-    shadow: { enabled: false, opacity: 35, blur: 16, offsetX: 0, offsetY: 12, color: "#000000" }
+    shadow: { enabled: false, opacity: 35, blur: 16, offsetX: 0, offsetY: 12, color: "#000000" },
+    transform: { ...DEFAULT_CUTOUT_TRANSFORM },
+    outline: { ...DEFAULT_CUTOUT_OUTLINE },
+    trim: { ...DEFAULT_CUTOUT_TRIM }
   });
   cutoutOptionsRef.current = {
     backdrop: {
@@ -741,7 +776,10 @@ export default function App() {
       offsetX: cutoutShadowOffsetX,
       offsetY: cutoutShadowOffsetY,
       color: "#000000"
-    }
+    },
+    transform: cutoutTransform,
+    outline: cutoutOutline,
+    trim: cutoutTrim
   };
 
   const [webGpuSupported, setWebGpuSupported] = useState(false);
@@ -1561,9 +1599,16 @@ export default function App() {
       cutoutFullResDirtyRef.current = false;
       cutoutBlurCacheRef.current = null;
       cutoutLastPtRef.current = null;
+      cutoutTransformDragRef.current = null;
+      cutoutSnapGuidesRef.current = { x: false, y: false };
       resetCutoutHistory();
+      setCutoutTransform({ ...DEFAULT_CUTOUT_TRANSFORM });
       setCutoutActive(false);
       setCutoutHasTouchup(false);
+      if (overlayCanvas.current) {
+        const octx = overlayCanvas.current.getContext("2d");
+        octx?.clearRect(0, 0, overlayCanvas.current.width, overlayCanvas.current.height);
+      }
       if (restoreBase) {
         const state = docStatesRef.current[docStateIdxRef.current];
         const base = imageCanvas.current;
@@ -1765,16 +1810,21 @@ export default function App() {
       }
     }
 
-    const outRgba = compositeCutoutRgba(srcRgba, refinedMatte, w, h, {
+    const composited = compositeCutoutResult(srcRgba, refinedMatte, w, h, {
       backdrop: { ...currentOptions.backdrop, backgroundRgba },
-      shadow: currentOptions.shadow
+      shadow: currentOptions.shadow,
+      transform: currentOptions.transform,
+      outline: currentOptions.outline,
+      trim: currentOptions.trim
     });
-    const imgData = new ImageData(new Uint8ClampedArray(outRgba), w, h);
+    const outW = composited.width;
+    const outH = composited.height;
+    const imgData = new ImageData(new Uint8ClampedArray(composited.rgba), outW, outH);
 
-    if (!cutoutPreviewCanvasRef.current || cutoutPreviewCanvasRef.current.width !== w || cutoutPreviewCanvasRef.current.height !== h) {
+    if (!cutoutPreviewCanvasRef.current || cutoutPreviewCanvasRef.current.width !== outW || cutoutPreviewCanvasRef.current.height !== outH) {
       const preview = document.createElement("canvas");
-      preview.width = w;
-      preview.height = h;
+      preview.width = outW;
+      preview.height = outH;
       cutoutPreviewCanvasRef.current = preview;
     }
     cutoutPreviewCanvasRef.current.getContext("2d", { willReadFrequently: true })!.putImageData(imgData, 0, 0);
@@ -1835,6 +1885,9 @@ export default function App() {
     cutoutShadowOpacity,
     cutoutShadowOffsetX,
     cutoutShadowOffsetY,
+    cutoutTransform,
+    cutoutOutline,
+    cutoutTrim,
     workspace,
     cutoutActive,
     showResult,
@@ -3282,12 +3335,205 @@ export default function App() {
     updateActiveCropRect(next);
   }
 
-  const canPaintCutout = workspace === "cutout" && cutoutActive && !showResult;
+  const canTransformCutout =
+    workspace === "cutout" && cutoutActive && !showResult && cutoutInteractionMode === "transform";
+  const canPaintCutout =
+    workspace === "cutout" && cutoutActive && !showResult && cutoutInteractionMode === "brush";
   const canPaint = workspace === "restore" || canPaintCutout;
   const canCrop = workspace === "edit" && cropMode && !showResult;
   const isHandPan =
     (workspace === "restore" && !showResult && tool === "hand") ||
     (workspace === "edit" && cropMode && !showResult && cropPanMode);
+
+  const getCutoutSubjectBounds = useCallback((): CutoutBounds => {
+    const srcCanvas = cutoutSourceCanvasRef.current;
+    const w = srcCanvas?.width ?? imageCanvas.current?.width ?? 1;
+    const h = srcCanvas?.height ?? imageCanvas.current?.height ?? 1;
+    return cutoutPreviewCtxRef.current?.getSourceMatteBounds() ?? { x: 0, y: 0, width: w, height: h };
+  }, []);
+
+  const computeCutoutOverlayMetrics = useCallback(
+    (w: number, h: number, renderedScale: number) => {
+      const bounds = getCutoutSubjectBounds();
+      const t = cutoutTransformRef.current;
+      const corners = computeTransformedSubjectCorners(bounds, w, h, t);
+      const [tl, tr, br, bl] = corners;
+      const center: Point = { x: (tl.x + br.x) / 2, y: (tl.y + br.y) / 2 };
+      const topMid: Point = { x: (tl.x + tr.x) / 2, y: (tl.y + tr.y) / 2 };
+      const nx = topMid.x - center.x;
+      const ny = topMid.y - center.y;
+      const nLen = Math.hypot(nx, ny) || 1;
+      const stemPx = 26 / Math.max(0.05, renderedScale);
+      const rotHandle: Point = {
+        x: topMid.x + (nx / nLen) * stemPx,
+        y: topMid.y + (ny / nLen) * stemPx
+      };
+      return { bounds, corners, tl, tr, br, bl, center, topMid, rotHandle };
+    },
+    [getCutoutSubjectBounds]
+  );
+
+  const hitTestCutoutTransform = useCallback(
+    (p: Point, w: number, h: number, renderedScale: number) => {
+      const { tl, tr, br, bl, rotHandle } = computeCutoutOverlayMetrics(w, h, renderedScale);
+      const hitR = 13 / Math.max(0.05, renderedScale);
+      const hitRSq = hitR * hitR;
+      const distSq = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2;
+
+      if (distSq(p, rotHandle) <= hitRSq) return "rotate" as const;
+      if (distSq(p, tl) <= hitRSq) return "scale-tl" as const;
+      if (distSq(p, tr) <= hitRSq) return "scale-tr" as const;
+      if (distSq(p, br) <= hitRSq) return "scale-br" as const;
+      if (distSq(p, bl) <= hitRSq) return "scale-bl" as const;
+      return "move" as const;
+    },
+    [computeCutoutOverlayMetrics]
+  );
+
+  const drawCutoutOverlay = useCallback(() => {
+    const overlay = overlayCanvas.current;
+    if (!overlay || workspace !== "cutout" || !cutoutActive || showResult) return;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+    const w = overlay.width;
+    const h = overlay.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const showTransformHandles = cutoutInteractionMode === "transform";
+    const trim = cutoutTrimRef.current;
+    if (!showTransformHandles && !trim.enabled) return;
+
+    const renderedScale = Math.max(0.05, getOverlayRenderedScale());
+    const invScale = 1 / renderedScale;
+    const { corners, topMid, rotHandle } = computeCutoutOverlayMetrics(w, h, renderedScale);
+
+    ctx.save();
+
+    // 1. Dashed Trim to Subject preview frame
+    if (trim.enabled) {
+      let minX = Number.POSITIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      for (const c of corners) {
+        if (c.x < minX) minX = c.x;
+        if (c.y < minY) minY = c.y;
+        if (c.x > maxX) maxX = c.x;
+        if (c.y > maxY) maxY = c.y;
+      }
+      const outlinePad = cutoutOutlineRef.current.enabled ? cutoutOutlineRef.current.width : 0;
+      const pad = Math.max(0, trim.padding) + outlinePad;
+      const x0 = Math.max(0, Math.floor(minX - pad));
+      const y0 = Math.max(0, Math.floor(minY - pad));
+      const x1 = Math.min(w, Math.ceil(maxX + pad));
+      const y1 = Math.min(h, Math.ceil(maxY + pad));
+      if (x1 > x0 && y1 > y0) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(187, 202, 191, 0.78)";
+        ctx.lineWidth = Math.max(1, 1.25 * invScale);
+        ctx.setLineDash([6 * invScale, 4 * invScale]);
+        ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+        ctx.setLineDash([]);
+
+        const fontSize = Math.max(10, Math.round(11 * invScale));
+        ctx.font = `500 ${fontSize}px 'DM Mono', monospace`;
+        const label = `Trim: ${trim.padding}px`;
+        const textW = ctx.measureText(label).width;
+        const padX = 6 * invScale;
+        const padY = 3 * invScale;
+        const boxH = fontSize + padY * 2;
+        const lx = Math.max(2 * invScale, Math.min(w - textW - padX * 2 - 2 * invScale, x0));
+        const ly = y0 - boxH - 4 * invScale >= 2 * invScale ? y0 - boxH - 4 * invScale : y0 + 4 * invScale;
+        ctx.fillStyle = "rgba(18, 19, 22, 0.82)";
+        ctx.fillRect(lx, ly, textW + padX * 2, boxH);
+        ctx.fillStyle = "#bbcabf";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, lx + padX, ly + boxH / 2);
+        ctx.restore();
+      }
+    }
+
+    // 2. Transform bounding box, handles, and center snap guides
+    if (showTransformHandles) {
+      const snap = cutoutSnapGuidesRef.current;
+      if (snap.x || snap.y) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(16, 185, 129, 0.72)";
+        ctx.lineWidth = Math.max(1, 1.25 * invScale);
+        ctx.setLineDash([5 * invScale, 4 * invScale]);
+        if (snap.x) {
+          ctx.beginPath();
+          ctx.moveTo(w / 2, 0);
+          ctx.lineTo(w / 2, h);
+          ctx.stroke();
+        }
+        if (snap.y) {
+          ctx.beginPath();
+          ctx.moveTo(0, h / 2);
+          ctx.lineTo(w, h / 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Bounding box outline
+      ctx.strokeStyle = "#10b981";
+      ctx.lineWidth = Math.max(1, 1.5 * invScale);
+      ctx.beginPath();
+      ctx.moveTo(corners[0].x, corners[0].y);
+      ctx.lineTo(corners[1].x, corners[1].y);
+      ctx.lineTo(corners[2].x, corners[2].y);
+      ctx.lineTo(corners[3].x, corners[3].y);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Rotation stem + circular handle
+      ctx.beginPath();
+      ctx.moveTo(topMid.x, topMid.y);
+      ctx.lineTo(rotHandle.x, rotHandle.y);
+      ctx.stroke();
+
+      const rotRadius = 5.5 * invScale;
+      ctx.beginPath();
+      ctx.arc(rotHandle.x, rotHandle.y, rotRadius, 0, Math.PI * 2);
+      ctx.fillStyle = "#f4f4f5";
+      ctx.fill();
+      ctx.lineWidth = Math.max(1.2, 2 * invScale);
+      ctx.strokeStyle = "#10b981";
+      ctx.stroke();
+
+      // 4 corner scale handles
+      const handleHalf = 4.5 * invScale;
+      ctx.lineWidth = Math.max(1, 1.5 * invScale);
+      for (const c of corners) {
+        ctx.fillStyle = "#f4f4f5";
+        ctx.strokeStyle = "#10b981";
+        ctx.fillRect(c.x - handleHalf, c.y - handleHalf, handleHalf * 2, handleHalf * 2);
+        ctx.strokeRect(c.x - handleHalf, c.y - handleHalf, handleHalf * 2, handleHalf * 2);
+      }
+    }
+
+    ctx.restore();
+  }, [computeCutoutOverlayMetrics, cutoutActive, cutoutInteractionMode, showResult, workspace]);
+
+  useEffect(() => {
+    if (workspace === "cutout" && cutoutActive && !showResult) {
+      drawCutoutOverlay();
+    }
+  }, [
+    workspace,
+    cutoutActive,
+    showResult,
+    cutoutInteractionMode,
+    cutoutTransform,
+    cutoutOutline,
+    cutoutTrim,
+    cutoutFeather,
+    cutoutThreshold,
+    cutoutHasTouchup,
+    zoom,
+    drawCutoutOverlay
+  ]);
 
   cancelAccidentalStrokeRef.current = () => {
     drawingRef.current = false;
@@ -3381,7 +3627,7 @@ export default function App() {
   const brushCursorEnabled = shouldShowBrushCursor({
     workspace,
     tool,
-    cutoutActive,
+    cutoutActive: cutoutActive && cutoutInteractionMode === "brush",
     hasImage: Boolean(fileName),
     busy,
     showResult,
@@ -3409,7 +3655,7 @@ export default function App() {
     const visible = shouldShowBrushCursor({
       workspace,
       tool,
-      cutoutActive,
+      cutoutActive: cutoutActive && cutoutInteractionMode === "brush",
       hasImage: Boolean(fileName),
       busy,
       showResult,
@@ -3440,7 +3686,7 @@ export default function App() {
     ring.style.height = `${diameter}px`;
     ring.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
     ring.style.display = "block";
-  }, [activeBrushSize, altDown, brush, busy, cutoutActive, cutoutBrushSize, fileName, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
+  }, [activeBrushSize, altDown, brush, busy, cutoutActive, cutoutBrushSize, cutoutInteractionMode, fileName, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
 
   syncBrushCursorRef.current = syncBrushCursor;
 
@@ -3473,12 +3719,13 @@ export default function App() {
     hideBrushCursor();
   }
 
-  function drawCutoutTouchupStroke(pts: Point[]) {
+  function drawCutoutTouchupStroke(pts: Point[], brushSizeOverride?: number) {
     const tCanvas = cutoutTouchupCanvasRef.current;
     if (!tCanvas || pts.length === 0) return;
     const ctx = tCanvas.getContext("2d", { willReadFrequently: true })!;
     const isKeep = cutoutBrushMode === "keep";
-    drawStrokePath(ctx, pts, cutoutBrushSize, isKeep, 75, 100);
+    const size = brushSizeOverride ?? cutoutBrushSize;
+    drawStrokePath(ctx, pts, size, isKeep, 75, 100);
     cutoutHasTouchupRef.current = true;
     cutoutFullResDirtyRef.current = true;
     cutoutPreviewCtxRef.current?.invalidateTouchup();
@@ -4027,7 +4274,7 @@ export default function App() {
       handleEyedropperSample(p, eyedropperTarget);
       return;
     }
-    if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canCrop)) {
+    if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canCrop && !canTransformCutout)) {
       return;
     }
 
@@ -4150,10 +4397,38 @@ export default function App() {
     activeDrawingPointerIdRef.current = e.pointerId;
     e.currentTarget.setPointerCapture(e.pointerId);
 
+    if (canTransformCutout) {
+      const cw = maskCanvas.current.width;
+      const ch = maskCanvas.current.height;
+      const renderedScale = getOverlayRenderedScale();
+      const target = hitTestCutoutTransform(p, cw, ch, renderedScale);
+      const bounds = getCutoutSubjectBounds();
+      const subjectCenter: Point = {
+        x: bounds.x + bounds.width / 2,
+        y: bounds.y + bounds.height / 2
+      };
+      const startTransform = { ...cutoutTransformRef.current };
+      const startVisualCenter = mapPointToCutoutCanvas(subjectCenter, cw, ch, startTransform);
+      cutoutTransformDragRef.current = {
+        kind: target,
+        startPt: p,
+        startTransform,
+        subjectCenter,
+        startVisualCenter
+      };
+      cutoutSnapGuidesRef.current = { x: false, y: false };
+      setCutoutTransformCursor(target === "move" ? "grabbing" : target === "rotate" ? "grabbing" : "nwse-resize");
+      return;
+    }
+
     if (canPaintCutout) {
-      cutoutLastPtRef.current = p;
-      cutoutActiveStrokeRef.current = [p];
-      drawCutoutTouchupStroke([p]);
+      const cw = maskCanvas.current.width;
+      const ch = maskCanvas.current.height;
+      const srcPt = mapPointToCutoutSource(p, cw, ch, cutoutTransformRef.current);
+      const effectiveBrush = Math.max(1, cutoutBrushSize / Math.max(0.05, cutoutTransformRef.current.scale));
+      cutoutLastPtRef.current = srcPt;
+      cutoutActiveStrokeRef.current = [srcPt];
+      drawCutoutTouchupStroke([srcPt], effectiveBrush);
       return;
     }
 
@@ -4203,7 +4478,24 @@ export default function App() {
     syncBrushCursor();
     if (panningRef.current) return;
     if (!drawingRef.current || !maskCanvas.current) {
-      if (canCrop && !spaceDown && maskCanvas.current) {
+      if (canTransformCutout && !spaceDown && maskCanvas.current) {
+        const p = pointerPosition(e);
+        const target = hitTestCutoutTransform(
+          p,
+          maskCanvas.current.width,
+          maskCanvas.current.height,
+          getOverlayRenderedScale()
+        );
+        const nextCursor =
+          target === "move"
+            ? "grab"
+            : target === "rotate"
+              ? "crosshair"
+              : target === "scale-tl" || target === "scale-br"
+                ? "nwse-resize"
+                : "nesw-resize";
+        setCutoutTransformCursor(prev => (prev === nextCursor ? prev : nextCursor));
+      } else if (canCrop && !spaceDown && maskCanvas.current) {
         const p = pointerPosition(e);
         const target = hitTestCrop(p, cropRectRef.current, getOverlayRenderedScale());
         const nextCursor = cursorForCropTarget(target, false);
@@ -4262,14 +4554,97 @@ export default function App() {
       return;
     }
 
+    if (canTransformCutout) {
+      const drag = cutoutTransformDragRef.current;
+      if (!drag) return;
+      const cw = maskCanvas.current.width;
+      const ch = maskCanvas.current.height;
+      const renderedScale = Math.max(0.05, getOverlayRenderedScale());
+
+      if (drag.kind === "move") {
+        let nextOx = Math.round(drag.startTransform.offsetX + (p.x - drag.startPt.x));
+        let nextOy = Math.round(drag.startTransform.offsetY + (p.y - drag.startPt.y));
+        const mapped = mapPointToCutoutCanvas(drag.subjectCenter, cw, ch, {
+          ...drag.startTransform,
+          offsetX: nextOx,
+          offsetY: nextOy
+        });
+        const snapThreshold = 7 / renderedScale;
+        let snapX = false;
+        let snapY = false;
+        if (Math.abs(mapped.x - cw / 2) <= snapThreshold) {
+          nextOx = Math.round(nextOx + (cw / 2 - mapped.x));
+          snapX = true;
+        }
+        if (Math.abs(mapped.y - ch / 2) <= snapThreshold) {
+          nextOy = Math.round(nextOy + (ch / 2 - mapped.y));
+          snapY = true;
+        }
+        cutoutSnapGuidesRef.current = { x: snapX, y: snapY };
+        setCutoutTransform(prev =>
+          prev.offsetX === nextOx && prev.offsetY === nextOy
+            ? prev
+            : { ...prev, offsetX: nextOx, offsetY: nextOy }
+        );
+      } else if (drag.kind === "rotate") {
+        const a0 = Math.atan2(drag.startPt.y - drag.startVisualCenter.y, drag.startPt.x - drag.startVisualCenter.x);
+        const a1 = Math.atan2(p.y - drag.startVisualCenter.y, p.x - drag.startVisualCenter.x);
+        let rawDeg = drag.startTransform.rotationDeg + ((a1 - a0) * 180) / Math.PI;
+        while (rawDeg > 180) rawDeg -= 360;
+        while (rawDeg < -180) rawDeg += 360;
+        let nextRot = Math.round(rawDeg);
+        if (e.shiftKey) {
+          nextRot = Math.round(rawDeg / 15) * 15;
+        } else {
+          for (const snapDeg of [-180, -90, 0, 90, 180]) {
+            if (Math.abs(rawDeg - snapDeg) <= 3) {
+              nextRot = snapDeg;
+              break;
+            }
+          }
+        }
+        const candidate: CutoutTransformOptions = {
+          ...drag.startTransform,
+          rotationDeg: nextRot,
+          offsetX: 0,
+          offsetY: 0
+        };
+        const mapped = mapPointToCutoutCanvas(drag.subjectCenter, cw, ch, candidate);
+        const nextOx = Math.round(drag.startVisualCenter.x - mapped.x);
+        const nextOy = Math.round(drag.startVisualCenter.y - mapped.y);
+        cutoutSnapGuidesRef.current = { x: false, y: false };
+        setCutoutTransform({ ...candidate, offsetX: nextOx, offsetY: nextOy });
+      } else {
+        const startDist = Math.max(8, Math.hypot(drag.startPt.x - drag.startVisualCenter.x, drag.startPt.y - drag.startVisualCenter.y));
+        const currDist = Math.max(4, Math.hypot(p.x - drag.startVisualCenter.x, p.y - drag.startVisualCenter.y));
+        const nextScale = Math.round(Math.max(0.2, Math.min(2.5, drag.startTransform.scale * (currDist / startDist))) * 100) / 100;
+        const candidate: CutoutTransformOptions = {
+          ...drag.startTransform,
+          scale: nextScale,
+          offsetX: 0,
+          offsetY: 0
+        };
+        const mapped = mapPointToCutoutCanvas(drag.subjectCenter, cw, ch, candidate);
+        const nextOx = Math.round(drag.startVisualCenter.x - mapped.x);
+        const nextOy = Math.round(drag.startVisualCenter.y - mapped.y);
+        cutoutSnapGuidesRef.current = { x: false, y: false };
+        setCutoutTransform({ ...candidate, offsetX: nextOx, offsetY: nextOy });
+      }
+      return;
+    }
+
     if (canPaintCutout) {
-      const prev = cutoutLastPtRef.current || p;
-      const dx = p.x - prev.x;
-      const dy = p.y - prev.y;
-      if (dx * dx + dy * dy < 4) return;
-      cutoutLastPtRef.current = p;
-      cutoutActiveStrokeRef.current.push(p);
-      drawCutoutTouchupStroke([prev, p]);
+      const cw = maskCanvas.current.width;
+      const ch = maskCanvas.current.height;
+      const srcPt = mapPointToCutoutSource(p, cw, ch, cutoutTransformRef.current);
+      const prev = cutoutLastPtRef.current || srcPt;
+      const dx = srcPt.x - prev.x;
+      const dy = srcPt.y - prev.y;
+      if (dx * dx + dy * dy < 2) return;
+      const effectiveBrush = Math.max(1, cutoutBrushSize / Math.max(0.05, cutoutTransformRef.current.scale));
+      cutoutLastPtRef.current = srcPt;
+      cutoutActiveStrokeRef.current.push(srcPt);
+      drawCutoutTouchupStroke([prev, srcPt], effectiveBrush);
       return;
     }
 
@@ -4354,12 +4729,21 @@ export default function App() {
     drawingRef.current = false;
     const p = pointerPosition(e);
 
+    if (canTransformCutout) {
+      cutoutTransformDragRef.current = null;
+      cutoutSnapGuidesRef.current = { x: false, y: false };
+      setCutoutTransformCursor("grab");
+      drawCutoutOverlay();
+      return;
+    }
+
     if (canPaintCutout) {
       cutoutLastPtRef.current = null;
       const pts = cutoutActiveStrokeRef.current;
       cutoutActiveStrokeRef.current = [];
       if (pts.length > 0) {
-        pushCutoutCommand({ kind: "stroke", mode: cutoutBrushMode, size: cutoutBrushSize, points: pts });
+        const effectiveBrush = Math.max(1, cutoutBrushSize / Math.max(0.05, cutoutTransformRef.current.scale));
+        pushCutoutCommand({ kind: "stroke", mode: cutoutBrushMode, size: effectiveBrush, points: pts });
       }
       if (cutoutRafRef.current !== null) {
         cancelAnimationFrame(cutoutRafRef.current);
@@ -6382,8 +6766,11 @@ export default function App() {
         cutoutHasTouchupRef.current = false;
         cutoutFullResDirtyRef.current = true;
         cutoutPreviewCtxRef.current?.invalidateTouchup();
+        cutoutTransformDragRef.current = null;
+        cutoutSnapGuidesRef.current = { x: false, y: false };
         resetCutoutHistory();
 
+        setCutoutTransform({ ...DEFAULT_CUTOUT_TRANSFORM });
         setCutoutHasTouchup(false);
         setShowResult(false);
         setCutoutActive(true);
@@ -7483,7 +7870,7 @@ export default function App() {
                     className={`overlay-canvas ${
                       (eyedropperTarget || (isRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
-                        : spaceDown || isHandPan || (!canPaint && !canCrop)
+                        : spaceDown || isHandPan || (!canPaint && !canCrop && !canTransformCutout)
                           ? "panning"
                           : brushCursorEnabled
                             ? "brush-cursor-active"
@@ -7493,7 +7880,9 @@ export default function App() {
                       display: fileName && !showResult ? "block" : "none",
                       opacity:
                         workspace === "cutout"
-                          ? 0
+                          ? cutoutActive && (cutoutInteractionMode === "transform" || cutoutTrim.enabled)
+                            ? 1
+                            : 0
                           : showMask ||
                               Boolean(cropRect) ||
                               isRetouchTool ||
@@ -7502,7 +7891,14 @@ export default function App() {
                                 (segmentPoints.length > 0 || Boolean(segmentPreviewPatch)))
                             ? 1
                             : 0,
-                      cursor: spaceDown || isHandPan || (!canPaint && !canCrop) ? undefined : canCrop ? cropCursor : undefined
+                      cursor:
+                        spaceDown || isHandPan || (!canPaint && !canCrop && !canTransformCutout)
+                          ? undefined
+                          : canCrop
+                            ? cropCursor
+                            : canTransformCutout
+                              ? cutoutTransformCursor
+                              : undefined
                     }}
                     onContextMenu={e => {
                       if (workspace === "restore" && !showResult && tool === "object") {
@@ -8994,9 +9390,37 @@ export default function App() {
                 <div className="insp-scroll">
                 {!cutoutActive && (
                   <div className="cutout-prerun-notice">
-                    Run Remove background to unlock backdrop, shadow, edge, touch-up, and mask controls.
+                    Run Remove background to unlock transform, outline, trim, backdrop, shadow, edge, and touch-up controls.
                   </div>
                 )}
+
+                <div
+                  className={`cutout-mode-toggle ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  role="tablist"
+                  aria-label="Cutout canvas interaction mode"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={cutoutInteractionMode === "transform"}
+                    className={`cutout-mode-btn ${cutoutActive && cutoutInteractionMode === "transform" ? "active" : ""}`}
+                    onClick={() => setCutoutInteractionMode("transform")}
+                    disabled={cutoutControlsDisabled}
+                  >
+                    Transform
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={cutoutInteractionMode === "brush"}
+                    className={`cutout-mode-btn ${cutoutActive && cutoutInteractionMode === "brush" ? "active" : ""}`}
+                    onClick={() => setCutoutInteractionMode("brush")}
+                    disabled={cutoutControlsDisabled}
+                  >
+                    Touch-up Brush
+                  </button>
+                </div>
+
                 <div
                   className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
                   aria-disabled={cutoutControlsDisabled || undefined}
@@ -9186,6 +9610,261 @@ export default function App() {
                   className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
+                  <div className="insp-title">Subject Transform</div>
+                  <div className="cutout-transform-actions">
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => {
+                        const w = cutoutSourceCanvasRef.current?.width ?? imageCanvas.current?.width ?? 1;
+                        const h = cutoutSourceCanvasRef.current?.height ?? imageCanvas.current?.height ?? 1;
+                        const bounds = getCutoutSubjectBounds();
+                        setCutoutTransform(prev => computeCenterTransform(bounds, w, h, prev));
+                      }}
+                      disabled={cutoutControlsDisabled}
+                      title="Center subject on canvas"
+                    >
+                      Center
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => {
+                        const w = cutoutSourceCanvasRef.current?.width ?? imageCanvas.current?.width ?? 1;
+                        const h = cutoutSourceCanvasRef.current?.height ?? imageCanvas.current?.height ?? 1;
+                        const bounds = getCutoutSubjectBounds();
+                        setCutoutTransform(prev => computeFitTransform(bounds, w, h, prev));
+                      }}
+                      disabled={cutoutControlsDisabled}
+                      title="Scale and center subject to fit canvas"
+                    >
+                      Fit
+                    </button>
+                    <button
+                      type="button"
+                      className={`tool-btn ${cutoutActive && cutoutTransform.flipH ? "active" : ""}`}
+                      onClick={() => setCutoutTransform(prev => ({ ...prev, flipH: !prev.flipH }))}
+                      disabled={cutoutControlsDisabled}
+                      title="Flip subject horizontally"
+                    >
+                      Flip H
+                    </button>
+                    <button
+                      type="button"
+                      className={`tool-btn ${cutoutActive && cutoutTransform.flipV ? "active" : ""}`}
+                      onClick={() => setCutoutTransform(prev => ({ ...prev, flipV: !prev.flipV }))}
+                      disabled={cutoutControlsDisabled}
+                      title="Flip subject vertically"
+                    >
+                      Flip V
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => setCutoutTransform({ ...DEFAULT_CUTOUT_TRANSFORM })}
+                      disabled={cutoutControlsDisabled}
+                      title="Reset subject transform"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                  <div className="cutout-mode-panel">
+                    <label className="slider-field">
+                      <span>Scale <b>{Math.round(cutoutTransform.scale * 100)}%</b></span>
+                      <input
+                        type="range"
+                        aria-label="Subject scale"
+                        min={20}
+                        max={250}
+                        value={Math.round(cutoutTransform.scale * 100)}
+                        onChange={e =>
+                          setCutoutTransform(prev => ({ ...prev, scale: Number(e.target.value) / 100 }))
+                        }
+                        disabled={cutoutControlsDisabled}
+                      />
+                    </label>
+                    <label className="slider-field">
+                      <span>Rotation <b>{Math.round(cutoutTransform.rotationDeg)}°</b></span>
+                      <input
+                        type="range"
+                        aria-label="Subject rotation"
+                        min={-180}
+                        max={180}
+                        value={Math.round(cutoutTransform.rotationDeg)}
+                        onChange={e =>
+                          setCutoutTransform(prev => ({ ...prev, rotationDeg: Number(e.target.value) }))
+                        }
+                        disabled={cutoutControlsDisabled}
+                      />
+                    </label>
+                    {(() => {
+                      const maxOffX = Math.max(200, Math.round(cutoutSourceCanvasRef.current?.width ?? 500));
+                      const maxOffY = Math.max(200, Math.round(cutoutSourceCanvasRef.current?.height ?? 500));
+                      const ox = Math.round(cutoutTransform.offsetX);
+                      const oy = Math.round(cutoutTransform.offsetY);
+                      return (
+                        <div className="cutout-offset-grid">
+                          <label className="slider-field">
+                            <span>Offset X <b>{ox > 0 ? `+${ox}` : ox}px</b></span>
+                            <input
+                              type="range"
+                              aria-label="Subject X offset"
+                              min={-maxOffX}
+                              max={maxOffX}
+                              value={Math.max(-maxOffX, Math.min(maxOffX, ox))}
+                              onChange={e =>
+                                setCutoutTransform(prev => ({ ...prev, offsetX: Number(e.target.value) }))
+                              }
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                          <label className="slider-field">
+                            <span>Offset Y <b>{oy > 0 ? `+${oy}` : oy}px</b></span>
+                            <input
+                              type="range"
+                              aria-label="Subject Y offset"
+                              min={-maxOffY}
+                              max={maxOffY}
+                              value={Math.max(-maxOffY, Math.min(maxOffY, oy))}
+                              onChange={e =>
+                                setCutoutTransform(prev => ({ ...prev, offsetY: Number(e.target.value) }))
+                              }
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </div>
+
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
+                  <div className="cutout-card-head">
+                    <div className="insp-title">Sticker Outline</div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={cutoutOutline.enabled}
+                      aria-label="Toggle Sticker Outline"
+                      className={`batch-switch ${cutoutOutline.enabled ? "on" : ""}`}
+                      onClick={() => setCutoutOutline(prev => ({ ...prev, enabled: !prev.enabled }))}
+                      disabled={cutoutControlsDisabled}
+                    >
+                      <span className="batch-switch-knob" />
+                    </button>
+                  </div>
+                  {cutoutOutline.enabled && (
+                    <div className="cutout-mode-panel">
+                      <label className="slider-field">
+                        <span>Width <b>{cutoutOutline.width}px</b></span>
+                        <input
+                          type="range"
+                          aria-label="Sticker outline width"
+                          min={1}
+                          max={64}
+                          value={cutoutOutline.width}
+                          onChange={e =>
+                            setCutoutOutline(prev => ({ ...prev, width: Number(e.target.value) }))
+                          }
+                          disabled={cutoutControlsDisabled}
+                        />
+                      </label>
+                      <div className="cutout-solid-presets">
+                        <button
+                          type="button"
+                          className={`tool-btn ${cutoutActive && cutoutOutline.color.toLowerCase() === "#ffffff" ? "active" : ""}`}
+                          onClick={() => setCutoutOutline(prev => ({ ...prev, color: "#ffffff" }))}
+                          disabled={cutoutControlsDisabled}
+                        >
+                          White
+                        </button>
+                        <button
+                          type="button"
+                          className={`tool-btn ${cutoutActive && cutoutOutline.color.toLowerCase() === "#000000" ? "active" : ""}`}
+                          onClick={() => setCutoutOutline(prev => ({ ...prev, color: "#000000" }))}
+                          disabled={cutoutControlsDisabled}
+                        >
+                          Black
+                        </button>
+                        <label className="cutout-swatch-field" title="Custom sticker outline color">
+                          <span>Color</span>
+                          <span className="cutout-swatch-val">
+                            <code>{cutoutOutline.color.toUpperCase()}</code>
+                            <input
+                              type="color"
+                              aria-label="Custom sticker outline color"
+                              value={cutoutOutline.color}
+                              onChange={e =>
+                                setCutoutOutline(prev => ({ ...prev, color: e.target.value }))
+                              }
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </span>
+                        </label>
+                      </div>
+                      <label className="slider-field">
+                        <span>Opacity <b>{cutoutOutline.opacity}%</b></span>
+                        <input
+                          type="range"
+                          aria-label="Sticker outline opacity"
+                          min={0}
+                          max={100}
+                          value={cutoutOutline.opacity}
+                          onChange={e =>
+                            setCutoutOutline(prev => ({ ...prev, opacity: Number(e.target.value) }))
+                          }
+                          disabled={cutoutControlsDisabled}
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
+                  <div className="cutout-card-head">
+                    <div className="insp-title">Trim to Subject</div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={cutoutTrim.enabled}
+                      aria-label="Toggle Trim to Subject"
+                      className={`batch-switch ${cutoutTrim.enabled ? "on" : ""}`}
+                      onClick={() => setCutoutTrim(prev => ({ ...prev, enabled: !prev.enabled }))}
+                      disabled={cutoutControlsDisabled}
+                    >
+                      <span className="batch-switch-knob" />
+                    </button>
+                  </div>
+                  {cutoutTrim.enabled && (
+                    <div className="cutout-mode-panel">
+                      <label className="slider-field">
+                        <span>Padding <b>{cutoutTrim.padding}px</b></span>
+                        <input
+                          type="range"
+                          aria-label="Trim to subject padding"
+                          min={0}
+                          max={128}
+                          value={cutoutTrim.padding}
+                          onChange={e =>
+                            setCutoutTrim(prev => ({ ...prev, padding: Number(e.target.value) }))
+                          }
+                          disabled={cutoutControlsDisabled}
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
                   <div className="cutout-card-head">
                     <div className="insp-title">Drop Shadow</div>
                     <button
@@ -9295,16 +9974,22 @@ export default function App() {
                   <div className="cutout-brush-grid">
                     <button
                       type="button"
-                      className={`tool-btn ${cutoutActive && cutoutBrushMode === "keep" ? "active" : ""}`}
-                      onClick={() => setCutoutBrushMode("keep")}
+                      className={`tool-btn ${cutoutActive && cutoutInteractionMode === "brush" && cutoutBrushMode === "keep" ? "active" : ""}`}
+                      onClick={() => {
+                        setCutoutBrushMode("keep");
+                        setCutoutInteractionMode("brush");
+                      }}
                       disabled={cutoutControlsDisabled}
                     >
                       Keep
                     </button>
                     <button
                       type="button"
-                      className={`tool-btn ${cutoutActive && cutoutBrushMode === "remove" ? "active" : ""}`}
-                      onClick={() => setCutoutBrushMode("remove")}
+                      className={`tool-btn ${cutoutActive && cutoutInteractionMode === "brush" && cutoutBrushMode === "remove" ? "active" : ""}`}
+                      onClick={() => {
+                        setCutoutBrushMode("remove");
+                        setCutoutInteractionMode("brush");
+                      }}
                       disabled={cutoutControlsDisabled}
                     >
                       Remove

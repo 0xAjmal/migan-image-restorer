@@ -928,6 +928,159 @@ export function BatchWorkspace({
                     onChange={e => updateRecipe("cutout", { feather: Number(e.target.value) })}
                   />
                 </label>
+
+                {(() => {
+                  const outline = recipe.cutout.outline ?? { enabled: false, width: 10, color: "#ffffff", opacity: 100 };
+                  const trim = recipe.cutout.trimToSubject ?? { enabled: false, padding: 24 };
+                  return (
+                    <>
+                      <div className="batch-sub-divider" />
+                      <div className="batch-card-head">
+                        <span className="batch-sub-label">Sticker Outline</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={outline.enabled}
+                          aria-label="Toggle Batch Sticker Outline"
+                          className={`batch-switch ${outline.enabled ? "on" : ""}`}
+                          onClick={() =>
+                            updateRecipe("cutout", {
+                              outline: { ...outline, enabled: !outline.enabled }
+                            })
+                          }
+                          disabled={running}
+                        >
+                          <span className="batch-switch-knob" />
+                        </button>
+                      </div>
+                      {outline.enabled && (
+                        <div className="cutout-mode-panel">
+                          <label className="slider-field">
+                            <span>
+                              Width <b>{outline.width} px</b>
+                            </span>
+                            <input
+                              type="range"
+                              aria-label="Batch sticker outline width"
+                              min={1}
+                              max={64}
+                              value={outline.width}
+                              disabled={running}
+                              onChange={e =>
+                                updateRecipe("cutout", {
+                                  outline: { ...outline, width: Number(e.target.value) }
+                                })
+                              }
+                            />
+                          </label>
+                          <div className="cutout-solid-presets">
+                            <button
+                              type="button"
+                              className={`tool-btn ${outline.color.toLowerCase() === "#ffffff" ? "active" : ""}`}
+                              onClick={() =>
+                                updateRecipe("cutout", {
+                                  outline: { ...outline, color: "#ffffff" }
+                                })
+                              }
+                              disabled={running}
+                            >
+                              White
+                            </button>
+                            <button
+                              type="button"
+                              className={`tool-btn ${outline.color.toLowerCase() === "#000000" ? "active" : ""}`}
+                              onClick={() =>
+                                updateRecipe("cutout", {
+                                  outline: { ...outline, color: "#000000" }
+                                })
+                              }
+                              disabled={running}
+                            >
+                              Black
+                            </button>
+                            <label className="cutout-swatch-field" title="Custom outline color">
+                              <span>Color</span>
+                              <span className="cutout-swatch-val">
+                                <code>{outline.color.toUpperCase()}</code>
+                                <input
+                                  type="color"
+                                  aria-label="Batch sticker outline color"
+                                  value={outline.color}
+                                  disabled={running}
+                                  onChange={e =>
+                                    updateRecipe("cutout", {
+                                      outline: { ...outline, color: e.target.value }
+                                    })
+                                  }
+                                />
+                              </span>
+                            </label>
+                          </div>
+                          <label className="slider-field">
+                            <span>
+                              Opacity <b>{outline.opacity}%</b>
+                            </span>
+                            <input
+                              type="range"
+                              aria-label="Batch sticker outline opacity"
+                              min={0}
+                              max={100}
+                              value={outline.opacity}
+                              disabled={running}
+                              onChange={e =>
+                                updateRecipe("cutout", {
+                                  outline: { ...outline, opacity: Number(e.target.value) }
+                                })
+                              }
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      <div className="batch-sub-divider" />
+                      <div className="batch-card-head">
+                        <span className="batch-sub-label">Trim to Subject</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={trim.enabled}
+                          aria-label="Toggle Batch Trim to Subject"
+                          className={`batch-switch ${trim.enabled ? "on" : ""}`}
+                          onClick={() =>
+                            updateRecipe("cutout", {
+                              trimToSubject: { ...trim, enabled: !trim.enabled }
+                            })
+                          }
+                          disabled={running}
+                        >
+                          <span className="batch-switch-knob" />
+                        </button>
+                      </div>
+                      {trim.enabled && (
+                        <div className="cutout-mode-panel">
+                          <label className="slider-field">
+                            <span>
+                              Padding <b>{trim.padding} px</b>
+                            </span>
+                            <input
+                              type="range"
+                              aria-label="Batch trim padding"
+                              min={0}
+                              max={128}
+                              value={trim.padding}
+                              disabled={running}
+                              onChange={e =>
+                                updateRecipe("cutout", {
+                                  trimToSubject: { ...trim, padding: Number(e.target.value) }
+                                })
+                              }
+                            />
+                          </label>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             ) : (
               <p className="batch-card-summary">Local ORMBG subject extraction</p>
