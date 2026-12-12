@@ -27,12 +27,15 @@ import {
   type WorkspaceTab
 } from "./types/document";
 import {
+  ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS,
+  attachActiveBatchRecipeFlushListeners,
   BUILTIN_BATCH_PRESETS,
+  createActiveBatchRecipePersister,
   deleteUserBatchPreset,
   loadActiveBatchRecipe,
   loadUserBatchPresets,
-  saveActiveBatchRecipe,
   upsertUserBatchPreset,
+  type ActiveBatchRecipePersister,
   type BatchPreset
 } from "./utils/batchPresets";
 import {
@@ -573,6 +576,12 @@ export default function App() {
   // Batch workspace state (isolated from single-image refs)
   const [batchItems, setBatchItems] = useState<BatchQueueItem[]>([]);
   const [batchRecipe, setBatchRecipe] = useState<BatchRecipe>(() => loadActiveBatchRecipe());
+  const activeBatchRecipePersisterRef = useRef<ActiveBatchRecipePersister | null>(null);
+  if (!activeBatchRecipePersisterRef.current) {
+    activeBatchRecipePersisterRef.current = createActiveBatchRecipePersister({
+      delayMs: ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS
+    });
+  }
   const [userBatchPresets, setUserBatchPresets] = useState<BatchPreset[]>(() => loadUserBatchPresets());
   const [activeBatchPresetId, setActiveBatchPresetId] = useState<string>("");
   const [batchRunning, setBatchRunning] = useState(false);
@@ -1921,6 +1930,12 @@ export default function App() {
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  useEffect(() => {
+    const persister = activeBatchRecipePersisterRef.current;
+    if (!persister) return;
+    return attachActiveBatchRecipeFlushListeners(persister);
   }, []);
 
   useEffect(() => {
@@ -5602,7 +5617,7 @@ export default function App() {
   function handleBatchRecipeChange(nextRecipe: BatchRecipe) {
     setBatchRecipe(nextRecipe);
     setActiveBatchPresetId("");
-    saveActiveBatchRecipe(nextRecipe);
+    activeBatchRecipePersisterRef.current?.schedule(nextRecipe);
   }
 
   function handleSelectBatchPreset(presetId: string) {
@@ -5610,13 +5625,14 @@ export default function App() {
     if (!found) return;
     setActiveBatchPresetId(found.id);
     setBatchRecipe(found.recipe);
-    saveActiveBatchRecipe(found.recipe);
+    activeBatchRecipePersisterRef.current?.saveNow(found.recipe);
     setMessage(`Loaded preset "${found.name}".`);
   }
 
   function handleSaveBatchPreset(name: string) {
     const trimmed = name.trim();
     if (!trimmed) return;
+    activeBatchRecipePersisterRef.current?.flush();
     const { preset, userPresets } = upsertUserBatchPreset(trimmed, batchRecipe);
     setUserBatchPresets(userPresets);
     setActiveBatchPresetId(preset.id);
@@ -5834,6 +5850,7 @@ export default function App() {
   }
 
   function runBatch() {
+    activeBatchRecipePersisterRef.current?.flush();
     const current = batchItemsRef.current;
     if (current.length === 0) return;
     const currentHash = computeRecipeHash(batchRecipe);

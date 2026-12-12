@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS,
   ACTIVE_RECIPE_STORAGE_KEY,
+  attachActiveBatchRecipeFlushListeners,
   BUILTIN_BATCH_PRESETS,
+  createActiveBatchRecipePersister,
   USER_PRESETS_STORAGE_KEY,
   deleteUserBatchPreset,
   loadActiveBatchRecipe,
@@ -18,6 +21,7 @@ import {
   computeBatchProgressPct,
   computeCumulativeUpscaleFactor,
   computeRecipeHash,
+  computeWatermarkLogoDigest,
   createBatchEnhanceStep,
   DEFAULT_BATCH_RECIPE,
   defaultApplyWatermark,
@@ -1813,5 +1817,371 @@ describe("tonal recovery batch execution & colorPresets serialization", () => {
     };
     expect(loadCustomPresets(throwingStorage)).toEqual([]);
     expect(saveCustomPresets([createCustomPreset("Test", DEFAULT_ADJUSTMENTS)], throwingStorage)).toBe(false);
+  });
+});
+
+describe("cached logo digest, cached logo validation, and debounced active recipe persistence", () => {
+  const LOGO_PREFIX = "data:image/png;base64,";
+  const MAX_LOGO_PAYLOAD_LEN = BATCH_WATERMARK_LOGO_MAX_BYTES - LOGO_PREFIX.length;
+
+  function makeMaxLogo(fillChar = "A"): string {
+    return `${LOGO_PREFIX}${fillChar.repeat(MAX_LOGO_PAYLOAD_LEN)}`;
+  }
+
+  function makeTrackedStorage(): {
+    storage: Storage;
+    setItemSpy: ReturnType<typeof vi.fn<(key: string, value: string) => void>>;
+    store: Map<string, string>;
+  } {
+    const store = new Map<string, string>();
+    const setItemSpy = vi.fn<(key: string, value: string) => void>((key, value) => {
+      store.set(key, value);
+    });
+    const storage: Storage = {
+      get length() {
+        return store.size;
+      },
+      clear: () => store.clear(),
+      getItem: (key: string) => store.get(key) ?? null,
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      setItem: (key: string, value: string) => {
+        setItemSpy(key, value);
+      }
+    };
+    return { storage, setItemSpy, store };
+  }
+
+  it("caches logo digest sensitively for 256 KB logos and preserves key-order independence", () => {
+    const logoA = makeMaxLogo("A");
+    expect(logoA.length).toBe(BATCH_WATERMARK_LOGO_MAX_BYTES);
+
+    const digestEmpty = computeWatermarkLogoDigest("");
+    expect(digestEmpty).toBe("");
+
+    const digestA1 = computeWatermarkLogoDigest(logoA);
+    const digestA2 = computeWatermarkLogoDigest(logoA);
+    expect(digestA1).toMatch(/^[0-9a-f]{16}$/);
+    expect(digestA2).toBe(digestA1);
+
+    // Single-character mutations at start, middle, and end of payload must miss cache and change digest
+    const mutateAt = (src: string, idx: number, ch: string) =>
+      `${src.slice(0, idx)}${ch}${src.slice(idx + 1)}`;
+    const logoStartMut = mutateAt(logoA, LOGO_PREFIX.length, "B");
+    const logoMidMut = mutateAt(logoA, Math.floor(logoA.length / 2), "C");
+    const logoEndMut = mutateAt(logoA, logoA.length - 1, "D");
+
+    const recipeBase: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      watermark: {
+        ...DEFAULT_BATCH_RECIPE.watermark,
+        enabled: true,
+        kind: "logo",
+        logoDataUrl: logoA,
+        logoName: "brand.png"
+      }
+    };
+    const hashBase = computeRecipeHash(recipeBase);
+    expect(hashBase).toMatch(/^[0-9a-f]{16}$/);
+
+    // Key-reordered recipe with the exact same 256 KB logo must produce the identical hash
+    const reorderedRecipe: BatchRecipe = {
+      export: { ...recipeBase.export },
+      transform: { ...recipeBase.transform },
+      color: { ...recipeBase.color },
+      enhancement: { ...recipeBase.enhancement },
+      cutout: { ...recipeBase.cutout },
+      watermark: {
+        tileAngle: recipeBase.watermark.tileAngle,
+        tileSpacing: recipeBase.watermark.tileSpacing,
+        logoScale: recipeBase.watermark.logoScale,
+        logoName: recipeBase.watermark.logoName,
+        logoDataUrl: logoA,
+        strokeColor: recipeBase.watermark.strokeColor,
+        color: recipeBase.watermark.color,
+        opacity: recipeBase.watermark.opacity,
+        fontSize: recipeBase.watermark.fontSize,
+        position: recipeBase.watermark.position,
+        text: recipeBase.watermark.text,
+        layout: recipeBase.watermark.layout,
+        kind: recipeBase.watermark.kind,
+        enabled: recipeBase.watermark.enabled
+      }
+    };
+    expect(computeRecipeHash(reorderedRecipe)).toBe(hashBase);
+
+    const doneItem: BatchQueueItem = {
+      ...makeQueueItem("logo-done", "hero.png"),
+      status: "done",
+      outputBlob: new Blob([new Uint8Array([1])]),
+      appliedRecipeHash: hashBase
+    };
+
+    for (const mutatedLogo of [logoStartMut, logoMidMut, logoEndMut, ""]) {
+      const nextRecipe: BatchRecipe = {
+        ...recipeBase,
+        watermark: { ...recipeBase.watermark, logoDataUrl: mutatedLogo }
+      };
+      const nextHash = computeRecipeHash(nextRecipe);
+      expect(nextHash).not.toBe(hashBase);
+      expect(isBatchItemOutdated(doneItem, nextHash)).toBe(true);
+    }
+  });
+
+  it("skips logo regex re-execution on cached logoDataUrl while rejecting oversized or invalid logos immediately", () => {
+    const validPng = makeMaxLogo("Q");
+    const baseRecipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      watermark: {
+        ...DEFAULT_BATCH_RECIPE.watermark,
+        enabled: true,
+        kind: "logo",
+        logoDataUrl: validPng,
+        logoName: "cached.png"
+      }
+    };
+
+    const testSpy = vi.spyOn(RegExp.prototype, "test");
+    try {
+      const first = sanitizeBatchRecipe(baseRecipe);
+      expect(first.watermark.logoDataUrl).toBe(validPng);
+      const logoRegexCallsFirst = testSpy.mock.calls.filter(call => call[0] === validPng).length;
+      expect(logoRegexCallsFirst).toBe(1);
+
+      // Repeated sanitization with the identical cached logo skips the logo regex scan
+      testSpy.mockClear();
+      for (let i = 0; i < 10; i++) {
+        const repeated = sanitizeBatchRecipe({
+          ...baseRecipe,
+          export: { ...baseRecipe.export, quality: 80 + (i % 10) }
+        });
+        expect(repeated.watermark.logoDataUrl).toBe(validPng);
+      }
+      const logoRegexCallsRepeated = testSpy.mock.calls.filter(call => call[0] === validPng).length;
+      expect(logoRegexCallsRepeated).toBe(0);
+
+      // Oversized (> 256 KB), malformed base64, and non-PNG/WebP logos are still rejected after a cached hit
+      const oversized = `${validPng}A`;
+      expect(oversized.length).toBe(BATCH_WATERMARK_LOGO_MAX_BYTES + 1);
+      expect(
+        sanitizeBatchRecipe({
+          ...baseRecipe,
+          watermark: { ...baseRecipe.watermark, logoDataUrl: oversized, logoName: "too-big.png" }
+        }).watermark.logoDataUrl
+      ).toBe("");
+
+      expect(
+        sanitizeBatchRecipe({
+          ...baseRecipe,
+          watermark: { ...baseRecipe.watermark, logoDataUrl: "data:image/png;base64,bad$chars!", logoName: "bad.png" }
+        }).watermark.logoDataUrl
+      ).toBe("");
+
+      expect(
+        sanitizeBatchRecipe({
+          ...baseRecipe,
+          watermark: { ...baseRecipe.watermark, logoDataUrl: "data:image/svg+xml;base64,PHN2Zz4=", logoName: "bad.svg" }
+        }).watermark.logoDataUrl
+      ).toBe("");
+
+      // Replacing with a different valid WebP logo succeeds and updates the cache
+      const validWebp = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+      const replaced = sanitizeBatchRecipe({
+        ...baseRecipe,
+        watermark: { ...baseRecipe.watermark, logoDataUrl: validWebp, logoName: "next.webp" }
+      });
+      expect(replaced.watermark.logoDataUrl).toBe(validWebp);
+      expect(replaced.watermark.logoName).toBe("next.webp");
+    } finally {
+      testSpy.mockRestore();
+    }
+  });
+
+  it("debounces 60 continuous slider ticks into a single storage write and flushes on lifecycle and discrete boundaries", () => {
+    vi.useFakeTimers();
+    try {
+      const { storage, setItemSpy } = makeTrackedStorage();
+      const persister = createActiveBatchRecipePersister({
+        delayMs: ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS,
+        storage
+      });
+      const logo = makeMaxLogo("Z");
+      let latestRecipe: BatchRecipe = {
+        ...DEFAULT_BATCH_RECIPE,
+        watermark: {
+          ...DEFAULT_BATCH_RECIPE.watermark,
+          enabled: true,
+          kind: "logo",
+          logoDataUrl: logo,
+          logoName: "brand.png"
+        }
+      };
+
+      // Simulate 60 continuous slider ticks (16 ms apart)
+      for (let tick = 1; tick <= 60; tick++) {
+        latestRecipe = {
+          ...latestRecipe,
+          export: { ...latestRecipe.export, quality: 40 + (tick % 60) }
+        };
+        persister.schedule(latestRecipe);
+        vi.advanceTimersByTime(16);
+      }
+
+      // Zero writes during the active drag
+      expect(setItemSpy).toHaveBeenCalledTimes(0);
+      expect(persister.hasPending()).toBe(true);
+
+      // Advance past the 250 ms trailing debounce window -> exactly 1 write with the final recipe
+      vi.advanceTimersByTime(ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS);
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(persister.hasPending()).toBe(false);
+      expect(loadActiveBatchRecipe(storage)).toEqual(latestRecipe);
+
+      // Flushing when nothing is pending is a no-op
+      persister.flush();
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+      // saveNow cancels any pending debounced edit and writes immediately
+      const pendingEdit: BatchRecipe = {
+        ...latestRecipe,
+        cutout: { ...latestRecipe.cutout, threshold: 77 }
+      };
+      const presetRecipe: BatchRecipe = BUILTIN_BATCH_PRESETS[0].recipe;
+      persister.schedule(pendingEdit);
+      persister.saveNow(presetRecipe);
+      expect(setItemSpy).toHaveBeenCalledTimes(2);
+      expect(persister.hasPending()).toBe(false);
+      expect(loadActiveBatchRecipe(storage)).toEqual(presetRecipe);
+
+      // Advancing past debounce window must NOT overwrite with cancelled pendingEdit
+      vi.advanceTimersByTime(ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS * 2);
+      expect(setItemSpy).toHaveBeenCalledTimes(2);
+      expect(loadActiveBatchRecipe(storage)).toEqual(presetRecipe);
+
+      // Lifecycle flush listeners: pagehide, visibilitychange (hidden), and unmount cleanup
+      const windowListeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+      const docListeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+      let visibilityState: DocumentVisibilityState = "visible";
+
+      const fakeWindow = {
+        addEventListener: (type: string, cb: EventListenerOrEventListenerObject) => {
+          const set = windowListeners.get(type) ?? new Set();
+          set.add(cb);
+          windowListeners.set(type, set);
+        },
+        removeEventListener: (type: string, cb: EventListenerOrEventListenerObject) => {
+          windowListeners.get(type)?.delete(cb);
+        }
+      };
+      const fakeDocument = {
+        get visibilityState() {
+          return visibilityState;
+        },
+        addEventListener: (type: string, cb: EventListenerOrEventListenerObject) => {
+          const set = docListeners.get(type) ?? new Set();
+          set.add(cb);
+          docListeners.set(type, set);
+        },
+        removeEventListener: (type: string, cb: EventListenerOrEventListenerObject) => {
+          docListeners.get(type)?.delete(cb);
+        }
+      };
+
+      const detach = attachActiveBatchRecipeFlushListeners(persister, fakeWindow, fakeDocument);
+
+      // pagehide flushes immediately
+      const beforePageHide: BatchRecipe = {
+        ...latestRecipe,
+        export: { ...latestRecipe.export, quality: 73 }
+      };
+      persister.schedule(beforePageHide);
+      for (const cb of windowListeners.get("pagehide") ?? []) {
+        if (typeof cb === "function") cb({} as Event);
+      }
+      expect(setItemSpy).toHaveBeenCalledTimes(3);
+      expect(loadActiveBatchRecipe(storage)).toEqual(beforePageHide);
+
+      // visibilitychange when visible does NOT flush; when hidden flushes immediately
+      const beforeHidden: BatchRecipe = {
+        ...latestRecipe,
+        export: { ...latestRecipe.export, quality: 61 }
+      };
+      persister.schedule(beforeHidden);
+      visibilityState = "visible";
+      for (const cb of docListeners.get("visibilitychange") ?? []) {
+        if (typeof cb === "function") cb({} as Event);
+      }
+      expect(setItemSpy).toHaveBeenCalledTimes(3);
+
+      visibilityState = "hidden";
+      for (const cb of docListeners.get("visibilitychange") ?? []) {
+        if (typeof cb === "function") cb({} as Event);
+      }
+      expect(setItemSpy).toHaveBeenCalledTimes(4);
+      expect(loadActiveBatchRecipe(storage)).toEqual(beforeHidden);
+
+      // Unmount cleanup flushes any pending recipe and detaches listeners
+      const beforeUnmount: BatchRecipe = {
+        ...latestRecipe,
+        export: { ...latestRecipe.export, quality: 52 }
+      };
+      persister.schedule(beforeUnmount);
+      detach();
+      expect(setItemSpy).toHaveBeenCalledTimes(5);
+      expect(loadActiveBatchRecipe(storage)).toEqual(beforeUnmount);
+      expect(windowListeners.get("pagehide")?.size ?? 0).toBe(0);
+      expect(docListeners.get("visibilitychange")?.size ?? 0).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps 60 slider ticks with a 256 KB logo within the O(1) logo-size performance budget", () => {
+    vi.useFakeTimers();
+    try {
+      const { storage, setItemSpy } = makeTrackedStorage();
+      const persister = createActiveBatchRecipePersister({
+        delayMs: ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS,
+        storage
+      });
+      const logo = makeMaxLogo("P");
+      let recipe: BatchRecipe = {
+        ...DEFAULT_BATCH_RECIPE,
+        watermark: {
+          ...DEFAULT_BATCH_RECIPE.watermark,
+          enabled: true,
+          kind: "logo",
+          logoDataUrl: logo,
+          logoName: "max-logo.png"
+        }
+      };
+
+      // Prime caches once as happens when the logo is initially uploaded
+      const initialHash = computeRecipeHash(recipe);
+      expect(initialHash).toMatch(/^[0-9a-f]{16}$/);
+
+      const hashes = new Set<string>();
+      const startMs = performance.now();
+      for (let tick = 0; tick < 60; tick++) {
+        recipe = {
+          ...recipe,
+          export: { ...recipe.export, quality: 40 + tick }
+        };
+        hashes.add(computeRecipeHash(recipe));
+        persister.schedule(recipe);
+      }
+      const elapsedMs = performance.now() - startMs;
+
+      expect(hashes.size).toBe(60);
+      expect(setItemSpy).toHaveBeenCalledTimes(0);
+      expect(elapsedMs).toBeLessThan(25);
+
+      vi.advanceTimersByTime(ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS);
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

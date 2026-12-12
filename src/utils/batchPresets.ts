@@ -203,11 +203,16 @@ function sanitizeEnhanceSteps(enhRaw: Record<string, unknown>): BatchEnhanceStep
   ];
 }
 
+let lastValidatedLogoDataUrl: string | null = null;
+
 function sanitizeLogoDataUrl(value: unknown): string {
-  if (typeof value !== "string") return "";
+  if (typeof value !== "string" || value.length === 0) return "";
+  if (value === lastValidatedLogoDataUrl) return value;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > BATCH_WATERMARK_LOGO_MAX_BYTES) return "";
+  if (trimmed === lastValidatedLogoDataUrl) return trimmed;
   if (!VALID_LOGO_DATA_URL_PREFIX.test(trimmed)) return "";
+  lastValidatedLogoDataUrl = trimmed;
   return trimmed;
 }
 /**
@@ -342,6 +347,109 @@ export function loadActiveBatchRecipe(storage: Storage | null = getDefaultStorag
   } catch {
     return sanitizeBatchRecipe(DEFAULT_BATCH_RECIPE);
   }
+}
+
+export const ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS = 250;
+
+export interface ActiveBatchRecipePersister {
+  schedule: (recipe: BatchRecipe) => void;
+  flush: () => void;
+  saveNow: (recipe: BatchRecipe) => void;
+  cancel: () => void;
+  hasPending: () => boolean;
+}
+
+export function createActiveBatchRecipePersister(options?: {
+  delayMs?: number;
+  storage?: Storage | null;
+}): ActiveBatchRecipePersister {
+  const delayMs = options?.delayMs ?? ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS;
+  const hasExplicitStorage = options !== undefined && "storage" in options;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let pendingRecipe: BatchRecipe | null = null;
+
+  const persist = (recipe: BatchRecipe) => {
+    if (hasExplicitStorage) {
+      saveActiveBatchRecipe(recipe, options?.storage ?? null);
+    } else {
+      saveActiveBatchRecipe(recipe);
+    }
+  };
+
+  const cancel = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    pendingRecipe = null;
+  };
+
+  const flush = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    if (pendingRecipe === null) return;
+    const recipeToSave = pendingRecipe;
+    pendingRecipe = null;
+    persist(recipeToSave);
+  };
+
+  const schedule = (recipe: BatchRecipe) => {
+    pendingRecipe = recipe;
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+    timerId = setTimeout(() => {
+      timerId = null;
+      if (pendingRecipe === null) return;
+      const recipeToSave = pendingRecipe;
+      pendingRecipe = null;
+      persist(recipeToSave);
+    }, delayMs);
+  };
+
+  const saveNow = (recipe: BatchRecipe) => {
+    cancel();
+    persist(recipe);
+  };
+
+  return {
+    schedule,
+    flush,
+    saveNow,
+    cancel,
+    hasPending: () => pendingRecipe !== null
+  };
+}
+
+export function attachActiveBatchRecipeFlushListeners(
+  persister: Pick<ActiveBatchRecipePersister, "flush">,
+  targetWindow: Pick<Window, "addEventListener" | "removeEventListener"> | null =
+    typeof window !== "undefined" ? window : null,
+  targetDocument:
+    | (Pick<Document, "addEventListener" | "removeEventListener"> & {
+        readonly visibilityState: DocumentVisibilityState;
+      })
+    | null = typeof document !== "undefined" ? document : null
+): () => void {
+  const onPageHide = () => {
+    persister.flush();
+  };
+  const onVisibilityChange = () => {
+    if (targetDocument?.visibilityState === "hidden") {
+      persister.flush();
+    }
+  };
+
+  targetWindow?.addEventListener("pagehide", onPageHide);
+  targetDocument?.addEventListener("visibilitychange", onVisibilityChange);
+
+  return () => {
+    targetWindow?.removeEventListener("pagehide", onPageHide);
+    targetDocument?.removeEventListener("visibilitychange", onVisibilityChange);
+    persister.flush();
+  };
 }
 
 export function saveActiveBatchRecipe(
