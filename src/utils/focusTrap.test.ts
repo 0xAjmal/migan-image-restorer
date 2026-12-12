@@ -1,11 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  acquireBodyScrollLock,
   getFocusableElements,
+  handleModalKeyDown,
   isElementFocusable,
+  resolveInitialFocusTarget,
   resolveReturnFocusTarget,
   trapFocusOnTab,
+  type BodyScrollDocumentLike,
   type FocusContainerLike,
   type FocusableElementLike,
+  type ModalKeyEventLike,
   type TabKeyEventLike
 } from "./focusTrap";
 
@@ -71,13 +76,15 @@ function createMockContainer(children: MockFocusable[]): FocusContainerLike & {
   return container;
 }
 
-function createTabEvent(shiftKey = false, key = "Tab"): TabKeyEventLike & {
+function createTabEvent(shiftKey = false, key = "Tab"): ModalKeyEventLike & {
   preventDefault: ReturnType<typeof vi.fn<() => void>>;
+  stopPropagation: ReturnType<typeof vi.fn<() => void>>;
 } {
   return {
     key,
     shiftKey,
-    preventDefault: vi.fn<() => void>()
+    preventDefault: vi.fn<() => void>(),
+    stopPropagation: vi.fn<() => void>()
   };
 }
 
@@ -226,5 +233,105 @@ describe("resolveReturnFocusTarget", () => {
 
     expect(resolveReturnFocusTarget(disconnectedOpener, disconnectedFallback)).toBeNull();
     expect(resolveReturnFocusTarget(null, null)).toBeNull();
+  });
+});
+
+describe("resolveInitialFocusTarget", () => {
+  it("prefers the requested initial focus target when connected and focusable", () => {
+    const first = createMockFocusable("first");
+    const preferred = createMockFocusable("preferred");
+    const container = createMockContainer([first, preferred]);
+
+    expect(resolveInitialFocusTarget(preferred, container)).toBe(preferred);
+  });
+
+  it("falls back to the first focusable descendant when preferred target is unavailable", () => {
+    const first = createMockFocusable("first");
+    const disabledPreferred = createMockFocusable("preferred", { disabled: true });
+    const container = createMockContainer([first, disabledPreferred]);
+
+    expect(resolveInitialFocusTarget(disabledPreferred, container)).toBe(first);
+    expect(resolveInitialFocusTarget(null, container)).toBe(first);
+  });
+
+  it("falls back to the container when no focusable descendants exist", () => {
+    const disabledOnly = createMockFocusable("disabled", { disabled: true });
+    const container = createMockContainer([disabledOnly]);
+
+    expect(resolveInitialFocusTarget(null, container)).toBe(container);
+    expect(resolveInitialFocusTarget(null, null)).toBeNull();
+  });
+});
+
+describe("handleModalKeyDown", () => {
+  it("prevents default, stops propagation, and invokes onClose on Escape", () => {
+    const first = createMockFocusable("first");
+    const container = createMockContainer([first]);
+    const onClose = vi.fn<() => void>();
+    const onKeyDown = vi.fn<(event: ModalKeyEventLike) => void>();
+    const event = createTabEvent(false, "Escape");
+
+    expect(handleModalKeyDown(event, { container, onClose, onKeyDown, activeElement: first })).toBe(
+      true
+    );
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(event.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onKeyDown).not.toHaveBeenCalled();
+  });
+
+  it("traps Tab cycling within the container without invoking onClose or onKeyDown", () => {
+    const first = createMockFocusable("first");
+    const last = createMockFocusable("last");
+    const container = createMockContainer([first, last]);
+    const onClose = vi.fn<() => void>();
+    const onKeyDown = vi.fn<(event: ModalKeyEventLike) => void>();
+    const event = createTabEvent(false, "Tab");
+
+    expect(handleModalKeyDown(event, { container, onClose, onKeyDown, activeElement: last })).toBe(
+      true
+    );
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(first.focus).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onKeyDown).not.toHaveBeenCalled();
+  });
+
+  it("delegates non-Escape, non-Tab keys to optional onKeyDown handler", () => {
+    const first = createMockFocusable("first");
+    const container = createMockContainer([first]);
+    const onClose = vi.fn<() => void>();
+    const onKeyDown = vi.fn<(event: ModalKeyEventLike) => void>();
+    const event = createTabEvent(false, "Enter");
+
+    expect(handleModalKeyDown(event, { container, onClose, onKeyDown, activeElement: first })).toBe(
+      false
+    );
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onKeyDown).toHaveBeenCalledWith(event);
+  });
+});
+
+describe("acquireBodyScrollLock", () => {
+  it("locks body overflow and restores prior overflow only when all locks are released", () => {
+    const doc: BodyScrollDocumentLike = {
+      body: { style: { overflow: "auto" } }
+    };
+
+    const releaseFirst = acquireBodyScrollLock(doc);
+    expect(doc.body.style.overflow).toBe("hidden");
+
+    const releaseSecond = acquireBodyScrollLock(doc);
+    expect(doc.body.style.overflow).toBe("hidden");
+
+    releaseFirst();
+    expect(doc.body.style.overflow).toBe("hidden");
+
+    // Releasing an already-released lock is a no-op
+    releaseFirst();
+    expect(doc.body.style.overflow).toBe("hidden");
+
+    releaseSecond();
+    expect(doc.body.style.overflow).toBe("auto");
   });
 });

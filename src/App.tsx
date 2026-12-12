@@ -535,6 +535,7 @@ export default function App() {
   const [stageDragOver, setStageDragOver] = useState(false);
   const [loadingSampleId, setLoadingSampleId] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
+  const exportBtnRef = useRef<HTMLButtonElement | null>(null);
   const [docVersion, setDocVersion] = useState(0);
   const [maskVersion, setMaskVersion] = useState(0);
   const [clearingSession, setClearingSession] = useState(false);
@@ -642,7 +643,6 @@ export default function App() {
   const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl">("basic");
   const [colorChannel, setColorChannel] = useState<ChannelKey>("rgb");
   const [adjMaskOnly, setAdjMaskOnly] = useState(false);
-  const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
   const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
   const hasUncommittedAdj = changedAdjCount > 0;
@@ -652,12 +652,28 @@ export default function App() {
   const [customPresets, setCustomPresets] = useState<ColorPreset[]>(() => loadCustomPresets());
   const [presetEditorMode, setPresetEditorMode] = useState<"save" | "rename" | null>(null);
   const [presetNameDraft, setPresetNameDraft] = useState("");
+  const [confirmingDeletePresetId, setConfirmingDeletePresetId] = useState<string | null>(null);
   const allPresets = useMemo(() => getAllPresets(customPresets), [customPresets]);
   const matchedPresetId = useMemo(() => findMatchingPresetId(adj, allPresets), [adj, allPresets]);
   const matchedCustomPreset = useMemo(
     () => customPresets.find(p => p.id === matchedPresetId) ?? null,
     [customPresets, matchedPresetId]
   );
+
+  useEffect(() => {
+    if (!confirmingDeletePresetId) return;
+    const timer = setTimeout(() => setConfirmingDeletePresetId(null), 5000);
+    return () => clearTimeout(timer);
+  }, [confirmingDeletePresetId]);
+
+  useEffect(() => {
+    if (
+      confirmingDeletePresetId &&
+      (presetEditorMode !== null || matchedCustomPreset?.id !== confirmingDeletePresetId)
+    ) {
+      setConfirmingDeletePresetId(null);
+    }
+  }, [confirmingDeletePresetId, matchedCustomPreset?.id, presetEditorMode]);
   const [textActive, setTextActive] = useState(false);
   const [textInput, setTextInput] = useState("Type text here");
   const [textFont, setTextFont] = useState("Manrope");
@@ -1982,11 +1998,6 @@ export default function App() {
       const activeEl = document.activeElement;
       if (e.key === "Escape") {
         if (showExport || showProjectsDrawer) return;
-        if (pendingWorkspaceTab) {
-          e.preventDefault();
-          setPendingWorkspaceTab(null);
-          return;
-        }
         if (textActive) {
           e.preventDefault();
           setTextActive(false);
@@ -2219,7 +2230,6 @@ export default function App() {
     fileName,
     textActive,
     showExport,
-    pendingWorkspaceTab,
     pendingSwitch,
     showProjectsDrawer,
     showShortcuts,
@@ -4634,7 +4644,8 @@ export default function App() {
       outpaintCanvasModified,
       cutoutActive,
       hasCropSelection: cropRect !== null,
-      textActive
+      textActive,
+      changedAdjCount
     });
   }
 
@@ -4654,8 +4665,12 @@ export default function App() {
 
   function handleDiscardAndSwitch() {
     if (!pendingSwitch) return;
-    const { targetTab } = pendingSwitch;
+    const { targetTab, draft } = pendingSwitch;
     setPendingSwitch(null);
+    if (draft.kind === "color") {
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setEditShowBefore(false);
+    }
     switchWorkspace(targetTab);
   }
 
@@ -4669,6 +4684,9 @@ export default function App() {
       applyCrop();
     } else if (draft.kind === "text") {
       applyText();
+    } else if (draft.kind === "color") {
+      const applied = applyAdjustments();
+      if (!applied) return;
     }
     switchWorkspace(targetTab, { skipDraftCleanup: true });
   }
@@ -4747,11 +4765,6 @@ export default function App() {
 
   function switchWorkspace(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
     if (nextTab === workspace) return;
-
-    if (workspace === "edit" && nextTab !== "edit" && fileName && !isDefaultAdj(adj)) {
-      setPendingWorkspaceTab(nextTab);
-      return;
-    }
 
     performWorkspaceSwitch(nextTab, options);
   }
@@ -6826,6 +6839,7 @@ export default function App() {
             <>
               <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title={`Copy image as PNG (${primaryMod}+C)`}>Copy</button>
               <button
+                ref={exportBtnRef}
                 className="primary small-btn"
                 onClick={() => {
                   if (workspace === "cutout" && cutoutActive) {
@@ -8523,25 +8537,48 @@ export default function App() {
                       {matchedCustomPreset && !presetEditorMode && (
                         <div className="preset-manage-row">
                           <span className="hint-text">Saved preset</span>
-                          <div className="row-inputs">
-                            <button
-                              type="button"
-                              className="link-btn"
-                              onClick={() => {
-                                setPresetEditorMode("rename");
-                                setPresetNameDraft(matchedCustomPreset.name);
-                              }}
-                            >
-                              Rename
-                            </button>
-                            <button
-                              type="button"
-                              className="link-btn danger-link"
-                              onClick={() => handleDeleteCustomPreset(matchedCustomPreset.id)}
-                            >
-                              Delete
-                            </button>
-                          </div>
+                          {confirmingDeletePresetId === matchedCustomPreset.id ? (
+                            <div className="batch-confirm-group">
+                              <button
+                                type="button"
+                                className="confirm-danger-btn"
+                                onClick={() => {
+                                  setConfirmingDeletePresetId(null);
+                                  handleDeleteCustomPreset(matchedCustomPreset.id);
+                                }}
+                              >
+                                Confirm delete
+                              </button>
+                              <button
+                                type="button"
+                                className="link-btn"
+                                onClick={() => setConfirmingDeletePresetId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="row-inputs">
+                              <button
+                                type="button"
+                                className="link-btn"
+                                onClick={() => {
+                                  setConfirmingDeletePresetId(null);
+                                  setPresetEditorMode("rename");
+                                  setPresetNameDraft(matchedCustomPreset.name);
+                                }}
+                              >
+                                Rename
+                              </button>
+                              <button
+                                type="button"
+                                className="link-btn danger-link"
+                                onClick={() => setConfirmingDeletePresetId(matchedCustomPreset.id)}
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -9436,85 +9473,6 @@ export default function App() {
 
       <footer>MI-GAN Studio · Local browser processing. Models download once and cache on disk. Canvas export strips EXIF/ICC metadata.</footer>
 
-      {pendingWorkspaceTab && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setPendingWorkspaceTab(null)}
-        >
-          <div
-            className="modal-card confirm-modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="uncommitted-edit-title"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <strong id="uncommitted-edit-title">Uncommitted Color & Tone edits</strong>
-              <button
-                type="button"
-                className="subtle small-btn"
-                onClick={() => setPendingWorkspaceTab(null)}
-                aria-label="Close dialog"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="confirm-modal-body">
-              <p>
-                You have {changedAdjCount === 1 ? "1 uncommitted color adjustment" : `${changedAdjCount} uncommitted color adjustments`}. Apply or discard before switching to{" "}
-                {pendingWorkspaceTab === "restore"
-                  ? "Restore"
-                  : pendingWorkspaceTab === "expand"
-                  ? "Outpaint"
-                  : pendingWorkspaceTab === "enhance"
-                  ? "Enhance"
-                  : pendingWorkspaceTab === "cutout"
-                  ? "Cutout"
-                  : "Batch"}
-                ?
-              </p>
-            </div>
-            <div className="modal-foot">
-              <div className="confirm-modal-actions">
-                <button
-                  type="button"
-                  className="subtle small-btn"
-                  onClick={() => setPendingWorkspaceTab(null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="subtle small-btn danger-link"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    setAdj(DEFAULT_ADJUSTMENTS);
-                    setEditShowBefore(false);
-                    setPendingWorkspaceTab(null);
-                    performWorkspaceSwitch(target);
-                  }}
-                >
-                  Discard
-                </button>
-                <button
-                  type="button"
-                  className="primary small-btn"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    const applied = applyAdjustments();
-                    setPendingWorkspaceTab(null);
-                    if (applied) {
-                      performWorkspaceSwitch(target);
-                    }
-                  }}
-                >
-                  Apply & switch
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
       <ProjectsDrawer
         open={showProjectsDrawer}
         returnFocusRef={projectsToggleBtnRef}
@@ -9578,6 +9536,7 @@ export default function App() {
           sourceHasTransparency={exportSourceHasTransparency}
           onClose={() => setShowExport(false)}
           onSaveProjectArchive={exportCurrentProjectArchive}
+          returnFocusRef={exportBtnRef}
         />
       )}
 

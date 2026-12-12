@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef } from "react";
+import { useId, useRef } from "react";
 import type { WorkspaceTab } from "../types/document";
+import { useModalFocus } from "../hooks/useModalFocus";
 import { getWorkspaceTabLabel, type ActiveWorkspaceDraft } from "../utils/workspaceDrafts";
 
 interface DraftSwitchModalProps {
@@ -10,9 +11,6 @@ interface DraftSwitchModalProps {
   onDiscardAndSwitch: () => void;
   onApplyAndSwitch: () => void;
 }
-
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function DraftSwitchModal({
   draft,
@@ -32,74 +30,27 @@ export function DraftSwitchModal({
   const currentTabLabel = getWorkspaceTabLabel(currentTab);
   const targetTabLabel = getWorkspaceTabLabel(targetTab);
 
-  useEffect(() => {
-    const previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-    const initialFocus = draft.canApply ? applyBtnRef.current : discardBtnRef.current;
-    initialFocus?.focus();
-
-    return () => {
-      if (previouslyFocused && document.contains(previouslyFocused)) {
-        previouslyFocused.focus();
-      }
-    };
-  }, [draft.canApply]);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onStay();
+  useModalFocus({
+    open: true,
+    containerRef: dialogRef,
+    initialFocusRef: draft.canApply ? applyBtnRef : discardBtnRef,
+    onClose: onStay,
+    onKeyDown: (e) => {
+      if (e.key !== "Enter") return;
+      const dialog = dialogRef.current;
+      const active = document.activeElement;
+      if (dialog && active instanceof HTMLButtonElement && dialog.contains(active)) {
         return;
       }
-
-      if (e.key === "Enter") {
-        const dialog = dialogRef.current;
-        const active = document.activeElement;
-        if (dialog && active instanceof HTMLButtonElement && dialog.contains(active)) {
-          return;
-        }
-        e.preventDefault();
-        e.stopPropagation();
-        if (draft.canApply) {
-          onApplyAndSwitch();
-        } else {
-          onDiscardAndSwitch();
-        }
-        return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (draft.canApply) {
+        onApplyAndSwitch();
+      } else {
+        onDiscardAndSwitch();
       }
-
-      if (e.key === "Tab") {
-        const dialog = dialogRef.current;
-        if (!dialog) return;
-        const focusables = Array.from(
-          dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
-        );
-        if (focusables.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement;
-
-        if (e.shiftKey) {
-          if (active === first || !dialog.contains(active)) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (active === last || !dialog.contains(active)) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [draft.canApply, onApplyAndSwitch, onDiscardAndSwitch, onStay]);
+    }
+  });
 
   return (
     <div
@@ -115,6 +66,7 @@ export function DraftSwitchModal({
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={descId}
+        tabIndex={-1}
       >
         <div className="modal-head">
           <strong id={titleId}>{draft.title}</strong>
