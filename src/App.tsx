@@ -27,6 +27,10 @@ import {
   type WorkspaceTab
 } from "./types/document";
 import {
+  buildStudioBatchFilename,
+  resolveBatchItemStudioFile
+} from "./utils/batchHandoff";
+import {
   BUILTIN_BATCH_PRESETS,
   deleteUserBatchPreset,
   loadActiveBatchRecipe,
@@ -577,6 +581,7 @@ export default function App() {
   const [activeBatchPresetId, setActiveBatchPresetId] = useState<string>("");
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchZipping, setBatchZipping] = useState(false);
+  const [addingToBatch, setAddingToBatch] = useState(false);
   const [batchTelemetry, setBatchTelemetry] = useState<{
     progressPct: number;
     etaMs: number | null;
@@ -2956,25 +2961,30 @@ export default function App() {
     }
   }
 
-  async function copyActiveImage(sourceLabel?: string) {
-    if (busy || !fileName) return;
-    let targetCanvas: HTMLCanvasElement | null = null;
+  function getActiveStudioCanvas(): HTMLCanvasElement | null {
     if (workspace === "cutout" && cutoutActive) {
-      targetCanvas = materializeFullResCutout(cutoutFeather, cutoutThreshold);
-    } else if (showResult && resultCanvasRef.current) {
-      targetCanvas = resultCanvasRef.current;
-    } else if (hasEditPreview) {
+      return materializeFullResCutout(cutoutFeather, cutoutThreshold);
+    }
+    if (showResult && resultCanvasRef.current) {
+      return resultCanvasRef.current;
+    }
+    if (hasEditPreview) {
       const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
       if (base) {
-        targetCanvas = applyCanvasAdjustments(
+        return applyCanvasAdjustments(
           base,
           adj,
           adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
         );
       }
-    } else {
-      targetCanvas = imageCanvas.current;
+      return null;
     }
+    return imageCanvas.current;
+  }
+
+  async function copyActiveImage(sourceLabel?: string) {
+    if (busy || !fileName) return;
+    const targetCanvas = getActiveStudioCanvas();
     if (!targetCanvas) return;
     try {
       await writeCanvasToClipboard(targetCanvas);
@@ -2983,6 +2993,29 @@ export default function App() {
     } catch (error) {
       setStatus("error");
       setMessage(getClipboardErrorMessage(error, "Could not copy image to clipboard. Use Export to save a file."));
+    }
+  }
+
+  async function handleAddStudioToBatch() {
+    if (busy || batchRunning || addingToBatch || !fileName) return;
+    const targetCanvas = getActiveStudioCanvas();
+    if (!targetCanvas || targetCanvas.width === 0 || targetCanvas.height === 0) return;
+    setAddingToBatch(true);
+    try {
+      const blob = await canvasToBlob(targetCanvas, "image/png");
+      const batchFile = new File([blob], buildStudioBatchFilename(fileName), {
+        type: "image/png"
+      });
+      await addBatchFiles([batchFile]);
+    } catch (error) {
+      setStatus("error");
+      setMessage(
+        error instanceof Error
+          ? error.message
+          : "Could not add the current Studio image to the batch queue."
+      );
+    } finally {
+      setAddingToBatch(false);
     }
   }
 
@@ -5901,7 +5934,7 @@ export default function App() {
   function retryBatchItem(id: string) {
     const current = batchItemsRef.current;
     const target = current.find(i => i.id === id);
-    if (!target || batchRunning) return;
+    if (!target || batchRunning || busy) return;
     if (target.outputThumbnailUrl) URL.revokeObjectURL(target.outputThumbnailUrl);
     const resetTarget: BatchQueueItem = {
       ...target,
@@ -5916,6 +5949,17 @@ export default function App() {
     const nextQueue = current.map(i => (i.id === id ? resetTarget : i));
     setBatchItems(nextQueue);
     void executeBatchRun([resetTarget], nextQueue);
+  }
+
+  function openBatchItemInStudio(id: string) {
+    if (batchRunning || busy) return;
+    const target = batchItemsRef.current.find(i => i.id === id);
+    if (!target || target.status === "processing") return;
+    const targetFile = resolveBatchItemStudioFile(target, computeRecipeHash(batchRecipe));
+    openImage(targetFile);
+    if (isSupportedImageFile(targetFile)) {
+      switchWorkspace("restore", { skipDraftCleanup: true });
+    }
   }
 
   function cancelBatch() {
@@ -6897,6 +6941,17 @@ export default function App() {
             <div className="file-control">
               <button className="primary toolbar-open-btn" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
               <button className="subtle toolbar-desktop-only" onClick={() => void handlePasteImage()} disabled={busy} title={`Paste image from clipboard (${primaryMod}+V)`}>Paste</button>
+              {fileName && (
+                <button
+                  type="button"
+                  className="subtle toolbar-desktop-only"
+                  onClick={() => void handleAddStudioToBatch()}
+                  disabled={busy || batchRunning || addingToBatch}
+                  title="Append current Studio image to the batch queue"
+                >
+                  Add to Batch
+                </button>
+              )}
               <button
                 ref={projectsToggleBtnRef}
                 type="button"
@@ -7048,6 +7103,20 @@ export default function App() {
                     >
                       Paste image
                     </button>
+                    {fileName && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="toolbar-overflow-item"
+                        disabled={busy || batchRunning || addingToBatch}
+                        onClick={() => {
+                          setMobileToolbarMenuOpen(false);
+                          void handleAddStudioToBatch();
+                        }}
+                      >
+                        Add to Batch
+                      </button>
+                    )}
                     <button
                       type="button"
                       role="menuitem"
@@ -7302,12 +7371,15 @@ export default function App() {
             colorPresets={allPresets}
             engine={engine}
             running={batchRunning}
+            busy={busy}
             zipping={batchZipping}
             progressPct={batchTelemetry?.progressPct ?? null}
             etaLabel={formatBatchEta(batchTelemetry?.etaMs ?? null)}
             onAddFiles={files => { void addBatchFiles(files); }}
             onRemoveItem={removeBatchItem}
             onRetryItem={retryBatchItem}
+            onRetryFailed={() => retryFailedBatchItems()}
+            onOpenInStudio={openBatchItemInStudio}
             onPreviewItem={previewBatchItem}
             onClearQueue={clearBatchQueue}
             onRecipeChange={handleBatchRecipeChange}
