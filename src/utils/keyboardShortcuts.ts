@@ -2,12 +2,20 @@ import type { WorkspaceTab } from "../types/document";
 
 export type EditorTool = "object" | "wand" | "brush" | "eraser" | "box" | "lasso" | "colorRange" | "hand" | "clone" | "heal";
 export type ZoomShortcutAction = "in" | "out" | "fit" | "actual";
+export type SingleKeyShortcutMode = "single" | "alt-shift" | "off";
+
+export const DEFAULT_SINGLE_KEY_SHORTCUT_MODE: SingleKeyShortcutMode = "single";
+export const SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY = "kroma:keyboard:single-key-mode:v1";
+
+export type ShortcutStorageLike = Pick<Storage, "getItem" | "setItem">;
 
 export interface KeyEventLike {
   key: string;
+  code?: string;
   ctrlKey?: boolean;
   metaKey?: boolean;
   altKey?: boolean;
+  shiftKey?: boolean;
 }
 
 export const BRUSH_MIN_SIZE = 4;
@@ -40,6 +48,85 @@ const KEY_TO_TOOL: Record<string, EditorTool> = {
   s: "clone",
   j: "heal"
 };
+
+const CODE_TO_TOOL: Record<string, EditorTool> = {
+  KeyO: "object",
+  KeyW: "wand",
+  KeyB: "brush",
+  KeyE: "eraser",
+  KeyM: "box",
+  KeyL: "lasso",
+  KeyC: "colorRange",
+  KeyH: "hand",
+  KeyS: "clone",
+  KeyJ: "heal"
+};
+
+function resolveShortcutStorage(storage?: ShortcutStorageLike | null): ShortcutStorageLike | null {
+  if (storage !== undefined) return storage;
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function sanitizeSingleKeyShortcutMode(value: unknown): SingleKeyShortcutMode {
+  if (value === "single" || value === "alt-shift" || value === "off") {
+    return value;
+  }
+  return DEFAULT_SINGLE_KEY_SHORTCUT_MODE;
+}
+
+export function loadSingleKeyShortcutMode(storage?: ShortcutStorageLike | null): SingleKeyShortcutMode {
+  const store = resolveShortcutStorage(storage);
+  if (!store) return DEFAULT_SINGLE_KEY_SHORTCUT_MODE;
+  try {
+    return sanitizeSingleKeyShortcutMode(store.getItem(SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY));
+  } catch {
+    return DEFAULT_SINGLE_KEY_SHORTCUT_MODE;
+  }
+}
+
+export function saveSingleKeyShortcutMode(
+  mode: SingleKeyShortcutMode,
+  storage?: ShortcutStorageLike | null
+): void {
+  const store = resolveShortcutStorage(storage);
+  if (!store) return;
+  try {
+    store.setItem(SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY, sanitizeSingleKeyShortcutMode(mode));
+  } catch {
+    // Ignore storage quota / security errors.
+  }
+}
+
+export function formatCharacterShortcutHint(
+  keyLabel: string,
+  mode: SingleKeyShortcutMode
+): string | null {
+  if (mode === "off") return null;
+  if (mode === "alt-shift") return `Alt+Shift+${keyLabel}`;
+  return keyLabel;
+}
+
+export function formatShortcutBarCombo(
+  keysLabel: string,
+  mode: SingleKeyShortcutMode
+): string {
+  if (mode === "off") return "Off";
+  if (mode === "alt-shift") return `Alt+Shift + ${keysLabel}`;
+  return keysLabel;
+}
+
+export function getSingleKeyShortcutModeAnnouncement(mode: SingleKeyShortcutMode): string {
+  if (mode === "off") return "Single-key shortcuts turned off.";
+  if (mode === "alt-shift") return "Single-key shortcuts now require Alt+Shift.";
+  return "Single-key shortcuts enabled.";
+}
 
 const EDITABLE_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
 
@@ -97,15 +184,51 @@ export function hasShortcutModifier(e: Pick<KeyEventLike, "ctrlKey" | "metaKey" 
   return Boolean(e.ctrlKey || e.metaKey || e.altKey);
 }
 
-export function resolveToolShortcut(e: KeyEventLike): EditorTool | null {
-  if (hasShortcutModifier(e)) return null;
-  return KEY_TO_TOOL[e.key.toLowerCase()] ?? null;
+export function matchesCharacterShortcutMode(
+  e: Pick<KeyEventLike, "ctrlKey" | "metaKey" | "altKey" | "shiftKey">,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): boolean {
+  if (mode === "off") return false;
+  if (mode === "alt-shift") {
+    return Boolean(e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey);
+  }
+  return !hasShortcutModifier(e);
 }
 
-export function resolveBrushShortcut(e: KeyEventLike): -1 | 1 | null {
-  if (hasShortcutModifier(e)) return null;
+export function resolveHelpShortcut(
+  e: KeyEventLike,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): boolean {
+  if (!matchesCharacterShortcutMode(e, mode)) return false;
+  if (e.key === "?") return true;
+  if (mode === "alt-shift" && (e.key === "/" || e.code === "Slash")) return true;
+  return false;
+}
+
+export function resolveToolShortcut(
+  e: KeyEventLike,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): EditorTool | null {
+  if (!matchesCharacterShortcutMode(e, mode)) return null;
+  const byKey = KEY_TO_TOOL[e.key.toLowerCase()];
+  if (byKey) return byKey;
+  if (mode === "alt-shift" && e.code) {
+    return CODE_TO_TOOL[e.code] ?? null;
+  }
+  return null;
+}
+
+export function resolveBrushShortcut(
+  e: KeyEventLike,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): -1 | 1 | null {
+  if (!matchesCharacterShortcutMode(e, mode)) return null;
   if (e.key === "[") return -1;
   if (e.key === "]") return 1;
+  if (mode === "alt-shift") {
+    if (e.key === "{" || e.code === "BracketLeft") return -1;
+    if (e.key === "}" || e.code === "BracketRight") return 1;
+  }
   return null;
 }
 
@@ -119,12 +242,21 @@ export function adjustBrushSize(
   return Math.min(maxSize, Math.max(minSize, currentSize + direction * step));
 }
 
-export function resolveZoomShortcut(e: KeyEventLike): ZoomShortcutAction | null {
-  if (hasShortcutModifier(e)) return null;
+export function resolveZoomShortcut(
+  e: KeyEventLike,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): ZoomShortcutAction | null {
+  if (!matchesCharacterShortcutMode(e, mode)) return null;
   if (e.key === "+" || e.key === "=") return "in";
   if (e.key === "-") return "out";
   if (e.key === "0") return "fit";
   if (e.key === "1") return "actual";
+  if (mode === "alt-shift") {
+    if (e.code === "Equal" || e.code === "NumpadAdd") return "in";
+    if (e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract") return "out";
+    if (e.key === ")" || e.code === "Digit0" || e.code === "Numpad0") return "fit";
+    if (e.key === "!" || e.code === "Digit1" || e.code === "Numpad1") return "actual";
+  }
   return null;
 }
 

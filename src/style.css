@@ -160,9 +160,21 @@ a:focus-visible,
 .nav-tab.active { background: var(--accent-primary-soft); color: var(--accent-primary); }
 .nav-tab-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; background: var(--accent-primary); box-shadow: 0 0 8px var(--status-dot-glow); }
 .shortcuts-bar { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; margin-top: 8px; border: 1px solid var(--border-decorative); border-radius: 10px; background: var(--surface-panel); font-size: 11px; color: var(--text-secondary); }
+.shortcuts-bar-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding-bottom: 8px; border-bottom: 1px solid var(--border-decorative-subtle); }
+.shortcuts-bar-title-group { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.shortcuts-bar-title { font-size: 12px; font-weight: 700; color: var(--text-primary); }
+.shortcuts-bar-desc { font-size: 11px; color: var(--text-secondary); }
+.shortcuts-mode-control { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.shortcuts-mode-label { font-size: 11px; font-weight: 500; color: var(--text-secondary); }
+.shortcuts-mode-group { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px; background: var(--surface-subbar); border: 1px solid var(--border-control); }
+.shortcuts-mode-btn { min-height: var(--target-min-size); padding: 4px 10px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--text-muted); font-size: 11px; font-weight: 600; line-height: 1.1; white-space: nowrap; }
+.shortcuts-mode-btn:hover:not(:disabled) { color: var(--text-heading); }
+.shortcuts-mode-btn.active { background: var(--accent-primary-soft); color: var(--accent-primary); border-color: var(--border-accent-mid); }
 .shortcuts-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 18px; }
 .shortcuts-row + .shortcuts-row { padding-top: 8px; border-top: 1px solid var(--border-decorative-subtle); }
 .shortcuts-bar b { color: var(--accent-primary); font-family: 'DM Mono', monospace; margin-right: 6px; }
+.shortcuts-bar b.shortcut-key-off { color: var(--text-muted); }
+.active-shortcuts-btn { background: var(--accent-primary-soft); color: var(--accent-primary); border-color: var(--border-accent-mid); }
 
 .workspace { margin-top: 8px; border: 1px solid var(--border-decorative); border-radius: 16px; background: var(--surface-panel); box-shadow: var(--shadow-workspace); }
 .workspace > :first-child { border-top-left-radius: 15px; border-top-right-radius: 15px; }
@@ -180,8 +192,11 @@ a:focus-visible,
 .tool-btn { background: var(--surface-tool); color: var(--text-secondary); border: 1px solid var(--border-control); padding: 7px 11px; font-size: 11px; }
 .tool-btn.active { background: var(--accent-primary-soft); color: var(--accent-primary); border-color: var(--accent-primary); }
 .tool-btn-shortcut { position: relative; min-height: 38px; padding: 6px 12px; display: flex; align-items: center; justify-content: center; text-align: center; line-height: 1.15; }
+.tool-btn-shortcut-mod { flex-direction: column; gap: 3px; padding: 6px 6px; }
 .tool-btn-label { display: inline-block; padding-right: 4px; }
+.tool-btn-shortcut-mod .tool-btn-label { padding-right: 0; }
 .tool-key-hint { position: absolute; right: 5px; bottom: 3px; font: 9px 'DM Mono', monospace; color: var(--text-muted); line-height: 1; pointer-events: none; }
+.tool-btn-shortcut-mod .tool-key-hint { position: static; font-size: 8.5px; white-space: nowrap; }
 .tool-btn.active .tool-key-hint { color: var(--accent-primary); opacity: .85; }
 .small-btn { padding: 7px 10px; font-size: 11px; }
 

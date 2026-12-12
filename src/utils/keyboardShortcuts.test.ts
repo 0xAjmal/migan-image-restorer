@@ -5,15 +5,26 @@ import {
   BRUSH_MIN_SIZE,
   BRUSH_SIZE_STEP,
   CUTOUT_BRUSH_MAX_SIZE,
+  DEFAULT_SINGLE_KEY_SHORTCUT_MODE,
+  formatCharacterShortcutHint,
   formatEditHistoryTooltip,
+  formatShortcutBarCombo,
+  getSingleKeyShortcutModeAnnouncement,
   hasShortcutModifier,
   isEditableTarget,
   isInteractiveSpaceTarget,
+  loadSingleKeyShortcutMode,
+  matchesCharacterShortcutMode,
   resolveBrushShortcut,
+  resolveHelpShortcut,
   resolveToolShortcut,
   resolveUndoRedoAction,
   resolveZoomShortcut,
+  sanitizeSingleKeyShortcutMode,
+  saveSingleKeyShortcutMode,
+  SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY,
   TOOL_SHORTCUT_KEYS,
+  type ShortcutStorageLike,
   type UndoRedoRoutingContext
 } from "./keyboardShortcuts";
 
@@ -449,5 +460,172 @@ describe("formatEditHistoryTooltip", () => {
     expect(formatEditHistoryTooltip("undo", "   ")).toBe("Undo edit (Ctrl+Z)");
     expect(formatEditHistoryTooltip("undo", null, "restore")).toBe("Undo edit (Ctrl+Alt+Z)");
     expect(formatEditHistoryTooltip("redo", undefined, "restore")).toBe("Redo edit (Ctrl+Alt+Y)");
+  });
+});
+
+describe("SingleKeyShortcutMode persistence and formatting", () => {
+  function createMemoryStorage(): ShortcutStorageLike & { map: Map<string, string> } {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      }
+    };
+  }
+
+  it("sanitizes valid modes and falls back to single for invalid values", () => {
+    expect(DEFAULT_SINGLE_KEY_SHORTCUT_MODE).toBe("single");
+    expect(sanitizeSingleKeyShortcutMode("single")).toBe("single");
+    expect(sanitizeSingleKeyShortcutMode("alt-shift")).toBe("alt-shift");
+    expect(sanitizeSingleKeyShortcutMode("off")).toBe("off");
+    expect(sanitizeSingleKeyShortcutMode("invalid")).toBe("single");
+    expect(sanitizeSingleKeyShortcutMode(null)).toBe("single");
+    expect(sanitizeSingleKeyShortcutMode(undefined)).toBe("single");
+    expect(sanitizeSingleKeyShortcutMode(123)).toBe("single");
+  });
+
+  it("persists and loads shortcut mode from storage and handles unavailable or throwing storage", () => {
+    const store = createMemoryStorage();
+    expect(loadSingleKeyShortcutMode(store)).toBe("single");
+
+    saveSingleKeyShortcutMode("alt-shift", store);
+    expect(store.map.get(SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY)).toBe("alt-shift");
+    expect(loadSingleKeyShortcutMode(store)).toBe("alt-shift");
+
+    saveSingleKeyShortcutMode("off", store);
+    expect(loadSingleKeyShortcutMode(store)).toBe("off");
+
+    store.map.set(SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY, "corrupted");
+    expect(loadSingleKeyShortcutMode(store)).toBe("single");
+
+    expect(loadSingleKeyShortcutMode(null)).toBe("single");
+    expect(() => saveSingleKeyShortcutMode("off", null)).not.toThrow();
+
+    const throwingStorage: ShortcutStorageLike = {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      }
+    };
+    expect(loadSingleKeyShortcutMode(throwingStorage)).toBe("single");
+    expect(() => saveSingleKeyShortcutMode("alt-shift", throwingStorage)).not.toThrow();
+  });
+
+  it("formats character shortcut hints, bar combos, and live announcements for all three modes", () => {
+    expect(formatCharacterShortcutHint("B", "single")).toBe("B");
+    expect(formatCharacterShortcutHint("B", "alt-shift")).toBe("Alt+Shift+B");
+    expect(formatCharacterShortcutHint("B", "off")).toBeNull();
+
+    expect(formatShortcutBarCombo("[ / ]", "single")).toBe("[ / ]");
+    expect(formatShortcutBarCombo("[ / ]", "alt-shift")).toBe("Alt+Shift + [ / ]");
+    expect(formatShortcutBarCombo("[ / ]", "off")).toBe("Off");
+
+    expect(getSingleKeyShortcutModeAnnouncement("single")).toContain("enabled");
+    expect(getSingleKeyShortcutModeAnnouncement("alt-shift")).toContain("Alt+Shift");
+    expect(getSingleKeyShortcutModeAnnouncement("off")).toContain("off");
+  });
+});
+
+describe("character shortcut modes (single, alt-shift, off) and macOS event.code fallback", () => {
+  it("evaluates matchesCharacterShortcutMode for single, alt-shift, and off", () => {
+    expect(matchesCharacterShortcutMode({}, "single")).toBe(true);
+    expect(matchesCharacterShortcutMode({ shiftKey: true }, "single")).toBe(true);
+    expect(matchesCharacterShortcutMode({ altKey: true }, "single")).toBe(false);
+    expect(matchesCharacterShortcutMode({ ctrlKey: true }, "single")).toBe(false);
+    expect(matchesCharacterShortcutMode({ metaKey: true }, "single")).toBe(false);
+
+    expect(matchesCharacterShortcutMode({ altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(matchesCharacterShortcutMode({ altKey: true, shiftKey: false }, "alt-shift")).toBe(false);
+    expect(matchesCharacterShortcutMode({ altKey: false, shiftKey: true }, "alt-shift")).toBe(false);
+    expect(matchesCharacterShortcutMode({ altKey: true, shiftKey: true, ctrlKey: true }, "alt-shift")).toBe(false);
+    expect(matchesCharacterShortcutMode({ altKey: true, shiftKey: true, metaKey: true }, "alt-shift")).toBe(false);
+
+    expect(matchesCharacterShortcutMode({}, "off")).toBe(false);
+    expect(matchesCharacterShortcutMode({ altKey: true, shiftKey: true }, "off")).toBe(false);
+  });
+
+  it("blocks all 18 character shortcuts in off mode", () => {
+    const toolKeys = ["o", "w", "b", "e", "m", "l", "c", "h", "s", "j"];
+    for (const key of toolKeys) {
+      expect(resolveToolShortcut({ key }, "off")).toBeNull();
+      expect(resolveToolShortcut({ key, altKey: true, shiftKey: true }, "off")).toBeNull();
+    }
+    for (const key of ["[", "]"]) {
+      expect(resolveBrushShortcut({ key }, "off")).toBeNull();
+      expect(resolveBrushShortcut({ key, altKey: true, shiftKey: true }, "off")).toBeNull();
+    }
+    for (const key of ["+", "=", "-", "0", "1"]) {
+      expect(resolveZoomShortcut({ key }, "off")).toBeNull();
+      expect(resolveZoomShortcut({ key, altKey: true, shiftKey: true }, "off")).toBeNull();
+    }
+    expect(resolveHelpShortcut({ key: "?" }, "off")).toBe(false);
+    expect(resolveHelpShortcut({ key: "?", altKey: true, shiftKey: true, code: "Slash" }, "off")).toBe(false);
+  });
+
+  it("resolves ? help shortcut in single and alt-shift modes including macOS Option+Shift Slash fallback", () => {
+    expect(resolveHelpShortcut({ key: "?", shiftKey: true }, "single")).toBe(true);
+    expect(resolveHelpShortcut({ key: "?", ctrlKey: true }, "single")).toBe(false);
+    expect(resolveHelpShortcut({ key: "?", altKey: true }, "single")).toBe(false);
+    expect(resolveHelpShortcut({ key: "/" }, "single")).toBe(false);
+
+    expect(resolveHelpShortcut({ key: "?" }, "alt-shift")).toBe(false);
+    expect(resolveHelpShortcut({ key: "?", altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(resolveHelpShortcut({ key: "¿", code: "Slash", altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(resolveHelpShortcut({ key: "?", code: "Slash", altKey: true, shiftKey: true, ctrlKey: true }, "alt-shift")).toBe(false);
+    expect(resolveHelpShortcut({ key: "?", code: "Slash", altKey: true, shiftKey: true, metaKey: true }, "alt-shift")).toBe(false);
+  });
+
+  it("requires Alt+Shift for all 10 tool shortcuts in alt-shift mode and supports macOS dead-key/symbol e.code fallback", () => {
+    const cases: Array<{ key: string; macKey: string; code: string; tool: string }> = [
+      { key: "O", macKey: "Ø", code: "KeyO", tool: "object" },
+      { key: "W", macKey: "„", code: "KeyW", tool: "wand" },
+      { key: "B", macKey: "ı", code: "KeyB", tool: "brush" },
+      { key: "E", macKey: "Dead", code: "KeyE", tool: "eraser" },
+      { key: "M", macKey: "Â", code: "KeyM", tool: "box" },
+      { key: "L", macKey: "Ò", code: "KeyL", tool: "lasso" },
+      { key: "C", macKey: "Ç", code: "KeyC", tool: "colorRange" },
+      { key: "H", macKey: "Ó", code: "KeyH", tool: "hand" },
+      { key: "S", macKey: "Í", code: "KeyS", tool: "clone" },
+      { key: "J", macKey: "Ô", code: "KeyJ", tool: "heal" }
+    ];
+
+    for (const c of cases) {
+      expect(resolveToolShortcut({ key: c.key, code: c.code }, "alt-shift")).toBeNull();
+      expect(resolveToolShortcut({ key: c.key, code: c.code, altKey: true }, "alt-shift")).toBeNull();
+      expect(resolveToolShortcut({ key: c.key, code: c.code, shiftKey: true }, "alt-shift")).toBeNull();
+      expect(resolveToolShortcut({ key: c.key, code: c.code, altKey: true, shiftKey: true, ctrlKey: true }, "alt-shift")).toBeNull();
+      expect(resolveToolShortcut({ key: c.key, code: c.code, altKey: true, shiftKey: true, metaKey: true }, "alt-shift")).toBeNull();
+
+      expect(resolveToolShortcut({ key: c.key, code: c.code, altKey: true, shiftKey: true }, "alt-shift")).toBe(c.tool);
+      expect(resolveToolShortcut({ key: c.macKey, code: c.code, altKey: true, shiftKey: true }, "alt-shift")).toBe(c.tool);
+    }
+  });
+
+  it("requires Alt+Shift for brush and zoom shortcuts in alt-shift mode and supports shifted keys and macOS e.code fallback", () => {
+    expect(resolveBrushShortcut({ key: "[" }, "alt-shift")).toBeNull();
+    expect(resolveBrushShortcut({ key: "]" }, "alt-shift")).toBeNull();
+    expect(resolveBrushShortcut({ key: "{", code: "BracketLeft", altKey: true, shiftKey: true }, "alt-shift")).toBe(-1);
+    expect(resolveBrushShortcut({ key: "}", code: "BracketRight", altKey: true, shiftKey: true }, "alt-shift")).toBe(1);
+    expect(resolveBrushShortcut({ key: "”", code: "BracketLeft", altKey: true, shiftKey: true }, "alt-shift")).toBe(-1);
+    expect(resolveBrushShortcut({ key: "’", code: "BracketRight", altKey: true, shiftKey: true }, "alt-shift")).toBe(1);
+
+    expect(resolveZoomShortcut({ key: "+" }, "alt-shift")).toBeNull();
+    expect(resolveZoomShortcut({ key: "=" }, "alt-shift")).toBeNull();
+    expect(resolveZoomShortcut({ key: "-" }, "alt-shift")).toBeNull();
+    expect(resolveZoomShortcut({ key: "0" }, "alt-shift")).toBeNull();
+    expect(resolveZoomShortcut({ key: "1" }, "alt-shift")).toBeNull();
+
+    expect(resolveZoomShortcut({ key: "+", code: "Equal", altKey: true, shiftKey: true }, "alt-shift")).toBe("in");
+    expect(resolveZoomShortcut({ key: "±", code: "Equal", altKey: true, shiftKey: true }, "alt-shift")).toBe("in");
+    expect(resolveZoomShortcut({ key: "_", code: "Minus", altKey: true, shiftKey: true }, "alt-shift")).toBe("out");
+    expect(resolveZoomShortcut({ key: "—", code: "Minus", altKey: true, shiftKey: true }, "alt-shift")).toBe("out");
+    expect(resolveZoomShortcut({ key: ")", code: "Digit0", altKey: true, shiftKey: true }, "alt-shift")).toBe("fit");
+    expect(resolveZoomShortcut({ key: "‚", code: "Digit0", altKey: true, shiftKey: true }, "alt-shift")).toBe("fit");
+    expect(resolveZoomShortcut({ key: "!", code: "Digit1", altKey: true, shiftKey: true }, "alt-shift")).toBe("actual");
+    expect(resolveZoomShortcut({ key: "⁄", code: "Digit1", altKey: true, shiftKey: true }, "alt-shift")).toBe("actual");
   });
 });
