@@ -161,9 +161,11 @@ import {
   adjustBrushSize,
   BRUSH_MIN_SIZE,
   BRUSH_SIZE_STEP,
+  canTriggerExportShortcut,
   CUTOUT_BRUSH_MAX_SIZE,
   formatEditHistoryTooltip,
   isEditableTarget,
+  isExportShortcut,
   isInteractiveSpaceTarget,
   resolveBrushShortcut,
   resolveToolShortcut,
@@ -1962,6 +1964,13 @@ export default function App() {
     }
   }, [showResult, showExport, pendingSwitch]);
 
+  const openExportModal = useCallback(() => {
+    if (workspace === "cutout" && cutoutActive) {
+      materializeFullResCutout(cutoutFeather, cutoutThreshold);
+    }
+    setShowExport(true);
+  }, [workspace, cutoutActive, materializeFullResCutout, cutoutFeather, cutoutThreshold]);
+
   useEffect(() => {
     const resetSpacePan = () => {
       setSpaceDown(false);
@@ -2018,6 +2027,26 @@ export default function App() {
           e.preventDefault();
           setPresetEditorMode(null);
           return;
+        }
+        return;
+      }
+      if (isExportShortcut(e)) {
+        if (Boolean(fileName) || showExport) {
+          e.preventDefault();
+        }
+        if (
+          canTriggerExportShortcut({
+            hasImage: Boolean(fileName),
+            workspace,
+            busy: busy || batchRunning,
+            showExport,
+            showProjectsDrawer,
+            textActive,
+            pendingSwitch: Boolean(pendingSwitch),
+            pendingWorkspaceTab: Boolean(pendingWorkspaceTab)
+          })
+        ) {
+          openExportModal();
         }
         return;
       }
@@ -2233,7 +2262,8 @@ export default function App() {
     compareLayout,
     tool,
     pickingRetouchSource,
-    clearActiveSeed
+    clearActiveSeed,
+    openExportModal
   ]);
 
   useEffect(() => {
@@ -6827,13 +6857,9 @@ export default function App() {
               <button className="subtle small-btn" onClick={() => void copyActiveImage()} disabled={!fileName || busy} title={`Copy image as PNG (${primaryMod}+C)`}>Copy</button>
               <button
                 className="primary small-btn"
-                onClick={() => {
-                  if (workspace === "cutout" && cutoutActive) {
-                    materializeFullResCutout(cutoutFeather, cutoutThreshold);
-                  }
-                  setShowExport(true);
-                }}
+                onClick={openExportModal}
                 disabled={!fileName || busy}
+                title={`Export image (${primaryMod}+S)`}
               >
                 ↓ Export
               </button>
@@ -6855,6 +6881,7 @@ export default function App() {
           <div className="shortcuts-row">
             <span><b>{primaryMod}+V</b> Paste image</span>
             <span><b>{primaryMod}+C</b> Copy image as PNG</span>
+            <span><b>{primaryMod}+S / {primaryMod}+Shift+E</b> Export image</span>
             <span><b>{primaryMod}+Z / {primaryMod}+Y</b> Undo / Redo (mask, cutout, or edit)</span>
             <span><b>{primaryMod}+Alt+Z / {primaryMod}+Alt+Y</b> Undo / Redo image edit (Restore)</span>
             <span><b>Alt + Click</b> Subtract Wand / Color Range · Sample Clone / Heal source</span>
@@ -7206,12 +7233,7 @@ export default function App() {
               <button
                 type="button"
                 className="primary small-btn"
-                onClick={() => {
-                  if (workspace === "cutout" && cutoutActive) {
-                    materializeFullResCutout(cutoutFeather, cutoutThreshold);
-                  }
-                  setShowExport(true);
-                }}
+                onClick={openExportModal}
                 disabled={!fileName || busy}
               >
                 Export image
