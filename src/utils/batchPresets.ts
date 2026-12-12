@@ -121,7 +121,8 @@ const VALID_ENHANCE_MODES = new Set<BatchEnhanceMode>([
   "sharpen",
   "sharpen_grain",
   "denoise",
-  "face_restore"
+  "face_restore",
+  "colorize"
 ]);
 const VALID_RESIZE_MODES = new Set<ResizeMode>(["fit", "fill", "stretch"]);
 const VALID_ROTATE_DEGS = new Set<BatchRotateDeg>([0, 90, 180, 270]);
@@ -180,7 +181,8 @@ function sanitizeEnhanceSteps(enhRaw: Record<string, unknown>): BatchEnhanceStep
         detailAmount: clampNumber(entry.detailAmount, 0, 100, defaultStep.detailAmount),
         grainAmount: clampNumber(entry.grainAmount, 0, 100, defaultStep.grainAmount),
         blendAmount: clampNumber(entry.blendAmount, 0, 100, defaultStep.blendAmount),
-        fidelityAmount: clampNumber(entry.fidelityAmount, 0, 100, defaultStep.fidelityAmount)
+        fidelityAmount: clampNumber(entry.fidelityAmount, 0, 100, defaultStep.fidelityAmount),
+        saturationAmount: clampNumber(entry.saturationAmount, 0, 150, defaultStep.saturationAmount)
       });
     }
     return result;
@@ -198,7 +200,8 @@ function sanitizeEnhanceSteps(enhRaw: Record<string, unknown>): BatchEnhanceStep
       detailAmount: clampNumber(enhRaw.detailAmount, 0, 100, defaultStep.detailAmount),
       grainAmount: clampNumber(enhRaw.grainAmount, 0, 100, defaultStep.grainAmount),
       blendAmount: clampNumber(enhRaw.blendAmount, 0, 100, defaultStep.blendAmount),
-      fidelityAmount: clampNumber(enhRaw.fidelityAmount, 0, 100, defaultStep.fidelityAmount)
+      fidelityAmount: clampNumber(enhRaw.fidelityAmount, 0, 100, defaultStep.fidelityAmount),
+      saturationAmount: clampNumber(enhRaw.saturationAmount, 0, 150, defaultStep.saturationAmount)
     }
   ];
 }

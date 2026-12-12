@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../utils/sha256";
 import {
   classifyWorkerError,
+  COLORIZE_MODEL,
   CUTOUT_MODEL,
   ENHANCE_MODELS,
   FACE_DETECT_MODEL,
@@ -160,6 +161,21 @@ function makeMockSession(id: string) {
         }
       };
     }
+    if (id.includes("colorize")) {
+      const abSize = 8;
+      const plane = abSize * abSize;
+      const abData = new Float32Array(2 * plane);
+      abData.fill(26, 0, plane); // warm a*
+      abData.fill(20, plane, 2 * plane); // warm b*
+      return {
+        ab: {
+          type: "float32",
+          dims: [1, 2, abSize, abSize],
+          data: abData,
+          dispose: vi.fn()
+        }
+      };
+    }
     const scale = id.includes("span4x") ? 4 : id.includes("denoise") ? 1 : 2;
     const outH = h * scale;
     const outW = w * scale;
@@ -183,6 +199,8 @@ function makeMockSession(id: string) {
       ? ["pixel_values"]
       : id.includes("samDecoder")
       ? ["input_points", "input_labels", "image_embeddings", "image_positional_embeddings"]
+      : id.includes("colorize")
+      ? ["gray_rgb"]
       : ["input"],
     outputNames: id.includes("migan")
       ? ["result"]
@@ -192,6 +210,8 @@ function makeMockSession(id: string) {
       ? ["image_embeddings", "image_positional_embeddings"]
       : id.includes("samDecoder")
       ? ["iou_scores", "pred_masks"]
+      : id.includes("colorize")
+      ? ["ab"]
       : ["output"],
     run,
     release
@@ -316,7 +336,8 @@ describe("inpaintWorker LRU session cache integration", () => {
     6: "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f",
     7: "cce23c7b2e5d4f330932738fb67ba518e04b0d99ccdd1cccd22a7da4e01f2971",
     8: "cb90b279f549d2cab7fd6e20c38522438c65d84bdcca3d2a764cff7d857fdce2",
-    9: CUTOUT_MODEL.sha256
+    9: CUTOUT_MODEL.sha256,
+    10: COLORIZE_MODEL.sha256
   };
 
   const MODEL_BYTES: Record<string, Uint8Array> = {
@@ -328,7 +349,8 @@ describe("inpaintWorker LRU session cache integration", () => {
     [FACE_RESTORE_URL]: new Uint8Array([6, 0, 1, 2]),
     [SAM_ENCODER_URL]: new Uint8Array([7, 0, 1, 2]),
     [SAM_DECODER_URL]: new Uint8Array([8, 0, 1, 2]),
-    [CUTOUT_MODEL.url]: new Uint8Array([9, 0, 1, 2])
+    [CUTOUT_MODEL.url]: new Uint8Array([9, 0, 1, 2]),
+    [COLORIZE_MODEL.url]: new Uint8Array([10, 0, 1, 2])
   };
 
   type CreateSessionFn = (
@@ -377,6 +399,8 @@ describe("inpaintWorker LRU session cache integration", () => {
           ? "samEncoder"
           : tag === 8
           ? "samDecoder"
+          : tag === 10
+          ? "colorize"
           : "cutout";
       const provider = sessionOpts?.executionProviders?.[0] ?? "wasm";
       const session = makeMockSession(`${provider}:${modelName}#${createdSessions.length + 1}`);
@@ -1811,6 +1835,135 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(detectSession.release).not.toHaveBeenCalled();
     expect(restoreSession.release).not.toHaveBeenCalled();
   });
+
+  function makeColorizeMsg(
+    requestId: number,
+    engine: "webgpu" | "wasm" = "webgpu",
+    extras?: {
+      width?: number;
+      height?: number;
+      saturationPct?: number;
+      blendPct?: number;
+      maskRgba?: ArrayBuffer;
+      inferenceTimeoutMs?: number;
+      sessionCreateTimeoutMs?: number;
+    }
+  ) {
+    const w = extras?.width ?? 12;
+    const h = extras?.height ?? 8;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      rgba[i * 4] = 128;
+      rgba[i * 4 + 1] = 128;
+      rgba[i * 4 + 2] = 128;
+      rgba[i * 4 + 3] = 210;
+    }
+    return {
+      type: "colorize" as const,
+      requestId,
+      ortPath: "https://example.test/ort/",
+      engine,
+      width: w,
+      height: h,
+      saturationPct: extras?.saturationPct ?? 100,
+      blendPct: extras?.blendPct ?? 100,
+      imageRgba: rgba.buffer,
+      maskRgba: extras?.maskRgba,
+      sessionCreateTimeoutMs: extras?.sessionCreateTimeoutMs,
+      inferenceTimeoutMs: extras?.inferenceTimeoutMs
+    };
+  }
+
+  it("runs handleColorize locally, preserves native dimensions and alpha, honors mask/blend, and disposes tensors", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const w = 12;
+    const h = 8;
+    const mask = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      const val = i < w * h / 2 ? 0 : 255; // top half masked in, bottom half preserved
+      mask[i * 4] = val;
+      mask[i * 4 + 1] = val;
+      mask[i * 4 + 2] = val;
+      mask[i * 4 + 3] = 255;
+    }
+
+    await workerSelf.onmessage!({
+      data: makeColorizeMsg(501, "webgpu", { width: w, height: h, saturationPct: 110, blendPct: 100, maskRgba: mask.buffer })
+    } as MessageEvent);
+
+    const result = postedMessages.find(m => m.type === "result" && m.requestId === 501);
+    expect(result).toBeDefined();
+    expect(result?.width).toBe(w);
+    expect(result?.height).toBe(h);
+
+    const out = new Uint8ClampedArray(result!.rgba as ArrayBuffer);
+    expect(out.length).toBe(w * h * 4);
+    // Top half (masked in) has warm chroma (R > B) and preserved alpha 210
+    expect(out[0]).toBeGreaterThan(out[2] + 10);
+    expect(out[3]).toBe(210);
+    // Bottom half (masked out) remains neutral gray 128 with preserved alpha 210
+    const bottomIdx = (w * h - 1) * 4;
+    expect(out[bottomIdx]).toBe(128);
+    expect(out[bottomIdx + 1]).toBe(128);
+    expect(out[bottomIdx + 2]).toBe(128);
+    expect(out[bottomIdx + 3]).toBe(210);
+
+    // Input tensor was disposed in finally
+    expect(createdTensors.length).toBeGreaterThanOrEqual(1);
+    for (const tensor of createdTensors) {
+      expect(tensor.dispose).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("automatically falls back from WebGPU to WASM during handleColorize via runWithWasmFallback", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const origCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes, opts) => {
+      const session = await origCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:colorize")) {
+        session.run.mockRejectedValueOnce(new Error("WebGPU shader compile failed"));
+      }
+      return session;
+    });
+
+    await workerSelf.onmessage!({
+      data: makeColorizeMsg(502, "webgpu")
+    } as MessageEvent);
+
+    expect(createdSessions.map(s => s.id)).toEqual([
+      "webgpu:colorize#1",
+      "wasm:colorize#2"
+    ]);
+    const fallbackStatus = postedMessages.find(
+      m => m.type === "status" && m.requestId === 502 && String(m.message).includes("falling back to WASM")
+    );
+    expect(fallbackStatus).toBeDefined();
+    expect(postedMessages.find(m => m.type === "result" && m.requestId === 502)).toBeDefined();
+  });
+
+  it("does not fall back to WASM when handleColorize times out and reports modelKey='colorize'", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const origCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes, opts) => {
+      const session = await origCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:colorize")) {
+        session.run.mockImplementationOnce(() => new Promise(() => {}));
+      }
+      return session;
+    });
+
+    await workerSelf.onmessage!({
+      data: makeColorizeMsg(503, "webgpu", { inferenceTimeoutMs: 25 })
+    } as MessageEvent);
+
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("webgpu:colorize");
+    const errMsg = postedMessages.find(m => m.type === "error" && m.requestId === 503);
+    expect(errMsg).toBeDefined();
+    expect(errMsg?.code).toBe("download_timeout");
+    expect(errMsg?.modelKey).toBe("colorize");
+    expect(errMsg?.operation).toBe("enhance");
+  });
 });
 
 describe("classifyWorkerError", () => {
@@ -1836,6 +1989,7 @@ describe("ModelAsset maxBytes definitions", () => {
     expect(FACE_RESTORE_MODEL.maxBytes).toBe(188_577_164);
     expect(SAM_ENCODER_MODEL.maxBytes).toBe(8_882_165);
     expect(SAM_DECODER_MODEL.maxBytes).toBe(4_903_810);
+    expect(COLORIZE_MODEL.maxBytes).toBe(135_602_344);
   });
 });
 
@@ -2108,6 +2262,10 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
     expect(FACE_RESTORE_MODEL.url).toBe(MODEL_CATALOG.faceRestore.url);
     expect(FACE_RESTORE_MODEL.maxBytes).toBe(MODEL_CATALOG.faceRestore.maxBytes);
     expect(FACE_RESTORE_MODEL.label).toBe(MODEL_CATALOG.faceRestore.label);
+
+    expect(COLORIZE_MODEL.url).toBe(MODEL_CATALOG.colorize.url);
+    expect(COLORIZE_MODEL.maxBytes).toBe(MODEL_CATALOG.colorize.maxBytes);
+    expect(COLORIZE_MODEL.label).toBe(MODEL_CATALOG.colorize.label);
   });
 
   it("prefetches a model with progress and SHA-256 verification into Cache Storage without creating an ONNX session", async () => {

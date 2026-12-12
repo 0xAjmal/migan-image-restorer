@@ -1,0 +1,270 @@
+/**
+ * Pure, DOM-free CIE LAB color conversion and chroma transfer helpers for on-device
+ * AI photo colorization (DDColor Tiny).
+ * Safe to import in both Web Workers and unit tests.
+ */
+
+import { blendRestoredRgba } from "./faceRestore";
+
+export const COLORIZE_INPUT_SIZE = 512;
+
+// CIE D65 reference white point
+const XN = 0.95047;
+const YN = 1.0;
+const ZN = 1.08883;
+const LAB_EPSILON = 216 / 24389; // (6/29)^3
+const LAB_KAPPA = 24389 / 27; // (29/3)^3
+const LAB_DELTA = 6 / 29;
+const LAB_OFFSET = 16 / 116;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+/** Converts normalized sRGB channel [0, 1] to linear RGB [0, 1]. */
+export function srgbToLinear(c: number): number {
+  const clamped = clamp(c, 0, 1);
+  return clamped <= 0.04045 ? clamped / 12.92 : Math.pow((clamped + 0.055) / 1.055, 2.4);
+}
+
+/** Converts linear RGB channel [0, 1] to normalized sRGB [0, 1]. */
+export function linearToSrgb(c: number): number {
+  const clamped = clamp(c, 0, 1);
+  return clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+}
+
+function labF(t: number): number {
+  return t > LAB_EPSILON ? Math.cbrt(t) : (LAB_KAPPA * t + 16) / 116;
+}
+
+function labFInv(t: number): number {
+  return t > LAB_DELTA ? t * t * t : (116 * t - 16) / LAB_KAPPA;
+}
+
+/**
+ * Converts sRGB channels in [0, 255] to CIE 1976 L*a*b* (D65).
+ * L* in [0, 100], a* and b* roughly in [-128, 127].
+ */
+export function rgbToLab(r: number, g: number, b: number): [number, number, number] {
+  const rl = srgbToLinear(r / 255);
+  const gl = srgbToLinear(g / 255);
+  const bl = srgbToLinear(b / 255);
+
+  const x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / XN;
+  const y = (0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl) / YN;
+  const z = (0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl) / ZN;
+
+  const fx = labF(x);
+  const fy = labF(y);
+  const fz = labF(z);
+
+  const L = 116 * fy - 16;
+  const a = 500 * (fx - fy);
+  const bStar = 200 * (fy - fz);
+  return [L, a, bStar];
+}
+
+/**
+ * Computes only CIE LAB L* luminance [0, 100] from sRGB channels in [0, 255].
+ */
+export function rgbToLabL(r: number, g: number, b: number): number {
+  const rl = srgbToLinear(r / 255);
+  const gl = srgbToLinear(g / 255);
+  const bl = srgbToLinear(b / 255);
+  const y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
+  return 116 * labF(y) - 16;
+}
+
+/**
+ * Converts CIE 1976 L*a*b* (D65) to clamped sRGB uint8 channels [0, 255].
+ */
+export function labToRgb(L: number, a: number, b: number): [number, number, number] {
+  const fy = (L + 16) / 116;
+  const fx = fy + a / 500;
+  const fz = fy - b / 200;
+
+  const x = XN * labFInv(fx);
+  const y = YN * (L > LAB_KAPPA * LAB_EPSILON ? fy * fy * fy : L / LAB_KAPPA);
+  const z = ZN * labFInv(fz);
+
+  const rl = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+  const gl = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
+  const bl = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+
+  return [
+    Math.round(linearToSrgb(rl) * 255),
+    Math.round(linearToSrgb(gl) * 255),
+    Math.round(linearToSrgb(bl) * 255)
+  ];
+}
+
+/**
+ * Converts a CIE LAB L* value (with a* = 0, b* = 0) directly to neutral grayscale sRGB in [0, 1].
+ * Since a* = b* = 0 implies x/Xn = y/Yn = z/Zn = Y, linear R = G = B = Y.
+ */
+function labLToGraySrgb01(L: number): number {
+  const fy = (L + 16) / 116;
+  const y = L > LAB_KAPPA * LAB_EPSILON ? fy * fy * fy : L / LAB_KAPPA;
+  return linearToSrgb(y);
+}
+
+/**
+ * Downscales an RGBA image to `inputSize × inputSize` via bilinear interpolation,
+ * normalizes tinted/sepia inputs to pure CIE LAB grayscale luminance (L*, a*=0, b*=0),
+ * and packs the resulting neutral gray sRGB [0, 1] into an NCHW Float32Array [1, 3, H, W].
+ */
+export function prepareColorizeInput(
+  rgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  inputSize: number = COLORIZE_INPUT_SIZE
+): Float32Array<ArrayBuffer> {
+  const dstW = Math.max(1, Math.round(inputSize));
+  const dstH = Math.max(1, Math.round(inputSize));
+  const planeSize = dstW * dstH;
+  const tensor = new Float32Array(3 * planeSize);
+
+  if (srcW <= 0 || srcH <= 0 || rgba.length < srcW * srcH * 4) {
+    return tensor;
+  }
+
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+  const maxSrcX = srcW - 1;
+  const maxSrcY = srcH - 1;
+
+  for (let dy = 0; dy < dstH; dy++) {
+    const sy = clamp((dy + 0.5) * scaleY - 0.5, 0, maxSrcY);
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(maxSrcY, y0 + 1);
+    const fy = sy - y0;
+    const wy0 = 1 - fy;
+
+    const row0 = y0 * srcW;
+    const row1 = y1 * srcW;
+    const dstRow = dy * dstW;
+
+    for (let dx = 0; dx < dstW; dx++) {
+      const sx = clamp((dx + 0.5) * scaleX - 0.5, 0, maxSrcX);
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(maxSrcX, x0 + 1);
+      const fx = sx - x0;
+      const wx0 = 1 - fx;
+
+      const i00 = (row0 + x0) * 4;
+      const i10 = (row0 + x1) * 4;
+      const i01 = (row1 + x0) * 4;
+      const i11 = (row1 + x1) * 4;
+
+      const w00 = wx0 * wy0;
+      const w10 = fx * wy0;
+      const w01 = wx0 * fy;
+      const w11 = fx * fy;
+
+      const r = rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11;
+      const g = rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11;
+      const b = rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11;
+
+      const L = rgbToLabL(r, g, b);
+      const gray = labLToGraySrgb01(L);
+
+      const p = dstRow + dx;
+      tensor[p] = gray;
+      tensor[planeSize + p] = gray;
+      tensor[2 * planeSize + p] = gray;
+    }
+  }
+
+  return tensor;
+}
+
+/**
+ * Transfers upsampled predicted CIE LAB `a*` and `b*` chroma channels ([1, 2, abH, abW])
+ * onto the native-resolution `L*` luminance of `originalRgba`, scales chroma by
+ * `saturationPct` (0..150%), preserves original alpha, and composites with `originalRgba`
+ * using `blendRestoredRgba` (`blendPct` 0..100% and optional `maskRgba`).
+ */
+export function applyColorizeAbToRgba(
+  originalRgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  abData: Float32Array,
+  abW: number,
+  abH: number,
+  saturationPct: number,
+  blendPct: number,
+  maskRgba?: Uint8ClampedArray
+): Uint8ClampedArray<ArrayBuffer> {
+  const pixelCount = width * height;
+  const colorized = new Uint8ClampedArray(pixelCount * 4);
+  const satScale = clamp(Number.isFinite(saturationPct) ? saturationPct : 100, 0, 150) / 100;
+  const abPlane = abW * abH;
+
+  const scaleX = abW / Math.max(1, width);
+  const scaleY = abH / Math.max(1, height);
+  const maxAbX = Math.max(0, abW - 1);
+  const maxAbY = Math.max(0, abH - 1);
+
+  for (let y = 0; y < height; y++) {
+    const sy = clamp((y + 0.5) * scaleY - 0.5, 0, maxAbY);
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(maxAbY, y0 + 1);
+    const fy = sy - y0;
+    const wy0 = 1 - fy;
+
+    const abRow0 = y0 * abW;
+    const abRow1 = y1 * abW;
+    const dstRow = y * width;
+
+    for (let x = 0; x < width; x++) {
+      const idx = (dstRow + x) * 4;
+      const origR = originalRgba[idx];
+      const origG = originalRgba[idx + 1];
+      const origB = originalRgba[idx + 2];
+      const origA = originalRgba[idx + 3];
+
+      const L = rgbToLabL(origR, origG, origB);
+
+      const sx = clamp((x + 0.5) * scaleX - 0.5, 0, maxAbX);
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(maxAbX, x0 + 1);
+      const fx = sx - x0;
+      const wx0 = 1 - fx;
+
+      const w00 = wx0 * wy0;
+      const w10 = fx * wy0;
+      const w01 = wx0 * fy;
+      const w11 = fx * fy;
+
+      const p00 = abRow0 + x0;
+      const p10 = abRow0 + x1;
+      const p01 = abRow1 + x0;
+      const p11 = abRow1 + x1;
+
+      const rawA =
+        abData[p00] * w00 +
+        abData[p10] * w10 +
+        abData[p01] * w01 +
+        abData[p11] * w11;
+      const rawB =
+        abData[abPlane + p00] * w00 +
+        abData[abPlane + p10] * w10 +
+        abData[abPlane + p01] * w01 +
+        abData[abPlane + p11] * w11;
+
+      const a = Number.isFinite(rawA) ? clamp(rawA * satScale, -128, 127) : 0;
+      const b = Number.isFinite(rawB) ? clamp(rawB * satScale, -128, 127) : 0;
+
+      const [r, g, bOut] = labToRgb(L, a, b);
+      colorized[idx] = r;
+      colorized[idx + 1] = g;
+      colorized[idx + 2] = bOut;
+      colorized[idx + 3] = origA;
+    }
+  }
+
+  return blendRestoredRgba(originalRgba, colorized, blendPct, maskRgba);
+}
+
+// Re-export constant for convenience in tests/diagnostics
+export { LAB_OFFSET };

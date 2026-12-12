@@ -1145,6 +1145,7 @@ describe("computeRecipeHash & isBatchItemOutdated", () => {
       },
       enhancement: {
         steps: DEFAULT_BATCH_RECIPE.enhancement.steps.map(s => ({
+          saturationAmount: s.saturationAmount,
           fidelityAmount: s.fidelityAmount,
           blendAmount: s.blendAmount,
           grainAmount: s.grainAmount,
@@ -1660,7 +1661,8 @@ describe("Batch preset persistence and validation", () => {
         detailAmount: 55,
         grainAmount: 10,
         blendAmount: 92,
-        fidelityAmount: 64
+        fidelityAmount: 64,
+        saturationAmount: 100
       }
     ]);
     expect(legacy.watermark.kind).toBe("logo");
@@ -1815,3 +1817,142 @@ describe("tonal recovery batch execution & colorPresets serialization", () => {
     expect(saveCustomPresets([createCustomPreset("Test", DEFAULT_ADJUSTMENTS)], throwingStorage)).toBe(false);
   });
 });
+
+describe("Batch AI Colorize (1x) pipeline & preset validation", () => {
+  it("runs colorize -> face_restore -> span2x sequentially across multiple items and passes saturationPct/blendPct", async () => {
+    const items = [
+      makeQueueItem("c1", "vintage-1.jpg", 640, 480),
+      makeQueueItem("c2", "vintage-2.jpg", 800, 600)
+    ];
+
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: {
+        enabled: true,
+        steps: [
+          createBatchEnhanceStep("colorize", { id: "s1", saturationAmount: 115, blendAmount: 90 }),
+          createBatchEnhanceStep("face_restore", { id: "s2", fidelityAmount: 75, blendAmount: 85 }),
+          createBatchEnhanceStep("span2x", { id: "s3" })
+        ]
+      }
+    };
+
+    const calls: Array<{
+      modelKey: string;
+      width: number;
+      height: number;
+      saturationPct?: number;
+      blendPct?: number;
+      fidelityPct?: number;
+    }> = [];
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async file => {
+        const it = items.find(i => i.file === file)!;
+        return makeFakeCanvas(it.width, it.height);
+      },
+      extractRgbaBuffer: canvas => new ArrayBuffer(canvas.width * canvas.height * 4),
+      runEnhanceWorker: async ({ modelKey, width, height, saturationPct, blendPct, fidelityPct, onProgress }) => {
+        calls.push({ modelKey, width, height, saturationPct, blendPct, fidelityPct });
+        onProgress(100, `${modelKey} · 100%`);
+        const scale = modelKey === "span2x" ? 2 : 1;
+        return {
+          rgba: new ArrayBuffer(16),
+          width: width * scale,
+          height: height * scale,
+          ...(modelKey === "face_restore" ? { facesDetected: 1 } : {})
+        };
+      },
+      createCanvasFromRgba: (_rgba, w, h) => makeFakeCanvas(w, h, "enhanced"),
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array(64)], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const updates = new Map<string, BatchItemUpdate>();
+    const summary = await runner.run(
+      items,
+      recipe,
+      (id, u) => {
+        updates.set(id, { ...(updates.get(id) ?? {}), ...u });
+      },
+      new AbortController().signal
+    );
+
+    expect(summary.completed).toBe(2);
+    expect(summary.failed).toBe(0);
+    expect(summary.cancelled).toBe(false);
+    expect(calls).toEqual([
+      { modelKey: "colorize", width: 640, height: 480, saturationPct: 115, blendPct: 90, fidelityPct: 70 },
+      { modelKey: "face_restore", width: 640, height: 480, saturationPct: 100, blendPct: 85, fidelityPct: 75 },
+      { modelKey: "span2x", width: 640, height: 480, saturationPct: 100, blendPct: 85, fidelityPct: 70 },
+      { modelKey: "colorize", width: 800, height: 600, saturationPct: 115, blendPct: 90, fidelityPct: 70 },
+      { modelKey: "face_restore", width: 800, height: 600, saturationPct: 100, blendPct: 85, fidelityPct: 75 },
+      { modelKey: "span2x", width: 800, height: 600, saturationPct: 100, blendPct: 85, fidelityPct: 70 }
+    ]);
+    expect(updates.get("c1")?.outputWidth).toBe(1280);
+    expect(updates.get("c2")?.outputWidth).toBe(1600);
+  });
+
+  it("respects AbortSignal cancellation during a batch colorize run", async () => {
+    const items = [
+      makeQueueItem("c1", "photo-1.jpg", 320, 240),
+      makeQueueItem("c2", "photo-2.jpg", 320, 240)
+    ];
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: {
+        enabled: true,
+        steps: [createBatchEnhanceStep("colorize", { id: "s1", saturationAmount: 105, blendAmount: 90 })]
+      }
+    };
+
+    const controller = new AbortController();
+    let calls = 0;
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => makeFakeCanvas(320, 240),
+      extractRgbaBuffer: canvas => new ArrayBuffer(canvas.width * canvas.height * 4),
+      runEnhanceWorker: async ({ width, height }) => {
+        calls += 1;
+        controller.abort();
+        return { rgba: new ArrayBuffer(16), width, height };
+      },
+      createCanvasFromRgba: (_rgba, w, h) => makeFakeCanvas(w, h),
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array(16)], { type: "image/webp" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const summary = await runner.run(items, recipe, () => {}, controller.signal);
+    expect(summary.cancelled).toBe(true);
+    expect(calls).toBe(1);
+  });
+
+  it("persists and sanitizes colorize steps and clamps saturationAmount to [0, 150]", () => {
+    const sanitized = sanitizeBatchRecipe({
+      enhancement: {
+        enabled: true,
+        steps: [
+          { id: "c-high", mode: "colorize", enabled: true, saturationAmount: 240, blendAmount: 120 },
+          { id: "c-low", mode: "colorize", enabled: true, saturationAmount: -25, blendAmount: -10 },
+          { id: "c-default", mode: "colorize", enabled: true }
+        ]
+      }
+    });
+
+    expect(sanitized.enhancement.enabled).toBe(true);
+    expect(sanitized.enhancement.steps).toHaveLength(3);
+    expect(sanitized.enhancement.steps[0].mode).toBe("colorize");
+    expect(sanitized.enhancement.steps[0].saturationAmount).toBe(150);
+    expect(sanitized.enhancement.steps[0].blendAmount).toBe(100);
+    expect(sanitized.enhancement.steps[1].saturationAmount).toBe(0);
+    expect(sanitized.enhancement.steps[1].blendAmount).toBe(0);
+    expect(sanitized.enhancement.steps[2].saturationAmount).toBe(100);
+    expect(sanitized.enhancement.steps[2].blendAmount).toBe(85);
+  });
+});
+
