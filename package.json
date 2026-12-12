@@ -12,6 +12,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "test": "vitest run",
+    "benchmark": "node --experimental-strip-types scripts/benchmark-perf.mjs && node --experimental-strip-types scripts/benchmark-preview.mjs",
     "check:contrast": "node scripts/check-contrast.mjs",
     "audit": "npm audit --audit-level=high"
   },

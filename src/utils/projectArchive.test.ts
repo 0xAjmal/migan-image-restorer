@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MAX_SOURCE_PIXELS, SESSION_SCHEMA_VERSION, type PersistedSession } from "../types/document";
 import {
+  BASE64_CHAR_CHUNK_SIZE,
   buildKromaFileName,
   deserializeProjectArchive,
   isKromaArchiveFile,
@@ -9,7 +10,7 @@ import {
   ProjectArchiveError,
   serializeProjectArchive
 } from "./projectArchive";
-import { createZipBlob } from "./zipPackager";
+import { CRC_CHUNK_SIZE, createZipBlob, readZipBlobEntries, YIELD_BUDGET_MS } from "./zipPackager";
 
 function makeBytes(label: string): Uint8Array {
   return new TextEncoder().encode(label);
@@ -276,7 +277,7 @@ describe("projectArchive", () => {
     expect(await restored.result?.blob.text()).toBe("result-image");
   });
 
-  it("keeps main-thread timer gaps bounded under 50 ms when deserializing a large multi-state archive with mask patches", async () => {
+  it("cooperatively yields across ZIP and base64 chunks when deserializing a large multi-state archive with mask patches", async () => {
     const stateSize = 4 * 1024 * 1024;
     const patchSize = 1024 * 1024 + 333;
     const patchData = new Uint8Array(patchSize);
@@ -335,19 +336,32 @@ describe("projectArchive", () => {
 
     const archiveBlob = await serializeProjectArchive(session);
 
-    let maxGapMs = 0;
-    let lastTick = performance.now();
-    const timer = setInterval(() => {
-      const now = performance.now();
-      const gap = now - lastTick;
-      if (gap > maxGapMs) maxGapMs = gap;
-      lastTick = now;
-    }, 5);
+    const globalWithScheduler = globalThis as typeof globalThis & {
+      scheduler?: { yield?: () => Promise<void> };
+    };
+    const originalScheduler = globalWithScheduler.scheduler;
+    const yieldSpy = vi.fn<() => Promise<void>>(async () => {});
+    globalWithScheduler.scheduler = { yield: yieldSpy };
+    let fakeNow = 0;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+      fakeNow += YIELD_BUDGET_MS;
+      return fakeNow;
+    });
 
     try {
+      await readZipBlobEntries(archiveBlob);
+      const zipReadYields = yieldSpy.mock.calls.length;
+      const minExpectedZipChunks = 8 * Math.ceil(stateSize / CRC_CHUNK_SIZE);
+      expect(zipReadYields).toBeGreaterThanOrEqual(minExpectedZipChunks);
+
+      yieldSpy.mockClear();
+
       const restored = await deserializeProjectArchive(archiveBlob);
-      const finalGap = performance.now() - lastTick;
-      if (finalGap > maxGapMs) maxGapMs = finalGap;
+      const totalArchiveYields = yieldSpy.mock.calls.length;
+      const base64DecodeYields = totalArchiveYields - zipReadYields;
+      const expectedBase64Chars = Math.ceil(patchSize / 3) * 4;
+      const minExpectedBase64Chunks = Math.ceil(expectedBase64Chars / BASE64_CHAR_CHUNK_SIZE);
+      expect(base64DecodeYields).toBeGreaterThanOrEqual(minExpectedBase64Chunks);
 
       expect(restored.editStates.length).toBe(8);
       expect(restored.editStates[0].imageBlob.type).toBe("image/png");
@@ -363,9 +377,12 @@ describe("projectArchive", () => {
         expect(patchCmd.data[patchSize - 1]).toBe(patchData[patchSize - 1]);
       }
     } finally {
-      clearInterval(timer);
+      nowSpy.mockRestore();
+      if (originalScheduler === undefined) {
+        delete globalWithScheduler.scheduler;
+      } else {
+        globalWithScheduler.scheduler = originalScheduler;
+      }
     }
-
-    expect(maxGapMs).toBeLessThan(50);
   });
 });

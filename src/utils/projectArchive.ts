@@ -60,7 +60,7 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-const BASE64_CHAR_CHUNK_SIZE = 512 * 1024; // Must be a multiple of 4
+export const BASE64_CHAR_CHUNK_SIZE = 512 * 1024; // Must be a multiple of 4
 
 async function base64ToUint8Async(b64: string, yieldState: YieldState): Promise<Uint8Array> {
   const normalized = /[\t\n\f\r ]/.test(b64) ? b64.replace(/[\t\n\f\r ]+/g, "") : b64;

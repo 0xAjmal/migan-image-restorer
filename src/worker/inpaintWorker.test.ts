@@ -1717,7 +1717,7 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(String(errMsg?.message)).toMatch(/timed out/i);
   });
 
-  it("acknowledges WorkerRequestController cancel on multi-face handleFaceRestore under 1500 ms with zero worker terminations and 2 warm sessions", async () => {
+  it("rejects in-flight request before unblocking face task and acknowledges WorkerRequestController cancel with zero worker terminations and 2 warm sessions", async () => {
     await loadWorker({ webgpuAvailable: true, detectFaces: 4 });
 
     const terminateSpy = vi.fn();
@@ -1792,14 +1792,20 @@ describe("inpaintWorker LRU session cache integration", () => {
     const inFlight = runFaceRestore();
     await face1Started;
 
-    const t0 = performance.now();
+    const events: string[] = [];
+    let face1Released = false;
     expect(controller.cancel("User cancelled")).toBe(true);
     await expect(inFlight).rejects.toBeInstanceOf(RequestCancelledError);
+    expect(face1Released).toBe(false);
+    events.push("inFlight:rejected");
+
+    face1Released = true;
+    events.push("releaseFace1:called");
     releaseFace1();
     await cancelAcked;
-    const cancelAckMs = performance.now() - t0;
+    events.push("cancel:acked");
 
-    expect(cancelAckMs).toBeLessThan(1500);
+    expect(events).toEqual(["inFlight:rejected", "releaseFace1:called", "cancel:acked"]);
     expect(terminateSpy).not.toHaveBeenCalled();
     expect(restoreCalls).toBe(1);
 
