@@ -295,6 +295,14 @@ const CENTRAL_DIR_SIGNATURE = 0x02014b50;
 const LOCAL_HEADER_SIGNATURE = 0x04034b50;
 const MAX_EOCD_TAIL_BYTES = 22 + 65535;
 
+export const MAX_ZIP_ENTRIES = 1024;
+export const MAX_ZIP_TOTAL_EXTRACTED_BYTES = 512 * 1024 * 1024; // 512 MiB
+
+export interface ReadZipOptions {
+  maxEntries?: number;
+  maxTotalExtractedBytes?: number;
+}
+
 interface ParsedEocd {
   eocdOffset: number;
   totalEntries: number;
@@ -351,6 +359,14 @@ interface ParsedCentralDirEntry {
   nextPtr: number;
 }
 
+interface ResolvedZipEntry {
+  name: string;
+  expectedCrc: number;
+  localHeaderOffset: number;
+  payloadStart: number;
+  payloadEnd: number;
+}
+
 function parseCentralDirEntry(
   cdView: DataView,
   cdBytes: Uint8Array,
@@ -398,12 +414,77 @@ function parseCentralDirEntry(
   };
 }
 
+function parseCentralDirectory(
+  cdView: DataView,
+  cdBytes: Uint8Array,
+  cdSize: number,
+  totalEntries: number,
+  cdOffset: number,
+  maxTotalExtractedBytes: number,
+  decoder: TextDecoder
+): ParsedCentralDirEntry[] {
+  const parsed: ParsedCentralDirEntry[] = [];
+  const seenNames = new Set<string>();
+  let totalExtractedBytes = 0;
+  let ptr = 0;
+
+  for (let i = 0; i < totalEntries; i++) {
+    const entry = parseCentralDirEntry(cdView, cdBytes, cdSize, ptr, decoder);
+    const { name, uncompressedSize, localHeaderOffset } = entry;
+
+    if (seenNames.has(name)) {
+      throw new Error(`Corrupted archive: duplicate entry name "${name}".`);
+    }
+    seenNames.add(name);
+
+    totalExtractedBytes += uncompressedSize;
+    if (totalExtractedBytes > cdOffset) {
+      throw new Error("Corrupted archive: total extracted size exceeds archive data bounds.");
+    }
+    if (totalExtractedBytes > maxTotalExtractedBytes) {
+      throw new Error(
+        `Archive exceeds maximum total extracted size limit (${maxTotalExtractedBytes} bytes).`
+      );
+    }
+
+    if (localHeaderOffset + 30 > cdOffset) {
+      throw new Error(`Corrupted archive: local header for "${name}" is out of bounds.`);
+    }
+
+    parsed.push(entry);
+    ptr = entry.nextPtr;
+  }
+
+  return parsed;
+}
+
+function assertNoOverlappingRanges(entries: readonly ResolvedZipEntry[]): void {
+  if (entries.length < 2) return;
+  const sorted = [...entries].sort(
+    (a, b) => a.localHeaderOffset - b.localHeaderOffset || a.payloadEnd - b.payloadEnd
+  );
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1];
+    const curr = sorted[i];
+    if (curr.localHeaderOffset < prev.payloadEnd) {
+      throw new Error(
+        `Corrupted archive: overlapping local entry byte ranges for "${prev.name}" and "${curr.name}".`
+      );
+    }
+  }
+}
+
 /**
  * Reads an uncompressed (STORE, method 0) ZIP archive from a Blob using slice-based reads
  * and streaming CRC-32 verification to avoid loading the full archive into RAM or blocking
  * the main thread. Returns a Map from entry filename to its sliced Blob payload.
  */
-export async function readZipBlobEntries(blob: Blob): Promise<Map<string, Blob>> {
+export async function readZipBlobEntries(
+  blob: Blob,
+  options?: ReadZipOptions
+): Promise<Map<string, Blob>> {
+  const maxEntries = options?.maxEntries ?? MAX_ZIP_ENTRIES;
+  const maxTotalExtractedBytes = options?.maxTotalExtractedBytes ?? MAX_ZIP_TOTAL_EXTRACTED_BYTES;
   const decoder = new TextDecoder("utf-8", { fatal: false });
   const yieldState = createYieldState();
   const entries = new Map<string, Blob>();
@@ -418,19 +499,28 @@ export async function readZipBlobEntries(blob: Blob): Promise<Map<string, Blob>>
     const tailBuf = await blob.slice(tailStart, len).arrayBuffer();
     const { totalEntries, cdSize, cdOffset } = parseEocd(new DataView(tailBuf), tailStart, len);
 
+    if (totalEntries > maxEntries) {
+      throw new Error(
+        `Archive exceeds maximum entry count limit (${totalEntries} > ${maxEntries}).`
+      );
+    }
+
     const cdBuf = await blob.slice(cdOffset, cdOffset + cdSize).arrayBuffer();
     const cdView = new DataView(cdBuf);
     const cdBytes = new Uint8Array(cdBuf);
-    let ptr = 0;
+    const cdEntries = parseCentralDirectory(
+      cdView,
+      cdBytes,
+      cdBuf.byteLength,
+      totalEntries,
+      cdOffset,
+      maxTotalExtractedBytes,
+      decoder
+    );
 
-    for (let i = 0; i < totalEntries; i++) {
-      const entry = parseCentralDirEntry(cdView, cdBytes, cdBuf.byteLength, ptr, decoder);
+    const resolvedEntries: ResolvedZipEntry[] = [];
+    for (const entry of cdEntries) {
       const { name, expectedCrc, uncompressedSize, localHeaderOffset } = entry;
-
-      if (localHeaderOffset + 30 > cdOffset) {
-        throw new Error(`Corrupted archive: local header for "${name}" is out of bounds.`);
-      }
-
       const lhBuf = await blob.slice(localHeaderOffset, localHeaderOffset + 30).arrayBuffer();
       const lhView = new DataView(lhBuf);
       if (lhBuf.byteLength < 30 || lhView.getUint32(0, true) !== LOCAL_HEADER_SIGNATURE) {
@@ -446,14 +536,20 @@ export async function readZipBlobEntries(blob: Blob): Promise<Map<string, Blob>>
         throw new Error(`Corrupted archive: payload for "${name}" extends past central directory.`);
       }
 
-      const entryBlob = blob.slice(payloadStart, payloadEnd);
+      resolvedEntries.push({ name, expectedCrc, localHeaderOffset, payloadStart, payloadEnd });
+      await maybeYield(yieldState);
+    }
+
+    assertNoOverlappingRanges(resolvedEntries);
+
+    for (const entry of resolvedEntries) {
+      const entryBlob = blob.slice(entry.payloadStart, entry.payloadEnd);
       const { checksum } = await hashBlobEntry(entryBlob, yieldState);
-      if (checksum !== expectedCrc) {
-        throw new Error(`Corrupted archive: CRC-32 checksum mismatch for "${name}".`);
+      if (checksum !== entry.expectedCrc) {
+        throw new Error(`Corrupted archive: CRC-32 checksum mismatch for "${entry.name}".`);
       }
 
-      entries.set(name, entryBlob);
-      ptr = entry.nextPtr;
+      entries.set(entry.name, entryBlob);
       await maybeYield(yieldState);
     }
 
@@ -467,17 +563,27 @@ export async function readZipBlobEntries(blob: Blob): Promise<Map<string, Blob>>
   const bytes = new Uint8Array(buf);
   const { totalEntries, cdSize, cdOffset } = parseEocd(view, 0, len);
 
+  if (totalEntries > maxEntries) {
+    throw new Error(
+      `Archive exceeds maximum entry count limit (${totalEntries} > ${maxEntries}).`
+    );
+  }
+
   const cdView = new DataView(buf, cdOffset, cdSize);
   const cdBytes = new Uint8Array(buf, cdOffset, cdSize);
-  let ptr = 0;
+  const cdEntries = parseCentralDirectory(
+    cdView,
+    cdBytes,
+    cdSize,
+    totalEntries,
+    cdOffset,
+    maxTotalExtractedBytes,
+    decoder
+  );
 
-  for (let i = 0; i < totalEntries; i++) {
-    const entry = parseCentralDirEntry(cdView, cdBytes, cdSize, ptr, decoder);
+  const resolvedEntries: ResolvedZipEntry[] = [];
+  for (const entry of cdEntries) {
     const { name, expectedCrc, uncompressedSize, localHeaderOffset } = entry;
-
-    if (localHeaderOffset + 30 > cdOffset) {
-      throw new Error(`Corrupted archive: local header for "${name}" is out of bounds.`);
-    }
     if (view.getUint32(localHeaderOffset, true) !== LOCAL_HEADER_SIGNATURE) {
       throw new Error(`Corrupted archive: invalid local header signature for "${name}".`);
     }
@@ -491,16 +597,22 @@ export async function readZipBlobEntries(blob: Blob): Promise<Map<string, Blob>>
       throw new Error(`Corrupted archive: payload for "${name}" extends past central directory.`);
     }
 
-    const payloadView = bytes.subarray(payloadStart, payloadEnd);
+    resolvedEntries.push({ name, expectedCrc, localHeaderOffset, payloadStart, payloadEnd });
+    await maybeYield(yieldState);
+  }
+
+  assertNoOverlappingRanges(resolvedEntries);
+
+  for (const entry of resolvedEntries) {
+    const payloadView = bytes.subarray(entry.payloadStart, entry.payloadEnd);
     const actualCrc = crc32Finalize(
       await hashUint8ArrayChunked(CRC32_INITIAL, payloadView, yieldState)
     );
-    if (actualCrc !== expectedCrc) {
-      throw new Error(`Corrupted archive: CRC-32 checksum mismatch for "${name}".`);
+    if (actualCrc !== entry.expectedCrc) {
+      throw new Error(`Corrupted archive: CRC-32 checksum mismatch for "${entry.name}".`);
     }
 
-    entries.set(name, new Blob([payloadView]));
-    ptr = entry.nextPtr;
+    entries.set(entry.name, new Blob([payloadView]));
     await maybeYield(yieldState);
   }
 
@@ -511,8 +623,11 @@ export async function readZipBlobEntries(blob: Blob): Promise<Map<string, Blob>>
  * Reads an uncompressed (STORE, method 0) ZIP archive from a Blob and verifies CRC-32 checksums.
  * Returns a Map from entry filename to its raw Uint8Array payload.
  */
-export async function readZipBlob(blob: Blob): Promise<Map<string, Uint8Array>> {
-  const blobEntries = await readZipBlobEntries(blob);
+export async function readZipBlob(
+  blob: Blob,
+  options?: ReadZipOptions
+): Promise<Map<string, Uint8Array>> {
+  const blobEntries = await readZipBlobEntries(blob, options);
   const entries = new Map<string, Uint8Array>();
   const yieldState = createYieldState();
   for (const [name, entryBlob] of blobEntries) {

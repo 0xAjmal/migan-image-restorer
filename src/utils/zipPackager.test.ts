@@ -6,6 +6,7 @@ import {
   crc32Update,
   createZipBlob,
   deduplicateFilenames,
+  MAX_ZIP_ENTRIES,
   readZipBlob,
   readZipBlobEntries
 } from "./zipPackager";
@@ -383,5 +384,199 @@ describe("zipPackager", () => {
       expect(entries.get("state-19.png")?.[0]).toBe(19);
     });
     expect(bytesGapMs).toBeLessThan(50);
+  });
+
+  function buildRawLocalEntry(name: string, payload: Uint8Array, crcOverride?: number): Uint8Array {
+    const nameBytes = new TextEncoder().encode(name);
+    const checksum = crcOverride ?? crc32(payload);
+    const out = new Uint8Array(30 + nameBytes.length + payload.byteLength);
+    const lv = new DataView(out.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint32(14, checksum, true);
+    lv.setUint32(18, payload.byteLength, true);
+    lv.setUint32(22, payload.byteLength, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    out.set(nameBytes, 30);
+    out.set(payload, 30 + nameBytes.length);
+    return out;
+  }
+
+  function buildRawCentralHeader(
+    name: string,
+    payload: Uint8Array,
+    localHeaderOffset: number,
+    crcOverride?: number
+  ): Uint8Array {
+    const nameBytes = new TextEncoder().encode(name);
+    const checksum = crcOverride ?? crc32(payload);
+    const out = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(out.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint32(16, checksum, true);
+    cv.setUint32(20, payload.byteLength, true);
+    cv.setUint32(24, payload.byteLength, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, localHeaderOffset, true);
+    out.set(nameBytes, 46);
+    return out;
+  }
+
+  function assembleRawZip(
+    localParts: Uint8Array[],
+    centralParts: Uint8Array[],
+    totalEntriesOverride?: number
+  ): Blob {
+    const cdOffset = localParts.reduce((sum, p) => sum + p.byteLength, 0);
+    const cdSize = centralParts.reduce((sum, p) => sum + p.byteLength, 0);
+    const entryCount = totalEntriesOverride ?? centralParts.length;
+    const eocd = new Uint8Array(22);
+    const ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, entryCount, true);
+    ev.setUint16(10, entryCount, true);
+    ev.setUint32(12, cdSize, true);
+    ev.setUint32(16, cdOffset, true);
+    return new Blob([...localParts, ...centralParts, eocd], { type: "application/zip" });
+  }
+
+  it("rejects overlapping localHeaderOffset ZIP bomb with 100 headers pointing to offset 0", async () => {
+    const payload = new Uint8Array(1024).fill(0x41);
+    const localEntry = buildRawLocalEntry("payload.bin", payload);
+    const centralHeaders: Uint8Array[] = [];
+    for (let i = 0; i < 100; i++) {
+      centralHeaders.push(buildRawCentralHeader(`entry-${i}.bin`, payload, 0));
+    }
+    const overlapBlob = assembleRawZip([localEntry], centralHeaders);
+
+    await expect(readZipBlob(overlapBlob)).rejects.toThrow(/exceeds archive data bounds|overlapping/i);
+    await expect(readZipBlobEntries(overlapBlob)).rejects.toThrow(
+      /exceeds archive data bounds|overlapping/i
+    );
+  });
+
+  it("rejects overlapping local entry byte ranges even when cumulative size is within cdOffset", async () => {
+    const payload = new TextEncoder().encode("short-payload");
+    const localEntry = buildRawLocalEntry("a.txt", payload);
+    // Add padding before central directory so cumulative uncompressed size <= cdOffset
+    const padding = new Uint8Array(256);
+    const centralHeaders = [
+      buildRawCentralHeader("a.txt", payload, 0),
+      buildRawCentralHeader("b.txt", payload, 0)
+    ];
+    const overlapBlob = assembleRawZip([localEntry, padding], centralHeaders);
+
+    await expect(readZipBlob(overlapBlob)).rejects.toThrow(/overlapping/i);
+    await expect(readZipBlobEntries(overlapBlob)).rejects.toThrow(/overlapping/i);
+
+    // Also verify non-slice mock Blob fallback path
+    const rawBuf = await overlapBlob.arrayBuffer();
+    const mockBlob = {
+      size: rawBuf.byteLength,
+      type: "application/zip",
+      arrayBuffer: async () => rawBuf.slice(0)
+    } as unknown as Blob;
+    await expect(readZipBlobEntries(mockBlob)).rejects.toThrow(/overlapping/i);
+  });
+
+  it("rejects two zero-length entries sharing the same local header offset but allows adjacent zero-length entries", async () => {
+    const empty = new Uint8Array(0);
+    const localA = buildRawLocalEntry("empty-a.bin", empty);
+    const localB = buildRawLocalEntry("empty-b.bin", empty);
+
+    const overlappingZeros = assembleRawZip(
+      [localA],
+      [
+        buildRawCentralHeader("empty-a.bin", empty, 0),
+        buildRawCentralHeader("empty-b.bin", empty, 0)
+      ]
+    );
+    await expect(readZipBlob(overlappingZeros)).rejects.toThrow(/overlapping/i);
+
+    const adjacentZeros = assembleRawZip(
+      [localA, localB],
+      [
+        buildRawCentralHeader("empty-a.bin", empty, 0),
+        buildRawCentralHeader("empty-b.bin", empty, localA.byteLength)
+      ]
+    );
+    const entries = await readZipBlob(adjacentZeros);
+    expect(entries.size).toBe(2);
+    expect(entries.get("empty-a.bin")?.byteLength).toBe(0);
+    expect(entries.get("empty-b.bin")?.byteLength).toBe(0);
+  });
+
+  it("accepts out-of-order but non-overlapping central directory entries", async () => {
+    const payloadA = new TextEncoder().encode("first-local-entry");
+    const payloadB = new TextEncoder().encode("second-local-entry");
+    const localA = buildRawLocalEntry("first.txt", payloadA);
+    const localB = buildRawLocalEntry("second.txt", payloadB);
+
+    // Central directory lists second.txt before first.txt
+    const reorderedZip = assembleRawZip(
+      [localA, localB],
+      [
+        buildRawCentralHeader("second.txt", payloadB, localA.byteLength),
+        buildRawCentralHeader("first.txt", payloadA, 0)
+      ]
+    );
+
+    const entries = await readZipBlob(reorderedZip);
+    expect(Array.from(entries.keys())).toEqual(["second.txt", "first.txt"]);
+    expect(new TextDecoder().decode(entries.get("first.txt"))).toBe("first-local-entry");
+    expect(new TextDecoder().decode(entries.get("second.txt"))).toBe("second-local-entry");
+  });
+
+  it("rejects duplicate entry names before CRC-32 verification or payload allocation", async () => {
+    const payloadA = new TextEncoder().encode("alpha");
+    const payloadB = new TextEncoder().encode("beta");
+    const localA = buildRawLocalEntry("manifest.json", payloadA);
+    const localB = buildRawLocalEntry("manifest.json", payloadB);
+
+    // Give the second entry an intentionally wrong CRC to prove duplicate rejection fires first
+    const duplicateZip = assembleRawZip(
+      [localA, localB],
+      [
+        buildRawCentralHeader("manifest.json", payloadA, 0),
+        buildRawCentralHeader("manifest.json", payloadB, localA.byteLength, 0xdeadbeef)
+      ]
+    );
+
+    await expect(readZipBlob(duplicateZip)).rejects.toThrow(/duplicate entry name/i);
+    await expect(readZipBlobEntries(duplicateZip)).rejects.toThrow(/duplicate entry name/i);
+  });
+
+  it("rejects archives exceeding the maximum entry count cap", async () => {
+    const payload = new TextEncoder().encode("x");
+    const localA = buildRawLocalEntry("a.txt", payload);
+    const tooManyEntriesZip = assembleRawZip(
+      [localA],
+      [buildRawCentralHeader("a.txt", payload, 0)],
+      MAX_ZIP_ENTRIES + 1
+    );
+
+    await expect(readZipBlob(tooManyEntriesZip)).rejects.toThrow(/maximum entry count/i);
+    await expect(readZipBlobEntries(tooManyEntriesZip)).rejects.toThrow(/maximum entry count/i);
+  });
+
+  it("rejects archives exceeding the maximum total extracted size limit", async () => {
+    const zipBlob = await createZipBlob([
+      { name: "a.bin", blob: new Blob([new Uint8Array(600)]) },
+      { name: "b.bin", blob: new Blob([new Uint8Array(600)]) }
+    ]);
+
+    await expect(readZipBlob(zipBlob, { maxTotalExtractedBytes: 1024 })).rejects.toThrow(
+      /maximum total extracted size/i
+    );
+    await expect(readZipBlobEntries(zipBlob, { maxTotalExtractedBytes: 1024 })).rejects.toThrow(
+      /maximum total extracted size/i
+    );
   });
 });

@@ -9,7 +9,7 @@ import {
   ProjectArchiveError,
   serializeProjectArchive
 } from "./projectArchive";
-import { createZipBlob } from "./zipPackager";
+import { crc32, createZipBlob, MAX_ZIP_ENTRIES } from "./zipPackager";
 
 function makeBytes(label: string): Uint8Array {
   return new TextEncoder().encode(label);
@@ -367,5 +367,92 @@ describe("projectArchive", () => {
     }
 
     expect(maxGapMs).toBeLessThan(50);
+  });
+
+  it("rejects overlapping-range, duplicate-name, and excessive-entry-count ZIPs with ProjectArchiveError before manifest checks", async () => {
+    const encoder = new TextEncoder();
+
+    const makeLocal = (name: string, payload: Uint8Array): Uint8Array => {
+      const nameBytes = encoder.encode(name);
+      const checksum = crc32(payload);
+      const out = new Uint8Array(30 + nameBytes.length + payload.byteLength);
+      const lv = new DataView(out.buffer);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true);
+      lv.setUint16(6, 0x0800, true);
+      lv.setUint32(14, checksum, true);
+      lv.setUint32(18, payload.byteLength, true);
+      lv.setUint32(22, payload.byteLength, true);
+      lv.setUint16(26, nameBytes.length, true);
+      out.set(nameBytes, 30);
+      out.set(payload, 30 + nameBytes.length);
+      return out;
+    };
+
+    const makeCentral = (name: string, payload: Uint8Array, offset: number): Uint8Array => {
+      const nameBytes = encoder.encode(name);
+      const checksum = crc32(payload);
+      const out = new Uint8Array(46 + nameBytes.length);
+      const cv = new DataView(out.buffer);
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, 20, true);
+      cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0x0800, true);
+      cv.setUint32(16, checksum, true);
+      cv.setUint32(20, payload.byteLength, true);
+      cv.setUint32(24, payload.byteLength, true);
+      cv.setUint16(28, nameBytes.length, true);
+      cv.setUint32(42, offset, true);
+      out.set(nameBytes, 46);
+      return out;
+    };
+
+    const makeZip = (
+      locals: Uint8Array[],
+      centrals: Uint8Array[],
+      entryCountOverride?: number
+    ): Blob => {
+      const cdOffset = locals.reduce((s, p) => s + p.byteLength, 0);
+      const cdSize = centrals.reduce((s, p) => s + p.byteLength, 0);
+      const count = entryCountOverride ?? centrals.length;
+      const eocd = new Uint8Array(22);
+      const ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(8, count, true);
+      ev.setUint16(10, count, true);
+      ev.setUint32(12, cdSize, true);
+      ev.setUint32(16, cdOffset, true);
+      return new Blob([...locals, ...centrals, eocd], { type: "application/zip" });
+    };
+
+    // 1. 100 central directory entries pointing to localHeaderOffset = 0 (1,024-byte payload)
+    const payload = new Uint8Array(1024).fill(0x55);
+    const local0 = makeLocal("payload.bin", payload);
+    const overlapHeaders = Array.from({ length: 100 }, (_, i) =>
+      makeCentral(`entry-${i}.bin`, payload, 0)
+    );
+    const overlapZip = makeZip([local0], overlapHeaders);
+    await expect(deserializeProjectArchive(overlapZip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(overlapZip)).rejects.toThrow(
+      /exceeds archive data bounds|overlapping/i
+    );
+
+    // 2. Duplicate entry names
+    const dupA = makeLocal(KROMA_MANIFEST_NAME, makeBytes("{}"));
+    const dupB = makeLocal(KROMA_MANIFEST_NAME, makeBytes("{}"));
+    const dupZip = makeZip(
+      [dupA, dupB],
+      [
+        makeCentral(KROMA_MANIFEST_NAME, makeBytes("{}"), 0),
+        makeCentral(KROMA_MANIFEST_NAME, makeBytes("{}"), dupA.byteLength)
+      ]
+    );
+    await expect(deserializeProjectArchive(dupZip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(dupZip)).rejects.toThrow(/duplicate entry name/i);
+
+    // 3. Excessive entry count
+    const tooManyZip = makeZip([dupA], [makeCentral(KROMA_MANIFEST_NAME, makeBytes("{}"), 0)], MAX_ZIP_ENTRIES + 1);
+    await expect(deserializeProjectArchive(tooManyZip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(tooManyZip)).rejects.toThrow(/maximum entry count/i);
   });
 });
