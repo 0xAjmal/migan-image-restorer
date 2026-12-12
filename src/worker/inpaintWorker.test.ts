@@ -1500,6 +1500,366 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(postedMessages.some(m => m.requestId === 206 && m.type === "error")).toBe(false);
   });
 
+  it("falls back from WebGPU to WASM in handleSegmentEncode and propagates resolved wasm engine", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const w = 64;
+    const h = 64;
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:samEncoder")) {
+        session.run.mockRejectedValueOnce(new Error("WebGPU encoder kernel failed"));
+      }
+      return session;
+    });
+
+    await dispatch({
+      type: "segmentEncode",
+      requestId: 207,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 10,
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+
+    const fallbackStatus = postedMessages.find(
+      m =>
+        m.requestId === 207 &&
+        m.type === "status" &&
+        m.message === "WebGPU execution failed (WebGPU encoder kernel failed); falling back to WASM…"
+    );
+    expect(fallbackStatus).toBeDefined();
+    expect(createdSessions).toHaveLength(2);
+    expect(createdSessions[0].id).toContain("webgpu:samEncoder");
+    expect(createdSessions[1].id).toContain("wasm:samEncoder");
+
+    const encoded = postedMessages.find(m => m.requestId === 207 && m.type === "segmentEncoded");
+    expect(encoded).toBeDefined();
+    expect(encoded?.engine).toBe("wasm");
+    expect(encoded?.cached).toBe(false);
+
+    // Verify onEngineResolved updated activeEngine to "wasm" when a fallback run fails.
+    await loadWorker({ webgpuAvailable: true });
+    const defaultCreate2 = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate2(bytes, opts);
+      if (session.id.startsWith("webgpu:samEncoder")) {
+        session.run.mockRejectedValueOnce(new Error("WebGPU encoder failed"));
+      } else if (session.id.startsWith("wasm:samEncoder")) {
+        session.run.mockRejectedValueOnce(new Error("WASM encoder OOM"));
+      }
+      return session;
+    });
+
+    await workerSelf.onmessage!({
+      data: {
+        type: "segmentEncode",
+        requestId: 208,
+        ortPath: "https://example.test/ort/",
+        engine: "webgpu",
+        imageVersion: 11,
+        width: w,
+        height: h,
+        imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+      }
+    } as MessageEvent);
+
+    const errMsg = postedMessages.find(m => m.requestId === 208 && m.type === "error");
+    expect(errMsg).toMatchObject({
+      type: "error",
+      requestId: 208,
+      operation: "segment",
+      modelKey: "samEncoder",
+      engine: "wasm"
+    });
+  });
+
+  it("skips WASM fallback when handleSegmentEncode times out or is cancelled in flight", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const w = 64;
+    const h = 64;
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:samEncoder")) {
+        session.run.mockImplementation(() => new Promise(() => {}));
+      }
+      return session;
+    });
+
+    // 1. Timeout skips WASM fallback and reports webgpu error.
+    await workerSelf.onmessage!({
+      data: {
+        type: "segmentEncode",
+        requestId: 209,
+        ortPath: "https://example.test/ort/",
+        engine: "webgpu",
+        imageVersion: 12,
+        width: w,
+        height: h,
+        imageRgba: new Uint8ClampedArray(w * h * 4).buffer,
+        inferenceTimeoutMs: 30
+      }
+    } as MessageEvent);
+
+    expect(
+      postedMessages.some(
+        m => m.requestId === 209 && m.type === "status" && String(m.message).includes("falling back to WASM")
+      )
+    ).toBe(false);
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("webgpu:samEncoder");
+    const timeoutErr = postedMessages.find(m => m.requestId === 209 && m.type === "error");
+    expect(timeoutErr).toMatchObject({
+      type: "error",
+      requestId: 209,
+      code: "download_timeout",
+      operation: "segment",
+      modelKey: "samEncoder",
+      engine: "webgpu"
+    });
+
+    // 2. Cancellation followed by WebGPU error skips WASM fallback.
+    let resolveStarted!: () => void;
+    const started = new Promise<void>(r => {
+      resolveStarted = r;
+    });
+    let releaseRun!: () => void;
+    const gate = new Promise<void>(r => {
+      releaseRun = r;
+    });
+
+    createdSessions[0].run.mockImplementationOnce(async () => {
+      resolveStarted();
+      await gate;
+      throw new Error("WebGPU device lost after cancel");
+    });
+
+    const cancelPromise = workerSelf.onmessage!({
+      data: {
+        type: "segmentEncode",
+        requestId: 210,
+        ortPath: "https://example.test/ort/",
+        engine: "webgpu",
+        imageVersion: 13,
+        width: w,
+        height: h,
+        imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+      }
+    } as MessageEvent);
+
+    await started;
+    await workerSelf.onmessage!({ data: { type: "cancel", requestId: 210 } } as MessageEvent);
+    releaseRun();
+    await cancelPromise;
+
+    expect(
+      postedMessages.some(
+        m => m.requestId === 210 && m.type === "status" && String(m.message).includes("falling back to WASM")
+      )
+    ).toBe(false);
+    expect(createdSessions).toHaveLength(1);
+    expect(postedMessages.some(m => m.requestId === 210 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 210 && m.type === "segmentEncoded")).toBe(false);
+    expect(postedMessages.some(m => m.requestId === 210 && m.type === "error")).toBe(false);
+  });
+
+  it("falls back from WebGPU to WASM in handleSegmentDecode and propagates resolved wasm engine", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const w = 128;
+    const h = 128;
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:samDecoder")) {
+        session.run.mockRejectedValueOnce(new Error("WebGPU decoder kernel failed"));
+      }
+      return session;
+    });
+
+    await dispatch({
+      type: "segmentEncode",
+      requestId: 211,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 20,
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+
+    await dispatch({
+      type: "segmentDecode",
+      requestId: 212,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 20,
+      points: [{ x: 64, y: 64, label: 1 }]
+    });
+
+    const fallbackStatus = postedMessages.find(
+      m =>
+        m.requestId === 212 &&
+        m.type === "status" &&
+        m.message === "WebGPU execution failed (WebGPU decoder kernel failed); falling back to WASM…"
+    );
+    expect(fallbackStatus).toBeDefined();
+    expect(createdSessions.some(s => s.id.includes("webgpu:samDecoder"))).toBe(true);
+    expect(createdSessions.some(s => s.id.includes("wasm:samDecoder"))).toBe(true);
+
+    const decoded = postedMessages.find(m => m.requestId === 212 && m.type === "segmentDecoded");
+    expect(decoded).toBeDefined();
+    expect(decoded?.engine).toBe("wasm");
+    expect(decoded?.patch).not.toBeNull();
+
+    // Verify onEngineResolved updated activeEngine to "wasm" when a fallback decode run fails.
+    await loadWorker({ webgpuAvailable: true });
+    const defaultCreate2 = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate2(bytes, opts);
+      if (session.id.startsWith("webgpu:samDecoder")) {
+        session.run.mockRejectedValueOnce(new Error("WebGPU decoder failed"));
+      } else if (session.id.startsWith("wasm:samDecoder")) {
+        session.run.mockRejectedValueOnce(new Error("WASM decoder OOM"));
+      }
+      return session;
+    });
+
+    await dispatch({
+      type: "segmentEncode",
+      requestId: 213,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 21,
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+
+    await workerSelf.onmessage!({
+      data: {
+        type: "segmentDecode",
+        requestId: 214,
+        ortPath: "https://example.test/ort/",
+        engine: "webgpu",
+        imageVersion: 21,
+        points: [{ x: 64, y: 64, label: 1 }]
+      }
+    } as MessageEvent);
+
+    const errMsg = postedMessages.find(m => m.requestId === 214 && m.type === "error");
+    expect(errMsg).toMatchObject({
+      type: "error",
+      requestId: 214,
+      operation: "segment",
+      modelKey: "samDecoder",
+      engine: "wasm"
+    });
+  });
+
+  it("skips WASM fallback when handleSegmentDecode times out or is cancelled in flight", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const w = 128;
+    const h = 128;
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:samDecoder")) {
+        session.run.mockImplementation(() => new Promise(() => {}));
+      }
+      return session;
+    });
+
+    await dispatch({
+      type: "segmentEncode",
+      requestId: 215,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 22,
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+
+    // 1. Timeout skips WASM fallback and reports webgpu error.
+    await workerSelf.onmessage!({
+      data: {
+        type: "segmentDecode",
+        requestId: 216,
+        ortPath: "https://example.test/ort/",
+        engine: "webgpu",
+        imageVersion: 22,
+        points: [{ x: 64, y: 64, label: 1 }],
+        inferenceTimeoutMs: 30
+      }
+    } as MessageEvent);
+
+    expect(
+      postedMessages.some(
+        m => m.requestId === 216 && m.type === "status" && String(m.message).includes("falling back to WASM")
+      )
+    ).toBe(false);
+    expect(createdSessions.some(s => s.id.includes("wasm:samDecoder"))).toBe(false);
+    const timeoutErr = postedMessages.find(m => m.requestId === 216 && m.type === "error");
+    expect(timeoutErr).toMatchObject({
+      type: "error",
+      requestId: 216,
+      code: "download_timeout",
+      operation: "segment",
+      modelKey: "samDecoder",
+      engine: "webgpu"
+    });
+
+    // 2. Cancellation followed by WebGPU error skips WASM fallback.
+    const decoderSession = createdSessions.find(s => s.id.includes("webgpu:samDecoder"))!;
+    let resolveStarted!: () => void;
+    const started = new Promise<void>(r => {
+      resolveStarted = r;
+    });
+    let releaseRun!: () => void;
+    const gate = new Promise<void>(r => {
+      releaseRun = r;
+    });
+
+    decoderSession.run.mockImplementationOnce(async () => {
+      resolveStarted();
+      await gate;
+      throw new Error("WebGPU device lost after cancel");
+    });
+
+    const cancelPromise = workerSelf.onmessage!({
+      data: {
+        type: "segmentDecode",
+        requestId: 217,
+        ortPath: "https://example.test/ort/",
+        engine: "webgpu",
+        imageVersion: 22,
+        points: [{ x: 64, y: 64, label: 1 }]
+      }
+    } as MessageEvent);
+
+    await started;
+    await workerSelf.onmessage!({ data: { type: "cancel", requestId: 217 } } as MessageEvent);
+    releaseRun();
+    await cancelPromise;
+
+    expect(
+      postedMessages.some(
+        m => m.requestId === 217 && m.type === "status" && String(m.message).includes("falling back to WASM")
+      )
+    ).toBe(false);
+    expect(createdSessions.some(s => s.id.includes("wasm:samDecoder"))).toBe(false);
+    expect(postedMessages.some(m => m.requestId === 217 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 217 && m.type === "segmentDecoded")).toBe(false);
+    expect(postedMessages.some(m => m.requestId === 217 && m.type === "error")).toBe(false);
+  });
+
   it("cancels handleFaceRestore cooperatively during YuNet face detection, disposes tensors, and keeps YuNet warm", async () => {
     await loadWorker({ webgpuAvailable: true, detectFace: true });
 
