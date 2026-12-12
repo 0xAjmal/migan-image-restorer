@@ -393,7 +393,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .studio-body.studio-body--empty { grid-template-columns: 1fr; }
 .studio-main { min-width: 0; padding: 14px; }
 .studio-main .canvas-frame { margin: 0; }
-.inspector { border-left: 1px solid var(--border-decorative-subtle); background: var(--surface-subbar); display: flex; flex-direction: column; max-height: clamp(404px, calc(100vh - 236px), 640px); overflow: hidden; }
+.inspector { border-left: 1px solid var(--border-decorative-subtle); background: var(--surface-subbar); display: flex; flex-direction: column; max-height: clamp(440px, calc(100vh - 204px), 720px); overflow: hidden; }
 .insp-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
 .insp-section { flex-shrink: 0; border: 1px solid var(--border-decorative); border-radius: 10px; padding: 11px; background: var(--surface-card); display: flex; flex-direction: column; gap: 9px; }
 .insp-title { font: 700 11px Manrope; color: var(--text-heading); letter-spacing: .3px; }
@@ -413,7 +413,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .insp-sub { display: flex; flex-direction: column; gap: 8px; padding-top: 4px; border-top: 1px solid var(--border-decorative-subtle); }
 .link-btn { display: inline-flex; align-items: center; min-width: var(--target-min-size); min-height: var(--target-min-size); background: transparent; color: var(--accent-primary); padding: 2px 0; font-size: 11px; font-weight: 500; text-align: left; border-radius: 0; }
 .link-btn:hover { text-decoration: underline; }
-.insp-pinned-head { flex-shrink: 0; padding: 10px 14px; border-bottom: 1px solid var(--border-decorative-subtle); background: var(--surface-subbar); }
+.insp-pinned-head { flex-shrink: 0; padding: 8px 14px; border-bottom: 1px solid var(--border-decorative-subtle); background: var(--surface-subbar); }
 .insp-actions { flex-shrink: 0; padding: 12px 14px 14px; border-top: 1px solid var(--border-decorative-subtle); background: var(--surface-subbar); display: flex; flex-direction: column; gap: 8px; }
 .retouch-source-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: nowrap; }
 .retouch-source-coords { font: 11px 'DM Mono'; color: var(--text-muted); white-space: nowrap; }
@@ -1215,6 +1215,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 
 /* Live RGB Histogram, Before/After, Eyedropper & Presets */
 .histogram-box { position: relative; height: 86px; border-radius: 8px; background: var(--surface-canvas); border: 1px solid var(--border-decorative); padding: 6px; overflow: hidden; }
+.insp-pinned-head .histogram-box { height: 64px; }
 .histogram-svg { width: 100%; height: 100%; display: block; }
 .histogram-clip { position: absolute; top: 5px; z-index: 2; display: inline-flex; color: var(--histogram-clip-idle); transition: color .15s; }
 .histogram-clip.left { left: 5px; }
