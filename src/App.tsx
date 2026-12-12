@@ -29,6 +29,8 @@ import {
 import {
   BUILTIN_BATCH_PRESETS,
   deleteUserBatchPreset,
+  exportBatchRecipeBundle,
+  importBatchRecipeBundle,
   loadActiveBatchRecipe,
   loadUserBatchPresets,
   saveActiveBatchRecipe,
@@ -149,14 +151,24 @@ import {
 import {
   createCustomPreset,
   deleteCustomPreset,
+  exportColorPresetsBundle,
   findMatchingPresetId,
   getAllPresets,
+  importColorPresetsBundle,
   loadCustomPresets,
   renameCustomPreset,
   sanitizeAdjustments,
   saveCustomPresets,
   type ColorPreset
 } from "./utils/colorPresets";
+import { exportAdjustmentsToCubeLut, parseCubeLut } from "./utils/lut3d";
+import {
+  deleteLut3D,
+  hydrateLutCache,
+  importCubeLutToStorage,
+  listLut3Ds,
+  type Lut3DMetadata
+} from "./utils/lutStorage";
 import {
   adjustBrushSize,
   BRUSH_MIN_SIZE,
@@ -639,8 +651,16 @@ export default function App() {
   const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
   const [straightenDeg, setStraightenDeg] = useState(0);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
-  const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl">("basic");
+  const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl" | "lut">("basic");
   const [colorChannel, setColorChannel] = useState<ChannelKey>("rgb");
+  const [lutLibrary, setLutLibrary] = useState<Lut3DMetadata[]>([]);
+  const [lutCacheVersion, setLutCacheVersion] = useState(0);
+  const [lutError, setLutError] = useState<string | null>(null);
+  const [lutDragOver, setLutDragOver] = useState(false);
+  const [presetTransferError, setPresetTransferError] = useState<string | null>(null);
+  const lutFileInputRef = useRef<HTMLInputElement | null>(null);
+  const lutReattachInputRef = useRef<HTMLInputElement | null>(null);
+  const presetBundleInputRef = useRef<HTMLInputElement | null>(null);
   const [adjMaskOnly, setAdjMaskOnly] = useState(false);
   const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
@@ -1547,7 +1567,20 @@ export default function App() {
     return () => {
       cancelPreviewFrame();
     };
-  }, [adj, adjMaskOnly, editShowBefore, workspace, showResult, fileName, docVersion, maskVersion, cancelPreviewFrame, clearEditPreviewCanvas]);
+  }, [adj, adjMaskOnly, editShowBefore, workspace, showResult, fileName, docVersion, maskVersion, lutCacheVersion, cancelPreviewFrame, clearEditPreviewCanvas]);
+
+  // Hydrate persistent IndexedDB 3D LUT library into synchronous memory cache on startup
+  useEffect(() => {
+    let cancelled = false;
+    void hydrateLutCache().then(list => {
+      if (cancelled) return;
+      setLutLibrary(list);
+      setLutCacheVersion(v => v + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const clearCutoutState = useCallback(
     (restoreBase: boolean, preserveResult = false) => {
@@ -4001,6 +4034,159 @@ export default function App() {
     setMessage(`Deleted custom preset "${target.name}".`);
   }
 
+  function triggerTextFileDownload(content: string, filename: string, mimeType: string) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function handleImportLutFile(
+    file: File,
+    options?: { targetId?: string; target?: "edit" | "batch" }
+  ) {
+    setLutError(null);
+    try {
+      const text = await file.text();
+      const parsed = parseCubeLut(text, file.name);
+      const stored = await importCubeLutToStorage(parsed, { id: options?.targetId });
+      const nextLibrary = await listLut3Ds();
+      setLutLibrary(nextLibrary);
+      setLutCacheVersion(v => v + 1);
+
+      const target = options?.target ?? "edit";
+      if (target === "batch") {
+        const nextIntensity = batchRecipe.color.adjustments.lut?.intensity ?? 100;
+        handleBatchRecipeChange({
+          ...batchRecipe,
+          color: {
+            ...batchRecipe.color,
+            enabled: true,
+            adjustments: {
+              ...batchRecipe.color.adjustments,
+              lut: {
+                id: stored.record.id,
+                name: stored.record.name,
+                contentHash: stored.record.contentHash,
+                intensity: nextIntensity
+              }
+            }
+          }
+        });
+      } else {
+        setAdj(prev => ({
+          ...prev,
+          lut: {
+            id: stored.record.id,
+            name: stored.record.name,
+            contentHash: stored.record.contentHash,
+            intensity: prev.lut ? prev.lut.intensity : 100
+          }
+        }));
+        setEditShowBefore(false);
+      }
+
+      setMessage(
+        stored.warning
+          ? `Loaded 3D LUT "${stored.record.name}" (${stored.record.size}³). ${stored.warning}`
+          : stored.deduplicated
+          ? `Applied existing 3D LUT "${stored.record.name}" (${stored.record.size}³).`
+          : `Imported 3D LUT "${stored.record.name}" (${stored.record.size}³) into library.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to parse .cube 3D LUT file.";
+      setLutError(msg);
+      setMessage(msg);
+      if (options?.target === "batch") {
+        throw err;
+      }
+    }
+  }
+
+  async function handleDeleteLutFromLibrary(id: string) {
+    const target = lutLibrary.find(item => item.id === id);
+    await deleteLut3D(id);
+    const nextLibrary = await listLut3Ds();
+    setLutLibrary(nextLibrary);
+    setLutCacheVersion(v => v + 1);
+    if (adj.lut?.id === id) {
+      setAdj(prev => {
+        const next = { ...prev };
+        delete next.lut;
+        return next;
+      });
+    }
+    if (target) {
+      setMessage(`Deleted 3D LUT "${target.name}" from library.`);
+    }
+  }
+
+  function handleExportCubeLut() {
+    const baseName = matchedCustomPreset?.name || adj.lut?.name || "Kroma Studio Grade";
+    const slug =
+      baseName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || "kroma-grade";
+    const cubeText = exportAdjustmentsToCubeLut(adj, { title: baseName, size: 33 });
+    triggerTextFileDownload(cubeText, `${slug}.cube`, "text/plain;charset=utf-8");
+    setMessage(`Exported 33×33×33 .cube LUT "${slug}.cube".`);
+  }
+
+  async function handleExportColorPresetBundle() {
+    setPresetTransferError(null);
+    const presetsToExport =
+      customPresets.length > 0
+        ? customPresets
+        : [createCustomPreset(matchedCustomPreset?.name || "Current Grade", adj)];
+    const bundle = await exportColorPresetsBundle(presetsToExport);
+    triggerTextFileDownload(
+      JSON.stringify(bundle, null, 2),
+      "kroma-color-presets.json",
+      "application/json;charset=utf-8"
+    );
+    setMessage(
+      `Exported ${bundle.presets.length} color preset${bundle.presets.length === 1 ? "" : "s"}${
+        bundle.luts.length > 0 ? ` with ${bundle.luts.length} embedded 3D LUT${bundle.luts.length === 1 ? "" : "s"}` : ""
+      }.`
+    );
+  }
+
+  async function handleImportColorPresetBundle(file: File) {
+    setPresetTransferError(null);
+    try {
+      const text = await file.text();
+      const result = await importColorPresetsBundle(text, customPresets);
+      setCustomPresets(result.presets);
+      saveCustomPresets(result.presets);
+      const nextLibrary = await listLut3Ds();
+      setLutLibrary(nextLibrary);
+      setLutCacheVersion(v => v + 1);
+      if (result.importedPresets.length > 0) {
+        setAdj(sanitizeAdjustments(result.importedPresets[0].adjustments));
+        setEditShowBefore(false);
+      }
+      const missingNote =
+        result.missingLutIds.length > 0
+          ? ` (${result.missingLutIds.length} referenced LUT missing — re-attach in LUT tab)`
+          : "";
+      setMessage(
+        `Imported ${result.importedPresets.length} preset${result.importedPresets.length === 1 ? "" : "s"}${
+          result.importedLutCount > 0 ? ` and ${result.importedLutCount} 3D LUT${result.importedLutCount === 1 ? "" : "s"}` : ""
+        }.${missingNote}`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to import preset bundle.";
+      setPresetTransferError(msg);
+      setMessage(msg);
+    }
+  }
+
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (e.pointerType === "touch") {
       brushCursorHoverRef.current.active = false;
@@ -5634,6 +5820,49 @@ export default function App() {
     if (target) {
       setMessage(`Deleted preset "${target.name}".`);
     }
+  }
+
+  async function handleExportBatchRecipeBundle() {
+    const activePreset = allBatchPresets.find(p => p.id === activeBatchPresetId);
+    const recipeName = activePreset?.name || "Batch Recipe";
+    const bundle = await exportBatchRecipeBundle(recipeName, batchRecipe);
+    const slug =
+      recipeName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || "batch-recipe";
+    triggerTextFileDownload(
+      JSON.stringify(bundle, null, 2),
+      `${slug}.kroma-recipe.json`,
+      "application/json;charset=utf-8"
+    );
+    setMessage(
+      `Exported batch recipe "${bundle.name}"${
+        bundle.luts.length > 0 ? ` with ${bundle.luts.length} embedded 3D LUT` : ""
+      }.`
+    );
+  }
+
+  async function handleImportBatchRecipeBundle(file: File) {
+    const text = await file.text();
+    const result = await importBatchRecipeBundle(text);
+    const nextLibrary = await listLut3Ds();
+    setLutLibrary(nextLibrary);
+    setLutCacheVersion(v => v + 1);
+    const { preset, userPresets } = upsertUserBatchPreset(result.name, result.recipe);
+    setUserBatchPresets(userPresets);
+    setActiveBatchPresetId(preset.id);
+    setBatchRecipe(preset.recipe);
+    saveActiveBatchRecipe(preset.recipe);
+    const missingNote =
+      result.missingLutIds.length > 0
+        ? " (referenced 3D LUT missing — re-attach in Color & Tone card)"
+        : "";
+    setMessage(
+      `Imported batch recipe "${preset.name}"${
+        result.importedLutCount > 0 ? ` and ${result.importedLutCount} 3D LUT` : ""
+      }.${missingNote}`
+    );
   }
 
   function removeBatchItem(id: string) {
@@ -7300,6 +7529,7 @@ export default function App() {
             presets={allBatchPresets}
             activePresetId={activeBatchPresetId}
             colorPresets={allPresets}
+            lutLibrary={lutLibrary}
             engine={engine}
             running={batchRunning}
             zipping={batchZipping}
@@ -7314,6 +7544,11 @@ export default function App() {
             onSelectPreset={handleSelectBatchPreset}
             onSavePreset={handleSaveBatchPreset}
             onDeletePreset={handleDeleteBatchPreset}
+            onExportRecipeBundle={handleExportBatchRecipeBundle}
+            onImportRecipeBundle={handleImportBatchRecipeBundle}
+            onImportLutFile={(file, opts) =>
+              handleImportLutFile(file, { targetId: opts?.targetId, target: "batch" })
+            }
             onDownloadItem={downloadSingleBatchItem}
             onRunBatch={runBatch}
             onCancelBatch={cancelBatch}
@@ -8545,13 +8780,53 @@ export default function App() {
                         </div>
                       )}
 
+                      <div className="preset-transfer-row">
+                        <input
+                          ref={presetBundleInputRef}
+                          type="file"
+                          accept=".json,application/json"
+                          className="sr-only"
+                          aria-label="Import color preset JSON bundle"
+                          onChange={e => {
+                            const file = e.target.files?.[0];
+                            e.target.value = "";
+                            if (file) {
+                              void handleImportColorPresetBundle(file);
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="subtle small-btn"
+                          onClick={() => presetBundleInputRef.current?.click()}
+                          title="Import custom color presets and embedded 3D LUTs from a JSON bundle"
+                        >
+                          Import Presets
+                        </button>
+                        <button
+                          type="button"
+                          className="subtle small-btn"
+                          onClick={() => { void handleExportColorPresetBundle(); }}
+                          title="Export custom color presets (and referenced 3D LUTs) as a portable JSON bundle"
+                        >
+                          Export Presets
+                        </button>
+                      </div>
+
+                      {presetTransferError && (
+                        <div className="lut-error-banner" role="alert">
+                          {presetTransferError}
+                        </div>
+                      )}
+
                       <div className="color-tab-bar" role="tablist" aria-label="Color & Tone sub-tools">
                         {(
                           [
                             { id: "basic", label: "Basic" },
                             { id: "levels", label: "Levels" },
                             { id: "curves", label: "Curves" },
-                            { id: "hsl", label: "HSL" }
+                            { id: "hsl", label: "HSL" },
+                            { id: "lut", label: "LUT" }
                           ] as const
                         ).map(tab => (
                           <button
@@ -8702,6 +8977,194 @@ export default function App() {
                           }}
                         />
                       )}
+
+                      {colorTab === "lut" && (() => {
+                        const activeLutRef = adj.lut;
+                        const activeLutRecord = activeLutRef
+                          ? lutLibrary.find(item => item.id === activeLutRef.id) ?? null
+                          : null;
+                        const isMissingLut = Boolean(activeLutRef?.id && !activeLutRecord);
+                        return (
+                          <div
+                            className={`lut-panel ${lutDragOver ? "drag-over" : ""}`}
+                            onDragOver={e => {
+                              e.preventDefault();
+                              setLutDragOver(true);
+                            }}
+                            onDragLeave={() => setLutDragOver(false)}
+                            onDrop={e => {
+                              e.preventDefault();
+                              setLutDragOver(false);
+                              const file = e.dataTransfer.files?.[0];
+                              if (file) {
+                                void handleImportLutFile(file, { target: "edit" });
+                              }
+                            }}
+                          >
+                            <input
+                              ref={lutFileInputRef}
+                              type="file"
+                              accept=".cube"
+                              className="sr-only"
+                              aria-label="Import .cube 3D LUT file"
+                              onChange={e => {
+                                const file = e.target.files?.[0];
+                                e.target.value = "";
+                                if (file) {
+                                  void handleImportLutFile(file, { target: "edit" });
+                                }
+                              }}
+                            />
+                            <input
+                              ref={lutReattachInputRef}
+                              type="file"
+                              accept=".cube"
+                              className="sr-only"
+                              aria-label="Re-attach missing .cube 3D LUT file"
+                              onChange={e => {
+                                const file = e.target.files?.[0];
+                                e.target.value = "";
+                                if (file && activeLutRef?.id) {
+                                  void handleImportLutFile(file, {
+                                    targetId: activeLutRef.id,
+                                    target: "edit"
+                                  });
+                                }
+                              }}
+                            />
+
+                            <div className="tone-group-label">Saved LUTs</div>
+                            <div className="lut-select-row">
+                              <select
+                                aria-label="Saved 3D LUTs"
+                                value={activeLutRecord ? activeLutRecord.id : ""}
+                                onChange={e => {
+                                  const nextId = e.target.value;
+                                  setLutError(null);
+                                  if (!nextId) {
+                                    setAdj(prev => {
+                                      const next = { ...prev };
+                                      delete next.lut;
+                                      return next;
+                                    });
+                                    return;
+                                  }
+                                  const chosen = lutLibrary.find(item => item.id === nextId);
+                                  if (chosen) {
+                                    setAdj(prev => ({
+                                      ...prev,
+                                      lut: {
+                                        id: chosen.id,
+                                        name: chosen.name,
+                                        contentHash: chosen.contentHash,
+                                        intensity: prev.lut ? prev.lut.intensity : 100
+                                      }
+                                    }));
+                                    setEditShowBefore(false);
+                                  }
+                                }}
+                              >
+                                <option value="">
+                                  {lutLibrary.length === 0 ? "None (import a .cube LUT)" : "None"}
+                                </option>
+                                {lutLibrary.map(item => (
+                                  <option key={item.id} value={item.id}>
+                                    {item.name} ({item.size}³)
+                                  </option>
+                                ))}
+                              </select>
+                              {activeLutRecord && (
+                                <button
+                                  type="button"
+                                  className="subtle small-btn danger-link"
+                                  onClick={() => { void handleDeleteLutFromLibrary(activeLutRecord.id); }}
+                                  title={`Delete "${activeLutRecord.name}" from saved LUT library`}
+                                >
+                                  Delete
+                                </button>
+                              )}
+                            </div>
+
+                            {isMissingLut && activeLutRef && (
+                              <div className="lut-warning-badge" role="status">
+                                <span>Missing LUT: {activeLutRef.name}</span>
+                                <button
+                                  type="button"
+                                  className="link-btn"
+                                  onClick={() => lutReattachInputRef.current?.click()}
+                                >
+                                  Re-attach .cube
+                                </button>
+                              </div>
+                            )}
+
+                            <button
+                              type="button"
+                              className="subtle small-btn lut-import-btn"
+                              onClick={() => lutFileInputRef.current?.click()}
+                            >
+                              Import .cube LUT
+                            </button>
+
+                            {lutError && (
+                              <div className="lut-error-banner" role="alert">
+                                {lutError}
+                              </div>
+                            )}
+
+                            <label className="slider-field">
+                              <span>
+                                Intensity{" "}
+                                <b className={activeLutRef && activeLutRef.intensity > 0 ? "changed" : ""}>
+                                  {activeLutRef ? `${activeLutRef.intensity}%` : "0%"}
+                                </b>
+                              </span>
+                              <input
+                                type="range"
+                                aria-label="LUT Intensity"
+                                min={0}
+                                max={100}
+                                value={activeLutRef ? activeLutRef.intensity : 0}
+                                disabled={!activeLutRef}
+                                onChange={e => {
+                                  const nextVal = Number(e.target.value);
+                                  setAdj(prev =>
+                                    prev.lut
+                                      ? { ...prev, lut: { ...prev.lut, intensity: nextVal } }
+                                      : prev
+                                  );
+                                  setEditShowBefore(false);
+                                }}
+                              />
+                            </label>
+
+                            <div className="lut-actions-row">
+                              <button
+                                type="button"
+                                className="subtle small-btn"
+                                disabled={!activeLutRef}
+                                onClick={() => {
+                                  setAdj(prev => {
+                                    const next = { ...prev };
+                                    delete next.lut;
+                                    return next;
+                                  });
+                                }}
+                              >
+                                Clear LUT
+                              </button>
+                              <button
+                                type="button"
+                                className="primary small-btn"
+                                onClick={handleExportCubeLut}
+                                title="Bake current Color & Tone grade into a 33×33×33 .cube 3D LUT file"
+                              >
+                                Export .cube
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>

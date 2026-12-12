@@ -10,6 +10,7 @@ import {
   isDefaultCurves,
   isDefaultHsl,
   isDefaultLevels,
+  isDefaultLut,
   normalizeCurvePoints,
   type AdjustmentValues,
   type ChannelKey,
@@ -17,8 +18,22 @@ import {
   type CurvePoint,
   type CurvesAdjustment,
   type HslAdjustment,
-  type LevelsAdjustment
+  type LevelsAdjustment,
+  type LutReference
 } from "./imageOps";
+import {
+  computeLutContentHash,
+  decodeLutDataBase64,
+  encodeLutDataBase64,
+  isSupportedLut3DSize,
+  type EmbeddedLutPayload
+} from "./lut3d";
+import {
+  ensureLutHydrated,
+  saveLut3D,
+  type LutStorageOptions,
+  type StoredLut3D
+} from "./lutStorage";
 
 export const COLOR_PRESETS_STORAGE_KEY = "kroma_color_presets_v1";
 
@@ -206,6 +221,21 @@ export function sanitizeHsl(raw: unknown): HslAdjustment | undefined {
   return isDefaultHsl(hsl) ? undefined : hsl;
 }
 
+export function sanitizeLutReference(raw: unknown): LutReference | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === "string" ? obj.id.trim().slice(0, 120) : "";
+  if (!id) return undefined;
+  const name =
+    typeof obj.name === "string" && obj.name.trim()
+      ? obj.name.trim().slice(0, 80)
+      : "3D LUT";
+  const contentHash =
+    typeof obj.contentHash === "string" ? obj.contentHash.trim().slice(0, 64) : "";
+  const intensity = clampNum(obj.intensity, 100, 0, 100);
+  return { id, name, contentHash, intensity };
+}
+
 export function sanitizeAdjustments(raw: unknown): AdjustmentValues {
   if (!raw || typeof raw !== "object") {
     return { ...DEFAULT_ADJUSTMENTS };
@@ -234,6 +264,8 @@ export function sanitizeAdjustments(raw: unknown): AdjustmentValues {
   if (curves) base.curves = curves;
   const hsl = sanitizeHsl(obj.hsl);
   if (hsl) base.hsl = hsl;
+  const lut = sanitizeLutReference(obj.lut);
+  if (lut) base.lut = lut;
   return base;
 }
 
@@ -381,6 +413,18 @@ function hslEqual(a?: HslAdjustment, b?: HslAdjustment): boolean {
   return true;
 }
 
+function lutEqual(a?: LutReference, b?: LutReference): boolean {
+  const aDef = isDefaultLut(a);
+  const bDef = isDefaultLut(b);
+  if (aDef && bDef) return true;
+  if (aDef !== bDef) return false;
+  return (
+    a!.id === b!.id &&
+    a!.contentHash === b!.contentHash &&
+    a!.intensity === b!.intensity
+  );
+}
+
 export function adjustmentsEqual(a: AdjustmentValues, b: AdjustmentValues): boolean {
   return (
     a.shadows === b.shadows &&
@@ -400,7 +444,8 @@ export function adjustmentsEqual(a: AdjustmentValues, b: AdjustmentValues): bool
     a.pixelate === b.pixelate &&
     levelsEqual(a.levels, b.levels) &&
     curvesEqual(a.curves, b.curves) &&
-    hslEqual(a.hsl, b.hsl)
+    hslEqual(a.hsl, b.hsl) &&
+    lutEqual(a.lut, b.lut)
   );
 }
 
@@ -410,4 +455,204 @@ export function findMatchingPresetId(
 ): string {
   const match = presets.find(p => adjustmentsEqual(p.adjustments, adj));
   return match ? match.id : "";
+}
+
+export const COLOR_PRESET_BUNDLE_KIND = "kroma-color-preset-bundle" as const;
+export const COLOR_PRESET_BUNDLE_VERSION = 1 as const;
+
+export interface ColorPresetBundle {
+  kind: typeof COLOR_PRESET_BUNDLE_KIND;
+  version: typeof COLOR_PRESET_BUNDLE_VERSION;
+  exportedAt: string;
+  presets: Array<{
+    id: string;
+    name: string;
+    adjustments: AdjustmentValues;
+  }>;
+  luts: EmbeddedLutPayload[];
+}
+
+export async function encodeEmbeddedLutPayloads(
+  lutIds: Iterable<string>,
+  options?: LutStorageOptions
+): Promise<EmbeddedLutPayload[]> {
+  const seen = new Set<string>();
+  const embedded: EmbeddedLutPayload[] = [];
+  for (const rawId of lutIds) {
+    const id = rawId.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const stored = await ensureLutHydrated(id, options);
+    if (!stored) continue;
+    embedded.push({
+      id: stored.id,
+      name: stored.name,
+      size: stored.size,
+      domainMin: [...stored.domainMin] as [number, number, number],
+      domainMax: [...stored.domainMax] as [number, number, number],
+      contentHash: stored.contentHash,
+      dataBase64: encodeLutDataBase64(stored.data)
+    });
+  }
+  return embedded;
+}
+
+export async function ingestEmbeddedLutPayloads(
+  rawLuts: unknown,
+  options?: LutStorageOptions
+): Promise<number> {
+  if (!Array.isArray(rawLuts)) return 0;
+  let ingested = 0;
+  for (const entry of rawLuts) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const id = typeof obj.id === "string" ? obj.id.trim().slice(0, 120) : "";
+    const name =
+      typeof obj.name === "string" && obj.name.trim()
+        ? obj.name.trim().slice(0, 80)
+        : "Imported 3D LUT";
+    if (!id || !isSupportedLut3DSize(obj.size) || typeof obj.dataBase64 !== "string") {
+      continue;
+    }
+    const domainMin: [number, number, number] =
+      Array.isArray(obj.domainMin) &&
+      obj.domainMin.length === 3 &&
+      obj.domainMin.every(v => typeof v === "number" && Number.isFinite(v))
+        ? [obj.domainMin[0], obj.domainMin[1], obj.domainMin[2]]
+        : [0, 0, 0];
+    const domainMax: [number, number, number] =
+      Array.isArray(obj.domainMax) &&
+      obj.domainMax.length === 3 &&
+      obj.domainMax.every(v => typeof v === "number" && Number.isFinite(v))
+        ? [obj.domainMax[0], obj.domainMax[1], obj.domainMax[2]]
+        : [1, 1, 1];
+    if (
+      domainMax[0] <= domainMin[0] ||
+      domainMax[1] <= domainMin[1] ||
+      domainMax[2] <= domainMin[2]
+    ) {
+      continue;
+    }
+
+    const expectedFloats = obj.size * obj.size * obj.size * 3;
+    const data = decodeLutDataBase64(obj.dataBase64, expectedFloats);
+    const contentHash = computeLutContentHash(obj.size, domainMin, domainMax, data);
+    const record: StoredLut3D = {
+      id,
+      name,
+      size: obj.size,
+      domainMin,
+      domainMax,
+      data,
+      contentHash,
+      createdAt: Date.now()
+    };
+    await saveLut3D(record, options);
+    ingested += 1;
+  }
+  return ingested;
+}
+
+export async function exportColorPresetsBundle(
+  presets: ColorPreset[],
+  options?: LutStorageOptions
+): Promise<ColorPresetBundle> {
+  const sanitizedPresets = presets.map(p => ({
+    id: p.id,
+    name: p.name.trim().slice(0, 48) || "Custom Preset",
+    adjustments: sanitizeAdjustments(p.adjustments)
+  }));
+  const lutIds = sanitizedPresets
+    .map(p => p.adjustments.lut?.id)
+    .filter((id): id is string => Boolean(id));
+  const luts = await encodeEmbeddedLutPayloads(lutIds, options);
+  return {
+    kind: COLOR_PRESET_BUNDLE_KIND,
+    version: COLOR_PRESET_BUNDLE_VERSION,
+    exportedAt: new Date().toISOString(),
+    presets: sanitizedPresets,
+    luts
+  };
+}
+
+export async function importColorPresetsBundle(
+  rawInput: string | unknown,
+  existingCustomPresets: ColorPreset[],
+  options?: LutStorageOptions
+): Promise<{
+  presets: ColorPreset[];
+  importedPresets: ColorPreset[];
+  importedLutCount: number;
+  missingLutIds: string[];
+}> {
+  let parsed: unknown = rawInput;
+  if (typeof rawInput === "string") {
+    try {
+      parsed = JSON.parse(rawInput);
+    } catch {
+      throw new Error("Invalid JSON file. Could not parse color preset bundle.");
+    }
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Invalid color preset bundle format.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.kind !== COLOR_PRESET_BUNDLE_KIND || obj.version !== COLOR_PRESET_BUNDLE_VERSION) {
+    throw new Error("Unsupported preset bundle format. Expected a Kroma Studio color preset bundle.");
+  }
+  if (!Array.isArray(obj.presets) || obj.presets.length === 0) {
+    throw new Error("Preset bundle contains no presets.");
+  }
+
+  const importedLutCount = await ingestEmbeddedLutPayloads(obj.luts, options);
+
+  const builtInIds = new Set(BUILT_IN_PRESETS.map(p => p.id));
+  const merged = [...existingCustomPresets];
+  const importedPresets: ColorPreset[] = [];
+  const referencedLutIds = new Set<string>();
+
+  for (const entry of obj.presets) {
+    if (!entry || typeof entry !== "object") continue;
+    const raw = entry as Record<string, unknown>;
+    const rawName = typeof raw.name === "string" ? raw.name.trim().slice(0, 48) : "";
+    if (!rawName) continue;
+    let id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim().slice(0, 80) : "";
+    if (!id || builtInIds.has(id)) {
+      id = `custom-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    }
+    const adjustments = sanitizeAdjustments(raw.adjustments);
+    if (adjustments.lut?.id) {
+      referencedLutIds.add(adjustments.lut.id);
+    }
+    const preset: ColorPreset = {
+      id,
+      name: rawName,
+      builtIn: false,
+      adjustments
+    };
+    const existingIdx = merged.findIndex(p => p.id === preset.id);
+    if (existingIdx >= 0) {
+      merged[existingIdx] = preset;
+    } else {
+      merged.push(preset);
+    }
+    importedPresets.push(preset);
+  }
+
+  if (importedPresets.length === 0) {
+    throw new Error("No valid presets were found in the bundle.");
+  }
+
+  const missingLutIds: string[] = [];
+  for (const lutId of referencedLutIds) {
+    const found = await ensureLutHydrated(lutId, options);
+    if (!found) missingLutIds.push(lutId);
+  }
+
+  return {
+    presets: merged,
+    importedPresets,
+    importedLutCount,
+    missingLutIds
+  };
 }

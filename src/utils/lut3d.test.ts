@@ -1,0 +1,265 @@
+import { describe, expect, it, afterEach } from "vitest";
+import {
+  applyPixelAdjustments,
+  countModifiedAdjustments,
+  DEFAULT_ADJUSTMENTS,
+  isDefaultAdjustments,
+  type AdjustmentValues
+} from "./imageOps";
+import {
+  computeLutContentHash,
+  decodeLutDataBase64,
+  encodeLutDataBase64,
+  exportAdjustmentsToCubeLut,
+  parseCubeLut,
+  sampleLut3DTetrahedral,
+  serializeCubeLut,
+  type Lut3DSize
+} from "./lut3d";
+import { clearLutMemoryCache, setCachedLut3D } from "./lutStorage";
+
+function buildCubeText(
+  size: Lut3DSize,
+  fn: (r: number, g: number, b: number) => [number, number, number],
+  options?: {
+    title?: string;
+    crlf?: boolean;
+    domainMin?: [number, number, number];
+    domainMax?: [number, number, number];
+  }
+): string {
+  const nl = options?.crlf ? "\r\n" : "\n";
+  const lines: string[] = [
+    "# Synthetic test LUT",
+    `TITLE "${options?.title ?? `Test ${size}`}"`,
+    `LUT_3D_SIZE ${size}`
+  ];
+  if (options?.domainMin) {
+    lines.push(`DOMAIN_MIN ${options.domainMin.join(" ")}`);
+  }
+  if (options?.domainMax) {
+    lines.push(`DOMAIN_MAX ${options.domainMax.join(" ")}`);
+  }
+  lines.push("");
+
+  const maxIdx = size - 1;
+  for (let b = 0; b < size; b++) {
+    for (let g = 0; g < size; g++) {
+      for (let r = 0; r < size; r++) {
+        const [or, og, ob] = fn(r / maxIdx, g / maxIdx, b / maxIdx);
+        lines.push(`${or.toFixed(6)} ${og.toFixed(6)} ${ob.toFixed(6)}`);
+      }
+    }
+  }
+  return lines.join(nl) + nl;
+}
+
+afterEach(() => {
+  clearLutMemoryCache();
+});
+
+describe("parseCubeLut", () => {
+  it.each<Lut3DSize>([17, 33, 65])("parses valid %i³ .cube files with deterministic hash", size => {
+    const text = buildCubeText(size, (r, g, b) => [r, g, b], {
+      title: `Identity ${size}`,
+      crlf: size === 33
+    });
+    const parsed = parseCubeLut(text);
+    expect(parsed.size).toBe(size);
+    expect(parsed.name).toBe(`Identity ${size}`);
+    expect(parsed.data.length).toBe(size * size * size * 3);
+    expect(parsed.domainMin).toEqual([0, 0, 0]);
+    expect(parsed.domainMax).toEqual([1, 1, 1]);
+    expect(parsed.contentHash).toMatch(/^[0-9a-f]{16}$/);
+
+    // Deterministic across repeated parses
+    const parsedAgain = parseCubeLut(text);
+    expect(parsedAgain.contentHash).toBe(parsed.contentHash);
+  });
+
+  it("respects DOMAIN_MIN, DOMAIN_MAX, inline comments, and fallback filename", () => {
+    const text = buildCubeText(17, (r, g, b) => [r, g, b], {
+      title: "",
+      domainMin: [0.1, 0.1, 0.1],
+      domainMax: [0.9, 0.9, 0.9]
+    }).replace('TITLE ""', "# no title header");
+    const parsed = parseCubeLut(text, "Kodak_2383.cube");
+    expect(parsed.name).toBe("Kodak_2383");
+    expect(parsed.domainMin).toEqual([0.1, 0.1, 0.1]);
+    expect(parsed.domainMax).toEqual([0.9, 0.9, 0.9]);
+  });
+
+  it("rejects LUT_1D_SIZE with a clear error message", () => {
+    const text = "TITLE \"1D\"\nLUT_1D_SIZE 256\n0.0 0.0 0.0\n";
+    expect(() => parseCubeLut(text)).toThrow(/LUT_1D_SIZE/i);
+  });
+
+  it("rejects unsupported LUT_3D_SIZE values", () => {
+    const text = "LUT_3D_SIZE 9\n0 0 0\n";
+    expect(() => parseCubeLut(text)).toThrow(/Unsupported LUT_3D_SIZE/i);
+  });
+
+  it("rejects mismatched row counts with expected vs actual details", () => {
+    const text = "LUT_3D_SIZE 17\n0 0 0\n1 1 1\n";
+    expect(() => parseCubeLut(text)).toThrow(/Row count mismatch.*4913.*2/i);
+  });
+
+  it("rejects missing LUT_3D_SIZE and malformed RGB rows", () => {
+    expect(() => parseCubeLut("0 0 0\n1 1 1\n")).toThrow(/Missing LUT_3D_SIZE/i);
+    expect(() => parseCubeLut("LUT_3D_SIZE 17\n0.5 0.5\n")).toThrow(/Malformed .cube RGB row/i);
+    expect(() => parseCubeLut("LUT_3D_SIZE 17\n0.5 NaN 0.5\n")).toThrow(/non-numeric/i);
+  });
+
+  it("rejects inverted DOMAIN_MIN / DOMAIN_MAX", () => {
+    const text = buildCubeText(17, (r, g, b) => [r, g, b], {
+      domainMin: [1, 0, 0],
+      domainMax: [0, 1, 1]
+    });
+    expect(() => parseCubeLut(text)).toThrow(/DOMAIN_MAX must be greater than DOMAIN_MIN/i);
+  });
+});
+
+describe("sampleLut3DTetrahedral & applyPixelAdjustments", () => {
+  it("reproduces an affine 3D color transform accurately across all 6 tetrahedra", () => {
+    const transform = (r: number, g: number, b: number): [number, number, number] => [
+      0.15 + 0.65 * r + 0.1 * g,
+      0.08 + 0.12 * r + 0.72 * g + 0.05 * b,
+      0.05 + 0.85 * b
+    ];
+    const parsed = parseCubeLut(buildCubeText(17, transform));
+
+    // Sample interior points covering all 6 orderings of (fr, fg, fb)
+    const testPoints: Array<[number, number, number]> = [
+      [0.83, 0.52, 0.21], // fr >= fg >= fb
+      [0.83, 0.21, 0.52], // fr >= fb > fg
+      [0.52, 0.21, 0.83], // fb > fr >= fg
+      [0.21, 0.52, 0.83], // fb >= fg > fr
+      [0.21, 0.83, 0.52], // fg > fb >= fr
+      [0.52, 0.83, 0.21], // fg > fr > fb
+      [0.37, 0.37, 0.37]  // neutral gray diagonal
+    ];
+
+    const out: [number, number, number] = [0, 0, 0];
+    for (const [r, g, b] of testPoints) {
+      sampleLut3DTetrahedral(parsed, r, g, b, out);
+      const [er, eg, eb] = transform(r, g, b);
+      expect(Math.abs(out[0] - er)).toBeLessThan(1e-4);
+      expect(Math.abs(out[1] - eg)).toBeLessThan(1e-4);
+      expect(Math.abs(out[2] - eb)).toBeLessThan(1e-4);
+    }
+  });
+
+  it("applies cached 3D LUT in applyPixelAdjustments blended by intensity and never crashes when missing", () => {
+    const swapRb = parseCubeLut(buildCubeText(17, (r, g, b) => [b, g, r], { title: "Swap RB" }));
+    setCachedLut3D({
+      id: "lut-swap-rb",
+      name: swapRb.name,
+      size: swapRb.size,
+      domainMin: swapRb.domainMin,
+      domainMax: swapRb.domainMax,
+      data: swapRb.data,
+      contentHash: swapRb.contentHash,
+      createdAt: 1
+    });
+
+    const src = new Uint8ClampedArray([200, 100, 40, 255]);
+
+    const fullAdj: AdjustmentValues = {
+      ...DEFAULT_ADJUSTMENTS,
+      lut: { id: "lut-swap-rb", name: "Swap RB", contentHash: swapRb.contentHash, intensity: 100 }
+    };
+    expect(isDefaultAdjustments(fullAdj)).toBe(false);
+    expect(countModifiedAdjustments(fullAdj)).toBe(1);
+
+    const outFull = applyPixelAdjustments(src, 1, 1, fullAdj);
+    expect(outFull[0]).toBe(40);
+    expect(outFull[1]).toBe(100);
+    expect(outFull[2]).toBe(200);
+    expect(outFull[3]).toBe(255);
+
+    const halfAdj: AdjustmentValues = {
+      ...DEFAULT_ADJUSTMENTS,
+      lut: { id: "lut-swap-rb", name: "Swap RB", contentHash: swapRb.contentHash, intensity: 50 }
+    };
+    const outHalf = applyPixelAdjustments(src, 1, 1, halfAdj);
+    expect(outHalf[0]).toBe(120);
+    expect(outHalf[1]).toBe(100);
+    expect(outHalf[2]).toBe(120);
+
+    // Missing LUT ID does not throw and leaves pixels unchanged
+    const missingAdj: AdjustmentValues = {
+      ...DEFAULT_ADJUSTMENTS,
+      lut: { id: "lut-does-not-exist", name: "Missing", contentHash: "0000000000000000", intensity: 100 }
+    };
+    const outMissing = applyPixelAdjustments(src, 1, 1, missingAdj);
+    expect(Array.from(outMissing)).toEqual([200, 100, 40, 255]);
+  });
+});
+
+describe("exportAdjustmentsToCubeLut & base64 encoding", () => {
+  it("exports a valid 33×33×33 .cube file that round-trips with matching color output and excludes spatial effects", () => {
+    const grade: AdjustmentValues = {
+      ...DEFAULT_ADJUSTMENTS,
+      exposure: 15,
+      contrast: 22,
+      saturation: -18,
+      temperature: 14,
+      blur: 8,
+      pixelate: 10,
+      vignette: 65
+    };
+
+    const cubeText = exportAdjustmentsToCubeLut(grade, { title: "Warm Film", size: 33 });
+    const parsed = parseCubeLut(cubeText);
+    expect(parsed.size).toBe(33);
+    expect(parsed.name).toBe("Warm Film");
+    expect(parsed.data.length).toBe(33 * 33 * 33 * 3);
+
+    setCachedLut3D({
+      id: "lut-baked",
+      name: parsed.name,
+      size: parsed.size,
+      domainMin: parsed.domainMin,
+      domainMax: parsed.domainMax,
+      data: parsed.data,
+      contentHash: parsed.contentHash,
+      createdAt: 1
+    });
+
+    // Compare color-only pipeline vs baked 3D LUT across varied pixels
+    const samplePixels = new Uint8ClampedArray([
+      0, 0, 0, 255,
+      255, 255, 255, 255,
+      180, 95, 60, 255,
+      45, 130, 210, 255
+    ]);
+    const colorOnlyGrade: AdjustmentValues = { ...grade, blur: 0, pixelate: 1, vignette: 0 };
+    const directOut = applyPixelAdjustments(samplePixels, 4, 1, colorOnlyGrade);
+    const bakedOut = applyPixelAdjustments(samplePixels, 4, 1, {
+      ...DEFAULT_ADJUSTMENTS,
+      lut: { id: "lut-baked", name: parsed.name, contentHash: parsed.contentHash, intensity: 100 }
+    });
+
+    for (let i = 0; i < samplePixels.length; i++) {
+      expect(Math.abs(bakedOut[i] - directOut[i])).toBeLessThanOrEqual(2);
+    }
+
+    // Re-serializing parsed LUT preserves content hash
+    const reserialized = serializeCubeLut(parsed, parsed.name);
+    const reparsed = parseCubeLut(reserialized);
+    expect(reparsed.contentHash).toBe(parsed.contentHash);
+  });
+
+  it("round-trips Float32Array payloads via base64 without data loss", () => {
+    const data = new Float32Array(17 * 17 * 17 * 3);
+    for (let i = 0; i < data.length; i++) {
+      data[i] = (i % 97) / 96;
+    }
+    const encoded = encodeLutDataBase64(data);
+    const decoded = decodeLutDataBase64(encoded, data.length);
+    expect(decoded.length).toBe(data.length);
+    expect(computeLutContentHash(17, [0, 0, 0], [1, 1, 1], decoded)).toBe(
+      computeLutContentHash(17, [0, 0, 0], [1, 1, 1], data)
+    );
+  });
+});

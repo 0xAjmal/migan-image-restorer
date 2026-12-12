@@ -16,6 +16,7 @@ import {
   type AdjustmentValues,
   type ResizeMode
 } from "./imageOps";
+import { ensureLutHydrated } from "./lutStorage";
 import { buildDeterministicOutputName, deduplicateFilenames } from "./zipPackager";
 
 export const BATCH_MAX_SOURCE_PIXELS = 64_000_000;
@@ -273,6 +274,7 @@ export interface BatchRunnerDeps {
     recipe: BatchRecipe
   ) => Promise<{ blob: Blob; width: number; height: number }>;
   applyColor?: (canvas: HTMLCanvasElement, adj: AdjustmentValues) => HTMLCanvasElement;
+  hydrateLut?: (id: string) => Promise<unknown>;
   applySharpen?: (
     canvas: HTMLCanvasElement,
     detailAmount: number,
@@ -1007,6 +1009,12 @@ export class BatchQueueRunner {
         // Step 2: Color & Tone adjustments
         if (recipe.color.enabled && !isDefaultAdjustments(recipe.color.adjustments)) {
           onItemUpdate(item.id, { progress: 36, stageLabel: "Color & Tone…" });
+          const lutId = recipe.color.adjustments.lut?.id;
+          if (lutId) {
+            const hydrateLutFn = this.deps.hydrateLut ?? ensureLutHydrated;
+            await hydrateLutFn(lutId);
+            if (signal.aborted) throw new BatchCancelledError();
+          }
           const next = applyColorFn(workingCanvas, recipe.color.adjustments);
           if (next !== workingCanvas) releaseCanvas(workingCanvas);
           workingCanvas = next;
