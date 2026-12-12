@@ -55,8 +55,32 @@ function isColorWithinThreshold(
   return distSq9 <= thresholdSq9;
 }
 
+export interface FloodFillScratch {
+  matched: Uint8Array;
+  stack: Int32Array;
+}
+
+const DEFAULT_FLOOD_FILL_STACK_CAPACITY = 1024;
+const MIN_FLOOD_FILL_STACK_CAPACITY = 64;
+
+/**
+ * Allocates reusable scratch buffers for repeated `computeFloodFillMask` calls.
+ */
+export function createFloodFillScratch(
+  pixelCount = 0,
+  initialStackCapacity = DEFAULT_FLOOD_FILL_STACK_CAPACITY
+): FloodFillScratch {
+  const safePixels = Math.max(0, Math.floor(pixelCount));
+  const safeStack = Math.max(MIN_FLOOD_FILL_STACK_CAPACITY, Math.floor(initialStackCapacity));
+  return {
+    matched: new Uint8Array(safePixels),
+    stack: new Int32Array(safeStack)
+  };
+}
+
 /**
  * 4-connected contiguous flood-fill from (seedX, seedY) using perceptual color distance.
+ * Uses horizontal scanline span filling and optional reusable scratch buffers.
  * Returns a tightly bounded MaskPatch or null if seed is out of bounds.
  */
 export function computeFloodFillMask(
@@ -65,7 +89,8 @@ export function computeFloodFillMask(
   height: number,
   seedX: number,
   seedY: number,
-  tolerance: number
+  tolerance: number,
+  scratch?: FloodFillScratch
 ): MaskPatch | null {
   const sx = Math.floor(seedX);
   const sy = Math.floor(seedY);
@@ -74,79 +99,140 @@ export function computeFloodFillMask(
   }
 
   const total = width * height;
-  const seedIdx = sy * width + sx;
-  const seedOff = seedIdx * 4;
+  const seedOff = (sy * width + sx) * 4;
   const sr = imageRgba[seedOff];
   const sg = imageRgba[seedOff + 1];
   const sb = imageRgba[seedOff + 2];
   const sa = imageRgba[seedOff + 3];
   const { threshold, thresholdSq9 } = colorThresholdSq9(tolerance);
 
-  const visited = new Uint8Array(total);
-  const matched = new Uint8Array(total);
-  const queue = new Int32Array(total);
+  let matched: Uint8Array;
+  let stack: Int32Array;
+  if (scratch) {
+    if (scratch.matched.length < total) {
+      scratch.matched = new Uint8Array(total);
+    }
+    if (scratch.stack.length < MIN_FLOOD_FILL_STACK_CAPACITY) {
+      scratch.stack = new Int32Array(DEFAULT_FLOOD_FILL_STACK_CAPACITY);
+    }
+    matched = scratch.matched;
+    stack = scratch.stack;
+  } else {
+    matched = new Uint8Array(total);
+    stack = new Int32Array(DEFAULT_FLOOD_FILL_STACK_CAPACITY);
+  }
 
-  let head = 0;
-  let tail = 0;
-  visited[seedIdx] = 1;
-  matched[seedIdx] = 1;
-  queue[tail++] = seedIdx;
+  let sp = 0;
+  matched[sy * width + sx] = 1;
+  stack[sp++] = sx;
+  stack[sp++] = sx;
+  stack[sp++] = sy;
 
   let minX = sx;
   let maxX = sx;
   let minY = sy;
   let maxY = sy;
 
-  while (head < tail) {
-    const cur = queue[head++];
-    const x = cur % width;
-    const y = (cur - x) / width;
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
+  while (sp > 0) {
+    const y = stack[--sp];
+    const spanRight = stack[--sp];
+    const spanLeft = stack[--sp];
+    const rowBase = y * width;
+
+    // Expand span left beyond already-marked [spanLeft..spanRight]
+    let left = spanLeft;
+    while (
+      left > 0 &&
+      !matched[rowBase + left - 1] &&
+      isColorWithinThreshold(imageRgba, (rowBase + left - 1) * 4, sr, sg, sb, sa, threshold, thresholdSq9)
+    ) {
+      left--;
+    }
+    if (left < spanLeft) {
+      matched.fill(1, rowBase + left, rowBase + spanLeft);
+    }
+
+    // Expand span right beyond already-marked [spanLeft..spanRight]
+    let right = spanRight;
+    while (
+      right + 1 < width &&
+      !matched[rowBase + right + 1] &&
+      isColorWithinThreshold(imageRgba, (rowBase + right + 1) * 4, sr, sg, sb, sa, threshold, thresholdSq9)
+    ) {
+      right++;
+    }
+    if (right > spanRight) {
+      matched.fill(1, rowBase + spanRight + 1, rowBase + right + 1);
+    }
+
+    // Update bounds once per span
+    if (left < minX) minX = left;
+    if (right > maxX) maxX = right;
     if (y < minY) minY = y;
     if (y > maxY) maxY = y;
 
-    // Left
-    if (x > 0) {
-      const n = cur - 1;
-      if (!visited[n]) {
-        visited[n] = 1;
-        if (isColorWithinThreshold(imageRgba, n * 4, sr, sg, sb, sa, threshold, thresholdSq9)) {
-          matched[n] = 1;
-          queue[tail++] = n;
-        }
-      }
-    }
-    // Right
-    if (x + 1 < width) {
-      const n = cur + 1;
-      if (!visited[n]) {
-        visited[n] = 1;
-        if (isColorWithinThreshold(imageRgba, n * 4, sr, sg, sb, sa, threshold, thresholdSq9)) {
-          matched[n] = 1;
-          queue[tail++] = n;
-        }
-      }
-    }
-    // Up
+    // Scan row above for unmatched matching runs
     if (y > 0) {
-      const n = cur - width;
-      if (!visited[n]) {
-        visited[n] = 1;
-        if (isColorWithinThreshold(imageRgba, n * 4, sr, sg, sb, sa, threshold, thresholdSq9)) {
-          matched[n] = 1;
-          queue[tail++] = n;
+      const ny = y - 1;
+      const nRowBase = rowBase - width;
+      let nx = left;
+      while (nx <= right) {
+        const nIdx = nRowBase + nx;
+        if (!matched[nIdx] && isColorWithinThreshold(imageRgba, nIdx * 4, sr, sg, sb, sa, threshold, thresholdSq9)) {
+          const runStart = nx++;
+          while (
+            nx <= right &&
+            !matched[nRowBase + nx] &&
+            isColorWithinThreshold(imageRgba, (nRowBase + nx) * 4, sr, sg, sb, sa, threshold, thresholdSq9)
+          ) {
+            nx++;
+          }
+          const runEnd = nx - 1;
+          matched.fill(1, nRowBase + runStart, nRowBase + runEnd + 1);
+          if (sp + 3 > stack.length) {
+            const next = new Int32Array(stack.length * 2);
+            next.set(stack);
+            stack = next;
+            if (scratch) scratch.stack = next;
+          }
+          stack[sp++] = runStart;
+          stack[sp++] = runEnd;
+          stack[sp++] = ny;
+        } else {
+          nx++;
         }
       }
     }
-    // Down
+
+    // Scan row below for unmatched matching runs
     if (y + 1 < height) {
-      const n = cur + width;
-      if (!visited[n]) {
-        visited[n] = 1;
-        if (isColorWithinThreshold(imageRgba, n * 4, sr, sg, sb, sa, threshold, thresholdSq9)) {
-          matched[n] = 1;
-          queue[tail++] = n;
+      const ny = y + 1;
+      const nRowBase = rowBase + width;
+      let nx = left;
+      while (nx <= right) {
+        const nIdx = nRowBase + nx;
+        if (!matched[nIdx] && isColorWithinThreshold(imageRgba, nIdx * 4, sr, sg, sb, sa, threshold, thresholdSq9)) {
+          const runStart = nx++;
+          while (
+            nx <= right &&
+            !matched[nRowBase + nx] &&
+            isColorWithinThreshold(imageRgba, (nRowBase + nx) * 4, sr, sg, sb, sa, threshold, thresholdSq9)
+          ) {
+            nx++;
+          }
+          const runEnd = nx - 1;
+          matched.fill(1, nRowBase + runStart, nRowBase + runEnd + 1);
+          if (sp + 3 > stack.length) {
+            const next = new Int32Array(stack.length * 2);
+            next.set(stack);
+            stack = next;
+            if (scratch) scratch.stack = next;
+          }
+          stack[sp++] = runStart;
+          stack[sp++] = runEnd;
+          stack[sp++] = ny;
+        } else {
+          nx++;
         }
       }
     }
@@ -155,9 +241,18 @@ export function computeFloodFillMask(
   const rw = maxX - minX + 1;
   const rh = maxY - minY + 1;
   const data = new Uint8Array(rw * rh);
-  for (let row = 0; row < rh; row++) {
-    const srcStart = (minY + row) * width + minX;
-    data.set(matched.subarray(srcStart, srcStart + rw), row * rw);
+  if (scratch) {
+    for (let row = 0; row < rh; row++) {
+      const srcStart = (minY + row) * width + minX;
+      const srcEnd = srcStart + rw;
+      data.set(matched.subarray(srcStart, srcEnd), row * rw);
+      matched.fill(0, srcStart, srcEnd);
+    }
+  } else {
+    for (let row = 0; row < rh; row++) {
+      const srcStart = (minY + row) * width + minX;
+      data.set(matched.subarray(srcStart, srcStart + rw), row * rw);
+    }
   }
   return { rect: { x: minX, y: minY, w: rw, h: rh }, data };
 }
