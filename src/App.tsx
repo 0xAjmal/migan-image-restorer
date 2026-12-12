@@ -2089,6 +2089,7 @@ export default function App() {
         const resultOpen = showResult || showResultRef.current;
         const action = resolveUndoRedoAction(direction, {
           workspace,
+          tool,
           busy: busy || batchRunning,
           showExport,
           showResult: resultOpen,
@@ -2111,6 +2112,8 @@ export default function App() {
           else if (action === "redo-edit") redoEdit();
         } else if (
           workspace === "restore" &&
+          tool !== "clone" &&
+          tool !== "heal" &&
           !e.altKey &&
           direction === "undo" &&
           !(busy || batchRunning) &&
@@ -6985,8 +6988,8 @@ export default function App() {
                   className="subtle small-btn toolbar-desktop-only"
                   onClick={undoEdit}
                   disabled={!canUndoEdit || anyBusy}
-                  title={formatEditHistoryTooltip("undo", undoEditLabel, workspace)}
-                  aria-label={formatEditHistoryTooltip("undo", undoEditLabel, workspace)}
+                  title={formatEditHistoryTooltip("undo", undoEditLabel, workspace, tool)}
+                  aria-label={formatEditHistoryTooltip("undo", undoEditLabel, workspace, tool)}
                 >
                   ↶ Undo
                 </button>
@@ -6994,8 +6997,8 @@ export default function App() {
                   className="subtle small-btn toolbar-desktop-only"
                   onClick={redoEdit}
                   disabled={!canRedoEdit || anyBusy}
-                  title={formatEditHistoryTooltip("redo", redoEditLabel, workspace)}
-                  aria-label={formatEditHistoryTooltip("redo", redoEditLabel, workspace)}
+                  title={formatEditHistoryTooltip("redo", redoEditLabel, workspace, tool)}
+                  aria-label={formatEditHistoryTooltip("redo", redoEditLabel, workspace, tool)}
                 >
                   ↷ Redo
                 </button>
