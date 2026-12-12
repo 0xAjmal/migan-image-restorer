@@ -21,6 +21,55 @@ export const KROMA_ARCHIVE_EXTENSION = ".kroma";
 export const KROMA_MANIFEST_NAME = "manifest.json";
 export const KROMA_ARCHIVE_FORMAT = "kroma-project";
 
+export const SAFE_RASTER_MIME_TYPES = new Set<string>([
+  "image/png",
+  "image/jpeg",
+  "image/webp"
+]);
+
+export type SafeRasterMimeType = "image/png" | "image/jpeg" | "image/webp";
+
+export function normalizeSafeRasterMimeType(mime: unknown): SafeRasterMimeType | null {
+  if (typeof mime !== "string") {
+    return null;
+  }
+  const baseType = mime.trim().toLowerCase().split(";")[0].trim();
+  if (!SAFE_RASTER_MIME_TYPES.has(baseType)) {
+    return null;
+  }
+  return baseType as SafeRasterMimeType;
+}
+
+export function isSafeRasterMimeType(mime: unknown): boolean {
+  return normalizeSafeRasterMimeType(mime) !== null;
+}
+
+function validateArchiveMimeType(
+  raw: unknown,
+  fallback: SafeRasterMimeType,
+  label: string
+): SafeRasterMimeType {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== "string") {
+    throw new ProjectArchiveError(
+      `Invalid .kroma project file: ${label} has a non-string MIME type.`
+    );
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "") {
+    return fallback;
+  }
+  const baseType = trimmed.split(";")[0].trim();
+  if (!SAFE_RASTER_MIME_TYPES.has(baseType)) {
+    throw new ProjectArchiveError(
+      `Invalid .kroma project file: unsupported MIME type "${baseType || trimmed}" for ${label}.`
+    );
+  }
+  return baseType as SafeRasterMimeType;
+}
+
 const VALID_WORKSPACES = new Set<WorkspaceTab>([
   "restore",
   "edit",
@@ -412,12 +461,13 @@ export async function deserializeProjectArchive(
       throw new ProjectArchiveError(`Invalid .kroma project file: malformed edit state at index ${idx}.`);
     }
     validateDimensions(state.width, state.height, `edit state ${idx}`, maxSourcePixels);
+    const mimeType = validateArchiveMimeType(state.mimeType, "image/png", `edit state ${idx}`);
     const entryBlob = entries.get(state.file);
     if (!entryBlob || entryBlob.size === 0) {
       throw new ProjectArchiveError(`Invalid .kroma project file: missing image payload "${state.file}".`);
     }
     return {
-      imageBlob: entryBlob.slice(0, entryBlob.size, state.mimeType || "image/png"),
+      imageBlob: entryBlob.slice(0, entryBlob.size, mimeType),
       width: state.width,
       height: state.height,
       crop: state.crop,
@@ -426,23 +476,31 @@ export async function deserializeProjectArchive(
   });
 
   let checkpointBlob: Blob | undefined;
-  if (m.document.mask.checkpointFile) {
+  if (m.document.mask.checkpointFile !== undefined) {
+    if (typeof m.document.mask.checkpointFile !== "string" || !m.document.mask.checkpointFile) {
+      throw new ProjectArchiveError("Invalid .kroma project file: malformed mask checkpoint metadata.");
+    }
+    const checkpointMimeType = validateArchiveMimeType(
+      m.document.mask.checkpointMimeType,
+      "image/png",
+      "mask checkpoint"
+    );
     const cpBlob = entries.get(m.document.mask.checkpointFile);
     if (!cpBlob || cpBlob.size === 0) {
       throw new ProjectArchiveError(
         `Invalid .kroma project file: missing mask checkpoint "${m.document.mask.checkpointFile}".`
       );
     }
-    checkpointBlob = cpBlob.slice(
-      0,
-      cpBlob.size,
-      m.document.mask.checkpointMimeType || "image/png"
-    );
+    checkpointBlob = cpBlob.slice(0, cpBlob.size, checkpointMimeType);
   }
 
   let result: PersistedSession["result"];
-  if (m.result) {
+  if (m.result !== undefined) {
+    if (!m.result || typeof m.result !== "object" || typeof m.result.file !== "string") {
+      throw new ProjectArchiveError("Invalid .kroma project file: malformed result metadata.");
+    }
     validateDimensions(m.result.width, m.result.height, "result image", maxSourcePixels);
+    const resultMimeType = validateArchiveMimeType(m.result.mimeType, "image/png", "result image");
     const resBlob = entries.get(m.result.file);
     if (!resBlob || resBlob.size === 0) {
       throw new ProjectArchiveError(
@@ -450,7 +508,7 @@ export async function deserializeProjectArchive(
       );
     }
     result = {
-      blob: resBlob.slice(0, resBlob.size, m.result.mimeType || "image/png"),
+      blob: resBlob.slice(0, resBlob.size, resultMimeType),
       width: m.result.width,
       height: m.result.height,
       showResult: Boolean(m.result.showResult)
@@ -458,14 +516,18 @@ export async function deserializeProjectArchive(
   }
 
   let thumbnailBlob: Blob | undefined;
-  if (m.thumbnail) {
+  if (m.thumbnail !== undefined) {
+    if (!m.thumbnail || typeof m.thumbnail !== "object" || typeof m.thumbnail.file !== "string") {
+      throw new ProjectArchiveError("Invalid .kroma project file: malformed thumbnail metadata.");
+    }
+    const thumbnailMimeType = validateArchiveMimeType(
+      m.thumbnail.mimeType,
+      "image/jpeg",
+      "thumbnail"
+    );
     const thumbBlob = entries.get(m.thumbnail.file);
     if (thumbBlob && thumbBlob.size > 0) {
-      thumbnailBlob = thumbBlob.slice(
-        0,
-        thumbBlob.size,
-        m.thumbnail.mimeType || "image/jpeg"
-      );
+      thumbnailBlob = thumbBlob.slice(0, thumbBlob.size, thumbnailMimeType);
     }
   }
 

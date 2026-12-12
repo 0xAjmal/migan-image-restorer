@@ -4,9 +4,11 @@ import {
   buildKromaFileName,
   deserializeProjectArchive,
   isKromaArchiveFile,
+  isSafeRasterMimeType,
   KROMA_ARCHIVE_FORMAT,
   KROMA_MANIFEST_NAME,
   ProjectArchiveError,
+  SAFE_RASTER_MIME_TYPES,
   serializeProjectArchive
 } from "./projectArchive";
 import { createZipBlob } from "./zipPackager";
@@ -367,5 +369,219 @@ describe("projectArchive", () => {
     }
 
     expect(maxGapMs).toBeLessThan(50);
+  });
+
+  describe("MIME type allowlist", () => {
+    function buildManifest(overrides: {
+      stateMimeType?: unknown;
+      checkpointMimeType?: unknown;
+      resultMimeType?: unknown;
+      thumbnailMimeType?: unknown;
+      resultOverride?: unknown;
+      thumbnailOverride?: unknown;
+    } = {}) {
+      const state: Record<string, unknown> = {
+        file: "states/state-0.png",
+        width: 100,
+        height: 100
+      };
+      if ("stateMimeType" in overrides) {
+        if (overrides.stateMimeType !== undefined) {
+          state.mimeType = overrides.stateMimeType;
+        }
+      } else {
+        state.mimeType = "image/png";
+      }
+
+      const mask: Record<string, unknown> = {
+        commands: [],
+        commandIdx: 0,
+        checkpointFile: "mask/checkpoint.png"
+      };
+      if ("checkpointMimeType" in overrides) {
+        if (overrides.checkpointMimeType !== undefined) {
+          mask.checkpointMimeType = overrides.checkpointMimeType;
+        }
+      } else {
+        mask.checkpointMimeType = "image/png";
+      }
+
+      const result: unknown =
+        "resultOverride" in overrides
+          ? overrides.resultOverride
+          : (() => {
+              const r: Record<string, unknown> = {
+                file: "result.png",
+                width: 100,
+                height: 100,
+                showResult: true
+              };
+              if ("resultMimeType" in overrides) {
+                if (overrides.resultMimeType !== undefined) {
+                  r.mimeType = overrides.resultMimeType;
+                }
+              } else {
+                r.mimeType = "image/png";
+              }
+              return r;
+            })();
+
+      const thumbnail: unknown =
+        "thumbnailOverride" in overrides
+          ? overrides.thumbnailOverride
+          : (() => {
+              const t: Record<string, unknown> = {
+                file: "thumbnail.jpg"
+              };
+              if ("thumbnailMimeType" in overrides) {
+                if (overrides.thumbnailMimeType !== undefined) {
+                  t.mimeType = overrides.thumbnailMimeType;
+                }
+              } else {
+                t.mimeType = "image/jpeg";
+              }
+              return t;
+            })();
+
+      return {
+        format: KROMA_ARCHIVE_FORMAT,
+        schemaVersion: SESSION_SCHEMA_VERSION,
+        workspace: "restore",
+        document: {
+          id: "1",
+          original: { fileName: "sample.png", width: 100, height: 100, format: "image/png" },
+          working: { width: 100, height: 100 },
+          operations: [],
+          mask
+        },
+        editStates: [state],
+        editStateIdx: 0,
+        result,
+        thumbnail
+      };
+    }
+
+    async function packManifest(manifest: unknown): Promise<Blob> {
+      return createZipBlob([
+        { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+        { name: "states/state-0.png", blob: new Blob([makeBytes("state")]) },
+        { name: "mask/checkpoint.png", blob: new Blob([makeBytes("checkpoint")]) },
+        { name: "result.png", blob: new Blob([makeBytes("result")]) },
+        { name: "thumbnail.jpg", blob: new Blob([makeBytes("thumb")]) }
+      ]);
+    }
+
+    it("rejects image/svg+xml, text/html, parameterized unsafe types, and non-string MIME values across all blob paths", async () => {
+      const badValues: unknown[] = [
+        "image/svg+xml",
+        "text/html",
+        "image/svg+xml; charset=utf-8",
+        "TEXT/HTML; charset=utf-8",
+        "application/javascript",
+        "; charset=utf-8",
+        null,
+        123,
+        { type: "image/png" },
+        ["image/png"]
+      ];
+
+      for (const bad of badValues) {
+        await expect(
+          deserializeProjectArchive(await packManifest(buildManifest({ stateMimeType: bad })))
+        ).rejects.toThrow(ProjectArchiveError);
+
+        await expect(
+          deserializeProjectArchive(await packManifest(buildManifest({ checkpointMimeType: bad })))
+        ).rejects.toThrow(ProjectArchiveError);
+
+        await expect(
+          deserializeProjectArchive(await packManifest(buildManifest({ resultMimeType: bad })))
+        ).rejects.toThrow(ProjectArchiveError);
+
+        await expect(
+          deserializeProjectArchive(await packManifest(buildManifest({ thumbnailMimeType: bad })))
+        ).rejects.toThrow(ProjectArchiveError);
+      }
+    });
+
+    it("rejects malformed result and thumbnail manifest entries", async () => {
+      for (const malformed of [null, "result.png", 42, {}, { file: 123 }]) {
+        await expect(
+          deserializeProjectArchive(await packManifest(buildManifest({ resultOverride: malformed })))
+        ).rejects.toThrow(ProjectArchiveError);
+
+        await expect(
+          deserializeProjectArchive(
+            await packManifest(buildManifest({ thumbnailOverride: malformed }))
+          )
+        ).rejects.toThrow(ProjectArchiveError);
+      }
+    });
+
+    it("accepts and normalizes valid image/png, image/jpeg, and image/webp MIME types including uppercase and parameters", async () => {
+      const zip = await packManifest(
+        buildManifest({
+          stateMimeType: "  IMAGE/PNG  ",
+          checkpointMimeType: "image/webp; charset=binary",
+          resultMimeType: "Image/Jpeg; quality=90",
+          thumbnailMimeType: "IMAGE/WEBP"
+        })
+      );
+
+      const session = await deserializeProjectArchive(zip);
+      expect(session.editStates[0].imageBlob.type).toBe("image/png");
+      expect(session.document.mask.checkpointBlob?.type).toBe("image/webp");
+      expect(session.result?.blob.type).toBe("image/jpeg");
+      expect(session.thumbnailBlob?.type).toBe("image/webp");
+
+      for (const observed of [
+        session.editStates[0].imageBlob.type,
+        session.document.mask.checkpointBlob?.type ?? "",
+        session.result?.blob.type ?? "",
+        session.thumbnailBlob?.type ?? ""
+      ]) {
+        expect(SAFE_RASTER_MIME_TYPES.has(observed)).toBe(true);
+      }
+    });
+
+    it("falls back to safe defaults when mimeType fields are omitted or empty", async () => {
+      const omittedZip = await packManifest(
+        buildManifest({
+          stateMimeType: undefined,
+          checkpointMimeType: undefined,
+          resultMimeType: undefined,
+          thumbnailMimeType: undefined
+        })
+      );
+      const omittedSession = await deserializeProjectArchive(omittedZip);
+      expect(omittedSession.editStates[0].imageBlob.type).toBe("image/png");
+      expect(omittedSession.document.mask.checkpointBlob?.type).toBe("image/png");
+      expect(omittedSession.result?.blob.type).toBe("image/png");
+      expect(omittedSession.thumbnailBlob?.type).toBe("image/jpeg");
+
+      const emptyZip = await packManifest(
+        buildManifest({
+          stateMimeType: "",
+          checkpointMimeType: "   ",
+          resultMimeType: "",
+          thumbnailMimeType: "  "
+        })
+      );
+      const emptySession = await deserializeProjectArchive(emptyZip);
+      expect(emptySession.editStates[0].imageBlob.type).toBe("image/png");
+      expect(emptySession.document.mask.checkpointBlob?.type).toBe("image/png");
+      expect(emptySession.result?.blob.type).toBe("image/png");
+      expect(emptySession.thumbnailBlob?.type).toBe("image/jpeg");
+    });
+
+    it("exposes isSafeRasterMimeType for UI blob URL guards", () => {
+      expect(isSafeRasterMimeType("image/png")).toBe(true);
+      expect(isSafeRasterMimeType("IMAGE/JPEG")).toBe(true);
+      expect(isSafeRasterMimeType("image/webp; charset=utf-8")).toBe(true);
+      expect(isSafeRasterMimeType("image/svg+xml")).toBe(false);
+      expect(isSafeRasterMimeType("text/html")).toBe(false);
+      expect(isSafeRasterMimeType("")).toBe(false);
+      expect(isSafeRasterMimeType(undefined)).toBe(false);
+    });
   });
 });

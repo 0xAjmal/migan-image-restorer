@@ -2886,7 +2886,16 @@ export default function App() {
       // Now safe to flush the current project and switch to the imported project
       await flushActiveSession();
 
-      // Generate thumbnail if missing in archive
+      // Decode and re-encode imported thumbnail so untrusted bytes are never persisted verbatim;
+      // fall back to generating a fresh thumbnail from the active canvas if missing or undecodable.
+      if (session.thumbnailBlob) {
+        try {
+          const thumbCanvas = await blobToCanvas(session.thumbnailBlob);
+          session.thumbnailBlob = await createThumbnailBlob(thumbCanvas, 96);
+        } catch {
+          session.thumbnailBlob = undefined;
+        }
+      }
       if (!session.thumbnailBlob) {
         const activeCanvas = canvases[Math.max(0, Math.min(session.editStateIdx, canvases.length - 1))];
         if (activeCanvas) {
