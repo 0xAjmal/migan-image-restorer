@@ -1,3 +1,5 @@
+import { computeInscribedRect } from "./perspective";
+
 export type ResizeMode = "fit" | "fill" | "stretch";
 export type ExpandBgMode = "edge" | "solid";
 
@@ -472,7 +474,15 @@ export function resizeCanvas(
   return out;
 }
 
-export function rotateCanvas(src: HTMLCanvasElement, angleDeg: number): HTMLCanvasElement {
+export interface RotateCanvasOptions {
+  autoCrop?: boolean;
+}
+
+export function rotateCanvas(
+  src: HTMLCanvasElement,
+  angleDeg: number,
+  options?: RotateCanvasOptions
+): HTMLCanvasElement {
   const rad = (angleDeg * Math.PI) / 180;
   const cos = Math.abs(Math.cos(rad));
   const sin = Math.abs(Math.sin(rad));
@@ -486,6 +496,10 @@ export function rotateCanvas(src: HTMLCanvasElement, angleDeg: number): HTMLCanv
   } else if (norm === 0 || norm === 180) {
     w = src.width;
     h = src.height;
+  } else if (options?.autoCrop) {
+    const inscribed = computeInscribedRect(src.width, src.height, angleDeg);
+    w = inscribed.w;
+    h = inscribed.h;
   } else {
     w = Math.max(1, Math.round(src.width * cos + src.height * sin));
     h = Math.max(1, Math.round(src.width * sin + src.height * cos));

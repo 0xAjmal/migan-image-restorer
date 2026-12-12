@@ -1,6 +1,6 @@
 import type { WorkspaceTab } from "../types/document";
 
-export type WorkspaceDraftKind = "comparison" | "cutout" | "outpaint" | "crop" | "text";
+export type WorkspaceDraftKind = "comparison" | "cutout" | "outpaint" | "crop" | "geometry" | "text";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
@@ -23,6 +23,7 @@ export interface WorkspaceDraftInspectionInput {
   outpaintCanvasModified?: boolean;
   cutoutActive: boolean;
   hasCropSelection: boolean;
+  hasGeometryDraft?: boolean;
   textActive: boolean;
 }
 
@@ -93,6 +94,16 @@ export function inspectWorkspaceDraft(
       title: "Unapplied crop selection",
       description:
         "You have an active crop selection on the canvas. Apply the crop or discard it before switching tabs.",
+      canApply: true
+    };
+  }
+
+  if (input.hasGeometryDraft) {
+    return {
+      kind: "geometry",
+      title: "Unapplied geometry transform",
+      description:
+        "You have unapplied straighten or perspective changes. Apply the transform or discard it before switching tabs.",
       canApply: true
     };
   }
