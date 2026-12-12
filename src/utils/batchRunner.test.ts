@@ -1567,7 +1567,7 @@ describe("Batch preset persistence and validation", () => {
     const storage = createMemoryStorage();
     const customRecipe: BatchRecipe = {
       ...DEFAULT_BATCH_RECIPE,
-      cutout: { enabled: true, threshold: 42, feather: 1.5 },
+      cutout: { ...DEFAULT_BATCH_RECIPE.cutout, enabled: true, threshold: 42, feather: 1.5 },
       watermark: {
         ...DEFAULT_BATCH_RECIPE.watermark,
         enabled: true,
@@ -1813,5 +1813,111 @@ describe("tonal recovery batch execution & colorPresets serialization", () => {
     };
     expect(loadCustomPresets(throwingStorage)).toEqual([]);
     expect(saveCustomPresets([createCustomPreset("Test", DEFAULT_ADJUSTMENTS)], throwingStorage)).toBe(false);
+  });
+
+  it("normalizes and persists batch cutout outline and trimToSubject options", () => {
+    const sanitized = sanitizeBatchRecipe({
+      cutout: {
+        enabled: true,
+        threshold: 55,
+        feather: 2,
+        outline: { enabled: true, width: 120, color: "#ff00aa", opacity: -10 },
+        trimToSubject: { enabled: true, padding: 999 }
+      }
+    });
+    expect(sanitized.cutout.outline).toEqual({
+      enabled: true,
+      width: 64,
+      color: "#ff00aa",
+      opacity: 0
+    });
+    expect(sanitized.cutout.trimToSubject).toEqual({
+      enabled: true,
+      padding: 256
+    });
+
+    // Legacy recipe without outline/trimToSubject defaults safely to disabled
+    const legacy = sanitizeBatchRecipe({
+      cutout: { enabled: true, threshold: 50, feather: 1 }
+    });
+    expect(legacy.cutout.outline?.enabled).toBe(false);
+    expect(legacy.cutout.trimToSubject?.enabled).toBe(false);
+  });
+
+  it("applies sticker outline and trim-to-subject during batch cutout execution", async () => {
+    const item = makeQueueItem("sticker-1", "product.png", 16, 16);
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      cutout: {
+        enabled: true,
+        threshold: 50,
+        feather: 0,
+        outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 },
+        trimToSubject: { enabled: true, padding: 2 }
+      }
+    };
+
+    let createdWidth = 0;
+    let createdHeight = 0;
+    let createdRgba: Uint8ClampedArray | null = null;
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => makeFakeCanvas(16, 16, "decoded"),
+      extractRgbaBuffer: () => {
+        const rgba = new Uint8ClampedArray(16 * 16 * 4);
+        for (let y = 6; y <= 9; y++) {
+          for (let x = 6; x <= 9; x++) {
+            const idx = (y * 16 + x) * 4;
+            rgba[idx] = 240;
+            rgba[idx + 1] = 60;
+            rgba[idx + 2] = 40;
+            rgba[idx + 3] = 255;
+          }
+        }
+        return rgba.buffer;
+      },
+      runCutoutWorker: async ({ width, height }) => {
+        const alpha = new Uint8ClampedArray(width * height);
+        for (let y = 6; y <= 9; y++) {
+          for (let x = 6; x <= 9; x++) {
+            alpha[y * width + x] = 255;
+          }
+        }
+        return { width, height, alpha: alpha.buffer };
+      },
+      runEnhanceWorker: async () => {
+        throw new Error("should not call enhance");
+      },
+      createCanvasFromRgba: (buf, w, h) => {
+        createdWidth = w;
+        createdHeight = h;
+        createdRgba = new Uint8ClampedArray(buf);
+        return makeFakeCanvas(w, h, "cutout-trimmed");
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const summary = await runner.run([item], recipe, () => {}, new AbortController().signal);
+    expect(summary.completed).toBe(1);
+    // 4x4 subject + 2px outline on each side = 8x8 + 2px trim padding on each side = 12x12
+    expect(createdWidth).toBe(12);
+    expect(createdHeight).toBe(12);
+    expect(createdRgba).not.toBeNull();
+    // Center pixel is red subject
+    const centerIdx = (6 * 12 + 6) * 4;
+    expect(createdRgba![centerIdx]).toBe(240);
+    expect(createdRgba![centerIdx + 3]).toBe(255);
+    // Pixel 1px outside subject (within 2px outline) is white
+    const outlineIdx = (6 * 12 + 3) * 4;
+    expect(createdRgba![outlineIdx]).toBe(255);
+    expect(createdRgba![outlineIdx + 1]).toBe(255);
+    expect(createdRgba![outlineIdx + 2]).toBe(255);
+    expect(createdRgba![outlineIdx + 3]).toBe(255);
+    // Outer trim padding corner (0,0) is transparent
+    expect(createdRgba![3]).toBe(0);
   });
 });

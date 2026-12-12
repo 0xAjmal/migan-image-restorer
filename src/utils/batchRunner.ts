@@ -1,6 +1,14 @@
 import { WorkerInferenceError, type WorkerErrorPayload } from "../types/inference";
 import { applySharpenAndGrain } from "./compositing";
-import { applyAlphaMatteToRgba, refineAlphaMatte } from "./cutout";
+import {
+  applyAlphaMatteToRgba,
+  compositeCutoutResult,
+  DEFAULT_CUTOUT_OUTLINE,
+  DEFAULT_CUTOUT_TRIM,
+  refineAlphaMatte,
+  type CutoutOutlineOptions,
+  type CutoutTrimOptions
+} from "./cutout";
 import { encodeCanvasWithTargetSize, type ExportFormat } from "./exportImage";
 import {
   applyCanvasAdjustments,
@@ -69,6 +77,8 @@ export interface BatchRecipe {
     enabled: boolean;
     threshold: number;
     feather: number;
+    outline?: CutoutOutlineOptions;
+    trimToSubject?: CutoutTrimOptions;
   };
   enhancement: {
     enabled: boolean;
@@ -118,7 +128,9 @@ export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
   cutout: {
     enabled: false,
     threshold: 50,
-    feather: 2
+    feather: 2,
+    outline: { ...DEFAULT_CUTOUT_OUTLINE },
+    trimToSubject: { ...DEFAULT_CUTOUT_TRIM }
   },
   enhancement: {
     enabled: false,
@@ -993,11 +1005,40 @@ export class BatchQueueRunner {
             recipe.cutout.threshold,
             recipe.cutout.feather
           );
-          const cutoutRgba = applyAlphaMatteToRgba(srcRgba, refinedMatte);
+          const outlineOpt = recipe.cutout.outline;
+          const trimOpt = recipe.cutout.trimToSubject;
+          const outlineActive = Boolean(
+            outlineOpt && outlineOpt.enabled && outlineOpt.width > 0 && outlineOpt.opacity > 0
+          );
+          const trimActive = Boolean(trimOpt && trimOpt.enabled);
+
+          let outRgba: Uint8ClampedArray;
+          let outWidth = cutoutRes.width;
+          let outHeight = cutoutRes.height;
+
+          if (outlineActive || trimActive) {
+            const composited = compositeCutoutResult(
+              srcRgba,
+              refinedMatte,
+              cutoutRes.width,
+              cutoutRes.height,
+              {
+                backdrop: { mode: "transparent" },
+                outline: outlineActive ? outlineOpt : undefined,
+                trim: trimActive ? trimOpt : undefined
+              }
+            );
+            outRgba = composited.rgba;
+            outWidth = composited.width;
+            outHeight = composited.height;
+          } else {
+            outRgba = applyAlphaMatteToRgba(srcRgba, refinedMatte);
+          }
+
           const next = createCanvasFromRgbaFn(
-            cutoutRgba.buffer as ArrayBuffer,
-            cutoutRes.width,
-            cutoutRes.height
+            outRgba.buffer as ArrayBuffer,
+            outWidth,
+            outHeight
           );
           releaseCanvas(workingCanvas);
           workingCanvas = next;
