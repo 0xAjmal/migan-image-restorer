@@ -395,6 +395,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .studio-main .canvas-frame { margin: 0; }
 .inspector { border-left: 1px solid var(--border-decorative-subtle); background: var(--surface-subbar); display: flex; flex-direction: column; max-height: clamp(404px, calc(100vh - 236px), 640px); overflow: hidden; }
 .insp-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+.insp-scroll:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -4px; box-shadow: inset 0 0 0 2px var(--focus-offset-bg); }
 .insp-section { flex-shrink: 0; border: 1px solid var(--border-decorative); border-radius: 10px; padding: 11px; background: var(--surface-card); display: flex; flex-direction: column; gap: 9px; }
 .insp-title { font: 700 11px Manrope; color: var(--text-heading); letter-spacing: .3px; }
 .accordion-card { padding: 0; gap: 0; overflow: hidden; }
