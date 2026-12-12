@@ -1,4 +1,5 @@
 import type { WorkspaceTab } from "../types/document";
+import { isAllowedRasterImageMimeType, normalizeImageMimeType } from "../utils/fileImport";
 
 export interface SampleImage {
   id: string;
@@ -92,6 +93,9 @@ export async function fetchSampleAsFile(
     throw new Error(`Sample "${sample.label}" is empty.`);
   }
 
-  const resolvedType = blob.type && blob.type.startsWith("image/") ? blob.type : sample.mimeType;
+  const resolvedType =
+    blob.type && isAllowedRasterImageMimeType(blob.type)
+      ? normalizeImageMimeType(blob.type)
+      : sample.mimeType;
   return new File([blob], sample.fileName, { type: resolvedType });
 }

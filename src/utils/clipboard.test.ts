@@ -93,6 +93,53 @@ describe("extractImageFromClipboardEvent", () => {
       })
     ).toBeNull();
   });
+
+  it("rejects image/svg+xml in clipboardData.items and clipboardData.files even with .png filename", () => {
+    const svgMarkup =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#000"/></svg>';
+    const svgNamedSvg = new File([svgMarkup], "sample.svg", { type: "image/svg+xml" });
+    const svgNamedPng = new File([svgMarkup], "sample.png", { type: "image/svg+xml" });
+
+    expect(
+      extractImageFromClipboardEvent({
+        clipboardData: {
+          items: [{ kind: "file", type: "image/svg+xml", getAsFile: () => svgNamedSvg }],
+          files: [svgNamedSvg]
+        }
+      })
+    ).toBeNull();
+
+    expect(
+      extractImageFromClipboardEvent({
+        clipboardData: {
+          items: [{ kind: "file", type: "image/svg+xml; charset=utf-8", getAsFile: () => svgNamedPng }],
+          files: [svgNamedPng]
+        }
+      })
+    ).toBeNull();
+
+    // Also rejects mismatched item type ("image/png") wrapping an SVG File
+    expect(
+      extractImageFromClipboardEvent({
+        clipboardData: {
+          items: [{ kind: "file", type: "image/png", getAsFile: () => svgNamedPng }],
+          files: [svgNamedPng]
+        }
+      })
+    ).toBeNull();
+
+    // Skips SVG item and extracts a valid raster image when both are present
+    const validPng = new File([new Uint8Array([1, 2, 3])], "safe.png", { type: "image/png" });
+    const extracted = extractImageFromClipboardEvent({
+      clipboardData: {
+        items: [
+          { kind: "file", type: "image/svg+xml", getAsFile: () => svgNamedSvg },
+          { kind: "file", type: "image/png", getAsFile: () => validPng }
+        ]
+      }
+    });
+    expect(extracted).toBe(validPng);
+  });
 });
 
 describe("readImageFromClipboard", () => {
@@ -143,6 +190,47 @@ describe("readImageFromClipboard", () => {
     await expect(readImageFromClipboard(nav)).rejects.toMatchObject({
       code: "no-image"
     });
+  });
+
+  it("rejects image/svg+xml clipboard items and prefers valid raster types when available", async () => {
+    const svgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg'/>"], {
+      type: "image/svg+xml"
+    });
+    const svgOnlyNav: NavigatorClipboardLike = {
+      clipboard: {
+        read: async () => [
+          {
+            types: ["image/svg+xml", "image/svg+xml; charset=utf-8"],
+            getType: async () => svgBlob
+          }
+        ]
+      }
+    };
+
+    await expect(readImageFromClipboard(svgOnlyNav)).rejects.toMatchObject({
+      code: "no-image"
+    });
+
+    const pngBlob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" });
+    const getType = vi.fn(async (type: string) => {
+      expect(type).toBe("image/png");
+      return pngBlob;
+    });
+    const mixedNav: NavigatorClipboardLike = {
+      clipboard: {
+        read: async () => [
+          {
+            types: ["image/svg+xml", "image/png"],
+            getType
+          }
+        ]
+      }
+    };
+
+    const file = await readImageFromClipboard(mixedNav);
+    expect(file.type).toBe("image/png");
+    expect(file.name).toBe("pasted-image.png");
+    expect(getType).toHaveBeenCalledWith("image/png");
   });
 
   it("maps NotAllowedError to permission-denied with Ctrl+V guidance", async () => {

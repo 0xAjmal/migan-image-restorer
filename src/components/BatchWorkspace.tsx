@@ -26,6 +26,7 @@ import {
   parseDimensionDraft
 } from "../utils/exportValidation";
 import { findMatchingPresetId, sanitizeAdjustments, type ColorPreset } from "../utils/colorPresets";
+import { isSupportedImageFile } from "../utils/fileImport";
 import {
   DEFAULT_ADJUSTMENTS,
   isDefaultCurves,
@@ -235,7 +236,7 @@ export function BatchWorkspace({
   }
 
   useEffect(() => {
-    if (!previewItem) {
+    if (!previewItem || !isSupportedImageFile(previewItem.file)) {
       setPreviewBeforeUrl(null);
       return;
     }

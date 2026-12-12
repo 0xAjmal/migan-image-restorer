@@ -1,18 +1,52 @@
 export const SUPPORTED_IMAGE_EXTENSION_RE = /\.(png|jpe?g|webp|bmp)$/i;
 
+export const SUPPORTED_RASTER_IMAGE_MIME_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/bmp",
+  "image/gif",
+  "image/avif"
+] as const;
+
+export type SupportedRasterImageMimeType = (typeof SUPPORTED_RASTER_IMAGE_MIME_TYPES)[number];
+
+export const SUPPORTED_RASTER_IMAGE_ACCEPT = SUPPORTED_RASTER_IMAGE_MIME_TYPES.join(",");
+
+const SUPPORTED_RASTER_IMAGE_MIME_SET: ReadonlySet<string> = new Set(
+  SUPPORTED_RASTER_IMAGE_MIME_TYPES
+);
+
 export interface FileLike {
   name: string;
   type: string;
 }
 
+export function normalizeImageMimeType(mimeType: string): string {
+  return mimeType.trim().toLowerCase().split(";")[0].trim();
+}
+
+export function isAllowedRasterImageMimeType(mimeType: string): boolean {
+  const normalized = normalizeImageMimeType(mimeType);
+  return normalized.length > 0 && SUPPORTED_RASTER_IMAGE_MIME_SET.has(normalized);
+}
+
 export function isSupportedImageFile(file: FileLike): boolean {
-  return file.type.startsWith("image/") || SUPPORTED_IMAGE_EXTENSION_RE.test(file.name);
+  const rawType = file.type.trim();
+  if (rawType.length > 0) {
+    return isAllowedRasterImageMimeType(rawType);
+  }
+  return SUPPORTED_IMAGE_EXTENSION_RE.test(file.name);
 }
 
 export function resolveImageMimeType(file: FileLike): string {
-  const rawType = file.type.trim().toLowerCase();
-  if (rawType.startsWith("image/")) {
-    return rawType.split(";")[0].trim();
+  const rawType = file.type.trim();
+  if (rawType.length > 0) {
+    const normalized = normalizeImageMimeType(rawType);
+    if (SUPPORTED_RASTER_IMAGE_MIME_SET.has(normalized)) {
+      return normalized;
+    }
+    return "image/png";
   }
   const extMatch = file.name.toLowerCase().match(/\.([a-z0-9]+)$/);
   switch (extMatch?.[1]) {
@@ -26,7 +60,7 @@ export function resolveImageMimeType(file: FileLike): string {
     case "bmp":
       return "image/bmp";
     default:
-      return rawType || "image/png";
+      return "image/png";
   }
 }
 
