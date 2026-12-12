@@ -1,4 +1,5 @@
 import {
+  MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type MaskCommand,
   type PersistedSession,
@@ -1011,11 +1012,33 @@ export async function createThumbnailBlob(
   }
 }
 
-export async function blobToCanvas(blob: Blob): Promise<HTMLCanvasElement> {
+export class ImagePixelLimitError extends Error {
+  readonly width: number;
+  readonly height: number;
+  readonly maxPixels: number;
+
+  constructor(width: number, height: number, maxPixels: number) {
+    super(
+      `Image (${width.toLocaleString()} × ${height.toLocaleString()}) exceeds the ${(maxPixels / 1e6).toFixed(0)} MP browser memory limit.`
+    );
+    this.name = "ImagePixelLimitError";
+    this.width = width;
+    this.height = height;
+    this.maxPixels = maxPixels;
+  }
+}
+
+export async function blobToCanvas(
+  blob: Blob,
+  maxPixels: number = MAX_SOURCE_PIXELS
+): Promise<HTMLCanvasElement> {
   if (typeof createImageBitmap === "function") {
     try {
       const bmp = await createImageBitmap(blob);
       try {
+        if (bmp.width * bmp.height > maxPixels) {
+          throw new ImagePixelLimitError(bmp.width, bmp.height, maxPixels);
+        }
         const canvas = document.createElement("canvas");
         canvas.width = bmp.width;
         canvas.height = bmp.height;
@@ -1024,7 +1047,10 @@ export async function blobToCanvas(blob: Blob): Promise<HTMLCanvasElement> {
       } finally {
         bmp.close();
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof ImagePixelLimitError) {
+        throw err;
+      }
       // Fall back to HTMLImageElement below
     }
   }
@@ -1034,6 +1060,10 @@ export async function blobToCanvas(blob: Blob): Promise<HTMLCanvasElement> {
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(url);
+      if (img.naturalWidth * img.naturalHeight > maxPixels) {
+        reject(new ImagePixelLimitError(img.naturalWidth, img.naturalHeight, maxPixels));
+        return;
+      }
       const canvas = document.createElement("canvas");
       canvas.width = img.naturalWidth;
       canvas.height = img.naturalHeight;

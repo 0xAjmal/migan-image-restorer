@@ -1,13 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SESSION_SCHEMA_VERSION, type PersistedSession } from "../types/document";
 import {
   ACTIVE_SESSION_KEY,
+  blobToCanvas,
   clearAllSessions,
   clearSessionRecord,
   deleteSessionById,
   estimateSessionBytes,
   extractSessionSummary,
   formatRelativeTime,
+  ImagePixelLimitError,
   listSessionSummaries,
   loadSessionById,
   migrateLegacyActiveSession,
@@ -1021,5 +1023,170 @@ describe("sessionStorage dual-store summaries", () => {
     expect(loaded?.editStates.length).toBe(1);
     expect(lib.summaries.length).toBe(1);
     expect(lib.summaries[0].estimatedBytes).toBe(estimateSessionBytes(loaded!));
+  });
+});
+
+describe("blobToCanvas pixel limit guard", () => {
+  const originalCreateImageBitmap = globalThis.createImageBitmap;
+  const originalDocument = globalThis.document;
+  const originalImage = globalThis.Image;
+  const originalCreateObjectURL = URL.createObjectURL;
+  const originalRevokeObjectURL = URL.revokeObjectURL;
+
+  afterEach(() => {
+    Object.defineProperty(globalThis, "createImageBitmap", {
+      value: originalCreateImageBitmap,
+      configurable: true,
+      writable: true
+    });
+    Object.defineProperty(globalThis, "document", {
+      value: originalDocument,
+      configurable: true,
+      writable: true
+    });
+    Object.defineProperty(globalThis, "Image", {
+      value: originalImage,
+      configurable: true,
+      writable: true
+    });
+    URL.createObjectURL = originalCreateObjectURL;
+    URL.revokeObjectURL = originalRevokeObjectURL;
+  });
+
+  it("rejects oversized ImageBitmap before allocating a canvas and closes the bitmap", async () => {
+    const closeSpy = vi.fn<() => void>();
+    const createElementSpy = vi.fn<(tagName: string) => HTMLCanvasElement>();
+    const imageCtorSpy = vi.fn<() => void>();
+
+    Object.defineProperty(globalThis, "createImageBitmap", {
+      value: vi.fn<(blob: Blob) => Promise<ImageBitmap>>(async () => ({
+        width: 8001,
+        height: 8000,
+        close: closeSpy
+      }) as unknown as ImageBitmap),
+      configurable: true,
+      writable: true
+    });
+    Object.defineProperty(globalThis, "document", {
+      value: { createElement: createElementSpy } as unknown as Document,
+      configurable: true,
+      writable: true
+    });
+    Object.defineProperty(globalThis, "Image", {
+      value: class {
+        constructor() {
+          imageCtorSpy();
+        }
+      },
+      configurable: true,
+      writable: true
+    });
+
+    await expect(blobToCanvas(makeBlob(64), 64_000_000)).rejects.toThrow(ImagePixelLimitError);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(createElementSpy).not.toHaveBeenCalled();
+    expect(imageCtorSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects oversized HTMLImageElement in the fallback path before allocating a canvas", async () => {
+    const createElementSpy = vi.fn<(tagName: string) => HTMLCanvasElement>();
+    const revokeSpy = vi.fn<(url: string) => void>();
+
+    Object.defineProperty(globalThis, "createImageBitmap", {
+      value: undefined,
+      configurable: true,
+      writable: true
+    });
+    Object.defineProperty(globalThis, "document", {
+      value: { createElement: createElementSpy } as unknown as Document,
+      configurable: true,
+      writable: true
+    });
+    URL.createObjectURL = vi.fn<(obj: Blob | MediaSource) => string>(() => "blob:mock-oversized");
+    URL.revokeObjectURL = revokeSpy;
+    Object.defineProperty(globalThis, "Image", {
+      value: class MockImage {
+        naturalWidth = 8001;
+        naturalHeight = 8000;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        set src(_value: string) {
+          queueMicrotask(() => {
+            this.onload?.();
+          });
+        }
+      },
+      configurable: true,
+      writable: true
+    });
+
+    await expect(blobToCanvas(makeBlob(64), 64_000_000)).rejects.toThrow(ImagePixelLimitError);
+    expect(revokeSpy).toHaveBeenCalledWith("blob:mock-oversized");
+    expect(createElementSpy).not.toHaveBeenCalled();
+  });
+
+  it("allocates and draws a canvas when within maxPixels in both paths", async () => {
+    const drawImageSpy = vi.fn<(...args: unknown[]) => void>();
+    const closeSpy = vi.fn<() => void>();
+    const createElementSpy = vi.fn<(tagName: string) => HTMLCanvasElement>(
+      () =>
+        ({
+          width: 0,
+          height: 0,
+          getContext: () => ({ drawImage: drawImageSpy })
+        }) as unknown as HTMLCanvasElement
+    );
+
+    Object.defineProperty(globalThis, "document", {
+      value: { createElement: createElementSpy } as unknown as Document,
+      configurable: true,
+      writable: true
+    });
+
+    // 1. createImageBitmap path
+    Object.defineProperty(globalThis, "createImageBitmap", {
+      value: vi.fn<(blob: Blob) => Promise<ImageBitmap>>(async () => ({
+        width: 100,
+        height: 50,
+        close: closeSpy
+      }) as unknown as ImageBitmap),
+      configurable: true,
+      writable: true
+    });
+
+    const bmpCanvas = await blobToCanvas(makeBlob(64), 10_000);
+    expect(bmpCanvas.width).toBe(100);
+    expect(bmpCanvas.height).toBe(50);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(drawImageSpy).toHaveBeenCalledTimes(1);
+
+    // 2. HTMLImageElement fallback path
+    Object.defineProperty(globalThis, "createImageBitmap", {
+      value: undefined,
+      configurable: true,
+      writable: true
+    });
+    URL.createObjectURL = vi.fn<(obj: Blob | MediaSource) => string>(() => "blob:mock-ok");
+    URL.revokeObjectURL = vi.fn<(url: string) => void>();
+    Object.defineProperty(globalThis, "Image", {
+      value: class MockImage {
+        naturalWidth = 80;
+        naturalHeight = 40;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        set src(_value: string) {
+          queueMicrotask(() => {
+            this.onload?.();
+          });
+        }
+      },
+      configurable: true,
+      writable: true
+    });
+
+    const imgCanvas = await blobToCanvas(makeBlob(64), 10_000);
+    expect(imgCanvas.width).toBe(80);
+    expect(imgCanvas.height).toBe(40);
+    expect(drawImageSpy).toHaveBeenCalledTimes(2);
   });
 });

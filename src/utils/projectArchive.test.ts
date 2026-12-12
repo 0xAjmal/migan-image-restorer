@@ -6,6 +6,8 @@ import {
   isKromaArchiveFile,
   KROMA_ARCHIVE_FORMAT,
   KROMA_MANIFEST_NAME,
+  MAX_ARCHIVE_EDIT_STATES,
+  parseImageHeaderDimensions,
   ProjectArchiveError,
   serializeProjectArchive
 } from "./projectArchive";
@@ -13,6 +15,18 @@ import { createZipBlob } from "./zipPackager";
 
 function makeBytes(label: string): Uint8Array {
   return new TextEncoder().encode(label);
+}
+
+function makePngHeaderBytes(width: number, height: number): Uint8Array {
+  const buf = new Uint8Array(25);
+  buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0); // PNG signature
+  const view = new DataView(buf.buffer);
+  view.setUint32(8, 13, false); // IHDR length
+  buf.set([0x49, 0x48, 0x44, 0x52], 12); // "IHDR"
+  view.setUint32(16, width, false);
+  view.setUint32(20, height, false);
+  buf[24] = 8; // bit depth
+  return buf;
 }
 
 function makeFullSession(): PersistedSession {
@@ -367,5 +381,221 @@ describe("projectArchive", () => {
     }
 
     expect(maxGapMs).toBeLessThan(50);
+  });
+
+  it("rejects archives exceeding MAX_ARCHIVE_EDIT_STATES", async () => {
+    const count = MAX_ARCHIVE_EDIT_STATES + 1;
+    const manifest = {
+      format: KROMA_ARCHIVE_FORMAT,
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      workspace: "restore",
+      document: {
+        id: "1",
+        original: { fileName: "many-states.png", width: 16, height: 16, format: "image/png" },
+        working: { width: 16, height: 16 },
+        operations: [],
+        mask: { commands: [], commandIdx: 0 }
+      },
+      editStates: Array.from({ length: count }, (_, idx) => ({
+        file: `states/state-${idx}.png`,
+        mimeType: "image/png",
+        width: 16,
+        height: 16
+      })),
+      editStateIdx: 0
+    };
+    const entries = [
+      { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+      ...Array.from({ length: count }, (_, idx) => ({
+        name: `states/state-${idx}.png`,
+        blob: new Blob([makePngHeaderBytes(16, 16)], { type: "image/png" })
+      }))
+    ];
+    const zip = await createZipBlob(entries);
+
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(/edit states/i);
+  });
+
+  it("rejects archives with duplicate editStates file references", async () => {
+    const manifest = {
+      format: KROMA_ARCHIVE_FORMAT,
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      workspace: "restore",
+      document: {
+        id: "1",
+        original: { fileName: "dup-states.png", width: 16, height: 16, format: "image/png" },
+        working: { width: 16, height: 16 },
+        operations: [],
+        mask: { commands: [], commandIdx: 0 }
+      },
+      editStates: [
+        { file: "states/state-0.png", mimeType: "image/png", width: 16, height: 16 },
+        { file: "states/state-0.png", mimeType: "image/png", width: 16, height: 16 }
+      ],
+      editStateIdx: 0
+    };
+    const zip = await createZipBlob([
+      { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+      { name: "states/state-0.png", blob: new Blob([makePngHeaderBytes(16, 16)], { type: "image/png" }) }
+    ]);
+
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(/duplicate/i);
+  });
+
+  it("rejects oversized result.png with spoofed 16x16 manifest dimensions", async () => {
+    const manifest = {
+      format: KROMA_ARCHIVE_FORMAT,
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      workspace: "restore",
+      document: {
+        id: "1",
+        original: { fileName: "spoofed-result.png", width: 16, height: 16, format: "image/png" },
+        working: { width: 16, height: 16 },
+        operations: [],
+        mask: { commands: [], commandIdx: 0 }
+      },
+      editStates: [
+        { file: "states/state-0.png", mimeType: "image/png", width: 16, height: 16 }
+      ],
+      editStateIdx: 0,
+      result: {
+        file: "result.png",
+        mimeType: "image/png",
+        width: 16,
+        height: 16,
+        showResult: true
+      }
+    };
+    const zip = await createZipBlob([
+      { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+      { name: "states/state-0.png", blob: new Blob([makePngHeaderBytes(16, 16)], { type: "image/png" }) },
+      { name: "result.png", blob: new Blob([makePngHeaderBytes(8001, 8000)], { type: "image/png" }) }
+    ]);
+
+    await expect(deserializeProjectArchive(zip, MAX_SOURCE_PIXELS)).rejects.toThrow(
+      ProjectArchiveError
+    );
+    await expect(deserializeProjectArchive(zip, MAX_SOURCE_PIXELS)).rejects.toThrow(
+      /result image.*memory limit/i
+    );
+  });
+
+  it("rejects oversized mask checkpoint PNG with spoofed 16x16 manifest dimensions", async () => {
+    const manifest = {
+      format: KROMA_ARCHIVE_FORMAT,
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      workspace: "restore",
+      document: {
+        id: "1",
+        original: { fileName: "spoofed-cp.png", width: 16, height: 16, format: "image/png" },
+        working: { width: 16, height: 16 },
+        operations: [],
+        mask: {
+          commands: [],
+          commandIdx: 0,
+          checkpointFile: "mask/checkpoint.png",
+          checkpointMimeType: "image/png"
+        }
+      },
+      editStates: [
+        { file: "states/state-0.png", mimeType: "image/png", width: 16, height: 16 }
+      ],
+      editStateIdx: 0
+    };
+    const zip = await createZipBlob([
+      { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+      { name: "states/state-0.png", blob: new Blob([makePngHeaderBytes(16, 16)], { type: "image/png" }) },
+      {
+        name: "mask/checkpoint.png",
+        blob: new Blob([makePngHeaderBytes(8001, 8000)], { type: "image/png" })
+      }
+    ]);
+
+    await expect(deserializeProjectArchive(zip, MAX_SOURCE_PIXELS)).rejects.toThrow(
+      ProjectArchiveError
+    );
+    await expect(deserializeProjectArchive(zip, MAX_SOURCE_PIXELS)).rejects.toThrow(
+      /mask checkpoint.*memory limit/i
+    );
+  });
+
+  it("rejects archives whose total pixels across images exceed the archive pixel budget", async () => {
+    // 5 distinct edit states of 8000x8000 (64 MP each = 320 MP > 256 MP total budget)
+    const manifest = {
+      format: KROMA_ARCHIVE_FORMAT,
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      workspace: "restore",
+      document: {
+        id: "1",
+        original: { fileName: "total-budget.png", width: 8000, height: 8000, format: "image/png" },
+        working: { width: 8000, height: 8000 },
+        operations: [],
+        mask: { commands: [], commandIdx: 0 }
+      },
+      editStates: Array.from({ length: 5 }, (_, idx) => ({
+        file: `states/state-${idx}.png`,
+        mimeType: "image/png",
+        width: 8000,
+        height: 8000
+      })),
+      editStateIdx: 0
+    };
+    const zip = await createZipBlob([
+      { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        name: `states/state-${idx}.png`,
+        blob: new Blob([makePngHeaderBytes(8000, 8000)], { type: "image/png" })
+      }))
+    ]);
+
+    await expect(deserializeProjectArchive(zip, MAX_SOURCE_PIXELS)).rejects.toThrow(
+      ProjectArchiveError
+    );
+    await expect(deserializeProjectArchive(zip, MAX_SOURCE_PIXELS)).rejects.toThrow(
+      /total image pixels/i
+    );
+  });
+
+  it("parses PNG, JPEG, WebP, GIF, and BMP header dimensions accurately", () => {
+    expect(parseImageHeaderDimensions(makePngHeaderBytes(8001, 8000))).toEqual({
+      width: 8001,
+      height: 8000
+    });
+
+    // Minimal JPEG with SOF0 marker (width=1920, height=1080)
+    const jpeg = new Uint8Array([
+      0xff, 0xd8, // SOI
+      0xff, 0xc0, // SOF0
+      0x00, 0x0b, // length = 11
+      0x08, // precision
+      0x04, 0x38, // height = 1080
+      0x07, 0x80, // width = 1920
+      0x03, 0x01, 0x11, 0x00
+    ]);
+    expect(parseImageHeaderDimensions(jpeg)).toEqual({ width: 1920, height: 1080 });
+
+    // Minimal WebP VP8X header (width=4096, height=2048 -> stored as w-1, h-1)
+    const webp = new Uint8Array(30);
+    webp.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+    webp.set([0x57, 0x45, 0x42, 0x50], 8); // WEBP
+    webp.set([0x56, 0x50, 0x38, 0x58], 12); // VP8X
+    const wMinus1 = 4096 - 1;
+    const hMinus1 = 2048 - 1;
+    webp[24] = wMinus1 & 0xff;
+    webp[25] = (wMinus1 >> 8) & 0xff;
+    webp[26] = (wMinus1 >> 16) & 0xff;
+    webp[27] = hMinus1 & 0xff;
+    webp[28] = (hMinus1 >> 8) & 0xff;
+    webp[29] = (hMinus1 >> 16) & 0xff;
+    expect(parseImageHeaderDimensions(webp)).toEqual({ width: 4096, height: 2048 });
+
+    // Minimal GIF89a header (width=640, height=480)
+    const gif = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x80, 0x02, 0xe0, 0x01]);
+    expect(parseImageHeaderDimensions(gif)).toEqual({ width: 640, height: 480 });
+
+    // Non-image payload returns null
+    expect(parseImageHeaderDimensions(makeBytes("not-an-image"))).toBeNull();
   });
 });
