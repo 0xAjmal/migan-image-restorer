@@ -12,6 +12,7 @@ import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
 import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
 import {
+  MAX_EDIT_STATES,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -207,6 +208,7 @@ import {
   DEFAULT_STORAGE_BUDGET_BYTES,
   deleteSessionById,
   generateProjectId,
+  ImagePixelLimitError,
   listSessionSummaries,
   loadSessionById,
   migrateLegacyActiveSession,
@@ -216,6 +218,7 @@ import {
   buildKromaFileName,
   deserializeProjectArchive,
   isKromaArchiveFile,
+  MAX_ARCHIVE_TOTAL_PIXELS,
   ProjectArchiveError,
   serializeProjectArchive
 } from "./utils/projectArchive";
@@ -1382,7 +1385,7 @@ export default function App() {
 
       const next = docStatesRef.current.slice(0, docStateIdxRef.current + 1);
       next.push({ canvas: snap, crop, op });
-      if (next.length > 15) next.shift();
+      if (next.length > MAX_EDIT_STATES) next.shift();
       docStatesRef.current = next;
       docStateIdxRef.current = next.length - 1;
       if (docRef.current && op) {
@@ -2655,22 +2658,29 @@ export default function App() {
         setMessage("Saved project could not be found in local storage.");
         return;
       }
-      const [canvases, checkpoint, result] = await Promise.all([
-        Promise.all(session.editStates.map(s => blobToCanvas(s.imageBlob))),
-        session.document.mask.checkpointBlob
-          ? blobToCanvas(session.document.mask.checkpointBlob)
-          : Promise.resolve(null),
-        session.result ? blobToCanvas(session.result.blob) : Promise.resolve(null)
-      ]);
+      const canvases: HTMLCanvasElement[] = [];
+      for (const state of session.editStates) {
+        canvases.push(await blobToCanvas(state.imageBlob, MAX_SOURCE_PIXELS));
+      }
+      const checkpoint = session.document.mask.checkpointBlob
+        ? await blobToCanvas(session.document.mask.checkpointBlob, MAX_SOURCE_PIXELS)
+        : null;
+      const result = session.result
+        ? await blobToCanvas(session.result.blob, MAX_SOURCE_PIXELS)
+        : null;
       await restorePersistedSession(
         session,
         { canvases, checkpoint, result },
         `Opened project ${session.document.original.fileName}.`
       );
       setShowProjectsDrawer(false);
-    } catch {
+    } catch (err) {
       setStatus("error");
-      setMessage("Could not open saved project; its stored image data may be corrupted.");
+      setMessage(
+        err instanceof ImagePixelLimitError
+          ? err.message
+          : "Could not open saved project; its stored image data may be corrupted."
+      );
     } finally {
       setProjectBusyId(null);
     }
@@ -2866,22 +2876,43 @@ export default function App() {
     try {
       // Validate and decode completely BEFORE touching the active project
       const session = await deserializeProjectArchive(file, MAX_SOURCE_PIXELS);
-      const [canvases, checkpoint, result] = await Promise.all([
-        Promise.all(session.editStates.map(s => blobToCanvas(s.imageBlob))),
-        session.document.mask.checkpointBlob
-          ? blobToCanvas(session.document.mask.checkpointBlob)
-          : Promise.resolve(null),
-        session.result ? blobToCanvas(session.result.blob) : Promise.resolve(null)
-      ]);
 
-      // Verify decoded dimensions against MAX_SOURCE_PIXELS as well
-      for (const c of canvases) {
-        if (c.width * c.height > MAX_SOURCE_PIXELS) {
+      let totalDecodedPixels = 0;
+      const decodeArchiveBlob = async (blob: Blob, label: string): Promise<HTMLCanvasElement> => {
+        let canvas: HTMLCanvasElement;
+        try {
+          canvas = await blobToCanvas(blob, MAX_SOURCE_PIXELS);
+        } catch (err) {
+          if (err instanceof ImagePixelLimitError) {
+            throw new ProjectArchiveError(`Cannot import .kroma archive: ${label} ${err.message}`);
+          }
+          throw err;
+        }
+        const pixels = canvas.width * canvas.height;
+        if (pixels > MAX_SOURCE_PIXELS) {
           throw new ProjectArchiveError(
-            `Cannot import .kroma archive: image (${c.width.toLocaleString()} × ${c.height.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`
+            `Cannot import .kroma archive: ${label} (${canvas.width.toLocaleString()} × ${canvas.height.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`
           );
         }
+        totalDecodedPixels += pixels;
+        if (totalDecodedPixels > MAX_ARCHIVE_TOTAL_PIXELS) {
+          throw new ProjectArchiveError(
+            `Cannot import .kroma archive: total decoded image pixels exceed the ${(MAX_ARCHIVE_TOTAL_PIXELS / 1e6).toFixed(0)} MP archive memory limit.`
+          );
+        }
+        return canvas;
+      };
+
+      const canvases: HTMLCanvasElement[] = [];
+      for (let i = 0; i < session.editStates.length; i++) {
+        canvases.push(await decodeArchiveBlob(session.editStates[i].imageBlob, `edit state ${i}`));
       }
+      const checkpoint = session.document.mask.checkpointBlob
+        ? await decodeArchiveBlob(session.document.mask.checkpointBlob, "mask checkpoint")
+        : null;
+      const result = session.result
+        ? await decodeArchiveBlob(session.result.blob, "result image")
+        : null;
 
       // Now safe to flush the current project and switch to the imported project
       await flushActiveSession();

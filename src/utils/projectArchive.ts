@@ -1,4 +1,5 @@
 import {
+  MAX_EDIT_STATES,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -20,6 +21,10 @@ import {
 export const KROMA_ARCHIVE_EXTENSION = ".kroma";
 export const KROMA_MANIFEST_NAME = "manifest.json";
 export const KROMA_ARCHIVE_FORMAT = "kroma-project";
+export const MAX_ARCHIVE_EDIT_STATES = MAX_EDIT_STATES;
+const MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER = 4;
+export const MAX_ARCHIVE_TOTAL_PIXELS = MAX_SOURCE_PIXELS * MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER;
+const IMAGE_HEADER_SNIFF_BYTES = 65_536;
 
 const VALID_WORKSPACES = new Set<WorkspaceTab>([
   "restore",
@@ -234,6 +239,163 @@ function validateDimensions(width: unknown, height: unknown, label: string, maxP
 }
 
 /**
+ * Inspects binary image header bytes (PNG, JPEG, WebP, GIF, BMP) to extract actual pixel dimensions
+ * without decoding full pixel buffers. Returns null if the bytes do not match a recognized header.
+ */
+export function parseImageHeaderDimensions(
+  bytes: Uint8Array
+): { width: number; height: number } | null {
+  if (bytes.byteLength < 10) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  // PNG: 8-byte signature + IHDR chunk (length 4, "IHDR" 4, width 4, height 4)
+  if (
+    bytes.byteLength >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a &&
+    bytes[12] === 0x49 &&
+    bytes[13] === 0x48 &&
+    bytes[14] === 0x44 &&
+    bytes[15] === 0x52
+  ) {
+    return {
+      width: view.getUint32(16, false),
+      height: view.getUint32(20, false)
+    };
+  }
+
+  // JPEG: SOI 0xFF 0xD8 followed by markers until SOF*
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 1 < bytes.byteLength) {
+      while (offset < bytes.byteLength && bytes[offset] !== 0xff) {
+        offset += 1;
+      }
+      while (offset < bytes.byteLength && bytes[offset] === 0xff) {
+        offset += 1;
+      }
+      if (offset >= bytes.byteLength) break;
+      const marker = bytes[offset];
+      offset += 1;
+
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (marker === 0xd9 || marker === 0xda) {
+        break;
+      }
+      if (offset + 2 > bytes.byteLength) break;
+      const segmentLength = view.getUint16(offset, false);
+      if (segmentLength < 2 || offset + segmentLength > bytes.byteLength) {
+        break;
+      }
+
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segmentLength >= 7 && offset + 7 <= bytes.byteLength) {
+        return {
+          height: view.getUint16(offset + 3, false),
+          width: view.getUint16(offset + 5, false)
+        };
+      }
+      offset += segmentLength;
+    }
+    return null;
+  }
+
+  // WebP: RIFF....WEBP + VP8X / VP8  / VP8L
+  if (
+    bytes.byteLength >= 25 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const chunk =
+      String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunk === "VP8X" && bytes.byteLength >= 30) {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      return { width, height };
+    }
+    if (
+      chunk === "VP8 " &&
+      bytes.byteLength >= 30 &&
+      bytes[23] === 0x9d &&
+      bytes[24] === 0x01 &&
+      bytes[25] === 0x2a
+    ) {
+      return {
+        width: view.getUint16(26, true) & 0x3fff,
+        height: view.getUint16(28, true) & 0x3fff
+      };
+    }
+    if (chunk === "VP8L" && bytes[20] === 0x2f) {
+      const bits = view.getUint32(21, true);
+      return {
+        width: (bits & 0x3fff) + 1,
+        height: ((bits >> 14) & 0x3fff) + 1
+      };
+    }
+  }
+
+  // GIF: GIF87a / GIF89a
+  if (
+    bytes.byteLength >= 10 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return {
+      width: view.getUint16(6, true),
+      height: view.getUint16(8, true)
+    };
+  }
+
+  // BMP: BM
+  if (bytes.byteLength >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    const dibSize = view.getUint32(14, true);
+    if (dibSize >= 40) {
+      return {
+        width: Math.abs(view.getInt32(18, true)),
+        height: Math.abs(view.getInt32(22, true))
+      };
+    }
+    if (dibSize === 12) {
+      return {
+        width: view.getUint16(18, true),
+        height: view.getUint16(20, true)
+      };
+    }
+  }
+
+  return null;
+}
+
+async function readBlobHeaderBytes(blob: Blob, maxBytes = IMAGE_HEADER_SNIFF_BYTES): Promise<Uint8Array> {
+  const head =
+    typeof blob.slice === "function" ? blob.slice(0, Math.min(blob.size, maxBytes)) : blob;
+  const buf = await head.arrayBuffer();
+  return new Uint8Array(buf, 0, Math.min(buf.byteLength, maxBytes));
+}
+
+/**
  * Serializes a PersistedSession into a portable uncompressed (.kroma) ZIP archive.
  */
 export async function serializeProjectArchive(session: PersistedSession): Promise<Blob> {
@@ -392,6 +554,12 @@ export async function deserializeProjectArchive(
     throw new ProjectArchiveError("Invalid .kroma project file: archive contains no edit states.");
   }
 
+  if (m.editStates.length > MAX_ARCHIVE_EDIT_STATES) {
+    throw new ProjectArchiveError(
+      `Cannot import .kroma archive: archive contains ${m.editStates.length} edit states, exceeding the maximum of ${MAX_ARCHIVE_EDIT_STATES}.`
+    );
+  }
+
   if (
     typeof m.editStateIdx !== "number" ||
     !Number.isInteger(m.editStateIdx) ||
@@ -407,23 +575,57 @@ export async function deserializeProjectArchive(
       ? Math.max(0, Math.min(m.document.mask.commandIdx, commands.length))
       : commands.length;
 
-  const editStates: PersistedEditState[] = m.editStates.map((state, idx) => {
-    if (!state || typeof state !== "object" || typeof state.file !== "string") {
+  const maxTotalPixels = maxSourcePixels * MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER;
+  let totalPixels = 0;
+  const yieldState = createYieldState();
+  const seenStateFiles = new Set<string>();
+
+  const assertTotalPixelBudget = (pixelsToAdd: number) => {
+    totalPixels += pixelsToAdd;
+    if (totalPixels > maxTotalPixels) {
+      throw new ProjectArchiveError(
+        `Cannot import .kroma archive: total image pixels exceed the ${(maxTotalPixels / 1e6).toFixed(0)} MP archive memory limit.`
+      );
+    }
+  };
+
+  const editStates: PersistedEditState[] = [];
+  for (let idx = 0; idx < m.editStates.length; idx++) {
+    const state = m.editStates[idx];
+    if (!state || typeof state !== "object" || typeof state.file !== "string" || !state.file) {
       throw new ProjectArchiveError(`Invalid .kroma project file: malformed edit state at index ${idx}.`);
     }
+    if (seenStateFiles.has(state.file)) {
+      throw new ProjectArchiveError(
+        `Invalid .kroma project file: duplicate edit state image reference "${state.file}".`
+      );
+    }
+    seenStateFiles.add(state.file);
+
     validateDimensions(state.width, state.height, `edit state ${idx}`, maxSourcePixels);
     const entryBlob = entries.get(state.file);
     if (!entryBlob || entryBlob.size === 0) {
       throw new ProjectArchiveError(`Invalid .kroma project file: missing image payload "${state.file}".`);
     }
-    return {
+
+    const headerDims = parseImageHeaderDimensions(await readBlobHeaderBytes(entryBlob));
+    if (headerDims) {
+      validateDimensions(headerDims.width, headerDims.height, `edit state ${idx}`, maxSourcePixels);
+    }
+    const statePixels = headerDims
+      ? Math.max(state.width * state.height, headerDims.width * headerDims.height)
+      : state.width * state.height;
+    assertTotalPixelBudget(statePixels);
+
+    editStates.push({
       imageBlob: entryBlob.slice(0, entryBlob.size, state.mimeType || "image/png"),
       width: state.width,
       height: state.height,
       crop: state.crop,
       op: state.op
-    };
-  });
+    });
+    await maybeYield(yieldState);
+  }
 
   let checkpointBlob: Blob | undefined;
   if (m.document.mask.checkpointFile) {
@@ -433,11 +635,19 @@ export async function deserializeProjectArchive(
         `Invalid .kroma project file: missing mask checkpoint "${m.document.mask.checkpointFile}".`
       );
     }
+    const cpHeaderDims = parseImageHeaderDimensions(await readBlobHeaderBytes(cpBlob));
+    if (cpHeaderDims) {
+      validateDimensions(cpHeaderDims.width, cpHeaderDims.height, "mask checkpoint", maxSourcePixels);
+      assertTotalPixelBudget(cpHeaderDims.width * cpHeaderDims.height);
+    } else {
+      assertTotalPixelBudget(m.document.working.width * m.document.working.height);
+    }
     checkpointBlob = cpBlob.slice(
       0,
       cpBlob.size,
       m.document.mask.checkpointMimeType || "image/png"
     );
+    await maybeYield(yieldState);
   }
 
   let result: PersistedSession["result"];
@@ -449,18 +659,31 @@ export async function deserializeProjectArchive(
         `Invalid .kroma project file: missing result image "${m.result.file}".`
       );
     }
+    const resHeaderDims = parseImageHeaderDimensions(await readBlobHeaderBytes(resBlob));
+    if (resHeaderDims) {
+      validateDimensions(resHeaderDims.width, resHeaderDims.height, "result image", maxSourcePixels);
+    }
+    const resultPixels = resHeaderDims
+      ? Math.max(m.result.width * m.result.height, resHeaderDims.width * resHeaderDims.height)
+      : m.result.width * m.result.height;
+    assertTotalPixelBudget(resultPixels);
     result = {
       blob: resBlob.slice(0, resBlob.size, m.result.mimeType || "image/png"),
       width: m.result.width,
       height: m.result.height,
       showResult: Boolean(m.result.showResult)
     };
+    await maybeYield(yieldState);
   }
 
   let thumbnailBlob: Blob | undefined;
   if (m.thumbnail) {
     const thumbBlob = entries.get(m.thumbnail.file);
     if (thumbBlob && thumbBlob.size > 0) {
+      const thumbHeaderDims = parseImageHeaderDimensions(await readBlobHeaderBytes(thumbBlob));
+      if (thumbHeaderDims) {
+        validateDimensions(thumbHeaderDims.width, thumbHeaderDims.height, "thumbnail image", maxSourcePixels);
+      }
       thumbnailBlob = thumbBlob.slice(
         0,
         thumbBlob.size,
