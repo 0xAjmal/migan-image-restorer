@@ -55,6 +55,7 @@ import {
   isBrushCursorClamped,
   shouldShowBrushCursor
 } from "./utils/brushCursor";
+import { createVersionedCanvasBlobCache } from "./utils/canvasBlobCache";
 import {
   extractImageFromClipboardEvent,
   getClipboardErrorMessage,
@@ -454,11 +455,13 @@ export default function App() {
         commands: MaskCommand[];
         commandIdx: number;
         checkpointMask: HTMLCanvasElement | null;
+        checkpointBlob?: Blob;
       };
     }[]
   >([]);
   const docStateIdxRef = useRef<number>(-1);
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
+  const checkpointBlobCacheRef = useRef(createVersionedCanvasBlobCache());
   const checkpointBoundsRef = useRef<Rect | null | undefined>(null);
   const preSeedMaskRef = useRef<HTMLCanvasElement | null>(null);
   const lastSeedRef = useRef<{
@@ -472,6 +475,7 @@ export default function App() {
     lastAppliedRect: Rect;
   } | null>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const resultBlobCacheRef = useRef(createVersionedCanvasBlobCache());
   const maskBoundsRef = useRef<Rect | null>(null);
   const cutoutSourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cutoutSourceRgbaRef = useRef<Uint8ClampedArray | null>(null);
@@ -915,6 +919,20 @@ export default function App() {
     }
   }, []);
 
+  const setCheckpointMask = useCallback((next: HTMLCanvasElement | null, seededBlob?: Blob) => {
+    checkpointMaskRef.current = next;
+    checkpointBlobCacheRef.current.set(next, seededBlob);
+  }, []);
+
+  const invalidateCheckpointMaskBlob = useCallback(() => {
+    checkpointBlobCacheRef.current.invalidate();
+  }, []);
+
+  const setResultCanvas = useCallback((next: HTMLCanvasElement | null, seededBlob?: Blob) => {
+    resultCanvasRef.current = next;
+    resultBlobCacheRef.current.set(next, seededBlob);
+  }, []);
+
   const persistActiveSession = useCallback(async (seq: number) => {
     if (seq !== autosaveSeqRef.current) return;
     if (drawingRef.current) {
@@ -954,13 +972,10 @@ export default function App() {
         activeEntry.thumbBlob = await createThumbnailBlob(activeEntry.canvas, 96);
       }
 
-      const checkpointBlob = checkpointMaskRef.current
-        ? await canvasToBlob(checkpointMaskRef.current, "image/png")
-        : undefined;
+      const checkpointBlob = await checkpointBlobCacheRef.current.getOrEncode("image/png");
 
-      const resultBlob = resultCanvasRef.current
-        ? await canvasToBlob(resultCanvasRef.current, "image/png")
-        : undefined;
+      const resultCanvas = resultCanvasRef.current;
+      const resultBlob = await resultBlobCacheRef.current.getOrEncode("image/png");
 
       if (seq !== autosaveSeqRef.current) return;
 
@@ -988,11 +1003,11 @@ export default function App() {
         editStates: persistedStates,
         editStateIdx: stateIdx,
         result:
-          resultBlob && resultCanvasRef.current
+          resultBlob && resultCanvas && resultCanvasRef.current === resultCanvas
             ? {
                 blob: resultBlob,
-                width: resultCanvasRef.current.width,
-                height: resultCanvasRef.current.height,
+                width: resultCanvas.width,
+                height: resultCanvas.height,
                 showResult: showResultRef.current
               }
             : undefined,
@@ -1141,15 +1156,16 @@ export default function App() {
           const cpCtx = cp.getContext("2d", { willReadFrequently: true })!;
           cpCtx.fillStyle = "white";
           cpCtx.fillRect(0, 0, cp.width, cp.height);
-          checkpointMaskRef.current = cp;
+          setCheckpointMask(cp);
           checkpointBoundsRef.current = null;
         }
-        const cpCtx = checkpointMaskRef.current.getContext("2d", { willReadFrequently: true })!;
+        const cpCtx = checkpointMaskRef.current!.getContext("2d", { willReadFrequently: true })!;
         const prevState =
           checkpointBoundsRef.current !== undefined
             ? { bounds: checkpointBoundsRef.current, known: true, needsRescan: false }
             : { bounds: null, known: false, needsRescan: true };
         const nextState = stepMaskCommand(cpCtx, overflow, w, h, prevState);
+        invalidateCheckpointMaskBlob();
         if (!nextState.known) {
           checkpointBoundsRef.current = scanMaskBoundsFromCanvas(cpCtx, w, h);
         } else if (nextState.needsRescan) {
@@ -1165,7 +1181,7 @@ export default function App() {
       syncHistoryFlags();
       scheduleAutosave(650);
     },
-    [invalidateMaskProxy, scheduleAutosave, syncHistoryFlags]
+    [invalidateCheckpointMaskBlob, invalidateMaskProxy, scheduleAutosave, setCheckpointMask, syncHistoryFlags]
   );
 
   const clearActiveSeed = useCallback(() => {
@@ -1215,7 +1231,8 @@ export default function App() {
     current.maskHistory = {
       commands: [...commandsRef.current],
       commandIdx: Math.max(0, Math.min(commandIdxRef.current, commandsRef.current.length)),
-      checkpointMask: checkpointMaskRef.current
+      checkpointMask: checkpointMaskRef.current,
+      checkpointBlob: checkpointBlobCacheRef.current.getCachedBlob()
     };
   }, []);
 
@@ -1231,6 +1248,7 @@ export default function App() {
           commands: MaskCommand[];
           commandIdx: number;
           checkpointMask: HTMLCanvasElement | null;
+          checkpointBlob?: Blob;
         };
       }
     ) => {
@@ -1276,7 +1294,10 @@ export default function App() {
           savedMaskHistory.checkpointMask.height === source.height
             ? savedMaskHistory.checkpointMask
             : null;
-        checkpointMaskRef.current = validCheckpoint;
+        setCheckpointMask(
+          validCheckpoint,
+          validCheckpoint ? savedMaskHistory.checkpointBlob : undefined
+        );
         clearActiveSeed();
         commandsRef.current = [...savedMaskHistory.commands];
         commandIdxRef.current = Math.max(
@@ -1307,7 +1328,7 @@ export default function App() {
           setMaskBounds(null);
         }
 
-        checkpointMaskRef.current = null;
+        setCheckpointMask(null);
         checkpointBoundsRef.current = null;
         clearActiveSeed();
         commandsRef.current = [];
@@ -1363,7 +1384,7 @@ export default function App() {
       }
       syncHistoryFlags();
     },
-    [cancelPreviewFrame, clearActiveSeed, disposeCutoutPreviewContext, invalidateMaskProxy, invalidateSourceImageCache, paintOverlay, recomputeBoundsFromMask, resetCutoutHistory, setMaskBounds, syncHistoryFlags]
+    [cancelPreviewFrame, clearActiveSeed, disposeCutoutPreviewContext, invalidateMaskProxy, invalidateSourceImageCache, paintOverlay, recomputeBoundsFromMask, resetCutoutHistory, setCheckpointMask, setMaskBounds, syncHistoryFlags]
   );
 
   const pushDocumentState = useCallback(
@@ -1576,11 +1597,11 @@ export default function App() {
           invalidateSourceImageCache();
         }
         if (!preserveResult) {
-          resultCanvasRef.current = null;
+          setResultCanvas(null);
         }
       }
     },
-    [disposeCutoutPreviewContext, invalidateSourceImageCache, resetCutoutHistory]
+    [disposeCutoutPreviewContext, invalidateSourceImageCache, resetCutoutHistory, setResultCanvas]
   );
 
   const renderCutoutPreview = useCallback((featherVal: number, thresholdVal: number) => {
@@ -1778,10 +1799,10 @@ export default function App() {
       cutoutPreviewCanvasRef.current = preview;
     }
     cutoutPreviewCanvasRef.current.getContext("2d", { willReadFrequently: true })!.putImageData(imgData, 0, 0);
-    resultCanvasRef.current = cutoutPreviewCanvasRef.current;
+    setResultCanvas(cutoutPreviewCanvasRef.current);
     cutoutFullResDirtyRef.current = false;
     return cutoutPreviewCanvasRef.current;
-  }, []);
+  }, [setResultCanvas]);
 
   // Live update Cutout compositor preview on backdrop, drop shadow, or edge refinement changes
   useEffect(() => {
@@ -2442,7 +2463,7 @@ export default function App() {
       revokePreviewUrls();
       setBeforeUrl("");
       setAfterUrl("");
-      resultCanvasRef.current = null;
+      setResultCanvas(null);
 
       const docCanvas = document.createElement("canvas");
       docCanvas.width = img.naturalWidth;
@@ -2532,7 +2553,7 @@ export default function App() {
     revokePreviewUrls();
     setBeforeUrl("");
     setAfterUrl("");
-    resultCanvasRef.current = null;
+    setResultCanvas(null);
     showResultRef.current = false;
     setShowResult(false);
 
@@ -2566,7 +2587,10 @@ export default function App() {
 
     loadWorkingCanvas(activeState.canvas, activeState.crop);
 
-    checkpointMaskRef.current = decoded.checkpoint;
+    setCheckpointMask(
+      decoded.checkpoint,
+      decoded.checkpoint ? session.document.mask.checkpointBlob : undefined
+    );
     checkpointBoundsRef.current = decoded.checkpoint
       ? scanMaskBoundsFromCanvas(
           decoded.checkpoint.getContext("2d", { willReadFrequently: true })!,
@@ -2598,7 +2622,7 @@ export default function App() {
     setTextActive(false);
 
     if (decoded.result && session.result) {
-      resultCanvasRef.current = decoded.result;
+      setResultCanvas(decoded.result, session.result.blob);
       if (session.result.showResult && imageCanvas.current) {
         const [bUrl, aUrl] = await Promise.all([
           canvasToObjectUrl(imageCanvas.current),
@@ -2856,7 +2880,6 @@ export default function App() {
 
   async function exportCurrentProjectArchive() {
     if (!docRef.current) return;
-    await flushActiveSession();
     await exportProjectArchiveById(docRef.current.id);
   }
 
@@ -4711,7 +4734,7 @@ export default function App() {
       setShowResult(false);
       setComparisonSource(null);
       setHoldingOriginal(false);
-      resultCanvasRef.current = null;
+      setResultCanvas(null);
       const base = imageCanvas.current;
       if (base && base.width > 0 && base.height > 0) {
         setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
@@ -4830,7 +4853,7 @@ export default function App() {
       cp.width = mask.width;
       cp.height = mask.height;
       cp.getContext("2d")!.drawImage(mask, 0, 0);
-      checkpointMaskRef.current = cp;
+      setCheckpointMask(cp);
       commandsRef.current = [];
       commandIdxRef.current = 0;
       if (docRef.current) docRef.current.mask.commands = [];
@@ -5980,7 +6003,7 @@ export default function App() {
     const [bUrl, aUrl] = await Promise.all([canvasToObjectUrl(beforeCanvas), canvasToObjectUrl(afterCanvas)]);
     revokePreviewUrls();
     previewUrlsRef.current = { before: bUrl, after: aUrl };
-    resultCanvasRef.current = afterCanvas;
+    setResultCanvas(afterCanvas);
     setBeforeUrl(bUrl);
     setAfterUrl(aUrl);
     setDimensions(`${afterCanvas.width.toLocaleString()} × ${afterCanvas.height.toLocaleString()}`);
@@ -6558,7 +6581,7 @@ export default function App() {
     cp.width = w;
     cp.height = h;
     cp.getContext("2d")!.drawImage(mask, 0, 0);
-    checkpointMaskRef.current = cp;
+    setCheckpointMask(cp);
     commandsRef.current = [];
     commandIdxRef.current = 0;
     if (docRef.current) docRef.current.mask.commands = [];
@@ -6601,7 +6624,7 @@ export default function App() {
         ? cutoutPreviewCanvasRef.current
         : resultCanvasRef.current;
     if (!res) return;
-    resultCanvasRef.current = null;
+    setResultCanvas(null);
     setExpandLeft(0);
     setExpandRight(0);
     setExpandTop(0);
