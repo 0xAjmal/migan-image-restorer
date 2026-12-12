@@ -227,6 +227,7 @@ describe("applySharpenAndGrain", () => {
       for (const [detail, grain] of [
         [0, 0],
         [50, 0],
+        [0, 35],
         [50, 20]
       ]) {
         expect(applySharpenAndGrain(src, w, h, detail, grain)).toEqual(
@@ -236,6 +237,45 @@ describe("applySharpenAndGrain", () => {
           referenceSharpenAndGrain(src, w, h, detail, grain, mask)
         );
       }
+    }
+  });
+
+  it("handles zero dimensions, unaligned views, and extreme detail settings bit-for-bit", () => {
+    const empty = new Uint8ClampedArray(0);
+    expect(applySharpenAndGrain(empty, 0, 0, 50, 20)).toEqual(empty);
+    expect(applySharpenAndGrain(empty, 0, 5, 50, 20)).toEqual(empty);
+    expect(applySharpenAndGrain(empty, 5, 0, 50, 20)).toEqual(empty);
+
+    // Unaligned subarray (byteOffset = 2) exercises the byte-wise fallback path
+    const w = 9;
+    const h = 7;
+    const raw = new Uint8ClampedArray(w * h * 4 + 4);
+    const alignedSrc = makeTestBuffer(w, h, 707);
+    raw.set(alignedSrc, 2);
+    const unalignedSrc = raw.subarray(2, 2 + w * h * 4);
+    const maskRaw = new Uint8ClampedArray(w * h * 4 + 4);
+    const maskLevels = [0, 64, 128, 255];
+    for (let i = 0; i < w * h; i++) {
+      const val = maskLevels[i % maskLevels.length];
+      maskRaw[2 + i * 4] = val;
+      maskRaw[2 + i * 4 + 1] = val;
+      maskRaw[2 + i * 4 + 2] = val;
+      maskRaw[2 + i * 4 + 3] = 255;
+    }
+    const unalignedMask = maskRaw.subarray(2, 2 + w * h * 4);
+
+    for (const [detail, grain] of [
+      [0, 35],
+      [60, 0],
+      [60, 25],
+      [250, 40]
+    ]) {
+      expect(applySharpenAndGrain(unalignedSrc, w, h, detail, grain)).toEqual(
+        referenceSharpenAndGrain(unalignedSrc, w, h, detail, grain)
+      );
+      expect(applySharpenAndGrain(unalignedSrc, w, h, detail, grain, unalignedMask)).toEqual(
+        referenceSharpenAndGrain(unalignedSrc, w, h, detail, grain, unalignedMask)
+      );
     }
   });
 
@@ -251,7 +291,7 @@ describe("applySharpenAndGrain", () => {
 });
 
 describe("applySharpenAndGrainChunked", () => {
-  it("matches synchronous applySharpenAndGrain bit-for-bit across unmasked, binary-masked, and feathered-masked buffers", async () => {
+  it("matches synchronous applySharpenAndGrain and reference bit-for-bit across chunk sizes and mask modes", async () => {
     const w = 15;
     const h = 13;
     const src = makeTestBuffer(w, h, 404);
@@ -265,22 +305,71 @@ describe("applySharpenAndGrainChunked", () => {
       mask[i * 4 + 3] = 255;
     }
 
-    for (const [detail, grain] of [
-      [0, 0],
-      [60, 0],
-      [0, 35],
-      [70, 25],
-      [100, 100]
-    ]) {
-      const chunkedUnmasked = await applySharpenAndGrainChunked(src, w, h, detail, grain, { rowsPerChunk: 3 });
-      expect(chunkedUnmasked).toEqual(applySharpenAndGrain(src, w, h, detail, grain));
+    for (const rowsPerChunk of [1, 2, 3, 7]) {
+      for (const [detail, grain] of [
+        [0, 0],
+        [60, 0],
+        [0, 35],
+        [70, 25],
+        [100, 100]
+      ]) {
+        const expectedUnmasked = referenceSharpenAndGrain(src, w, h, detail, grain);
+        const chunkedUnmasked = await applySharpenAndGrainChunked(src, w, h, detail, grain, { rowsPerChunk });
+        expect(chunkedUnmasked).toEqual(expectedUnmasked);
+        expect(chunkedUnmasked).toEqual(applySharpenAndGrain(src, w, h, detail, grain));
 
-      const chunkedMasked = await applySharpenAndGrainChunked(src, w, h, detail, grain, {
-        maskRgba: mask,
-        rowsPerChunk: 3
-      });
-      expect(chunkedMasked).toEqual(applySharpenAndGrain(src, w, h, detail, grain, mask));
+        const expectedMasked = referenceSharpenAndGrain(src, w, h, detail, grain, mask);
+        const chunkedMasked = await applySharpenAndGrainChunked(src, w, h, detail, grain, {
+          maskRgba: mask,
+          rowsPerChunk
+        });
+        expect(chunkedMasked).toEqual(expectedMasked);
+        expect(chunkedMasked).toEqual(applySharpenAndGrain(src, w, h, detail, grain, mask));
+      }
     }
+  });
+
+  it("uses larger default chunks on 4K-height buffers (< 10 progress updates) while still yielding and supporting cancellation", async () => {
+    const w = 3840;
+    const h = 2160;
+    const src = new Uint8ClampedArray(w * h * 4);
+    src.fill(128);
+
+    const progressEvents: Array<[number, number]> = [];
+    let timerRanDuringProcessing = false;
+
+    const out = await applySharpenAndGrainChunked(src, w, h, 0, 20, {
+      onProgress: (completed, total) => {
+        progressEvents.push([completed, total]);
+        if (progressEvents.length === 1) {
+          setTimeout(() => {
+            timerRanDuringProcessing = true;
+          }, 0);
+        }
+      }
+    });
+
+    expect(out.length).toBe(src.length);
+    expect(progressEvents.length).toBeGreaterThan(1);
+    expect(progressEvents.length).toBeLessThan(10);
+    expect(progressEvents[progressEvents.length - 1]).toEqual([h, h]);
+    expect(timerRanDuringProcessing).toBe(true);
+
+    // Mid-flight AbortController cancellation with default 4K chunking
+    const controller = new AbortController();
+    let abortedAfterChunks = 0;
+    await expect(
+      applySharpenAndGrainChunked(src, w, h, 0, 20, {
+        signal: controller.signal,
+        onProgress: () => {
+          abortedAfterChunks += 1;
+          if (abortedAfterChunks === 2) {
+            controller.abort();
+          }
+        }
+      })
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(abortedAfterChunks).toBe(2);
   });
 
   it("reports monotonic progress and yields to the event loop between chunks", async () => {
