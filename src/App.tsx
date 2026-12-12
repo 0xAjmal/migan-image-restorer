@@ -180,7 +180,12 @@ import {
   MODEL_CATALOG,
   type ModelKey
 } from "./utils/modelCache";
-import type { SegmentPromptPoint } from "./utils/segmentMask";
+import {
+  getObjectOptionsHintText,
+  getObjectResetStatusMessage,
+  shouldClearSegmentDraftOnToolChange,
+  type SegmentPromptPoint
+} from "./utils/segmentMask";
 import {
   applyMaskPatchToCanvas,
   applyMorphToCanvas,
@@ -1189,6 +1194,21 @@ export default function App() {
     paintOverlay(null);
   }, [paintOverlay]);
 
+  const selectRestoreTool = useCallback(
+    (nextTool: Tool) => {
+      const hasSegmentDraft =
+        segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current !== null;
+      if (shouldClearSegmentDraftOnToolChange(toolRef.current, nextTool, hasSegmentDraft)) {
+        clearSegmentDraft();
+      }
+      toolRef.current = nextTool;
+      setTool(nextTool);
+      setPickingRetouchSource(false);
+      clearActiveSeed();
+    },
+    [clearActiveSeed, clearSegmentDraft]
+  );
+
   const undo = useCallback(() => {
     if (busy || commandIdxRef.current <= 0) return;
     clearActiveSeed();
@@ -2136,12 +2156,7 @@ export default function App() {
           const nextTool = resolveToolShortcut(e);
           if (nextTool) {
             e.preventDefault();
-            if (nextTool !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
-              clearSegmentDraft();
-            }
-            setTool(nextTool);
-            setPickingRetouchSource(false);
-            clearActiveSeed();
+            selectRestoreTool(nextTool);
             return;
           }
           const brushDir = resolveBrushShortcut(e);
@@ -2233,7 +2248,7 @@ export default function App() {
     compareLayout,
     tool,
     pickingRetouchSource,
-    clearActiveSeed
+    selectRestoreTool
   ]);
 
   useEffect(() => {
@@ -3159,7 +3174,12 @@ export default function App() {
 
   useEffect(() => {
     if (workspace !== "restore" || showResult || !fileName) return;
-    if (tool !== "object") return;
+    if (tool !== "object") {
+      if (segmentPoints.length > 0 || segmentPreviewPatch) {
+        clearSegmentDraft();
+      }
+      return;
+    }
     if (segmentPoints.length === 0 && !segmentPreviewPatch) {
       paintOverlay(null);
       return;
@@ -3167,7 +3187,18 @@ export default function App() {
     paintOverlay(null, (ctx, cw, ch) => {
       drawSegmentPreview(ctx, cw, ch, segmentPreviewPatch, segmentPoints);
     });
-  }, [workspace, showResult, fileName, tool, segmentPoints, segmentPreviewPatch, zoom, showMask, paintOverlay]);
+  }, [
+    workspace,
+    showResult,
+    fileName,
+    tool,
+    segmentPoints,
+    segmentPreviewPatch,
+    zoom,
+    showMask,
+    paintOverlay,
+    clearSegmentDraft
+  ]);
 
   function renderCropOverlay(r: Rect | null) {
     const overlay = overlayCanvas.current;
@@ -4757,7 +4788,7 @@ export default function App() {
   }
 
   function goToPaintMask() {
-    setTool("brush");
+    selectRestoreTool("brush");
     showResultRef.current = false;
     setShowResult(false);
     setComparisonSource(null);
@@ -5490,11 +5521,7 @@ export default function App() {
     if (busy) return;
     clearSegmentDraft();
     setStatus("ready");
-    setMessage(
-      segmentEmbeddingCached
-        ? "Object selection reset · Cached embedding ready for next click."
-        : "Object selection reset."
-    );
+    setMessage(getObjectResetStatusMessage(segmentEmbeddingCached));
   }
 
   function applySegmentMask() {
@@ -7640,58 +7667,6 @@ export default function App() {
                   aria-hidden="true"
                   style={{ display: "none" }}
                 />
-                {workspace === "restore" && fileName && !showResult && tool === "object" && (
-                  <div
-                    className="segment-floating-bar"
-                    role="toolbar"
-                    aria-label="Object selection prompt controls"
-                    onPointerDown={e => e.stopPropagation()}
-                  >
-                    <button
-                      type="button"
-                      className={`segment-pill-btn ${segmentPromptMode === "include" ? "active-include" : ""}`}
-                      aria-pressed={segmentPromptMode === "include"}
-                      onClick={() => setSegmentPromptMode("include")}
-                      disabled={busy}
-                    >
-                      Include
-                    </button>
-                    <button
-                      type="button"
-                      className={`segment-pill-btn ${segmentPromptMode === "exclude" ? "active-exclude" : ""}`}
-                      aria-pressed={segmentPromptMode === "exclude"}
-                      onClick={() => setSegmentPromptMode("exclude")}
-                      disabled={busy}
-                    >
-                      Exclude
-                    </button>
-                    <span className="segment-pill-sep" aria-hidden="true" />
-                    <button
-                      type="button"
-                      className="segment-pill-btn"
-                      onClick={undoSegmentPoint}
-                      disabled={busy || segmentPoints.length === 0}
-                    >
-                      Undo point
-                    </button>
-                    <button
-                      type="button"
-                      className="segment-pill-btn"
-                      onClick={resetSegmentDraft}
-                      disabled={busy || (segmentPoints.length === 0 && !segmentPreviewPatch)}
-                    >
-                      Reset
-                    </button>
-                    <button
-                      type="button"
-                      className="primary small-btn segment-apply-btn"
-                      onClick={applySegmentMask}
-                      disabled={busy || !segmentPreviewPatch}
-                    >
-                      Apply mask
-                    </button>
-                  </div>
-                )}
                 {!fileName && (
                   <EmptyCanvasDropzone
                     samples={SAMPLE_IMAGES}
@@ -7777,14 +7752,7 @@ export default function App() {
                         <button
                           key={t}
                           className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${tool === t ? "active" : ""}${t === "hand" || t === "colorRange" ? " span-all" : ""}`}
-                          onClick={() => {
-                            if (t !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
-                              clearSegmentDraft();
-                            }
-                            setTool(t);
-                            setPickingRetouchSource(false);
-                            clearActiveSeed();
-                          }}
+                          onClick={() => selectRestoreTool(t)}
                           disabled={!fileName || busy || showResult}
                           title={keyHint ? `${label} (${keyHint})` : label}
                         >
@@ -7806,11 +7774,7 @@ export default function App() {
                         <button
                           key={t}
                           className={`tool-btn tool-btn-shortcut ${tool === t ? "active" : ""}`}
-                          onClick={() => {
-                            setTool(t);
-                            setPickingRetouchSource(false);
-                            clearActiveSeed();
-                          }}
+                          onClick={() => selectRestoreTool(t)}
                           disabled={!fileName || busy || showResult}
                           title={`${label} (${keyHint})`}
                         >
@@ -7933,12 +7897,13 @@ export default function App() {
                     )}
                   </div>
                 ) : tool === "object" ? (
-                  <div className="insp-section">
+                  <div className="insp-section object-options-card">
                     <div className="insp-title">Object Options</div>
                     <div className="seg-toggle" role="group" aria-label="Object prompt mode">
                       <button
                         type="button"
                         className={segmentPromptMode === "include" ? "active" : ""}
+                        aria-pressed={segmentPromptMode === "include"}
                         onClick={() => setSegmentPromptMode("include")}
                         disabled={!fileName || busy || showResult}
                       >
@@ -7947,6 +7912,7 @@ export default function App() {
                       <button
                         type="button"
                         className={segmentPromptMode === "exclude" ? "active" : ""}
+                        aria-pressed={segmentPromptMode === "exclude"}
                         onClick={() => setSegmentPromptMode("exclude")}
                         disabled={!fileName || busy || showResult}
                       >
@@ -7957,6 +7923,7 @@ export default function App() {
                       <button
                         type="button"
                         className={selectionMode === "add" ? "active" : ""}
+                        aria-pressed={selectionMode === "add"}
                         onClick={() => setSelectionMode("add")}
                         disabled={!fileName || busy || showResult}
                       >
@@ -7965,6 +7932,7 @@ export default function App() {
                       <button
                         type="button"
                         className={selectionMode === "subtract" ? "active" : ""}
+                        aria-pressed={selectionMode === "subtract"}
                         onClick={() => setSelectionMode("subtract")}
                         disabled={!fileName || busy || showResult}
                       >
@@ -7990,18 +7958,14 @@ export default function App() {
                       </button>
                       <button
                         type="button"
-                        className="primary small-btn span-all"
+                        className="primary small-btn"
                         onClick={applySegmentMask}
                         disabled={!fileName || busy || showResult || !segmentPreviewPatch}
                       >
                         Apply mask
                       </button>
                     </div>
-                    <p className="hint-text" style={{ margin: 0 }}>
-                      {segmentEmbeddingCached
-                        ? "Local SAM embedding cached · Left-click include, right-click exclude."
-                        : "Click an object to encode locally · Left-click include, right-click exclude."}
-                    </p>
+                    <p className="hint-text">{getObjectOptionsHintText(segmentEmbeddingCached)}</p>
                   </div>
                 ) : tool === "hand" ? (
                   <div className="insp-section">
