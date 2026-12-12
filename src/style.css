@@ -761,12 +761,12 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   color: var(--status-error-text);
   border-color: var(--status-error-border);
 }
-/* Bottom-left Undo toast for project deletion */
+/* Bottom-left Undo toast for project deletion (when ProjectsDrawer is closed) */
 .undo-toast {
   position: fixed;
   bottom: 20px;
   left: 20px;
-  width: min(340px, calc(100vw - 40px));
+  width: min(380px, calc(100vw - 40px));
   background: var(--surface-panel);
   border: 1px solid var(--border-control);
   border-radius: 10px;
@@ -780,6 +780,18 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+.projects-undo-banner {
+  margin: 12px 14px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-control);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
 }
 .undo-toast-msg {
   display: flex;
@@ -802,6 +814,12 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   font-weight: 600;
   color: var(--text-bright);
 }
+.undo-toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 .undo-toast-btn {
   background: transparent;
   border: none;
@@ -817,21 +835,20 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   background: var(--accent-primary-soft);
   color: var(--accent-primary-hover);
 }
-.undo-toast-progress {
-  height: 3px;
-  width: 100%;
+.undo-toast-dismiss-btn {
   background: var(--surface-canvas);
+  border: 1px solid var(--border-control);
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--text-control);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
 }
-.undo-toast-progress-bar {
-  height: 100%;
-  width: 100%;
-  background: var(--accent-primary);
-  transform-origin: left center;
-  animation: undoToastShrink 10s linear forwards;
-}
-@keyframes undoToastShrink {
-  from { transform: scaleX(1); }
-  to { transform: scaleX(0); }
+.undo-toast-dismiss-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--accent-primary);
 }
 .project-card-confirm {
   margin-top: 11px;
@@ -890,6 +907,25 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   .project-confirm-delete-btn,
   .project-confirm-cancel-btn {
     min-height: 44px;
+  }
+  .undo-toast-btn,
+  .undo-toast-dismiss-btn {
+    min-height: 36px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .projects-drawer,
+  .projects-storage-fill,
+  .project-card,
+  .project-card-confirm,
+  .project-confirm-delete-btn,
+  .project-confirm-cancel-btn,
+  .projects-undo-banner,
+  .undo-toast,
+  .undo-toast-btn,
+  .undo-toast-dismiss-btn {
+    animation: none;
+    transition: none;
   }
 }
 

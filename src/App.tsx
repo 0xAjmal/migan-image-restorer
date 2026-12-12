@@ -521,7 +521,6 @@ export default function App() {
   const autosaveSeqRef = useRef<number>(0);
   const pendingAutosaveRef = useRef<boolean>(false);
   const deletedActiveProjectRef = useRef<boolean>(false);
-  const deleteUndoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasUnsavedChangesRef = useRef<boolean>(false);
   const workspaceRef = useRef<WorkspaceTab>("restore");
   const showResultRef = useRef<boolean>(false);
@@ -542,7 +541,6 @@ export default function App() {
   const [deletedProjectUndo, setDeletedProjectUndo] = useState<{
     record: PersistedSession;
     wasActive: boolean;
-    token: number;
   } | null>(null);
   const [pendingOpenGuard, setPendingOpenGuard] = useState<
     | { kind: "openImage"; file: File; label: string }
@@ -1940,10 +1938,6 @@ export default function App() {
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
       }
-      if (deleteUndoTimerRef.current) {
-        clearTimeout(deleteUndoTimerRef.current);
-        deleteUndoTimerRef.current = null;
-      }
       batchAbortRef.current?.abort();
       requestControllerRef.current?.dispose();
       requestControllerRef.current = null;
@@ -2776,16 +2770,7 @@ export default function App() {
       const deleted = await deleteSessionById(id);
       await refreshProjectLibrary();
       if (deleted && existingRecord) {
-        if (deleteUndoTimerRef.current) {
-          clearTimeout(deleteUndoTimerRef.current);
-          deleteUndoTimerRef.current = null;
-        }
-        const token = Date.now();
-        setDeletedProjectUndo({ record: existingRecord, wasActive, token });
-        deleteUndoTimerRef.current = setTimeout(() => {
-          deleteUndoTimerRef.current = null;
-          setDeletedProjectUndo(curr => (curr?.token === token ? null : curr));
-        }, 10_000);
+        setDeletedProjectUndo({ record: existingRecord, wasActive });
       }
       setStatus("ready");
       setMessage(
@@ -2800,13 +2785,13 @@ export default function App() {
     }
   }
 
+  function handleDismissDeleteUndo() {
+    setDeletedProjectUndo(null);
+  }
+
   async function handleUndoDeleteProject() {
     const pending = deletedProjectUndo;
     if (!pending) return;
-    if (deleteUndoTimerRef.current) {
-      clearTimeout(deleteUndoTimerRef.current);
-      deleteUndoTimerRef.current = null;
-    }
     setDeletedProjectUndo(null);
     const res = await saveSessionRecord(pending.record);
     if (res.ok) {
@@ -9525,13 +9510,16 @@ export default function App() {
         busyProjectId={projectBusyId}
         importing={importingArchive}
         disabled={busy}
+        deletedProjectName={deletedProjectUndo?.record.document.original.fileName ?? null}
+        onUndoDeleteProject={() => { void handleUndoDeleteProject(); }}
+        onDismissDeleteUndo={handleDismissDeleteUndo}
         onClose={closeProjectsDrawer}
         onOpenProject={id => { void openSavedProject(id); }}
         onExportProject={id => { void exportProjectArchiveById(id); }}
         onDeleteProject={id => { void deleteSavedProject(id); }}
         onImportClick={() => kromaFileRef.current?.click()}
       />
-      {deletedProjectUndo && (
+      {deletedProjectUndo && !showProjectsDrawer && (
         <div
           className="undo-toast"
           role="status"
@@ -9557,16 +9545,22 @@ export default function App() {
                 Deleted <strong>{deletedProjectUndo.record.document.original.fileName}</strong>
               </span>
             </div>
-            <button
-              type="button"
-              className="undo-toast-btn"
-              onClick={() => void handleUndoDeleteProject()}
-            >
-              Undo
-            </button>
-          </div>
-          <div className="undo-toast-progress" aria-hidden="true">
-            <div key={deletedProjectUndo.token} className="undo-toast-progress-bar" />
+            <div className="undo-toast-actions">
+              <button
+                type="button"
+                className="undo-toast-btn"
+                onClick={() => void handleUndoDeleteProject()}
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                className="undo-toast-dismiss-btn"
+                onClick={handleDismissDeleteUndo}
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         </div>
       )}
