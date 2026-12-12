@@ -341,6 +341,151 @@ describe("applySharpenAndGrainChunked", () => {
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(chunksProcessed).toBe(2);
   });
+
+  it("matches synchronous applySharpenAndGrain bit-for-bit with rowsPerChunk: 1 and exclusive ArrayBuffer ownership", async () => {
+    const w = 11;
+    const h = 9;
+    const src = makeTestBuffer(w, h, 707);
+    const binaryMask = new Uint8ClampedArray(w * h * 4);
+    const featheredMask = new Uint8ClampedArray(w * h * 4);
+    const levels = [0, 32, 128, 224, 255];
+    for (let i = 0; i < w * h; i++) {
+      const binVal = i % 3 === 0 ? 0 : 255;
+      binaryMask[i * 4] = binVal;
+      binaryMask[i * 4 + 1] = binVal;
+      binaryMask[i * 4 + 2] = binVal;
+      binaryMask[i * 4 + 3] = 255;
+
+      const feathVal = levels[i % levels.length];
+      featheredMask[i * 4] = feathVal;
+      featheredMask[i * 4 + 1] = feathVal;
+      featheredMask[i * 4 + 2] = feathVal;
+      featheredMask[i * 4 + 3] = 255;
+    }
+
+    for (const [detail, grain] of [
+      [0, 0],
+      [60, 0],
+      [0, 35],
+      [75, 45]
+    ]) {
+      const unmasked = await applySharpenAndGrainChunked(src, w, h, detail, grain, { rowsPerChunk: 1 });
+      expect(unmasked).toEqual(applySharpenAndGrain(src, w, h, detail, grain));
+      expect(unmasked.buffer).toBeInstanceOf(ArrayBuffer);
+      expect(unmasked.byteOffset).toBe(0);
+      expect(unmasked.byteLength).toBe(unmasked.buffer.byteLength);
+      expect(unmasked.buffer).not.toBe(src.buffer);
+
+      const binary = await applySharpenAndGrainChunked(src, w, h, detail, grain, {
+        maskRgba: binaryMask,
+        rowsPerChunk: 1
+      });
+      expect(binary).toEqual(applySharpenAndGrain(src, w, h, detail, grain, binaryMask));
+
+      const feathered = await applySharpenAndGrainChunked(src, w, h, detail, grain, {
+        maskRgba: featheredMask,
+        rowsPerChunk: 1
+      });
+      expect(feathered).toEqual(applySharpenAndGrain(src, w, h, detail, grain, featheredMask));
+    }
+  });
+
+  it("matches synchronous applySharpenAndGrain bit-for-bit on small dimensions (1x1 through 5x2)", async () => {
+    const dims: Array<[number, number]> = [
+      [1, 1],
+      [2, 1],
+      [1, 2],
+      [2, 2],
+      [3, 3],
+      [2, 5],
+      [5, 2]
+    ];
+
+    for (const [w, h] of dims) {
+      const src = makeTestBuffer(w, h, w * 43 + h * 29);
+      const mask = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        const val = i % 3 === 0 ? 0 : i % 3 === 1 ? 128 : 255;
+        mask[i * 4] = val;
+        mask[i * 4 + 1] = val;
+        mask[i * 4 + 2] = val;
+        mask[i * 4 + 3] = 255;
+      }
+
+      for (const [detail, grain] of [
+        [0, 0],
+        [50, 0],
+        [50, 20]
+      ]) {
+        const chunkedUnmasked = await applySharpenAndGrainChunked(src, w, h, detail, grain, { rowsPerChunk: 1 });
+        expect(chunkedUnmasked).toEqual(applySharpenAndGrain(src, w, h, detail, grain));
+
+        const chunkedMasked = await applySharpenAndGrainChunked(src, w, h, detail, grain, {
+          maskRgba: mask,
+          rowsPerChunk: 1
+        });
+        expect(chunkedMasked).toEqual(applySharpenAndGrain(src, w, h, detail, grain, mask));
+      }
+    }
+  });
+
+  it("aborts immediately when shouldCancel returns true before or during processing", async () => {
+    const w = 16;
+    const h = 20;
+    const src = makeTestBuffer(w, h, 808);
+
+    await expect(
+      applySharpenAndGrainChunked(src, w, h, 50, 20, {
+        rowsPerChunk: 4,
+        shouldCancel: () => true
+      })
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    let cancelled = false;
+    let chunksProcessed = 0;
+    await expect(
+      applySharpenAndGrainChunked(src, w, h, 50, 20, {
+        rowsPerChunk: 4,
+        shouldCancel: () => cancelled,
+        onProgress: () => {
+          chunksProcessed += 1;
+          if (chunksProcessed === 2) {
+            cancelled = true;
+          }
+        }
+      })
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(chunksProcessed).toBe(2);
+  });
+
+  it("handles zero-dimension inputs safely for both sync and chunked variants", async () => {
+    const cases: Array<[number, number]> = [
+      [0, 0],
+      [0, 4],
+      [4, 0]
+    ];
+
+    for (const [w, h] of cases) {
+      const emptySrc = new Uint8ClampedArray(0);
+      for (const [detail, grain] of [
+        [0, 0],
+        [50, 20]
+      ]) {
+        const syncOut = applySharpenAndGrain(emptySrc, w, h, detail, grain);
+        expect(syncOut).toHaveLength(0);
+        expect(syncOut.buffer).not.toBe(emptySrc.buffer);
+
+        const progressEvents: Array<[number, number]> = [];
+        const chunkedOut = await applySharpenAndGrainChunked(emptySrc, w, h, detail, grain, {
+          rowsPerChunk: 1,
+          onProgress: (completed, total) => progressEvents.push([completed, total])
+        });
+        expect(chunkedOut).toEqual(syncOut);
+        expect(chunkedOut.buffer).not.toBe(emptySrc.buffer);
+        expect(progressEvents).toEqual([[h, h]]);
+      }
+    }
+  });
 });
 
 describe("applyCloneDab", () => {
