@@ -50,3 +50,58 @@ describe("HslPanel double-click reset", () => {
     expect(resetHslBandMode(hsl, "blue", "l")).toBeNull();
   });
 });
+
+describe("HslPanel active-tab Reset button", () => {
+  it("labels Reset with the active tab and disables it on untouched tabs even when another tab changed", () => {
+    const hsl = createDefaultHsl();
+    hsl.red.s = 40;
+
+    const satHtml = renderToStaticMarkup(
+      <HslPanel hsl={hsl} initialMode="s" onHslChange={() => {}} />
+    );
+    const satReset = satHtml.match(/<button\b[^>]*>Reset Sat<\/button>/);
+    expect(satReset).not.toBeNull();
+    expect(satReset![0]).not.toContain("disabled");
+
+    const hueHtml = renderToStaticMarkup(
+      <HslPanel hsl={hsl} initialMode="h" onHslChange={() => {}} />
+    );
+    const hueReset = hueHtml.match(/<button\b[^>]*>Reset Hue<\/button>/);
+    expect(hueReset).not.toBeNull();
+    expect(hueReset![0]).toContain("disabled");
+
+    const lumHtml = renderToStaticMarkup(
+      <HslPanel hsl={hsl} initialMode="l" onHslChange={() => {}} />
+    );
+    const lumReset = lumHtml.match(/<button\b[^>]*>Reset Lum<\/button>/);
+    expect(lumReset).not.toBeNull();
+    expect(lumReset![0]).toContain("disabled");
+  });
+
+  it("enables Reset Hue and Reset Lum only when their own tab has non-zero bands", () => {
+    const hsl = createDefaultHsl();
+    hsl.blue.h = -25;
+    hsl.green.l = 18;
+
+    const hueHtml = renderToStaticMarkup(
+      <HslPanel hsl={hsl} initialMode="h" onHslChange={() => {}} />
+    );
+    const hueReset = hueHtml.match(/<button\b[^>]*>Reset Hue<\/button>/);
+    expect(hueReset).not.toBeNull();
+    expect(hueReset![0]).not.toContain("disabled");
+
+    const satHtml = renderToStaticMarkup(
+      <HslPanel hsl={hsl} initialMode="s" onHslChange={() => {}} />
+    );
+    const satReset = satHtml.match(/<button\b[^>]*>Reset Sat<\/button>/);
+    expect(satReset).not.toBeNull();
+    expect(satReset![0]).toContain("disabled");
+
+    const lumHtml = renderToStaticMarkup(
+      <HslPanel hsl={hsl} initialMode="l" onHslChange={() => {}} />
+    );
+    const lumReset = lumHtml.match(/<button\b[^>]*>Reset Lum<\/button>/);
+    expect(lumReset).not.toBeNull();
+    expect(lumReset![0]).not.toContain("disabled");
+  });
+});

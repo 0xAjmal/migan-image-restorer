@@ -893,12 +893,23 @@ export default function App() {
   const [customPresets, setCustomPresets] = useState<ColorPreset[]>(() => loadCustomPresets());
   const [presetEditorMode, setPresetEditorMode] = useState<"save" | "rename" | null>(null);
   const [presetNameDraft, setPresetNameDraft] = useState("");
+  const [confirmDeletePresetId, setConfirmDeletePresetId] = useState<string | null>(null);
   const allPresets = useMemo(() => getAllPresets(customPresets), [customPresets]);
   const matchedPresetId = useMemo(() => findMatchingPresetId(adj, allPresets), [adj, allPresets]);
   const matchedCustomPreset = useMemo(
     () => customPresets.find(p => p.id === matchedPresetId) ?? null,
     [customPresets, matchedPresetId]
   );
+
+  useEffect(() => {
+    if (!confirmDeletePresetId) return;
+    const timer = setTimeout(() => setConfirmDeletePresetId(null), 5000);
+    return () => clearTimeout(timer);
+  }, [confirmDeletePresetId]);
+
+  useEffect(() => {
+    setConfirmDeletePresetId(null);
+  }, [matchedCustomPreset?.id, presetEditorMode]);
   const [textActive, setTextActive] = useState(false);
   const [textInput, setTextInput] = useState("Type text here");
   const [textFont, setTextFont] = useState("Manrope");
@@ -2707,6 +2718,11 @@ export default function App() {
           setPresetEditorMode(null);
           return;
         }
+        if (confirmDeletePresetId) {
+          e.preventDefault();
+          setConfirmDeletePresetId(null);
+          return;
+        }
         if (showResult && !busy) {
           e.preventDefault();
           handleBackToEditorRef.current();
@@ -2945,6 +2961,7 @@ export default function App() {
     showResult,
     eyedropperTarget,
     presetEditorMode,
+    confirmDeletePresetId,
     compareLayout,
     tool,
     pickingRetouchSource,
@@ -5986,6 +6003,7 @@ export default function App() {
     const next = deleteCustomPreset(customPresets, id);
     setCustomPresets(next);
     saveCustomPresets(next);
+    setConfirmDeletePresetId(null);
     setPresetEditorMode(null);
     setMessage(`Deleted custom preset "${target.name}".`);
   }
@@ -12824,25 +12842,48 @@ export default function App() {
                       {matchedCustomPreset && !presetEditorMode && (
                         <div className="preset-manage-row">
                           <span className="hint-text">Saved preset</span>
-                          <div className="row-inputs">
-                            <button
-                              type="button"
-                              className="link-btn"
-                              onClick={() => {
-                                setPresetEditorMode("rename");
-                                setPresetNameDraft(matchedCustomPreset.name);
-                              }}
-                            >
-                              Rename
-                            </button>
-                            <button
-                              type="button"
-                              className="link-btn danger-link"
-                              onClick={() => handleDeleteCustomPreset(matchedCustomPreset.id)}
-                            >
-                              Delete
-                            </button>
-                          </div>
+                          {confirmDeletePresetId === matchedCustomPreset.id ? (
+                            <div className="batch-confirm-group">
+                              <button
+                                type="button"
+                                className="confirm-danger-btn"
+                                onClick={() => {
+                                  setConfirmDeletePresetId(null);
+                                  handleDeleteCustomPreset(matchedCustomPreset.id);
+                                }}
+                              >
+                                Confirm delete
+                              </button>
+                              <button
+                                type="button"
+                                className="batch-text-btn"
+                                onClick={() => setConfirmDeletePresetId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="row-inputs">
+                              <button
+                                type="button"
+                                className="link-btn"
+                                onClick={() => {
+                                  setConfirmDeletePresetId(null);
+                                  setPresetEditorMode("rename");
+                                  setPresetNameDraft(matchedCustomPreset.name);
+                                }}
+                              >
+                                Rename
+                              </button>
+                              <button
+                                type="button"
+                                className="link-btn danger-link"
+                                onClick={() => setConfirmDeletePresetId(matchedCustomPreset.id)}
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )}
 

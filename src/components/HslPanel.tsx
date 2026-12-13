@@ -3,13 +3,13 @@ import {
   DEFAULT_HSL_BAND,
   HSL_BAND_KEYS,
   createDefaultHsl,
-  isDefaultHsl,
   type HslAdjustment,
   type HslBandKey
 } from "../utils/imageOps";
 
 interface HslPanelProps {
   hsl?: HslAdjustment;
+  initialMode?: HslProp;
   onHslChange: (next: HslAdjustment) => void;
 }
 
@@ -55,8 +55,8 @@ function formatSigned(v: number): string {
   return v > 0 ? `+${v}` : String(v);
 }
 
-export function HslPanel({ hsl, onHslChange }: HslPanelProps) {
-  const [mode, setMode] = useState<HslProp>("s");
+export function HslPanel({ hsl, initialMode = "s", onHslChange }: HslPanelProps) {
+  const [mode, setMode] = useState<HslProp>(initialMode);
   const current = hsl ?? createDefaultHsl();
 
   const updateBand = (band: HslBandKey, value: number) => {
@@ -89,6 +89,7 @@ export function HslPanel({ hsl, onHslChange }: HslPanelProps) {
   };
 
   const hasModeChange = HSL_BAND_KEYS.some(k => (current[k]?.[mode] ?? 0) !== 0);
+  const activeModeLabel = HSL_MODES.find(m => m.key === mode)?.label ?? mode;
 
   return (
     <div className="hsl-panel">
@@ -111,9 +112,9 @@ export function HslPanel({ hsl, onHslChange }: HslPanelProps) {
           type="button"
           className="link-btn"
           onClick={resetMode}
-          disabled={!hasModeChange && isDefaultHsl(hsl)}
+          disabled={!hasModeChange}
         >
-          Reset
+          Reset {activeModeLabel}
         </button>
       </div>
 
@@ -135,7 +136,7 @@ export function HslPanel({ hsl, onHslChange }: HslPanelProps) {
                 max={100}
                 value={val}
                 title="Double-click to reset"
-                aria-label={`${BAND_LABELS[band]} ${HSL_MODES.find(m => m.key === mode)?.label ?? mode}`}
+                aria-label={`${BAND_LABELS[band]} ${activeModeLabel}`}
                 onChange={e => updateBand(band, Number(e.target.value))}
                 onDoubleClick={() => resetBand(band)}
               />

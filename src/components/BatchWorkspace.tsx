@@ -238,6 +238,25 @@ export function BatchWorkspace({
   // Preset save UI state
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetNameInput, setPresetNameInput] = useState("");
+  const [confirmingDeletePreset, setConfirmingDeletePreset] = useState(false);
+
+  useEffect(() => {
+    if (!confirmingDeletePreset) return;
+    const timer = setTimeout(() => setConfirmingDeletePreset(false), 5000);
+    return () => clearTimeout(timer);
+  }, [confirmingDeletePreset]);
+
+  useEffect(() => {
+    if (!confirmingDeletePreset) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setConfirmingDeletePreset(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmingDeletePreset]);
 
   // Custom hex draft input so users can type partial hex codes smoothly
   const [customHexDraft, setCustomHexDraft] = useState(recipe.export.customBg.toUpperCase());
@@ -394,6 +413,10 @@ export function BatchWorkspace({
   const userPresets = presets.filter(p => !p.builtIn);
   const activePreset = presets.find(p => p.id === activePresetId);
   const canDeleteActivePreset = Boolean(activePreset && !activePreset.builtIn);
+
+  useEffect(() => {
+    setConfirmingDeletePreset(false);
+  }, [running, activePresetId, canDeleteActivePreset, savingPreset]);
 
   function updateRecipe<K extends keyof BatchRecipe>(key: K, patch: Partial<BatchRecipe[K]>) {
     onRecipeChange({
@@ -989,16 +1012,39 @@ export function BatchWorkspace({
               Save
             </button>
             {canDeleteActivePreset && (
-              <button
-                type="button"
-                className="batch-remove-btn"
-                disabled={running}
-                aria-label={`Delete preset ${activePreset?.name ?? ""}`}
-                title="Delete saved preset"
-                onClick={() => onDeletePreset(activePresetId)}
-              >
-                ×
-              </button>
+              confirmingDeletePreset ? (
+                <div className="batch-confirm-group">
+                  <button
+                    type="button"
+                    className="batch-confirm-btn"
+                    disabled={running}
+                    onClick={() => {
+                      setConfirmingDeletePreset(false);
+                      onDeletePreset(activePresetId);
+                    }}
+                  >
+                    Confirm delete
+                  </button>
+                  <button
+                    type="button"
+                    className="batch-text-btn"
+                    onClick={() => setConfirmingDeletePreset(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="batch-remove-btn"
+                  disabled={running}
+                  aria-label={`Delete preset ${activePreset?.name ?? ""}`}
+                  title="Delete saved preset"
+                  onClick={() => setConfirmingDeletePreset(true)}
+                >
+                  ×
+                </button>
+              )
             )}
           </div>
 

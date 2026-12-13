@@ -439,7 +439,7 @@ export function CurvesEditor({
             const cy = 255 - pt.y;
             return (
               <g
-                key={idx}
+                key={`${activeChannel}-${idx}`}
                 ref={el => {
                   knotRefs.current[idx] = el;
                 }}
