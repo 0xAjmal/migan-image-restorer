@@ -8099,12 +8099,12 @@ export default function App() {
     );
   }
 
-  async function handleDetectFaces() {
+  async function handleDetectFaces(overrides?: { engine?: Engine }) {
     const base = getCommittedCanvas();
     if (!base || busy) return;
     const runEpoch = cancelEpochRef.current;
     const activeDocId = docIdRef.current;
-    const activeEngine = engine;
+    const activeEngine = overrides?.engine ?? engine;
     const ortPath = new URL("ort/", window.location.href).href;
 
     setBusy(true);
@@ -8160,7 +8160,7 @@ export default function App() {
       setMessage(rawMessage);
       setInferenceError({
         code: errCode,
-        operation: "enhance",
+        operation: "face_detect",
         modelKey: "faceDetect",
         engine: errEngine,
         rawMessage
@@ -9736,7 +9736,7 @@ export default function App() {
     await runSingleImageInference(
       activeDocId,
       {
-        operation: "enhance",
+        operation: "face_detect",
         defaultEngine: activeEngine,
         defaultModelKey: "faceDetect",
         handleAbort: true,
@@ -10146,6 +10146,12 @@ export default function App() {
     }
     if (inferenceError.operation === "restore") {
       void restore(overrides);
+    } else if (inferenceError.operation === "face_detect") {
+      if (workspace === "edit") {
+        void handleDetectFaces({ engine: overrides?.engine });
+      } else if (workspace === "enhance") {
+        void detectFaces({ engine: overrides?.engine });
+      }
     } else if (inferenceError.operation === "enhance") {
       void enhance({ engine: overrides?.engine });
     } else if (inferenceError.operation === "cutout") {
@@ -10175,6 +10181,12 @@ export default function App() {
     }
     if (failedError.operation === "restore") {
       void restore();
+    } else if (failedError.operation === "face_detect") {
+      if (workspace === "edit") {
+        void handleDetectFaces();
+      } else if (workspace === "enhance") {
+        void detectFaces();
+      }
     } else if (failedError.operation === "enhance") {
       void enhance();
     } else if (failedError.operation === "cutout") {
@@ -14115,7 +14127,7 @@ export default function App() {
                 <div className="insp-section">
                   <div className="face-picker-mode-head">
                     <div className="insp-title">Enhancement Mode</div>
-                    {enhanceMode === "face_restore" && (
+                    {enhanceMode === "face_restore" && faceDetectCompleted && (
                       <button
                         type="button"
                         className="subtle small-btn face-detect-trigger"
@@ -14123,7 +14135,7 @@ export default function App() {
                         disabled={!fileName || busy}
                         title="Run fast local YuNet face detection (~0.2 MB) without loading CodeFormer"
                       >
-                        {faceDetectCompleted ? "Re-detect" : "Detect faces"}
+                        Re-detect
                       </button>
                     )}
                   </div>
@@ -14337,7 +14349,10 @@ export default function App() {
                             </div>
                           )}
 
-                          {focusedFaceItem ? (
+                          {focusedFaceItem ? (() => {
+                            const isFocusedFaceSkipped =
+                              maskExcludedFaceIds.has(focusedFaceItem.id) || !focusedFaceItem.selected;
+                            return (
                             <>
                               <div className="face-override-card">
                                 <div className="face-override-head">
@@ -14350,6 +14365,7 @@ export default function App() {
                                     onClick={resetFocusedFaceToGlobal}
                                     disabled={
                                       busy ||
+                                      isFocusedFaceSkipped ||
                                       (focusedFaceItem.fidelityOverride === null &&
                                         focusedFaceItem.blendOverride === null)
                                     }
@@ -14380,7 +14396,7 @@ export default function App() {
                                     onChange={e =>
                                       updateFocusedFaceOverride("fidelityOverride", Number(e.target.value))
                                     }
-                                    disabled={busy}
+                                    disabled={busy || isFocusedFaceSkipped}
                                   />
                                 </label>
                                 <label className="slider-field">
@@ -14397,7 +14413,7 @@ export default function App() {
                                     onChange={e =>
                                       updateFocusedFaceOverride("blendOverride", Number(e.target.value))
                                     }
-                                    disabled={busy}
+                                    disabled={busy || isFocusedFaceSkipped}
                                   />
                                 </label>
                               </div>
@@ -14442,7 +14458,8 @@ export default function App() {
                                 )}
                               </div>
                             </>
-                          ) : (
+                            );
+                          })() : (
                             <>
                               <label className="slider-field"><span>Fidelity <b>{faceRestoreFidelity}%</b></span><input type="range" min={0} max={100} value={faceRestoreFidelity} onChange={e => setFaceRestoreFidelity(Number(e.target.value))} /></label>
                               <label className="slider-field"><span>Blend <b>{faceRestoreBlend}%</b></span><input type="range" min={0} max={100} value={faceRestoreBlend} onChange={e => setFaceRestoreBlend(Number(e.target.value))} /></label>
@@ -14472,14 +14489,6 @@ export default function App() {
                           <button type="button" className="link-btn" onClick={goToPaintMask} disabled={busy}>
                             Paint in Restore →
                           </button>
-                        </div>
-                      )}
-                      {enhanceMode === "colorize" && (
-                        <div className="enhance-compat-card">
-                          <div className="enhance-compat-title">Batch Pipeline Compatibility</div>
-                          <p className="enhance-compat-body">
-                            AI Colorize (1x) → AI Face Restore (1x) → 2× AI Upscale (SPAN)
-                          </p>
                         </div>
                       )}
                     </div>
