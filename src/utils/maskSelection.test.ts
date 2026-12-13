@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { MorphOp } from "../types/document";
+import { applyPixelAdjustments, DEFAULT_ADJUSTMENTS } from "./imageOps";
 import {
+  applyFeatherToMaskRgba,
   applyMaskPatchToRgba,
   applyMorphToCanvas,
   applyMorphToMaskRgba,
@@ -10,6 +12,8 @@ import {
   computeMaskBoundsFromRgba,
   computeMorphDirtyRect,
   createFloodFillScratch,
+  generateLinearGradientMaskRgba,
+  generateRadialGradientMaskRgba,
   mergeBounds
 } from "./maskSelection";
 
@@ -722,5 +726,95 @@ describe("ROI-cropped morph pipeline (computeMorphDirtyRect, applyMorphToRoiRgba
     expect(getCalls).toEqual([expectedDirty]);
     expect(putCalls).toEqual([expectedDirty]);
     expect(res.nextBounds).toEqual(computeMaskBoundsFromRgba(backing, width, height));
+  });
+});
+
+describe("continuous Edit mask operations (feather, linear gradient, radial gradient)", () => {
+  it("applyFeatherToMaskRgba produces continuous 0..255 grayscale transitions without binary 128 thresholding and blends smoothly in applyPixelAdjustmentsInto", () => {
+    const w = 80;
+    const h = 40;
+    const mask = makeSolidRgba(w, h, 255, 255, 255);
+    // Hard binary square in center
+    fillRectRgba(mask, w, 20, 10, 40, 20, 0, 0, 0);
+
+    const { rgba: feathered, dirtyRect, nextBounds } = applyFeatherToMaskRgba(mask, w, h, 8);
+    expect(dirtyRect).not.toBeNull();
+    expect(nextBounds).not.toBeNull();
+
+    // Verify smooth intermediate grayscale values strictly between 1 and 254 along the edge
+    const edgeVals = new Set<number>();
+    for (let x = 10; x <= 30; x++) {
+      const v = feathered[(20 * w + x) * 4];
+      if (v > 0 && v < 255) edgeVals.add(v);
+    }
+    expect(edgeVals.size).toBeGreaterThanOrEqual(5);
+
+    // Verify continuous blending through applyPixelAdjustments -> applyPixelAdjustmentsInto (no binary jump)
+    const src = makeSolidRgba(w, h, 100, 100, 100);
+    const out = applyPixelAdjustments(
+      src,
+      w,
+      h,
+      { ...DEFAULT_ADJUSTMENTS, brightness: 50 },
+      feathered,
+      src
+    );
+    const farOutside = out[(20 * w + 2) * 4];
+    const transitionMid = out[(20 * w + 20) * 4];
+    const deepInside = out[(20 * w + 40) * 4];
+    expect(farOutside).toBe(100);
+    expect(deepInside).toBeGreaterThan(transitionMid);
+    expect(transitionMid).toBeGreaterThan(farOutside);
+  });
+
+  it("generateLinearGradientMaskRgba produces monotonic 0..255 falloff, supports feather and inversion", () => {
+    const w = 100;
+    const h = 60;
+    const grad = generateLinearGradientMaskRgba(w, h, { x: 0, y: 10 }, { x: 0, y: 50 }, 0, false);
+
+    // At start (y=10): fully selected (0); at end (y=50): unmasked (255); at midpoint (y=30): ~128
+    expect(grad[(5 * w + 50) * 4]).toBe(0);
+    expect(grad[(10 * w + 50) * 4]).toBe(0);
+    expect(grad[(30 * w + 50) * 4]).toBeGreaterThan(110);
+    expect(grad[(30 * w + 50) * 4]).toBeLessThan(145);
+    expect(grad[(50 * w + 50) * 4]).toBe(255);
+    expect(grad[(55 * w + 50) * 4]).toBe(255);
+
+    // Monotonic non-decreasing from y=10 to y=50 with distinct continuous values
+    const distinct = new Set<number>();
+    let prev = 0;
+    for (let y = 10; y <= 50; y++) {
+      const v = grad[(y * w + 50) * 4];
+      expect(v).toBeGreaterThanOrEqual(prev);
+      prev = v;
+      distinct.add(v);
+    }
+    expect(distinct.size).toBeGreaterThan(20);
+
+    // Inverted flips affected and unaffected regions
+    const inv = generateLinearGradientMaskRgba(w, h, { x: 0, y: 10 }, { x: 0, y: 50 }, 0, true);
+    expect(inv[(5 * w + 50) * 4]).toBe(255);
+    expect(inv[(55 * w + 50) * 4]).toBe(0);
+  });
+
+  it("generateRadialGradientMaskRgba produces continuous radial falloff and supports inversion", () => {
+    const w = 100;
+    const h = 100;
+    const rad = generateRadialGradientMaskRgba(w, h, { x: 50, y: 50 }, 15, 25, false);
+
+    // Center & inside radius: 0 (selected)
+    expect(rad[(50 * w + 50) * 4]).toBe(0);
+    expect(rad[(50 * w + 60) * 4]).toBe(0);
+    // Mid-feather ring (d=27.5): continuous intermediate alpha
+    const mid = rad[(50 * w + 77) * 4];
+    expect(mid).toBeGreaterThan(80);
+    expect(mid).toBeLessThan(175);
+    // Beyond outer radius (d=45): 255 (unmasked)
+    expect(rad[(50 * w + 95) * 4]).toBe(255);
+
+    // Inverted flips center to unmasked and exterior to selected
+    const inv = generateRadialGradientMaskRgba(w, h, { x: 50, y: 50 }, 15, 25, true);
+    expect(inv[(50 * w + 50) * 4]).toBe(255);
+    expect(inv[(50 * w + 95) * 4]).toBe(0);
   });
 });
