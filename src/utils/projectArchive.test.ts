@@ -15,12 +15,15 @@ import {
   KROMA_ARCHIVE_FORMAT,
   KROMA_MANIFEST_NAME,
   MAX_ARCHIVE_EDIT_STATES,
+  MAX_ARCHIVE_MANIFEST_BYTES,
+  MAX_ARCHIVE_MASK_PATCH_BYTES,
   MAX_MASK_COMMAND_POINTS,
   parseImageHeaderDimensions,
   ProjectArchiveError,
   SAFE_RASTER_MIME_TYPES,
   serializeProjectArchive
 } from "./projectArchive";
+import { MAX_PERSISTED_METADATA_BYTES } from "./imageMetadata";
 import { CRC_CHUNK_SIZE, crc32, createZipBlob, MAX_ZIP_ENTRIES, readZipBlobEntries, YIELD_BUDGET_MS } from "./zipPackager";
 
 function makeBytes(label: string): Uint8Array {
@@ -327,7 +330,7 @@ describe("projectArchive", () => {
           commands: [
             {
               kind: "patch",
-              rect: { x: 0, y: 0, w: 1024, h: 1024 },
+              rect: { x: 0, y: 0, w: 1025, h: 1024 },
               data: patchData,
               mode: "add"
             }
@@ -1176,5 +1179,153 @@ describe("projectArchive", () => {
 
     // Non-image payload returns null
     expect(parseImageHeaderDimensions(makeBytes("not-an-image"))).toBeNull();
+  });
+
+  it("rejects manifest.json larger than MAX_ARCHIVE_MANIFEST_BYTES before calling JSON.parse", async () => {
+    const oversizedBytes = new Uint8Array(MAX_ARCHIVE_MANIFEST_BYTES + 1024 * 1024);
+    oversizedBytes.fill(0x20); // spaces (would fail JSON.parse if parsed)
+    const zip = await createZipBlob([
+      { name: KROMA_MANIFEST_NAME, blob: new Blob([oversizedBytes], { type: "application/json" }) },
+      { name: "states/state-0.png", blob: new Blob([makeBytes("img")], { type: "image/png" }) }
+    ]);
+
+    const parseSpy = vi.spyOn(JSON, "parse");
+    try {
+      await expect(deserializeProjectArchive(zip)).rejects.toThrow(ProjectArchiveError);
+      await expect(deserializeProjectArchive(zip)).rejects.toThrow(/manifest size limit/i);
+      expect(parseSpy).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
+
+  it("rejects a 1x1 mask patch carrying 10,000 bytes in dataBase64 before calling atob", async () => {
+    const oversizedPayload = new Uint8Array(10_000).fill(1);
+    const oversizedBase64 = Buffer.from(oversizedPayload).toString("base64");
+    const zip = await buildArchiveWithRawMask(
+      {
+        commands: [
+          {
+            kind: "patch",
+            rect: { x: 0, y: 0, w: 1, h: 1 },
+            dataBase64: oversizedBase64,
+            mode: "add"
+          }
+        ],
+        commandIdx: 1
+      },
+      100,
+      100
+    );
+
+    const atobSpy = vi.spyOn(globalThis, "atob");
+    try {
+      await expect(deserializeProjectArchive(zip)).rejects.toThrow(ProjectArchiveError);
+      await expect(deserializeProjectArchive(zip)).rejects.toThrow(/rect bounds/i);
+      expect(atobSpy).not.toHaveBeenCalled();
+    } finally {
+      atobSpy.mockRestore();
+    }
+  });
+
+  it("rejects cumulative mask patch bytes exceeding MAX_ARCHIVE_MASK_PATCH_BYTES", async () => {
+    // 3 patches of 3 MiB each = 9 MiB decoded (> 8 MiB MAX_ARCHIVE_MASK_PATCH_BYTES),
+    // while total manifest JSON (~12 MiB) remains below MAX_ARCHIVE_MANIFEST_BYTES (16 MiB).
+    const patchW = 2048;
+    const patchH = 1536; // 3,145,728 bytes (3 MiB)
+    const singlePatchBase64 = "A".repeat(Math.ceil((patchW * patchH) / 3) * 4);
+    const zip = await buildArchiveWithRawMask(
+      {
+        commands: [
+          { kind: "patch", rect: { x: 0, y: 0, w: patchW, h: patchH }, dataBase64: singlePatchBase64, mode: "add" },
+          { kind: "patch", rect: { x: 0, y: 0, w: patchW, h: patchH }, dataBase64: singlePatchBase64, mode: "add" },
+          { kind: "patch", rect: { x: 0, y: 0, w: patchW, h: patchH }, dataBase64: singlePatchBase64, mode: "add" }
+        ],
+        commandIdx: 3
+      },
+      patchW,
+      patchH
+    );
+
+    expect(MAX_ARCHIVE_MASK_PATCH_BYTES).toBeLessThan(patchW * patchH * 3);
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(ProjectArchiveError);
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(/mask patch bytes/i);
+  });
+
+  it("deserializes empty mask patches (w=0 or h=0 with empty dataBase64) cleanly", async () => {
+    const zip = await buildArchiveWithRawMask(
+      {
+        commands: [
+          { kind: "patch", rect: { x: 0, y: 0, w: 0, h: 10 }, dataBase64: "", mode: "add" },
+          { kind: "patch", rect: { x: 0, y: 0, w: 10, h: 0 }, dataBase64: "   ", mode: "subtract" }
+        ],
+        commandIdx: 2
+      },
+      100,
+      100
+    );
+
+    const restored = await deserializeProjectArchive(zip);
+    expect(restored.document.mask.commands).toHaveLength(2);
+    const first = restored.document.mask.commands[0];
+    const second = restored.document.mask.commands[1];
+    expect(first.kind).toBe("patch");
+    expect(second.kind).toBe("patch");
+    if (first.kind === "patch" && second.kind === "patch") {
+      expect(first.data.byteLength).toBe(0);
+      expect(second.data.byteLength).toBe(0);
+    }
+  });
+
+  it("drops oversized metadata exifBase64 in .kroma import without calling atob on the oversized string", async () => {
+    const oversizedExifBytes = new Uint8Array(MAX_PERSISTED_METADATA_BYTES * 2 + 4096).fill(0x41);
+    const oversizedExifBase64 = Buffer.from(oversizedExifBytes).toString("base64");
+    const manifest = {
+      format: KROMA_ARCHIVE_FORMAT,
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      workspace: "restore",
+      document: {
+        id: "1",
+        original: {
+          fileName: "oversized-meta.jpg",
+          width: 100,
+          height: 100,
+          format: "image/jpeg",
+          metadata: {
+            sourceFormat: "image/jpeg",
+            exifBase64: oversizedExifBase64,
+            summary: {
+              hasGps: false,
+              hasExif: true,
+              hasIptc: false,
+              hasIcc: false,
+              hasXmp: false
+            },
+            totalBytes: oversizedExifBytes.byteLength
+          }
+        },
+        working: { width: 100, height: 100 },
+        operations: [],
+        mask: { commands: [], commandIdx: 0 }
+      },
+      editStates: [
+        { file: "states/state-0.png", mimeType: "image/png", width: 100, height: 100 }
+      ],
+      editStateIdx: 0
+    };
+    const zip = await createZipBlob([
+      { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)], { type: "application/json" }) },
+      { name: "states/state-0.png", blob: new Blob([makeBytes("img")], { type: "image/png" }) }
+    ]);
+
+    const atobSpy = vi.spyOn(globalThis, "atob");
+    try {
+      const restored = await deserializeProjectArchive(zip);
+      expect(restored.document.original.metadata).toBeUndefined();
+      expect(atobSpy).not.toHaveBeenCalledWith(oversizedExifBase64);
+      expect(atobSpy).not.toHaveBeenCalled();
+    } finally {
+      atobSpy.mockRestore();
+    }
   });
 });
