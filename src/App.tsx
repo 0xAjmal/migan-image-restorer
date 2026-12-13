@@ -2728,6 +2728,19 @@ export default function App() {
           handleBackToEditorRef.current();
           return;
         }
+        if (
+          workspace === "restore" &&
+          tool === "object" &&
+          !busy &&
+          !showResult &&
+          (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)
+        ) {
+          e.preventDefault();
+          clearSegmentDraft();
+          setStatus("ready");
+          setMessage("Object selection cancelled.");
+          return;
+        }
         return;
       }
       if (isExportShortcut(e)) {
@@ -2966,6 +2979,7 @@ export default function App() {
     tool,
     pickingRetouchSource,
     clearActiveSeed,
+    clearSegmentDraft,
     clearDustDraft,
     dustPolarity,
     dustSensitivity,
@@ -5084,7 +5098,11 @@ export default function App() {
       renderRetouchOverlay();
     } else if (workspace === "restore" && !showResult) {
       setPickingRetouchSource(false);
-      paintOverlay(null);
+      const hasActiveSegmentDraft =
+        tool === "object" && (segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current));
+      if (!hasActiveSegmentDraft) {
+        paintOverlay(null);
+      }
     }
   }, [docVersion, paintOverlay, renderRetouchOverlay, showResult, tool, workspace, retouchSource]);
 
@@ -7258,7 +7276,9 @@ export default function App() {
       cutoutActive,
       hasCropSelection: cropRect !== null,
       hasGeometryDraft,
-      textActive
+      textActive,
+      hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
+      canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy
     });
   }
 
@@ -7295,6 +7315,8 @@ export default function App() {
       void applyGeometry();
     } else if (draft.kind === "text") {
       applyText();
+    } else if (draft.kind === "segment") {
+      applySegmentMask();
     }
     switchWorkspace(targetTab, { skipDraftCleanup: true });
   }
@@ -11569,7 +11591,11 @@ export default function App() {
                   aria-hidden="true"
                   style={{ display: "none" }}
                 />
-                {workspace === "restore" && fileName && !showResult && tool === "object" && (
+                {workspace === "restore" &&
+                  fileName &&
+                  !showResult &&
+                  tool === "object" &&
+                  (segmentPoints.length > 0 || Boolean(segmentPreviewPatch)) && (
                   <div
                     className="segment-floating-bar"
                     role="toolbar"
@@ -11893,24 +11919,6 @@ export default function App() {
                 ) : tool === "object" ? (
                   <div className="insp-section">
                     <div className="insp-title">Object Options</div>
-                    <div className="seg-toggle" role="group" aria-label="Object prompt mode">
-                      <button
-                        type="button"
-                        className={segmentPromptMode === "include" ? "active" : ""}
-                        onClick={() => setSegmentPromptMode("include")}
-                        disabled={!fileName || busy || showResult}
-                      >
-                        Include
-                      </button>
-                      <button
-                        type="button"
-                        className={segmentPromptMode === "exclude" ? "active" : ""}
-                        onClick={() => setSegmentPromptMode("exclude")}
-                        disabled={!fileName || busy || showResult}
-                      >
-                        Exclude
-                      </button>
-                    </div>
                     <div className="seg-toggle" role="group" aria-label="Mask action">
                       <button
                         type="button"
@@ -11929,36 +11937,10 @@ export default function App() {
                         Subtract
                       </button>
                     </div>
-                    <div className="segment-insp-actions">
-                      <button
-                        type="button"
-                        className="subtle small-btn"
-                        onClick={undoSegmentPoint}
-                        disabled={!fileName || busy || showResult || segmentPoints.length === 0}
-                      >
-                        Undo point
-                      </button>
-                      <button
-                        type="button"
-                        className="subtle small-btn"
-                        onClick={resetSegmentDraft}
-                        disabled={!fileName || busy || showResult || (segmentPoints.length === 0 && !segmentPreviewPatch)}
-                      >
-                        Reset
-                      </button>
-                      <button
-                        type="button"
-                        className="primary small-btn span-all"
-                        onClick={applySegmentMask}
-                        disabled={!fileName || busy || showResult || !segmentPreviewPatch}
-                      >
-                        Apply mask
-                      </button>
-                    </div>
                     <p className="hint-text" style={{ margin: 0 }}>
                       {segmentEmbeddingCached
-                        ? "Local SAM embedding cached · Left-click include, right-click exclude."
-                        : "Click an object to encode locally · Left-click include, right-click exclude."}
+                        ? "Local SAM embedding cached · Left-click include, right-click exclude, Escape cancels."
+                        : "Click an object to encode locally · Left-click include, right-click exclude, Escape cancels."}
                     </p>
                   </div>
                 ) : tool === "dustScratch" ? (

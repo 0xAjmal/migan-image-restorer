@@ -95,6 +95,55 @@ describe("inspectWorkspaceDraft", () => {
     expect(draft?.canApply).toBe(true);
   });
 
+  it("detects active Object Select draft with canApply gated on preview readiness", () => {
+    const readyDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "restore",
+        hasSegmentDraft: true,
+        canApplySegmentDraft: true
+      })
+    );
+    expect(readyDraft).not.toBeNull();
+    expect(readyDraft?.kind).toBe("segment");
+    expect(readyDraft?.canApply).toBe(true);
+
+    const encodingDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "restore",
+        hasSegmentDraft: true,
+        canApplySegmentDraft: false
+      })
+    );
+    expect(encodingDraft).not.toBeNull();
+    expect(encodingDraft?.kind).toBe("segment");
+    expect(encodingDraft?.canApply).toBe(false);
+
+    expect(
+      inspectWorkspaceDraft(
+        baseInput({
+          workspace: "edit",
+          hasSegmentDraft: true,
+          canApplySegmentDraft: true
+        })
+      )
+    ).toBeNull();
+  });
+
+  it("prioritizes comparison preview over Object Select draft", () => {
+    const draft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "restore",
+        showResult: true,
+        comparisonSource: "restore",
+        hasSegmentDraft: true,
+        canApplySegmentDraft: true
+      })
+    );
+    expect(draft).not.toBeNull();
+    expect(draft?.kind).toBe("comparison");
+    expect(draft?.canApply).toBe(true);
+  });
+
   it("detects uncommitted comparison preview and prioritizes it over Outpaint borders", () => {
     const draft = inspectWorkspaceDraft(
       baseInput({

@@ -1,6 +1,6 @@
 import type { WorkspaceTab } from "../types/document";
 
-export type WorkspaceDraftKind = "comparison" | "cutout" | "outpaint" | "crop" | "geometry" | "text";
+export type WorkspaceDraftKind = "comparison" | "segment" | "cutout" | "outpaint" | "crop" | "geometry" | "text";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
@@ -25,6 +25,8 @@ export interface WorkspaceDraftInspectionInput {
   hasCropSelection: boolean;
   hasGeometryDraft?: boolean;
   textActive: boolean;
+  hasSegmentDraft?: boolean;
+  canApplySegmentDraft?: boolean;
 }
 
 export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
@@ -63,6 +65,18 @@ export function inspectWorkspaceDraft(
       title: `Uncommitted ${sourceLabel} result`,
       description: `You have an uncommitted ${sourceLabel.toLowerCase()} comparison preview. Commit it to document history or discard the preview before switching tabs.`,
       canApply: true
+    };
+  }
+
+  if (input.workspace === "restore" && input.hasSegmentDraft) {
+    const canApply = Boolean(input.canApplySegmentDraft);
+    return {
+      kind: "segment",
+      title: "Unapplied object selection",
+      description: canApply
+        ? "You have an unapplied object selection draft on the canvas. Apply it to the mask or discard it before switching tabs."
+        : "Your object selection is still encoding. Wait for the preview to finish or discard it before switching tabs.",
+      canApply
     };
   }
 
