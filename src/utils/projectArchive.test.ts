@@ -18,6 +18,7 @@ import {
   MAX_MASK_COMMAND_POINTS,
   parseImageHeaderDimensions,
   ProjectArchiveError,
+  readImageBlobDimensions,
   SAFE_RASTER_MIME_TYPES,
   serializeProjectArchive
 } from "./projectArchive";
@@ -27,8 +28,9 @@ function makeBytes(label: string): Uint8Array {
   return new TextEncoder().encode(label);
 }
 
-function makePngHeaderBytes(width: number, height: number): Uint8Array {
-  const buf = new Uint8Array(25);
+function makePngHeaderBytes(width: number, height: number, tag?: string): Uint8Array {
+  const extra = tag ? makeBytes(tag) : new Uint8Array(0);
+  const buf = new Uint8Array(25 + extra.byteLength);
   buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0); // PNG signature
   const view = new DataView(buf.buffer);
   view.setUint32(8, 13, false); // IHDR length
@@ -36,8 +38,105 @@ function makePngHeaderBytes(width: number, height: number): Uint8Array {
   view.setUint32(16, width, false);
   view.setUint32(20, height, false);
   buf[24] = 8; // bit depth
+  if (extra.byteLength > 0) {
+    buf.set(extra, 25);
+  }
   return buf;
 }
+
+function makeWebpHeaderBytes(width: number, height: number): Uint8Array {
+  const buf = new Uint8Array(30);
+  buf.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+  buf.set([0x57, 0x45, 0x42, 0x50], 8); // WEBP
+  buf.set([0x56, 0x50, 0x38, 0x58], 12); // VP8X
+  const wMinus1 = width - 1;
+  const hMinus1 = height - 1;
+  buf[24] = wMinus1 & 0xff;
+  buf[25] = (wMinus1 >> 8) & 0xff;
+  buf[26] = (wMinus1 >> 16) & 0xff;
+  buf[27] = hMinus1 & 0xff;
+  buf[28] = (hMinus1 >> 8) & 0xff;
+  buf[29] = (hMinus1 >> 16) & 0xff;
+  return buf;
+}
+
+function makeJpegHeaderBytes(
+  width: number,
+  height: number,
+  options: {
+    sofMarker?: number;
+    paddingSegments?: Array<{ marker: number; segmentLength: number }>;
+    fillBytesBeforeSof?: number;
+    standaloneMarkersBeforeSof?: number[];
+    tag?: string;
+  } = {}
+): Uint8Array {
+  const {
+    sofMarker = 0xc0,
+    paddingSegments = [],
+    fillBytesBeforeSof = 0,
+    standaloneMarkersBeforeSof = [],
+    tag
+  } = options;
+  const tagBytes = tag ? makeBytes(tag) : new Uint8Array(0);
+  const paddingTotal = paddingSegments.reduce((sum, seg) => sum + 2 + seg.segmentLength, 0);
+  const standaloneTotal = standaloneMarkersBeforeSof.length * 2;
+  // SOI (2) + padding + standalone + fill + SOF (2 + 11) + EOI (2) + tag
+  const totalLen = 2 + paddingTotal + standaloneTotal + fillBytesBeforeSof + 13 + 2 + tagBytes.byteLength;
+  const buf = new Uint8Array(totalLen);
+  let pos = 0;
+
+  // SOI
+  buf[pos++] = 0xff;
+  buf[pos++] = 0xd8;
+
+  for (const seg of paddingSegments) {
+    buf[pos++] = 0xff;
+    buf[pos++] = seg.marker;
+    buf[pos++] = (seg.segmentLength >> 8) & 0xff;
+    buf[pos++] = seg.segmentLength & 0xff;
+    pos += seg.segmentLength - 2;
+  }
+
+  for (const sm of standaloneMarkersBeforeSof) {
+    buf[pos++] = 0xff;
+    buf[pos++] = sm;
+  }
+
+  for (let i = 0; i < fillBytesBeforeSof; i++) {
+    buf[pos++] = 0xff;
+  }
+
+  // SOF* (length = 11: 2 len + 1 precision + 2 height + 2 width + 1 components + 3 component spec)
+  buf[pos++] = 0xff;
+  buf[pos++] = sofMarker;
+  buf[pos++] = 0x00;
+  buf[pos++] = 0x0b;
+  buf[pos++] = 0x08; // precision
+  buf[pos++] = (height >> 8) & 0xff;
+  buf[pos++] = height & 0xff;
+  buf[pos++] = (width >> 8) & 0xff;
+  buf[pos++] = width & 0xff;
+  buf[pos++] = 0x01; // 1 component
+  buf[pos++] = 0x01;
+  buf[pos++] = 0x11;
+  buf[pos++] = 0x00;
+
+  // EOI
+  buf[pos++] = 0xff;
+  buf[pos++] = 0xd9;
+
+  if (tagBytes.byteLength > 0) {
+    buf.set(tagBytes, pos);
+  }
+  return buf;
+}
+
+const FULL_SESSION_CHECKPOINT_BYTES = makePngHeaderBytes(2048, 1536, "mask-checkpoint-png");
+const FULL_SESSION_STATE0_BYTES = makePngHeaderBytes(2048, 1536, "state-0-image");
+const FULL_SESSION_STATE1_BYTES = makePngHeaderBytes(2048, 1536, "state-1-image");
+const FULL_SESSION_RESULT_BYTES = makePngHeaderBytes(2048, 1536, "result-image");
+const FULL_SESSION_THUMB_BYTES = makeJpegHeaderBytes(96, 72, { tag: "thumb-jpeg" });
 
 function makeFullSession(): PersistedSession {
   return {
@@ -76,17 +175,17 @@ function makeFullSession(): PersistedSession {
           }
         ],
         commandIdx: 2,
-        checkpointBlob: new Blob([makeBytes("mask-checkpoint-png")], { type: "image/png" })
+        checkpointBlob: new Blob([FULL_SESSION_CHECKPOINT_BYTES], { type: "image/png" })
       }
     },
     editStates: [
       {
-        imageBlob: new Blob([makeBytes("state-0-image")], { type: "image/png" }),
+        imageBlob: new Blob([FULL_SESSION_STATE0_BYTES], { type: "image/png" }),
         width: 2048,
         height: 1536
       },
       {
-        imageBlob: new Blob([makeBytes("state-1-image")], { type: "image/png" }),
+        imageBlob: new Blob([FULL_SESSION_STATE1_BYTES], { type: "image/png" }),
         width: 2048,
         height: 1536,
         op: { id: "op-1", kind: "restore", label: "Restore 2 regions", regions: 2 }
@@ -94,12 +193,12 @@ function makeFullSession(): PersistedSession {
     ],
     editStateIdx: 1,
     result: {
-      blob: new Blob([makeBytes("result-image")], { type: "image/png" }),
+      blob: new Blob([FULL_SESSION_RESULT_BYTES], { type: "image/png" }),
       width: 2048,
       height: 1536,
       showResult: true
     },
-    thumbnailBlob: new Blob([makeBytes("thumb-jpeg")], { type: "image/jpeg" }),
+    thumbnailBlob: new Blob([FULL_SESSION_THUMB_BYTES], { type: "image/jpeg" }),
     imgInfo: "PNG · 1.20 MB · 2048×1536"
   };
 }
@@ -130,10 +229,10 @@ describe("projectArchive", () => {
     expect(restored.editStateIdx).toBe(1);
     expect(restored.editStates.length).toBe(2);
 
-    const state0Text = await restored.editStates[0].imageBlob.text();
-    const state1Text = await restored.editStates[1].imageBlob.text();
-    expect(state0Text).toBe("state-0-image");
-    expect(state1Text).toBe("state-1-image");
+    const state0Bytes = new Uint8Array(await restored.editStates[0].imageBlob.arrayBuffer());
+    const state1Bytes = new Uint8Array(await restored.editStates[1].imageBlob.arrayBuffer());
+    expect(state0Bytes).toEqual(FULL_SESSION_STATE0_BYTES);
+    expect(state1Bytes).toEqual(FULL_SESSION_STATE1_BYTES);
 
     expect(restored.document.mask.commandIdx).toBe(2);
     expect(restored.document.mask.commands.length).toBe(2);
@@ -144,10 +243,16 @@ describe("projectArchive", () => {
       expect(Array.from(patchCmd.data)).toEqual([0, 128, 255, 64]);
     }
 
-    expect(await restored.document.mask.checkpointBlob?.text()).toBe("mask-checkpoint-png");
-    expect(await restored.result?.blob.text()).toBe("result-image");
+    expect(new Uint8Array(await restored.document.mask.checkpointBlob!.arrayBuffer())).toEqual(
+      FULL_SESSION_CHECKPOINT_BYTES
+    );
+    expect(new Uint8Array(await restored.result!.blob.arrayBuffer())).toEqual(
+      FULL_SESSION_RESULT_BYTES
+    );
     expect(restored.result?.showResult).toBe(true);
-    expect(await restored.thumbnailBlob?.text()).toBe("thumb-jpeg");
+    expect(new Uint8Array(await restored.thumbnailBlob!.arrayBuffer())).toEqual(
+      FULL_SESSION_THUMB_BYTES
+    );
   });
 
   it("rejects corrupted or non-ZIP files with ProjectArchiveError", async () => {
@@ -296,8 +401,12 @@ describe("projectArchive", () => {
     const restored = await deserializeProjectArchive(mockBlob);
     expect(restored.editStates.length).toBe(2);
     expect(restored.editStates[0].imageBlob.type).toBe("image/png");
-    expect(await restored.editStates[0].imageBlob.text()).toBe("state-0-image");
-    expect(await restored.result?.blob.text()).toBe("result-image");
+    expect(new Uint8Array(await restored.editStates[0].imageBlob.arrayBuffer())).toEqual(
+      FULL_SESSION_STATE0_BYTES
+    );
+    expect(new Uint8Array(await restored.result!.blob.arrayBuffer())).toEqual(
+      FULL_SESSION_RESULT_BYTES
+    );
   });
 
   it("cooperatively yields across ZIP and base64 chunks when deserializing a large multi-state archive with mask patches", async () => {
@@ -333,12 +442,17 @@ describe("projectArchive", () => {
             }
           ],
           commandIdx: 1,
-          checkpointBlob: new Blob([new Uint8Array(512 * 1024)], { type: "image/png" })
+          checkpointBlob: (() => {
+            const bytes = new Uint8Array(512 * 1024);
+            bytes.set(makePngHeaderBytes(2048, 1536), 0);
+            return new Blob([bytes], { type: "image/png" });
+          })()
         }
       },
       editStates: Array.from({ length: 8 }, (_, idx) => {
         const bytes = new Uint8Array(stateSize);
-        bytes[0] = idx;
+        bytes.set(makePngHeaderBytes(2048, 1536), 0);
+        bytes[25] = idx;
         bytes[stateSize - 1] = 255 - idx;
         return {
           imageBlob: new Blob([bytes], { type: "image/png" }),
@@ -348,12 +462,20 @@ describe("projectArchive", () => {
       }),
       editStateIdx: 7,
       result: {
-        blob: new Blob([new Uint8Array(stateSize)], { type: "image/webp" }),
+        blob: (() => {
+          const bytes = new Uint8Array(stateSize);
+          bytes.set(makeWebpHeaderBytes(2048, 1536), 0);
+          return new Blob([bytes], { type: "image/webp" });
+        })(),
         width: 2048,
         height: 1536,
         showResult: true
       },
-      thumbnailBlob: new Blob([new Uint8Array(64 * 1024)], { type: "image/jpeg" }),
+      thumbnailBlob: (() => {
+        const bytes = new Uint8Array(64 * 1024);
+        bytes.set(makeJpegHeaderBytes(96, 72), 0);
+        return new Blob([bytes], { type: "image/jpeg" });
+      })(),
       imgInfo: "PNG · 2048×1536"
     };
 
@@ -531,10 +653,10 @@ describe("projectArchive", () => {
     async function packManifest(manifest: unknown): Promise<Blob> {
       return createZipBlob([
         { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
-        { name: "states/state-0.png", blob: new Blob([makeBytes("state")]) },
-        { name: "mask/checkpoint.png", blob: new Blob([makeBytes("checkpoint")]) },
-        { name: "result.png", blob: new Blob([makeBytes("result")]) },
-        { name: "thumbnail.jpg", blob: new Blob([makeBytes("thumb")]) }
+        { name: "states/state-0.png", blob: new Blob([makePngHeaderBytes(100, 100)]) },
+        { name: "mask/checkpoint.png", blob: new Blob([makePngHeaderBytes(100, 100)]) },
+        { name: "result.png", blob: new Blob([makePngHeaderBytes(100, 100)]) },
+        { name: "thumbnail.jpg", blob: new Blob([makeJpegHeaderBytes(96, 96)]) }
       ]);
     }
 
@@ -764,7 +886,10 @@ describe("projectArchive", () => {
     const json = rawManifestJson ?? JSON.stringify(manifest);
     return createZipBlob([
       { name: KROMA_MANIFEST_NAME, blob: new Blob([json], { type: "application/json" }) },
-      { name: "states/state-0.png", blob: new Blob([makeBytes("img")], { type: "image/png" }) }
+      {
+        name: "states/state-0.png",
+        blob: new Blob([makePngHeaderBytes(width, height)], { type: "image/png" })
+      }
     ]);
   }
 
@@ -1176,5 +1301,289 @@ describe("projectArchive", () => {
 
     // Non-image payload returns null
     expect(parseImageHeaderDimensions(makeBytes("not-an-image"))).toBeNull();
+  });
+
+  describe("streaming JPEG header scan and fail-closed validation", () => {
+    function buildSingleStateManifest(
+      file: string,
+      mimeType: string,
+      width: number,
+      height: number,
+      extra: {
+        checkpointFile?: string;
+        result?: { file: string; mimeType: string; width: number; height: number; showResult: boolean };
+        thumbnail?: { file: string; mimeType: string };
+      } = {}
+    ) {
+      return {
+        format: KROMA_ARCHIVE_FORMAT,
+        schemaVersion: SESSION_SCHEMA_VERSION,
+        workspace: "restore",
+        document: {
+          id: "1",
+          original: { fileName: "photo.jpg", width, height, format: mimeType },
+          working: { width, height },
+          operations: [],
+          mask: {
+            commands: [],
+            commandIdx: 0,
+            ...(extra.checkpointFile
+              ? { checkpointFile: extra.checkpointFile, checkpointMimeType: "image/png" }
+              : {})
+          }
+        },
+        editStates: [{ file, mimeType, width, height }],
+        editStateIdx: 0,
+        ...(extra.result ? { result: extra.result } : {}),
+        ...(extra.thumbnail ? { thumbnail: extra.thumbnail } : {})
+      };
+    }
+
+    it("accepts a JPEG with >64 KB of COM and APP1 metadata segments before a valid SOF0", async () => {
+      const paddedJpeg = makeJpegHeaderBytes(1920, 1080, {
+        paddingSegments: [
+          { marker: 0xe1, segmentLength: 40_000 }, // APP1 (EXIF/XMP)
+          { marker: 0xfe, segmentLength: 33_000 } // COM
+        ]
+      });
+      expect(paddedJpeg.byteLength).toBeGreaterThan(65_536);
+
+      const manifest = buildSingleStateManifest("states/state-0.jpg", "image/jpeg", 1920, 1080);
+      const zip = await createZipBlob([
+        { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+        { name: "states/state-0.jpg", blob: new Blob([paddedJpeg], { type: "image/jpeg" }) }
+      ]);
+
+      const restored = await deserializeProjectArchive(zip, MAX_SOURCE_PIXELS);
+      expect(restored.editStates).toHaveLength(1);
+      expect(restored.editStates[0].width).toBe(1920);
+      expect(restored.editStates[0].height).toBe(1080);
+    });
+
+    it("rejects a JPEG with >64 KB of COM segments before an 8001x8000 SOF0 and spoofed 1x1 manifest", async () => {
+      // SOI + two 33,000-byte COM (0xFF 0xFE) segments (>65,536 bytes) + SOF0 (8001x8000) + EOI
+      const paddedOversizedJpeg = makeJpegHeaderBytes(8001, 8000, {
+        paddingSegments: [
+          { marker: 0xfe, segmentLength: 33_000 },
+          { marker: 0xfe, segmentLength: 33_000 }
+        ]
+      });
+      expect(paddedOversizedJpeg.byteLength).toBeGreaterThan(65_536);
+
+      const manifest = buildSingleStateManifest("states/state-0.jpg", "image/jpeg", 1, 1);
+      const bypassArchive = await createZipBlob([
+        { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+        { name: "states/state-0.jpg", blob: new Blob([paddedOversizedJpeg], { type: "image/jpeg" }) }
+      ]);
+
+      await expect(deserializeProjectArchive(bypassArchive, MAX_SOURCE_PIXELS)).rejects.toThrow(
+        ProjectArchiveError
+      );
+      await expect(deserializeProjectArchive(bypassArchive, MAX_SOURCE_PIXELS)).rejects.toThrow(
+        /memory limit/i
+      );
+    });
+
+    it("fails closed with ProjectArchiveError when any archive slot contains an unrecognized non-image blob", async () => {
+      const bogusBytes = makeBytes("not-a-valid-image-header-payload");
+      const validPng = makePngHeaderBytes(64, 64);
+
+      // 1. Unrecognized edit state
+      const badStateZip = await createZipBlob([
+        {
+          name: KROMA_MANIFEST_NAME,
+          blob: new Blob([
+            JSON.stringify(buildSingleStateManifest("states/state-0.png", "image/png", 64, 64))
+          ])
+        },
+        { name: "states/state-0.png", blob: new Blob([bogusBytes], { type: "image/png" }) }
+      ]);
+      await expect(deserializeProjectArchive(badStateZip)).rejects.toThrow(ProjectArchiveError);
+      await expect(deserializeProjectArchive(badStateZip)).rejects.toThrow(
+        /unrecognized or corrupted image header.*edit state 0/i
+      );
+
+      // 2. Unrecognized mask checkpoint
+      const badCheckpointZip = await createZipBlob([
+        {
+          name: KROMA_MANIFEST_NAME,
+          blob: new Blob([
+            JSON.stringify(
+              buildSingleStateManifest("states/state-0.png", "image/png", 64, 64, {
+                checkpointFile: "mask/checkpoint.png"
+              })
+            )
+          ])
+        },
+        { name: "states/state-0.png", blob: new Blob([validPng], { type: "image/png" }) },
+        { name: "mask/checkpoint.png", blob: new Blob([bogusBytes], { type: "image/png" }) }
+      ]);
+      await expect(deserializeProjectArchive(badCheckpointZip)).rejects.toThrow(ProjectArchiveError);
+      await expect(deserializeProjectArchive(badCheckpointZip)).rejects.toThrow(
+        /unrecognized or corrupted image header.*mask checkpoint/i
+      );
+
+      // 3. Unrecognized result image
+      const badResultZip = await createZipBlob([
+        {
+          name: KROMA_MANIFEST_NAME,
+          blob: new Blob([
+            JSON.stringify(
+              buildSingleStateManifest("states/state-0.png", "image/png", 64, 64, {
+                result: {
+                  file: "result.png",
+                  mimeType: "image/png",
+                  width: 64,
+                  height: 64,
+                  showResult: true
+                }
+              })
+            )
+          ])
+        },
+        { name: "states/state-0.png", blob: new Blob([validPng], { type: "image/png" }) },
+        { name: "result.png", blob: new Blob([bogusBytes], { type: "image/png" }) }
+      ]);
+      await expect(deserializeProjectArchive(badResultZip)).rejects.toThrow(ProjectArchiveError);
+      await expect(deserializeProjectArchive(badResultZip)).rejects.toThrow(
+        /unrecognized or corrupted image header.*result image/i
+      );
+
+      // 4. Unrecognized thumbnail image
+      const badThumbZip = await createZipBlob([
+        {
+          name: KROMA_MANIFEST_NAME,
+          blob: new Blob([
+            JSON.stringify(
+              buildSingleStateManifest("states/state-0.png", "image/png", 64, 64, {
+                thumbnail: { file: "thumbnail.jpg", mimeType: "image/jpeg" }
+              })
+            )
+          ])
+        },
+        { name: "states/state-0.png", blob: new Blob([validPng], { type: "image/png" }) },
+        { name: "thumbnail.jpg", blob: new Blob([bogusBytes], { type: "image/jpeg" }) }
+      ]);
+      await expect(deserializeProjectArchive(badThumbZip)).rejects.toThrow(ProjectArchiveError);
+      await expect(deserializeProjectArchive(badThumbZip)).rejects.toThrow(
+        /unrecognized or corrupted image header.*thumbnail image/i
+      );
+    });
+
+    it("counts thumbnail pixels toward the archive total pixel budget and rejects oversized padded JPEG thumbnails", async () => {
+      // 4 states of 8000x8000 (256 MP) + 100x100 thumbnail exceeds the 256 MP archive budget
+      const manifest = {
+        format: KROMA_ARCHIVE_FORMAT,
+        schemaVersion: SESSION_SCHEMA_VERSION,
+        workspace: "restore",
+        document: {
+          id: "1",
+          original: { fileName: "budget.png", width: 8000, height: 8000, format: "image/png" },
+          working: { width: 8000, height: 8000 },
+          operations: [],
+          mask: { commands: [], commandIdx: 0 }
+        },
+        editStates: Array.from({ length: 4 }, (_, idx) => ({
+          file: `states/state-${idx}.png`,
+          mimeType: "image/png",
+          width: 8000,
+          height: 8000
+        })),
+        editStateIdx: 0,
+        thumbnail: { file: "thumbnail.jpg", mimeType: "image/jpeg" }
+      };
+      const budgetZip = await createZipBlob([
+        { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+        ...Array.from({ length: 4 }, (_, idx) => ({
+          name: `states/state-${idx}.png`,
+          blob: new Blob([makePngHeaderBytes(8000, 8000)], { type: "image/png" })
+        })),
+        {
+          name: "thumbnail.jpg",
+          blob: new Blob([makeJpegHeaderBytes(100, 100)], { type: "image/jpeg" })
+        }
+      ]);
+      await expect(deserializeProjectArchive(budgetZip, MAX_SOURCE_PIXELS)).rejects.toThrow(
+        /total image pixels/i
+      );
+
+      // Padded >64 KB JPEG thumbnail exceeding MAX_SOURCE_PIXELS
+      const oversizedThumb = makeJpegHeaderBytes(8001, 8000, {
+        paddingSegments: [
+          { marker: 0xfe, segmentLength: 33_000 },
+          { marker: 0xfe, segmentLength: 33_000 }
+        ]
+      });
+      const thumbManifest = buildSingleStateManifest("states/state-0.png", "image/png", 64, 64, {
+        thumbnail: { file: "thumbnail.jpg", mimeType: "image/jpeg" }
+      });
+      const oversizedThumbZip = await createZipBlob([
+        { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(thumbManifest)]) },
+        { name: "states/state-0.png", blob: new Blob([makePngHeaderBytes(64, 64)]) },
+        { name: "thumbnail.jpg", blob: new Blob([oversizedThumb], { type: "image/jpeg" }) }
+      ]);
+      await expect(deserializeProjectArchive(oversizedThumbZip, MAX_SOURCE_PIXELS)).rejects.toThrow(
+        /thumbnail image.*memory limit/i
+      );
+    });
+
+    it("handles progressive SOF2, 0xFF fill bytes, standalone markers, and malformed JPEG edge cases in readImageBlobDimensions", async () => {
+      // Progressive JPEG (SOF2 = 0xC2) with 0xFF fill bytes and standalone markers (RST0, TEM, SOI) after >64 KB APP1
+      const progressiveJpeg = makeJpegHeaderBytes(3840, 2160, {
+        sofMarker: 0xc2,
+        paddingSegments: [
+          { marker: 0xe1, segmentLength: 40_000 },
+          { marker: 0xe2, segmentLength: 30_000 }
+        ],
+        standaloneMarkersBeforeSof: [0xd0, 0x01, 0xd8, 0xd7],
+        fillBytesBeforeSof: 12
+      });
+      expect(await readImageBlobDimensions(new Blob([progressiveJpeg]))).toEqual({
+        width: 3840,
+        height: 2160
+      });
+
+      // Zero-length segment (segmentLength < 2) -> null
+      const zeroLenSeg = new Uint8Array([
+        0xff, 0xd8, // SOI
+        0xff, 0xfe, 0x00, 0x00, // COM with length 0 (invalid)
+        0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00
+      ]);
+      expect(await readImageBlobDimensions(new Blob([zeroLenSeg]))).toBeNull();
+
+      // Truncated segment (declared length past EOF) -> null
+      const truncatedSeg = new Uint8Array([
+        0xff, 0xd8, // SOI
+        0xff, 0xfe, 0x00, 0xff, // COM claiming 255 bytes
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+      ]);
+      expect(await readImageBlobDimensions(new Blob([truncatedSeg]))).toBeNull();
+
+      // SOS (0xDA) before SOF -> null
+      const sosBeforeSof = new Uint8Array([
+        0xff, 0xd8, // SOI
+        0xff, 0xda, 0x00, 0x02, // SOS
+        0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00
+      ]);
+      expect(await readImageBlobDimensions(new Blob([sosBeforeSof]))).toBeNull();
+
+      // EOI (0xD9) before SOF -> null
+      const eoiBeforeSof = new Uint8Array([
+        0xff, 0xd8, // SOI
+        0xff, 0xd9, // EOI
+        0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00
+      ]);
+      expect(await readImageBlobDimensions(new Blob([eoiBeforeSof]))).toBeNull();
+
+      // Excessive marker count (> step cap of 4096) -> stops and returns null
+      const manySegments = Array.from({ length: 4100 }, () => ({
+        marker: 0xfe,
+        segmentLength: 2
+      }));
+      const excessiveMarkersJpeg = makeJpegHeaderBytes(100, 100, {
+        paddingSegments: manySegments
+      });
+      expect(await readImageBlobDimensions(new Blob([excessiveMarkersJpeg]))).toBeNull();
+    });
   });
 });

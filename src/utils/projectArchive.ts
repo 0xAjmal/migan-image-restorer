@@ -34,7 +34,8 @@ export const KROMA_ARCHIVE_FORMAT = "kroma-project";
 export const MAX_ARCHIVE_EDIT_STATES = MAX_EDIT_STATES;
 const MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER = 4;
 export const MAX_ARCHIVE_TOTAL_PIXELS = MAX_SOURCE_PIXELS * MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER;
-const IMAGE_HEADER_SNIFF_BYTES = 65_536;
+const INITIAL_IMAGE_HEADER_BYTES = 64;
+const MAX_JPEG_MARKER_STEPS = 4096;
 
 export const SAFE_RASTER_MIME_TYPES = new Set<string>([
   "image/png",
@@ -619,11 +620,134 @@ export function parseImageHeaderDimensions(
   return null;
 }
 
-async function readBlobHeaderBytes(blob: Blob, maxBytes = IMAGE_HEADER_SNIFF_BYTES): Promise<Uint8Array> {
-  const head =
-    typeof blob.slice === "function" ? blob.slice(0, Math.min(blob.size, maxBytes)) : blob;
-  const buf = await head.arrayBuffer();
-  return new Uint8Array(buf, 0, Math.min(buf.byteLength, maxBytes));
+async function readBlobSlice(blob: Blob, start: number, length: number): Promise<Uint8Array> {
+  const end = Math.min(blob.size, start + length);
+  if (start < 0 || start >= end) {
+    return new Uint8Array(0);
+  }
+  const buf = await blob.slice(start, end).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+/**
+ * Inspects image dimensions from a Blob without full pixel decoding or buffering
+ * large JPEG metadata segments (COM, APPn, DQT, DHT). Returns null if the header
+ * is unrecognized, malformed, or truncated.
+ */
+export async function readImageBlobDimensions(
+  blob: Blob
+): Promise<{ width: number; height: number } | null> {
+  if (blob.size < 10) {
+    return null;
+  }
+
+  if (typeof blob.slice !== "function") {
+    const buf = await blob.arrayBuffer();
+    return parseImageHeaderDimensions(new Uint8Array(buf));
+  }
+
+  const head = await readBlobSlice(blob, 0, INITIAL_IMAGE_HEADER_BYTES);
+  if (head.byteLength < 10) {
+    return null;
+  }
+
+  // Non-JPEG formats (PNG, WebP, GIF, BMP) store dimensions within the initial header slice.
+  if (head[0] !== 0xff || head[1] !== 0xd8) {
+    return parseImageHeaderDimensions(head);
+  }
+
+  // JPEG: stream through marker headers via blob.slice without reading segment payloads.
+  let offset = 2;
+  let steps = 0;
+
+  while (offset + 1 < blob.size && steps < MAX_JPEG_MARKER_STEPS) {
+    steps += 1;
+    const prefix = await readBlobSlice(blob, offset, 4);
+    if (prefix.byteLength < 2) {
+      break;
+    }
+
+    // Outside entropy-coded data (which starts at SOS), markers must begin with 0xFF.
+    if (prefix[0] !== 0xff) {
+      break;
+    }
+
+    // Skip any 0xFF fill bytes before the marker code.
+    let markerIdx = 1;
+    while (markerIdx < prefix.byteLength && prefix[markerIdx] === 0xff) {
+      markerIdx += 1;
+    }
+    if (markerIdx >= prefix.byteLength) {
+      if (offset + prefix.byteLength >= blob.size) {
+        break;
+      }
+      // Keep the trailing 0xFF so the next iteration still sees the marker lead-in.
+      offset += prefix.byteLength - 1;
+      continue;
+    }
+
+    const marker = prefix[markerIdx];
+    const markerOffset = offset + markerIdx;
+
+    // 0xFF 0x00 is byte-stuffing (invalid outside scan data).
+    if (marker === 0x00) {
+      break;
+    }
+
+    // Standalone markers without a 2-byte length field: SOI, TEM, RST0-RST7.
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset = markerOffset + 1;
+      continue;
+    }
+
+    // Stop at End of Image (EOI) or Start of Scan (SOS).
+    if (marker === 0xd9 || marker === 0xda) {
+      break;
+    }
+
+    const lengthOffset = markerOffset + 1;
+    if (lengthOffset + 2 > blob.size) {
+      break;
+    }
+
+    let segmentLength: number;
+    if (markerIdx + 2 < prefix.byteLength) {
+      segmentLength = (prefix[markerIdx + 1] << 8) | prefix[markerIdx + 2];
+    } else {
+      const lenBytes = await readBlobSlice(blob, lengthOffset, 2);
+      if (lenBytes.byteLength < 2) {
+        break;
+      }
+      segmentLength = (lenBytes[0] << 8) | lenBytes[1];
+    }
+
+    if (segmentLength < 2 || lengthOffset + segmentLength > blob.size) {
+      break;
+    }
+
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isSof) {
+      if (segmentLength < 7) {
+        break;
+      }
+      const dims = await readBlobSlice(blob, lengthOffset + 3, 4);
+      if (dims.byteLength < 4) {
+        break;
+      }
+      return {
+        height: (dims[0] << 8) | dims[1],
+        width: (dims[2] << 8) | dims[3]
+      };
+    }
+
+    offset = lengthOffset + segmentLength;
+  }
+
+  return null;
 }
 
 /**
@@ -851,13 +975,14 @@ export async function deserializeProjectArchive(
     if (!entryBlob || entryBlob.size === 0) {
       throw new ProjectArchiveError(`Invalid .kroma project file: missing image payload "${state.file}".`);
     }
-    const headerDims = parseImageHeaderDimensions(await readBlobHeaderBytes(entryBlob));
-    if (headerDims) {
-      validateDimensions(headerDims.width, headerDims.height, `edit state ${idx}`, maxSourcePixels);
+    const headerDims = await readImageBlobDimensions(entryBlob);
+    if (!headerDims) {
+      throw new ProjectArchiveError(
+        `Invalid .kroma project file: unrecognized or corrupted image header for edit state ${idx} ("${state.file}").`
+      );
     }
-    const statePixels = headerDims
-      ? Math.max(state.width * state.height, headerDims.width * headerDims.height)
-      : state.width * state.height;
+    validateDimensions(headerDims.width, headerDims.height, `edit state ${idx}`, maxSourcePixels);
+    const statePixels = Math.max(state.width * state.height, headerDims.width * headerDims.height);
     assertTotalPixelBudget(statePixels);
 
     editStates.push({
@@ -886,13 +1011,14 @@ export async function deserializeProjectArchive(
         `Invalid .kroma project file: missing mask checkpoint "${m.document.mask.checkpointFile}".`
       );
     }
-    const cpHeaderDims = parseImageHeaderDimensions(await readBlobHeaderBytes(cpBlob));
-    if (cpHeaderDims) {
-      validateDimensions(cpHeaderDims.width, cpHeaderDims.height, "mask checkpoint", maxSourcePixels);
-      assertTotalPixelBudget(cpHeaderDims.width * cpHeaderDims.height);
-    } else {
-      assertTotalPixelBudget(m.document.working.width * m.document.working.height);
+    const cpHeaderDims = await readImageBlobDimensions(cpBlob);
+    if (!cpHeaderDims) {
+      throw new ProjectArchiveError(
+        `Invalid .kroma project file: unrecognized or corrupted image header for mask checkpoint ("${m.document.mask.checkpointFile}").`
+      );
     }
+    validateDimensions(cpHeaderDims.width, cpHeaderDims.height, "mask checkpoint", maxSourcePixels);
+    assertTotalPixelBudget(cpHeaderDims.width * cpHeaderDims.height);
     checkpointBlob = cpBlob.slice(0, cpBlob.size, checkpointMimeType);
     await maybeYield(yieldState);
   }
@@ -910,13 +1036,17 @@ export async function deserializeProjectArchive(
         `Invalid .kroma project file: missing result image "${m.result.file}".`
       );
     }
-    const resHeaderDims = parseImageHeaderDimensions(await readBlobHeaderBytes(resBlob));
-    if (resHeaderDims) {
-      validateDimensions(resHeaderDims.width, resHeaderDims.height, "result image", maxSourcePixels);
+    const resHeaderDims = await readImageBlobDimensions(resBlob);
+    if (!resHeaderDims) {
+      throw new ProjectArchiveError(
+        `Invalid .kroma project file: unrecognized or corrupted image header for result image ("${m.result.file}").`
+      );
     }
-    const resultPixels = resHeaderDims
-      ? Math.max(m.result.width * m.result.height, resHeaderDims.width * resHeaderDims.height)
-      : m.result.width * m.result.height;
+    validateDimensions(resHeaderDims.width, resHeaderDims.height, "result image", maxSourcePixels);
+    const resultPixels = Math.max(
+      m.result.width * m.result.height,
+      resHeaderDims.width * resHeaderDims.height
+    );
     assertTotalPixelBudget(resultPixels);
     result = {
       blob: resBlob.slice(0, resBlob.size, resultMimeType),
@@ -939,10 +1069,14 @@ export async function deserializeProjectArchive(
     );
     const thumbBlob = entries.get(m.thumbnail.file);
     if (thumbBlob && thumbBlob.size > 0) {
-      const thumbHeaderDims = parseImageHeaderDimensions(await readBlobHeaderBytes(thumbBlob));
-      if (thumbHeaderDims) {
-        validateDimensions(thumbHeaderDims.width, thumbHeaderDims.height, "thumbnail image", maxSourcePixels);
+      const thumbHeaderDims = await readImageBlobDimensions(thumbBlob);
+      if (!thumbHeaderDims) {
+        throw new ProjectArchiveError(
+          `Invalid .kroma project file: unrecognized or corrupted image header for thumbnail image ("${m.thumbnail.file}").`
+        );
       }
+      validateDimensions(thumbHeaderDims.width, thumbHeaderDims.height, "thumbnail image", maxSourcePixels);
+      assertTotalPixelBudget(thumbHeaderDims.width * thumbHeaderDims.height);
       thumbnailBlob = thumbBlob.slice(0, thumbBlob.size, thumbnailMimeType);
     }
   }
