@@ -79,11 +79,20 @@ describe("BatchWorkspace Studio handoff and bulk retry", () => {
       makeItem("5", "active.png", "processing")
     ]);
 
-    expect(html).toContain('aria-label="Open done.png in Studio"');
-    expect(html).toContain('aria-label="Open queued.png in Studio"');
-    expect(html).toContain('aria-label="Open failed.png in Studio"');
-    expect(html).toContain('aria-label="Open cancelled.png in Studio"');
-    expect(html).not.toContain('aria-label="Open active.png in Studio"');
+    const studioButtons = Array.from(
+      html.matchAll(/<button\b[^>]*class="[^"]*\bbatch-studio-btn\b[^"]*"[^>]*>[\s\S]*?<\/button>/g),
+      m => m[0]
+    );
+    expect(studioButtons).toHaveLength(4);
+    for (const buttonHtml of studioButtons) {
+      expect(buttonHtml).not.toContain("aria-label=");
+    }
+
+    expect(html).toContain('Open in Studio<span class="sr-only">: done.png</span>');
+    expect(html).toContain('Open in Studio<span class="sr-only">: queued.png</span>');
+    expect(html).toContain('Open in Studio<span class="sr-only">: failed.png</span>');
+    expect(html).toContain('Open in Studio<span class="sr-only">: cancelled.png</span>');
+    expect(html).not.toContain('Open in Studio<span class="sr-only">: active.png</span>');
   });
 
   it("renders Retry failed (N) whenever failedCount > 0 and omits it when failedCount === 0", () => {
