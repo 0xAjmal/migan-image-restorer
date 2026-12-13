@@ -4,6 +4,7 @@ export type MetadataPolicy = "strip_gps" | "preserve_all" | "strip_all";
 
 export const DEFAULT_METADATA_POLICY: MetadataPolicy = "strip_gps";
 export const MAX_PERSISTED_METADATA_BYTES = 256 * 1024; // 256 KB per project
+export const MAX_PNG_ZLIB_INFLATE_BYTES = 2 * 1024 * 1024; // 2 MiB per PNG decompression budget
 
 export interface PngTextChunk {
   keyword: string;
@@ -210,16 +211,48 @@ function toArrayBufferSlice(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-async function zlibInflate(compressed: Uint8Array): Promise<Uint8Array | null> {
+async function zlibInflate(
+  compressed: Uint8Array,
+  maxOutputBytes: number = MAX_PNG_ZLIB_INFLATE_BYTES
+): Promise<Uint8Array | null> {
   if (typeof DecompressionStream === "undefined") return null;
+  if (!Number.isFinite(maxOutputBytes) || maxOutputBytes < 0) return null;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   try {
     const stream = new Blob([toArrayBufferSlice(compressed)])
       .stream()
       .pipeThrough(new DecompressionStream("deflate"));
-    const buf = await new Response(stream).arrayBuffer();
-    return new Uint8Array(buf);
+    reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxOutputBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore secondary cancellation errors
+        }
+        return null;
+      }
+      chunks.push(value);
+    }
+    if (chunks.length === 0) return new Uint8Array(0);
+    return chunks.length === 1 ? chunks[0] : concatUint8Arrays(chunks);
   } catch {
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore secondary cancellation errors on already-errored streams
+      }
+    }
     return null;
+  } finally {
+    reader?.releaseLock();
   }
 }
 
@@ -1149,6 +1182,7 @@ async function extractPngMetadata(bytes: Uint8Array): Promise<ExtractedMetadata>
   let iccName: string | undefined;
   const pngTextChunks: PngTextChunk[] = [];
   let malformed = false;
+  let remainingInflateBytes = MAX_PNG_ZLIB_INFLATE_BYTES;
 
   let pos = 8; // Skip PNG signature
   while (pos + 12 <= bytes.length) {
@@ -1170,12 +1204,14 @@ async function extractPngMetadata(bytes: Uint8Array): Promise<ExtractedMetadata>
     } else if (type === "iCCP" && !icc) {
       const nulIdx = data.indexOf(0);
       if (nulIdx > 0 && nulIdx + 2 <= data.length) {
-        iccName = sanitizeCleanText(readAscii(data, 0, nulIdx));
+        const parsedIccName = sanitizeCleanText(readAscii(data, 0, nulIdx));
         const compressionMethod = data[nulIdx + 1];
         if (compressionMethod === 0) {
-          const inflated = await zlibInflate(data.subarray(nulIdx + 2));
+          const inflated = await zlibInflate(data.subarray(nulIdx + 2), remainingInflateBytes);
           if (inflated && inflated.length > 0) {
+            remainingInflateBytes -= inflated.length;
             icc = inflated;
+            iccName = parsedIccName;
           } else {
             malformed = true;
           }
@@ -1202,7 +1238,12 @@ async function extractPngMetadata(bytes: Uint8Array): Promise<ExtractedMetadata>
           if (nul3 >= 0) {
             let textBytes: Uint8Array | null = data.subarray(nul3 + 1);
             if (compFlag === 1 && compMethod === 0) {
-              textBytes = await zlibInflate(textBytes);
+              textBytes = await zlibInflate(textBytes, remainingInflateBytes);
+              if (textBytes === null) {
+                malformed = true;
+              } else {
+                remainingInflateBytes -= textBytes.length;
+              }
             }
             if (textBytes && textBytes.length > 0) {
               if (keyword === "XML:com.adobe.xmp" && !xmp) {
