@@ -120,11 +120,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     name: "Smart Selection Encoder",
     displayName: "Smart Selection Encoder",
     taskSummary: "Analyzes image regions for click-to-select masks",
-    technicalName: "SlimSAM Encoder",
-    approxSize: "~8.5 MB",
-    label: "Smart Selection (Image Encoder) (~8.5 MB)",
+    technicalName: "SAM 2.1 Hiera Tiny Encoder",
+    approxSize: "~104 MB",
+    label: "Smart Selection (Image Encoder) (~104 MB)",
     ...modelManifest.samEncoder,
-    maxBytes: 8_882_165
+    maxBytes: 109_473_919
   },
   samDecoder: {
     key: "samDecoder",
@@ -132,11 +132,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     name: "Smart Selection Decoder",
     displayName: "Smart Selection Decoder",
     taskSummary: "Refines object masks from include/exclude clicks",
-    technicalName: "SlimSAM Decoder",
-    approxSize: "~4.7 MB",
-    label: "Smart Selection (Mask Decoder) (~4.7 MB)",
+    technicalName: "SAM 2.1 Hiera Tiny Decoder",
+    approxSize: "~20 MB",
+    label: "Smart Selection (Mask Decoder) (~20 MB)",
     ...modelManifest.samDecoder,
-    maxBytes: 4_903_810
+    maxBytes: 20_655_795
   },
   colorize: {
     key: "colorize",

@@ -35,14 +35,14 @@
     "sha256": "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f"
   },
   "samEncoder": {
-    "localFile": "slimsam_77_vision_encoder_quantized.onnx",
-    "url": "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/5850ab45f587c112167512ffef949107115e26a0/onnx/vision_encoder_quantized.onnx",
-    "sha256": "cce23c7b2e5d4f330932738fb67ba518e04b0d99ccdd1cccd22a7da4e01f2971"
+    "localFile": "sam2_1_hiera_tiny_encoder.onnx",
+    "url": "https://huggingface.co/cstr/sam2.1-hiera-tiny-ONNX/resolve/12bdf0f712731bd0b52ccbff807683ce49b726b9/encoder.onnx",
+    "sha256": "4fda6e68561e27808cedffa8689749a622bba5f11ba66f4ca4e3a8a9f6360db5"
   },
   "samDecoder": {
-    "localFile": "slimsam_77_prompt_decoder_quantized.onnx",
-    "url": "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/5850ab45f587c112167512ffef949107115e26a0/onnx/prompt_encoder_mask_decoder_quantized.onnx",
-    "sha256": "cb90b279f549d2cab7fd6e20c38522438c65d84bdcca3d2a764cff7d857fdce2"
+    "localFile": "sam2_1_hiera_tiny_decoder.onnx",
+    "url": "https://huggingface.co/cstr/sam2.1-hiera-tiny-ONNX/resolve/12bdf0f712731bd0b52ccbff807683ce49b726b9/decoder.onnx",
+    "sha256": "0ae944e08e55814c19afa4d143ef07b1a3dbad2decd77c15ec3ab220b9f57247"
   },
   "colorize": {
     "localFile": "ddcolor_tiny.onnx",

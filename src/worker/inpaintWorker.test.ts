@@ -109,27 +109,33 @@ function makeMockSession(id: string) {
     }
     if (id.includes("samEncoder")) {
       return {
-        image_embeddings: {
+        image_embed: {
           type: "float32",
           dims: [1, 256, 64, 64],
           data: new Float32Array(256 * 64 * 64).fill(0.25),
           dispose: vi.fn()
         },
-        image_positional_embeddings: {
+        high_res_0: {
           type: "float32",
-          dims: [1, 256, 64, 64],
-          data: new Float32Array(256 * 64 * 64).fill(0.5),
+          dims: [1, 32, 256, 256],
+          data: new Float32Array(32 * 256 * 256).fill(0.5),
+          dispose: vi.fn()
+        },
+        high_res_1: {
+          type: "float32",
+          dims: [1, 64, 128, 128],
+          data: new Float32Array(64 * 128 * 128).fill(0.5),
           dispose: vi.fn()
         }
       };
     }
     if (id.includes("samDecoder")) {
       const maskSize = 256;
-      const predMasks = new Float32Array(3 * maskSize * maskSize).fill(-4);
+      const predMasks = new Float32Array(4 * maskSize * maskSize).fill(-4);
       const bestOffset = 1 * maskSize * maskSize;
       const hasNegative =
-        "input_labels" in feeds &&
-        Array.from((feeds.input_labels as unknown as { data: BigInt64Array }).data).some(v => v === 0n);
+        "point_labels" in feeds &&
+        Array.from((feeds.point_labels as unknown as { data: BigInt64Array }).data).some(v => v === 0n);
       const yEnd = hasNegative ? 120 : 180;
       for (let y = 64; y < yEnd; y++) {
         for (let x = 64; x < 180; x++) {
@@ -137,16 +143,16 @@ function makeMockSession(id: string) {
         }
       }
       return {
-        iou_scores: {
+        mask_logits: {
           type: "float32",
-          dims: [1, 1, 3],
-          data: new Float32Array([0.65, 0.94, 0.72]),
+          dims: [1, 4, maskSize, maskSize],
+          data: predMasks,
           dispose: vi.fn()
         },
-        pred_masks: {
+        iou: {
           type: "float32",
-          dims: [1, 1, 3, maskSize, maskSize],
-          data: predMasks,
+          dims: [1, 4],
+          data: new Float32Array([0.65, 0.94, 0.72, 0.5]),
           dispose: vi.fn()
         }
       };
@@ -196,9 +202,9 @@ function makeMockSession(id: string) {
       : id.includes("faceRestore")
       ? ["x", "w"]
       : id.includes("samEncoder")
-      ? ["pixel_values"]
+      ? ["image"]
       : id.includes("samDecoder")
-      ? ["input_points", "input_labels", "image_embeddings", "image_positional_embeddings"]
+      ? ["image_embed", "high_res_0", "high_res_1", "point_coords", "point_labels"]
       : id.includes("colorize")
       ? ["gray_rgb"]
       : ["input"],
@@ -207,9 +213,9 @@ function makeMockSession(id: string) {
       : id.includes("faceRestore")
       ? ["y", "logits"]
       : id.includes("samEncoder")
-      ? ["image_embeddings", "image_positional_embeddings"]
+      ? ["image_embed", "high_res_0", "high_res_1"]
       : id.includes("samDecoder")
-      ? ["iou_scores", "pred_masks"]
+      ? ["mask_logits", "iou"]
       : id.includes("colorize")
       ? ["ab"]
       : ["output"],
@@ -322,10 +328,8 @@ describe("inpaintWorker LRU session cache integration", () => {
     "https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx";
   const FACE_RESTORE_URL =
     "https://huggingface.co/Oil3/faster_codeformer_onnx/resolve/bdc482f87050fd09e5ce80f3c12dab6d4057b846/CodeFormerFP16.onnx";
-  const SAM_ENCODER_URL =
-    "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/5850ab45f587c112167512ffef949107115e26a0/onnx/vision_encoder_quantized.onnx";
-  const SAM_DECODER_URL =
-    "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/5850ab45f587c112167512ffef949107115e26a0/onnx/prompt_encoder_mask_decoder_quantized.onnx";
+  const SAM_ENCODER_URL = SAM_ENCODER_MODEL.url;
+  const SAM_DECODER_URL = SAM_DECODER_MODEL.url;
 
   const EXPECTED_HASHES: Record<number, string> = {
     1: "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
@@ -334,8 +338,8 @@ describe("inpaintWorker LRU session cache integration", () => {
     4: "fa7a85412634b30e078299aafc9a9d4074358f1a5abcd8f17a8355715a258c51",
     5: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
     6: "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f",
-    7: "cce23c7b2e5d4f330932738fb67ba518e04b0d99ccdd1cccd22a7da4e01f2971",
-    8: "cb90b279f549d2cab7fd6e20c38522438c65d84bdcca3d2a764cff7d857fdce2",
+    7: SAM_ENCODER_MODEL.sha256,
+    8: SAM_DECODER_MODEL.sha256,
     9: CUTOUT_MODEL.sha256,
     10: COLORIZE_MODEL.sha256
   };
@@ -1299,8 +1303,9 @@ describe("inpaintWorker LRU session cache integration", () => {
       resolveStarted();
       await gate;
       return {
-        image_embeddings: { type: "float32", dims: [1, 256, 64, 64], data: new Float32Array(1), dispose: embDispose },
-        image_positional_embeddings: { type: "float32", dims: [1, 256, 64, 64], data: new Float32Array(1), dispose: posDispose }
+        image_embed: { type: "float32", dims: [1, 256, 64, 64], data: new Float32Array(1), dispose: embDispose },
+        high_res_0: { type: "float32", dims: [1, 32, 256, 256], data: new Float32Array(1), dispose: posDispose },
+        high_res_1: { type: "float32", dims: [1, 64, 128, 128], data: new Float32Array(1), dispose: posDispose }
       };
     });
 
@@ -1325,7 +1330,7 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(postedMessages.some(m => m.requestId === 201 && m.type === "cancelled")).toBe(true);
     expect(postedMessages.some(m => m.requestId === 201 && m.type === "segmentEncoded")).toBe(false);
     expect(embDispose).toHaveBeenCalledTimes(1);
-    expect(posDispose).toHaveBeenCalledTimes(1);
+    expect(posDispose).toHaveBeenCalledTimes(2);
   });
 
   it("enforces MAX_OUTPUT_PIXELS memory guard in segmentEncode", async () => {
@@ -2281,8 +2286,8 @@ describe("ModelAsset maxBytes definitions", () => {
     expect(CUTOUT_MODEL.maxBytes).toBe(44_315_205);
     expect(FACE_DETECT_MODEL.maxBytes).toBe(232_589);
     expect(FACE_RESTORE_MODEL.maxBytes).toBe(188_577_164);
-    expect(SAM_ENCODER_MODEL.maxBytes).toBe(8_882_165);
-    expect(SAM_DECODER_MODEL.maxBytes).toBe(4_903_810);
+    expect(SAM_ENCODER_MODEL.maxBytes).toBe(109_473_919);
+    expect(SAM_DECODER_MODEL.maxBytes).toBe(20_655_795);
     expect(COLORIZE_MODEL.maxBytes).toBe(135_602_344);
   });
 });

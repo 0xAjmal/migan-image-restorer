@@ -108,6 +108,74 @@ export function preprocessRgbaForSam(
 }
 
 /**
+ * Preprocesses an RGBA image buffer into a SAM 2.1 NCHW float32 tensor `[1, 3, 1024, 1024]`:
+ * bilinearly resizes directly to `targetSize × targetSize` (no aspect-ratio padding)
+ * and normalizes RGB using ImageNet mean/std.
+ */
+export function preprocessRgbaForSam2(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  targetSize: number = SAM_IMAGE_SIZE
+): { pixelValues: Float32Array; resizedW: number; resizedH: number } {
+  const planeSize = targetSize * targetSize;
+  const pixelValues = new Float32Array(3 * planeSize);
+  if (width <= 0 || height <= 0 || targetSize <= 0) {
+    return { pixelValues, resizedW: targetSize, resizedH: targetSize };
+  }
+
+  const xScale = width / targetSize;
+  const yScale = height / targetSize;
+  const [meanR, meanG, meanB] = SAM_IMAGE_MEAN;
+  const [stdR, stdG, stdB] = SAM_IMAGE_STD;
+  const inv255 = 1 / 255;
+
+  const rPlaneOffset = 0;
+  const gPlaneOffset = planeSize;
+  const bPlaneOffset = planeSize * 2;
+
+  for (let y = 0; y < targetSize; y++) {
+    const srcY = Math.max(0, Math.min(height - 1, (y + 0.5) * yScale - 0.5));
+    const y0 = Math.floor(srcY);
+    const y1 = Math.min(height - 1, y0 + 1);
+    const fy = srcY - y0;
+    const wy0 = 1 - fy;
+    const row0 = y0 * width;
+    const row1 = y1 * width;
+    const dstRow = y * targetSize;
+
+    for (let x = 0; x < targetSize; x++) {
+      const srcX = Math.max(0, Math.min(width - 1, (x + 0.5) * xScale - 0.5));
+      const x0 = Math.floor(srcX);
+      const x1 = Math.min(width - 1, x0 + 1);
+      const fx = srcX - x0;
+      const wx0 = 1 - fx;
+
+      const w00 = wx0 * wy0;
+      const w10 = fx * wy0;
+      const w01 = wx0 * fy;
+      const w11 = fx * fy;
+
+      const i00 = (row0 + x0) * 4;
+      const i10 = (row0 + x1) * 4;
+      const i01 = (row1 + x0) * 4;
+      const i11 = (row1 + x1) * 4;
+
+      const r = (rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11) * inv255;
+      const g = (rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11) * inv255;
+      const b = (rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11) * inv255;
+
+      const dstIdx = dstRow + x;
+      pixelValues[rPlaneOffset + dstIdx] = (r - meanR) / stdR;
+      pixelValues[gPlaneOffset + dstIdx] = (g - meanG) / stdG;
+      pixelValues[bPlaneOffset + dstIdx] = (b - meanB) / stdB;
+    }
+  }
+
+  return { pixelValues, resizedW: targetSize, resizedH: targetSize };
+}
+
+/**
  * Scales user click coordinates from original image pixel space into SAM's resized
  * 1024-longest-edge coordinate space and builds `input_points` / `input_labels` buffers.
  */

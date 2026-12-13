@@ -3,6 +3,7 @@ import {
   computeSamResizeGeometry,
   decodeSamLogitsToMaskPatch,
   preprocessRgbaForSam,
+  preprocessRgbaForSam2,
   SAM_IMAGE_MEAN,
   SAM_IMAGE_STD,
   scalePromptPointsForSam,
@@ -50,6 +51,18 @@ describe("preprocessRgbaForSam", () => {
     expect(pixelValues[12 * 16]).toBe(0);
     expect(pixelValues[plane + 12 * 16]).toBe(0);
     expect(pixelValues[plane * 2 + 12 * 16]).toBe(0);
+  });
+});
+
+describe("preprocessRgbaForSam2", () => {
+  it("stretches image directly to targetSize x targetSize without zero padding", () => {
+    const rgba = new Uint8ClampedArray(4 * 2 * 4).fill(255);
+    const { pixelValues, resizedW, resizedH } = preprocessRgbaForSam2(rgba, 4, 2, 16);
+    expect(resizedW).toBe(16);
+    expect(resizedH).toBe(16);
+    expect(pixelValues.length).toBe(3 * 16 * 16);
+    const expectedR = (1 - SAM_IMAGE_MEAN[0]) / SAM_IMAGE_STD[0];
+    expect(pixelValues[15 * 16 + 15]).toBeCloseTo(expectedR, 4);
   });
 });
 
