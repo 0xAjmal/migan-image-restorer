@@ -13,6 +13,7 @@ import {
   deleteCachedModel,
   MODEL_CACHE_NAME,
   MODEL_CATALOG,
+  parseContentLengthHeader,
   type ModelKey
 } from "../utils/modelCache";
 import {
@@ -583,6 +584,21 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
         const bytes = new Uint8Array(await hit.arrayBuffer());
         try {
           await verifyIntegrity(bytes, asset.sha256, asset.label);
+          if (parseContentLengthHeader(hit.headers) === null && typeof cache.put === "function") {
+            try {
+              await cache.put(
+                asset.url,
+                new Response(bytes, {
+                  headers: {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": String(bytes.byteLength)
+                  }
+                })
+              );
+            } catch {
+              // Ignore cache backfill write errors.
+            }
+          }
           return bytes;
         } catch {
           await cache.delete(asset.url);
@@ -620,7 +636,12 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
       const cache = await caches.open(MODEL_CACHE_NAME);
       await cache.put(
         asset.url,
-        new Response(merged, { headers: { "Content-Type": "application/octet-stream" } })
+        new Response(merged, {
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(merged.byteLength)
+          }
+        })
       );
     } catch {
       // Ignore cache write errors.
