@@ -205,6 +205,45 @@ async function runZipAndArchiveYieldBenchmarks() {
     patchData[i] = (i * 17 + 3) & 0xff;
   }
 
+  const writePngHeader = (buf, width, height) => {
+    buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    view.setUint32(8, 13, false);
+    buf.set([0x49, 0x48, 0x44, 0x52], 12);
+    view.setUint32(16, width, false);
+    view.setUint32(20, height, false);
+    buf[24] = 8;
+    return buf;
+  };
+  const writeWebpHeader = (buf, width, height) => {
+    buf.set([0x52, 0x49, 0x46, 0x46], 0);
+    buf.set([0x57, 0x45, 0x42, 0x50], 8);
+    buf.set([0x56, 0x50, 0x38, 0x58], 12);
+    const wMinus1 = width - 1;
+    const hMinus1 = height - 1;
+    buf[24] = wMinus1 & 0xff;
+    buf[25] = (wMinus1 >> 8) & 0xff;
+    buf[26] = (wMinus1 >> 16) & 0xff;
+    buf[27] = hMinus1 & 0xff;
+    buf[28] = (hMinus1 >> 8) & 0xff;
+    buf[29] = (hMinus1 >> 16) & 0xff;
+    return buf;
+  };
+  const writeJpegHeader = (buf, width, height) => {
+    buf.set(
+      [
+        0xff, 0xd8,
+        0xff, 0xc0, 0x00, 0x0b, 0x08,
+        (height >> 8) & 0xff, height & 0xff,
+        (width >> 8) & 0xff, width & 0xff,
+        0x01, 0x01, 0x11, 0x00,
+        0xff, 0xd9
+      ],
+      0
+    );
+    return buf;
+  };
+
   const session = {
     schemaVersion: SESSION_SCHEMA_VERSION,
     id: "benchmark-project",
@@ -230,12 +269,14 @@ async function runZipAndArchiveYieldBenchmarks() {
           }
         ],
         commandIdx: 1,
-        checkpointBlob: new Blob([new Uint8Array(512 * 1024)], { type: "image/png" })
+        checkpointBlob: new Blob([writePngHeader(new Uint8Array(512 * 1024), 2048, 1536)], {
+          type: "image/png"
+        })
       }
     },
     editStates: Array.from({ length: 8 }, (_, idx) => {
-      const bytes = new Uint8Array(stateSize);
-      bytes[0] = idx;
+      const bytes = writePngHeader(new Uint8Array(stateSize), 2048, 1536);
+      bytes[25] = idx;
       bytes[stateSize - 1] = 255 - idx;
       return {
         imageBlob: new Blob([bytes], { type: "image/png" }),
@@ -245,12 +286,16 @@ async function runZipAndArchiveYieldBenchmarks() {
     }),
     editStateIdx: 7,
     result: {
-      blob: new Blob([new Uint8Array(stateSize)], { type: "image/webp" }),
+      blob: new Blob([writeWebpHeader(new Uint8Array(stateSize), 2048, 1536)], {
+        type: "image/webp"
+      }),
       width: 2048,
       height: 1536,
       showResult: true
     },
-    thumbnailBlob: new Blob([new Uint8Array(64 * 1024)], { type: "image/jpeg" }),
+    thumbnailBlob: new Blob([writeJpegHeader(new Uint8Array(64 * 1024), 96, 72)], {
+      type: "image/jpeg"
+    }),
     imgInfo: "PNG · 2048×1536"
   };
 
