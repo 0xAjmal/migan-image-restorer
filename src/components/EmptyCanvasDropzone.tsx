@@ -9,7 +9,8 @@ const WORKSPACE_BADGE_LABELS: Record<WorkspaceTab, string> = {
   expand: "Outpaint",
   enhance: "Enhance",
   cutout: "Cutout",
-  batch: "Batch"
+  batch: "Batch",
+  collage: "Collage"
 };
 
 export interface EmptyCanvasDropzoneProps {

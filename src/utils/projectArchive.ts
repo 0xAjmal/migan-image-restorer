@@ -91,7 +91,8 @@ const VALID_WORKSPACES = new Set<WorkspaceTab>([
   "expand",
   "enhance",
   "cutout",
-  "batch"
+  "batch",
+  "collage"
 ]);
 
 export class ProjectArchiveError extends Error {
