@@ -4,6 +4,7 @@
  * Safe to import in both Web Workers and unit tests.
  */
 
+import { createBilinearAxisTable } from "./bilinearResize";
 import { blendRestoredRgba } from "./faceRestore";
 
 export const COLORIZE_INPUT_SIZE = 512;
@@ -128,28 +129,29 @@ export function prepareColorizeInput(
     return tensor;
   }
 
-  const scaleX = srcW / dstW;
-  const scaleY = srcH / dstH;
-  const maxSrcX = srcW - 1;
-  const maxSrcY = srcH - 1;
+  const xTable = createBilinearAxisTable(srcW, dstW, srcW / dstW);
+  const yTable = createBilinearAxisTable(srcH, dstH, srcH / dstH);
+  const x0Arr = xTable.i0;
+  const x1Arr = xTable.i1;
+  const wx0Arr = xTable.w0;
+  const wx1Arr = xTable.w1;
+  const y0Arr = yTable.i0;
+  const y1Arr = yTable.i1;
+  const wy0Arr = yTable.w0;
+  const wy1Arr = yTable.w1;
 
   for (let dy = 0; dy < dstH; dy++) {
-    const sy = clamp((dy + 0.5) * scaleY - 0.5, 0, maxSrcY);
-    const y0 = Math.floor(sy);
-    const y1 = Math.min(maxSrcY, y0 + 1);
-    const fy = sy - y0;
-    const wy0 = 1 - fy;
-
-    const row0 = y0 * srcW;
-    const row1 = y1 * srcW;
+    const row0 = y0Arr[dy] * srcW;
+    const row1 = y1Arr[dy] * srcW;
+    const wy0 = wy0Arr[dy];
+    const wy1 = wy1Arr[dy];
     const dstRow = dy * dstW;
 
     for (let dx = 0; dx < dstW; dx++) {
-      const sx = clamp((dx + 0.5) * scaleX - 0.5, 0, maxSrcX);
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(maxSrcX, x0 + 1);
-      const fx = sx - x0;
-      const wx0 = 1 - fx;
+      const x0 = x0Arr[dx];
+      const x1 = x1Arr[dx];
+      const wx0 = wx0Arr[dx];
+      const wx1 = wx1Arr[dx];
 
       const i00 = (row0 + x0) * 4;
       const i10 = (row0 + x1) * 4;
@@ -157,9 +159,9 @@ export function prepareColorizeInput(
       const i11 = (row1 + x1) * 4;
 
       const w00 = wx0 * wy0;
-      const w10 = fx * wy0;
-      const w01 = wx0 * fy;
-      const w11 = fx * fy;
+      const w10 = wx1 * wy0;
+      const w01 = wx0 * wy1;
+      const w11 = wx1 * wy1;
 
       const r = rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11;
       const g = rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11;
@@ -200,20 +202,22 @@ export function applyColorizeAbToRgba(
   const satScale = clamp(Number.isFinite(saturationPct) ? saturationPct : 100, 0, 150) / 100;
   const abPlane = abW * abH;
 
-  const scaleX = abW / Math.max(1, width);
-  const scaleY = abH / Math.max(1, height);
-  const maxAbX = Math.max(0, abW - 1);
-  const maxAbY = Math.max(0, abH - 1);
+  const xTable = createBilinearAxisTable(abW, width, abW / Math.max(1, width));
+  const yTable = createBilinearAxisTable(abH, height, abH / Math.max(1, height));
+  const x0Arr = xTable.i0;
+  const x1Arr = xTable.i1;
+  const wx0Arr = xTable.w0;
+  const wx1Arr = xTable.w1;
+  const y0Arr = yTable.i0;
+  const y1Arr = yTable.i1;
+  const wy0Arr = yTable.w0;
+  const wy1Arr = yTable.w1;
 
   for (let y = 0; y < height; y++) {
-    const sy = clamp((y + 0.5) * scaleY - 0.5, 0, maxAbY);
-    const y0 = Math.floor(sy);
-    const y1 = Math.min(maxAbY, y0 + 1);
-    const fy = sy - y0;
-    const wy0 = 1 - fy;
-
-    const abRow0 = y0 * abW;
-    const abRow1 = y1 * abW;
+    const abRow0 = y0Arr[y] * abW;
+    const abRow1 = y1Arr[y] * abW;
+    const wy0 = wy0Arr[y];
+    const wy1 = wy1Arr[y];
     const dstRow = y * width;
 
     for (let x = 0; x < width; x++) {
@@ -225,16 +229,15 @@ export function applyColorizeAbToRgba(
 
       const L = rgbToLabL(origR, origG, origB);
 
-      const sx = clamp((x + 0.5) * scaleX - 0.5, 0, maxAbX);
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(maxAbX, x0 + 1);
-      const fx = sx - x0;
-      const wx0 = 1 - fx;
+      const x0 = x0Arr[x];
+      const x1 = x1Arr[x];
+      const wx0 = wx0Arr[x];
+      const wx1 = wx1Arr[x];
 
       const w00 = wx0 * wy0;
-      const w10 = fx * wy0;
-      const w01 = wx0 * fy;
-      const w11 = fx * fy;
+      const w10 = wx1 * wy0;
+      const w01 = wx0 * wy1;
+      const w11 = wx1 * wy1;
 
       const p00 = abRow0 + x0;
       const p10 = abRow0 + x1;
