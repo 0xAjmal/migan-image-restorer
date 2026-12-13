@@ -1177,4 +1177,94 @@ describe("projectArchive", () => {
     // Non-image payload returns null
     expect(parseImageHeaderDimensions(makeBytes("not-an-image"))).toBeNull();
   });
+
+  it("round-trips named snapshots with pin flags, notes, thumbnails, and metadata in .kroma archives", async () => {
+    const session: PersistedSession = {
+      ...makeFullSession(),
+      snapshots: [
+        {
+          id: "snap-1",
+          name: "Clean sign removal",
+          createdAt: 1_700_000_100_000,
+          pinned: true,
+          note: "Before color grade",
+          width: 2048,
+          height: 1536,
+          opLabel: "Restore 2 regions",
+          imageBlob: new Blob([makeBytes("snapshot-1-image")], { type: "image/png" }),
+          thumbnailBlob: new Blob([makeBytes("snapshot-1-thumb")], { type: "image/jpeg" })
+        },
+        {
+          id: "snap-2",
+          name: "Warm neon grade",
+          createdAt: 1_700_000_200_000,
+          pinned: false,
+          width: 2048,
+          height: 1536,
+          imageBlob: new Blob([makeBytes("snapshot-2-image")], { type: "image/png" })
+        }
+      ]
+    };
+
+    const archiveBlob = await serializeProjectArchive(session);
+    const restored = await deserializeProjectArchive(archiveBlob);
+
+    expect(restored.snapshots).toHaveLength(2);
+    expect(restored.snapshots?.[0].id).toBe("snap-1");
+    expect(restored.snapshots?.[0].name).toBe("Clean sign removal");
+    expect(restored.snapshots?.[0].pinned).toBe(true);
+    expect(restored.snapshots?.[0].note).toBe("Before color grade");
+    expect(restored.snapshots?.[0].opLabel).toBe("Restore 2 regions");
+    expect(await restored.snapshots?.[0].imageBlob.text()).toBe("snapshot-1-image");
+    expect(await restored.snapshots?.[0].thumbnailBlob?.text()).toBe("snapshot-1-thumb");
+
+    expect(restored.snapshots?.[1].id).toBe("snap-2");
+    expect(restored.snapshots?.[1].pinned).toBe(false);
+    expect(restored.snapshots?.[1].thumbnailBlob).toBeUndefined();
+    expect(await restored.snapshots?.[1].imageBlob.text()).toBe("snapshot-2-image");
+  });
+
+  it("imports legacy v1 .kroma archives that omit snapshots cleanly", async () => {
+    const legacy = makeFullSession();
+    delete legacy.snapshots;
+    const archiveBlob = await serializeProjectArchive(legacy);
+    const restored = await deserializeProjectArchive(archiveBlob);
+
+    expect(restored.snapshots).toBeUndefined();
+    expect(restored.editStates).toHaveLength(2);
+  });
+
+  it("rejects .kroma archives exceeding the maximum snapshot limit", async () => {
+    const manySnapshots = Array.from({ length: 13 }, (_, idx) => ({
+      id: `snap-${idx}`,
+      name: `Checkpoint ${idx + 1}`,
+      createdAt: 1_700_000_000_000 + idx,
+      pinned: false,
+      file: `snapshots/snapshot-${idx}.png`,
+      mimeType: "image/png",
+      width: 100,
+      height: 100
+    }));
+    const manifest = {
+      format: KROMA_ARCHIVE_FORMAT,
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      workspace: "restore",
+      document: {
+        id: "1",
+        original: { fileName: "a.png", width: 100, height: 100, format: "image/png" },
+        working: { width: 100, height: 100 },
+        operations: [],
+        mask: { commands: [], commandIdx: 0 }
+      },
+      editStates: [{ file: "states/state-0.png", mimeType: "image/png", width: 100, height: 100 }],
+      editStateIdx: 0,
+      snapshots: manySnapshots
+    };
+    const zip = await createZipBlob([
+      { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+      { name: "states/state-0.png", blob: new Blob([makeBytes("img")]) }
+    ]);
+
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(/exceeding the maximum/i);
+  });
 });
