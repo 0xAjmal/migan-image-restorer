@@ -130,16 +130,92 @@ function deriveLutName(title: string | undefined, fallbackName?: string): string
   return "Imported 3D LUT";
 }
 
+const POW10 = [
+  1,
+  1e1,
+  1e2,
+  1e3,
+  1e4,
+  1e5,
+  1e6,
+  1e7,
+  1e8,
+  1e9,
+  1e10,
+  1e11,
+  1e12,
+  1e13,
+  1e14,
+  1e15
+];
+
+function isInlineWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 11 || code === 12 || code === 0xa0 || code === 0xfeff;
+}
+
+function isWhitespaceAt(text: string, idx: number): boolean {
+  const code = text.charCodeAt(idx);
+  if (code <= 32) {
+    return code === 32 || (code >= 9 && code <= 13);
+  }
+  if (code < 128) return false;
+  if (code === 0xa0 || code === 0xfeff) return true;
+  return text[idx].trim().length === 0;
+}
+
+function isNumericRowStart(code: number): boolean {
+  return (code >= 48 && code <= 57) || code === 46 || code === 43 || code === 45;
+}
+
+/**
+ * Fallback RGB row parser for scientific notation, >15-digit floats, Unicode whitespace, or malformed rows.
+ */
+function parseNumericRowSlow(
+  text: string,
+  lineStart: number,
+  lineEnd: number,
+  lineNum: number
+): [number, number, number] {
+  let raw = text.slice(lineStart, lineEnd);
+  const hashIdx = raw.indexOf("#");
+  if (hashIdx >= 0) {
+    raw = raw.slice(0, hashIdx);
+  }
+  const trimmed = raw.trim();
+  const tokens = trimmed.split(/\s+/);
+  if (tokens.length !== 3) {
+    throw new Error(`Malformed .cube RGB row on line ${lineNum}: expected 3 values, found ${tokens.length}.`);
+  }
+  const r = Number(tokens[0]);
+  const g = Number(tokens[1]);
+  const b = Number(tokens[2]);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+    throw new Error(`Malformed .cube RGB row on line ${lineNum}: non-numeric value.`);
+  }
+  return [r, g, b];
+}
+
 /**
  * Parses an Adobe/Resolve .cube 3D LUT file into a typed Float32Array payload.
- * Supports LUT_3D_SIZE 17, 33, and 65, TITLE, DOMAIN_MIN, DOMAIN_MAX, comments, and CRLF/LF endings.
+ * Supports LUT_3D_SIZE 17, 33, and 65, TITLE, DOMAIN_MIN, DOMAIN_MAX, comments, and CRLF/LF/CR endings.
  */
 export function parseCubeLut(text: string, fallbackName?: string): ParsedLut3D {
-  if (typeof text !== "string" || text.trim().length === 0) {
+  if (typeof text !== "string") {
     throw new Error("The .cube file is empty.");
   }
 
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const len = text.length;
+  let hasNonWhitespace = false;
+  for (let i = 0; i < len; i++) {
+    if (!isWhitespaceAt(text, i)) {
+      hasNonWhitespace = true;
+      break;
+    }
+  }
+  if (!hasNonWhitespace) {
+    throw new Error("The .cube file is empty.");
+  }
+
   let title: string | undefined;
   let size: Lut3DSize | null = null;
   let domainMin: [number, number, number] = [0, 0, 0];
@@ -149,9 +225,208 @@ export function parseCubeLut(text: string, fallbackName?: string): ParsedLut3D {
   const pendingRows: number[] = [];
   let rowCount = 0;
 
-  for (let i = 0; i < lines.length; i++) {
-    const lineNum = i + 1;
-    let line = lines[i].trim();
+  let pos = 0;
+  let lineNum = 0;
+
+  while (pos < len) {
+    lineNum += 1;
+
+    // Skip leading horizontal whitespace
+    let ch = text.charCodeAt(pos);
+    while (ch === 32 || ch === 9 || (ch > 9 && isInlineWhitespaceCode(ch))) {
+      pos++;
+      if (pos >= len) break;
+      ch = text.charCodeAt(pos);
+    }
+    if (pos >= len) break;
+
+    // Empty line
+    if (ch === 10) {
+      pos++;
+      continue;
+    }
+    if (ch === 13) {
+      pos++;
+      if (pos < len && text.charCodeAt(pos) === 10) pos++;
+      continue;
+    }
+
+    // Comment line
+    if (ch === 35) {
+      pos++;
+      while (pos < len) {
+        const c = text.charCodeAt(pos);
+        if (c === 10 || c === 13) break;
+        pos++;
+      }
+      if (pos < len) {
+        if (text.charCodeAt(pos) === 13) {
+          pos++;
+          if (pos < len && text.charCodeAt(pos) === 10) pos++;
+        } else {
+          pos++;
+        }
+      }
+      continue;
+    }
+
+    const rowStart = pos;
+
+    if (isNumericRowStart(ch)) {
+      // Single-pass inline decimal scanner for 3 RGB values (exact IEEE 754 for <= 15 digits, no exponent)
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let fastOk = true;
+
+      for (let k = 0; k < 3; k++) {
+        if (pos >= len) {
+          fastOk = false;
+          break;
+        }
+        ch = text.charCodeAt(pos);
+        let neg = false;
+        if (ch === 45) {
+          neg = true;
+          pos++;
+          ch = pos < len ? text.charCodeAt(pos) : 10;
+        } else if (ch === 43) {
+          pos++;
+          ch = pos < len ? text.charCodeAt(pos) : 10;
+        }
+
+        let mant = 0;
+        let digits = 0;
+        let frac = 0;
+
+        while (ch >= 48 && ch <= 57) {
+          mant = mant * 10 + (ch - 48);
+          digits++;
+          pos++;
+          ch = pos < len ? text.charCodeAt(pos) : 10;
+        }
+
+        if (ch === 46) {
+          pos++;
+          ch = pos < len ? text.charCodeAt(pos) : 10;
+          while (ch >= 48 && ch <= 57) {
+            mant = mant * 10 + (ch - 48);
+            digits++;
+            frac++;
+            pos++;
+            ch = pos < len ? text.charCodeAt(pos) : 10;
+          }
+        }
+
+        if (digits === 0 || digits > 15) {
+          fastOk = false;
+          break;
+        }
+
+        // Token must end on space, tab, newline, '#', or EOF
+        if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13 && ch !== 35) {
+          fastOk = false;
+          break;
+        }
+
+        const val = frac === 0 ? mant : mant / POW10[frac];
+        const signed = neg ? -val : val;
+        if (k === 0) r = signed;
+        else if (k === 1) g = signed;
+        else b = signed;
+
+        // Skip spaces/tabs after token
+        while (ch === 32 || ch === 9) {
+          pos++;
+          ch = pos < len ? text.charCodeAt(pos) : 10;
+        }
+
+        if (k < 2 && (ch === 10 || ch === 13 || ch === 35)) {
+          fastOk = false;
+          break;
+        }
+      }
+
+      if (fastOk) {
+        if (pos >= len) {
+          // EOF after 3rd token
+        } else if (ch === 10) {
+          pos++;
+        } else if (ch === 13) {
+          pos++;
+          if (pos < len && text.charCodeAt(pos) === 10) pos++;
+        } else if (ch === 35) {
+          // Inline '#' comment: skip to end of line
+          pos++;
+          while (pos < len) {
+            const c = text.charCodeAt(pos);
+            if (c === 10 || c === 13) break;
+            pos++;
+          }
+          if (pos < len) {
+            if (text.charCodeAt(pos) === 13) {
+              pos++;
+              if (pos < len && text.charCodeAt(pos) === 10) pos++;
+            } else {
+              pos++;
+            }
+          }
+        } else {
+          fastOk = false;
+        }
+      }
+
+      if (!fastOk) {
+        // Advance to end of line and run slow fallback (handles scientific notation, long floats, errors)
+        while (pos < len) {
+          const c = text.charCodeAt(pos);
+          if (c === 10 || c === 13) break;
+          pos++;
+        }
+        const lineEnd = pos;
+        if (pos < len) {
+          if (text.charCodeAt(pos) === 13) {
+            pos++;
+            if (pos < len && text.charCodeAt(pos) === 10) pos++;
+          } else {
+            pos++;
+          }
+        }
+        [r, g, b] = parseNumericRowSlow(text, rowStart, lineEnd, lineNum);
+      }
+
+      if (data) {
+        const offset = rowCount * 3;
+        if (offset + 2 < data.length) {
+          data[offset] = r;
+          data[offset + 1] = g;
+          data[offset + 2] = b;
+        }
+        rowCount += 1;
+      } else {
+        pendingRows.push(r, g, b);
+        rowCount += 1;
+      }
+      continue;
+    }
+
+    // Directive or non-numeric line: scan to end of line and slice only this line
+    while (pos < len) {
+      const c = text.charCodeAt(pos);
+      if (c === 10 || c === 13) break;
+      pos++;
+    }
+    const lineEnd = pos;
+    if (pos < len) {
+      if (text.charCodeAt(pos) === 13) {
+        pos++;
+        if (pos < len && text.charCodeAt(pos) === 10) pos++;
+      } else {
+        pos++;
+      }
+    }
+
+    let line = text.slice(rowStart, lineEnd).trim();
     if (!line || line.startsWith("#")) continue;
 
     // Handle TITLE before stripping inline '#' so titles containing '#' are preserved when quoted
@@ -471,21 +746,16 @@ export function exportAdjustmentsToCubeLut(
  */
 export function encodeLutDataBase64(data: Float32Array): string {
   const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  const chunkSize = 0x4000;
-  const parts: string[] = [];
-  for (let i = 0; i < bytes.length; i += chunkSize) {
+  if (typeof btoa !== "function") {
+    return Buffer.from(bytes).toString("base64");
+  }
+  const chunkSize = 0x2000;
+  const parts: string[] = new Array(Math.ceil(bytes.length / chunkSize));
+  for (let i = 0, p = 0; i < bytes.length; i += chunkSize, p++) {
     const end = Math.min(bytes.length, i + chunkSize);
-    let chunk = "";
-    for (let j = i; j < end; j++) {
-      chunk += String.fromCharCode(bytes[j]);
-    }
-    parts.push(chunk);
+    parts[p] = String.fromCharCode.apply(null, bytes.subarray(i, end) as unknown as number[]);
   }
-  const binary = parts.join("");
-  if (typeof btoa === "function") {
-    return btoa(binary);
-  }
-  return Buffer.from(bytes).toString("base64");
+  return btoa(parts.join(""));
 }
 
 /**
