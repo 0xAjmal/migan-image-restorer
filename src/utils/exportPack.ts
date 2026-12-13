@@ -1,6 +1,7 @@
 import { encodeCanvas, formatBytes, type ExportFormat } from "./exportImage";
 import { prepareExportBlob, type PrepareExportDeps, type PrepareExportResult } from "./exportOps";
-import { clampDimension } from "./exportValidation";
+import { clampDimension, type PhysicalUnit } from "./exportValidation";
+import type { ExtractedMetadata, MetadataPolicy } from "./imageMetadata";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
 import {
   buildDeterministicOutputName,
@@ -9,14 +10,28 @@ import {
   type ZipEntryInput
 } from "./zipPackager";
 
+export type ExportPresetCategory = "digital" | "print" | "id";
+
+export const EXPORT_PRESET_CATEGORY_LABELS: Readonly<Record<ExportPresetCategory, string>> = {
+  digital: "Digital & Screen",
+  print: "Photo Prints",
+  id: "Passport & ID"
+};
+
 export interface ExportPresetDefinition {
   id: string;
   label: string;
   shortLabel: string;
   slug: string;
   aspectLabel: string;
+  category: ExportPresetCategory;
   w?: number;
   h?: number;
+  physicalWidth?: number;
+  physicalHeight?: number;
+  unit?: PhysicalUnit;
+  dpi?: number;
+  recommendedResizeMode?: ResizeMode;
 }
 
 export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
@@ -25,7 +40,8 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
     label: "Current working size",
     shortLabel: "Current size",
     slug: "original",
-    aspectLabel: "Orig"
+    aspectLabel: "Orig",
+    category: "digital"
   },
   {
     id: "ig-post",
@@ -33,6 +49,7 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
     shortLabel: "Instagram Post",
     slug: "instagram-post",
     aspectLabel: "1:1",
+    category: "digital",
     w: 1080,
     h: 1080
   },
@@ -42,6 +59,7 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
     shortLabel: "Instagram Portrait",
     slug: "instagram-portrait",
     aspectLabel: "4:5",
+    category: "digital",
     w: 1080,
     h: 1350
   },
@@ -51,6 +69,7 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
     shortLabel: "Instagram Story",
     slug: "instagram-story",
     aspectLabel: "9:16",
+    category: "digital",
     w: 1080,
     h: 1920
   },
@@ -60,6 +79,7 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
     shortLabel: "YouTube Thumbnail",
     slug: "youtube-thumbnail",
     aspectLabel: "16:9",
+    category: "digital",
     w: 1280,
     h: 720
   },
@@ -69,6 +89,7 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
     shortLabel: "X / Twitter Post",
     slug: "x-twitter-post",
     aspectLabel: "16:9",
+    category: "digital",
     w: 1600,
     h: 900
   },
@@ -78,6 +99,7 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
     shortLabel: "Full HD",
     slug: "full-hd",
     aspectLabel: "16:9",
+    category: "digital",
     w: 1920,
     h: 1080
   },
@@ -87,8 +109,114 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
     shortLabel: "4K UHD",
     slug: "4k-uhd",
     aspectLabel: "16:9",
+    category: "digital",
     w: 3840,
     h: 2160
+  },
+  {
+    id: "print-4x6",
+    label: "4×6 in Photo (300 DPI)",
+    shortLabel: "4×6 in Photo",
+    slug: "4x6-photo",
+    aspectLabel: "2:3",
+    category: "print",
+    w: 1200,
+    h: 1800,
+    physicalWidth: 4,
+    physicalHeight: 6,
+    unit: "in",
+    dpi: 300,
+    recommendedResizeMode: "fill"
+  },
+  {
+    id: "print-5x7",
+    label: "5×7 in Photo (300 DPI)",
+    shortLabel: "5×7 in Photo",
+    slug: "5x7-photo",
+    aspectLabel: "5:7",
+    category: "print",
+    w: 1500,
+    h: 2100,
+    physicalWidth: 5,
+    physicalHeight: 7,
+    unit: "in",
+    dpi: 300,
+    recommendedResizeMode: "fill"
+  },
+  {
+    id: "print-8x10",
+    label: "8×10 in Print (300 DPI)",
+    shortLabel: "8×10 in Print",
+    slug: "8x10-print",
+    aspectLabel: "4:5",
+    category: "print",
+    w: 2400,
+    h: 3000,
+    physicalWidth: 8,
+    physicalHeight: 10,
+    unit: "in",
+    dpi: 300,
+    recommendedResizeMode: "fill"
+  },
+  {
+    id: "print-a4",
+    label: "A4 Print (210×297 mm · 300 DPI)",
+    shortLabel: "A4 Print",
+    slug: "a4-print",
+    aspectLabel: "A4",
+    category: "print",
+    w: 2480,
+    h: 3508,
+    physicalWidth: 210,
+    physicalHeight: 297,
+    unit: "mm",
+    dpi: 300,
+    recommendedResizeMode: "fill"
+  },
+  {
+    id: "print-letter",
+    label: "US Letter (8.5×11 in · 300 DPI)",
+    shortLabel: "US Letter",
+    slug: "us-letter",
+    aspectLabel: "Letter",
+    category: "print",
+    w: 2550,
+    h: 3300,
+    physicalWidth: 8.5,
+    physicalHeight: 11,
+    unit: "in",
+    dpi: 300,
+    recommendedResizeMode: "fill"
+  },
+  {
+    id: "id-us-passport",
+    label: "US Passport (2×2 in · 300 DPI)",
+    shortLabel: "US Passport",
+    slug: "us-passport",
+    aspectLabel: "1:1",
+    category: "id",
+    w: 600,
+    h: 600,
+    physicalWidth: 2,
+    physicalHeight: 2,
+    unit: "in",
+    dpi: 300,
+    recommendedResizeMode: "fill"
+  },
+  {
+    id: "id-eu-passport",
+    label: "EU/UK Passport (35×45 mm · 300 DPI)",
+    shortLabel: "EU/UK Passport",
+    slug: "eu-uk-passport",
+    aspectLabel: "7:9",
+    category: "id",
+    w: 413,
+    h: 531,
+    physicalWidth: 35,
+    physicalHeight: 45,
+    unit: "mm",
+    dpi: 300,
+    recommendedResizeMode: "fill"
   }
 ];
 
@@ -101,6 +229,12 @@ export const SOCIAL_PACK_PRESET_IDS: ReadonlyArray<string> = [
 
 export const HD_4K_PACK_PRESET_IDS: ReadonlyArray<string> = ["full-hd", "uhd-4k"];
 
+export const PRINT_PACK_PRESET_IDS: ReadonlyArray<string> = [
+  "print-4x6",
+  "print-5x7",
+  "print-8x10"
+];
+
 export const SCALE_MULTIPLIERS = [1, 2, 3] as const;
 export type ScaleMultiplier = (typeof SCALE_MULTIPLIERS)[number];
 
@@ -110,6 +244,7 @@ export interface ExportPackVariant {
   slug: string;
   width: number;
   height: number;
+  dpi?: number;
 }
 
 export interface ExportPackProgress {
@@ -140,6 +275,9 @@ export interface ExportImagePackOptions {
   format: ExportFormat;
   quality: number;
   targetKb?: number;
+  dpi?: number;
+  metadata?: ExtractedMetadata | null;
+  metadataPolicy?: MetadataPolicy;
   signal?: AbortSignal;
   onProgress?: (progress: ExportPackProgress) => void;
 }
@@ -188,13 +326,17 @@ export function buildPresetVariant(
   sourceWidth: number,
   sourceHeight: number
 ): ExportPackVariant {
-  return {
+  const variant: ExportPackVariant = {
     id: `preset:${preset.id}`,
     label: preset.shortLabel,
     slug: preset.slug,
     width: clampDimension(preset.w ?? sourceWidth),
     height: clampDimension(preset.h ?? sourceHeight)
   };
+  if (preset.dpi !== undefined) {
+    variant.dpi = preset.dpi;
+  }
+  return variant;
 }
 
 export function buildScaleVariant(
@@ -310,6 +452,9 @@ export async function exportImagePack(
     format,
     quality,
     targetKb = 0,
+    dpi,
+    metadata,
+    metadataPolicy,
     signal,
     onProgress
   } = options;
@@ -364,6 +509,7 @@ export async function exportImagePack(
     let result: PrepareExportResult;
     try {
       // Intentionally omit `cache` so pack exports bypass the 1-slot preview exportCache.
+      const effectiveDpi = variant.dpi ?? dpi;
       result = await prepareExport(
         {
           sourceCanvas,
@@ -374,6 +520,9 @@ export async function exportImagePack(
           format,
           quality,
           targetKb,
+          ...(effectiveDpi !== undefined ? { dpi: effectiveDpi } : {}),
+          ...(metadata !== undefined ? { metadata } : {}),
+          ...(metadataPolicy !== undefined ? { metadataPolicy } : {}),
           signal
         },
         {

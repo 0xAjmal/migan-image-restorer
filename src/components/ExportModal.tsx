@@ -20,13 +20,16 @@ import {
 import {
   buildPresetVariant,
   buildScaleVariant,
+  EXPORT_PRESET_CATEGORY_LABELS,
   EXPORT_PRESETS,
   exportImagePack,
   HD_4K_PACK_PRESET_IDS,
+  PRINT_PACK_PRESET_IDS,
   SCALE_MULTIPLIERS,
   SOCIAL_PACK_PRESET_IDS,
   type ExportPackProgress,
   type ExportPackVariant,
+  type ExportPresetCategory,
   type ScaleMultiplier
 } from "../utils/exportPack";
 import {
@@ -46,11 +49,24 @@ import {
   type ExportTargetKb
 } from "../utils/exportPrefs";
 import {
+  clampDpi,
   computeAspectLockedDimensions,
+  DEFAULT_DPI,
+  DIMENSION_UNITS,
+  DPI_PRESETS,
+  evaluatePrintQualityWarning,
+  formatDimensionValue,
+  formatPhysicalDimensions,
   isTargetSizeSupported,
   isTransparencySupported,
+  MAX_DPI,
+  MIN_DPI,
   normalizeExportOptionsForFormat,
-  parseDimensionDraft,
+  parseDpiDraft,
+  parsePhysicalDimensionDraft,
+  physicalToPixels,
+  pixelsToPhysical,
+  type DimensionUnit,
   type ExportBgMode,
   type PresetSelection
 } from "../utils/exportValidation";
@@ -84,10 +100,19 @@ interface CachedExport {
   result: PrepareExportResult;
 }
 
+const PRESET_CATEGORIES: ReadonlyArray<ExportPresetCategory> = ["digital", "print", "id"];
+
 function formatLabel(format: ExportFormat): string {
   if (format === "image/jpeg") return "JPEG";
   if (format === "image/webp") return "WebP";
   return "PNG";
+}
+
+function dpiPresetLabel(value: (typeof DPI_PRESETS)[number]): string {
+  if (value === 72) return "72 DPI (Screen)";
+  if (value === 150) return "150 DPI (Draft)";
+  if (value === 300) return "300 DPI (Print)";
+  return "600 DPI (Fine Art)";
 }
 
 function sameIdSet(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
@@ -129,6 +154,11 @@ export function ExportModal({
   const [initialPrefs] = useState<ExportPrefs>(() => loadExportPrefs());
   const [format, setFormat] = useState<ExportFormat>(initialPrefs.format);
   const [selectedPreset, setSelectedPreset] = useState<PresetSelection>("0");
+  const [unit, setUnit] = useState<DimensionUnit>("px");
+  const [dpi, setDpi] = useState<number>(DEFAULT_DPI);
+  const [dpiMode, setDpiMode] = useState<"preset" | "custom">("preset");
+  const [dpiDraft, setDpiDraft] = useState<string>(String(DEFAULT_DPI));
+  const [hasExplicitDpi, setHasExplicitDpi] = useState<boolean>(false);
   const [width, setWidth] = useState(sourceCanvas.width);
   const [height, setHeight] = useState(sourceCanvas.height);
   const [widthDraft, setWidthDraft] = useState(String(sourceCanvas.width));
@@ -229,6 +259,19 @@ export function ExportModal({
       ? activePackVariant?.height ?? sourceCanvas.height
       : height;
 
+  const selectedPresetObj =
+    selectedPreset !== "custom" ? EXPORT_PRESETS[Number(selectedPreset)] ?? null : null;
+  const isPrintOrIdPreset = Boolean(selectedPresetObj && selectedPresetObj.category !== "digital");
+  const isIdPreset = selectedPresetObj?.category === "id";
+  const isPhysicalWorkflow = unit !== "px" || isPrintOrIdPreset;
+
+  const effectivePreviewDpi =
+    exportMode === "pack"
+      ? activePackVariant?.dpi
+      : isPhysicalWorkflow || hasExplicitDpi
+      ? dpi
+      : undefined;
+
   const settingsKey = useMemo(
     () =>
       JSON.stringify([
@@ -243,6 +286,7 @@ export function ExportModal({
         format,
         quality,
         parsedTargetKb,
+        effectivePreviewDpi ?? null,
         metadataPolicy
       ]),
     [
@@ -257,6 +301,7 @@ export function ExportModal({
       format,
       quality,
       parsedTargetKb,
+      effectivePreviewDpi,
       metadataPolicy
     ]
   );
@@ -379,10 +424,10 @@ export function ExportModal({
     if (selectedPreset === "0" && !comparePending) {
       setWidth(activeSourceCanvas.width);
       setHeight(activeSourceCanvas.height);
-      setWidthDraft(String(activeSourceCanvas.width));
-      setHeightDraft(String(activeSourceCanvas.height));
+      setWidthDraft(formatDimensionValue(pixelsToPhysical(activeSourceCanvas.width, unit, dpi), unit));
+      setHeightDraft(formatDimensionValue(pixelsToPhysical(activeSourceCanvas.height, unit, dpi), unit));
     }
-  }, [activeSourceCanvas, selectedPreset, comparePending]);
+  }, [activeSourceCanvas, selectedPreset, comparePending, unit, dpi]);
 
   function applyPreparedResult(key: string, canvasRef: HTMLCanvasElement, result: PrepareExportResult) {
     const nextUrl = URL.createObjectURL(result.blob);
@@ -448,6 +493,7 @@ export function ExportModal({
             format,
             quality,
             targetKb: parsedTargetKb,
+            dpi: effectivePreviewDpi,
             metadata,
             metadataPolicy,
             signal: controller.signal
@@ -481,10 +527,15 @@ export function ExportModal({
     format,
     quality,
     parsedTargetKb,
+    effectivePreviewDpi,
     metadata,
     metadataPolicy,
     settingsKey
   ]);
+
+  function formatDraftForPx(px: number, targetUnit: DimensionUnit, targetDpi: number): string {
+    return formatDimensionValue(pixelsToPhysical(px, targetUnit, targetDpi), targetUnit);
+  }
 
   function onWidthDraftChange(val: string) {
     lastEditedAxisRef.current = "width";
@@ -501,24 +552,79 @@ export function ExportModal({
   function commitDimensionDraft(axis: "width" | "height", rawOverride?: string): { width: number; height: number } {
     const raw = rawOverride ?? (axis === "width" ? widthDraft : heightDraft);
     const fallback = axis === "width" ? width : height;
-    const parsed = parseDimensionDraft(raw, fallback);
-    const next = computeAspectLockedDimensions(axis, parsed, aspect, lockAspect, width, height);
+    const parsedPx = parsePhysicalDimensionDraft(raw, fallback, unit, dpi);
+    const next = computeAspectLockedDimensions(axis, parsedPx, aspect, lockAspect, width, height);
     setWidth(next.width);
     setHeight(next.height);
-    setWidthDraft(String(next.width));
-    setHeightDraft(String(next.height));
+    setWidthDraft(formatDraftForPx(next.width, unit, dpi));
+    setHeightDraft(formatDraftForPx(next.height, unit, dpi));
     lastEditedAxisRef.current = null;
     return next;
   }
 
   function commitPendingDimensions(): { width: number; height: number } {
-    if (lastEditedAxisRef.current === "width" || widthDraft !== String(width)) {
+    const expectedWidthDraft = formatDraftForPx(width, unit, dpi);
+    const expectedHeightDraft = formatDraftForPx(height, unit, dpi);
+    if (lastEditedAxisRef.current === "width" || widthDraft !== expectedWidthDraft) {
       return commitDimensionDraft("width", widthDraft);
     }
-    if (lastEditedAxisRef.current === "height" || heightDraft !== String(height)) {
+    if (lastEditedAxisRef.current === "height" || heightDraft !== expectedHeightDraft) {
       return commitDimensionDraft("height", heightDraft);
     }
     return { width, height };
+  }
+
+  function handleUnitChange(nextUnit: DimensionUnit) {
+    if (nextUnit === unit) return;
+    const current = commitPendingDimensions();
+    setUnit(nextUnit);
+    setWidthDraft(formatDraftForPx(current.width, nextUnit, dpi));
+    setHeightDraft(formatDraftForPx(current.height, nextUnit, dpi));
+  }
+
+  function applyDpi(nextDpiValue: number) {
+    const clamped = clampDpi(nextDpiValue);
+    setDpi(clamped);
+    setDpiDraft(String(clamped));
+    setHasExplicitDpi(true);
+
+    if (unit !== "px") {
+      const parsedPhysW = Number(widthDraft.trim());
+      const parsedPhysH = Number(heightDraft.trim());
+      const physW =
+        Number.isFinite(parsedPhysW) && parsedPhysW > 0
+          ? parsedPhysW
+          : pixelsToPhysical(width, unit, dpi);
+      const physH =
+        Number.isFinite(parsedPhysH) && parsedPhysH > 0
+          ? parsedPhysH
+          : pixelsToPhysical(height, unit, dpi);
+      const nextW = physicalToPixels(physW, unit, clamped);
+      const nextH = physicalToPixels(physH, unit, clamped);
+      setWidth(nextW);
+      setHeight(nextH);
+      setWidthDraft(formatDraftForPx(nextW, unit, clamped));
+      setHeightDraft(formatDraftForPx(nextH, unit, clamped));
+      lastEditedAxisRef.current = null;
+    }
+  }
+
+  function handleDpiSelectChange(value: string) {
+    if (value === "custom") {
+      setDpiMode("custom");
+      setDpiDraft(String(dpi));
+      return;
+    }
+    setDpiMode("preset");
+    applyDpi(Number(value));
+  }
+
+  function commitDpiDraft() {
+    const parsed = parseDpiDraft(dpiDraft, dpi);
+    if ((DPI_PRESETS as ReadonlyArray<number>).includes(parsed)) {
+      setDpiMode("preset");
+    }
+    applyDpi(parsed);
   }
 
   function applyPreset(value: string) {
@@ -531,6 +637,23 @@ export function ExportModal({
     if (!p) return;
     lastEditedAxisRef.current = null;
     setSelectedPreset(String(idx));
+    if (p.category !== "digital" && p.unit && p.dpi && p.physicalWidth && p.physicalHeight && p.w && p.h) {
+      setUnit(p.unit);
+      setDpi(p.dpi);
+      setDpiMode((DPI_PRESETS as ReadonlyArray<number>).includes(p.dpi) ? "preset" : "custom");
+      setDpiDraft(String(p.dpi));
+      setHasExplicitDpi(true);
+      setLockAspect(false);
+      setWidth(p.w);
+      setHeight(p.h);
+      setWidthDraft(formatDimensionValue(p.physicalWidth, p.unit));
+      setHeightDraft(formatDimensionValue(p.physicalHeight, p.unit));
+      if (p.recommendedResizeMode) {
+        setResizeMode(p.recommendedResizeMode);
+      }
+      return;
+    }
+    setUnit("px");
     if (!p.w || !p.h) {
       setLockAspect(true);
       setWidth(activeSourceCanvas.width);
@@ -641,6 +764,8 @@ export function ExportModal({
         format,
         quality,
         targetKb: parsedTargetKb,
+        metadata,
+        metadataPolicy,
         signal: controller.signal,
         onProgress: progress => {
           if (isMountedRef.current && !controller.signal.aborted) {
@@ -705,6 +830,7 @@ export function ExportModal({
       format,
       quality,
       parsedTargetKb,
+      effectivePreviewDpi ?? null,
       metadataPolicy
     ]);
     setExporting(true);
@@ -724,6 +850,7 @@ export function ExportModal({
             format,
             quality,
             targetKb: parsedTargetKb,
+            dpi: effectivePreviewDpi,
             metadata,
             metadataPolicy
           },
@@ -823,12 +950,53 @@ export function ExportModal({
       : "";
   const previewVariantPrefix =
     exportMode === "pack" && activePackVariant ? ` · ${activePackVariant.label}` : "";
+  const physicalReadout = formatPhysicalDimensions(outWidth, outHeight, unit, dpi);
+  const packVariantDpi = exportMode === "pack" ? activePackVariant?.dpi : undefined;
+  const previewPhysicalSegment =
+    exportMode === "single"
+      ? ` · ${physicalReadout} @ ${dpi} DPI`
+      : packVariantDpi
+      ? ` · ${formatPhysicalDimensions(outWidth, outHeight, "in", packVariantDpi)} @ ${packVariantDpi} DPI`
+      : "";
+
+  const printQualityWarning = useMemo(() => {
+    if (exportMode !== "single" || !isPhysicalWorkflow) return null;
+    return evaluatePrintQualityWarning({
+      sourceWidth: activeSourceCanvas.width,
+      sourceHeight: activeSourceCanvas.height,
+      targetWidthPx: width,
+      targetHeightPx: height,
+      targetDpi: dpi,
+      unit,
+      resizeMode,
+      isIdPreset
+    });
+  }, [
+    exportMode,
+    isPhysicalWorkflow,
+    activeSourceCanvas.width,
+    activeSourceCanvas.height,
+    width,
+    height,
+    dpi,
+    unit,
+    resizeMode,
+    isIdPreset
+  ]);
+
+  const showWebpPrintHint =
+    format === "image/webp" &&
+    (exportMode === "single"
+      ? isPhysicalWorkflow
+      : packVariants.some(variant => variant.dpi !== undefined));
 
   const packCount = packVariants.length;
   const isSocialPackActive =
     selectedScales.length === 0 && sameIdSet(selectedPresetIds, SOCIAL_PACK_PRESET_IDS);
   const isHd4kPackActive =
     selectedScales.length === 0 && sameIdSet(selectedPresetIds, HD_4K_PACK_PRESET_IDS);
+  const isPrintPackActive =
+    selectedScales.length === 0 && sameIdSet(selectedPresetIds, PRINT_PACK_PRESET_IDS);
 
   const primaryButtonLabel =
     exportMode === "pack"
@@ -884,12 +1052,14 @@ export function ExportModal({
                 : decodingOriginal
                 ? "Decoding original image for comparison…"
                 : previewResult
-                ? `Live preview${previewVariantPrefix} · ${outWidth} × ${outHeight} px · ${formatLabel(format)}${captionQuality} · ${formatBytes(previewResult.blob.size)}${previewUpdating ? " · Updating…" : ""}`
+                ? `Live preview${previewVariantPrefix} · ${outWidth} × ${outHeight} px${previewPhysicalSegment} · ${formatLabel(format)}${captionQuality} · ${formatBytes(previewResult.blob.size)}${previewUpdating ? " · Updating…" : ""}`
                 : "Generating live preview…"}
             </div>
             <MetadataInspector
               metadata={metadata}
               policy={metadataPolicy}
+              dpi={exportMode === "pack" ? packVariantDpi : dpi}
+              format={format}
               collapsible
               defaultOpen
             />
@@ -1022,6 +1192,14 @@ export function ExportModal({
                     </button>
                     <button
                       type="button"
+                      className={`pack-chip${isPrintPackActive ? " active" : ""}`}
+                      disabled={exporting}
+                      onClick={() => applyBundle(PRINT_PACK_PRESET_IDS)}
+                    >
+                      Print pack
+                    </button>
+                    <button
+                      type="button"
                       className="pack-chip"
                       disabled={exporting || packCount === 0}
                       onClick={handleClearPack}
@@ -1052,39 +1230,48 @@ export function ExportModal({
                 </div>
 
                 <div className="pack-checklist" role="group" aria-label="Built-in size presets">
-                  {EXPORT_PRESETS.map(preset => {
-                    const checked = selectedPresetIds.includes(preset.id);
-                    const variantId = `preset:${preset.id}`;
-                    const isPreview = activePackVariant?.id === variantId;
-                    const displayLabel =
-                      preset.w && preset.h
-                        ? preset.label
-                        : `${preset.label} (${sourceCanvas.width} × ${sourceCanvas.height})`;
+                  {PRESET_CATEGORIES.map(category => {
+                    const groupPresets = EXPORT_PRESETS.filter(p => p.category === category);
+                    if (groupPresets.length === 0) return null;
                     return (
-                      <div
-                        key={preset.id}
-                        className={`pack-row${checked ? " checked" : ""}${isPreview ? " active-preview" : ""}`}
-                      >
-                        <input
-                          type="checkbox"
-                          className="pack-row-checkbox"
-                          checked={checked}
-                          disabled={exporting}
-                          aria-label={displayLabel}
-                          onChange={() => togglePresetSelection(preset.id)}
-                        />
-                        <button
-                          type="button"
-                          className="pack-row-btn"
-                          disabled={exporting}
-                          aria-current={isPreview ? "true" : undefined}
-                          onClick={() => handlePresetRowClick(preset.id)}
-                        >
-                          <span className="pack-row-label">{displayLabel}</span>
-                          <span className={`pack-row-badge${isPreview ? " preview" : ""}`}>
-                            {isPreview ? "PREVIEW" : preset.aspectLabel}
-                          </span>
-                        </button>
+                      <div key={category}>
+                        <div className="pack-group-header">{EXPORT_PRESET_CATEGORY_LABELS[category]}</div>
+                        {groupPresets.map(preset => {
+                          const checked = selectedPresetIds.includes(preset.id);
+                          const variantId = `preset:${preset.id}`;
+                          const isPreview = activePackVariant?.id === variantId;
+                          const displayLabel =
+                            preset.w && preset.h
+                              ? preset.label
+                              : `${preset.label} (${sourceCanvas.width} × ${sourceCanvas.height})`;
+                          return (
+                            <div
+                              key={preset.id}
+                              className={`pack-row${checked ? " checked" : ""}${isPreview ? " active-preview" : ""}`}
+                            >
+                              <input
+                                type="checkbox"
+                                className="pack-row-checkbox"
+                                checked={checked}
+                                disabled={exporting}
+                                aria-label={displayLabel}
+                                onChange={() => togglePresetSelection(preset.id)}
+                              />
+                              <button
+                                type="button"
+                                className="pack-row-btn"
+                                disabled={exporting}
+                                aria-current={isPreview ? "true" : undefined}
+                                onClick={() => handlePresetRowClick(preset.id)}
+                              >
+                                <span className="pack-row-label">{displayLabel}</span>
+                                <span className={`pack-row-badge${isPreview ? " preview" : ""}`}>
+                                  {isPreview ? "PREVIEW" : preset.aspectLabel}
+                                </span>
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
                     );
                   })}
@@ -1094,7 +1281,15 @@ export function ExportModal({
               <>
                 <label className="field">Preset
                   <select value={selectedPreset} onChange={e => applyPreset(e.target.value)}>
-                    {EXPORT_PRESETS.map((p, i) => <option key={p.id} value={String(i)}>{p.label}</option>)}
+                    {PRESET_CATEGORIES.map(category => (
+                      <optgroup key={category} label={EXPORT_PRESET_CATEGORY_LABELS[category]}>
+                        {EXPORT_PRESETS.map((p, i) =>
+                          p.category === category ? (
+                            <option key={p.id} value={String(i)}>{p.label}</option>
+                          ) : null
+                        )}
+                      </optgroup>
+                    ))}
                     <option value="custom">Custom</option>
                   </select>
                 </label>
@@ -1105,47 +1300,112 @@ export function ExportModal({
                     <option value="image/jpeg">JPEG (Smallest photos)</option>
                     <option value="image/webp">WebP (Modern · Alpha)</option>
                   </select>
+                  {showWebpPrintHint && (
+                    <span className="field-hint">
+                      WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs.
+                    </span>
+                  )}
                 </label>
 
-                <div className="modal-dims-row">
-                  <label className="field">Width (px)
-                    <input
-                      type="number"
-                      min={1}
-                      max={8192}
-                      value={widthDraft}
-                      onChange={e => onWidthDraftChange(e.target.value)}
-                      onBlur={() => commitDimensionDraft("width")}
-                      onKeyDown={e => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          commitDimensionDraft("width");
-                        }
-                      }}
-                    />
-                  </label>
+                <div className="modal-dims-block">
+                  <div className="modal-dims-header">
+                    <span className="modal-dims-title">Dimensions</span>
+                    <div className="unit-toggle" role="group" aria-label="Dimension units">
+                      {DIMENSION_UNITS.map(u => (
+                        <button
+                          key={u}
+                          type="button"
+                          className={unit === u ? "active" : undefined}
+                          aria-pressed={unit === u}
+                          disabled={exporting}
+                          onClick={() => handleUnitChange(u)}
+                        >
+                          {u}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="modal-dims-row">
+                    <label className="field">Width ({unit})
+                      <input
+                        type="number"
+                        min={unit === "px" ? 1 : 0.01}
+                        max={unit === "px" ? 8192 : undefined}
+                        step={unit === "px" ? 1 : unit === "mm" ? 0.5 : 0.01}
+                        value={widthDraft}
+                        onChange={e => onWidthDraftChange(e.target.value)}
+                        onBlur={() => commitDimensionDraft("width")}
+                        onKeyDown={e => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitDimensionDraft("width");
+                          }
+                        }}
+                      />
+                    </label>
 
-                  <label className="field">Height (px)
-                    <input
-                      type="number"
-                      min={1}
-                      max={8192}
-                      value={heightDraft}
-                      onChange={e => onHeightDraftChange(e.target.value)}
-                      onBlur={() => commitDimensionDraft("height")}
-                      onKeyDown={e => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          commitDimensionDraft("height");
-                        }
-                      }}
-                    />
+                    <label className="field">Height ({unit})
+                      <input
+                        type="number"
+                        min={unit === "px" ? 1 : 0.01}
+                        max={unit === "px" ? 8192 : undefined}
+                        step={unit === "px" ? 1 : unit === "mm" ? 0.5 : 0.01}
+                        value={heightDraft}
+                        onChange={e => onHeightDraftChange(e.target.value)}
+                        onBlur={() => commitDimensionDraft("height")}
+                        onKeyDown={e => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitDimensionDraft("height");
+                          }
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <label className="check-pill modal-dims-lock">
+                    <input type="checkbox" checked={lockAspect} onChange={e => setLockAspect(e.target.checked)} />
+                    Lock aspect ratio
                   </label>
                 </div>
 
-                <label className="check-pill">
-                  <input type="checkbox" checked={lockAspect} onChange={e => setLockAspect(e.target.checked)} />
-                  Lock aspect ratio
+                <label className="field">Resolution (DPI)
+                  <select
+                    aria-label="Resolution (DPI)"
+                    value={
+                      dpiMode === "custom" || !(DPI_PRESETS as ReadonlyArray<number>).includes(dpi)
+                        ? "custom"
+                        : String(dpi)
+                    }
+                    disabled={exporting}
+                    onChange={e => handleDpiSelectChange(e.target.value)}
+                  >
+                    {DPI_PRESETS.map(presetDpi => (
+                      <option key={presetDpi} value={String(presetDpi)}>
+                        {dpiPresetLabel(presetDpi)}
+                      </option>
+                    ))}
+                    <option value="custom">Custom DPI…</option>
+                  </select>
+                  {(dpiMode === "custom" || !(DPI_PRESETS as ReadonlyArray<number>).includes(dpi)) && (
+                    <input
+                      type="number"
+                      className="dpi-custom-input"
+                      aria-label="Custom DPI"
+                      min={MIN_DPI}
+                      max={MAX_DPI}
+                      step={1}
+                      value={dpiDraft}
+                      disabled={exporting}
+                      onChange={e => setDpiDraft(e.target.value)}
+                      onBlur={commitDpiDraft}
+                      onKeyDown={e => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          commitDpiDraft();
+                        }
+                      }}
+                    />
+                  )}
                 </label>
               </>
             )}
@@ -1157,6 +1417,11 @@ export function ExportModal({
                   <option value="image/jpeg">JPEG (Smallest photos)</option>
                   <option value="image/webp">WebP (Modern · Alpha)</option>
                 </select>
+                {showWebpPrintHint && (
+                  <span className="field-hint">
+                    WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs.
+                  </span>
+                )}
               </label>
             )}
 
@@ -1167,6 +1432,26 @@ export function ExportModal({
                 <option value="stretch">Stretch</option>
               </select>
             </label>
+
+            {printQualityWarning && (
+              <div className="print-quality-warning" role="alert">
+                <svg
+                  className="print-quality-warning-icon"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  aria-hidden="true"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"
+                  />
+                </svg>
+                <span>{printQualityWarning.message}</span>
+              </div>
+            )}
 
             {format !== "image/png" && (
               <label className="field full">Quality ({quality}%)
@@ -1276,7 +1561,9 @@ export function ExportModal({
                   </span>
                 )
               ) : (
-                <span>Output: <b>{outWidth} × {outHeight} px</b> · Est. size: <b>{estimate}</b></span>
+                <span>
+                  Output: <b>{outWidth} × {outHeight} px</b> ({physicalReadout} @ {dpi} DPI) · Est. size: <b>{estimate}</b>
+                </span>
               )}
               <small>{formatMetadataPolicyStatus(metadata, metadataPolicy, format)}</small>
             </div>
