@@ -436,6 +436,118 @@ function EyedropperIcon() {
   );
 }
 
+type RestoreToolMeta = {
+  id: Tool;
+  label: string;
+  fullName: string;
+  hint: string;
+};
+
+const RESTORE_TOOLS: readonly RestoreToolMeta[] = [
+  { id: "object", label: "Object", fullName: "Object Select", hint: "Click an object to select it with local AI" },
+  { id: "wand", label: "Wand", fullName: "Magic Wand", hint: "Click to select contiguous similar pixels" },
+  { id: "brush", label: "Brush", fullName: "Brush", hint: "Paint mask strokes manually" },
+  { id: "eraser", label: "Eraser", fullName: "Eraser", hint: "Erase mask strokes" },
+  { id: "box", label: "Box", fullName: "Box", hint: "Drag a rectangular selection" },
+  { id: "lasso", label: "Lasso", fullName: "Lasso", hint: "Draw a freehand selection loop" },
+  { id: "colorRange", label: "Range", fullName: "Color Range", hint: "Select all matching colors across image" },
+  { id: "dustScratch", label: "Dust", fullName: "Dust & Scratches", hint: "Auto-detect dust specks and scratches" },
+  { id: "clone", label: "Clone", fullName: "Clone Stamp", hint: "Alt+click source, then paint pixels" },
+  { id: "heal", label: "Heal", fullName: "Healing Brush", hint: "Alt+click source, then seamlessly blend" },
+  { id: "hand", label: "Hand", fullName: "Hand Pan", hint: "Drag to pan around zoomed canvas" }
+];
+
+function RestoreToolIcon({ tool }: { tool: Tool }) {
+  const common = {
+    width: 15,
+    height: 15,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.9,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true as const
+  };
+  switch (tool) {
+    case "object":
+      return (
+        <svg {...common}>
+          <path d="M5 3v4M3 5h4M19 17v4M17 19h4M14 5l-9 9 4 1 1 4 9-9z" />
+        </svg>
+      );
+    case "wand":
+      return (
+        <svg {...common}>
+          <path d="M15 4V2M15 16v-2M8 9h2M20 9h2M17.8 11.8 19 13M17.8 6.2 19 5M3 21l9-9M12.2 6.2 11 5" />
+        </svg>
+      );
+    case "brush":
+      return (
+        <svg {...common}>
+          <path d="M9.06 11.9 19.3 1.66a2.1 2.1 0 0 1 2.97 2.97L12 14.9" />
+          <path d="M7.07 14.94c-1.66 0-3 1.35-3 3.02 0 1.33-2.5 1.52-2 2.02 1.08 1.1 2.49 2.02 4 2.02 2.2 0 4-1.8 4-4.04a3.01 3.01 0 0 0-3-3.02z" />
+        </svg>
+      );
+    case "eraser":
+      return (
+        <svg {...common}>
+          <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
+          <path d="M22 21H7M5 11l9 9" />
+        </svg>
+      );
+    case "box":
+      return (
+        <svg {...common}>
+          <rect x="4" y="4" width="16" height="16" rx="2" strokeDasharray="3 2" />
+        </svg>
+      );
+    case "lasso":
+      return (
+        <svg {...common}>
+          <path d="M7 22a5 5 0 0 1-2-4" />
+          <path d="M3.3 14A6.8 6.8 0 0 1 2 10c0-4.4 4.5-8 10-8s10 3.6 10 8-4.5 8-10 8a12 12 0 0 1-5-1" />
+          <circle cx="5" cy="18" r="2" />
+        </svg>
+      );
+    case "colorRange":
+      return (
+        <svg {...common}>
+          <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
+        </svg>
+      );
+    case "dustScratch":
+      return (
+        <svg {...common}>
+          <path d="M12 3l1.5 3.5L17 8l-3.5 1.5L12 13l-1.5-3.5L7 8l3.5-1.5z" />
+          <circle cx="19" cy="17" r="1.5" />
+          <circle cx="6" cy="18" r="1.5" />
+        </svg>
+      );
+    case "clone":
+      return (
+        <svg {...common}>
+          <path d="M5 20h14M6 16h12v-2a2 2 0 0 0-2-2h-2l-1-6a2 2 0 0 0-4 0l-1 6H8a2 2 0 0 0-2 2z" />
+        </svg>
+      );
+    case "heal":
+      return (
+        <svg {...common}>
+          <path d="m18.5 5.5-13 13a3.54 3.54 0 0 1-5-5l13-13a3.54 3.54 0 0 1 5 5z" />
+          <path d="M10 10h.01M14 14h.01M14 10h.01M10 14h.01" />
+        </svg>
+      );
+    case "hand":
+    default:
+      return (
+        <svg {...common}>
+          <path d="M18 11V6a2 2 0 0 0-4 0v4M14 10V4a2 2 0 0 0-4 0v6M10 10.5V6a2 2 0 0 0-4 0v8" />
+          <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
+        </svg>
+      );
+  }
+}
+
 function formatSignedValue(v: number): string {
   return v > 0 ? `+${v}` : String(v);
 }
@@ -6245,8 +6357,21 @@ export default function App() {
     if (!canPaintCutout && canPaint && tool === "object") {
       if (e.button !== 0 && e.button !== 2) return;
       e.preventDefault();
-      const label: 0 | 1 =
-        e.button === 2 || e.altKey ? 0 : segmentPromptMode === "include" ? 1 : 0;
+      const hasPositivePoint = segmentPointsRef.current.some(pt => pt.label === 1);
+      if (!hasPositivePoint && (e.button === 2 || e.altKey)) {
+        setMessage("Left-click an object first to Include it, then right-click to Exclude areas.");
+        return;
+      }
+      const label: 0 | 1 = !hasPositivePoint
+        ? 1
+        : e.button === 2 || e.altKey
+          ? 0
+          : segmentPromptMode === "include"
+            ? 1
+            : 0;
+      if (!hasPositivePoint && segmentPromptMode !== "include") {
+        setSegmentPromptMode("include");
+      }
       const nextPoints: SegmentPromptPoint[] = [...segmentPointsRef.current, { x: p.x, y: p.y, label }];
       void runSegmentForPoints(nextPoints);
       return;
@@ -11615,6 +11740,47 @@ export default function App() {
                   fileName &&
                   !showResult &&
                   tool === "object" &&
+                  busy && (
+                  <div
+                    className="segment-loading-pill"
+                    role="status"
+                    aria-live="polite"
+                    onPointerDown={e => e.stopPropagation()}
+                  >
+                    <span className="segment-spinner" aria-hidden="true" />
+                    <span className="segment-loading-text">
+                      {progress !== null
+                        ? `Preparing Object Select (${Math.round(progress * 100)}%)…`
+                        : message || "Preparing object selection…"}
+                    </span>
+                    <button
+                      type="button"
+                      className="segment-pill-btn"
+                      onClick={cancelInference}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {workspace === "restore" &&
+                  fileName &&
+                  !showResult &&
+                  tool === "object" &&
+                  !busy &&
+                  segmentPoints.length === 0 &&
+                  !segmentPreviewPatch && (
+                  <div
+                    className="segment-hint-pill"
+                    role="note"
+                    onPointerDown={e => e.stopPropagation()}
+                  >
+                    Click any object to select it · Left-click include, right-click exclude
+                  </div>
+                )}
+                {workspace === "restore" &&
+                  fileName &&
+                  !showResult &&
+                  tool === "object" &&
                   (segmentPoints.length > 0 || Boolean(segmentPreviewPatch)) && (
                   <div
                     className="segment-floating-bar"
@@ -11728,44 +11894,29 @@ export default function App() {
               <>
                 <div className="insp-scroll" tabIndex={0} role="region" aria-label="Restore inspector controls">
                 <div className="insp-section">
-                  <div className="insp-title">Selection Tool</div>
-                  <div className="tool-pills">
-                    {(["object", "wand", "brush", "eraser", "box", "lasso", "colorRange", "hand", "dustScratch"] as Tool[]).map(t => {
-                      const label =
-                        t === "object"
-                          ? "Object"
-                          : t === "wand"
-                            ? "Wand"
-                            : t === "brush"
-                              ? "Brush"
-                              : t === "eraser"
-                                ? "Eraser"
-                                : t === "box"
-                                  ? "Box"
-                                  : t === "lasso"
-                                    ? "Lasso"
-                                    : t === "hand"
-                                      ? "Hand"
-                                      : t === "dustScratch"
-                                        ? "Dust & Scratches"
-                                        : "Color Range";
-                      const keyHint = formatCharacterShortcutHint(TOOL_SHORTCUT_KEYS[t], singleKeyShortcutMode);
+                  <div className="insp-title">Tools</div>
+                  <div className="tool-pills tool-grid-compact">
+                    {RESTORE_TOOLS.map(meta => {
+                      const keyHint = formatCharacterShortcutHint(TOOL_SHORTCUT_KEYS[meta.id], singleKeyShortcutMode);
                       const isModHint = singleKeyShortcutMode === "alt-shift" && Boolean(keyHint);
                       return (
                         <button
-                          key={t}
-                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${isModHint ? "tool-btn-shortcut-mod " : ""}${tool === t ? "active" : ""}${t === "hand" || t === "colorRange" || t === "dustScratch" ? " span-all" : ""}`}
+                          key={meta.id}
+                          type="button"
+                          className={`tool-btn tool-btn-compact ${tool === meta.id ? "active" : ""}`}
+                          aria-label={meta.fullName}
+                          aria-pressed={tool === meta.id}
                           onClick={() => {
-                            if (t !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+                            if (meta.id !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
                               clearSegmentDraft();
                             }
-                            if (t !== "dustScratch" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
+                            if (meta.id !== "dustScratch" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
                               clearDustDraft(true);
                             }
-                            setTool(t);
+                            setTool(meta.id);
                             setPickingRetouchSource(false);
                             clearActiveSeed();
-                            if (t === "dustScratch") {
+                            if (meta.id === "dustScratch") {
                               setDustScopeToMask(false);
                               scheduleDustPreview({
                                 polarity: dustPolarity,
@@ -11778,43 +11929,15 @@ export default function App() {
                             }
                           }}
                           disabled={!fileName || busy || showResult}
-                          title={keyHint ? `${label} (${keyHint})` : label}
+                          title={`${meta.fullName}${keyHint ? ` (${keyHint})` : ""} — ${meta.hint}`}
                         >
-                          <span className="tool-btn-label">{label}</span>
-                          {keyHint && <kbd className="tool-key-hint" aria-hidden="true">{keyHint}</kbd>}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="insp-section">
-                  <div className="insp-title">Retouch Tool</div>
-                  <div className="tool-pills tool-pills-2">
-                    {(["clone", "heal"] as RetouchTool[]).map(t => {
-                      const label = t === "clone" ? "Clone" : "Heal";
-                      const keyHint = formatCharacterShortcutHint(TOOL_SHORTCUT_KEYS[t], singleKeyShortcutMode);
-                      const isModHint = singleKeyShortcutMode === "alt-shift" && Boolean(keyHint);
-                      return (
-                        <button
-                          key={t}
-                          className={`tool-btn ${keyHint ? "tool-btn-shortcut " : ""}${isModHint ? "tool-btn-shortcut-mod " : ""}${tool === t ? "active" : ""}`}
-                          onClick={() => {
-                            if (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current) {
-                              clearSegmentDraft();
-                            }
-                            if (dustPreMaskRef.current || dustPreviewPatchRef.current) {
-                              clearDustDraft(true);
-                            }
-                            setTool(t);
-                            setPickingRetouchSource(false);
-                            clearActiveSeed();
-                          }}
-                          disabled={!fileName || busy || showResult}
-                          title={keyHint ? `${label} (${keyHint})` : label}
-                        >
-                          <span className="tool-btn-label">{label}</span>
-                          {keyHint && <kbd className="tool-key-hint" aria-hidden="true">{keyHint}</kbd>}
+                          <RestoreToolIcon tool={meta.id} />
+                          <span className="tool-btn-compact-label">{meta.label}</span>
+                          {keyHint && (
+                            <kbd className={`tool-key-badge${isModHint ? " is-mod" : ""}`} aria-hidden="true">
+                              {keyHint}
+                            </kbd>
+                          )}
                         </button>
                       );
                     })}

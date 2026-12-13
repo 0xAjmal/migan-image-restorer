@@ -154,6 +154,116 @@ export function selectBestMaskIndex(iouScores: ArrayLike<number>): number {
 }
 
 /**
+ * Selects the best SAM candidate mask by checking both predicted IoU and
+ * degenerate full-frame coverage / positive-point containment.
+ *
+ * SlimSAM's mask 0 often represents the coarse whole-frame background/scene
+ * with a slightly higher IoU than the actual object mask (masks 1/2).
+ */
+export function selectBestSamMaskIndex(
+  predMasks: Float32Array,
+  iouScores: ArrayLike<number>,
+  maskW: number,
+  maskH: number,
+  resizedW: number,
+  resizedH: number,
+  points: ReadonlyArray<{ x: number; y: number; label: 0 | 1 }>,
+  encoderSize = SAM_IMAGE_SIZE
+): number {
+  const numMasks = iouScores.length;
+  if (numMasks <= 1 || maskW <= 0 || maskH <= 0) {
+    return selectBestMaskIndex(iouScores);
+  }
+
+  const maskStride = maskW * maskH;
+  const maxMasks = Math.min(numMasks, Math.floor(predMasks.length / maskStride));
+  if (maxMasks <= 1) {
+    return selectBestMaskIndex(iouScores);
+  }
+
+  const validMaskW = Math.max(1, Math.min(maskW, Math.round((resizedW / encoderSize) * maskW)));
+  const validMaskH = Math.max(1, Math.min(maskH, Math.round((resizedH / encoderSize) * maskH)));
+  const validPixels = validMaskW * validMaskH;
+  const posPoints = points.filter((p) => p.label === 1);
+
+  interface MaskCandidate {
+    idx: number;
+    iou: number;
+    coverage: number;
+    posHits: number;
+  }
+
+  const candidates: MaskCandidate[] = [];
+  let maxIou = -Infinity;
+
+  for (let idx = 0; idx < maxMasks; idx++) {
+    const iou = Number(iouScores[idx]);
+    const safeIou = Number.isFinite(iou) ? iou : -Infinity;
+    if (safeIou > maxIou) maxIou = safeIou;
+
+    const offset = idx * maskStride;
+    let posCount = 0;
+    for (let y = 0; y < validMaskH; y++) {
+      const rowOffset = offset + y * maskW;
+      for (let x = 0; x < validMaskW; x++) {
+        if (predMasks[rowOffset + x] > 0) posCount++;
+      }
+    }
+
+    let posHits = 0;
+    for (const pt of posPoints) {
+      const mx = Math.max(0, Math.min(validMaskW - 1, Math.round((pt.x / encoderSize) * maskW)));
+      const my = Math.max(0, Math.min(validMaskH - 1, Math.round((pt.y / encoderSize) * maskH)));
+      if (predMasks[offset + my * maskW + mx] > 0) posHits++;
+    }
+
+    candidates.push({
+      idx,
+      iou: safeIou,
+      coverage: posCount / validPixels,
+      posHits,
+    });
+  }
+
+  const iouWinner = selectBestMaskIndex(iouScores);
+  const winner = candidates[iouWinner];
+  if (!winner) return iouWinner;
+
+  const winnerDegenerate =
+    winner.coverage > 0.75 || (posPoints.length > 0 && winner.posHits === 0);
+
+  if (!winnerDegenerate) {
+    return iouWinner;
+  }
+
+  const minAcceptableIou = Math.max(0.65, maxIou - 0.15);
+  const nonDegenerate = candidates.filter(
+    (c) =>
+      c.coverage > 0 &&
+      c.coverage <= 0.75 &&
+      (posPoints.length === 0 || c.posHits > 0) &&
+      c.iou >= minAcceptableIou
+  );
+
+  if (nonDegenerate.length > 0) {
+    nonDegenerate.sort((a, b) => b.posHits - a.posHits || b.iou - a.iou);
+    return nonDegenerate[0].idx;
+  }
+
+  // Fallback: if no candidate meets the strict IoU floor, still prefer any non-empty
+  // mask that hits positive points and avoids full-frame (>75%) flood.
+  const anyTightHit = candidates.filter(
+    (c) => c.coverage > 0 && c.coverage <= 0.75 && (posPoints.length === 0 || c.posHits > 0)
+  );
+  if (anyTightHit.length > 0) {
+    anyTightHit.sort((a, b) => b.posHits - a.posHits || b.iou - a.iou);
+    return anyTightHit[0].idx;
+  }
+
+  return iouWinner;
+}
+
+/**
  * Decodes a single SAM mask logit plane `[maskH, maskW]` (usually 256×256 covering the
  * padded 1024×1024 space) back into a tightly bounded binary `MaskPatch` in original
  * `(targetW, targetH)` image coordinates.

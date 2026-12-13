@@ -42,6 +42,7 @@ import {
   SAM_IMAGE_SIZE,
   scalePromptPointsForSam,
   selectBestMaskIndex,
+  selectBestSamMaskIndex,
   type SegmentPromptPoint
 } from "../utils/segmentMask";
 import { MAX_OUTPUT_PIXELS } from "../utils/upscaleSizing";
@@ -1927,7 +1928,7 @@ async function handleSegmentDecode(
     throw new Error("Cached SAM image embedding is missing or stale for this image.");
   }
 
-  if (!points || points.length === 0) {
+  if (!points || points.length === 0 || points.every((p) => p.label === 0)) {
     self.postMessage({
       type: "segmentDecoded",
       requestId,
@@ -2020,12 +2021,26 @@ async function handleSegmentDecode(
     }
 
     const iouScores = iouTensor.data as Float32Array;
-    const bestIdx = selectBestMaskIndex(iouScores);
-    const iouScore = Number(iouScores[bestIdx] ?? 0);
     const dims = maskTensor.dims;
     const maskH = Number(dims[dims.length - 2]);
     const maskW = Number(dims[dims.length - 1]);
     const predMasks = maskTensor.data as Float32Array;
+    const samPoints: SegmentPromptPoint[] = points.map((p, idx) => ({
+      x: coords[idx * 2] ?? 0,
+      y: coords[idx * 2 + 1] ?? 0,
+      label: p.label
+    }));
+    const bestIdx = selectBestSamMaskIndex(
+      predMasks,
+      iouScores,
+      maskW,
+      maskH,
+      cached.resizedW,
+      cached.resizedH,
+      samPoints,
+      SAM_IMAGE_SIZE
+    );
+    const iouScore = Number(iouScores[bestIdx] ?? 0);
 
     const patch = decodeSamLogitsToMaskPatch(
       predMasks,

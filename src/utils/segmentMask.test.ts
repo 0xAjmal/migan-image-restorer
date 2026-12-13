@@ -6,7 +6,8 @@ import {
   SAM_IMAGE_MEAN,
   SAM_IMAGE_STD,
   scalePromptPointsForSam,
-  selectBestMaskIndex
+  selectBestMaskIndex,
+  selectBestSamMaskIndex
 } from "./segmentMask";
 
 describe("computeSamResizeGeometry", () => {
@@ -350,5 +351,62 @@ describe("decodeSamLogitsToMaskPatch", () => {
     }
 
     expectBitExactParity(predMasks, 0, maskW, maskH, resizedW, resizedH, targetW, targetH, 0, 1024);
+  });
+});
+
+describe("selectBestSamMaskIndex", () => {
+  it("skips a degenerate full-frame mask 0 in favor of a tight object mask 1", () => {
+    const maskW = 16;
+    const maskH = 16;
+    const predMasks = new Float32Array(3 * maskW * maskH).fill(-5);
+
+    // Mask 0: full-frame (>95%) positive flood with slightly higher IoU
+    predMasks.fill(2, 0, maskW * maskH);
+    // Mask 1: tight 4x4 object centered around (8, 8)
+    const offset1 = maskW * maskH;
+    for (let y = 6; y < 10; y++) {
+      for (let x = 6; x < 10; x++) {
+        predMasks[offset1 + y * maskW + x] = 4;
+      }
+    }
+    // Mask 2: smaller 2x2 sub-part
+    const offset2 = 2 * maskW * maskH;
+    predMasks[offset2 + 7 * maskW + 7] = 3;
+
+    const iouScores = new Float32Array([0.997, 0.992, 0.899]);
+    const best = selectBestSamMaskIndex(
+      predMasks,
+      iouScores,
+      maskW,
+      maskH,
+      64,
+      64,
+      [{ x: 32, y: 32, label: 1 }],
+      64
+    );
+    expect(best).toBe(1);
+  });
+
+  it("keeps the highest IoU mask when it is non-degenerate and hits positive points", () => {
+    const maskW = 16;
+    const maskH = 16;
+    const predMasks = new Float32Array(3 * maskW * maskH).fill(-5);
+    for (let y = 4; y < 10; y++) {
+      for (let x = 4; x < 10; x++) {
+        predMasks[y * maskW + x] = 3;
+      }
+    }
+    const iouScores = new Float32Array([0.95, 0.88, 0.7]);
+    const best = selectBestSamMaskIndex(
+      predMasks,
+      iouScores,
+      maskW,
+      maskH,
+      64,
+      64,
+      [{ x: 24, y: 24, label: 1 }],
+      64
+    );
+    expect(best).toBe(0);
   });
 });
