@@ -2,7 +2,7 @@ import type { WorkspaceTab } from "../types/document";
 import type { EditorTool } from "./keyboardShortcuts";
 import { APP_BRAND_NAME } from "./uiCopy";
 
-export type EditSectionKey = "crop" | "resize" | "rotate" | "color" | "text" | "frame" | "annotate" | "redact";
+export type EditSectionKey = "crop" | "resize" | "rotate" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
 export type ColorTabKey = "basic" | "levels" | "curves" | "hsl" | "lut";
 export type EnhanceModeKey =
   | "sharpen"
@@ -33,7 +33,8 @@ const VALID_WORKSPACES = new Set<WorkspaceTab>([
   "expand",
   "enhance",
   "cutout",
-  "batch"
+  "batch",
+  "collage"
 ]);
 
 const VALID_TOOLS = new Set<EditorTool>([
@@ -56,6 +57,7 @@ const VALID_EDIT_SECTIONS = new Set<EditSectionKey>([
   "rotate",
   "color",
   "text",
+  "overlay",
   "frame",
   "annotate",
   "redact"
@@ -95,6 +97,8 @@ const SLUG_ALIASES: Record<string, RouteCommand> = {
   hsl: { workspace: "edit", editSection: "color", colorTab: "hsl" },
   lut: { workspace: "edit", editSection: "color", colorTab: "lut" },
   text: { workspace: "edit", editSection: "text" },
+  overlay: { workspace: "edit", editSection: "overlay" },
+  "image-overlay": { workspace: "edit", editSection: "overlay" },
   frame: { workspace: "edit", editSection: "frame" },
   border: { workspace: "edit", editSection: "frame" },
   annotate: { workspace: "edit", editSection: "annotate" },
@@ -113,7 +117,9 @@ const SLUG_ALIASES: Record<string, RouteCommand> = {
   "upscale-4x": { workspace: "enhance", enhanceMode: "span4x" },
   cutout: { workspace: "cutout" },
   "remove-background": { workspace: "cutout" },
-  batch: { workspace: "batch" }
+  batch: { workspace: "batch" },
+  collage: { workspace: "collage" },
+  "contact-sheet": { workspace: "collage" }
 };
 
 function normalizeToken(raw: string | null | undefined): string {
@@ -261,6 +267,12 @@ export function getSeoMetaForState(state: {
       description: "Apply resize, color, cutout, watermark, and AI enhancement recipes to multiple images."
     };
   }
+  if (state.workspace === "collage") {
+    return {
+      title: `Collage & Contact Sheet Builder — ${APP_BRAND_NAME}`,
+      description: "Assemble 2 to 16 images into grids, hero strips, and contact sheets locally in your browser."
+    };
+  }
   if (state.workspace === "enhance") {
     const modeTitles: Record<EnhanceModeKey, string> = {
       sharpen: "Sharpen Image",
@@ -284,6 +296,7 @@ export function getSeoMetaForState(state: {
       rotate: "Straighten & Perspective",
       color: "Color, Curves & 3D LUTs",
       text: "Add Text & Watermarks",
+      overlay: "Image Overlay & Logo Placement",
       frame: "Borders & Frames",
       annotate: "Annotate & Draw Shapes",
       redact: "Blur & Redact Faces"

@@ -1,6 +1,6 @@
 import type { WorkspaceTab } from "../types/document";
 
-export type WorkspaceDraftKind = "comparison" | "segment" | "cutout" | "outpaint" | "crop" | "geometry" | "text";
+export type WorkspaceDraftKind = "comparison" | "segment" | "cutout" | "outpaint" | "crop" | "geometry" | "text" | "overlay";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
@@ -25,6 +25,7 @@ export interface WorkspaceDraftInspectionInput {
   hasCropSelection: boolean;
   hasGeometryDraft?: boolean;
   textActive: boolean;
+  overlayCount?: number;
   hasSegmentDraft?: boolean;
   canApplySegmentDraft?: boolean;
 }
@@ -35,7 +36,8 @@ export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
   expand: "Outpaint",
   enhance: "Enhance",
   cutout: "Cutout",
-  batch: "Batch"
+  batch: "Batch",
+  collage: "Collage"
 };
 
 export function getWorkspaceTabLabel(tab: WorkspaceTab): string {
@@ -45,7 +47,7 @@ export function getWorkspaceTabLabel(tab: WorkspaceTab): string {
 export function inspectWorkspaceDraft(
   input: WorkspaceDraftInspectionInput
 ): ActiveWorkspaceDraft | null {
-  if (!input.hasImage || input.workspace === "batch") {
+  if (!input.hasImage || input.workspace === "batch" || input.workspace === "collage") {
     return null;
   }
 
@@ -132,6 +134,16 @@ export function inspectWorkspaceDraft(
     };
   }
 
+  if ((input.overlayCount ?? 0) > 0) {
+    return {
+      kind: "overlay",
+      title: "Unapplied image overlays",
+      description:
+        "You have staged foreground image overlays on the canvas. Apply them to the image or discard them before switching tabs.",
+      canApply: true
+    };
+  }
+
   return null;
 }
 
@@ -142,6 +154,9 @@ export function getWorkspaceReadyMessage(
 ): string {
   if (tab === "batch") {
     return "Batch ready. Add images and configure a recipe to process.";
+  }
+  if (tab === "collage") {
+    return "Collage ready. Add 2 to 16 images and choose a grid or contact sheet layout.";
   }
   if (!hasImage) {
     switch (tab) {

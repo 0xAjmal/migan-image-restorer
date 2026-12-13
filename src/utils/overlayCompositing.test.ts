@@ -1,0 +1,176 @@
+import { describe, expect, it, vi } from "vitest";
+import { MAX_SOURCE_PIXELS } from "../types/document";
+import {
+  MIN_OVERLAY_SIZE,
+  computeOverlayMetrics,
+  computeOverlayProxyDimensions,
+  createInitialOverlayPlacement,
+  hitTestOverlay,
+  mapBlendModeToCompositeOp,
+  moveOverlayItem,
+  normalizeRotationDeg,
+  renderOverlaysToContext,
+  reorderOverlayItem,
+  resizeOverlayItem,
+  rotateOverlayItem,
+  type OverlayItem
+} from "./overlayCompositing";
+
+function makeOverlay(overrides: Partial<OverlayItem> = {}): OverlayItem {
+  return {
+    id: "ov-1",
+    name: "kroma-labs-logo.png",
+    x: 400,
+    y: 300,
+    width: 200,
+    height: 100,
+    naturalWidth: 400,
+    naturalHeight: 200,
+    rotationDeg: 0,
+    opacity: 85,
+    blendMode: "normal",
+    flipH: false,
+    flipV: false,
+    ...overrides
+  };
+}
+
+describe("overlayCompositing", () => {
+  it("computes bounded proxy dimensions within maxDim and MAX_SOURCE_PIXELS", () => {
+    const small = computeOverlayProxyDimensions(400, 200, 1024);
+    expect(small.width).toBe(400);
+    expect(small.height).toBe(200);
+    expect(small.scale).toBe(1);
+
+    const large = computeOverlayProxyDimensions(4000, 2000, 1024);
+    expect(large.width).toBe(1024);
+    expect(large.height).toBe(512);
+
+    const huge = computeOverlayProxyDimensions(16000, 12000, 16000, MAX_SOURCE_PIXELS);
+    expect(huge.width * huge.height).toBeLessThanOrEqual(MAX_SOURCE_PIXELS);
+  });
+
+  it("places new overlays centered with aspect ratio preserved and staggers multiples", () => {
+    const first = createInitialOverlayPlacement(800, 400, 1000, 800, 0);
+    expect(first.width).toBe(420);
+    expect(first.height).toBe(210);
+    expect(first.x).toBe(500);
+    expect(first.y).toBe(400);
+
+    const second = createInitialOverlayPlacement(800, 400, 1000, 800, 1);
+    expect(second.x).toBeGreaterThan(first.x);
+    expect(second.y).toBeGreaterThan(first.y);
+  });
+
+  it("computes rotated corner and rotation-handle metrics and hit-tests handles & body", () => {
+    const item = makeOverlay({ x: 500, y: 400, width: 200, height: 100, rotationDeg: 90 });
+    const metrics = computeOverlayMetrics(item, 1);
+
+    // At +90 deg clockwise, local top-mid (0, -50) rotates to (+50, 0) => (550, 400)
+    expect(metrics.topMid.x).toBeCloseTo(550, 3);
+    expect(metrics.topMid.y).toBeCloseTo(400, 3);
+    expect(metrics.rotHandle.x).toBeGreaterThan(metrics.topMid.x);
+    expect(metrics.rotHandle.y).toBeCloseTo(400, 3);
+
+    // Hit-test rotation handle
+    expect(hitTestOverlay(metrics.rotHandle, [item], 1, item.id)).toEqual({
+      id: item.id,
+      handle: "rotate"
+    });
+    // Hit-test corners
+    expect(hitTestOverlay(metrics.tl, [item], 1, item.id)).toEqual({ id: item.id, handle: "nw" });
+    expect(hitTestOverlay(metrics.br, [item], 1, item.id)).toEqual({ id: item.id, handle: "se" });
+    // Hit-test body center
+    expect(hitTestOverlay({ x: 500, y: 400 }, [item], 1, item.id)).toEqual({
+      id: item.id,
+      handle: "move"
+    });
+    // Miss far outside
+    expect(hitTestOverlay({ x: 50, y: 50 }, [item], 1, item.id)).toBeNull();
+  });
+
+  it("hit-tests top-most overlay first when two overlays overlap", () => {
+    const bottom = makeOverlay({ id: "bottom", x: 300, y: 300 });
+    const top = makeOverlay({ id: "top", x: 300, y: 300 });
+    expect(hitTestOverlay({ x: 300, y: 300 }, [bottom, top], 1, null)).toEqual({
+      id: "top",
+      handle: "move"
+    });
+  });
+
+  it("moves, resizes with aspect ratio preservation, and rotates overlays", () => {
+    const orig = makeOverlay({ x: 400, y: 300, width: 200, height: 100, rotationDeg: 0 });
+
+    const moved = moveOverlayItem(orig, 50, -30, 1000, 800);
+    expect(moved.x).toBe(450);
+    expect(moved.y).toBe(270);
+
+    // Drag SE corner outward by +100x, +50y (keeps NW corner at (300, 250) anchored)
+    const resized = resizeOverlayItem(orig, "se", { x: 600, y: 400 }, 1000, 800);
+    expect(resized.width).toBeCloseTo(300, 1);
+    expect(resized.height).toBeCloseTo(150, 1);
+    expect(resized.x - resized.width / 2).toBeCloseTo(300, 1);
+    expect(resized.y - resized.height / 2).toBeCloseTo(250, 1);
+
+    // Minimum size clamp
+    const tiny = resizeOverlayItem(orig, "se", { x: 302, y: 251 }, 1000, 800);
+    expect(tiny.width).toBeGreaterThanOrEqual(MIN_OVERLAY_SIZE);
+    expect(tiny.height).toBeGreaterThanOrEqual(MIN_OVERLAY_SIZE);
+
+    // Rotate 90 degrees clockwise around center (400, 300)
+    const rotated = rotateOverlayItem(orig, { x: 400, y: 200 }, { x: 500, y: 300 });
+    expect(rotated.rotationDeg).toBeCloseTo(90, 1);
+    expect(normalizeRotationDeg(270)).toBe(-90);
+  });
+
+  it("reorders overlays in z-order cleanly", () => {
+    const a = makeOverlay({ id: "a" });
+    const b = makeOverlay({ id: "b" });
+    const c = makeOverlay({ id: "c" });
+
+    expect(reorderOverlayItem([a, b, c], "a", "up").map(i => i.id)).toEqual(["b", "a", "c"]);
+    expect(reorderOverlayItem([a, b, c], "c", "down").map(i => i.id)).toEqual(["a", "c", "b"]);
+    expect(reorderOverlayItem([a, b, c], "c", "up").map(i => i.id)).toEqual(["a", "b", "c"]);
+    expect(reorderOverlayItem([a, b, c], "a", "down").map(i => i.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("maps blend modes and renders transforms, flips, opacity, and blend mode to 2D context", () => {
+    expect(mapBlendModeToCompositeOp("normal")).toBe("source-over");
+    expect(mapBlendModeToCompositeOp("multiply")).toBe("multiply");
+    expect(mapBlendModeToCompositeOp("screen")).toBe("screen");
+    expect(mapBlendModeToCompositeOp("overlay")).toBe("overlay");
+
+    const ops: string[] = [];
+    const alphas: number[] = [];
+    const ctx = {
+      globalAlpha: 1,
+      globalCompositeOperation: "source-over" as GlobalCompositeOperation,
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      scale: vi.fn(),
+      drawImage: vi.fn(() => {
+        ops.push(ctx.globalCompositeOperation);
+        alphas.push(ctx.globalAlpha);
+      })
+    };
+
+    const items = [
+      makeOverlay({ id: "1", opacity: 85, blendMode: "screen", rotationDeg: -8, flipH: true, flipV: false }),
+      makeOverlay({ id: "2", opacity: 50, blendMode: "multiply", rotationDeg: 0, flipH: false, flipV: true })
+    ];
+    const fakeSource = {} as CanvasImageSource;
+    renderOverlaysToContext(ctx as unknown as CanvasRenderingContext2D, items, () => fakeSource);
+
+    expect(ctx.drawImage).toHaveBeenCalledTimes(2);
+    expect(ops).toEqual(["screen", "multiply"]);
+    expect(alphas[0]).toBeCloseTo(0.85, 4);
+    expect(alphas[1]).toBeCloseTo(0.5, 4);
+    expect(ctx.scale).toHaveBeenNthCalledWith(1, -1, 1);
+    expect(ctx.scale).toHaveBeenNthCalledWith(2, 1, -1);
+    expect(ctx.rotate).toHaveBeenCalledTimes(1);
+    expect(ctx.save).toHaveBeenCalledTimes(2);
+    expect(ctx.restore).toHaveBeenCalledTimes(2);
+  });
+});
