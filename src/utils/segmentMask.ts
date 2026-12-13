@@ -185,12 +185,15 @@ export function selectBestSamMaskIndex(
   const validMaskH = Math.max(1, Math.min(maskH, Math.round((resizedH / encoderSize) * maskH)));
   const validPixels = validMaskW * validMaskH;
   const posPoints = points.filter((p) => p.label === 1);
+  const negPoints = points.filter((p) => p.label === 0);
 
   interface MaskCandidate {
     idx: number;
     iou: number;
     coverage: number;
+    ambiguousRatio: number;
     posHits: number;
+    negHits: number;
   }
 
   const candidates: MaskCandidate[] = [];
@@ -203,10 +206,13 @@ export function selectBestSamMaskIndex(
 
     const offset = idx * maskStride;
     let posCount = 0;
+    let ambiguousCount = 0;
     for (let y = 0; y < validMaskH; y++) {
       const rowOffset = offset + y * maskW;
       for (let x = 0; x < validMaskW; x++) {
-        if (predMasks[rowOffset + x] > 0) posCount++;
+        const v = predMasks[rowOffset + x];
+        if (v > 0) posCount++;
+        if (v > -2 && v < 2) ambiguousCount++;
       }
     }
 
@@ -217,11 +223,20 @@ export function selectBestSamMaskIndex(
       if (predMasks[offset + my * maskW + mx] > 0) posHits++;
     }
 
+    let negHits = 0;
+    for (const pt of negPoints) {
+      const mx = Math.max(0, Math.min(validMaskW - 1, Math.round((pt.x / encoderSize) * maskW)));
+      const my = Math.max(0, Math.min(validMaskH - 1, Math.round((pt.y / encoderSize) * maskH)));
+      if (predMasks[offset + my * maskW + mx] > 0) negHits++;
+    }
+
     candidates.push({
       idx,
       iou: safeIou,
       coverage: posCount / validPixels,
+      ambiguousRatio: ambiguousCount / validPixels,
       posHits,
+      negHits,
     });
   }
 
@@ -230,7 +245,10 @@ export function selectBestSamMaskIndex(
   if (!winner) return iouWinner;
 
   const winnerDegenerate =
-    winner.coverage > 0.75 || (posPoints.length > 0 && winner.posHits === 0);
+    winner.coverage > 0.75 ||
+    winner.ambiguousRatio > 0.25 ||
+    (posPoints.length > 0 && winner.posHits === 0) ||
+    (negPoints.length > 0 && winner.negHits > 0);
 
   if (!winnerDegenerate) {
     return iouWinner;
@@ -242,21 +260,34 @@ export function selectBestSamMaskIndex(
       c.coverage > 0 &&
       c.coverage <= 0.75 &&
       (posPoints.length === 0 || c.posHits > 0) &&
-      c.iou >= minAcceptableIou
+      c.iou >= minAcceptableIou &&
+      (c.ambiguousRatio <= 0.25 || c.ambiguousRatio < winner.ambiguousRatio * 0.75)
   );
 
   if (nonDegenerate.length > 0) {
-    nonDegenerate.sort((a, b) => b.posHits - a.posHits || b.iou - a.iou);
+    nonDegenerate.sort(
+      (a, b) =>
+        a.negHits - b.negHits ||
+        b.posHits - a.posHits ||
+        (a.ambiguousRatio <= 0.25 ? 0 : 1) - (b.ambiguousRatio <= 0.25 ? 0 : 1) ||
+        b.iou - a.iou
+    );
     return nonDegenerate[0].idx;
   }
 
-  // Fallback: if no candidate meets the strict IoU floor, still prefer any non-empty
-  // mask that hits positive points and avoids full-frame (>75%) flood.
+  // Fallback: if no candidate meets the strict IoU/sharpness floor, still prefer any
+  // non-empty mask that hits positive points, respects exclude points, and avoids >75% flood.
   const anyTightHit = candidates.filter(
     (c) => c.coverage > 0 && c.coverage <= 0.75 && (posPoints.length === 0 || c.posHits > 0)
   );
   if (anyTightHit.length > 0) {
-    anyTightHit.sort((a, b) => b.posHits - a.posHits || b.iou - a.iou);
+    anyTightHit.sort(
+      (a, b) =>
+        a.negHits - b.negHits ||
+        b.posHits - a.posHits ||
+        a.ambiguousRatio - b.ambiguousRatio ||
+        b.iou - a.iou
+    );
     return anyTightHit[0].idx;
   }
 

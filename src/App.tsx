@@ -11795,7 +11795,7 @@ export default function App() {
                       onClick={() => setSegmentPromptMode("include")}
                       disabled={busy}
                     >
-                      Include
+                      + Include
                     </button>
                     <button
                       type="button"
@@ -11804,7 +11804,7 @@ export default function App() {
                       onClick={() => setSegmentPromptMode("exclude")}
                       disabled={busy}
                     >
-                      Exclude
+                      − Exclude
                     </button>
                     <span className="segment-pill-sep" aria-hidden="true" />
                     <button
@@ -12061,29 +12061,51 @@ export default function App() {
                   </div>
                 ) : tool === "object" ? (
                   <div className="insp-section">
-                    <div className="insp-title">Object Options</div>
-                    <div className="seg-toggle" role="group" aria-label="Mask action">
+                    <div className="insp-title">Object Select</div>
+                    <div className="seg-toggle" role="group" aria-label="Object point mode">
                       <button
                         type="button"
-                        className={selectionMode === "add" ? "active" : ""}
-                        onClick={() => setSelectionMode("add")}
+                        className={segmentPromptMode === "include" ? "active" : ""}
+                        onClick={() => setSegmentPromptMode("include")}
                         disabled={!fileName || busy || showResult}
                       >
-                        Add to mask
+                        + Include
                       </button>
                       <button
                         type="button"
-                        className={selectionMode === "subtract" ? "active" : ""}
-                        onClick={() => setSelectionMode("subtract")}
+                        className={segmentPromptMode === "exclude" ? "active" : ""}
+                        onClick={() => setSegmentPromptMode("exclude")}
                         disabled={!fileName || busy || showResult}
                       >
-                        Subtract
+                        − Exclude
                       </button>
                     </div>
+                    {hasMask && (
+                      <div className="seg-toggle" role="group" aria-label="Merge with existing repair mask">
+                        <button
+                          type="button"
+                          className={selectionMode === "add" ? "active" : ""}
+                          onClick={() => setSelectionMode("add")}
+                          disabled={!fileName || busy || showResult}
+                          title="Add object selection to existing repair mask"
+                        >
+                          Add to existing
+                        </button>
+                        <button
+                          type="button"
+                          className={selectionMode === "subtract" ? "active" : ""}
+                          onClick={() => setSelectionMode("subtract")}
+                          disabled={!fileName || busy || showResult}
+                          title="Subtract object selection from existing repair mask"
+                        >
+                          Subtract from existing
+                        </button>
+                      </div>
+                    )}
                     <p className="hint-text" style={{ margin: 0 }}>
                       {segmentEmbeddingCached
-                        ? "Local SAM embedding cached · Left-click include, right-click exclude, Escape cancels."
-                        : "Click an object to encode locally · Left-click include, right-click exclude, Escape cancels."}
+                        ? "Left-click object to include · Right-click to exclude · Click Apply mask when ready."
+                        : "Click an object to select it with local AI · Right-click excludes areas."}
                     </p>
                   </div>
                 ) : tool === "dustScratch" ? (
@@ -12366,14 +12388,17 @@ export default function App() {
                 </div>
 
                 <div className="insp-section">
-                  <div className="insp-title">Mask History & Actions</div>
-                  <div className="mask-action-grid">
-                    <button className="subtle small-btn" onClick={undo} disabled={!canUndo || busy || showResult} title={`Undo mask (${primaryMod}+Z)`}>Undo mask</button>
-                    <button className="subtle small-btn" onClick={redo} disabled={!canRedo || busy || showResult} title={`Redo mask (${primaryMod}+Y)`}>Redo mask</button>
-                    <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || !hasMask || busy || showResult}>Clear</button>
-                    <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || !hasMask || showResult}>{showMask ? "Hide" : "Show"}</button>
+                  <div className="insp-title">Mask</div>
+                  <div className="row-inputs">
+                    <button className="subtle small-btn" onClick={clearMask} disabled={!fileName || !hasMask || busy || showResult}>Clear mask</button>
+                    <button className="subtle small-btn" onClick={() => setShowMask(v => !v)} disabled={!fileName || !hasMask || showResult}>{showMask ? "Hide mask" : "Show mask"}</button>
                   </div>
-                  <div className="insp-sub">
+                  <button type="button" className="link-btn" onClick={() => setShowMaskMore(v => !v)}>
+                    {showMaskMore ? "▾ Hide refine & extra mask tools" : "▸ Refine, Invert & Save/Load mask"}
+                  </button>
+                  {showMaskMore && (
+                    <>
+                      <div className="insp-sub">
                     <div className="insp-subtitle">Mask Refinement</div>
                     <div className="morph-grid">
                       <button className="subtle small-btn" onClick={() => void runMorphOp("grow")} disabled={!fileName || !hasMask || busy || showResult}>Grow</button>
@@ -12394,11 +12419,7 @@ export default function App() {
                       />
                     </label>
                   </div>
-                  <button type="button" className="link-btn" onClick={() => setShowMaskMore(v => !v)}>
-                    {showMaskMore ? "▾ Hide extra mask tools" : "▸ Invert, Select All, Save/Load mask"}
-                  </button>
-                  {showMaskMore && (
-                    <div className="row-inputs">
+                  <div className="row-inputs">
                       <button className="subtle small-btn" onClick={invertMask} disabled={!fileName || !hasMask || busy || showResult}>Invert</button>
                       <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>Select all</button>
                       <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || !hasMask || busy}>Save PNG</button>
@@ -12414,6 +12435,7 @@ export default function App() {
                         }}
                       />
                     </div>
+                  </>
                   )}
                 </div>
                 </>

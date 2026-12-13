@@ -409,4 +409,38 @@ describe("selectBestSamMaskIndex", () => {
     );
     expect(best).toBe(0);
   });
+
+  it("skips a muddy near-zero-logit mask 0 (<=75% coverage) in favor of a crisp object mask 1", () => {
+    const maskW = 16;
+    const maskH = 16;
+    const predMasks = new Float32Array(3 * maskW * maskH).fill(-5);
+
+    // Mask 0: 55% coverage with muddy logits hovering in [-1, +1] (16x16 checkerboard artifact)
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        predMasks[y * maskW + x] = (x + y) % 2 === 0 ? 0.8 : -0.8;
+      }
+    }
+    // Mask 1: crisp 4x4 object with strong logits (-20 outside, +12 inside)
+    const offset1 = maskW * maskH;
+    predMasks.fill(-20, offset1, offset1 + maskW * maskH);
+    for (let y = 6; y < 10; y++) {
+      for (let x = 6; x < 10; x++) {
+        predMasks[offset1 + y * maskW + x] = 12;
+      }
+    }
+
+    const iouScores = new Float32Array([1.014, 1.011, 0.9]);
+    const best = selectBestSamMaskIndex(
+      predMasks,
+      iouScores,
+      maskW,
+      maskH,
+      64,
+      64,
+      [{ x: 32, y: 32, label: 1 }],
+      64
+    );
+    expect(best).toBe(1);
+  });
 });
