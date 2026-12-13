@@ -154,7 +154,7 @@ describe("modelCache Cache Storage helpers", () => {
     expect(result.entries.every(e => !e.cached)).toBe(true);
     expect(result.entries.every(e => e.maxBytes === MODEL_CATALOG[e.key].maxBytes)).toBe(true);
     expect(result.entries.every(e => e.description === MODEL_CATALOG[e.key].description)).toBe(true);
-    expect(MODEL_CATALOG.samEncoder.maxBytes + MODEL_CATALOG.samDecoder.maxBytes).toBeLessThan(140 * 1024 * 1024);
+    expect(MODEL_CATALOG.samEncoder.maxBytes + MODEL_CATALOG.samDecoder.maxBytes).toBeLessThan(20 * 1024 * 1024);
   });
 
   it("inspects cached entries, computes total size, and deletes single or all entries including denoise, faceDetect, and faceRestore", async () => {

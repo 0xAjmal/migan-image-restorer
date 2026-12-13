@@ -38,7 +38,7 @@ import {
 import { verifyIntegrity } from "../utils/sha256";
 import {
   decodeSamLogitsToMaskPatch,
-  preprocessRgbaForSam2,
+  preprocessRgbaForSam,
   SAM_IMAGE_SIZE,
   scalePromptPointsForSam,
   selectBestSamMaskIndex,
@@ -427,9 +427,8 @@ interface CachedSegmentEmbedding {
   height: number;
   resizedW: number;
   resizedH: number;
-  imageEmbed: ort.Tensor;
-  highRes0: ort.Tensor;
-  highRes1: ort.Tensor;
+  imageEmbeddings: ort.Tensor;
+  imagePositionalEmbeddings: ort.Tensor;
 }
 
 let cachedSegmentEmbedding: CachedSegmentEmbedding | null = null;
@@ -437,9 +436,8 @@ let cachedSegmentEmbedding: CachedSegmentEmbedding | null = null;
 function disposeSegmentEmbedding(): void {
   if (!cachedSegmentEmbedding) return;
   for (const tensor of [
-    cachedSegmentEmbedding.imageEmbed,
-    cachedSegmentEmbedding.highRes0,
-    cachedSegmentEmbedding.highRes1
+    cachedSegmentEmbedding.imageEmbeddings,
+    cachedSegmentEmbedding.imagePositionalEmbeddings
   ]) {
     try {
       tensor.dispose();
@@ -1797,7 +1795,7 @@ async function handleSegmentEncode(
   onEngineResolved?.(effectiveEngine);
   throwIfCancelled(requestId);
 
-  if (session.inputNames.length < 1 || session.outputNames.length < 3) {
+  if (session.inputNames.length < 1 || session.outputNames.length < 2) {
     throw new Error(`Invalid ONNX model I/O contract for ${SAM_ENCODER_MODEL.label}`);
   }
 
@@ -1808,7 +1806,7 @@ async function handleSegmentEncode(
   });
 
   const srcRgba = new Uint8ClampedArray(msg.imageRgba);
-  const { pixelValues, resizedW, resizedH } = preprocessRgbaForSam2(srcRgba, w, h, SAM_IMAGE_SIZE);
+  const { pixelValues, resizedW, resizedH } = preprocessRgbaForSam(srcRgba, w, h, SAM_IMAGE_SIZE);
   const inTensor = new ort.Tensor("float32", pixelValues, [1, 3, SAM_IMAGE_SIZE, SAM_IMAGE_SIZE]);
   let outMap: Record<string, ort.Tensor> | undefined;
   let stored = false;
@@ -1825,7 +1823,7 @@ async function handleSegmentEncode(
       const result = await runWithTimeout(
         activeSession.run({ [inputName]: inTensor }),
         inferenceTimeoutMs,
-        `SAM 2.1 image encoding (${eng.toUpperCase()})`
+        `MobileSAM image encoding (${eng.toUpperCase()})`
       );
       return result;
     };
@@ -1861,25 +1859,21 @@ async function handleSegmentEncode(
 
     throwIfCancelled(requestId);
 
-    const embName = session.outputNames.includes("image_embed")
-      ? "image_embed"
+    const embName = session.outputNames.includes("image_embeddings")
+      ? "image_embeddings"
       : session.outputNames[0];
-    const hr0Name = session.outputNames.includes("high_res_0")
-      ? "high_res_0"
+    const posName = session.outputNames.includes("image_positional_embeddings")
+      ? "image_positional_embeddings"
       : session.outputNames[1];
-    const hr1Name = session.outputNames.includes("high_res_1")
-      ? "high_res_1"
-      : session.outputNames[2];
-    const imageEmbed = outMap[embName];
-    const highRes0 = outMap[hr0Name];
-    const highRes1 = outMap[hr1Name];
+    const imageEmbeddings = outMap[embName];
+    const imagePositionalEmbeddings = outMap[posName];
 
-    if (!imageEmbed || !highRes0 || !highRes1) {
-      throw new Error(`SAM 2.1 encoder returned incomplete embeddings (${Object.keys(outMap).join(", ")})`);
+    if (!imageEmbeddings || !imagePositionalEmbeddings) {
+      throw new Error(`MobileSAM encoder returned incomplete embeddings (${Object.keys(outMap).join(", ")})`);
     }
 
     for (const [k, tensor] of Object.entries(outMap)) {
-      if (k !== embName && k !== hr0Name && k !== hr1Name) {
+      if (k !== embName && k !== posName) {
         tensor?.dispose();
       }
     }
@@ -1891,9 +1885,8 @@ async function handleSegmentEncode(
       height: h,
       resizedW,
       resizedH,
-      imageEmbed,
-      highRes0,
-      highRes1
+      imageEmbeddings,
+      imagePositionalEmbeddings
     };
     stored = true;
 
@@ -1964,24 +1957,23 @@ async function handleSegmentDecode(
     cached.resizedH
   );
   const n = points.length;
-  const pointsTensor = new ort.Tensor("float32", coords, [1, n, 2]);
-  const labelsTensor = new ort.Tensor("int64", labels, [1, n]);
+  const pointsTensor = new ort.Tensor("float32", coords, [1, 1, n, 2]);
+  const labelsTensor = new ort.Tensor("int64", labels, [1, 1, n]);
   let outMap: Record<string, ort.Tensor> | undefined;
 
   try {
     const runDecode = async (activeSession: ort.InferenceSession, eng: Engine) => {
       throwIfCancelled(requestId);
       const feeds: Record<string, ort.Tensor> = {
-        image_embed: cached.imageEmbed,
-        high_res_0: cached.highRes0,
-        high_res_1: cached.highRes1,
-        point_coords: pointsTensor,
-        point_labels: labelsTensor
+        input_points: pointsTensor,
+        input_labels: labelsTensor,
+        image_embeddings: cached.imageEmbeddings,
+        image_positional_embeddings: cached.imagePositionalEmbeddings
       };
       const result = await runWithTimeout(
         activeSession.run(feeds),
         inferenceTimeoutMs,
-        `SAM 2.1 mask decode (${eng.toUpperCase()})`
+        `MobileSAM mask decode (${eng.toUpperCase()})`
       );
       throwIfCancelled(requestId);
       return result;
@@ -2016,14 +2008,14 @@ async function handleSegmentDecode(
       }
     }
 
-    const iouName = session.outputNames.includes("iou") ? "iou" : session.outputNames[1];
-    const maskName = session.outputNames.includes("mask_logits") ? "mask_logits" : session.outputNames[0];
+    const iouName = session.outputNames.includes("iou_scores") ? "iou_scores" : session.outputNames[0];
+    const maskName = session.outputNames.includes("pred_masks") ? "pred_masks" : session.outputNames[1];
     const iouTensor = outMap[iouName];
     const maskTensor = outMap[maskName];
 
     if (!iouTensor || !maskTensor || maskTensor.dims.length < 4) {
       throw new Error(
-        `Unexpected SAM 2.1 decoder output shape: ${maskTensor?.type ?? "none"} [${maskTensor?.dims?.join(", ") ?? "none"}]`
+        `Unexpected MobileSAM decoder output shape: ${maskTensor?.type ?? "none"} [${maskTensor?.dims?.join(", ") ?? "none"}]`
       );
     }
 

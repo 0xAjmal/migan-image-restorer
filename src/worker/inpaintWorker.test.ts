@@ -109,33 +109,27 @@ function makeMockSession(id: string) {
     }
     if (id.includes("samEncoder")) {
       return {
-        image_embed: {
+        image_embeddings: {
           type: "float32",
           dims: [1, 256, 64, 64],
           data: new Float32Array(256 * 64 * 64).fill(0.25),
           dispose: vi.fn()
         },
-        high_res_0: {
+        image_positional_embeddings: {
           type: "float32",
-          dims: [1, 32, 256, 256],
-          data: new Float32Array(32 * 256 * 256).fill(0.5),
-          dispose: vi.fn()
-        },
-        high_res_1: {
-          type: "float32",
-          dims: [1, 64, 128, 128],
-          data: new Float32Array(64 * 128 * 128).fill(0.5),
+          dims: [1, 256, 64, 64],
+          data: new Float32Array(256 * 64 * 64).fill(0.5),
           dispose: vi.fn()
         }
       };
     }
     if (id.includes("samDecoder")) {
       const maskSize = 256;
-      const predMasks = new Float32Array(4 * maskSize * maskSize).fill(-4);
+      const predMasks = new Float32Array(3 * maskSize * maskSize).fill(-4);
       const bestOffset = 1 * maskSize * maskSize;
       const hasNegative =
-        "point_labels" in feeds &&
-        Array.from((feeds.point_labels as unknown as { data: BigInt64Array }).data).some(v => v === 0n);
+        "input_labels" in feeds &&
+        Array.from((feeds.input_labels as unknown as { data: BigInt64Array }).data).some(v => v === 0n);
       const yEnd = hasNegative ? 120 : 180;
       for (let y = 64; y < yEnd; y++) {
         for (let x = 64; x < 180; x++) {
@@ -143,16 +137,16 @@ function makeMockSession(id: string) {
         }
       }
       return {
-        mask_logits: {
+        iou_scores: {
           type: "float32",
-          dims: [1, 4, maskSize, maskSize],
-          data: predMasks,
+          dims: [1, 1, 3],
+          data: new Float32Array([0.65, 0.94, 0.72]),
           dispose: vi.fn()
         },
-        iou: {
+        pred_masks: {
           type: "float32",
-          dims: [1, 4],
-          data: new Float32Array([0.65, 0.94, 0.72, 0.5]),
+          dims: [1, 1, 3, maskSize, maskSize],
+          data: predMasks,
           dispose: vi.fn()
         }
       };
@@ -202,9 +196,9 @@ function makeMockSession(id: string) {
       : id.includes("faceRestore")
       ? ["x", "w"]
       : id.includes("samEncoder")
-      ? ["image"]
+      ? ["pixel_values"]
       : id.includes("samDecoder")
-      ? ["image_embed", "high_res_0", "high_res_1", "point_coords", "point_labels"]
+      ? ["input_points", "input_labels", "image_embeddings", "image_positional_embeddings"]
       : id.includes("colorize")
       ? ["gray_rgb"]
       : ["input"],
@@ -213,9 +207,9 @@ function makeMockSession(id: string) {
       : id.includes("faceRestore")
       ? ["y", "logits"]
       : id.includes("samEncoder")
-      ? ["image_embed", "high_res_0", "high_res_1"]
+      ? ["image_embeddings", "image_positional_embeddings"]
       : id.includes("samDecoder")
-      ? ["mask_logits", "iou"]
+      ? ["iou_scores", "pred_masks"]
       : id.includes("colorize")
       ? ["ab"]
       : ["output"],
@@ -1303,9 +1297,8 @@ describe("inpaintWorker LRU session cache integration", () => {
       resolveStarted();
       await gate;
       return {
-        image_embed: { type: "float32", dims: [1, 256, 64, 64], data: new Float32Array(1), dispose: embDispose },
-        high_res_0: { type: "float32", dims: [1, 32, 256, 256], data: new Float32Array(1), dispose: posDispose },
-        high_res_1: { type: "float32", dims: [1, 64, 128, 128], data: new Float32Array(1), dispose: posDispose }
+        image_embeddings: { type: "float32", dims: [1, 256, 64, 64], data: new Float32Array(1), dispose: embDispose },
+        image_positional_embeddings: { type: "float32", dims: [1, 256, 64, 64], data: new Float32Array(1), dispose: posDispose }
       };
     });
 
@@ -1330,7 +1323,7 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(postedMessages.some(m => m.requestId === 201 && m.type === "cancelled")).toBe(true);
     expect(postedMessages.some(m => m.requestId === 201 && m.type === "segmentEncoded")).toBe(false);
     expect(embDispose).toHaveBeenCalledTimes(1);
-    expect(posDispose).toHaveBeenCalledTimes(2);
+    expect(posDispose).toHaveBeenCalledTimes(1);
   });
 
   it("enforces MAX_OUTPUT_PIXELS memory guard in segmentEncode", async () => {
@@ -2286,8 +2279,8 @@ describe("ModelAsset maxBytes definitions", () => {
     expect(CUTOUT_MODEL.maxBytes).toBe(44_315_205);
     expect(FACE_DETECT_MODEL.maxBytes).toBe(232_589);
     expect(FACE_RESTORE_MODEL.maxBytes).toBe(188_577_164);
-    expect(SAM_ENCODER_MODEL.maxBytes).toBe(109_473_919);
-    expect(SAM_DECODER_MODEL.maxBytes).toBe(20_655_795);
+    expect(SAM_ENCODER_MODEL.maxBytes).toBe(14_106_884);
+    expect(SAM_DECODER_MODEL.maxBytes).toBe(4_675_484);
     expect(COLORIZE_MODEL.maxBytes).toBe(135_602_344);
   });
 });

@@ -35,14 +35,14 @@
     "sha256": "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f"
   },
   "samEncoder": {
-    "localFile": "sam2_1_hiera_tiny_encoder.onnx",
-    "url": "https://huggingface.co/cstr/sam2.1-hiera-tiny-ONNX/resolve/12bdf0f712731bd0b52ccbff807683ce49b726b9/encoder.onnx",
-    "sha256": "4fda6e68561e27808cedffa8689749a622bba5f11ba66f4ca4e3a8a9f6360db5"
+    "localFile": "mobilesam_vision_encoder_quantized.onnx",
+    "url": "https://huggingface.co/HRusby/mobilesam-onnx/resolve/c67a738797c29b09d4eb593e46578719e67a926f/onnx/vision_encoder_quantized.onnx",
+    "sha256": "16fc28b994548bc64495da143d47caa75cda2ad44822a80af6dae22e00d0f514"
   },
   "samDecoder": {
-    "localFile": "sam2_1_hiera_tiny_decoder.onnx",
-    "url": "https://huggingface.co/cstr/sam2.1-hiera-tiny-ONNX/resolve/12bdf0f712731bd0b52ccbff807683ce49b726b9/decoder.onnx",
-    "sha256": "0ae944e08e55814c19afa4d143ef07b1a3dbad2decd77c15ec3ab220b9f57247"
+    "localFile": "mobilesam_prompt_decoder_quantized.onnx",
+    "url": "https://huggingface.co/HRusby/mobilesam-onnx/resolve/c67a738797c29b09d4eb593e46578719e67a926f/onnx/prompt_encoder_mask_decoder_quantized.onnx",
+    "sha256": "05fa144303cc63c9074234b1fadf78d18c3b64e1092852ec18b73f6801ce782c"
   },
   "colorize": {
     "localFile": "ddcolor_tiny.onnx",
