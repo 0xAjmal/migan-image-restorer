@@ -8061,44 +8061,6 @@ export default function App() {
     setMessage(`Permanently redacted ${count} ${count === 1 ? "region" : "regions"} (${modeLabel}).`);
   }
 
-  function runDetectFacesTask(
-    payload: Record<string, unknown>,
-    transfer: Transferable[]
-  ): Promise<{ faces: DetectedFace[]; engine: Engine }> {
-    return getRequestController().run<{ faces: DetectedFace[]; engine: Engine }>(
-      payload,
-      transfer,
-      {
-        onMessage: (msg) => {
-          if (msg.type === "progress") {
-            const loaded = Number(msg.loaded) || 0;
-            const total = Number(msg.total) || 0;
-            const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "YuNet face detector";
-            if (total > 0) {
-              const pct = Math.min(100, Math.round((loaded / total) * 100));
-              const mbTotal = (total / 1048576).toFixed(1);
-              setProgress(pct);
-              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
-            } else {
-              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
-            }
-          } else if (msg.type === "status") {
-            setProgress(null);
-            setStatus("running");
-            if (typeof msg.message === "string") setMessage(msg.message);
-          } else if (msg.type === "facesDetected") {
-            return {
-              faces: (msg.faces as DetectedFace[]) ?? [],
-              engine: msg.engine as Engine
-            };
-          }
-          return undefined;
-        }
-      }
-    );
-  }
-
   async function handleDetectFaces() {
     const base = getCommittedCanvas();
     if (!base || busy) return;
@@ -8113,62 +8075,53 @@ export default function App() {
     setInferenceError(null);
     setMessage("Detecting faces locally with YuNet…");
 
-    try {
-      const bctx = base.getContext("2d", { willReadFrequently: true })!;
-      const imgData = bctx.getImageData(0, 0, base.width, base.height);
-      const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
-      const res = await runDetectFacesTask(
-        {
-          type: "detectFaces",
-          ortPath,
-          engine: activeEngine,
-          width: base.width,
-          height: base.height,
-          imageRgba: rgbaCopy
-        },
-        [rgbaCopy]
-      );
-      if (cancelEpochRef.current !== runEpoch || activeDocId !== docIdRef.current) return;
-
-      const manualRegions = redactRegionsRef.current.filter(r => r.source !== "face");
-      const faceRegions = res.faces.map((face, idx) =>
-        faceToRedactionRegion(face, idx, base.width, base.height)
-      );
-      const merged = [...manualRegions, ...faceRegions];
-      commitRedactStage(merged, faceRegions[0]?.id ?? null);
-      const count = faceRegions.length;
-      const summary =
-        count === 0 ? "No faces detected" : count === 1 ? "1 face found" : `${count} faces found`;
-      setRedactFacesSummary(summary);
-      setModelCacheRefreshToken(t => t + 1);
-      setStatus("ready");
-      setMessage(
-        count === 0
-          ? "No faces detected. Draw manual Box, Ellipse, or Brush regions to redact."
-          : `${summary}. Click any checkmark badge to include or exclude a face, then click Apply.`
-      );
-    } catch (err) {
-      if (isAbortError(err) || cancelEpochRef.current !== runEpoch) {
-        setStatus("ready");
-        setMessage("Face detection cancelled.");
-        return;
-      }
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
-      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
-      setStatus("error");
-      setMessage(rawMessage);
-      setInferenceError({
-        code: errCode,
+    await runSingleImageInference(
+      activeDocId,
+      {
         operation: "enhance",
-        modelKey: "faceDetect",
-        engine: errEngine,
-        rawMessage
-      });
-    } finally {
-      setBusy(false);
-      setProgress(null);
-    }
+        defaultEngine: activeEngine,
+        defaultModelKey: "faceDetect",
+        handleAbort: true,
+        reportBannerError: true,
+        formatFailureMessage: detail => detail
+      },
+      async () => {
+        const bctx = base.getContext("2d", { willReadFrequently: true })!;
+        const imgData = bctx.getImageData(0, 0, base.width, base.height);
+        const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
+        const res = await runFaceDetectTask(
+          {
+            type: "faceDetect",
+            ortPath,
+            engine: activeEngine,
+            width: base.width,
+            height: base.height,
+            imageRgba: rgbaCopy
+          },
+          [rgbaCopy]
+        );
+        if (cancelEpochRef.current !== runEpoch || activeDocId !== docIdRef.current) return;
+
+        const manualRegions = redactRegionsRef.current.filter(r => r.source !== "face");
+        const faceRegions = res.faces.map((face, idx) =>
+          faceToRedactionRegion(face, idx, base.width, base.height)
+        );
+        const merged = [...manualRegions, ...faceRegions];
+        commitRedactStage(merged, faceRegions[0]?.id ?? null);
+        const count = faceRegions.length;
+        const summary =
+          count === 0 ? "No faces detected" : count === 1 ? "1 face found" : `${count} faces found`;
+        setRedactFacesSummary(summary);
+        setModelCacheRefreshToken(t => t + 1);
+        setStatus("ready");
+        setProgress(null);
+        setMessage(
+          count === 0
+            ? "No faces detected. Draw manual Box, Ellipse, or Brush regions to redact."
+            : `${summary}. Click any checkmark badge to include or exclude a face, then click Apply.`
+        );
+      }
+    );
   }
 
   // Expand / Outpaint workspace (automatic transparent-border preview from committed state)
