@@ -1313,71 +1313,192 @@ export function parseHexColor(hex: string, fallback: [number, number, number] = 
 }
 
 /**
- * Fast O(w*h) single-pass separable box blur on RGBA pixels.
+ * Fast O(w*h) single-pass separable box blur on RGBA pixels, writing into caller-supplied
+ * scratch (`tmp`) and destination (`dst`) buffers. Safe when `src === dst` as long as `tmp`
+ * is distinct from both `src` and `dst`.
  */
-function boxBlurRgbaPass(src: Uint8ClampedArray, w: number, h: number, radius: number): Uint8ClampedArray {
-  if (radius <= 0 || w <= 0 || h <= 0) return new Uint8ClampedArray(src);
-  const r = Math.max(1, Math.round(radius));
-  const tmp = new Uint8ClampedArray(w * h * 4);
-  const dst = new Uint8ClampedArray(w * h * 4);
-  const windowSize = r * 2 + 1;
-
-  // Horizontal pass
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    let sumR = 0;
-    let sumG = 0;
-    let sumB = 0;
-    let sumA = 0;
-    for (let k = -r; k <= r; k++) {
-      const idx = (row + Math.max(0, Math.min(w - 1, k))) * 4;
-      sumR += src[idx];
-      sumG += src[idx + 1];
-      sumB += src[idx + 2];
-      sumA += src[idx + 3];
+export function boxBlurRgbaPassInto(
+  src: Uint8ClampedArray,
+  tmp: Uint8ClampedArray,
+  dst: Uint8ClampedArray,
+  w: number,
+  h: number,
+  radius: number,
+  colSums?: Int32Array
+): Uint8ClampedArray {
+  if (w <= 0 || h <= 0) return dst;
+  const byteLen = w * h * 4;
+  if (!Number.isFinite(radius) || radius <= 0) {
+    if (dst !== src) {
+      dst.set(src.length === byteLen ? src : src.subarray(0, byteLen));
     }
-    for (let x = 0; x < w; x++) {
-      const outIdx = (row + x) * 4;
-      tmp[outIdx] = Math.round(sumR / windowSize);
-      tmp[outIdx + 1] = Math.round(sumG / windowSize);
-      tmp[outIdx + 2] = Math.round(sumB / windowSize);
-      tmp[outIdx + 3] = Math.round(sumA / windowSize);
+    return dst;
+  }
 
-      const remIdx = (row + Math.max(0, Math.min(w - 1, x - r))) * 4;
-      const addIdx = (row + Math.max(0, Math.min(w - 1, x + r + 1))) * 4;
-      sumR += src[addIdx] - src[remIdx];
-      sumG += src[addIdx + 1] - src[remIdx + 1];
-      sumB += src[addIdx + 2] - src[remIdx + 2];
-      sumA += src[addIdx + 3] - src[remIdx + 3];
+  const r = Math.max(1, Math.round(radius));
+  const windowSize = r * 2 + 1;
+  const inv = 1 / windowSize;
+  const rowStride = w * 4;
+  const maxX = w - 1;
+  const maxY = h - 1;
+  const hasHorizontalInterior = w > windowSize;
+  const hasVerticalInterior = h > windowSize;
+
+  // Use zero-copy Uint8Array views since (sum * inv + 0.5) | 0 is guaranteed in [0, 255]
+  const sBuf = new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
+  const tBuf = new Uint8Array(tmp.buffer, tmp.byteOffset, tmp.byteLength);
+  const dBuf = new Uint8Array(dst.buffer, dst.byteOffset, dst.byteLength);
+
+  // Horizontal pass: src -> tmp
+  const hInteriorEnd = w - 1 - r;
+  for (let y = 0; y < h; y++) {
+    const rowByte = y * rowStride;
+    const leftR = sBuf[rowByte];
+    const leftG = sBuf[rowByte + 1];
+    const leftB = sBuf[rowByte + 2];
+    const leftA = sBuf[rowByte + 3];
+
+    let sumR = leftR * (r + 1);
+    let sumG = leftG * (r + 1);
+    let sumB = leftB * (r + 1);
+    let sumA = leftA * (r + 1);
+
+    for (let k = 1; k <= r; k++) {
+      const idx = rowByte + (k < maxX ? k : maxX) * 4;
+      sumR += sBuf[idx];
+      sumG += sBuf[idx + 1];
+      sumB += sBuf[idx + 2];
+      sumA += sBuf[idx + 3];
+    }
+
+    if (hasHorizontalInterior) {
+      let outIdx = rowByte;
+      let addIdx = rowByte + (r + 1) * 4;
+      // Left border: x in [0, r - 1], remX clamped to 0, addX = x + r + 1
+      for (let x = 0; x < r; x++) {
+        tBuf[outIdx] = (sumR * inv + 0.5) | 0;
+        tBuf[outIdx + 1] = (sumG * inv + 0.5) | 0;
+        tBuf[outIdx + 2] = (sumB * inv + 0.5) | 0;
+        tBuf[outIdx + 3] = (sumA * inv + 0.5) | 0;
+        sumR += sBuf[addIdx] - leftR;
+        sumG += sBuf[addIdx + 1] - leftG;
+        sumB += sBuf[addIdx + 2] - leftB;
+        sumA += sBuf[addIdx + 3] - leftA;
+        outIdx += 4;
+        addIdx += 4;
+      }
+
+      // Interior: x in [r, w - r - 2], unclamped remX = x - r, addX = x + r + 1
+      let remIdx = rowByte;
+      for (let x = r; x < hInteriorEnd; x++) {
+        tBuf[outIdx] = (sumR * inv + 0.5) | 0;
+        tBuf[outIdx + 1] = (sumG * inv + 0.5) | 0;
+        tBuf[outIdx + 2] = (sumB * inv + 0.5) | 0;
+        tBuf[outIdx + 3] = (sumA * inv + 0.5) | 0;
+        sumR += sBuf[addIdx] - sBuf[remIdx];
+        sumG += sBuf[addIdx + 1] - sBuf[remIdx + 1];
+        sumB += sBuf[addIdx + 2] - sBuf[remIdx + 2];
+        sumA += sBuf[addIdx + 3] - sBuf[remIdx + 3];
+        outIdx += 4;
+        remIdx += 4;
+        addIdx += 4;
+      }
+
+      // Right border: x in [w - r - 1, w - 1], remX = x - r, addX clamped to w - 1
+      const lastIdx = rowByte + maxX * 4;
+      const rightR = sBuf[lastIdx];
+      const rightG = sBuf[lastIdx + 1];
+      const rightB = sBuf[lastIdx + 2];
+      const rightA = sBuf[lastIdx + 3];
+      for (let x = hInteriorEnd; x < w; x++) {
+        tBuf[outIdx] = (sumR * inv + 0.5) | 0;
+        tBuf[outIdx + 1] = (sumG * inv + 0.5) | 0;
+        tBuf[outIdx + 2] = (sumB * inv + 0.5) | 0;
+        tBuf[outIdx + 3] = (sumA * inv + 0.5) | 0;
+        sumR += rightR - sBuf[remIdx];
+        sumG += rightG - sBuf[remIdx + 1];
+        sumB += rightB - sBuf[remIdx + 2];
+        sumA += rightA - sBuf[remIdx + 3];
+        outIdx += 4;
+        remIdx += 4;
+      }
+    } else {
+      for (let x = 0; x < w; x++) {
+        const outIdx = rowByte + x * 4;
+        tBuf[outIdx] = (sumR * inv + 0.5) | 0;
+        tBuf[outIdx + 1] = (sumG * inv + 0.5) | 0;
+        tBuf[outIdx + 2] = (sumB * inv + 0.5) | 0;
+        tBuf[outIdx + 3] = (sumA * inv + 0.5) | 0;
+
+        const remIdx = rowByte + (x > r ? x - r : 0) * 4;
+        const addIdx = rowByte + (x + r + 1 < maxX ? x + r + 1 : maxX) * 4;
+        sumR += sBuf[addIdx] - sBuf[remIdx];
+        sumG += sBuf[addIdx + 1] - sBuf[remIdx + 1];
+        sumB += sBuf[addIdx + 2] - sBuf[remIdx + 2];
+        sumA += sBuf[addIdx + 3] - sBuf[remIdx + 3];
+      }
     }
   }
 
-  // Vertical pass
-  for (let x = 0; x < w; x++) {
-    let sumR = 0;
-    let sumG = 0;
-    let sumB = 0;
-    let sumA = 0;
-    for (let k = -r; k <= r; k++) {
-      const idx = (Math.max(0, Math.min(h - 1, k)) * w + x) * 4;
-      sumR += tmp[idx];
-      sumG += tmp[idx + 1];
-      sumB += tmp[idx + 2];
-      sumA += tmp[idx + 3];
+  // Vertical pass: tmp -> dst (row-major for sequential cache locality)
+  const sums = colSums && colSums.length >= rowStride ? colSums : new Int32Array(rowStride);
+  for (let i = 0; i < rowStride; i++) {
+    sums[i] = tBuf[i] * (r + 1);
+  }
+  for (let k = 1; k <= r; k++) {
+    const off = (k < maxY ? k : maxY) * rowStride;
+    for (let i = 0; i < rowStride; i++) {
+      sums[i] += tBuf[off + i];
     }
-    for (let y = 0; y < h; y++) {
-      const outIdx = (y * w + x) * 4;
-      dst[outIdx] = Math.round(sumR / windowSize);
-      dst[outIdx + 1] = Math.round(sumG / windowSize);
-      dst[outIdx + 2] = Math.round(sumB / windowSize);
-      dst[outIdx + 3] = Math.round(sumA / windowSize);
+  }
 
-      const remIdx = (Math.max(0, Math.min(h - 1, y - r)) * w + x) * 4;
-      const addIdx = (Math.max(0, Math.min(h - 1, y + r + 1)) * w + x) * 4;
-      sumR += tmp[addIdx] - tmp[remIdx];
-      sumG += tmp[addIdx + 1] - tmp[remIdx + 1];
-      sumB += tmp[addIdx + 2] - tmp[remIdx + 2];
-      sumA += tmp[addIdx + 3] - tmp[remIdx + 3];
+  if (hasVerticalInterior) {
+    const vInteriorEnd = h - 1 - r;
+    const lastRowOff = maxY * rowStride;
+
+    // Top border: y in [0, r - 1], remY clamped to 0, addY = y + r + 1
+    for (let y = 0; y < r; y++) {
+      const outOff = y * rowStride;
+      const addOff = (y + r + 1) * rowStride;
+      for (let i = 0; i < rowStride; i++) {
+        const s = sums[i];
+        dBuf[outOff + i] = (s * inv + 0.5) | 0;
+        sums[i] = s + tBuf[addOff + i] - tBuf[i];
+      }
+    }
+
+    // Interior: y in [r, h - r - 2], unclamped remY = y - r, addY = y + r + 1
+    for (let y = r; y < vInteriorEnd; y++) {
+      const outOff = y * rowStride;
+      const remOff = (y - r) * rowStride;
+      const addOff = (y + r + 1) * rowStride;
+      for (let i = 0; i < rowStride; i++) {
+        const s = sums[i];
+        dBuf[outOff + i] = (s * inv + 0.5) | 0;
+        sums[i] = s + tBuf[addOff + i] - tBuf[remOff + i];
+      }
+    }
+
+    // Bottom border: y in [h - r - 1, h - 1], remY = y - r, addY clamped to h - 1
+    for (let y = vInteriorEnd; y < h; y++) {
+      const outOff = y * rowStride;
+      const remOff = (y - r) * rowStride;
+      for (let i = 0; i < rowStride; i++) {
+        const s = sums[i];
+        dBuf[outOff + i] = (s * inv + 0.5) | 0;
+        sums[i] = s + tBuf[lastRowOff + i] - tBuf[remOff + i];
+      }
+    }
+  } else {
+    for (let y = 0; y < h; y++) {
+      const outOff = y * rowStride;
+      const remOff = (y > r ? y - r : 0) * rowStride;
+      const addOff = (y + r + 1 < maxY ? y + r + 1 : maxY) * rowStride;
+      for (let i = 0; i < rowStride; i++) {
+        const s = sums[i];
+        dBuf[outOff + i] = (s * inv + 0.5) | 0;
+        sums[i] = s + tBuf[addOff + i] - tBuf[remOff + i];
+      }
     }
   }
 
@@ -1385,12 +1506,45 @@ function boxBlurRgbaPass(src: Uint8ClampedArray, w: number, h: number, radius: n
 }
 
 /**
+ * Pure 2-pass separable box blur approximating a smooth bokeh blur on RGBA pixels,
+ * writing into caller-supplied `out` and optionally reusing a scratch `tmp` buffer.
+ */
+export function blurRgbaInto(
+  srcRgba: Uint8ClampedArray,
+  out: Uint8ClampedArray,
+  w: number,
+  h: number,
+  radius: number,
+  tmp?: Uint8ClampedArray
+): Uint8ClampedArray {
+  if (w <= 0 || h <= 0) return out;
+  const byteLen = w * h * 4;
+  if (!Number.isFinite(radius) || radius <= 0) {
+    if (out !== srcRgba) {
+      out.set(srcRgba.length === byteLen ? srcRgba : srcRgba.subarray(0, byteLen));
+    }
+    return out;
+  }
+  const passRadius = Math.max(1, Math.round(radius * 0.65));
+  const scratch =
+    tmp && tmp !== out && tmp !== srcRgba && tmp.length >= byteLen
+      ? tmp
+      : new Uint8ClampedArray(byteLen);
+  const colSums = new Int32Array(w * 4);
+  boxBlurRgbaPassInto(srcRgba, scratch, out, w, h, passRadius, colSums);
+  boxBlurRgbaPassInto(out, scratch, out, w, h, passRadius, colSums);
+  return out;
+}
+
+/**
  * Pure 2-pass separable box blur approximating a smooth bokeh blur on RGBA pixels.
  */
 export function blurRgba(srcRgba: Uint8ClampedArray, w: number, h: number, radius: number): Uint8ClampedArray {
-  if (radius <= 0 || w <= 0 || h <= 0) return new Uint8ClampedArray(srcRgba);
-  const passRadius = Math.max(1, Math.round(radius * 0.65));
-  return boxBlurRgbaPass(boxBlurRgbaPass(srcRgba, w, h, passRadius), w, h, passRadius);
+  if (!Number.isFinite(radius) || radius <= 0 || w <= 0 || h <= 0) return new Uint8ClampedArray(srcRgba);
+  const byteLen = w * h * 4;
+  const out = new Uint8ClampedArray(byteLen);
+  const tmp = new Uint8ClampedArray(byteLen);
+  return blurRgbaInto(srcRgba, out, w, h, radius, tmp);
 }
 
 /**
@@ -1544,7 +1698,8 @@ export function createCutoutPreviewContext(
   let lastDecontaminatePct = Number.NaN;
 
   let blurredSourceRgba: Uint8ClampedArray | null = null;
-  let lastBlurRadius = -1;
+  let blurRgbaTmp: Uint8ClampedArray | null = null;
+  let lastBlurPassRadius = -1;
 
   let bgRgba: Uint8ClampedArray | null = null;
   let lastBgCanvas: HTMLCanvasElement | null = null;
@@ -1632,7 +1787,8 @@ export function createCutoutPreviewContext(
     matteValid = false;
     decontamValid = false;
     blurredSourceRgba = null;
-    lastBlurRadius = -1;
+    blurRgbaTmp = null;
+    lastBlurPassRadius = -1;
 
     bgRgba = null;
     lastBgCanvas = null;
@@ -1680,8 +1836,7 @@ export function createCutoutPreviewContext(
 
     matteValid = false;
     decontamValid = false;
-    blurredSourceRgba = null;
-    lastBlurRadius = -1;
+    lastBlurPassRadius = -1;
   }
 
   function ensureTouchup(touchupCanvas: HTMLCanvasElement): Uint8ClampedArray {
@@ -1722,14 +1877,22 @@ export function createCutoutPreviewContext(
   }
 
   function ensureBlurredSource(scaledRadius: number): Uint8ClampedArray {
-    if (scaledRadius <= 0) {
+    if (!Number.isFinite(scaledRadius) || scaledRadius <= 0) {
       return baseSrcData!.data;
     }
-    if (blurredSourceRgba && lastBlurRadius === scaledRadius) {
+    const passRadius = Math.max(1, Math.round(scaledRadius * 0.65));
+    if (blurredSourceRgba && lastBlurPassRadius === passRadius) {
       return blurredSourceRgba;
     }
-    blurredSourceRgba = blurRgba(baseSrcData!.data, width, height, scaledRadius);
-    lastBlurRadius = scaledRadius;
+    const byteLen = width * height * 4;
+    if (!blurredSourceRgba || blurredSourceRgba.length !== byteLen) {
+      blurredSourceRgba = new Uint8ClampedArray(byteLen);
+    }
+    if (!blurRgbaTmp || blurRgbaTmp.length !== byteLen) {
+      blurRgbaTmp = new Uint8ClampedArray(byteLen);
+    }
+    blurRgbaInto(baseSrcData!.data, blurredSourceRgba, width, height, scaledRadius, blurRgbaTmp);
+    lastBlurPassRadius = passRadius;
     return blurredSourceRgba;
   }
 
@@ -2026,7 +2189,8 @@ export function createCutoutPreviewContext(
     decontamValid = false;
     lastDecontaminatePct = Number.NaN;
     blurredSourceRgba = null;
-    lastBlurRadius = -1;
+    blurRgbaTmp = null;
+    lastBlurPassRadius = -1;
     bgRgba = null;
     lastBgCanvas = null;
     lastBgCanvasW = 0;
