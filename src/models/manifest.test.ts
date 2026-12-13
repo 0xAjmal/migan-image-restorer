@@ -11,7 +11,8 @@ const REQUIRED_MODELS = [
   "faceRestore",
   "samEncoder",
   "samDecoder",
-  "colorize"
+  "colorize",
+  "depth"
 ] as const;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 

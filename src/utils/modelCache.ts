@@ -12,7 +12,8 @@ export type ModelKey =
   | "faceRestore"
   | "samEncoder"
   | "samDecoder"
-  | "colorize";
+  | "colorize"
+  | "depth";
 
 export interface ModelCatalogEntry {
   key: ModelKey;
@@ -149,6 +150,18 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     label: "DDColor Tiny Colorizer (~129 MB)",
     ...modelManifest.colorize,
     maxBytes: 135_602_344
+  },
+  depth: {
+    key: "depth",
+    name: "Depth Estimation",
+    displayName: "Depth Estimation",
+    taskSummary: "Estimates scene depth for progressive lens blur",
+    technicalName: "Depth Anything V2 Small",
+    description: "Estimates scene depth for progressive lens blur",
+    approxSize: "~26 MB",
+    label: "Depth Estimation (~26 MB)",
+    ...modelManifest.depth,
+    maxBytes: 27_258_801
   }
 };
 
@@ -162,7 +175,8 @@ export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.faceRestore,
   MODEL_CATALOG.samEncoder,
   MODEL_CATALOG.samDecoder,
-  MODEL_CATALOG.colorize
+  MODEL_CATALOG.colorize,
+  MODEL_CATALOG.depth
 ];
 
 export interface ModelCacheEntryStatus {

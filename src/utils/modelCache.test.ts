@@ -118,7 +118,8 @@ describe("modelCache Cache Storage helpers", () => {
       "faceRestore",
       "samEncoder",
       "samDecoder",
-      "colorize"
+      "colorize",
+      "depth"
     ];
     expect(MODEL_CATALOG_LIST.map(e => e.key)).toEqual(expectedKeys);
     expect(MODEL_CATALOG_LIST.map(e => e.key).sort()).toEqual(Object.keys(modelManifest).sort());
@@ -149,7 +150,8 @@ describe("modelCache Cache Storage helpers", () => {
       "faceRestore",
       "samEncoder",
       "samDecoder",
-      "colorize"
+      "colorize",
+      "depth"
     ]);
     expect(result.entries.every(e => !e.cached)).toBe(true);
     expect(result.entries.every(e => e.maxBytes === MODEL_CATALOG[e.key].maxBytes)).toBe(true);
@@ -208,7 +210,7 @@ describe("modelCache Cache Storage helpers", () => {
 
     const initial = await inspectModelCache();
     expect(initial.supported).toBe(true);
-    expect(initial.entries).toHaveLength(10);
+    expect(initial.entries).toHaveLength(11);
     expect(initial.totalCachedBytes).toBe(
       1024 * 1024 + 512 * 1024 + 256 * 1024 + 64 * 1024 + 2 * 1024 * 1024
     );
