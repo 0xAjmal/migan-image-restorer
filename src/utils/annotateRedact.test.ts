@@ -6,16 +6,20 @@ import {
   applyRegionClippedBlurRgba,
   buildRedactionMask,
   computeBrushBounds,
+  computeRedactionRegionBounds,
   DEFAULT_BLACKOUT_RGB,
   faceToRedactionRegion,
   getToggleBadgeCenter,
   hitTestAnnotation,
   hitTestRedaction,
+  mergeRedactionBounds,
   moveAnnotation,
   moveRedaction,
   normalizeBox,
   resizeAnnotation,
   resizeRedaction,
+  scaleRedactionRegionsForProxy,
+  scaleRedactStrengthForProxy,
   type AnnotationItem,
   type RedactionRegion
 } from "./annotateRedact";
@@ -287,5 +291,148 @@ describe("annotateRedact pixel-level redaction", () => {
     const mask = new Uint8Array([255, 0]);
     const out = applyBlackoutRgba(src, 2, 1, mask, [0, 0, 0]);
     expect(Array.from(out)).toEqual([0, 0, 0, 255, 200, 100, 50, 255]);
+  });
+
+  it("extracts per-region bounds for active box, ellipse, and brush regions and merges overlapping/padded clusters", () => {
+    const regions: RedactionRegion[] = [
+      { id: "b1", kind: "box", rect: { x: 10, y: 20, w: 30, h: 40 }, active: true, source: "manual" },
+      { id: "inactive", kind: "box", rect: { x: 100, y: 100, w: 50, h: 50 }, active: false, source: "face" },
+      { id: "e1", kind: "ellipse", rect: { x: 35, y: 40, w: 25, h: 30 }, active: true, source: "manual" },
+      {
+        id: "br1",
+        kind: "brush",
+        rect: { x: 0, y: 0, w: 0, h: 0 },
+        points: [{ x: 200, y: 210 }, { x: 220, y: 210 }],
+        brushSize: 10,
+        active: true,
+        source: "manual"
+      }
+    ];
+    const bounds = computeRedactionRegionBounds(regions, 300, 300);
+    expect(bounds).toEqual([
+      { x: 10, y: 20, w: 30, h: 40 },
+      { x: 35, y: 40, w: 25, h: 30 },
+      { x: 195, y: 205, w: 30, h: 10 }
+    ]);
+
+    // b1 and e1 overlap directly; br1 stays disjoint
+    const mergedDirect = mergeRedactionBounds(bounds, 300, 300, 0);
+    expect(mergedDirect).toEqual([
+      { x: 10, y: 20, w: 50, h: 50 },
+      { x: 195, y: 205, w: 30, h: 10 }
+    ]);
+
+    // Transitive merge with blur padding: A and C don't overlap each other, but B bridges them
+    const chain = [
+      { x: 10, y: 10, w: 20, h: 20 },
+      { x: 45, y: 10, w: 20, h: 20 },
+      { x: 80, y: 10, w: 20, h: 20 }
+    ];
+    expect(mergeRedactionBounds(chain, 200, 200, 10)).toEqual([
+      { x: 10, y: 10, w: 90, h: 20 }
+    ]);
+  });
+
+  it("produces bit-for-bit identical output for overlapping and disjoint regions across blur, pixelate, and blackout", () => {
+    const w = 160;
+    const h = 120;
+    const src = makeCheckerRgba(w, h);
+    const overlappingRegions: RedactionRegion[] = [
+      { id: "r1", kind: "box", rect: { x: 20, y: 20, w: 28, h: 28 }, active: true, source: "face" },
+      { id: "r2", kind: "ellipse", rect: { x: 36, y: 30, w: 28, h: 28 }, active: true, source: "manual" },
+      {
+        id: "r3",
+        kind: "brush",
+        rect: computeBrushBounds([{ x: 120, y: 80 }, { x: 136, y: 92 }], 12, w, h),
+        points: [{ x: 120, y: 80 }, { x: 136, y: 92 }],
+        brushSize: 12,
+        active: true,
+        source: "manual"
+      }
+    ];
+
+    const mask = buildRedactionMask(w, h, overlappingRegions);
+
+    // Compare per-cluster applyRedactionsToRgba against baseline single-union-box calls
+    const baselineBlur = applyRegionClippedBlurRgba(src, w, h, 6, mask);
+    const clusteredBlur = applyRedactionsToRgba(src, w, h, overlappingRegions, "blur", 6);
+    expect(clusteredBlur).toEqual(baselineBlur);
+
+    const baselinePixelate = applyBlockAveragedPixelateRgba(src, w, h, 8, mask);
+    const clusteredPixelate = applyRedactionsToRgba(src, w, h, overlappingRegions, "pixelate", 8);
+    expect(clusteredPixelate).toEqual(baselinePixelate);
+
+    const baselineBlackout = applyBlackoutRgba(src, w, h, mask);
+    const clusteredBlackout = applyRedactionsToRgba(src, w, h, overlappingRegions, "blackout", 8);
+    expect(clusteredBlackout).toEqual(baselineBlackout);
+  });
+
+  it("allocates Float32Array blur buffers only for individual padded bounds on disjoint 4K regions", () => {
+    const w = 3840;
+    const h = 2160;
+    const src = new Uint8ClampedArray(w * h * 4);
+    const regions: RedactionRegion[] = [
+      { id: "f1", kind: "box", rect: { x: 180, y: 140, w: 300, h: 360 }, active: true, source: "face" },
+      { id: "f2", kind: "box", rect: { x: 3360, y: 1660, w: 300, h: 360 }, active: true, source: "face" }
+    ];
+
+    const OrigFloat32Array = globalThis.Float32Array;
+    const allocatedByteLengths: number[] = [];
+    globalThis.Float32Array = new Proxy(OrigFloat32Array, {
+      construct(target, args, newTarget) {
+        const arr = Reflect.construct(target, args, newTarget) as Float32Array;
+        allocatedByteLengths.push(arr.byteLength);
+        return arr;
+      }
+    });
+
+    try {
+      applyRedactionsToRgba(src, w, h, regions, "blur", 18);
+    } finally {
+      globalThis.Float32Array = OrigFloat32Array;
+    }
+
+    // Each 300x360 region padded by pad = 18 * 2 = 36 -> 372 x 432 x 4 floats x 4 bytes = 2,571,264 bytes
+    const expectedSingleBytes = (300 + 72) * (360 + 72) * 4 * 4;
+    expect(allocatedByteLengths).toEqual([
+      expectedSingleBytes,
+      expectedSingleBytes,
+      expectedSingleBytes,
+      expectedSingleBytes
+    ]);
+  });
+
+  it("scales redaction regions and strength for proxy preview with safe minimums", () => {
+    const regions: RedactionRegion[] = [
+      { id: "box-1", kind: "box", rect: { x: 300, y: 600, w: 900, h: 300 }, active: true, source: "face" },
+      { id: "tiny", kind: "ellipse", rect: { x: 10, y: 10, w: 2, h: 2 }, active: true, source: "manual" },
+      {
+        id: "brush-1",
+        kind: "brush",
+        rect: { x: 280, y: 280, w: 80, h: 40 },
+        points: [{ x: 300, y: 300 }, { x: 360, y: 300 }],
+        brushSize: 30,
+        active: true,
+        source: "manual"
+      }
+    ];
+
+    const scale = 1 / 3;
+    const scaled = scaleRedactionRegionsForProxy(regions, scale, scale, 1280, 720);
+    expect(scaled[0].rect).toEqual({ x: 100, y: 200, w: 300, h: 100 });
+    expect(scaled[1].rect.w).toBeGreaterThanOrEqual(1);
+    expect(scaled[1].rect.h).toBeGreaterThanOrEqual(1);
+    expect(scaled[2].points).toEqual([{ x: 100, y: 100 }, { x: 120, y: 100 }]);
+    expect(scaled[2].brushSize).toBeCloseTo(10, 5);
+    expect(scaled[2].rect).toEqual(computeBrushBounds(scaled[2].points!, scaled[2].brushSize!, 1280, 720));
+
+    // Normal scaling
+    expect(scaleRedactStrengthForProxy("blur", 18, 1 / 3)).toBe(6);
+    expect(scaleRedactStrengthForProxy("pixelate", 18, 1 / 3)).toBe(6);
+    expect(scaleRedactStrengthForProxy("blackout", 18, 1 / 3)).toBe(18);
+
+    // Safe minimums at very small proxy scales
+    expect(scaleRedactStrengthForProxy("blur", 4, 0.05)).toBe(1);
+    expect(scaleRedactStrengthForProxy("pixelate", 4, 0.05)).toBe(2);
   });
 });
