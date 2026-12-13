@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   compactMetadataForPersistence,
   computeCrc32,
@@ -580,5 +580,64 @@ describe("imageMetadata pipeline", () => {
     expect(formatMetadataPolicyStatus(meta, "strip_all", "image/jpeg")).toBe(
       "Stripping all EXIF, IPTC, XMP & ICC metadata."
     );
+  });
+
+  it("rejects oversized metadata base64 fields before invoking atob()", () => {
+    const oversizedBytes = new Uint8Array(MAX_PERSISTED_METADATA_BYTES * 2 + 4096).fill(0x42);
+    const oversizedBase64 = Buffer.from(oversizedBytes).toString("base64");
+    const atobSpy = vi.spyOn(globalThis, "atob");
+
+    try {
+      const result = deserializeExtractedMetadata({
+        sourceFormat: "image/jpeg",
+        exifBase64: oversizedBase64,
+        summary: {
+          hasGps: false,
+          hasExif: true,
+          hasIptc: false,
+          hasIcc: false,
+          hasXmp: false
+        },
+        totalBytes: oversizedBytes.byteLength
+      });
+
+      expect(result).toBeUndefined();
+      expect(atobSpy).not.toHaveBeenCalled();
+    } finally {
+      atobSpy.mockRestore();
+    }
+  });
+
+  it("rejects combined pngTextChunks and base64 fields exceeding 2x MAX_PERSISTED_METADATA_BYTES before invoking atob()", () => {
+    const halfPlusBytes = new Uint8Array(MAX_PERSISTED_METADATA_BYTES + 2048).fill(0x43);
+    const halfPlusBase64 = Buffer.from(halfPlusBytes).toString("base64");
+    const atobSpy = vi.spyOn(globalThis, "atob");
+
+    try {
+      const result = deserializeExtractedMetadata({
+        sourceFormat: "image/png",
+        iccBase64: halfPlusBase64,
+        pngTextChunks: [
+          {
+            type: "tEXt",
+            keyword: "Comment",
+            text: "x".repeat(MAX_PERSISTED_METADATA_BYTES + 2048)
+          }
+        ],
+        summary: {
+          hasGps: false,
+          hasExif: false,
+          hasIptc: false,
+          hasIcc: true,
+          hasXmp: false
+        },
+        totalBytes: MAX_PERSISTED_METADATA_BYTES * 2 + 4096
+      });
+
+      expect(result).toBeUndefined();
+      expect(atobSpy).not.toHaveBeenCalled();
+    } finally {
+      atobSpy.mockRestore();
+    }
   });
 });

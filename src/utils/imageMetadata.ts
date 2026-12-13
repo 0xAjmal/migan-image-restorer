@@ -1434,10 +1434,6 @@ export function deserializeExtractedMetadata(raw: unknown): ExtractedMetadata | 
   }
 
   try {
-    const exif = typeof obj.exifBase64 === "string" ? base64ToUint8(obj.exifBase64) : undefined;
-    const iptc = typeof obj.iptcBase64 === "string" ? base64ToUint8(obj.iptcBase64) : undefined;
-    const xmp = typeof obj.xmpBase64 === "string" ? base64ToUint8(obj.xmpBase64) : undefined;
-    const icc = typeof obj.iccBase64 === "string" ? base64ToUint8(obj.iccBase64) : undefined;
     const pngTextChunks = Array.isArray(obj.pngTextChunks)
       ? obj.pngTextChunks.filter(
           (c): c is PngTextChunk =>
@@ -1448,8 +1444,36 @@ export function deserializeExtractedMetadata(raw: unknown): ExtractedMetadata | 
         )
       : undefined;
 
+    const maxMetadataBytes = MAX_PERSISTED_METADATA_BYTES * 2;
+    let pngTextBytes = 0;
+    if (pngTextChunks) {
+      for (const c of pngTextChunks) {
+        pngTextBytes += c.keyword.length + c.text.length + 12;
+        if (pngTextBytes > maxMetadataBytes) {
+          return undefined;
+        }
+      }
+    }
+
+    const totalBase64Chars =
+      (typeof obj.exifBase64 === "string" ? obj.exifBase64.length : 0) +
+      (typeof obj.iptcBase64 === "string" ? obj.iptcBase64.length : 0) +
+      (typeof obj.xmpBase64 === "string" ? obj.xmpBase64.length : 0) +
+      (typeof obj.iccBase64 === "string" ? obj.iccBase64.length : 0);
+
+    const remainingBytesForBase64 = maxMetadataBytes - pngTextBytes;
+    const maxAllowedBase64Chars = Math.ceil((remainingBytesForBase64 * 4) / 3) + 16;
+    if (totalBase64Chars > maxAllowedBase64Chars) {
+      return undefined;
+    }
+
+    const exif = typeof obj.exifBase64 === "string" ? base64ToUint8(obj.exifBase64) : undefined;
+    const iptc = typeof obj.iptcBase64 === "string" ? base64ToUint8(obj.iptcBase64) : undefined;
+    const xmp = typeof obj.xmpBase64 === "string" ? base64ToUint8(obj.xmpBase64) : undefined;
+    const icc = typeof obj.iccBase64 === "string" ? base64ToUint8(obj.iccBase64) : undefined;
+
     const totalBytes = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks });
-    if (totalBytes > MAX_PERSISTED_METADATA_BYTES * 2) {
+    if (totalBytes > maxMetadataBytes) {
       return undefined;
     }
 
