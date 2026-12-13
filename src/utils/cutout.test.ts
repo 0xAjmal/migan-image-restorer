@@ -10,6 +10,7 @@ import {
   computeCenterTransform,
   computeFitTransform,
   computeMatteBounds,
+  computeMatteDistanceFieldInto,
   computeTrimRect,
   createCutoutPreviewContext,
   createDropShadowAlpha,
@@ -33,7 +34,9 @@ import {
   resizeRgbaToRgbNchwFloat32,
   sampleUpscaledAlpha,
   scaleFeatherForProxy,
-  scaleShiftEdgeForProxy
+  scaleShiftEdgeForProxy,
+  thresholdOutlineDistanceFieldInto,
+  type CompositeCutoutScratch
 } from "./cutout";
 import { computePreviewProxyDimensions, MAX_PREVIEW_PROXY_EDGE } from "./imageOps";
 
@@ -1306,5 +1309,316 @@ describe("createCutoutPreviewContext", () => {
     ctx.dispose();
     expect(ctx.outputBuffer).toBeNull();
     expect(ctx.outputCanvas).toBeNull();
+  });
+
+  it("matches createOutlineAlphaInto bit-for-bit across split EDT, width changes, soft mattes, and empty mattes", () => {
+    const w = 21;
+    const h = 21;
+    const total = w * h;
+    const maxDim = Math.max(w, h);
+    const scratch = {
+      edtGrid: new Float32Array(total),
+      edtTmp: new Float32Array(total),
+      edtV: new Int32Array(maxDim),
+      edtZ: new Float32Array(maxDim + 1)
+    };
+
+    // Standard matte with soft anti-aliased border around a 3x3 solid core
+    const matte = new Uint8ClampedArray(total);
+    for (let y = 8; y <= 12; y++) {
+      for (let x = 8; x <= 12; x++) {
+        const isCore = x >= 9 && x <= 11 && y >= 9 && y <= 11;
+        matte[y * w + x] = isCore ? 255 : 96;
+      }
+    }
+
+    const distSq = new Float32Array(total);
+    expect(computeMatteDistanceFieldInto(matte, distSq, w, h, scratch)).toBe(true);
+
+    // Reusing the same outAlpha buffer across growing and shrinking widths (including 0) matches bit-for-bit
+    const splitOut = new Uint8ClampedArray(total);
+    const refOut = new Uint8ClampedArray(total);
+    for (const widthPx of [6, 2, 4, 0, 1]) {
+      thresholdOutlineDistanceFieldInto(distSq, matte, splitOut, w, h, widthPx);
+      createOutlineAlphaInto(matte, refOut, w, h, widthPx);
+      expect(Array.from(splitOut)).toEqual(Array.from(refOut));
+    }
+
+    // Soft matte fallback (max alpha < 128)
+    const softMatte = new Uint8ClampedArray(total);
+    softMatte[10 * w + 10] = 64;
+    softMatte[10 * w + 11] = 40;
+    const softDistSq = new Float32Array(total);
+    expect(computeMatteDistanceFieldInto(softMatte, softDistSq, w, h, scratch)).toBe(true);
+    thresholdOutlineDistanceFieldInto(softDistSq, softMatte, splitOut, w, h, 3);
+    createOutlineAlphaInto(softMatte, refOut, w, h, 3);
+    expect(Array.from(splitOut)).toEqual(Array.from(refOut));
+    expect(splitOut[10 * w + 12]).toBe(255);
+
+    // Completely empty matte
+    const emptyMatte = new Uint8ClampedArray(total);
+    const emptyDistSq = new Float32Array(total);
+    expect(computeMatteDistanceFieldInto(emptyMatte, emptyDistSq, w, h, scratch)).toBe(false);
+    thresholdOutlineDistanceFieldInto(emptyDistSq, emptyMatte, splitOut, w, h, 4);
+    createOutlineAlphaInto(emptyMatte, refOut, w, h, 4);
+    expect(Array.from(splitOut)).toEqual(Array.from(refOut));
+    expect(splitOut.every(v => v === 0)).toBe(true);
+  });
+
+  it("reuses cached edtGrid/outlineAlpha flags in compositeCutoutRgbaInto and scratch buffers in full-res compositors", () => {
+    const w = 15;
+    const h = 15;
+    const total = w * h;
+    const maxDim = Math.max(w, h);
+    const srcRgba = new Uint8ClampedArray(total * 4);
+    const matteA = new Uint8ClampedArray(total);
+    const matteB = new Uint8ClampedArray(total);
+
+    for (let y = 6; y <= 8; y++) {
+      for (let x = 6; x <= 8; x++) {
+        const p = y * w + x;
+        matteA[p] = 255;
+        srcRgba[p * 4] = 30;
+        srcRgba[p * 4 + 1] = 180;
+        srcRgba[p * 4 + 2] = 90;
+        srcRgba[p * 4 + 3] = 255;
+      }
+    }
+    for (let y = 2; y <= 4; y++) {
+      for (let x = 2; x <= 4; x++) {
+        const p = y * w + x;
+        matteB[p] = 255;
+        srcRgba[p * 4] = 200;
+        srcRgba[p * 4 + 1] = 60;
+        srcRgba[p * 4 + 2] = 40;
+        srcRgba[p * 4 + 3] = 255;
+      }
+    }
+
+    const scratch: CompositeCutoutScratch = {
+      edtGrid: new Float32Array(total),
+      edtTmp: new Float32Array(total),
+      edtV: new Int32Array(maxDim),
+      edtZ: new Float32Array(maxDim + 1),
+      outlineAlpha: new Uint8ClampedArray(total),
+      shadowAlpha: new Uint8ClampedArray(total),
+      blurTmp: new Uint8ClampedArray(total),
+      blurDst: new Uint8ClampedArray(total),
+      silhouetteMatte: new Uint8ClampedArray(total),
+      transformedRgba: new Uint8ClampedArray(total * 4),
+      transformedMatte: new Uint8ClampedArray(total)
+    };
+
+    // 1. Verify edtGridValid skips recomputing edtGrid (sentinel pixel at (0,0) has distSq=0)
+    const sentinelGrid = new Float32Array(total).fill(1e20);
+    sentinelGrid[0] = 0;
+    const out1 = new Uint8ClampedArray(total * 4);
+    compositeCutoutRgbaInto(
+      srcRgba,
+      matteA,
+      out1,
+      w,
+      h,
+      {
+        backdrop: { mode: "transparent" },
+        outline: { enabled: true, width: 2, color: "#ff0000", opacity: 100 }
+      },
+      { ...scratch, edtGrid: sentinelGrid, edtGridValid: true, outlineAlphaValid: false }
+    );
+    expect(out1[0]).toBe(255);
+    expect(out1[1]).toBe(0);
+    expect(out1[3]).toBe(255);
+    expect(sentinelGrid[0]).toBe(0);
+
+    // 2. Verify outlineAlphaValid skips both EDT and thresholding
+    const sentinelOutline = new Uint8ClampedArray(total);
+    sentinelOutline[1] = 255;
+    const out2 = new Uint8ClampedArray(total * 4);
+    compositeCutoutRgbaInto(
+      srcRgba,
+      matteA,
+      out2,
+      w,
+      h,
+      {
+        backdrop: { mode: "transparent" },
+        outline: { enabled: true, width: 2, color: "#00ff00", opacity: 100 }
+      },
+      { ...scratch, outlineAlpha: sentinelOutline, edtGridValid: true, outlineAlphaValid: true }
+    );
+    expect(out2[0 + 3]).toBe(0);
+    expect(out2[4]).toBe(0);
+    expect(out2[5]).toBe(255);
+    expect(out2[7]).toBe(255);
+
+    // 3. compositeCutoutRgba and compositeCutoutResult (trimmed & untrimmed) reuse scratch cleanly across different mattes
+    const optsUntrimmed = {
+      backdrop: { mode: "solid" as const, solidColor: "#101010" },
+      outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 },
+      shadow: { enabled: true, opacity: 60, blur: 1, offsetX: 2, offsetY: 2, color: "#000000" }
+    };
+    const resA = compositeCutoutRgba(srcRgba, matteA, w, h, optsUntrimmed, scratch);
+    const refA = compositeCutoutRgba(srcRgba, matteA, w, h, optsUntrimmed);
+    expect(Array.from(resA)).toEqual(Array.from(refA));
+
+    // Reusing the same scratch on a different matte must not return stale outline data
+    const resB = compositeCutoutRgba(srcRgba, matteB, w, h, optsUntrimmed, scratch);
+    const refB = compositeCutoutRgba(srcRgba, matteB, w, h, optsUntrimmed);
+    expect(Array.from(resB)).toEqual(Array.from(refB));
+
+    // Trimmed compositeCutoutResult with scratch matches uncached output bit-for-bit
+    const optsTrimmed = {
+      ...optsUntrimmed,
+      backdrop: { mode: "transparent" as const },
+      transform: { ...DEFAULT_CUTOUT_TRANSFORM, offsetX: 1, offsetY: -1 },
+      trim: { enabled: true, padding: 2 }
+    };
+    const trimmedWithScratch = compositeCutoutResult(srcRgba, matteA, w, h, optsTrimmed, scratch);
+    const trimmedRef = compositeCutoutResult(srcRgba, matteA, w, h, optsTrimmed);
+    expect(trimmedWithScratch.width).toBe(trimmedRef.width);
+    expect(trimmedWithScratch.height).toBe(trimmedRef.height);
+    expect(trimmedWithScratch.trimRect).toEqual(trimmedRef.trimRect);
+    expect(Array.from(trimmedWithScratch.rgba)).toEqual(Array.from(trimmedRef.rgba));
+  });
+
+  it("caches outline EDT and alpha in createCutoutPreviewContext and invalidates on matte, touchup, transform, and source updates", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0
+    };
+    const ctx = createCutoutPreviewContext({ createCanvas: createMockCanvasFactory(metrics) });
+
+    const w = 17;
+    const h = 17;
+    const total = w * h;
+    const srcPixels = new Uint8ClampedArray(total * 4);
+    const rawAlpha = new Uint8ClampedArray(total);
+    for (let y = 7; y <= 9; y++) {
+      for (let x = 7; x <= 9; x++) {
+        const p = y * w + x;
+        rawAlpha[p] = 255;
+        srcPixels[p * 4] = 40;
+        srcPixels[p * 4 + 1] = 170;
+        srcPixels[p * 4 + 2] = 220;
+        srcPixels[p * 4 + 3] = 255;
+      }
+    }
+    const srcCanvas = createPixelCanvas(w, h, srcPixels);
+    ctx.syncSource(srcCanvas, rawAlpha, w, h);
+
+    const assertMatchesComposite = (
+      opts: Parameters<typeof compositeCutoutRgba>[4],
+      feather = 0,
+      threshold = 50,
+      shiftEdge = 0,
+      touchupCanvas: HTMLCanvasElement | null = null,
+      touchupRgba?: Uint8ClampedArray
+    ) => {
+      ctx.render(feather, threshold, touchupCanvas, opts, null, shiftEdge, 0);
+      const expectedMatte = refineAlphaMatte(rawAlpha, w, h, threshold, feather, touchupRgba, shiftEdge);
+      const expected = compositeCutoutRgba(srcPixels, expectedMatte, w, h, opts);
+      expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expected));
+    };
+
+    // Initial render with outline enabled
+    assertMatchesComposite({
+      backdrop: { mode: "transparent" },
+      outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+    });
+
+    const canvasesAfterInit = metrics.canvasesCreated;
+    const createImageDataAfterInit = metrics.createImageDataCalls;
+    const getImageDataAfterInit = metrics.getImageDataCalls;
+
+    // Width edits (grow then shrink) reuse cached EDT with zero allocations
+    assertMatchesComposite({
+      backdrop: { mode: "transparent" },
+      outline: { enabled: true, width: 4, color: "#ffffff", opacity: 100 }
+    });
+    assertMatchesComposite({
+      backdrop: { mode: "transparent" },
+      outline: { enabled: true, width: 1, color: "#ffffff", opacity: 100 }
+    });
+
+    // Color, opacity, shadow, and backdrop edits reuse cached outlineAlpha with zero allocations
+    assertMatchesComposite({
+      backdrop: { mode: "solid", solidColor: "#112233" },
+      outline: { enabled: true, width: 1, color: "#ff5500", opacity: 75 },
+      shadow: { enabled: true, opacity: 50, blur: 1, offsetX: 2, offsetY: 1, color: "#000000" }
+    });
+
+    // Toggling outline off and back on stays exact
+    assertMatchesComposite({
+      backdrop: { mode: "solid", solidColor: "#112233" },
+      outline: { enabled: false, width: 1, color: "#ff5500", opacity: 75 }
+    });
+    assertMatchesComposite({
+      backdrop: { mode: "solid", solidColor: "#112233" },
+      outline: { enabled: true, width: 1, color: "#ff5500", opacity: 75 }
+    });
+
+    expect(metrics.canvasesCreated).toBe(canvasesAfterInit);
+    expect(metrics.createImageDataCalls).toBe(createImageDataAfterInit);
+    expect(metrics.getImageDataCalls).toBe(getImageDataAfterInit);
+
+    // Matte refinement (shiftEdge) invalidates cached EDT
+    assertMatchesComposite(
+      {
+        backdrop: { mode: "transparent" },
+        outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+      },
+      0,
+      50,
+      1
+    );
+
+    // Transform changes (offset, flip) invalidate cached EDT
+    assertMatchesComposite({
+      backdrop: { mode: "transparent" },
+      transform: { ...DEFAULT_CUTOUT_TRANSFORM, offsetX: 3, offsetY: -2 },
+      outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+    });
+    assertMatchesComposite({
+      backdrop: { mode: "transparent" },
+      transform: { ...DEFAULT_CUTOUT_TRANSFORM, offsetX: 3, offsetY: -2, flipH: true },
+      outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+    });
+
+    // Touchup invalidation updates outline around newly kept pixel
+    const touchupPixels = new Uint8ClampedArray(total * 4);
+    const keepIdx = (2 * w + 2) * 4;
+    touchupPixels[keepIdx] = 255;
+    touchupPixels[keepIdx + 3] = 255;
+    const touchupCanvas = createPixelCanvas(w, h, touchupPixels);
+    ctx.invalidateTouchup();
+    assertMatchesComposite(
+      {
+        backdrop: { mode: "transparent" },
+        outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+      },
+      0,
+      50,
+      0,
+      touchupCanvas,
+      touchupPixels
+    );
+
+    // syncSource with a new matte invalidates cached EDT
+    const rawAlpha2 = new Uint8ClampedArray(total);
+    rawAlpha2[13 * w + 13] = 255;
+    ctx.syncSource(srcCanvas, rawAlpha2, w, h);
+    const optsAfterSync = {
+      backdrop: { mode: "transparent" as const },
+      outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+    };
+    ctx.render(0, 50, null, optsAfterSync, null, 0, 0);
+    const expectedAfterSync = compositeCutoutRgba(srcPixels, rawAlpha2, w, h, optsAfterSync);
+    expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expectedAfterSync));
+
+    ctx.dispose();
+    expect(ctx.outputBuffer).toBeNull();
   });
 });
