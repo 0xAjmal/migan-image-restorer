@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { SrOnly } from "./SrOnly";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
   BATCH_MAX_ENHANCEMENT_STEPS,
@@ -783,10 +784,9 @@ export function BatchWorkspace({
                         className="subtle batch-studio-btn"
                         onClick={() => onOpenInStudio(item.id)}
                         disabled={actionsDisabled}
-                        aria-label={`Open ${item.name} in Studio`}
                         title={`Open ${item.name} in Studio`}
                       >
-                        Open in Studio
+                        Open in Studio<SrOnly>: {item.name}</SrOnly>
                       </button>
                     )}
 

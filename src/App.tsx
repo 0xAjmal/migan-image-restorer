@@ -10,6 +10,7 @@ import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
 import { MetadataInspector } from "./components/MetadataInspector";
 import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
+import { SrOnly } from "./components/SrOnly";
 import {
   APP_BRAND_NAME,
   APP_BRAND_UPPERCASE,
@@ -10722,11 +10723,14 @@ export default function App() {
           type="button"
           className="brand brand-home-btn"
           onClick={goHome}
-          aria-label="Go to homepage and recent projects"
           title="Go to homepage"
         >
           <img src="./logo.svg" alt="" className="brand-logo" aria-hidden="true" />
-          <div><strong>{APP_BRAND_UPPERCASE}</strong><span>LOCAL IMAGE EDITOR · ON-DEVICE AI</span></div>
+          <div>
+            <strong>{APP_BRAND_UPPERCASE}</strong>
+            <SrOnly>, go to homepage and recent projects</SrOnly>
+            <span aria-hidden="true">LOCAL IMAGE EDITOR · ON-DEVICE AI</span>
+          </div>
         </button>
         <nav className="nav-tabs" aria-label="Workspace modes">
           {(["restore", "edit", "expand", "enhance", "cutout", "batch"] as WorkspaceTab[]).map(tab => {
