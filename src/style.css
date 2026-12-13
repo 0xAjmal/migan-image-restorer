@@ -155,7 +155,7 @@ a:focus-visible,
 .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .brand { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 .brand-home-btn { background: transparent; border: 0; padding: 2px 4px 2px 0; color: inherit; text-align: left; cursor: pointer; border-radius: 9px; transition: opacity .15s; }
-.brand-home-btn:hover strong { color: var(--accent-primary); }
+.brand-home-btn:hover:not(:disabled) strong { color: var(--accent-primary); }
 .brand-home-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 4px; }
 .brand strong, .brand span { display: block; }
 .brand strong { font: 800 13px Manrope; letter-spacing: 1.3px; }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  getNavigationTargetLabel,
   getWorkspaceReadyMessage,
   getWorkspaceTabLabel,
   inspectWorkspaceDraft,
@@ -172,16 +173,69 @@ describe("inspectWorkspaceDraft", () => {
     expect(enhanceDraft?.kind).toBe("comparison");
     expect(enhanceDraft?.title).toContain("Enhance");
   });
+
+  it("detects unapplied Color & Tone adjustments with Apply enabled", () => {
+    const draft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasColorAdjustments: true,
+        changedColorAdjustmentCount: 3
+      })
+    );
+    expect(draft).not.toBeNull();
+    expect(draft?.kind).toBe("color");
+    expect(draft?.canApply).toBe(true);
+    expect(draft?.description).toContain("3 unapplied Color & Tone adjustments");
+  });
+
+  it("detects unapplied annotations with Apply enabled", () => {
+    const draft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        annotateItemCount: 2
+      })
+    );
+    expect(draft).not.toBeNull();
+    expect(draft?.kind).toBe("annotate");
+    expect(draft?.canApply).toBe(true);
+    expect(draft?.description).toContain("2 unapplied annotations");
+  });
+
+  it("detects unapplied redaction regions and gates canApply on active regions", () => {
+    const activeDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        redactRegionCount: 2,
+        activeRedactRegionCount: 1
+      })
+    );
+    expect(activeDraft).not.toBeNull();
+    expect(activeDraft?.kind).toBe("redact");
+    expect(activeDraft?.canApply).toBe(true);
+
+    const inactiveDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        redactRegionCount: 2,
+        activeRedactRegionCount: 0
+      })
+    );
+    expect(inactiveDraft).not.toBeNull();
+    expect(inactiveDraft?.kind).toBe("redact");
+    expect(inactiveDraft?.canApply).toBe(false);
+  });
 });
 
 describe("getWorkspaceReadyMessage & getWorkspaceTabLabel", () => {
-  it("returns readable labels for all tabs", () => {
+  it("returns readable labels for all tabs and homepage target", () => {
     expect(getWorkspaceTabLabel("restore")).toBe("Restore");
     expect(getWorkspaceTabLabel("edit")).toBe("Edit");
     expect(getWorkspaceTabLabel("expand")).toBe("Outpaint");
     expect(getWorkspaceTabLabel("enhance")).toBe("Enhance");
     expect(getWorkspaceTabLabel("cutout")).toBe("Cutout");
     expect(getWorkspaceTabLabel("batch")).toBe("Batch");
+    expect(getNavigationTargetLabel("home")).toBe("Homepage");
+    expect(getNavigationTargetLabel("edit")).toBe("Edit");
   });
 
   it("returns tab-scoped ready messages when an image is loaded", () => {

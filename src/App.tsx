@@ -283,6 +283,11 @@ import {
   type RouteCommand
 } from "./utils/urlCommands";
 import {
+  decideNavigationAction,
+  resolveRouteNavigation,
+  type PendingNavigation
+} from "./utils/navigationGuard";
+import {
   createCustomPreset,
   deleteCustomPreset,
   exportColorPresetsBundle,
@@ -997,7 +1002,6 @@ export default function App() {
   const lutReattachInputRef = useRef<HTMLInputElement | null>(null);
   const presetBundleInputRef = useRef<HTMLInputElement | null>(null);
   const [adjMaskOnly, setAdjMaskOnly] = useState(false);
-  const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
   const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
   const hasUncommittedAdj = changedAdjCount > 0;
@@ -1253,10 +1257,8 @@ export default function App() {
 
   const [showResult, setShowResult] = useState(false);
   const [comparisonSource, setComparisonSource] = useState<ComparisonSource>(null);
-  const [pendingSwitch, setPendingSwitch] = useState<{
-    targetTab: WorkspaceTab;
-    draft: ActiveWorkspaceDraft;
-  } | null>(null);
+  const [pendingNavigation, setPendingNavigation] = useState<PendingNavigation | null>(null);
+  const applyRouteCommandRef = useRef<(cmd: RouteCommand | null, search: string, hash: string) => void>(() => {});
   const [compareLayout, setCompareLayout] = useState<CompareLayout>("slider");
   const [holdingOriginal, setHoldingOriginal] = useState(false);
   const [compareRevision, setCompareRevision] = useState(0);
@@ -2766,10 +2768,10 @@ export default function App() {
   }, [disposeCutoutPreviewContext, disposePreviewContext]);
 
   useEffect(() => {
-    if (!showResult || showExport || Boolean(pendingSwitch)) {
+    if (!showResult || showExport || Boolean(pendingNavigation)) {
       setHoldingOriginal(false);
     }
-  }, [showResult, showExport, pendingSwitch]);
+  }, [showResult, showExport, pendingNavigation]);
 
   const openExportModal = useCallback(() => {
     if (workspace === "cutout" && cutoutActive) {
@@ -2791,18 +2793,13 @@ export default function App() {
       setAltDown(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (pendingSwitch) return;
+      if (pendingNavigation) return;
       if (e.key === "Alt") {
         setAltDown(true);
       }
       const activeEl = document.activeElement;
       if (e.key === "Escape") {
         if (showExport || showProjectsDrawer) return;
-        if (pendingWorkspaceTab) {
-          e.preventDefault();
-          setPendingWorkspaceTab(null);
-          return;
-        }
         if (textActive) {
           e.preventDefault();
           setTextActive(false);
@@ -2872,8 +2869,7 @@ export default function App() {
             showExport,
             showProjectsDrawer,
             textActive,
-            pendingSwitch: Boolean(pendingSwitch),
-            pendingWorkspaceTab: Boolean(pendingWorkspaceTab)
+            pendingSwitch: Boolean(pendingNavigation)
           })
         ) {
           openExportModal();
@@ -3079,8 +3075,7 @@ export default function App() {
     fileName,
     textActive,
     showExport,
-    pendingWorkspaceTab,
-    pendingSwitch,
+    pendingNavigation,
     showProjectsDrawer,
     showShortcuts,
     singleKeyShortcutMode,
@@ -3672,39 +3667,7 @@ export default function App() {
   }
 
   function discardActiveDrafts() {
-    if (!isDefaultAdj(adj)) {
-      cancelPreviewFrame();
-      clearEditPreviewCanvas();
-      setAdj(DEFAULT_ADJUSTMENTS);
-      setEditShowBefore(false);
-      setEyedropperTarget(null);
-    }
-    if (cropMode || cropRect) {
-      cancelCrop();
-    }
-    if (hasGeometryDraft || dewarpEnabled || horizonMode) {
-      resetGeometryDraft(false);
-    }
-    if (textActive) {
-      setTextActive(false);
-    }
-    if (expandLeft + expandRight + expandTop + expandBottom > 0) {
-      outpaintDragRef.current = null;
-      setOutpaintDraftBorders(null);
-      setOutpaintDragMode("idle");
-      setOutpaintClamped(false);
-      setExpandLeft(0);
-      setExpandRight(0);
-      setExpandTop(0);
-      setExpandBottom(0);
-      const committed = docStatesRef.current[docStateIdxRef.current];
-      if (committed) {
-        loadWorkingCanvas(committed.canvas, committed.crop);
-      }
-    }
-    if (cutoutActive) {
-      clearCutoutState(true);
-    }
+    clearAllWorkspaceDrafts({ restoreBase: true });
   }
 
   function commitActiveDrafts() {
@@ -7400,6 +7363,88 @@ export default function App() {
   cancelCropRef.current = cancelCrop;
   nudgeCropRef.current = nudgeCrop;
 
+  function clearAllWorkspaceDrafts(options?: { restoreBase?: boolean }) {
+    const restoreBase = options?.restoreBase ?? true;
+
+    cancelPreviewFrame();
+    clearEditPreviewCanvas();
+    setAdj(DEFAULT_ADJUSTMENTS);
+    setEditShowBefore(false);
+    setEyedropperTarget(null);
+    setPresetEditorMode(null);
+
+    resetAnnotateStage();
+    resetRedactStage();
+    setTextActive(false);
+
+    detectedFacesRef.current = [];
+    hoveredFaceIdRef.current = null;
+    setDetectedFaces([]);
+    setFaceDetectCompleted(false);
+    setFocusedFaceId(null);
+    setHoveredFaceId(null);
+    setShowGlobalFaceDefaults(false);
+
+    clearSegmentDraft();
+    clearDustDraft(restoreBase);
+
+    resetGeometryDraft(false);
+    cropDragRef.current = null;
+    cropRectRef.current = null;
+    setCropMode(false);
+    setCropPanMode(false);
+    setCropRect(null);
+    setCropRatioOverride(null);
+    setCropCursor("crosshair");
+    setCropWInput("");
+    setCropHInput("");
+
+    outpaintDragRef.current = null;
+    setOutpaintDraftBorders(null);
+    setOutpaintDragMode("idle");
+    setOutpaintClamped(false);
+    const committed = docStatesRef.current[docStateIdxRef.current];
+    const base = imageCanvas.current;
+    const hasOutpaintDraft =
+      expandLeft + expandRight + expandTop + expandBottom > 0 ||
+      Boolean(
+        committed &&
+          base &&
+          (base.width !== committed.canvas.width || base.height !== committed.canvas.height)
+      );
+    setExpandLeft(0);
+    setExpandRight(0);
+    setExpandTop(0);
+    setExpandBottom(0);
+    if (restoreBase && hasOutpaintDraft && committed) {
+      loadWorkingCanvas(committed.canvas, committed.crop);
+    }
+
+    if (cutoutActive || cutoutSourceCanvasRef.current || cutoutRawAlphaRef.current) {
+      clearCutoutState(restoreBase);
+    }
+
+    if (showResultRef.current || showResult || resultCanvasRef.current || beforeCanvasRef.current) {
+      showResultRef.current = false;
+      setShowResult(false);
+      setComparisonSource(null);
+      setHoldingOriginal(false);
+      beforeCanvasRef.current = null;
+      setResultCanvas(null);
+      setCompareRevision(0);
+      if (restoreBase) {
+        const currentBase = imageCanvas.current;
+        if (currentBase && currentBase.width > 0 && currentBase.height > 0) {
+          setDimensions(`${currentBase.width.toLocaleString()} × ${currentBase.height.toLocaleString()}`);
+        }
+      }
+    }
+
+    if (restoreBase) {
+      paintOverlay(null);
+    }
+  }
+
   function getActiveWorkspaceDraft(): ActiveWorkspaceDraft | null {
     const committed = docStatesRef.current[docStateIdxRef.current];
     const base = imageCanvas.current;
@@ -7424,139 +7469,198 @@ export default function App() {
       hasGeometryDraft,
       textActive,
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
-      canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy
+      canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy,
+      hasColorAdjustments: !isDefaultAdj(adj),
+      changedColorAdjustmentCount: changedAdjCount,
+      annotateItemCount: annotateItems.length,
+      redactRegionCount: redactRegions.length,
+      activeRedactRegionCount: redactRegions.filter(r => r.active).length
     });
   }
 
-  function requestWorkspaceSwitch(nextTab: WorkspaceTab) {
-    if (nextTab === workspace) return;
-    const activeDraft = getActiveWorkspaceDraft();
-    if (activeDraft) {
-      setPendingSwitch({ targetTab: nextTab, draft: activeDraft });
+  function syncUrlToActiveState() {
+    if (typeof window === "undefined") return;
+    const expectedUrl = buildUrlForState(window.location.pathname, {
+      home: !fileName && workspace === "restore" && tool === "brush",
+      workspace,
+      tool,
+      editSection: activeEditSection,
+      colorTab,
+      enhanceMode
+    });
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (currentUrl !== expectedUrl) {
+      window.history.replaceState(null, "", expectedUrl);
+    }
+  }
+
+  function applyRouteSubParams(cmd?: RouteCommand) {
+    if (!cmd) return;
+    if (cmd.tool) {
+      setTool(cmd.tool);
+    }
+    if (cmd.editSection) {
+      setActiveEditSection(cmd.editSection);
+    }
+    if (cmd.colorTab) {
+      setColorTab(cmd.colorTab);
+    }
+    if (cmd.enhanceMode) {
+      setEnhanceMode(cmd.enhanceMode);
+    }
+  }
+
+  function requestNavigation(
+    target: WorkspaceTab | "home",
+    options?: { routeCommand?: RouteCommand; fromHistory?: boolean }
+  ) {
+    const decision = decideNavigationAction({
+      target,
+      currentWorkspace: workspace,
+      hasImage: Boolean(fileName),
+      isBusy: busyRef.current || batchRunningRef.current || prefetchingModel,
+      activeDraft: getActiveWorkspaceDraft(),
+      routeCommand: options?.routeCommand,
+      fromHistory: options?.fromHistory
+    });
+
+    if (decision.action === "blocked") {
+      if (decision.restoreUrl) {
+        syncUrlToActiveState();
+      }
       return;
     }
-    switchWorkspace(nextTab);
+    if (decision.action === "noop") {
+      return;
+    }
+    if (decision.action === "confirm") {
+      setPendingNavigation(decision.pending);
+      return;
+    }
+    if (decision.target === "home") {
+      void goHome({ skipHistoryPush: decision.fromHistory });
+      return;
+    }
+    performWorkspaceSwitch(decision.target);
+    applyRouteSubParams(decision.routeCommand);
+  }
+
+  function requestWorkspaceSwitch(
+    nextTab: WorkspaceTab,
+    options?: { routeCommand?: RouteCommand; fromHistory?: boolean }
+  ) {
+    requestNavigation(nextTab, options);
+  }
+
+  function requestNavigateHome(options?: { routeCommand?: RouteCommand; fromHistory?: boolean }) {
+    requestNavigation("home", options);
   }
 
   function handleStayOnWorkspace() {
-    setPendingSwitch(null);
+    const pending = pendingNavigation;
+    setPendingNavigation(null);
+    if (pending?.fromHistory) {
+      syncUrlToActiveState();
+    }
   }
 
   function handleDiscardAndSwitch() {
-    if (!pendingSwitch) return;
-    const { targetTab } = pendingSwitch;
-    setPendingSwitch(null);
-    switchWorkspace(targetTab);
+    if (!pendingNavigation) return;
+    const { target, routeCommand, fromHistory } = pendingNavigation;
+    setPendingNavigation(null);
+    if (target === "home") {
+      void goHome({ skipHistoryPush: fromHistory });
+      return;
+    }
+    performWorkspaceSwitch(target);
+    applyRouteSubParams(routeCommand);
   }
 
-  function handleApplyAndSwitch() {
-    if (!pendingSwitch) return;
-    const { targetTab, draft } = pendingSwitch;
-    setPendingSwitch(null);
+  async function handleApplyAndSwitch() {
+    if (!pendingNavigation) return;
+    const { target, draft, routeCommand, fromHistory } = pendingNavigation;
+    setPendingNavigation(null);
+
     if (draft.kind === "comparison" || draft.kind === "cutout") {
       useResultAsInput();
     } else if (draft.kind === "crop") {
       applyCrop();
     } else if (draft.kind === "geometry") {
-      void applyGeometry();
+      const applied = await applyGeometry();
+      if (!applied) {
+        if (fromHistory) syncUrlToActiveState();
+        return;
+      }
     } else if (draft.kind === "text") {
       applyText();
     } else if (draft.kind === "segment") {
       applySegmentMask();
+    } else if (draft.kind === "annotate") {
+      applyAnnotations();
+    } else if (draft.kind === "redact") {
+      applyRedactions();
+    } else if (draft.kind === "color") {
+      const applied = applyAdjustments();
+      if (!applied) {
+        if (fromHistory) syncUrlToActiveState();
+        return;
+      }
     }
-    switchWorkspace(targetTab, { skipDraftCleanup: true });
+
+    if (target === "home") {
+      if (draft.kind !== "comparison" && draft.kind !== "cutout" && (showResult || showResultRef.current || cutoutActive)) {
+        useResultAsInput();
+      }
+      if (draft.kind !== "crop" && cropRect && cropRect.w >= MIN_CROP_SIZE && cropRect.h >= MIN_CROP_SIZE) {
+        applyCrop();
+      }
+      if (draft.kind !== "geometry" && hasGeometryDraft) {
+        const applied = await applyGeometry();
+        if (!applied) {
+          if (fromHistory) syncUrlToActiveState();
+          return;
+        }
+      }
+      if (draft.kind !== "text" && textActive && textInput.trim().length > 0) {
+        applyText();
+      }
+      if (draft.kind !== "annotate" && annotateItemsRef.current.length > 0) {
+        applyAnnotations();
+      }
+      if (draft.kind !== "redact" && redactRegionsRef.current.some(r => r.active)) {
+        applyRedactions();
+      }
+      if (draft.kind !== "color" && !isDefaultAdj(adj)) {
+        const applied = applyAdjustments();
+        if (!applied) {
+          if (fromHistory) syncUrlToActiveState();
+          return;
+        }
+      }
+      await goHome({ skipHistoryPush: fromHistory });
+      return;
+    }
+
+    performWorkspaceSwitch(target, { skipDraftCleanup: true });
+    applyRouteSubParams(routeCommand);
   }
 
   function performWorkspaceSwitch(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
     if (nextTab === workspace) return;
 
-    setEyedropperTarget(null);
-    setPresetEditorMode(null);
-    if (nextTab !== "edit") setEditShowBefore(false);
-
-    cancelPreviewFrame();
-    clearEditPreviewCanvas();
-
-    if (!options?.skipDraftCleanup) {
-      if (workspace === "expand" && nextTab !== "expand") {
-        outpaintDragRef.current = null;
-        setOutpaintDraftBorders(null);
-        setOutpaintDragMode("idle");
-        setOutpaintClamped(false);
-        const committed = docStatesRef.current[docStateIdxRef.current];
-        const base = imageCanvas.current;
-        const hasOutpaintDraft =
-          expandLeft + expandRight + expandTop + expandBottom > 0 ||
-          Boolean(committed && base && (base.width !== committed.canvas.width || base.height !== committed.canvas.height));
-        if (hasOutpaintDraft) {
-          setExpandLeft(0);
-          setExpandRight(0);
-          setExpandTop(0);
-          setExpandBottom(0);
-          if (committed) {
-            loadWorkingCanvas(committed.canvas, committed.crop);
-          }
-        }
-      }
-
-      if (workspace === "cutout" && nextTab !== "cutout" && cutoutActive) {
-        clearCutoutState(true);
-      }
-    }
-
-    if (showResultRef.current || showResult) {
-      showResultRef.current = false;
-      setShowResult(false);
-      setComparisonSource(null);
-      setHoldingOriginal(false);
-      beforeCanvasRef.current = null;
-      setResultCanvas(null);
-      setCompareRevision(0);
-      const base = imageCanvas.current;
-      if (base && base.width > 0 && base.height > 0) {
-        setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
-      }
-    }
-
-    if (workspace === "restore" && nextTab !== "restore" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
-      clearSegmentDraft();
-    }
-    if (workspace === "restore" && nextTab !== "restore" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
-      clearDustDraft(true);
-    }
-
-    setTextActive(false);
-    resetGeometryDraft(false);
-    cropDragRef.current = null;
-    cropRectRef.current = null;
-    setCropMode(false);
-    setCropPanMode(false);
-    setCropRect(null);
-    setCropRatioOverride(null);
-    setCropCursor("crosshair");
-    setCropWInput("");
-    setCropHInput("");
-    paintOverlay(null);
+    clearAllWorkspaceDrafts({ restoreBase: !options?.skipDraftCleanup });
 
     workspaceRef.current = nextTab;
     setWorkspace(nextTab);
     if (status === "error") {
       setStatus("idle");
     }
-    setMessage(
-      getWorkspaceReadyMessage(nextTab, Boolean(fileName), Boolean(fileName) && !isDefaultAdj(adj))
-    );
+    setMessage(getWorkspaceReadyMessage(nextTab, Boolean(fileName), false));
     if (docRef.current) scheduleAutosave(400);
   }
 
   function switchWorkspace(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
     if (nextTab === workspace) return;
-
-    if (workspace === "edit" && nextTab !== "edit" && fileName && !isDefaultAdj(adj)) {
-      setPendingWorkspaceTab(nextTab);
-      return;
-    }
-
     performWorkspaceSwitch(nextTab, options);
   }
 
@@ -10510,16 +10614,10 @@ export default function App() {
   };
   handleBackToEditorRef.current = handleBackToEditor;
 
-  const goHome = useCallback(() => {
+  async function goHome(options?: { skipHistoryPush?: boolean }) {
     if (busyRef.current || batchRunningRef.current || prefetchingModel) return;
-    if (docRef.current && docStatesRef.current.length > 0 && !deletedActiveProjectRef.current) {
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-      }
-      const seq = ++autosaveSeqRef.current;
-      void persistActiveSession(seq);
-    }
+    await flushActiveSession();
+    clearAllWorkspaceDrafts({ restoreBase: false });
     disposePreviewContext();
     disposeCutoutPreviewContext();
     docRef.current = null;
@@ -10531,70 +10629,65 @@ export default function App() {
     setImgInfo("");
     setSourceMetadata(null);
     setShowMetadataInspector(false);
-    showResultRef.current = false;
-    setShowResult(false);
-    beforeCanvasRef.current = null;
-    setResultCanvas(null);
-    setCompareRevision(0);
-    setCropMode(false);
-    setCropRect(null);
-    setExpandLeft(0);
-    setExpandRight(0);
-    setExpandTop(0);
-    setExpandBottom(0);
-    setOutpaintDraftBorders(null);
+    workspaceRef.current = "restore";
     setWorkspace("restore");
     setStatus("idle");
     setProgress(null);
     setMessage("Open an image or choose a recent project.");
-    if (typeof window !== "undefined") {
+    if (typeof window !== "undefined" && !options?.skipHistoryPush) {
       const homeUrl = buildUrlForState(window.location.pathname, { home: true, workspace: "restore" });
       if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== homeUrl) {
         window.history.pushState(null, "", homeUrl);
       }
     }
-  }, [disposeCutoutPreviewContext, disposePreviewContext, persistActiveSession, prefetchingModel, setResultCanvas]);
+  }
 
-  const applyRouteCommand = useCallback(
-    (cmd: RouteCommand) => {
-      if (cmd.home) {
-        goHome();
-        return;
-      }
-      if (cmd.workspace) {
-        setWorkspace(cmd.workspace);
-      }
-      if (cmd.tool) {
-        setTool(cmd.tool);
-      }
-      if (cmd.editSection) {
-        setActiveEditSection(cmd.editSection);
-      }
-      if (cmd.colorTab) {
-        setColorTab(cmd.colorTab);
-      }
-      if (cmd.enhanceMode) {
-        setEnhanceMode(cmd.enhanceMode);
-      }
-    },
-    [goHome]
-  );
+  function applyRouteCommand(cmd: RouteCommand | null, search = "", hash = "") {
+    const resolved = resolveRouteNavigation(cmd, {
+      hasImage: Boolean(fileName),
+      currentWorkspace: workspace,
+      search,
+      hash
+    });
+    if (resolved.kind === "noop") return;
+    if (resolved.kind === "home") {
+      requestNavigateHome({ routeCommand: resolved.routeCommand, fromHistory: true });
+      return;
+    }
+    if (resolved.kind === "workspace") {
+      requestWorkspaceSwitch(resolved.target, {
+        routeCommand: resolved.routeCommand,
+        fromHistory: true
+      });
+      return;
+    }
+    if (busyRef.current || batchRunningRef.current || prefetchingModel) {
+      syncUrlToActiveState();
+      return;
+    }
+    applyRouteSubParams(resolved.routeCommand);
+  }
+  applyRouteCommandRef.current = applyRouteCommand;
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const onRouteChange = () => {
+    const onPopState = () => {
       const cmd = parseUrlCommand(window.location.search, window.location.hash);
-      if (cmd) {
-        applyRouteCommand(cmd);
-      }
+      applyRouteCommandRef.current(cmd, window.location.search, window.location.hash);
     };
-    window.addEventListener("popstate", onRouteChange);
-    window.addEventListener("hashchange", onRouteChange);
+    const onHashChange = () => {
+      const cmd = window.location.hash
+        ? parseUrlCommand("", window.location.hash) ?? parseUrlCommand(window.location.search, window.location.hash)
+        : parseUrlCommand(window.location.search, "");
+      applyRouteCommandRef.current(cmd, window.location.search, window.location.hash);
+    };
+    window.addEventListener("popstate", onPopState);
+    window.addEventListener("hashchange", onHashChange);
     return () => {
-      window.removeEventListener("popstate", onRouteChange);
-      window.removeEventListener("hashchange", onRouteChange);
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("hashchange", onHashChange);
     };
-  }, [applyRouteCommand]);
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -10615,6 +10708,7 @@ export default function App() {
       urlSyncReadyRef.current = true;
       if (!initialRouteCmd) return;
     }
+    if (pendingNavigation) return;
     const nextUrl = buildUrlForState(window.location.pathname, {
       home: !fileName && workspace === "restore" && tool === "brush",
       workspace,
@@ -10627,7 +10721,7 @@ export default function App() {
     if (currentUrl !== nextUrl) {
       window.history.replaceState(null, "", nextUrl);
     }
-  }, [workspace, tool, activeEditSection, colorTab, enhanceMode, fileName, initialRouteCmd]);
+  }, [workspace, tool, activeEditSection, colorTab, enhanceMode, fileName, initialRouteCmd, pendingNavigation]);
 
   const toggleEditSection = (section: EditSection) => {
     setActiveEditSection(prev => {
@@ -10721,7 +10815,8 @@ export default function App() {
         <button
           type="button"
           className="brand brand-home-btn"
-          onClick={goHome}
+          onClick={() => requestNavigateHome()}
+          disabled={anyBusy}
           aria-label="Go to homepage and recent projects"
           title="Go to homepage"
         >
@@ -15310,85 +15405,6 @@ export default function App() {
 
       <footer>{APP_FOOTER_COPY} {formatStudioFooterMetadataStatus(metadataPolicy)}</footer>
 
-      {pendingWorkspaceTab && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setPendingWorkspaceTab(null)}
-        >
-          <div
-            className="modal-card confirm-modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="uncommitted-edit-title"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <strong id="uncommitted-edit-title">Uncommitted Color & Tone edits</strong>
-              <button
-                type="button"
-                className="subtle small-btn"
-                onClick={() => setPendingWorkspaceTab(null)}
-                aria-label="Close dialog"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="confirm-modal-body">
-              <p>
-                You have {changedAdjCount === 1 ? "1 uncommitted color adjustment" : `${changedAdjCount} uncommitted color adjustments`}. Apply or discard before switching to{" "}
-                {pendingWorkspaceTab === "restore"
-                  ? "Restore"
-                  : pendingWorkspaceTab === "expand"
-                  ? "Outpaint"
-                  : pendingWorkspaceTab === "enhance"
-                  ? "Enhance"
-                  : pendingWorkspaceTab === "cutout"
-                  ? "Cutout"
-                  : "Batch"}
-                ?
-              </p>
-            </div>
-            <div className="modal-foot">
-              <div className="confirm-modal-actions">
-                <button
-                  type="button"
-                  className="subtle small-btn"
-                  onClick={() => setPendingWorkspaceTab(null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="subtle small-btn danger-link"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    setAdj(DEFAULT_ADJUSTMENTS);
-                    setEditShowBefore(false);
-                    setPendingWorkspaceTab(null);
-                    performWorkspaceSwitch(target);
-                  }}
-                >
-                  Discard
-                </button>
-                <button
-                  type="button"
-                  className="primary small-btn"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    const applied = applyAdjustments();
-                    setPendingWorkspaceTab(null);
-                    if (applied) {
-                      performWorkspaceSwitch(target);
-                    }
-                  }}
-                >
-                  Apply & switch
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
       <ProjectsDrawer
         open={showProjectsDrawer}
         returnFocusRef={projectsToggleBtnRef}
@@ -15483,14 +15499,14 @@ export default function App() {
         />
       )}
 
-      {pendingSwitch && (
+      {pendingNavigation && (
         <DraftSwitchModal
-          draft={pendingSwitch.draft}
+          draft={pendingNavigation.draft}
           currentTab={workspace}
-          targetTab={pendingSwitch.targetTab}
+          targetTab={pendingNavigation.target}
           onStay={handleStayOnWorkspace}
           onDiscardAndSwitch={handleDiscardAndSwitch}
-          onApplyAndSwitch={handleApplyAndSwitch}
+          onApplyAndSwitch={() => { void handleApplyAndSwitch(); }}
         />
       )}
     </main>

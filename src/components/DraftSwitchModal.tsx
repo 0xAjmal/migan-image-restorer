@@ -1,11 +1,16 @@
 import { useEffect, useId, useRef } from "react";
 import type { WorkspaceTab } from "../types/document";
-import { getWorkspaceTabLabel, type ActiveWorkspaceDraft } from "../utils/workspaceDrafts";
+import {
+  getNavigationTargetLabel,
+  getWorkspaceTabLabel,
+  type ActiveWorkspaceDraft,
+  type NavigationTarget
+} from "../utils/workspaceDrafts";
 
 interface DraftSwitchModalProps {
   draft: ActiveWorkspaceDraft;
   currentTab: WorkspaceTab;
-  targetTab: WorkspaceTab;
+  targetTab: NavigationTarget;
   onStay: () => void;
   onDiscardAndSwitch: () => void;
   onApplyAndSwitch: () => void;
@@ -29,8 +34,9 @@ export function DraftSwitchModal({
   const discardBtnRef = useRef<HTMLButtonElement | null>(null);
   const stayBtnRef = useRef<HTMLButtonElement | null>(null);
 
+  const isHomeTarget = targetTab === "home";
   const currentTabLabel = getWorkspaceTabLabel(currentTab);
-  const targetTabLabel = getWorkspaceTabLabel(targetTab);
+  const targetTabLabel = getNavigationTargetLabel(targetTab);
 
   useEffect(() => {
     const previouslyFocused =
@@ -133,7 +139,9 @@ export function DraftSwitchModal({
             {draft.description}
           </p>
           <p className="draft-modal-meta">
-            Switching from <strong>{currentTabLabel}</strong> to{" "}
+            {isHomeTarget ? "Leaving " : "Switching from "}
+            <strong>{currentTabLabel}</strong>
+            {isHomeTarget ? " for " : " to "}
             <strong>{targetTabLabel}</strong>.
           </p>
         </div>
@@ -155,7 +163,7 @@ export function DraftSwitchModal({
                 className="danger-btn"
                 onClick={onDiscardAndSwitch}
               >
-                Discard &amp; switch
+                {isHomeTarget ? "Discard & leave" : "Discard & switch"}
               </button>
               {draft.canApply && (
                 <button
@@ -164,7 +172,7 @@ export function DraftSwitchModal({
                   className="primary"
                   onClick={onApplyAndSwitch}
                 >
-                  Apply &amp; switch
+                  {isHomeTarget ? "Apply & leave" : "Apply & switch"}
                 </button>
               )}
             </div>
