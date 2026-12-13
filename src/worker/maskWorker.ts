@@ -1,5 +1,12 @@
 import type { MorphOp } from "../types/document";
-import { detectDustAndScratches, type DefectPolarity } from "../utils/defectDetection";
+import {
+  computeDefectResponseMap,
+  normalizeDefectMaxSize,
+  normalizeDefectScopeRect,
+  thresholdDefectResponseMap,
+  type DefectPolarity,
+  type DefectResponseMap
+} from "../utils/defectDetection";
 import type { Rect } from "../utils/maskRoi";
 import {
   applyMorphToRoiRgba,
@@ -84,11 +91,38 @@ interface CachedSourceImage {
   height: number;
 }
 
+interface CachedDefectResponse {
+  imageVersion: number;
+  polarity: DefectPolarity;
+  maxSize: number;
+  scratchBoost: boolean;
+  scopeRect: Rect | null;
+  responseMap: DefectResponseMap;
+}
+
+function rectsEqual(a: Rect | null, b: Rect | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+}
+
+export interface MaskWorkerHandlerDeps {
+  computeDefectResponseMap?: typeof computeDefectResponseMap;
+  thresholdDefectResponseMap?: typeof thresholdDefectResponseMap;
+}
+
 export type MaskWorkerPostMessage = (msg: MaskWorkerResponse, transfer?: Transferable[]) => void;
 
-export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
+export function createMaskWorkerHandler(
+  postMessage: MaskWorkerPostMessage,
+  deps?: MaskWorkerHandlerDeps
+) {
+  const computeResponseMap = deps?.computeDefectResponseMap ?? computeDefectResponseMap;
+  const thresholdResponseMap = deps?.thresholdDefectResponseMap ?? thresholdDefectResponseMap;
+
   let cachedImage: CachedSourceImage | null = null;
   let floodFillScratch: FloodFillScratch | null = null;
+  let cachedDefectResponse: CachedDefectResponse | null = null;
 
   return (event: MessageEvent<MaskWorkerRequest>) => {
     const msg = event.data;
@@ -104,6 +138,7 @@ export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
           width: msg.width,
           height: msg.height
         };
+        cachedDefectResponse = null;
         if (dimensionsChanged || !floodFillScratch) {
           floodFillScratch = createFloodFillScratch(msg.width * msg.height);
         }
@@ -113,6 +148,7 @@ export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
       if (msg.type === "clearSourceImage") {
         cachedImage = null;
         floodFillScratch = null;
+        cachedDefectResponse = null;
         return;
       }
 
@@ -130,17 +166,57 @@ export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
         }
 
         if (msg.type === "detectDefects") {
-          const { patch, regionCount } = detectDustAndScratches(
-            cachedImage.rgba,
+          if (!(msg.sensitivity > 0)) {
+            postMessage({
+              type: "patchResult",
+              requestId: msg.requestId,
+              rect: null,
+              data: null,
+              regionCount: 0
+            });
+            return;
+          }
+
+          const normalizedMaxSize = normalizeDefectMaxSize(msg.maxSize);
+          const normalizedScopeRect = normalizeDefectScopeRect(
+            msg.scopeRect,
             cachedImage.width,
-            cachedImage.height,
-            {
+            cachedImage.height
+          );
+
+          const isCacheHit =
+            cachedDefectResponse !== null &&
+            cachedDefectResponse.imageVersion === msg.imageVersion &&
+            cachedDefectResponse.polarity === msg.polarity &&
+            cachedDefectResponse.maxSize === normalizedMaxSize &&
+            cachedDefectResponse.scratchBoost === msg.scratchBoost &&
+            rectsEqual(cachedDefectResponse.scopeRect, normalizedScopeRect);
+
+          if (!isCacheHit) {
+            const responseMap = computeResponseMap(
+              cachedImage.rgba,
+              cachedImage.width,
+              cachedImage.height,
+              {
+                polarity: msg.polarity,
+                maxSize: normalizedMaxSize,
+                scratchBoost: msg.scratchBoost,
+                scopeRect: normalizedScopeRect
+              }
+            );
+            cachedDefectResponse = {
+              imageVersion: msg.imageVersion,
               polarity: msg.polarity,
-              sensitivity: msg.sensitivity,
-              maxSize: msg.maxSize,
+              maxSize: normalizedMaxSize,
               scratchBoost: msg.scratchBoost,
-              scopeRect: msg.scopeRect
-            }
+              scopeRect: normalizedScopeRect,
+              responseMap
+            };
+          }
+
+          const { patch, regionCount } = thresholdResponseMap(
+            cachedDefectResponse!.responseMap,
+            msg.sensitivity
           );
           if (patch) {
             postMessage(
