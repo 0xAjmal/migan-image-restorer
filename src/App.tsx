@@ -6357,21 +6357,8 @@ export default function App() {
     if (!canPaintCutout && canPaint && tool === "object") {
       if (e.button !== 0 && e.button !== 2) return;
       e.preventDefault();
-      const hasPositivePoint = segmentPointsRef.current.some(pt => pt.label === 1);
-      if (!hasPositivePoint && (e.button === 2 || e.altKey)) {
-        setMessage("Left-click an object first to Include it, then right-click to Exclude areas.");
-        return;
-      }
-      const label: 0 | 1 = !hasPositivePoint
-        ? 1
-        : e.button === 2 || e.altKey
-          ? 0
-          : segmentPromptMode === "include"
-            ? 1
-            : 0;
-      if (!hasPositivePoint && segmentPromptMode !== "include") {
-        setSegmentPromptMode("include");
-      }
+      const label: 0 | 1 =
+        e.button === 2 || e.altKey ? 0 : segmentPromptMode === "include" ? 1 : 0;
       const nextPoints: SegmentPromptPoint[] = [...segmentPointsRef.current, { x: p.x, y: p.y, label }];
       void runSegmentForPoints(nextPoints);
       return;

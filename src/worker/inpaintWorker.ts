@@ -1934,7 +1934,7 @@ async function handleSegmentDecode(
     throw new Error("Cached SAM image embedding is missing or stale for this image.");
   }
 
-  if (!points || points.length === 0 || points.every((p) => p.label === 0)) {
+  if (!points || points.length === 0) {
     self.postMessage({
       type: "segmentDecoded",
       requestId,
