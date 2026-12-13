@@ -7,6 +7,7 @@ import {
   rgbToLab,
   rgbToLabL
 } from "./colorize";
+import { blendRestoredRgba } from "./faceRestore";
 
 describe("CIE LAB conversion", () => {
   it("round-trips representative sRGB colors within 1 uint8 step", () => {
@@ -195,5 +196,139 @@ describe("applyColorizeAbToRgba", () => {
     expect(out[0]).toBe(128);
     expect(out[1]).toBe(128);
     expect(out[2]).toBe(128);
+  });
+
+  it("matches reference float LAB + blendRestoredRgba path within 1 uint8 step across colors, masks, and blends", () => {
+    function referenceApplyColorizeAbToRgba(
+      originalRgba: Uint8ClampedArray,
+      width: number,
+      height: number,
+      abData: Float32Array,
+      abW: number,
+      abH: number,
+      saturationPct: number,
+      blendPct: number,
+      maskRgba?: Uint8ClampedArray
+    ): Uint8ClampedArray {
+      const clampVal = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
+      const colorized = new Uint8ClampedArray(width * height * 4);
+      const satScale = clampVal(Number.isFinite(saturationPct) ? saturationPct : 100, 0, 150) / 100;
+      const abPlane = abW * abH;
+      const scaleX = abW / Math.max(1, width);
+      const scaleY = abH / Math.max(1, height);
+      const maxAbX = Math.max(0, abW - 1);
+      const maxAbY = Math.max(0, abH - 1);
+
+      for (let y = 0; y < height; y++) {
+        const sy = clampVal((y + 0.5) * scaleY - 0.5, 0, maxAbY);
+        const y0 = Math.floor(sy);
+        const y1 = Math.min(maxAbY, y0 + 1);
+        const fy = sy - y0;
+        const wy0 = 1 - fy;
+        const abRow0 = y0 * abW;
+        const abRow1 = y1 * abW;
+        const dstRow = y * width;
+
+        for (let x = 0; x < width; x++) {
+          const idx = (dstRow + x) * 4;
+          const L = rgbToLabL(originalRgba[idx], originalRgba[idx + 1], originalRgba[idx + 2]);
+          const sx = clampVal((x + 0.5) * scaleX - 0.5, 0, maxAbX);
+          const x0 = Math.floor(sx);
+          const x1 = Math.min(maxAbX, x0 + 1);
+          const fx = sx - x0;
+          const wx0 = 1 - fx;
+
+          const p00 = abRow0 + x0;
+          const p10 = abRow0 + x1;
+          const p01 = abRow1 + x0;
+          const p11 = abRow1 + x1;
+
+          const w00 = wx0 * wy0;
+          const w10 = fx * wy0;
+          const w01 = wx0 * fy;
+          const w11 = fx * fy;
+
+          const rawA =
+            abData[p00] * w00 +
+            abData[p10] * w10 +
+            abData[p01] * w01 +
+            abData[p11] * w11;
+          const rawB =
+            abData[abPlane + p00] * w00 +
+            abData[abPlane + p10] * w10 +
+            abData[abPlane + p01] * w01 +
+            abData[abPlane + p11] * w11;
+
+          const a = Number.isFinite(rawA) ? clampVal(rawA * satScale, -128, 127) : 0;
+          const b = Number.isFinite(rawB) ? clampVal(rawB * satScale, -128, 127) : 0;
+          const [r, g, bOut] = labToRgb(L, a, b);
+          colorized[idx] = r;
+          colorized[idx + 1] = g;
+          colorized[idx + 2] = bOut;
+          colorized[idx + 3] = originalRgba[idx + 3];
+        }
+      }
+
+      const safeBlend = Number.isFinite(blendPct) ? blendPct : 100;
+      return blendRestoredRgba(originalRgba, colorized, safeBlend, maskRgba);
+    }
+
+    const w = 16;
+    const h = 16;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      // Span dark/near-zero values, midtones, saturated colors, and highlights
+      rgba[i * 4] = i;
+      rgba[i * 4 + 1] = (i * 5) & 255;
+      rgba[i * 4 + 2] = (255 - i * 3) & 255;
+      rgba[i * 4 + 3] = (i * 13) & 255;
+    }
+
+    const abW = 8;
+    const abH = 8;
+    const plane = abW * abH;
+    const ab = new Float32Array(2 * plane);
+    for (let i = 0; i < plane; i++) {
+      // Include wide chroma range that exercises out-of-gamut clamping (< 0 and > 1 linear RGB)
+      ab[i] = ((i % 16) - 8) * 14;
+      ab[plane + i] = (Math.floor(i / 4) - 8) * 14;
+    }
+
+    const mask = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      const m = i % 3 === 0 ? 0 : i % 3 === 1 ? 128 : 255;
+      mask[i * 4] = m;
+      mask[i * 4 + 1] = m;
+      mask[i * 4 + 2] = m;
+      mask[i * 4 + 3] = 255;
+    }
+
+    const cases: Array<{ sat: number; blend: number; mask?: Uint8ClampedArray }> = [
+      { sat: 0, blend: 100 },
+      { sat: 100, blend: 100 },
+      { sat: 150, blend: 100 },
+      { sat: 105, blend: 90 },
+      { sat: 105, blend: 50, mask },
+      { sat: 120, blend: 100, mask },
+      { sat: 100, blend: 0, mask },
+      { sat: 100, blend: -25 },
+      { sat: Number.NaN, blend: Number.NaN, mask }
+    ];
+
+    for (const { sat, blend, mask: m } of cases) {
+      const actual = applyColorizeAbToRgba(rgba, w, h, ab, abW, abH, sat, blend, m);
+      const expected = referenceApplyColorizeAbToRgba(rgba, w, h, ab, abW, abH, sat, blend, m);
+
+      expect(actual.length).toBe(expected.length);
+      expect(actual).not.toBe(rgba);
+
+      for (let i = 0; i < w * h; i++) {
+        const idx = i * 4;
+        expect(Math.abs(actual[idx] - expected[idx])).toBeLessThanOrEqual(1);
+        expect(Math.abs(actual[idx + 1] - expected[idx + 1])).toBeLessThanOrEqual(1);
+        expect(Math.abs(actual[idx + 2] - expected[idx + 2])).toBeLessThanOrEqual(1);
+        expect(actual[idx + 3]).toBe(rgba[idx + 3]);
+      }
+    }
   });
 });

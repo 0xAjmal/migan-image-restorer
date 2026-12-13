@@ -4,8 +4,6 @@
  * Safe to import in both Web Workers and unit tests.
  */
 
-import { blendRestoredRgba } from "./faceRestore";
-
 export const COLORIZE_INPUT_SIZE = 512;
 
 // CIE D65 reference white point
@@ -31,6 +29,19 @@ export function srgbToLinear(c: number): number {
 export function linearToSrgb(c: number): number {
   const clamped = clamp(c, 0, 1);
   return clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+}
+
+// Precomputed lookup tables for fast 8-bit sRGB <-> linear RGB conversion in applyColorizeAbToRgba.
+// 4097 entries (0..4096) keep linear->sRGB quantization error <= 0.41 LSB (< 1 uint8 step) across [0, 1].
+const SRGB8_TO_LINEAR = new Float64Array(256);
+for (let i = 0; i < 256; i++) {
+  SRGB8_TO_LINEAR[i] = srgbToLinear(i / 255);
+}
+
+const LINEAR_TO_SRGB8_MAX = 4096;
+const LINEAR_TO_SRGB8 = new Uint8Array(LINEAR_TO_SRGB8_MAX + 1);
+for (let i = 0; i <= LINEAR_TO_SRGB8_MAX; i++) {
+  LINEAR_TO_SRGB8[i] = Math.round(linearToSrgb(i / LINEAR_TO_SRGB8_MAX) * 255);
 }
 
 function labF(t: number): number {
@@ -182,7 +193,7 @@ export function prepareColorizeInput(
  * Transfers upsampled predicted CIE LAB `a*` and `b*` chroma channels ([1, 2, abH, abW])
  * onto the native-resolution `L*` luminance of `originalRgba`, scales chroma by
  * `saturationPct` (0..150%), preserves original alpha, and composites with `originalRgba`
- * using `blendRestoredRgba` (`blendPct` 0..100% and optional `maskRgba`).
+ * according to `blendPct` (0..100%) and optional `maskRgba` (R=0 applies effect, R=255 preserves original).
  */
 export function applyColorizeAbToRgba(
   originalRgba: Uint8ClampedArray,
@@ -196,7 +207,14 @@ export function applyColorizeAbToRgba(
   maskRgba?: Uint8ClampedArray
 ): Uint8ClampedArray<ArrayBuffer> {
   const pixelCount = width * height;
-  const colorized = new Uint8ClampedArray(pixelCount * 4);
+  const out = new Uint8ClampedArray(pixelCount * 4);
+  const blend = clamp(Number.isFinite(blendPct) ? blendPct : 100, 0, 100) / 100;
+
+  if (blend <= 0) {
+    out.set(originalRgba.subarray(0, out.length));
+    return out;
+  }
+
   const satScale = clamp(Number.isFinite(saturationPct) ? saturationPct : 100, 0, 150) / 100;
   const abPlane = abW * abH;
 
@@ -223,7 +241,14 @@ export function applyColorizeAbToRgba(
       const origB = originalRgba[idx + 2];
       const origA = originalRgba[idx + 3];
 
-      const L = rgbToLabL(origR, origG, origB);
+      const w = maskRgba ? blend * (1 - maskRgba[idx] / 255) : blend;
+      if (w <= 0) {
+        out[idx] = origR;
+        out[idx + 1] = origG;
+        out[idx + 2] = origB;
+        out[idx + 3] = origA;
+        continue;
+      }
 
       const sx = clamp((x + 0.5) * scaleX - 0.5, 0, maxAbX);
       const x0 = Math.floor(sx);
@@ -255,15 +280,42 @@ export function applyColorizeAbToRgba(
       const a = Number.isFinite(rawA) ? clamp(rawA * satScale, -128, 127) : 0;
       const b = Number.isFinite(rawB) ? clamp(rawB * satScale, -128, 127) : 0;
 
-      const [r, g, bOut] = labToRgb(L, a, b);
-      colorized[idx] = r;
-      colorized[idx + 1] = g;
-      colorized[idx + 2] = bOut;
-      colorized[idx + 3] = origA;
+      // Inlined scalar sRGB -> CIE LAB Y/fy -> CIE XYZ -> linear RGB -> sRGB LUT
+      const rl = SRGB8_TO_LINEAR[origR];
+      const gl = SRGB8_TO_LINEAR[origG];
+      const bl = SRGB8_TO_LINEAR[origB];
+      const yLin = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
+      const labFy = yLin > LAB_EPSILON ? Math.cbrt(yLin) : (LAB_KAPPA * yLin + 16) / 116;
+
+      const labFx = labFy + a / 500;
+      const labFz = labFy - b / 200;
+      const xyzX = XN * (labFx > LAB_DELTA ? labFx * labFx * labFx : (116 * labFx - 16) / LAB_KAPPA);
+      const xyzZ = ZN * (labFz > LAB_DELTA ? labFz * labFz * labFz : (116 * labFz - 16) / LAB_KAPPA);
+
+      const outRl = 3.2404542 * xyzX - 1.5371385 * yLin - 0.4985314 * xyzZ;
+      const outGl = -0.9692660 * xyzX + 1.8760108 * yLin + 0.0415560 * xyzZ;
+      const outBl = 0.0556434 * xyzX - 0.2040259 * yLin + 1.0572252 * xyzZ;
+
+      const r = outRl <= 0 ? 0 : outRl >= 1 ? 255 : LINEAR_TO_SRGB8[(outRl * LINEAR_TO_SRGB8_MAX + 0.5) | 0];
+      const g = outGl <= 0 ? 0 : outGl >= 1 ? 255 : LINEAR_TO_SRGB8[(outGl * LINEAR_TO_SRGB8_MAX + 0.5) | 0];
+      const bOut = outBl <= 0 ? 0 : outBl >= 1 ? 255 : LINEAR_TO_SRGB8[(outBl * LINEAR_TO_SRGB8_MAX + 0.5) | 0];
+
+      if (w >= 1) {
+        out[idx] = r;
+        out[idx + 1] = g;
+        out[idx + 2] = bOut;
+        out[idx + 3] = origA;
+      } else {
+        const inv = 1 - w;
+        out[idx] = Math.round(origR * inv + r * w);
+        out[idx + 1] = Math.round(origG * inv + g * w);
+        out[idx + 2] = Math.round(origB * inv + bOut * w);
+        out[idx + 3] = origA;
+      }
     }
   }
 
-  return blendRestoredRgba(originalRgba, colorized, blendPct, maskRgba);
+  return out;
 }
 
 // Re-export constant for convenience in tests/diagnostics
