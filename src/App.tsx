@@ -785,6 +785,7 @@ export default function App() {
   const segmentAutoEncodeVersionRef = useRef<number | null>(null);
   const segmentHoverInFlightRef = useRef(false);
   const segmentHoverPendingRef = useRef<Point | null>(null);
+  const segmentHoverResultRef = useRef<{ x: number; y: number; patch: MaskPatch | null } | null>(null);
   const dustPreMaskRef = useRef<HTMLCanvasElement | null>(null);
   const dustPreBoundsRef = useRef<Rect | null>(null);
   const dustPreviewPatchRef = useRef<MaskPatch | null>(null);
@@ -6360,8 +6361,27 @@ export default function App() {
     if (!canPaintCutout && canPaint && tool === "object") {
       if (e.button !== 0 && e.button !== 2) return;
       e.preventDefault();
+      e.stopPropagation();
       const label: 0 | 1 =
         e.button === 2 || e.altKey ? 0 : segmentPromptMode === "include" ? 1 : 0;
+      const hoverSnap = segmentHoverResultRef.current;
+      if (
+        label === 1 &&
+        segmentPointsRef.current.length === 0 &&
+        hoverSnap?.patch &&
+        Math.hypot(p.x - hoverSnap.x, p.y - hoverSnap.y) <= 6
+      ) {
+        segmentHoverPendingRef.current = null;
+        segmentHoverResultRef.current = null;
+        const lockedPoints: SegmentPromptPoint[] = [{ x: p.x, y: p.y, label: 1 }];
+        segmentPointsRef.current = lockedPoints;
+        setSegmentPoints(lockedPoints);
+        segmentPreviewPatchRef.current = hoverSnap.patch;
+        setSegmentPreviewPatch(hoverSnap.patch);
+        setStatus("ready");
+        setMessage("Object selected · Click ✦ Restore to remove, or click to refine.");
+        return;
+      }
       const nextPoints: SegmentPromptPoint[] = [...segmentPointsRef.current, { x: p.x, y: p.y, label }];
       void runSegmentForPoints(nextPoints);
       return;
@@ -8805,6 +8825,7 @@ export default function App() {
           segmentPointsRef.current.length === 0 &&
           sourceImageVersionRef.current === imageVersion
         ) {
+          segmentHoverResultRef.current = { x: pt.x, y: pt.y, patch: decoded.patch };
           segmentPreviewPatchRef.current = decoded.patch;
           setSegmentPreviewPatch(decoded.patch);
         }
@@ -8856,6 +8877,8 @@ export default function App() {
     const imageVersion = sourceImageVersionRef.current;
     const runEpoch = cancelEpochRef.current;
 
+    segmentHoverPendingRef.current = null;
+    segmentHoverResultRef.current = null;
     segmentPointsRef.current = nextPoints;
     setSegmentPoints(nextPoints);
 
@@ -8967,6 +8990,7 @@ export default function App() {
   function resetSegmentDraft() {
     if (busy) return;
     segmentHoverPendingRef.current = null;
+    segmentHoverResultRef.current = null;
     clearSegmentDraft();
     setSegmentPromptMode("include");
     setStatus("ready");
@@ -8986,12 +9010,16 @@ export default function App() {
     const applied = applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, selectionMode);
     if (applied) {
       if (selectionMode === "add") {
-        setMaskBounds(mergeBounds(maskBoundsRef.current, applied));
+        const merged = mergeBounds(maskBoundsRef.current, applied);
+        maskBoundsRef.current = merged;
+        setMaskBounds(merged);
       } else {
         recomputeBoundsFromMask();
       }
       pushCommand({ kind: "patch", rect: patch.rect, data: patch.data, mode: selectionMode });
     }
+    segmentHoverPendingRef.current = null;
+    segmentHoverResultRef.current = null;
     clearSegmentDraft();
     paintOverlay(null);
     setStatus("ready");
@@ -9566,6 +9594,9 @@ export default function App() {
 
     if (dustPreviewPatchRef.current) {
       applyDustPreviewMask();
+    }
+    if (segmentPreviewPatchRef.current) {
+      applySegmentMask();
     }
 
     const activeEngine = overrides?.engine ?? engine;
@@ -10628,7 +10659,11 @@ export default function App() {
   }, [workspace, activeEditSection, colorTab]);
 
   const showUndoRedoActions = workspace !== "batch" && Boolean(fileName);
-  const showStatusLine = anyBusy || progress !== null || status === "error";
+  const isObjectSelectBusy = workspace === "restore" && tool === "object" && status !== "error";
+  const showStatusLine =
+    (anyBusy && !isObjectSelectBusy) ||
+    (progress !== null && !isObjectSelectBusy) ||
+    status === "error";
   const compactSaveStatusLabel = saveStatus === "saved" ? "Saved" : saveStatusLabel;
 
   useEffect(() => {
@@ -11665,6 +11700,7 @@ export default function App() {
                       }
                       if (tool === "object" && segmentPointsRef.current.length === 0) {
                         segmentHoverPendingRef.current = null;
+                        segmentHoverResultRef.current = null;
                         segmentPreviewPatchRef.current = null;
                         setSegmentPreviewPatch(null);
                       }
@@ -11965,11 +12001,21 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      className="primary small-btn segment-apply-btn"
+                      className="segment-pill-btn"
                       onClick={applySegmentMask}
                       disabled={busy || !segmentPreviewPatch}
+                      title="Keep this object in the repair mask so you can select more areas"
                     >
-                      Apply mask
+                      + Add to mask
+                    </button>
+                    <button
+                      type="button"
+                      className="primary small-btn segment-apply-btn"
+                      onClick={() => void restore()}
+                      disabled={busy || !segmentPreviewPatch}
+                      title="Apply object mask and remove immediately"
+                    >
+                      ✦ Restore
                     </button>
                   </div>
                 )}
@@ -12593,7 +12639,7 @@ export default function App() {
                       <button
                         className={`${showResult ? "subtle" : "primary"} full-btn`}
                         onClick={() => void restore()}
-                        disabled={!fileName || !hasMask}
+                        disabled={!fileName || (!hasMask && !(tool === "object" && Boolean(segmentPreviewPatch)))}
                       >
                         {showResult ? "Re-run Restore" : "✦ Restore selection"}
                       </button>
