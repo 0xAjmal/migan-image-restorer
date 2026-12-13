@@ -10,6 +10,7 @@ import {
   MAX_PERSISTED_METADATA_BYTES,
   parseExifTiff,
   parseIccDescription,
+  parseIptcApp13,
   sanitizeExifTiff,
   serializeExtractedMetadata
 } from "./imageMetadata";
@@ -580,5 +581,73 @@ describe("imageMetadata pipeline", () => {
     expect(formatMetadataPolicyStatus(meta, "strip_all", "image/jpeg")).toBe(
       "Stripping all EXIF, IPTC, XMP & ICC metadata."
     );
+  });
+
+  it("rejects malformed extended IPTC lengths (bit 31 set and zero-byte extended length) without hanging and preserves valid extended datasets", async () => {
+    const wrapIimInApp13 = (iim: Uint8Array): Uint8Array =>
+      concatBytes(
+        enc.encode("Photoshop 3.0\0"),
+        enc.encode("8BIM"),
+        new Uint8Array([0x04, 0x04, 0x00, 0x00]),
+        new Uint8Array(u32be(iim.length)),
+        iim,
+        (iim.length & 1) !== 0 ? new Uint8Array([0]) : new Uint8Array(0)
+      );
+
+    const wrapApp13InJpeg = (app13: Uint8Array): Uint8Array =>
+      concatBytes(
+        new Uint8Array([0xff, 0xd8]),
+        new Uint8Array([0xff, 0xed, ...u16be(app13.length + 2)]),
+        app13,
+        new Uint8Array([0xff, 0xd9])
+      );
+
+    // 1. 4-byte extended length with bit 31 set (0xFFFFFFF7 -> signed -9 previously caused an infinite loop)
+    const negativeSignedExtIptc = new Uint8Array([0x1c, 0x02, 0x50, 0x80, 0x04, 0xff, 0xff, 0xff, 0xf7]);
+    const negativeApp13 = wrapIimInApp13(negativeSignedExtIptc);
+    expect(parseIptcApp13(negativeApp13)).toEqual({});
+
+    const maliciousJpeg = wrapApp13InJpeg(negativeApp13);
+    const maliciousMeta = await extractImageMetadata(maliciousJpeg, "image/jpeg");
+    expect(maliciousMeta).not.toBeNull();
+    expect(maliciousMeta!.summary.hasIptc).toBe(true);
+    expect(maliciousMeta!.summary.attribution).toBeUndefined();
+
+    // 2. Zero-byte extended length (0x8000 -> lenBytes === 0) must be rejected cleanly
+    const trailingByline = enc.encode("ShouldNotParse");
+    const zeroLenBytesIptc = concatBytes(
+      new Uint8Array([0x1c, 0x02, 0x50, 0x80, 0x00]),
+      new Uint8Array([0x1c, 0x02, 0x50, ...u16be(trailingByline.length)]),
+      trailingByline
+    );
+    expect(parseIptcApp13(wrapIimInApp13(zeroLenBytesIptc))).toEqual({});
+
+    // 3. Valid extended-length IPTC datasets (both 1-byte and 4-byte extended lengths) continue parsing
+    const bylineBytes = enc.encode("Extended Byline");
+    const creditBytes = enc.encode("Extended Credit");
+    const copyrightBytes = enc.encode("Extended Copyright");
+    const validExtendedIptc = concatBytes(
+      new Uint8Array([0x1c, 0x02, 0x50, 0x80, 0x01, bylineBytes.length]),
+      bylineBytes,
+      new Uint8Array([0x1c, 0x02, 0x6e, 0x80, 0x04, ...u32be(creditBytes.length)]),
+      creditBytes,
+      new Uint8Array([0x1c, 0x02, 0x74, 0x80, 0x02, ...u16be(copyrightBytes.length)]),
+      copyrightBytes
+    );
+    expect(parseIptcApp13(wrapIimInApp13(validExtendedIptc))).toEqual({
+      byline: "Extended Byline",
+      credit: "Extended Credit",
+      copyright: "Extended Copyright"
+    });
+
+    // 4. Benign IPTC data in minimal JPEG extracts summary.attribution === "Test"
+    const testByline = enc.encode("Test");
+    const benignIptc = concatBytes(
+      new Uint8Array([0x1c, 0x02, 0x50, ...u16be(testByline.length)]),
+      testByline
+    );
+    const benignJpeg = wrapApp13InJpeg(wrapIimInApp13(benignIptc));
+    const benignMeta = await extractImageMetadata(benignJpeg, "image/jpeg");
+    expect(benignMeta?.summary.attribution).toBe("Test");
   });
 });
