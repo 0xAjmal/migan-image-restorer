@@ -782,6 +782,9 @@ export default function App() {
   const segmentPointsRef = useRef<SegmentPromptPoint[]>([]);
   const segmentPreviewPatchRef = useRef<MaskPatch | null>(null);
   const segmentEmbeddingVersionRef = useRef<number | null>(null);
+  const segmentAutoEncodeVersionRef = useRef<number | null>(null);
+  const segmentHoverInFlightRef = useRef(false);
+  const segmentHoverPendingRef = useRef<Point | null>(null);
   const dustPreMaskRef = useRef<HTMLCanvasElement | null>(null);
   const dustPreBoundsRef = useRef<Rect | null>(null);
   const dustPreviewPatchRef = useRef<MaskPatch | null>(null);
@@ -6718,6 +6721,16 @@ export default function App() {
         const p = pointerPosition(e);
         retouchHoverPtRef.current = p;
         renderRetouchOverlay(p);
+      } else if (
+        !canPaintCutout &&
+        canPaint &&
+        tool === "object" &&
+        !spaceDown &&
+        !isHandPan &&
+        segmentPointsRef.current.length === 0 &&
+        segmentEmbeddingVersionRef.current === sourceImageVersionRef.current
+      ) {
+        runSegmentHoverPreview(pointerPosition(e));
       } else if (isFacePickerOverlayActive && !spaceDown && !isHandPan) {
         const p = pointerPosition(e);
         const hitIdx = hitTestDetectedFace(
@@ -8697,6 +8710,139 @@ export default function App() {
     });
   }
 
+  async function ensureSegmentEncoded(overrides?: { engine?: Engine }) {
+    const base = imageCanvas.current;
+    if (!base || base.width <= 0 || base.height <= 0 || busyRef.current) return;
+    const imageVersion = sourceImageVersionRef.current;
+    if (segmentEmbeddingVersionRef.current === imageVersion) return;
+
+    const activeEngine = overrides?.engine ?? engine;
+    const runEpoch = cancelEpochRef.current;
+    setBusy(true);
+    setInferenceError(null);
+    setProgress(null);
+    setStatus("running");
+    const ortPath = new URL("ort/", window.location.href).href;
+
+    try {
+      setMessage("Preparing Object Select (encoding image)…");
+      const bctx = base.getContext("2d", { willReadFrequently: true })!;
+      const imgData = bctx.getImageData(0, 0, base.width, base.height);
+      const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
+      await runSegmentEncodeTask(
+        {
+          type: "segmentEncode",
+          ortPath,
+          engine: activeEngine,
+          imageVersion,
+          width: base.width,
+          height: base.height,
+          imageRgba: rgbaCopy
+        },
+        [rgbaCopy]
+      );
+      if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
+      segmentEmbeddingVersionRef.current = imageVersion;
+      setSegmentEmbeddingCached(true);
+      setModelCacheRefreshToken(t => t + 1);
+      setStatus("ready");
+      setMessage("Object Select ready · Hover over an object to preview, click to select.");
+    } catch (err) {
+      if (isAbortError(err) || cancelEpochRef.current !== runEpoch) {
+        setStatus("ready");
+        return;
+      }
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
+      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
+      const errModelKey = err instanceof WorkerInferenceError && err.modelKey ? err.modelKey : "samEncoder";
+      setStatus("error");
+      setMessage(rawMessage);
+      setInferenceError({
+        code: errCode,
+        operation: "segment",
+        modelKey: errModelKey,
+        engine: errEngine,
+        rawMessage
+      });
+    } finally {
+      setBusy(false);
+      setProgress(null);
+    }
+  }
+
+  function runSegmentHoverPreview(pt: Point) {
+    if (
+      workspace !== "restore" ||
+      tool !== "object" ||
+      showResult ||
+      busyRef.current ||
+      segmentPointsRef.current.length > 0
+    ) {
+      return;
+    }
+    const imageVersion = sourceImageVersionRef.current;
+    if (segmentEmbeddingVersionRef.current !== imageVersion) return;
+    if (segmentHoverInFlightRef.current) {
+      segmentHoverPendingRef.current = pt;
+      return;
+    }
+
+    segmentHoverInFlightRef.current = true;
+    const ortPath = new URL("ort/", window.location.href).href;
+    void runSegmentDecodeTask({
+      type: "segmentDecode",
+      ortPath,
+      engine,
+      imageVersion,
+      points: [{ x: pt.x, y: pt.y, label: 1 }]
+    })
+      .then(decoded => {
+        if (
+          workspace === "restore" &&
+          tool === "object" &&
+          !showResult &&
+          segmentPointsRef.current.length === 0 &&
+          sourceImageVersionRef.current === imageVersion
+        ) {
+          segmentPreviewPatchRef.current = decoded.patch;
+          setSegmentPreviewPatch(decoded.patch);
+        }
+      })
+      .catch(() => {
+        // Ignore hover preview cancellations or transient errors.
+      })
+      .finally(() => {
+        segmentHoverInFlightRef.current = false;
+        const pending = segmentHoverPendingRef.current;
+        segmentHoverPendingRef.current = null;
+        if (
+          pending &&
+          segmentPointsRef.current.length === 0 &&
+          tool === "object" &&
+          workspace === "restore" &&
+          !showResult &&
+          !busyRef.current
+        ) {
+          runSegmentHoverPreview(pending);
+        }
+      });
+  }
+
+  useEffect(() => {
+    if (workspace !== "restore" || tool !== "object" || !fileName || showResult) return;
+    setSegmentPromptMode("include");
+    const imageVersion = sourceImageVersionRef.current;
+    if (
+      segmentEmbeddingVersionRef.current !== imageVersion &&
+      segmentAutoEncodeVersionRef.current !== imageVersion &&
+      !busyRef.current
+    ) {
+      segmentAutoEncodeVersionRef.current = imageVersion;
+      void ensureSegmentEncoded();
+    }
+  }, [workspace, tool, fileName, showResult, segmentEmbeddingCached]);
+
   async function runSegmentForPoints(
     nextPoints: SegmentPromptPoint[],
     overrides?: { engine?: Engine }
@@ -8820,11 +8966,13 @@ export default function App() {
 
   function resetSegmentDraft() {
     if (busy) return;
+    segmentHoverPendingRef.current = null;
     clearSegmentDraft();
+    setSegmentPromptMode("include");
     setStatus("ready");
     setMessage(
       segmentEmbeddingCached
-        ? "Object selection reset · Cached embedding ready for next click."
+        ? "Object selection reset · Hover over an object to preview, click to select."
         : "Object selection reset."
     );
   }
@@ -11515,6 +11663,11 @@ export default function App() {
                         hoveredFaceIdRef.current = null;
                         setHoveredFaceId(null);
                       }
+                      if (tool === "object" && segmentPointsRef.current.length === 0) {
+                        segmentHoverPendingRef.current = null;
+                        segmentPreviewPatchRef.current = null;
+                        setSegmentPreviewPatch(null);
+                      }
                     }}
                   />
                   {canOutpaint && (() => {
@@ -11761,7 +11914,7 @@ export default function App() {
                     role="note"
                     onPointerDown={e => e.stopPropagation()}
                   >
-                    Click any object to select it · Left-click include, right-click exclude
+                    Hover over any object to preview · Left-click to select, right-click to exclude
                   </div>
                 )}
                 {workspace === "restore" &&
