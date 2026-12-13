@@ -202,16 +202,55 @@ export function formatApproxCacheSize(bytes: number): string {
   return `~${Math.round(mb)} MB`;
 }
 
+export interface UncachedModelsSummary {
+  count: number;
+  totalBytes: number;
+}
+
+export function summarizeUncachedModels(
+  entries: readonly Pick<ModelCacheEntryStatus, "cached" | "maxBytes">[]
+): UncachedModelsSummary {
+  let count = 0;
+  let totalBytes = 0;
+  for (const entry of entries) {
+    if (!entry.cached) {
+      count += 1;
+      if (Number.isFinite(entry.maxBytes) && entry.maxBytes > 0) {
+        totalBytes += entry.maxBytes;
+      }
+    }
+  }
+  return { count, totalBytes };
+}
+
 export function getRemainingDownloadBytes(
   entries: readonly Pick<ModelCacheEntryStatus, "cached" | "maxBytes">[]
 ): number {
-  let total = 0;
-  for (const entry of entries) {
-    if (!entry.cached && Number.isFinite(entry.maxBytes) && entry.maxBytes > 0) {
-      total += entry.maxBytes;
-    }
+  return summarizeUncachedModels(entries).totalBytes;
+}
+
+export function formatModelDownloadStatus(
+  modelName: string,
+  loaded: number,
+  total: number
+): { pct: number | null; message: string } {
+  if (total > 0) {
+    const pct = Math.min(100, Math.round((loaded / total) * 100));
+    return {
+      pct,
+      message: `Downloading ${modelName} (${pct}%) — workspace tabs locked during download`
+    };
   }
-  return total;
+  if (loaded > 0) {
+    return {
+      pct: null,
+      message: `Downloading ${modelName} (${formatCacheSize(loaded)}) — workspace tabs locked during download`
+    };
+  }
+  return {
+    pct: null,
+    message: `Downloading ${modelName}… — workspace tabs locked during download`
+  };
 }
 
 async function getResponseByteLength(res: Response): Promise<number | null> {

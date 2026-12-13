@@ -5,11 +5,13 @@ import {
   deleteCachedModel,
   formatApproxCacheSize,
   formatCacheSize,
+  formatModelDownloadStatus,
   getRemainingDownloadBytes,
   inspectModelCache,
   MODEL_CACHE_NAME,
   MODEL_CATALOG,
-  MODEL_CATALOG_LIST
+  MODEL_CATALOG_LIST,
+  summarizeUncachedModels
 } from "./modelCache";
 
 describe("formatCacheSize", () => {
@@ -42,6 +44,48 @@ describe("formatApproxCacheSize and getRemainingDownloadBytes", () => {
       .reduce((sum, entry) => sum + entry.maxBytes, 0);
     expect(getRemainingDownloadBytes(entries)).toBe(expected);
     expect(formatApproxCacheSize(getRemainingDownloadBytes(entries))).toBe("~354 MB");
+  });
+
+  it("summarizes uncached model count and total remaining bytes accurately", () => {
+    const allUncached = MODEL_CATALOG_LIST.map(entry => ({
+      cached: false,
+      maxBytes: entry.maxBytes
+    }));
+    const expectedAllBytes = MODEL_CATALOG_LIST.reduce((sum, entry) => sum + entry.maxBytes, 0);
+    expect(summarizeUncachedModels(allUncached)).toEqual({
+      count: MODEL_CATALOG_LIST.length,
+      totalBytes: expectedAllBytes
+    });
+
+    const partial = MODEL_CATALOG_LIST.map(entry => ({
+      cached: entry.key === "migan" || entry.key === "span2x",
+      maxBytes: entry.maxBytes
+    }));
+    expect(summarizeUncachedModels(partial)).toEqual({
+      count: MODEL_CATALOG_LIST.length - 2,
+      totalBytes: expectedAllBytes - MODEL_CATALOG.migan.maxBytes - MODEL_CATALOG.span2x.maxBytes
+    });
+
+    const allCached = MODEL_CATALOG_LIST.map(entry => ({
+      cached: true,
+      maxBytes: entry.maxBytes
+    }));
+    expect(summarizeUncachedModels(allCached)).toEqual({ count: 0, totalBytes: 0 });
+  });
+
+  it("formats determinate and indeterminate model download status messages", () => {
+    expect(formatModelDownloadStatus("Background Cutout", 18_612_386, 44_315_205)).toEqual({
+      pct: 42,
+      message: "Downloading Background Cutout (42%) — workspace tabs locked during download"
+    });
+    expect(formatModelDownloadStatus("AI Denoise", 12 * 1024 * 1024, 0)).toEqual({
+      pct: null,
+      message: "Downloading AI Denoise (12.0 MB) — workspace tabs locked during download"
+    });
+    expect(formatModelDownloadStatus("AI Denoise", 0, 0)).toEqual({
+      pct: null,
+      message: "Downloading AI Denoise… — workspace tabs locked during download"
+    });
   });
 
   it("uses plain-language names and descriptions for all 10 catalog entries while preserving cache key", () => {

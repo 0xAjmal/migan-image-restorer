@@ -1,11 +1,10 @@
 import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  formatApproxCacheSize,
   formatCacheSize,
-  getRemainingDownloadBytes,
   inspectModelCache,
   MODEL_CACHE_NAME,
   MODEL_CATALOG,
+  summarizeUncachedModels,
   type ModelCacheInspection,
   type ModelKey
 } from "../utils/modelCache";
@@ -58,21 +57,33 @@ export function formatTriggerDownloadSummary(
   const modelName = activeDownload
     ? MODEL_CATALOG[activeDownload.key]?.name ?? activeDownload.key
     : "AI models";
+  const loadedText =
+    pct === null && activeDownload && activeDownload.loaded > 0
+      ? formatCacheSize(activeDownload.loaded)
+      : null;
 
   const badgeText = isMultiBatch
     ? pct !== null
       ? `${batchStep.current}/${batchStep.total} · ${pct}%`
+      : loadedText
+      ? `${batchStep.current}/${batchStep.total} · ${loadedText}`
       : `${batchStep.current}/${batchStep.total}`
     : pct !== null
     ? `Downloading ${pct}%`
+    : loadedText
+    ? `Downloading… (${loadedText})`
     : "Downloading…";
 
   const statusDetail = isMultiBatch
     ? pct !== null
       ? `Downloading ${modelName} (${batchStep.current} of ${batchStep.total}, ${pct}%)`
+      : loadedText
+      ? `Downloading ${modelName} (${batchStep.current} of ${batchStep.total}, ${loadedText})`
       : `Downloading ${modelName} (${batchStep.current} of ${batchStep.total})`
     : pct !== null
     ? `Downloading ${modelName} (${pct}%)`
+    : loadedText
+    ? `Downloading ${modelName} (${loadedText})`
     : `Downloading ${modelName}`;
 
   const label = `Engine & Models — ${statusDetail}`;
@@ -81,6 +92,50 @@ export function formatTriggerDownloadSummary(
     pct,
     ariaLabel: label,
     title: label
+  };
+}
+
+export interface DownloadAllLabel {
+  label: string;
+  title: string;
+  ariaLabel: string;
+}
+
+export function formatDownloadAllLabel(
+  uncachedCount: number,
+  remainingBytes: number,
+  downloadingAll: boolean
+): DownloadAllLabel {
+  if (downloadingAll) {
+    return {
+      label: "Downloading…",
+      title: "Downloading remaining AI models",
+      ariaLabel: "Downloading remaining AI models"
+    };
+  }
+  if (uncachedCount > 0 && remainingBytes > 0) {
+    const sizeText = `~${formatCacheSize(remainingBytes)}`;
+    const noun = uncachedCount === 1 ? "model" : "models";
+    const detail = `Download all ${uncachedCount} uncached ${noun} (${sizeText})`;
+    return {
+      label: `Download all (${uncachedCount} · ${sizeText})`,
+      title: detail,
+      ariaLabel: detail
+    };
+  }
+  if (uncachedCount > 0) {
+    const noun = uncachedCount === 1 ? "model" : "models";
+    const detail = `Download all ${uncachedCount} uncached ${noun}`;
+    return {
+      label: `Download all (${uncachedCount})`,
+      title: detail,
+      ariaLabel: detail
+    };
+  }
+  return {
+    label: "Download all",
+    title: "All AI models are already cached",
+    ariaLabel: "Download all"
   };
 }
 
@@ -334,14 +389,27 @@ export function ModelCachePopover({
 
   const totalCount = inspection?.entries.length ?? 0;
   const cachedCount = inspection ? inspection.entries.filter(e => e.cached).length : 0;
-  const uncachedCount = totalCount - cachedCount;
-  const remainingDownloadBytes = getRemainingDownloadBytes(inspection?.entries ?? []);
+  const { count: uncachedCount, totalBytes: remainingDownloadBytes } = summarizeUncachedModels(
+    inspection?.entries ?? []
+  );
   const isDownloading = activeDownload !== null || downloadingAll;
   const isActionLocked = busy || clearingKey !== null || isDownloading;
   const triggerDownload = formatTriggerDownloadSummary(activeDownload, downloadBatch, downloadingAll);
+  const downloadAllCopy = formatDownloadAllLabel(uncachedCount, remainingDownloadBytes, downloadingAll);
 
   return (
     <div className="models-popover-wrap" ref={wrapRef}>
+      {isDownloading && !open && (
+        <button
+          type="button"
+          className="subtle small-btn models-cancel-btn models-trigger-cancel-btn"
+          onClick={handleCancelDownload}
+          aria-label="Cancel model download"
+          title="Cancel active model download"
+        >
+          Cancel
+        </button>
+      )}
       <button
         ref={triggerRef}
         type="button"
@@ -351,6 +419,7 @@ export function ModelCachePopover({
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-controls="models-cache-popover"
+        aria-busy={isDownloading || undefined}
         aria-label={triggerDownload ? triggerDownload.ariaLabel : undefined}
         onClick={() => setOpen(v => !v)}
         title={triggerDownload ? triggerDownload.title : DEFAULT_TRIGGER_TITLE}
@@ -537,7 +606,7 @@ export function ModelCachePopover({
                           <>
                             <button
                               type="button"
-                              className="subtle small-btn models-confirm-clear-btn"
+                              className="small-btn models-confirm-clear-btn"
                               onClick={() => void handleClearOne(entry.key)}
                               disabled={isActionLocked}
                               aria-label={`Confirm clear ${entry.name} (${sizeText})`}
@@ -645,7 +714,7 @@ export function ModelCachePopover({
                 <div className="models-popover-foot-actions">
                   <button
                     type="button"
-                    className="subtle small-btn models-confirm-clear-btn"
+                    className="small-btn models-confirm-clear-btn"
                     onClick={() => void handleClearAll()}
                     disabled={cachedCount === 0 || isActionLocked}
                   >
@@ -670,12 +739,10 @@ export function ModelCachePopover({
                     className="subtle small-btn models-download-all-btn"
                     onClick={() => void handleDownloadAll()}
                     disabled={!inspection?.supported || uncachedCount === 0 || isActionLocked}
+                    title={downloadAllCopy.title}
+                    aria-label={downloadAllCopy.ariaLabel}
                   >
-                    {downloadingAll
-                      ? "Downloading…"
-                      : uncachedCount > 0 && remainingDownloadBytes > 0
-                      ? `Download all (${formatApproxCacheSize(remainingDownloadBytes)})`
-                      : "Download all"}
+                    {downloadAllCopy.label}
                   </button>
                   <button
                     type="button"

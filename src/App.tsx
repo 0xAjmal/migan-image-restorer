@@ -332,6 +332,7 @@ import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 import {
   clearAllCachedModels,
   deleteCachedModel,
+  formatModelDownloadStatus,
   MODEL_CATALOG,
   type ModelKey
 } from "./utils/modelCache";
@@ -8405,7 +8406,11 @@ export default function App() {
     onProgress?: (info: ModelDownloadProgress) => void
   ): Promise<void> {
     const ortPath = new URL("ort/", window.location.href).href;
+    const modelName = MODEL_CATALOG[modelKey]?.displayName ?? MODEL_CATALOG[modelKey]?.name ?? modelKey;
     setPrefetchingModel(true);
+    setStatus("running");
+    setProgress(null);
+    setMessage(formatModelDownloadStatus(modelName, 0, 0).message);
     try {
       await getRequestController().run<boolean>(
         { type: "prefetchModel", ortPath, modelKey },
@@ -8413,10 +8418,12 @@ export default function App() {
         {
           onMessage: msg => {
             if (msg.type === "progress") {
-              onProgress?.({
-                loaded: Number(msg.loaded) || 0,
-                total: Number(msg.total) || 0
-              });
+              const loaded = Number(msg.loaded) || 0;
+              const total = Number(msg.total) || 0;
+              onProgress?.({ loaded, total });
+              const nextStatus = formatModelDownloadStatus(modelName, loaded, total);
+              setProgress(nextStatus.pct);
+              setMessage(nextStatus.message);
               return undefined;
             }
             if (msg.type === "status" && typeof msg.message === "string") {
@@ -8425,6 +8432,7 @@ export default function App() {
                 total: -1,
                 statusText: msg.message
               });
+              setMessage(msg.message);
               return undefined;
             }
             if (msg.type === "modelPrefetched") {
@@ -8435,7 +8443,19 @@ export default function App() {
         }
       );
       setModelCacheRefreshToken(t => t + 1);
+      setStatus("ready");
+      setMessage(`Cached ${modelName} for offline use.`);
+    } catch (err) {
+      if (isAbortError(err)) {
+        setStatus("ready");
+        setMessage("Model download cancelled.");
+      } else {
+        setStatus("error");
+        setMessage(err instanceof Error ? err.message : `Failed to download ${modelName}.`);
+      }
+      throw err;
     } finally {
+      setProgress(null);
       setPrefetchingModel(false);
     }
   }

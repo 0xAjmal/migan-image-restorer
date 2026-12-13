@@ -1432,7 +1432,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 @media(max-width:760px){.inference-error-details{white-space:normal}}
 
 /* Models Cache Popover */
-.models-popover-wrap{position:relative;display:inline-flex;align-items:center}
+.models-popover-wrap{position:relative;display:inline-flex;align-items:center;gap:6px}
 .models-trigger-btn{position:relative;overflow:hidden;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
 .models-trigger-btn.active{background:var(--accent-primary-soft);color:var(--accent-primary);border-color:var(--accent-primary)}
 .models-trigger-btn.downloading{background:var(--surface-batch-active);color:var(--accent-primary);border-color:var(--border-accent-mid)}
@@ -1473,8 +1473,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .models-download-btn:hover:not(:disabled){background:var(--accent-primary-soft);border-color:var(--accent-primary)}
 .models-cancel-btn{color:var(--status-error-text);border-color:var(--status-error-border);background:var(--surface-status-error)}
 .models-cancel-btn:hover:not(:disabled){background:var(--surface-status-error);border-color:var(--status-error-text)}
-.models-confirm-clear-btn{color:var(--status-error-text);border-color:var(--status-error-text);background:var(--surface-status-error);font-weight:600}
-.models-confirm-clear-btn:hover:not(:disabled){background:var(--surface-danger);border-color:var(--surface-danger);color:var(--text-on-danger)}
+.models-confirm-clear-btn{color:var(--text-on-danger);border:1px solid var(--surface-danger);background:var(--surface-danger);font-weight:600}
+.models-confirm-clear-btn:hover:not(:disabled){background:var(--surface-danger-hover);border-color:var(--surface-danger-hover);color:var(--text-on-danger)}
 .models-confirm-cancel-btn{color:var(--text-control);border-color:var(--border-control)}
 .models-confirm-cancel-btn:hover:not(:disabled){color:var(--text-primary)}
 .models-row-progress{display:flex;flex-direction:column;gap:4px}
@@ -1499,6 +1499,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .models-download-all-btn,.models-clear-all-btn{padding:5px 10px;font-size:10px;white-space:nowrap}
 .models-download-all-btn{color:var(--accent-primary);border-color:var(--border-accent-mid)}
 .models-download-all-btn:hover:not(:disabled){background:var(--accent-primary-soft);border-color:var(--accent-primary)}
+.models-clear-all-btn{color:var(--status-error-text);border-color:var(--status-error-border);background:var(--surface-status-error)}
+.models-clear-all-btn:hover:not(:disabled){border-color:var(--status-error-text);background:var(--surface-status-error)}
 
 @media (pointer: coarse) {
   .zoom-pill button {

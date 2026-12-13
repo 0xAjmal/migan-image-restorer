@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_TRIGGER_TITLE,
   formatClearAllPrompt,
+  formatDownloadAllLabel,
   formatTriggerDownloadSummary,
   ModelCachePopover,
   resolvePopoverEscapeAction
@@ -38,6 +39,17 @@ describe("ModelCachePopover helpers", () => {
       ariaLabel: `Engine & Models — Downloading ${MODEL_CATALOG.denoise.name}`,
       title: `Engine & Models — Downloading ${MODEL_CATALOG.denoise.name}`
     });
+    const indeterminateWithBytes = formatTriggerDownloadSummary(
+      { key: "denoise", loaded: 12 * 1024 * 1024, total: 0, statusText: "Downloading…" },
+      null,
+      false
+    );
+    expect(indeterminateWithBytes).toEqual({
+      badgeText: "Downloading… (12.0 MB)",
+      pct: null,
+      ariaLabel: `Engine & Models — Downloading ${MODEL_CATALOG.denoise.name} (12.0 MB)`,
+      title: `Engine & Models — Downloading ${MODEL_CATALOG.denoise.name} (12.0 MB)`
+    });
   });
 
   it("formats multi-model bulk download badges with step count and percentage", () => {
@@ -63,6 +75,41 @@ describe("ModelCachePopover helpers", () => {
       pct: null,
       ariaLabel: "Engine & Models — Downloading AI models (3 of 9)",
       title: "Engine & Models — Downloading AI models (3 of 9)"
+    });
+
+    const bulkIndeterminateBytes = formatTriggerDownloadSummary(
+      { key: "denoise", loaded: 5 * 1024 * 1024, total: 0, statusText: "Downloading…" },
+      { current: 3, total: 9 },
+      true
+    );
+    expect(bulkIndeterminateBytes).toEqual({
+      badgeText: "3/9 · 5.0 MB",
+      pct: null,
+      ariaLabel: `Engine & Models — Downloading ${MODEL_CATALOG.denoise.name} (3 of 9, 5.0 MB)`,
+      title: `Engine & Models — Downloading ${MODEL_CATALOG.denoise.name} (3 of 9, 5.0 MB)`
+    });
+  });
+
+  it("formats Download all label, title, and aria-label with uncached count and total MB", () => {
+    expect(formatDownloadAllLabel(9, 308_242_449, false)).toEqual({
+      label: "Download all (9 · ~294.0 MB)",
+      title: "Download all 9 uncached models (~294.0 MB)",
+      ariaLabel: "Download all 9 uncached models (~294.0 MB)"
+    });
+    expect(formatDownloadAllLabel(1, 28_079_181, false)).toEqual({
+      label: "Download all (1 · ~26.8 MB)",
+      title: "Download all 1 uncached model (~26.8 MB)",
+      ariaLabel: "Download all 1 uncached model (~26.8 MB)"
+    });
+    expect(formatDownloadAllLabel(0, 0, false)).toEqual({
+      label: "Download all",
+      title: "All AI models are already cached",
+      ariaLabel: "Download all"
+    });
+    expect(formatDownloadAllLabel(5, 100_000_000, true)).toEqual({
+      label: "Downloading…",
+      title: "Downloading remaining AI models",
+      ariaLabel: "Downloading remaining AI models"
     });
   });
 
