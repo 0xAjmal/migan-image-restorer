@@ -266,6 +266,22 @@ describe("WorkerRequestController", () => {
     expect(caught.engine).toBe("webgpu");
     expect(workers[0].terminated).toBe(false);
     expect(controller.hasWorker).toBe(true);
+
+    const facePromise = controller.run<{ ok: boolean }>({ type: "detectFaces" }, [], {});
+    const faceReqId = workers[0].posted[workers[0].posted.length - 1].message.requestId as number;
+    workers[0].emitMessage({
+      type: "error",
+      requestId: faceReqId,
+      code: "network_error",
+      operation: "face_detect",
+      modelKey: "faceDetect",
+      engine: "wasm",
+      message: "HTTP 503"
+    });
+    const faceErr = await facePromise.catch(err => err);
+    expect(faceErr).toBeInstanceOf(WorkerInferenceError);
+    expect(faceErr.operation).toBe("face_detect");
+    expect(faceErr.modelKey).toBe("faceDetect");
   });
 
   it("uses cooperative cancel for external AbortSignal and rejects with custom error", async () => {

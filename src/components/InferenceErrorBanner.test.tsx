@@ -75,4 +75,19 @@ describe("InferenceErrorBanner plain-language recovery copy", () => {
     expect(html).not.toContain("ORMBG");
     expect(html).not.toContain("Failed to fetch");
   });
+
+  it("labels face_detect errors as Face detection instead of Enhance", () => {
+    const html = renderBanner({
+      code: "inference_error",
+      operation: "face_detect",
+      modelKey: "faceDetect",
+      engine: "webgpu",
+      rawMessage: "YuNet runtime failure"
+    });
+
+    expect(html).toContain("Face detection could not complete");
+    expect(html).toContain("running face detection");
+    expect(html).toContain("Switch to CPU mode &amp; Retry");
+    expect(html).not.toContain("Enhance could not complete");
+  });
 });

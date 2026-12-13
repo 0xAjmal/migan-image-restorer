@@ -506,6 +506,133 @@ describe("resolveUndoRedoAction", () => {
     expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeCutout, showResult: true }))).toBe("none");
     expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeCutout, showResult: true }))).toBe("none");
   });
+
+  it("routes Ctrl+Z and Ctrl+Y to Annotate and Redact stage history when active", () => {
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          annotateActive: true,
+          annotateHistoryIdx: 2,
+          annotateHistoryCount: 3,
+          annotateHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-annotate");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          annotateActive: true,
+          annotateHistoryIdx: 1,
+          annotateHistoryCount: 3,
+          annotateHasDrafts: true,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("redo-annotate");
+
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          redactActive: true,
+          redactHistoryIdx: 1,
+          redactHistoryCount: 2,
+          redactHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-redact");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          redactActive: true,
+          redactHistoryIdx: 0,
+          redactHistoryCount: 2,
+          redactHasDrafts: false,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("redo-redact");
+  });
+
+  it("blocks fallback to undo-edit while unapplied Annotate or Redact drafts exist, but preserves document undo when none exist", () => {
+    // At index 0 with drafts still present -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          annotateActive: true,
+          annotateHistoryIdx: 0,
+          annotateHistoryCount: 1,
+          annotateHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          redactActive: true,
+          redactHistoryIdx: 0,
+          redactHistoryCount: 1,
+          redactHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // On another Edit section while unapplied Annotate/Redact drafts exist -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          annotateActive: false,
+          redactActive: false,
+          annotateHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // At index 0 with NO unapplied drafts -> falls through to document undo-edit
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          annotateActive: true,
+          annotateHistoryIdx: 0,
+          annotateHistoryCount: 1,
+          annotateHasDrafts: false,
+          redactHasDrafts: false,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-edit");
+  });
 });
 
 describe("formatEditHistoryTooltip", () => {
