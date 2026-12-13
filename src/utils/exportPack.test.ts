@@ -6,6 +6,7 @@ import {
   buildScaleVariant,
   EXPORT_PRESETS,
   exportImagePack,
+  PRINT_PACK_PRESET_IDS,
   summarizePackTargetNotes,
   type ExportPackProgress,
   type ExportPackVariant
@@ -368,5 +369,76 @@ describe("exportImagePack", () => {
     expect(res.summaryNote).toContain("Exported 3 sizes in ZIP archive");
     expect(res.summaryNote).toContain("1 of 3 variant fitted to 500 KB");
     expect(res.summaryNote).toContain("1 of 3 variant still exceeded 500 KB");
+  });
+
+  it("exposes categorized Photo Prints and Passport & ID presets and PRINT_PACK_PRESET_IDS at 300 DPI", () => {
+    const prints = EXPORT_PRESETS.filter(p => p.category === "print");
+    const ids = EXPORT_PRESETS.filter(p => p.category === "id");
+    expect(prints.map(p => p.id)).toEqual([
+      "print-4x6",
+      "print-5x7",
+      "print-8x10",
+      "print-a4",
+      "print-letter"
+    ]);
+    expect(ids.map(p => p.id)).toEqual(["id-us-passport", "id-eu-passport"]);
+    expect(PRINT_PACK_PRESET_IDS).toEqual(["print-4x6", "print-5x7", "print-8x10"]);
+
+    const photo4x6 = EXPORT_PRESETS.find(p => p.id === "print-4x6")!;
+    expect(buildPresetVariant(photo4x6, 800, 600)).toEqual({
+      id: "preset:print-4x6",
+      label: "4×6 in Photo",
+      slug: "4x6-photo",
+      width: 1200,
+      height: 1800,
+      dpi: 300
+    });
+
+    const euId = EXPORT_PRESETS.find(p => p.id === "id-eu-passport")!;
+    expect(euId.w).toBe(413);
+    expect(euId.h).toBe(531);
+    expect(euId.dpi).toBe(300);
+    expect(euId.unit).toBe("mm");
+  });
+
+  it("forwards per-variant DPI and metadataPolicy to prepareExport for print pack exports", async () => {
+    const src = makeCanvas(2400, 3000);
+    const printVariants = PRINT_PACK_PRESET_IDS.map(id => {
+      const preset = EXPORT_PRESETS.find(p => p.id === id)!;
+      return buildPresetVariant(preset, src.width, src.height);
+    });
+
+    const seenDpis: Array<number | undefined> = [];
+    const seenPolicies: Array<string | undefined> = [];
+    const prepareExport = vi.fn(
+      async (opts: Parameters<typeof import("./exportOps").prepareExportBlob>[0]) => {
+        seenDpis.push(opts.dpi);
+        seenPolicies.push(opts.metadataPolicy);
+        return {
+          blob: makeBlob(256, opts.format),
+          width: opts.width,
+          height: opts.height,
+          effectiveQuality: opts.quality,
+          note: ""
+        };
+      }
+    );
+
+    await exportImagePack(
+      {
+        sourceCanvas: src,
+        variants: printVariants,
+        baseName: "portrait",
+        resizeMode: "fill",
+        bgColor: "#ffffff",
+        format: "image/jpeg",
+        quality: 92,
+        metadataPolicy: "strip_all"
+      },
+      { prepareExport }
+    );
+
+    expect(seenDpis).toEqual([300, 300, 300]);
+    expect(seenPolicies).toEqual(["strip_all", "strip_all", "strip_all"]);
   });
 });
