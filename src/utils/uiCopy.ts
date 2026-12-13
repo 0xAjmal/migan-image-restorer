@@ -6,6 +6,7 @@ export const APP_FOOTER_COPY =
 export type EnhanceModeKey =
   | "sharpen"
   | "sharpen_grain"
+  | "lens_blur"
   | "colorize"
   | "denoise"
   | "face_restore"
@@ -20,6 +21,7 @@ export interface EnhanceModeCopyEntry {
 export const ENHANCE_MODE_ORDER: readonly EnhanceModeKey[] = [
   "sharpen",
   "sharpen_grain",
+  "lens_blur",
   "colorize",
   "denoise",
   "face_restore",
@@ -35,6 +37,10 @@ export const ENHANCE_MODE_COPY: Record<EnhanceModeKey, EnhanceModeCopyEntry> = {
   sharpen_grain: {
     label: "Sharpen + Film Grain",
     description: "Crispens detail and adds subtle film grain for a natural finish."
+  },
+  lens_blur: {
+    label: "Lens Blur (Depth)",
+    description: "Click the photo to set focus and apply progressive depth-of-field bokeh."
   },
   colorize: {
     label: "AI Colorize (1×)",

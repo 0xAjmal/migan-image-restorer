@@ -35,6 +35,13 @@ import {
   COLORIZE_INPUT_SIZE,
   prepareColorizeInput
 } from "../utils/colorize";
+import {
+  computeDepthMapDimensions,
+  DEPTH_INPUT_SIZE,
+  normalizeDepthMap,
+  prepareDepthInput,
+  renderDepthLensBlur
+} from "../utils/lensBlur";
 import { verifyIntegrity } from "../utils/sha256";
 import {
   decodeSamLogitsToMaskPatch,
@@ -206,6 +213,14 @@ export const COLORIZE_MODEL: ModelAsset = {
   label: MODEL_CATALOG.colorize.label
 };
 
+export const DEPTH_MODEL: ModelAsset = {
+  localFile: MODEL_CATALOG.depth.localFile,
+  url: MODEL_CATALOG.depth.url,
+  sha256: MODEL_CATALOG.depth.sha256,
+  maxBytes: MODEL_CATALOG.depth.maxBytes,
+  label: MODEL_CATALOG.depth.label
+};
+
 type Engine = "webgpu" | "wasm";
 type EnhanceModelKey = keyof typeof ENHANCE_MODELS;
 
@@ -278,6 +293,33 @@ interface ColorizeRequest {
   maskRgba?: ArrayBuffer;
   sessionCreateTimeoutMs?: number;
   inferenceTimeoutMs?: number;
+}
+
+interface EstimateDepthRequest {
+  type: "estimateDepth";
+  requestId: number;
+  ortPath: string;
+  engine: Engine;
+  width: number;
+  height: number;
+  imageRgba: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
+}
+
+interface LensBlurRequest {
+  type: "lensBlur";
+  requestId: number;
+  width: number;
+  height: number;
+  imageRgba: ArrayBuffer;
+  depthMap: ArrayBuffer;
+  depthWidth: number;
+  depthHeight: number;
+  aperturePct: number;
+  focusDepthPct: number;
+  focusRangePct: number;
+  bokehBoostPct: number;
 }
 
 interface DetectFacesRequest {
@@ -381,6 +423,8 @@ type WorkerRequest =
   | FaceDetectRequest
   | FaceRestoreRequest
   | ColorizeRequest
+  | EstimateDepthRequest
+  | LensBlurRequest
   | DetectFacesRequest
   | SharpenRequest
   | HealRequest
@@ -1582,6 +1626,165 @@ async function handleColorize(msg: ColorizeRequest, onEngineResolved?: (engine: 
   }
 }
 
+async function handleEstimateDepth(msg: EstimateDepthRequest, onEngineResolved?: (engine: Engine) => void) {
+  const { width: w, height: h, requestId } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+
+  throwIfCancelled(requestId);
+  if (w <= 0 || h <= 0) {
+    throw new Error(`Invalid depth estimation dimensions: ${w} × ${h}`);
+  }
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
+
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+  const { session: initialSession, effectiveEngine: initialEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    DEPTH_MODEL,
+    sessionCreateTimeoutMs
+  );
+  onEngineResolved?.(initialEngine);
+  throwIfCancelled(requestId);
+
+  self.postMessage({
+    type: "status",
+    requestId,
+    message: `Estimating scene depth (${initialEngine.toUpperCase()}) on ${w.toLocaleString()} × ${h.toLocaleString()} image…`
+  });
+
+  const inputData = prepareDepthInput(srcRgba, w, h, DEPTH_INPUT_SIZE);
+  const inputTensor = new ort.Tensor("float32", inputData, [1, 3, DEPTH_INPUT_SIZE, DEPTH_INPUT_SIZE]);
+  let outputs: Record<string, ort.Tensor> | undefined;
+
+  try {
+    throwIfCancelled(requestId);
+    const { output, session: activeSession, effectiveEngine } = await runWithWasmFallback(
+      {
+        requestId,
+        ortPath: msg.ortPath,
+        asset: DEPTH_MODEL,
+        session: initialSession,
+        effectiveEngine: initialEngine,
+        failureLabel: "WebGPU depth estimation failed",
+        sessionCreateTimeoutMs,
+        onEngineResolved,
+        skipOnCancelOrTimeout: true
+      },
+      async (activeSess, activeEng) => {
+        throwIfCancelled(requestId);
+        const inputName = activeSess.inputNames.includes("pixel_values")
+          ? "pixel_values"
+          : activeSess.inputNames[0];
+        return runWithTimeout(
+          activeSess.run({ [inputName]: inputTensor }),
+          inferenceTimeoutMs,
+          `Depth estimation inference (${activeEng.toUpperCase()})`
+        );
+      }
+    );
+    outputs = output;
+    throwIfCancelled(requestId);
+
+    const outName = activeSession.outputNames.includes("predicted_depth")
+      ? "predicted_depth"
+      : activeSession.outputNames[0];
+    const depthTensor = outputs[outName];
+    if (!depthTensor || depthTensor.type !== "float32" || depthTensor.dims.length < 2) {
+      throw new Error(
+        `Unexpected depth output shape: ${depthTensor?.type ?? "none"} [${depthTensor?.dims?.join(", ") ?? "none"}]`
+      );
+    }
+
+    const rawH = Number(depthTensor.dims[depthTensor.dims.length - 2]);
+    const rawW = Number(depthTensor.dims[depthTensor.dims.length - 1]);
+    if (rawW <= 0 || rawH <= 0) {
+      throw new Error(`Invalid depth output dimensions: ${rawW} × ${rawH}`);
+    }
+
+    const { width: depthW, height: depthH } = computeDepthMapDimensions(w, h, DEPTH_INPUT_SIZE);
+    const normalized = normalizeDepthMap(depthTensor.data as Float32Array, rawW, rawH, depthW, depthH);
+
+    throwIfCancelled(requestId);
+    self.postMessage(
+      {
+        type: "depthResult",
+        requestId,
+        depth: normalized.buffer,
+        width: depthW,
+        height: depthH,
+        engine: effectiveEngine
+      },
+      { transfer: [normalized.buffer] }
+    );
+  } finally {
+    inputTensor.dispose();
+    if (outputs) {
+      for (const tensor of Object.values(outputs)) {
+        try {
+          tensor?.dispose();
+        } catch {
+          // Ignore disposal errors.
+        }
+      }
+    }
+  }
+}
+
+async function handleLensBlur(msg: LensBlurRequest) {
+  const {
+    requestId,
+    width: w,
+    height: h,
+    depthWidth,
+    depthHeight,
+    aperturePct,
+    focusDepthPct,
+    focusRangePct,
+    bokehBoostPct
+  } = msg;
+  throwIfCancelled(requestId);
+  if (w <= 0 || h <= 0) {
+    throw new Error(`Invalid lens blur dimensions: ${w} × ${h}`);
+  }
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
+
+  self.postMessage({
+    type: "status",
+    requestId,
+    message: `Rendering full-resolution Lens Blur on ${w.toLocaleString()} × ${h.toLocaleString()} image…`
+  });
+
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+  const depth = new Float32Array(msg.depthMap);
+  const outRgba = renderDepthLensBlur(
+    srcRgba,
+    w,
+    h,
+    depth,
+    depthWidth,
+    depthHeight,
+    { aperturePct, focusDepthPct, focusRangePct, bokehBoostPct },
+    () => isCancelled(requestId)
+  );
+  throwIfCancelled(requestId);
+  self.postMessage(
+    { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h },
+    { transfer: [outRgba.buffer] }
+  );
+}
+
 async function handleSharpen(msg: SharpenRequest) {
   const { requestId, width, height, detailPct, grainPct, imageRgba, maskRgba, rowsPerChunk } = msg;
   throwIfCancelled(requestId);
@@ -2176,6 +2379,13 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     operation = "enhance";
     modelKey = "colorize";
     activeEngine = msg.engine;
+  } else if (msg.type === "estimateDepth") {
+    operation = "enhance";
+    modelKey = "depth";
+    activeEngine = msg.engine;
+  } else if (msg.type === "lensBlur") {
+    operation = "enhance";
+    activeEngine = "wasm";
   } else if (msg.type === "faceRestore") {
     operation = "enhance";
     modelKey = Array.isArray(msg.faces) ? "faceRestore" : "faceDetect";
@@ -2225,6 +2435,10 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleFaceRestore(msg, onEngineResolved, onModelKeyChange);
     } else if (msg.type === "colorize") {
       await handleColorize(msg, onEngineResolved);
+    } else if (msg.type === "estimateDepth") {
+      await handleEstimateDepth(msg, onEngineResolved);
+    } else if (msg.type === "lensBlur") {
+      await handleLensBlur(msg);
     } else if (msg.type === "detectFaces") {
       await handleDetectFaces(msg, onEngineResolved, onModelKeyChange);
     } else if (msg.type === "sharpen") {
