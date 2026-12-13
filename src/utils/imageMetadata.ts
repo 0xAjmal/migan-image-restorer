@@ -1041,6 +1041,9 @@ function detectFormatFromBytes(bytes: Uint8Array, mimeType?: string): string {
   ) {
     return "image/webp";
   }
+  if (readTiffHeader(bytes) !== null) {
+    return "image/tiff";
+  }
   return mimeType || "application/octet-stream";
 }
 
@@ -1285,6 +1288,110 @@ function extractWebpMetadata(bytes: Uint8Array): ExtractedMetadata {
   };
 }
 
+// Tags stripped when extracting compact EXIF from standalone TIFF / TIFF-based RAW files
+const TIFF_IMAGE_DATA_TAGS = new Set([
+  0x0111, // StripOffsets
+  0x0117, // StripByteCounts
+  0x0120, // FreeOffsets
+  0x0121, // FreeByteCounts
+  0x0144, // TileOffsets
+  0x0145, // TileByteCounts
+  0x014a, // SubIFDs
+  0x0201, // JPEGInterchangeFormat
+  0x0202, // JPEGInterchangeFormatLength
+  0x02bc, // XMLPacket (XMP - stored separately)
+  0x83bb, // IPTC/NAA (stored separately)
+  0x8773 // InterColorProfile (ICC - stored separately)
+]);
+
+const MAX_TIFF_EXIF_TAG_BYTES = 64 * 1024;
+
+function extractTiffMetadata(bytes: Uint8Array, sourceFormat: string): ExtractedMetadata | null {
+  const header = readTiffHeader(bytes);
+  if (!header) return null;
+
+  const ifd0 = parseIfdEntries(bytes, header.ifd0Offset, header.le);
+  if (!ifd0) return null;
+
+  let icc: Uint8Array | undefined;
+  let iptc: Uint8Array | undefined;
+  let xmp: Uint8Array | undefined;
+  const rootEntries: BuiltIfdNode["entries"] = [];
+
+  for (const entry of ifd0.entries) {
+    if (entry.tag === 0x8773) {
+      if (entry.valueBytes.length > 0) {
+        icc = entry.valueBytes.slice();
+      }
+      continue;
+    }
+    if (entry.tag === 0x83bb) {
+      if (entry.valueBytes.length > 0) {
+        iptc = entry.valueBytes.slice();
+      }
+      continue;
+    }
+    if (entry.tag === 0x02bc) {
+      if (entry.valueBytes.length > 0) {
+        xmp = entry.valueBytes.slice();
+      }
+      continue;
+    }
+    if (entry.tag === 0x8769) {
+      const exifOffset = readEntryU32(entry, header.le);
+      if (exifOffset !== undefined) {
+        const exifNode = buildSubIfdNode(bytes, exifOffset, header.le, 1);
+        if (exifNode && exifNode.entries.length > 0) {
+          rootEntries.push({ kind: "subifd", tag: 0x8769, child: exifNode });
+        }
+      }
+      continue;
+    }
+    if (entry.tag === 0x8825) {
+      const gpsOffset = readEntryU32(entry, header.le);
+      if (gpsOffset !== undefined) {
+        const gpsNode = buildSubIfdNode(bytes, gpsOffset, header.le, 1);
+        if (gpsNode && gpsNode.entries.length > 0) {
+          rootEntries.push({ kind: "subifd", tag: 0x8825, child: gpsNode });
+        }
+      }
+      continue;
+    }
+    if (TIFF_IMAGE_DATA_TAGS.has(entry.tag)) {
+      continue;
+    }
+    if (entry.valueBytes.byteLength > MAX_TIFF_EXIF_TAG_BYTES) {
+      continue;
+    }
+
+    rootEntries.push({
+      kind: "data",
+      tag: entry.tag,
+      type: entry.type,
+      count: entry.count,
+      valueBytes: entry.valueBytes
+    });
+  }
+
+  let exif: Uint8Array | undefined;
+  if (rootEntries.length > 0) {
+    rootEntries.sort((a, b) => a.tag - b.tag);
+    exif = serializeIfdTree({ entries: rootEntries }, header.le);
+  }
+
+  const built = buildSummary({ exif, iptc, xmp, icc });
+  return {
+    sourceFormat,
+    exif,
+    iptc,
+    xmp,
+    icc,
+    summary: built.summary,
+    totalBytes: computeTotalBytes({ exif, iptc, xmp, icc }),
+    malformed: built.malformed || undefined
+  };
+}
+
 export async function extractImageMetadata(
   input: Blob | ArrayBuffer | Uint8Array,
   mimeType?: string
@@ -1311,6 +1418,9 @@ export async function extractImageMetadata(
   }
   if (format === "image/webp") {
     return extractWebpMetadata(bytes);
+  }
+  if (format === "image/tiff") {
+    return extractTiffMetadata(bytes, resolvedMime || format);
   }
 
   return null;

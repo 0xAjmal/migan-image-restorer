@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { MAX_SOURCE_PIXELS } from "../types/document";
 import {
+  classifyImageFile,
   computeFitDimensions,
+  getCameraRawLabel,
   getUnsupportedFormatGuidance,
+  isNativeRasterFile,
   isSupportedImageFile,
   resolveImageFormatLabel,
   resolveImageMimeType,
-  routeDroppedFiles
+  routeDroppedFiles,
+  SUPPORTED_RASTER_IMAGE_ACCEPT
 } from "./fileImport";
 
 function makeFile(name: string, type = ""): File {
@@ -14,15 +18,59 @@ function makeFile(name: string, type = ""): File {
 }
 
 describe("image file detection and MIME fallback", () => {
-  it("accepts image MIME types and extension-matched images with empty MIME types", () => {
+  it("accepts standard rasters, TIFF, SVG, and Camera RAW files", () => {
     expect(isSupportedImageFile(makeFile("photo.png", "image/png"))).toBe(true);
     expect(isSupportedImageFile(makeFile("photo.png", ""))).toBe(true);
     expect(isSupportedImageFile(makeFile("PHOTO.JPG", ""))).toBe(true);
     expect(isSupportedImageFile(makeFile("scan.jpeg", ""))).toBe(true);
     expect(isSupportedImageFile(makeFile("hero.webp", ""))).toBe(true);
     expect(isSupportedImageFile(makeFile("bitmap.bmp", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("scan.tif", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("scan.tiff", "image/tiff"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("logo.svg", "image/svg+xml"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("logo.svg", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("DSC04821.ARW", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("IMG_001.CR2", "application/octet-stream"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("IMG_002.CR3", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("DSC_100.NEF", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("photo.dng", "image/x-adobe-dng"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("photo.orf", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("photo.rw2", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("photo.raf", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("photo.pef", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("photo.srw", ""))).toBe(true);
     expect(isSupportedImageFile(makeFile("notes.txt", ""))).toBe(false);
     expect(isSupportedImageFile(makeFile("archive.kroma", ""))).toBe(false);
+    expect(isSupportedImageFile(makeFile("favicon.ico", "image/x-icon"))).toBe(false);
+  });
+
+  it("classifies native rasters, RAW, TIFF, and SVG accurately (including spoofed SVG MIME and TIFF-labeled DNG)", () => {
+    expect(classifyImageFile(makeFile("photo.png", "image/png"))).toBe("native");
+    expect(isNativeRasterFile(makeFile("photo.png", "image/png"))).toBe(true);
+
+    expect(classifyImageFile(makeFile("scan.tiff", "image/tiff"))).toBe("tiff");
+    expect(isNativeRasterFile(makeFile("scan.tiff", "image/tiff"))).toBe(false);
+
+    // macOS often reports DNG/ARW with image/tiff MIME; extension must route to RAW
+    expect(classifyImageFile(makeFile("shot.dng", "image/tiff"))).toBe("raw");
+    expect(classifyImageFile(makeFile("DSC04821.ARW", ""))).toBe("raw");
+    expect(getCameraRawLabel(makeFile("DSC04821.ARW", ""))).toBe("Sony RAW (ARW)");
+
+    // Spoofed .png with image/svg+xml MIME must still route through SVG sanitizer
+    expect(classifyImageFile(makeFile("spoofed.png", "image/svg+xml"))).toBe("svg");
+    expect(classifyImageFile(makeFile("spoofed.png", "IMAGE/SVG+XML; charset=utf-8"))).toBe("svg");
+    expect(isNativeRasterFile(makeFile("logo.svg", "image/svg+xml"))).toBe(false);
+  });
+
+  it("includes TIFF, SVG, and Camera RAW extensions in SUPPORTED_RASTER_IMAGE_ACCEPT", () => {
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain("image/tiff");
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain(".tiff");
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain("image/svg+xml");
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain(".svg");
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain(".arw");
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain(".dng");
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain(".cr2");
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain(".nef");
   });
 
   it("derives fallback MIME types and format labels when file.type is empty", () => {
@@ -38,33 +86,17 @@ describe("image file detection and MIME fallback", () => {
     expect(resolveImageMimeType(makeFile("icon.bmp", ""))).toBe("image/bmp");
     expect(resolveImageFormatLabel(makeFile("icon.bmp", ""))).toBe("BMP");
 
+    expect(resolveImageMimeType(makeFile("scan.tif", ""))).toBe("image/tiff");
+    expect(resolveImageFormatLabel(makeFile("scan.tif", ""))).toBe("TIFF");
+
+    expect(resolveImageMimeType(makeFile("vector.svg", ""))).toBe("image/svg+xml");
+    expect(resolveImageFormatLabel(makeFile("vector.svg", ""))).toBe("SVG");
+
+    expect(resolveImageMimeType(makeFile("DSC04821.ARW", ""))).toBe("image/x-sony-arw");
+    expect(resolveImageFormatLabel(makeFile("DSC04821.ARW", ""))).toBe("ARW");
+
     expect(resolveImageMimeType(makeFile("custom.bin", "image/avif; charset=binary"))).toBe("image/avif");
     expect(resolveImageFormatLabel(makeFile("custom.bin", "image/avif"))).toBe("AVIF");
-  });
-
-  it("rejects image/svg+xml and other non-raster MIME types even with raster filenames", () => {
-    const svgMarkup =
-      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#000"/></svg>';
-    const svgFile = new File([svgMarkup], "sample.svg", { type: "image/svg+xml" });
-    const spoofedPngSvg = new File([svgMarkup], "sample.png", { type: "image/svg+xml" });
-    const parameterizedSvg = new File([svgMarkup], "sample.png", {
-      type: "IMAGE/SVG+XML; charset=utf-8"
-    });
-    const emptyTypeSvg = new File([svgMarkup], "sample.svg", { type: "" });
-    const tiffFile = makeFile("scan.tiff", "image/tiff");
-    const icoFile = makeFile("favicon.ico", "image/x-icon");
-
-    expect(isSupportedImageFile(svgFile)).toBe(false);
-    expect(isSupportedImageFile(spoofedPngSvg)).toBe(false);
-    expect(isSupportedImageFile(parameterizedSvg)).toBe(false);
-    expect(isSupportedImageFile(emptyTypeSvg)).toBe(false);
-    expect(isSupportedImageFile(tiffFile)).toBe(false);
-    expect(isSupportedImageFile(icoFile)).toBe(false);
-
-    expect(resolveImageMimeType(svgFile)).not.toBe("image/svg+xml");
-    expect(resolveImageMimeType(spoofedPngSvg)).not.toBe("image/svg+xml");
-    expect(resolveImageMimeType(parameterizedSvg)).not.toBe("image/svg+xml");
-    expect(resolveImageMimeType(emptyTypeSvg)).not.toBe("image/svg+xml");
   });
 
   it("accepts all allowlisted raster MIME types including with MIME parameters", () => {
@@ -113,12 +145,15 @@ describe("routeDroppedFiles", () => {
     });
   });
 
-  it("routes two or more images to open-batch with skippedCount 0", () => {
+  it("routes mixed RAW, TIFF, SVG, PNG, and JPG drops into batch without rejecting valid files", () => {
     const a = makeFile("a.png", "image/png");
     const b = makeFile("b.jpg", "");
-    expect(routeDroppedFiles([a, b], { busy: false, batchRunning: false })).toEqual({
+    const c = makeFile("scan.tiff", "image/tiff");
+    const d = makeFile("logo.svg", "image/svg+xml");
+    const e = makeFile("shot.arw", "");
+    expect(routeDroppedFiles([a, b, c, d, e], { busy: false, batchRunning: false })).toEqual({
       action: "open-batch",
-      files: [a, b],
+      files: [a, b, c, d, e],
       skippedCount: 0
     });
   });
@@ -141,47 +176,16 @@ describe("routeDroppedFiles", () => {
     );
     expect(result.action).toBe("unsupported");
   });
-
-  it("rejects image/svg+xml files in multi-file drops even with .png filenames", () => {
-    const svgMarkup =
-      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#000"/></svg>';
-    const svg1 = new File([svgMarkup], "sample.svg", { type: "image/svg+xml" });
-    const svg2 = new File([svgMarkup], "sample-2.svg", { type: "image/svg+xml" });
-    const spoofedPng = new File([svgMarkup], "spoofed.png", { type: "image/svg+xml" });
-
-    expect(routeDroppedFiles([svg1, svg2], { busy: false, batchRunning: false }).action).toBe(
-      "unsupported"
-    );
-    expect(routeDroppedFiles([svg1, spoofedPng], { busy: false, batchRunning: false }).action).toBe(
-      "unsupported"
-    );
-
-    const validPng = makeFile("valid.png", "image/png");
-    expect(
-      routeDroppedFiles([svg1, validPng, spoofedPng], { busy: false, batchRunning: false })
-    ).toEqual({
-      action: "open-batch",
-      files: [validPng],
-      skippedCount: 2
-    });
-  });
 });
 
 describe("getUnsupportedFormatGuidance", () => {
-  it("returns format-specific conversion guidance for HEIC, HEIF, TIFF, PSD, and RAW files", () => {
+  it("returns format-specific conversion guidance for still-unsupported HEIC, HEIF, and PSD files", () => {
     const cases: Array<[File, RegExp]> = [
       [makeFile("IMG_1234.HEIC", ""), /HEIC.*PNG, JPG, or WebP/i],
       [makeFile("photo.bin", "image/heic"), /HEIC.*PNG, JPG, or WebP/i],
       [makeFile("burst.heif", "image/heif"), /HEIF.*PNG, JPG, or WebP/i],
-      [makeFile("scan.tiff", "image/tiff"), /TIFF.*PNG, JPG, or WebP/i],
-      [makeFile("scan.tif", ""), /TIFF.*PNG, JPG, or WebP/i],
       [makeFile("mockup.psd", "image/vnd.adobe.photoshop"), /PSD.*PNG, JPG, or WebP/i],
-      [makeFile("poster.psd", ""), /PSD.*PNG, JPG, or WebP/i],
-      [makeFile("shot.CR2", ""), /CR2.*PNG, JPG, or WebP/i],
-      [makeFile("shot.NEF", ""), /NEF.*PNG, JPG, or WebP/i],
-      [makeFile("shot.ARW", ""), /ARW.*PNG, JPG, or WebP/i],
-      [makeFile("shot.dng", "image/x-adobe-dng"), /DNG.*PNG, JPG, or WebP/i],
-      [makeFile("camera.bin", "image/x-nikon-nef"), /Camera RAW.*PNG, JPG, or WebP/i]
+      [makeFile("poster.psd", ""), /PSD.*PNG, JPG, or WebP/i]
     ];
 
     for (const [file, pattern] of cases) {
@@ -189,10 +193,14 @@ describe("getUnsupportedFormatGuidance", () => {
     }
   });
 
-  it("returns null for supported web formats and unrelated files", () => {
+  it("returns null for supported formats (including RAW, TIFF, SVG) and unrelated files", () => {
     expect(getUnsupportedFormatGuidance(makeFile("photo.png", "image/png"))).toBeNull();
     expect(getUnsupportedFormatGuidance(makeFile("photo.jpg", "image/jpeg"))).toBeNull();
     expect(getUnsupportedFormatGuidance(makeFile("photo.webp", "image/webp"))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("scan.tiff", "image/tiff"))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("logo.svg", "image/svg+xml"))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("shot.ARW", ""))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("shot.dng", "image/x-adobe-dng"))).toBeNull();
     expect(getUnsupportedFormatGuidance(makeFile("notes.txt", "text/plain"))).toBeNull();
   });
 });
