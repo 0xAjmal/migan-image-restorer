@@ -16,6 +16,7 @@ import {
 import {
   BatchCancelledError,
   BatchQueueRunner,
+  BATCH_IMPORT_CONCURRENCY,
   BATCH_WATERMARK_LOGO_MAX_BYTES,
   computeBatchEtaMs,
   computeBatchProgressPct,
@@ -26,9 +27,12 @@ import {
   DEFAULT_BATCH_RECIPE,
   defaultApplyWatermark,
   formatBatchEta,
+  inspectFileForQueue,
+  inspectFilesForQueue,
   isBatchItemOutdated,
   normalizeHexColor,
   resolveEffectiveBg,
+  type BatchImportEntry,
   type BatchItemUpdate,
   type BatchQueueItem,
   type BatchRecipe
@@ -2576,6 +2580,438 @@ describe("cached logo digest, cached logo validation, and debounced active recip
 
       vi.advanceTimersByTime(ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS);
       expect(setItemSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("inspectFileForQueue", () => {
+  function setupThumbCanvasMock(options?: { throwOnDraw?: boolean }) {
+    const createdCanvases: Array<{
+      width: number;
+      height: number;
+      drawCalls: unknown[][];
+      toBlobCalls: Array<{ type?: string; quality?: number }>;
+    }> = [];
+    const origDocument = globalThis.document;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+
+    let blobUrlCounter = 0;
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+
+    URL.createObjectURL = vi.fn(() => {
+      const url = `blob:mock-${++blobUrlCounter}`;
+      createdUrls.push(url);
+      return url;
+    });
+    URL.revokeObjectURL = vi.fn((url: string) => {
+      revokedUrls.push(url);
+    });
+
+    (globalThis as unknown as { document: unknown }).document = {
+      createElement: vi.fn((tag: string) => {
+        if (tag !== "canvas") throw new Error(`Unexpected tag: ${tag}`);
+        const record = {
+          width: 0,
+          height: 0,
+          drawCalls: [] as unknown[][],
+          toBlobCalls: [] as Array<{ type?: string; quality?: number }>
+        };
+        createdCanvases.push(record);
+        const canvas = {
+          get width() {
+            return record.width;
+          },
+          set width(v: number) {
+            record.width = v;
+          },
+          get height() {
+            return record.height;
+          },
+          set height(v: number) {
+            record.height = v;
+          },
+          getContext: vi.fn(() => ({
+            imageSmoothingEnabled: false,
+            imageSmoothingQuality: "low",
+            drawImage: vi.fn((...args: unknown[]) => {
+              record.drawCalls.push(args);
+              if (options?.throwOnDraw && record.drawCalls.length === 1) {
+                throw new Error("drawImage failed");
+              }
+            })
+          })),
+          toBlob: vi.fn((cb: BlobCallback, type?: string, quality?: number) => {
+            record.toBlobCalls.push({ type, quality });
+            cb(new Blob([new Uint8Array([1, 2, 3])], { type: type ?? "image/jpeg" }));
+          })
+        };
+        return canvas;
+      })
+    };
+
+    return {
+      createdCanvases,
+      createdUrls,
+      revokedUrls,
+      restore() {
+        (globalThis as unknown as { document: unknown }).document = origDocument;
+        URL.createObjectURL = origCreateObjectURL;
+        URL.revokeObjectURL = origRevokeObjectURL;
+      }
+    };
+  }
+
+  it("decodes via createImageBitmap, draws a 96px JPEG thumbnail, and closes the bitmap in finally", async () => {
+    const env = setupThumbCanvasMock();
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    const closeSpy = vi.fn();
+    const fakeBitmap = {
+      width: 2400,
+      height: 1200,
+      close: closeSpy
+    } as unknown as ImageBitmap;
+    const createImageBitmapSpy = vi.fn(async () => fakeBitmap);
+    (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap = createImageBitmapSpy;
+
+    try {
+      const file = new File([new Uint8Array([1, 2, 3])], "photo.jpg", { type: "image/jpeg" });
+      const meta = await inspectFileForQueue(file, 96);
+
+      expect(createImageBitmapSpy).toHaveBeenCalledTimes(1);
+      expect(createImageBitmapSpy).toHaveBeenCalledWith(file);
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(meta).toEqual({
+        width: 2400,
+        height: 1200,
+        thumbnailUrl: "blob:mock-1"
+      });
+      expect(env.createdCanvases).toHaveLength(1);
+      expect(env.createdCanvases[0].drawCalls[0]).toEqual([fakeBitmap, 0, 0, 96, 48]);
+      expect(env.createdCanvases[0].toBlobCalls[0]).toEqual({ type: "image/jpeg", quality: 0.75 });
+      // Temporary thumbnail canvas must be released after toBlob
+      expect(env.createdCanvases[0].width).toBe(0);
+      expect(env.createdCanvases[0].height).toBe(0);
+    } finally {
+      (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap = origCreateImageBitmap;
+      env.restore();
+    }
+  });
+
+  it("falls back to HTMLImageElement when createImageBitmap is unavailable", async () => {
+    const env = setupThumbCanvasMock();
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    const origImage = globalThis.Image;
+    (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap = undefined;
+
+    class MockImage {
+      naturalWidth = 1600;
+      naturalHeight = 800;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    (globalThis as unknown as { Image: unknown }).Image = MockImage;
+
+    try {
+      const file = new File([new Uint8Array([4, 5, 6])], "fallback.png", { type: "image/png" });
+      const meta = await inspectFileForQueue(file, 96);
+
+      expect(meta).toEqual({
+        width: 1600,
+        height: 800,
+        thumbnailUrl: "blob:mock-2"
+      });
+      // Source object URL is revoked while thumbnail object URL is returned
+      expect(env.revokedUrls).toEqual(["blob:mock-1"]);
+      expect(env.createdCanvases).toHaveLength(1);
+      expect(env.createdCanvases[0].width).toBe(0);
+      expect(env.createdCanvases[0].height).toBe(0);
+    } finally {
+      (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap = origCreateImageBitmap;
+      (globalThis as unknown as { Image: unknown }).Image = origImage;
+      env.restore();
+    }
+  });
+
+  it("closes bitmap and falls back to HTMLImageElement when createImageBitmap throws or fails", async () => {
+    const env = setupThumbCanvasMock();
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    const origImage = globalThis.Image;
+    const createImageBitmapSpy = vi.fn(async () => {
+      throw new Error("Unsupported bitmap decode");
+    });
+    (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap = createImageBitmapSpy;
+
+    class MockImage {
+      naturalWidth = 640;
+      naturalHeight = 480;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    (globalThis as unknown as { Image: unknown }).Image = MockImage;
+
+    try {
+      const file = new File([new Uint8Array([7, 8, 9])], "weird.bmp", { type: "image/bmp" });
+      const meta = await inspectFileForQueue(file, 96);
+
+      expect(createImageBitmapSpy).toHaveBeenCalledTimes(1);
+      expect(meta).toEqual({
+        width: 640,
+        height: 480,
+        thumbnailUrl: "blob:mock-2"
+      });
+      expect(env.revokedUrls).toEqual(["blob:mock-1"]);
+    } finally {
+      (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap = origCreateImageBitmap;
+      (globalThis as unknown as { Image: unknown }).Image = origImage;
+      env.restore();
+    }
+  });
+
+  it("rejects unsupported file types without attempting decode", async () => {
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    const createImageBitmapSpy = vi.fn();
+    (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap = createImageBitmapSpy;
+
+    try {
+      const badFile = new File([new Uint8Array([1, 2])], "notes.txt", { type: "text/plain" });
+      await expect(inspectFileForQueue(badFile)).rejects.toThrow(
+        'Unsupported image file "notes.txt".'
+      );
+      expect(createImageBitmapSpy).not.toHaveBeenCalled();
+    } finally {
+      (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap = origCreateImageBitmap;
+    }
+  });
+});
+
+describe("inspectFilesForQueue", () => {
+  function makeEntries(count: number): BatchImportEntry[] {
+    return Array.from({ length: count }, (_, idx) => ({
+      id: `batch-${idx + 1}`,
+      file: new File([new Uint8Array([idx + 1])], `img-${idx + 1}.jpg`, { type: "image/jpeg" })
+    }));
+  }
+
+  it("enforces bounded concurrency, preserves input order, and emits progressive contiguous flushes", async () => {
+    const entries = makeEntries(10);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const resolvers = new Map<string, () => void>();
+    const flushedBatches: string[][] = [];
+
+    const inspectFile = vi.fn((file: File) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise<{ width: number; height: number; thumbnailUrl: string }>(resolve => {
+        resolvers.set(file.name, () => {
+          inFlight -= 1;
+          resolve({
+            width: 800,
+            height: 600,
+            thumbnailUrl: `blob:${file.name}`
+          });
+        });
+      });
+    });
+
+    const promise = inspectFilesForQueue(entries, {
+      concurrency: BATCH_IMPORT_CONCURRENCY,
+      inspectFile,
+      onBatchReady: batch => {
+        flushedBatches.push(batch.map(item => item.id));
+      }
+    });
+
+    // Only BATCH_IMPORT_CONCURRENCY (4) workers should be active initially
+    expect(inFlight).toBe(BATCH_IMPORT_CONCURRENCY);
+    expect(maxInFlight).toBe(BATCH_IMPORT_CONCURRENCY);
+
+    // Finish index 1 and 2 before index 0 -> no flush yet because index 0 is still pending
+    resolvers.get("img-2.jpg")!();
+    resolvers.get("img-3.jpg")!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(flushedBatches).toEqual([]);
+    expect(maxInFlight).toBe(BATCH_IMPORT_CONCURRENCY);
+
+    // Finish index 0 -> flushes contiguous [batch-1, batch-2, batch-3] in exact input order
+    resolvers.get("img-1.jpg")!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(flushedBatches).toEqual([["batch-1", "batch-2", "batch-3"]]);
+
+    // Finish remaining files as workers pull them
+    while (resolvers.size > 0) {
+      const pending = Array.from(resolvers.entries());
+      for (const [name, done] of pending) {
+        resolvers.delete(name);
+        done();
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    const result = await promise;
+    expect(maxInFlight).toBe(BATCH_IMPORT_CONCURRENCY);
+    expect(result.map(item => item.id)).toEqual(entries.map(entry => entry.id));
+    expect(flushedBatches.length).toBeGreaterThan(1);
+    expect(flushedBatches.flat()).toEqual(entries.map(entry => entry.id));
+  });
+
+  it("isolates per-file decode errors without aborting sibling files", async () => {
+    const entries = makeEntries(5);
+    const flushed: BatchQueueItem[] = [];
+
+    const result = await inspectFilesForQueue(entries, {
+      concurrency: 4,
+      inspectFile: async file => {
+        if (file.name === "img-2.jpg" || file.name === "img-4.jpg") {
+          throw new Error(`Corrupt header in ${file.name}`);
+        }
+        return { width: 1024, height: 768, thumbnailUrl: `blob:${file.name}` };
+      },
+      onBatchReady: batch => flushed.push(...batch)
+    });
+
+    expect(result.map(item => item.id)).toEqual([
+      "batch-1",
+      "batch-2",
+      "batch-3",
+      "batch-4",
+      "batch-5"
+    ]);
+    expect(flushed.map(item => item.id)).toEqual(result.map(item => item.id));
+    expect(result[0].status).toBe("queued");
+    expect(result[1].status).toBe("error");
+    expect(result[1].error).toBe("Corrupt header in img-2.jpg");
+    expect(result[1].thumbnailUrl).toBe("");
+    expect(result[2].status).toBe("queued");
+    expect(result[3].status).toBe("error");
+    expect(result[3].error).toBe("Corrupt header in img-4.jpg");
+    expect(result[4].status).toBe("queued");
+  });
+
+  it("discards cancelled in-flight and buffered results and revokes their thumbnail URLs", async () => {
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const revokedUrls: string[] = [];
+    URL.revokeObjectURL = vi.fn((url: string) => {
+      revokedUrls.push(url);
+    });
+
+    try {
+      const entries = makeEntries(6);
+      let cancelled = false;
+      const resolvers = new Map<string, () => void>();
+      const flushedIds: string[] = [];
+
+      const promise = inspectFilesForQueue(entries, {
+        concurrency: 4,
+        isCancelled: () => cancelled,
+        inspectFile: file =>
+          new Promise(resolve => {
+            resolvers.set(file.name, () => {
+              resolve({ width: 500, height: 500, thumbnailUrl: `blob:${file.name}` });
+            });
+          }),
+        onBatchReady: batch => {
+          flushedIds.push(...batch.map(item => item.id));
+        }
+      });
+
+      // img-2 finishes while img-1 is still pending -> buffered at results[1], not yet flushed.
+      // Worker 1 immediately pulls img-5 into flight.
+      resolvers.get("img-2.jpg")!();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(flushedIds).toEqual([]);
+      expect(resolvers.has("img-5.jpg")).toBe(true);
+
+      // User clears the batch queue mid-import
+      cancelled = true;
+
+      // Remaining in-flight decodes finish after cancellation
+      resolvers.get("img-1.jpg")!();
+      resolvers.get("img-3.jpg")!();
+      resolvers.get("img-4.jpg")!();
+      resolvers.get("img-5.jpg")!();
+
+      const result = await promise;
+      expect(flushedIds).toEqual([]);
+      expect(result).toEqual([]);
+      // All five decoded thumbnails (buffered img-2 + in-flight img-1, img-3, img-4, img-5) must be revoked
+      expect(revokedUrls.sort()).toEqual([
+        "blob:img-1.jpg",
+        "blob:img-2.jpg",
+        "blob:img-3.jpg",
+        "blob:img-4.jpg",
+        "blob:img-5.jpg"
+      ]);
+      // Workers must not have started img-6 after cancellation
+      expect(resolvers.has("img-6.jpg")).toBe(false);
+    } finally {
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it("reduces multi-file import latency and time-to-first-item versus serial execution", async () => {
+    vi.useFakeTimers();
+    try {
+      const entries = makeEntries(12);
+      const decodeMs = 50;
+
+      const makeTimedInspect = () => (file: File) =>
+        new Promise<{ width: number; height: number; thumbnailUrl: string }>(resolve => {
+          setTimeout(() => {
+            resolve({ width: 1200, height: 900, thumbnailUrl: `blob:${file.name}` });
+          }, decodeMs);
+        });
+
+      // Before: serial execution (concurrency = 1, waiting until end for monolithic flush)
+      const serialStart = Date.now();
+      const serialPromise = inspectFilesForQueue(entries, {
+        concurrency: 1,
+        inspectFile: makeTimedInspect()
+      });
+      await vi.advanceTimersByTimeAsync(entries.length * decodeMs);
+      const serialItems = await serialPromise;
+      const serialElapsedMs = Date.now() - serialStart;
+
+      // After: bounded parallel pool (concurrency = 4) with progressive flushes
+      const parallelStart = Date.now();
+      let firstFlushElapsedMs = -1;
+      let flushCount = 0;
+      const parallelPromise = inspectFilesForQueue(entries, {
+        concurrency: BATCH_IMPORT_CONCURRENCY,
+        inspectFile: makeTimedInspect(),
+        onBatchReady: () => {
+          flushCount += 1;
+          if (firstFlushElapsedMs < 0) {
+            firstFlushElapsedMs = Date.now() - parallelStart;
+          }
+        }
+      });
+      await vi.advanceTimersByTimeAsync(
+        Math.ceil(entries.length / BATCH_IMPORT_CONCURRENCY) * decodeMs
+      );
+      const parallelItems = await parallelPromise;
+      const parallelElapsedMs = Date.now() - parallelStart;
+
+      expect(serialItems.map(i => i.id)).toEqual(parallelItems.map(i => i.id));
+      expect(serialElapsedMs).toBe(600);
+      expect(parallelElapsedMs).toBe(150);
+      expect(parallelElapsedMs).toBeLessThan(serialElapsedMs / 3);
+      expect(firstFlushElapsedMs).toBe(50);
+      expect(flushCount).toBeGreaterThanOrEqual(3);
     } finally {
       vi.useRealTimers();
     }
