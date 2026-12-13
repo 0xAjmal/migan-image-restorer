@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   applyHomographyPoint,
   composeGeometryHomography,
@@ -7,12 +7,16 @@ import {
   createDefaultDewarpQuad,
   hitTestPerspectiveHandle,
   invertMatrix3x3,
+  isAffineHomography,
   isDewarpQuadModified,
   multiplyMatrix3x3,
   solveHomography,
   validateQuad,
+  warpPerspectiveCanvas,
   warpPerspectiveRgba,
-  type Quad
+  type Matrix3x3,
+  type Quad,
+  type WarpCanvasScratch
 } from "./perspective";
 
 describe("perspective geometry engine", () => {
@@ -351,6 +355,247 @@ describe("perspective geometry engine", () => {
       expect(isDewarpQuadModified(def, 500, 400)).toBe(false);
       const moved: Quad = [{ x: 12, y: 5 }, def[1], def[2], def[3]];
       expect(isDewarpQuadModified(moved, 500, 400)).toBe(true);
+    });
+  });
+
+  describe("affine fast path & buffer reuse", () => {
+    it("detects pure affine homographies vs projective keystone and 4-corner dewarp", () => {
+      const rotAuto = composeGeometryHomography(400, 300, {
+        straightenDeg: 14.5,
+        verticalKeystone: 0,
+        horizontalKeystone: 0,
+        dewarpEnabled: false,
+        dewarpQuad: null,
+        edgeFill: "auto-crop"
+      });
+      expect(isAffineHomography(rotAuto.srcToDst)).toBe(true);
+      expect(isAffineHomography(rotAuto.dstToSrc)).toBe(true);
+
+      const rotTransparent = composeGeometryHomography(400, 300, {
+        straightenDeg: -45,
+        verticalKeystone: 0,
+        horizontalKeystone: 0,
+        dewarpEnabled: false,
+        dewarpQuad: null,
+        edgeFill: "transparent"
+      });
+      expect(isAffineHomography(rotTransparent.srcToDst)).toBe(true);
+      expect(isAffineHomography(rotTransparent.dstToSrc)).toBe(true);
+
+      const keystone = composeGeometryHomography(400, 300, {
+        straightenDeg: 0,
+        verticalKeystone: 15,
+        horizontalKeystone: 0,
+        dewarpEnabled: false,
+        dewarpQuad: null,
+        edgeFill: "auto-crop"
+      });
+      expect(isAffineHomography(keystone.srcToDst)).toBe(false);
+      expect(isAffineHomography(keystone.dstToSrc)).toBe(false);
+
+      const dewarp = composeGeometryHomography(400, 300, {
+        straightenDeg: 0,
+        verticalKeystone: 0,
+        horizontalKeystone: 0,
+        dewarpEnabled: true,
+        dewarpQuad: [
+          { x: 20, y: 15 },
+          { x: 370, y: 30 },
+          { x: 390, y: 280 },
+          { x: 10, y: 270 }
+        ],
+        edgeFill: "transparent"
+      });
+      expect(isAffineHomography(dewarp.srcToDst)).toBe(false);
+      expect(isAffineHomography(dewarp.dstToSrc)).toBe(false);
+    });
+
+    it("routes pure Straighten through Canvas 2D setTransform + drawImage without calling getImageData", () => {
+      const composed = composeGeometryHomography(200, 120, {
+        straightenDeg: 12,
+        verticalKeystone: 0,
+        horizontalKeystone: 0,
+        dewarpEnabled: false,
+        dewarpQuad: null,
+        edgeFill: "transparent"
+      });
+
+      const getImageDataSpy = vi.fn();
+      const mockSrc = {
+        width: 200,
+        height: 120,
+        getContext: () => ({ getImageData: getImageDataSpy })
+      } as unknown as HTMLCanvasElement;
+
+      const setTransformSpy = vi.fn();
+      const clearRectSpy = vi.fn();
+      const drawImageSpy = vi.fn();
+      const putImageDataSpy = vi.fn();
+
+      const scratchCanvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          imageSmoothingEnabled: false,
+          imageSmoothingQuality: "low",
+          setTransform: setTransformSpy,
+          clearRect: clearRectSpy,
+          drawImage: drawImageSpy,
+          putImageData: putImageDataSpy
+        })
+      } as unknown as HTMLCanvasElement;
+
+      const scratch: WarpCanvasScratch = { canvas: scratchCanvas, imageData: null };
+      const out = warpPerspectiveCanvas(
+        mockSrc,
+        composed.dstToSrc,
+        composed.outWidth,
+        composed.outHeight,
+        { srcToDst: composed.srcToDst, scratch }
+      );
+
+      expect(out).toBe(scratchCanvas);
+      expect(out.width).toBe(composed.outWidth);
+      expect(out.height).toBe(composed.outHeight);
+      expect(getImageDataSpy).not.toHaveBeenCalled();
+      expect(putImageDataSpy).not.toHaveBeenCalled();
+      expect(clearRectSpy).toHaveBeenCalledWith(0, 0, composed.outWidth, composed.outHeight);
+      expect(drawImageSpy).toHaveBeenCalledWith(mockSrc, 0, 0);
+
+      // Verify setTransform sequence: identity clear -> affine srcToDst -> identity reset
+      expect(setTransformSpy).toHaveBeenCalledTimes(3);
+      expect(setTransformSpy.mock.calls[0]).toEqual([1, 0, 0, 1, 0, 0]);
+      const invH8 = 1 / composed.srcToDst[8];
+      expect(setTransformSpy.mock.calls[1]).toEqual([
+        composed.srcToDst[0] * invH8,
+        composed.srcToDst[3] * invH8,
+        composed.srcToDst[1] * invH8,
+        composed.srcToDst[4] * invH8,
+        composed.srcToDst[2] * invH8,
+        composed.srcToDst[5] * invH8
+      ]);
+      expect(setTransformSpy.mock.calls[2]).toEqual([1, 0, 0, 1, 0, 0]);
+    });
+
+    it("reuses scratch canvas and ImageData across repeated projective warpPerspectiveCanvas calls", () => {
+      const w = 40;
+      const h = 30;
+      const srcPixels = new Uint8ClampedArray(w * h * 4);
+      srcPixels.fill(180);
+
+      const mockSrc = {
+        width: w,
+        height: h,
+        getContext: () => ({
+          getImageData: () => ({ width: w, height: h, data: srcPixels })
+        })
+      } as unknown as HTMLCanvasElement;
+
+      let createImageDataCount = 0;
+      const putImageDataSpy = vi.fn();
+      const scratchCanvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          createImageData: (cw: number, ch: number) => {
+            createImageDataCount += 1;
+            return { width: cw, height: ch, data: new Uint8ClampedArray(cw * ch * 4) } as ImageData;
+          },
+          putImageData: putImageDataSpy
+        })
+      } as unknown as HTMLCanvasElement;
+
+      const scratch: WarpCanvasScratch = { canvas: scratchCanvas, imageData: null };
+      const c1 = composeGeometryHomography(w, h, {
+        straightenDeg: 0,
+        verticalKeystone: 15,
+        horizontalKeystone: 0,
+        dewarpEnabled: false,
+        dewarpQuad: null,
+        edgeFill: "transparent"
+      });
+      const c2 = composeGeometryHomography(w, h, {
+        straightenDeg: 0,
+        verticalKeystone: -20,
+        horizontalKeystone: 10,
+        dewarpEnabled: false,
+        dewarpQuad: null,
+        edgeFill: "transparent"
+      });
+
+      const out1 = warpPerspectiveCanvas(mockSrc, c1.dstToSrc, c1.outWidth, c1.outHeight, {
+        srcToDst: c1.srcToDst,
+        scratch
+      });
+      const firstImgData = scratch.imageData;
+      const out2 = warpPerspectiveCanvas(mockSrc, c2.dstToSrc, c2.outWidth, c2.outHeight, {
+        srcToDst: c2.srcToDst,
+        scratch
+      });
+
+      expect(out1).toBe(scratchCanvas);
+      expect(out2).toBe(scratchCanvas);
+      expect(createImageDataCount).toBe(1);
+      expect(scratch.imageData).toBe(firstImgData);
+      expect(putImageDataSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it("reuses outBuffer in warpPerspectiveRgba with zero stale pixels on transparent corners", () => {
+      const w = 64;
+      const h = 48;
+      const src = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < src.length; i += 4) {
+        src[i] = (i * 5) & 255;
+        src[i + 1] = (i * 9) & 255;
+        src[i + 2] = (i * 17) & 255;
+        src[i + 3] = 255;
+      }
+
+      // Test both affine and projective transforms with pre-polluted outBuffer
+      const cases: Array<{ label: string; dstToSrc: Matrix3x3; outW: number; outH: number }> = [];
+      const affine = composeGeometryHomography(w, h, {
+        straightenDeg: 22,
+        verticalKeystone: 0,
+        horizontalKeystone: 0,
+        dewarpEnabled: false,
+        dewarpQuad: null,
+        edgeFill: "transparent"
+      });
+      cases.push({ label: "affine", dstToSrc: affine.dstToSrc, outW: affine.outWidth, outH: affine.outHeight });
+
+      const projective = composeGeometryHomography(w, h, {
+        straightenDeg: 18,
+        verticalKeystone: 25,
+        horizontalKeystone: -15,
+        dewarpEnabled: false,
+        dewarpQuad: null,
+        edgeFill: "transparent"
+      });
+      cases.push({
+        label: "projective",
+        dstToSrc: projective.dstToSrc,
+        outW: projective.outWidth,
+        outH: projective.outHeight
+      });
+
+      for (const tc of cases) {
+        const fresh = warpPerspectiveRgba(src, w, h, tc.dstToSrc, tc.outW, tc.outH);
+        const dirtyBuf = new Uint8ClampedArray(tc.outW * tc.outH * 4);
+        dirtyBuf.fill(255);
+        const reused = warpPerspectiveRgba(src, w, h, tc.dstToSrc, tc.outW, tc.outH, dirtyBuf);
+        expect(reused).toBe(dirtyBuf);
+        expect(reused).toEqual(fresh);
+        let transparentCount = 0;
+        for (let i = 0; i < reused.length; i += 4) {
+          if (reused[i + 3] === 0) {
+            transparentCount += 1;
+            expect(reused[i]).toBe(0);
+            expect(reused[i + 1]).toBe(0);
+            expect(reused[i + 2]).toBe(0);
+          }
+        }
+        expect(transparentCount).toBeGreaterThan(0);
+      }
     });
   });
 });
