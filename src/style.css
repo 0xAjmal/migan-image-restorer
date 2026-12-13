@@ -1250,7 +1250,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-head-actions{display:inline-flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0}
 .batch-retry-failed-btn{padding:3px 9px;font:500 11px 'DM Sans';border-color:var(--status-error-border);color:var(--status-error-text)}
 .batch-retry-failed-btn:hover:not(:disabled){background:var(--surface-batch-error);border-color:var(--status-error-text)}
-.batch-text-btn{background:transparent;color:var(--text-muted);padding:3px 6px;font:11px 'DM Sans';font-weight:500;text-transform:none;letter-spacing:0}
+.batch-text-btn{min-height:var(--target-min-size);background:transparent;color:var(--text-muted);padding:3px 6px;font:11px 'DM Sans';font-weight:500;text-transform:none;letter-spacing:0;display:inline-flex;align-items:center}
 .batch-text-btn:hover:not(:disabled){color:var(--text-primary)}
 .batch-confirm-group{display:inline-flex;align-items:center;gap:6px;text-transform:none;letter-spacing:0}
 .batch-confirm-btn,.confirm-danger-btn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.36);color:var(--status-amber-text);border-radius:6px;padding:4px 10px;font:500 11px 'DM Sans';text-transform:none;letter-spacing:0;transition:background .15s,border-color .15s}
@@ -1321,7 +1321,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 
 /* Inspector & Preset Bar */
 .batch-inspector{max-height:660px;padding:14px;display:flex;flex-direction:column;justify-content:space-between;gap:12px}
-.batch-recipe-scroll{display:flex;flex-direction:column;gap:10px;overflow-y:auto;padding-right:2px}
+.batch-recipe-scroll{display:flex;flex-direction:column;gap:10px;overflow-y:auto;padding-right:2px;padding-bottom:4px}
 .batch-recipe-heading{font:10px 'DM Mono';letter-spacing:1.2px;color:var(--text-muted);text-transform:uppercase;padding:0 2px}
 .batch-preset-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 .batch-preset-select{flex:1 1 120px;min-width:0;padding:6px 8px;border-radius:8px;background:var(--surface-input);border:1px solid var(--border-decorative);color:var(--text-bright);font-size:12px}
@@ -1364,15 +1364,17 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-logo-thumb{width:24px;height:24px;border-radius:5px;object-fit:contain;border:1px solid var(--border-decorative);flex-shrink:0}
 .batch-logo-name{font-size:11.5px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .batch-logo-chip-actions{display:flex;align-items:center;gap:4px;margin-left:auto;flex-shrink:0}
-.batch-logo-replace-btn{padding:2px 6px;border:0;background:transparent;color:var(--accent-primary);font-size:11px;font-weight:500;cursor:pointer}
+.batch-logo-replace-btn{min-height:var(--target-min-size);padding:2px 6px;border:0;background:transparent;color:var(--accent-primary);font-size:11px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center}
 .batch-logo-replace-btn:hover:not(:disabled){text-decoration:underline}
 .batch-color-chip{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--text-secondary)}
-.batch-color-chip input[type="color"],.batch-swatch-input{width:22px;height:22px;padding:1px;border-radius:5px;border:1px solid var(--border-control);background:var(--surface-input);cursor:pointer}
+.batch-color-chip input[type="color"],.batch-swatch-input{width:var(--target-min-size);height:var(--target-min-size);min-width:var(--target-min-size);min-height:var(--target-min-size);padding:1px;border-radius:5px;border:1px solid var(--border-control);background:var(--surface-input);cursor:pointer}
 .batch-hex-inline{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--text-primary)}
-.batch-hex-text{width:68px;padding:2px 6px;border-radius:5px;background:var(--surface-input);border:1px solid var(--border-decorative);color:var(--text-bright);font:10px 'DM Mono';text-transform:uppercase}
-.batch-switch{width:34px;height:19px;padding:1px;border:1px solid var(--border-control);border-radius:99px;background:var(--surface-pill-active);display:inline-flex;align-items:center;justify-content:flex-start;transition:background .15s,border-color .15s}
-.batch-switch.on{background:var(--accent-primary);border-color:var(--accent-primary);justify-content:flex-end}
-.batch-switch-knob{width:15px;height:15px;border-radius:50%;background:var(--text-heading);display:block}
+.batch-hex-text{width:68px;min-height:var(--target-min-size);padding:2px 6px;border-radius:5px;background:var(--surface-input);border:1px solid var(--border-decorative);color:var(--text-bright);font:10px 'DM Mono';text-transform:uppercase}
+.batch-switch{position:relative;min-width:max(34px,var(--target-min-size));min-height:var(--target-min-size);padding:0 2px;border:0;border-radius:99px;background:transparent;display:inline-flex;align-items:center;justify-content:flex-start;flex-shrink:0}
+.batch-switch::before{content:"";position:absolute;left:0;top:50%;transform:translateY(-50%);width:34px;height:19px;border:1px solid var(--border-control);border-radius:99px;background:var(--surface-pill-active);transition:background .15s,border-color .15s;pointer-events:none}
+.batch-switch.on{justify-content:flex-end}
+.batch-switch.on::before{background:var(--accent-primary);border-color:var(--accent-primary)}
+.batch-switch-knob{position:relative;z-index:1;width:15px;height:15px;border-radius:50%;background:var(--text-heading);display:block}
 .batch-switch.on .batch-switch-knob{background:var(--text-on-accent)}
 .batch-kv-list{display:flex;flex-direction:column;gap:6px;font-size:11px}
 .batch-kv{display:flex;align-items:center;justify-content:space-between;gap:8px}
@@ -1957,6 +1959,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   .studio-body--empty .empty-state { position: static; inset: auto; width: 100%; overflow: visible; }
   .base-canvas, .preview-canvas, .overlay-canvas, .result-image { max-height: clamp(220px, calc(42vh - 20px), 340px); }
   .insp-actions { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border-control); background: var(--surface-panel); box-shadow: var(--shadow-modal); }
+  .batch-inspector { padding-bottom: calc(120px + env(safe-area-inset-bottom, 0px)); }
   .empty-state-inner { gap: 16px; }
   .empty-dropzone-card { padding: 20px 16px; }
   .sample-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
