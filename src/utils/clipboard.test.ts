@@ -363,10 +363,12 @@ describe("extractImageUrlFromClipboardEvent", () => {
 });
 
 describe("fetchImageFromUrl and readImageFromClipboard URL fallback", () => {
-  it("fetches an https:// image with mode: cors and returns a named File", async () => {
+  it("fetches an https:// image with mode: cors, credentials: omit, and an AbortSignal", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       expect(String(input)).toBe("https://images.example.com/gallery/cat.webp");
       expect(init?.mode).toBe("cors");
+      expect(init?.credentials).toBe("omit");
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
       return new Response(new Uint8Array([1, 2, 3, 4]), {
         status: 200,
         headers: { "content-type": "image/webp" }
@@ -377,6 +379,7 @@ describe("fetchImageFromUrl and readImageFromClipboard URL fallback", () => {
     expect(file).toBeInstanceOf(File);
     expect(file.name).toBe("cat.webp");
     expect(file.type).toBe("image/webp");
+    expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4]));
   });
 
   it("rejects non-HTTPS URLs without calling fetch", async () => {
@@ -399,6 +402,223 @@ describe("fetchImageFromUrl and readImageFromClipboard URL fallback", () => {
       code: "no-image",
       message: expect.stringContaining("did not return an image")
     });
+  });
+
+  it("rejects image/svg+xml responses with credentials: omit and cancels the stream before reading", async () => {
+    let capturedInit: RequestInit | undefined;
+    let pullCalls = 0;
+    let cancelCalls = 0;
+    const svgStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pullCalls += 1;
+          controller.enqueue(new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>'));
+          controller.close();
+        },
+        cancel() {
+          cancelCalls += 1;
+        }
+      },
+      { highWaterMark: 0 }
+    );
+
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedInit = init;
+      return new Response(svgStream, {
+        status: 200,
+        headers: { "content-type": "image/svg+xml; charset=utf-8" }
+      });
+    });
+
+    await expect(fetchImageFromUrl("https://example.test/vector.svg", fetchMock)).rejects.toMatchObject({
+      name: "ClipboardError",
+      code: "no-image"
+    });
+    expect(capturedInit?.credentials).toBe("omit");
+    expect(cancelCalls).toBe(1);
+    expect(pullCalls).toBe(0);
+  });
+
+  it("rejects image/svg+xml URLs reached via readImageFromClipboard fallback", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.credentials).toBe("omit");
+      return new Response('<svg xmlns="http://www.w3.org/2000/svg"></svg>', {
+        status: 200,
+        headers: { "content-type": "image/svg+xml" }
+      });
+    });
+    const nav: NavigatorClipboardLike = {
+      clipboard: {
+        read: async () => [
+          {
+            types: ["text/plain"],
+            getType: async () => new Blob(["https://cdn.example.com/vector.svg"], { type: "text/plain" })
+          }
+        ]
+      }
+    };
+
+    await expect(readImageFromClipboard(nav, fetchMock)).rejects.toMatchObject({
+      name: "ClipboardError",
+      code: "no-image"
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects oversized Content-Length responses before reading the body", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let pullCalls = 0;
+    let cancelCalls = 0;
+    const oversizedStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pullCalls += 1;
+          controller.enqueue(new Uint8Array(1024));
+        },
+        cancel() {
+          cancelCalls += 1;
+        }
+      },
+      { highWaterMark: 0 }
+    );
+
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Response(oversizedStream, {
+        status: 200,
+        headers: {
+          "content-type": "image/png",
+          "content-length": String(110 * 1024 * 1024)
+        }
+      });
+    });
+
+    await expect(fetchImageFromUrl("https://example.test/oversized.png", fetchMock)).rejects.toMatchObject({
+      name: "ClipboardError",
+      code: "fetch-failed",
+      message: expect.stringMatching(/maximum allowed size/i)
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(cancelCalls).toBe(1);
+    expect(pullCalls).toBe(0);
+  });
+
+  it("loads all allowed raster MIME types under the byte limit", async () => {
+    const allowedTypes = [
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "image/bmp",
+      "image/gif",
+      "image/avif"
+    ] as const;
+
+    for (const mimeType of allowedTypes) {
+      const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        expect(init?.credentials).toBe("omit");
+        return new Response(new Uint8Array([10, 20, 30]), {
+          status: 200,
+          headers: { "content-type": `${mimeType}; charset=binary` }
+        });
+      });
+      const file = await fetchImageFromUrl("https://example.test/sample", fetchMock);
+      expect(file.type).toBe(mimeType);
+      expect(file.size).toBe(3);
+    }
+  });
+
+  it("aborts and cancels oversized chunked streams without buffering the full payload", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let chunksPulled = 0;
+    let cancelCalls = 0;
+    const chunkSize = 1024 * 1024; // 1 MiB per chunk, total would be 110 MiB
+    const totalChunks = 110;
+    const chunkedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunksPulled >= totalChunks) {
+          controller.close();
+          return;
+        }
+        chunksPulled += 1;
+        controller.enqueue(new Uint8Array(chunkSize));
+      },
+      cancel() {
+        cancelCalls += 1;
+      }
+    });
+
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Response(chunkedStream, {
+        status: 200,
+        headers: {
+          "content-type": "image/png",
+          // Spoofed small Content-Length must not bypass streaming byte cap
+          "content-length": "1024"
+        }
+      });
+    });
+
+    await expect(fetchImageFromUrl("https://example.test/chunked-110mib.png", fetchMock)).rejects.toMatchObject({
+      name: "ClipboardError",
+      code: "fetch-failed",
+      message: expect.stringMatching(/maximum allowed size/i)
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(cancelCalls).toBe(1);
+    // Should abort at 51 MiB (51 chunks), well before 110 chunks
+    expect(chunksPulled).toBeLessThan(60);
+  });
+
+  it("enforces maxBytes on Response mocks without a body stream via arrayBuffer()", async () => {
+    const fetchMock = vi.fn(async () => {
+      const mockResponse = {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "image/png" }),
+        body: null,
+        arrayBuffer: async () => new Uint8Array(2048).buffer
+      };
+      return mockResponse as unknown as Response;
+    });
+
+    await expect(
+      fetchImageFromUrl("https://example.test/no-body.png", fetchMock, { maxBytes: 1024 })
+    ).rejects.toMatchObject({
+      name: "ClipboardError",
+      code: "fetch-failed",
+      message: expect.stringMatching(/maximum allowed size/i)
+    });
+  });
+
+  it("aborts and throws a clear ClipboardError when the request exceeds timeoutMs", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+          });
+        });
+      });
+
+      const pending = fetchImageFromUrl("https://slow.example.test/photo.png", fetchMock, {
+        timeoutMs: 500
+      });
+      const assertion = expect(pending).rejects.toMatchObject({
+        name: "ClipboardError",
+        code: "fetch-failed",
+        message: expect.stringMatching(/timed out/i)
+      });
+
+      await vi.advanceTimersByTimeAsync(500);
+      await assertion;
+      expect(capturedSignal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("throws a CORS/network guidance ClipboardError when fetch rejects", async () => {
