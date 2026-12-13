@@ -1124,6 +1124,111 @@ function edt1d(
 }
 
 /**
+ * Computes the exact O(w*h) 2D squared Euclidean distance field from foreground pixels in `matte`
+ * into `outDistSq` (0 on foreground pixels, squared pixel distance elsewhere, or `EDT_INF` everywhere
+ * if `matte` is completely empty). Returns `true` when at least one foreground pixel exists.
+ * Zero per-frame allocations when `scratch` buffers (`edtTmp`, `edtV`, `edtZ`) are supplied.
+ */
+export function computeMatteDistanceFieldInto(
+  matte: Uint8ClampedArray,
+  outDistSq: Float32Array,
+  w: number,
+  h: number,
+  scratch?: OutlineScratch
+): boolean {
+  const total = w * h;
+  if (total <= 0) {
+    return false;
+  }
+
+  let anyForeground = false;
+  for (let i = 0; i < total; i++) {
+    if (matte[i] >= 128) {
+      outDistSq[i] = 0;
+      anyForeground = true;
+    } else {
+      outDistSq[i] = EDT_INF;
+    }
+  }
+
+  if (!anyForeground) {
+    // Fallback for soft mattes whose maximum alpha is < 128
+    for (let i = 0; i < total; i++) {
+      if (matte[i] > 0) {
+        outDistSq[i] = 0;
+        anyForeground = true;
+      }
+    }
+    if (!anyForeground) {
+      return false;
+    }
+  }
+
+  const maxDim = Math.max(w, h);
+  const tmp =
+    scratch?.edtTmp && scratch.edtTmp.length >= total ? scratch.edtTmp : new Float32Array(total);
+  const v = scratch?.edtV && scratch.edtV.length >= maxDim ? scratch.edtV : new Int32Array(maxDim);
+  const z =
+    scratch?.edtZ && scratch.edtZ.length >= maxDim + 1 ? scratch.edtZ : new Float32Array(maxDim + 1);
+
+  // Pass 1: columns
+  for (let x = 0; x < w; x++) {
+    edt1d(outDistSq, x, w, tmp, x, w, h, v, z);
+  }
+
+  // Pass 2: rows
+  for (let y = 0; y < h; y++) {
+    const rowOffset = y * w;
+    edt1d(tmp, rowOffset, 1, outDistSq, rowOffset, 1, w, v, z);
+  }
+
+  return true;
+}
+
+/**
+ * Thresholds a precomputed 2D squared-distance field (`distSqGrid`) into an anti-aliased
+ * circular dilation alpha mask [0..255] of radius `widthPx`, overwriting every pixel in `outAlpha`.
+ */
+export function thresholdOutlineDistanceFieldInto(
+  distSqGrid: Float32Array,
+  matte: Uint8ClampedArray,
+  outAlpha: Uint8ClampedArray,
+  w: number,
+  h: number,
+  widthPx: number
+): Uint8ClampedArray {
+  const total = w * h;
+  if (total <= 0) {
+    return outAlpha;
+  }
+  if (widthPx <= 0) {
+    outAlpha.fill(0, 0, total);
+    return outAlpha;
+  }
+
+  const outerLimit = widthPx + 0.5;
+  const outerLimitSq = outerLimit * outerLimit;
+  const innerSolid = Math.max(0, widthPx - 0.5);
+  const innerSolidSq = innerSolid * innerSolid;
+
+  for (let i = 0; i < total; i++) {
+    const distSq = distSqGrid[i];
+    if (distSq <= innerSolidSq) {
+      outAlpha[i] = 255;
+    } else if (distSq < outerLimitSq) {
+      const dist = Math.sqrt(distSq);
+      const cov = Math.max(0, Math.min(1, outerLimit - dist));
+      const dilated = Math.round(cov * 255);
+      outAlpha[i] = Math.max(dilated, matte[i]);
+    } else {
+      outAlpha[i] = matte[i];
+    }
+  }
+
+  return outAlpha;
+}
+
+/**
  * Generates a smooth, anti-aliased circular dilation alpha mask [0..255] around `matte`
  * using an exact O(w*h) 2D Euclidean Distance Transform. Zero per-frame allocations when
  * `scratch` buffers are supplied.
@@ -1137,72 +1242,19 @@ export function createOutlineAlphaInto(
   scratch?: OutlineScratch
 ): Uint8ClampedArray {
   const total = w * h;
-  outAlpha.fill(0, 0, total);
   if (widthPx <= 0 || total <= 0) {
+    if (total > 0) outAlpha.fill(0, 0, total);
     return outAlpha;
   }
 
-  const maxDim = Math.max(w, h);
   const grid =
     scratch?.edtGrid && scratch.edtGrid.length >= total ? scratch.edtGrid : new Float32Array(total);
-  const tmp =
-    scratch?.edtTmp && scratch.edtTmp.length >= total ? scratch.edtTmp : new Float32Array(total);
-  const v = scratch?.edtV && scratch.edtV.length >= maxDim ? scratch.edtV : new Int32Array(maxDim);
-  const z =
-    scratch?.edtZ && scratch.edtZ.length >= maxDim + 1 ? scratch.edtZ : new Float32Array(maxDim + 1);
-
-  let anyForeground = false;
-  for (let i = 0; i < total; i++) {
-    if (matte[i] >= 128) {
-      grid[i] = 0;
-      anyForeground = true;
-    } else {
-      grid[i] = EDT_INF;
-    }
+  if (!computeMatteDistanceFieldInto(matte, grid, w, h, scratch)) {
+    outAlpha.fill(0, 0, total);
+    return outAlpha;
   }
 
-  if (!anyForeground) {
-    // Fallback for soft mattes whose maximum alpha is < 128
-    for (let i = 0; i < total; i++) {
-      if (matte[i] > 0) {
-        grid[i] = 0;
-        anyForeground = true;
-      }
-    }
-    if (!anyForeground) return outAlpha;
-  }
-
-  // Pass 1: columns
-  for (let x = 0; x < w; x++) {
-    edt1d(grid, x, w, tmp, x, w, h, v, z);
-  }
-
-  // Pass 2: rows
-  for (let y = 0; y < h; y++) {
-    const rowOffset = y * w;
-    edt1d(tmp, rowOffset, 1, grid, rowOffset, 1, w, v, z);
-  }
-
-  const outerLimit = widthPx + 0.5;
-  const outerLimitSq = outerLimit * outerLimit;
-  const innerSolid = Math.max(0, widthPx - 0.5);
-  const innerSolidSq = innerSolid * innerSolid;
-
-  for (let i = 0; i < total; i++) {
-    const distSq = grid[i];
-    if (distSq <= innerSolidSq) {
-      outAlpha[i] = 255;
-    } else if (distSq < outerLimitSq) {
-      const dist = Math.sqrt(distSq);
-      const cov = Math.max(0, Math.min(1, outerLimit - dist));
-      const dilated = Math.round(cov * 255);
-      outAlpha[i] = Math.max(dilated, matte[i]);
-    } else if (matte[i] > 0) {
-      outAlpha[i] = matte[i];
-    }
-  }
-
-  return outAlpha;
+  return thresholdOutlineDistanceFieldInto(grid, matte, outAlpha, w, h, widthPx);
 }
 
 /**
@@ -1551,6 +1603,17 @@ export function createCutoutPreviewContext(
   let lastBgCanvasW = 0;
   let lastBgCanvasH = 0;
 
+  let edtGridValid = false;
+  let outlineAlphaValid = false;
+  let lastOutlineWidth = Number.NaN;
+  let lastTransformActive = false;
+  let lastTransformOffsetX = 0;
+  let lastTransformOffsetY = 0;
+  let lastTransformScale = 1;
+  let lastTransformRotationDeg = 0;
+  let lastTransformFlipH = false;
+  let lastTransformFlipV = false;
+
   function ensureBuffers(nextW: number, nextH: number) {
     if (
       width === nextW &&
@@ -1631,6 +1694,9 @@ export function createCutoutPreviewContext(
 
     matteValid = false;
     decontamValid = false;
+    edtGridValid = false;
+    outlineAlphaValid = false;
+    lastOutlineWidth = Number.NaN;
     blurredSourceRgba = null;
     lastBlurRadius = -1;
 
@@ -1680,6 +1746,9 @@ export function createCutoutPreviewContext(
 
     matteValid = false;
     decontamValid = false;
+    edtGridValid = false;
+    outlineAlphaValid = false;
+    lastOutlineWidth = Number.NaN;
     blurredSourceRgba = null;
     lastBlurRadius = -1;
   }
@@ -1777,6 +1846,9 @@ export function createCutoutPreviewContext(
     touchupVersion += 1;
     matteValid = false;
     decontamValid = false;
+    edtGridValid = false;
+    outlineAlphaValid = false;
+    lastOutlineWidth = Number.NaN;
   }
 
   function render(
@@ -1836,6 +1908,9 @@ export function createCutoutPreviewContext(
       matteValid = true;
       sourceMatteBoundsValid = false;
       decontamValid = false;
+      edtGridValid = false;
+      outlineAlphaValid = false;
+      lastOutlineWidth = Number.NaN;
       lastFeatherPx = featherPx;
       lastThresholdPct = thresholdPct;
       lastShiftEdgePx = shiftEdgePx;
@@ -1918,6 +1993,42 @@ export function createCutoutPreviewContext(
           }
         : undefined;
 
+      const transformActive = !isIdentityCutoutTransform(scaledTransform);
+      const tOffsetX = transformActive && scaledTransform ? scaledTransform.offsetX : 0;
+      const tOffsetY = transformActive && scaledTransform ? scaledTransform.offsetY : 0;
+      const tScale = transformActive && scaledTransform ? scaledTransform.scale : 1;
+      const tRotationDeg = transformActive && scaledTransform ? scaledTransform.rotationDeg : 0;
+      const tFlipH = transformActive && scaledTransform ? Boolean(scaledTransform.flipH) : false;
+      const tFlipV = transformActive && scaledTransform ? Boolean(scaledTransform.flipV) : false;
+
+      if (
+        lastTransformActive !== transformActive ||
+        lastTransformOffsetX !== tOffsetX ||
+        lastTransformOffsetY !== tOffsetY ||
+        lastTransformScale !== tScale ||
+        lastTransformRotationDeg !== tRotationDeg ||
+        lastTransformFlipH !== tFlipH ||
+        lastTransformFlipV !== tFlipV
+      ) {
+        edtGridValid = false;
+        outlineAlphaValid = false;
+        lastOutlineWidth = Number.NaN;
+        lastTransformActive = transformActive;
+        lastTransformOffsetX = tOffsetX;
+        lastTransformOffsetY = tOffsetY;
+        lastTransformScale = tScale;
+        lastTransformRotationDeg = tRotationDeg;
+        lastTransformFlipH = tFlipH;
+        lastTransformFlipV = tFlipV;
+      }
+
+      const outlineActive = Boolean(
+        scaledOutline && scaledOutline.enabled && scaledOutline.width > 0 && scaledOutline.opacity > 0
+      );
+      if (outlineActive && scaledOutline && lastOutlineWidth !== scaledOutline.width) {
+        outlineAlphaValid = false;
+      }
+
       compositeCutoutRgbaInto(
         fgRgba,
         matte,
@@ -1945,9 +2056,17 @@ export function createCutoutPreviewContext(
           edtGrid: edtGrid!,
           edtTmp: edtTmp!,
           edtV: edtV!,
-          edtZ: edtZ!
+          edtZ: edtZ!,
+          edtGridValid,
+          outlineAlphaValid
         }
       );
+
+      if (outlineActive && scaledOutline) {
+        edtGridValid = true;
+        outlineAlphaValid = true;
+        lastOutlineWidth = scaledOutline.width;
+      }
     }
 
     outputCtx.putImageData(outputImageData, 0, 0);
@@ -2025,6 +2144,16 @@ export function createCutoutPreviewContext(
     lastMatteTouchupVersion = -1;
     decontamValid = false;
     lastDecontaminatePct = Number.NaN;
+    edtGridValid = false;
+    outlineAlphaValid = false;
+    lastOutlineWidth = Number.NaN;
+    lastTransformActive = false;
+    lastTransformOffsetX = 0;
+    lastTransformOffsetY = 0;
+    lastTransformScale = 1;
+    lastTransformRotationDeg = 0;
+    lastTransformFlipH = false;
+    lastTransformFlipV = false;
     blurredSourceRgba = null;
     lastBlurRadius = -1;
     bgRgba = null;
@@ -2140,6 +2269,8 @@ export interface CompositeCutoutScratch extends OutlineScratch {
   transformedMatte?: Uint8ClampedArray;
   outlineAlpha?: Uint8ClampedArray;
   silhouetteMatte?: Uint8ClampedArray;
+  edtGridValid?: boolean;
+  outlineAlphaValid?: boolean;
 }
 
 /**
@@ -2192,11 +2323,24 @@ export function compositeCutoutRgbaInto<T extends Uint8ClampedArray>(
   let outB = 255;
 
   if (outlineActive && outline) {
-    const oBuf =
-      scratch?.outlineAlpha && scratch.outlineAlpha.length >= total
-        ? scratch.outlineAlpha
-        : new Uint8ClampedArray(total);
-    outlineAlphaBuf = createOutlineAlphaInto(activeMatte, oBuf, w, h, outline.width, scratch);
+    const hasScratchOutline = Boolean(scratch?.outlineAlpha && scratch.outlineAlpha.length >= total);
+    const oBuf = hasScratchOutline ? scratch!.outlineAlpha! : new Uint8ClampedArray(total);
+    if (scratch?.outlineAlphaValid && hasScratchOutline) {
+      outlineAlphaBuf = oBuf;
+    } else {
+      const hasScratchGrid = Boolean(scratch?.edtGrid && scratch.edtGrid.length >= total);
+      const grid = hasScratchGrid ? scratch!.edtGrid! : new Float32Array(total);
+      let hasForeground = true;
+      if (!scratch?.edtGridValid || !hasScratchGrid) {
+        hasForeground = computeMatteDistanceFieldInto(activeMatte, grid, w, h, scratch);
+      }
+      if (!hasForeground) {
+        oBuf.fill(0, 0, total);
+        outlineAlphaBuf = oBuf;
+      } else {
+        outlineAlphaBuf = thresholdOutlineDistanceFieldInto(grid, activeMatte, oBuf, w, h, outline.width);
+      }
+    }
     outlineOpacityScale = Math.max(0, Math.min(100, outline.opacity)) / 100;
     [outR, outG, outB] = parseHexColor(outline.color ?? "#ffffff", [255, 255, 255]);
   }
@@ -2390,7 +2534,8 @@ export function compositeCutoutRgba(
   matte: Uint8ClampedArray,
   w: number,
   h: number,
-  options: CutoutCompositeOptions
+  options: CutoutCompositeOptions,
+  scratch?: CompositeCutoutScratch
 ): Uint8ClampedArray {
   const { backdrop, shadow, transform, outline } = options;
   const shadowActive = Boolean(shadow && shadow.enabled && shadow.opacity > 0);
@@ -2404,7 +2549,7 @@ export function compositeCutoutRgba(
   }
 
   const out = new Uint8ClampedArray(w * h * 4);
-  return compositeCutoutRgbaInto(srcRgba, matte, out, w, h, options);
+  return compositeCutoutRgbaInto(srcRgba, matte, out, w, h, options, scratch);
 }
 
 /**
@@ -2416,7 +2561,8 @@ export function compositeCutoutResult(
   matte: Uint8ClampedArray,
   w: number,
   h: number,
-  options: CutoutCompositeOptions
+  options: CutoutCompositeOptions,
+  scratch?: CompositeCutoutScratch
 ): { rgba: Uint8ClampedArray; width: number; height: number; trimRect: CutoutBounds } {
   const total = w * h;
   const transformActive = !isIdentityCutoutTransform(options.transform);
@@ -2426,16 +2572,29 @@ export function compositeCutoutResult(
   const trimActive = Boolean(options.trim && options.trim.enabled);
 
   if (!trimActive) {
-    const rgba = compositeCutoutRgba(srcRgba, matte, w, h, options);
+    const rgba = compositeCutoutRgba(srcRgba, matte, w, h, options, scratch);
     return { rgba, width: w, height: h, trimRect: { x: 0, y: 0, width: w, height: h } };
   }
 
-  const transformedMatte = transformActive ? new Uint8ClampedArray(total) : undefined;
-  const transformedRgba = transformActive ? new Uint8ClampedArray(total * 4) : undefined;
-  const outlineAlpha = outlineActive ? new Uint8ClampedArray(total) : undefined;
+  const transformedMatte = transformActive
+    ? scratch?.transformedMatte && scratch.transformedMatte.length >= total
+      ? scratch.transformedMatte
+      : new Uint8ClampedArray(total)
+    : undefined;
+  const transformedRgba = transformActive
+    ? scratch?.transformedRgba && scratch.transformedRgba.length >= total * 4
+      ? scratch.transformedRgba
+      : new Uint8ClampedArray(total * 4)
+    : undefined;
+  const outlineAlpha = outlineActive
+    ? scratch?.outlineAlpha && scratch.outlineAlpha.length >= total
+      ? scratch.outlineAlpha
+      : new Uint8ClampedArray(total)
+    : undefined;
   const fullOut = new Uint8ClampedArray(total * 4);
 
   compositeCutoutRgbaInto(srcRgba, matte, fullOut, w, h, options, {
+    ...scratch,
     transformedRgba,
     transformedMatte,
     outlineAlpha
