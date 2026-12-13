@@ -25,7 +25,7 @@ describe("EmptyCanvasDropzone accessible name", () => {
     expect(dropzoneTag).not.toContain("aria-label=");
 
     expect(html).toContain("<strong>Drop an image or .kroma project here, or click to browse</strong>");
-    expect(html).toContain('<span>Paste with <kbd class="dropzone-kbd">Ctrl+V</kbd> · PNG, JPG, WEBP, BMP, .kroma · Drop multiple images for Batch</span>');
+    expect(html).toContain('<span>Paste with <kbd class="dropzone-kbd">Ctrl+V</kbd> · PNG, JPG, WEBP, BMP, RAW, TIFF, SVG, .kroma · Drop multiple images for Batch</span>');
     expect(html).toContain('<div class="upload-icon" aria-hidden="true">');
   });
 });

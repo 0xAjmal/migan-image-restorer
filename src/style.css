@@ -1992,3 +1992,307 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
     animation: none;
   }
 }
+
+/* Format-adaptive Import Options Modal */
+.import-modal-card {
+  width: min(680px, calc(100vw - 28px));
+  max-height: calc(100vh - 36px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.import-modal-head {
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.import-modal-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.import-modal-subtitle {
+  font-family: 'DM Mono', monospace;
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.import-modal-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 20px;
+  padding: 18px 20px;
+  overflow-y: auto;
+  align-items: start;
+}
+
+.import-modal-preview-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.import-modal-preview-frame {
+  position: relative;
+  aspect-ratio: 3 / 2;
+  width: 100%;
+  border-radius: 12px;
+  border: 1px solid var(--border-decorative);
+  background-color: var(--surface-stage);
+  background-image:
+    linear-gradient(45deg, var(--surface-stage-checker) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--surface-stage-checker) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--surface-stage-checker) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--surface-stage-checker) 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.import-modal-preview-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  transition: opacity 0.16s ease;
+}
+
+.import-modal-preview-img.loading {
+  opacity: 0.55;
+}
+
+.import-modal-preview-placeholder {
+  padding: 16px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.import-modal-error-text {
+  color: var(--status-error-text);
+}
+
+.import-modal-preview-badge {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--surface-overlay);
+  border: 1px solid var(--border-decorative);
+  font-size: 10px;
+  font-family: 'DM Mono', monospace;
+  color: var(--text-primary);
+}
+
+.import-modal-caption {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.import-modal-caption-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--status-dot);
+  flex-shrink: 0;
+}
+
+.import-modal-controls-col {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  min-width: 0;
+}
+
+.import-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.import-field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.import-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-control);
+}
+
+.import-field-mono {
+  font-family: 'DM Mono', monospace;
+  font-size: 11px;
+  color: var(--accent-primary);
+}
+
+.import-segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: 9px;
+  background: var(--surface-canvas);
+  border: 1px solid var(--border-decorative);
+}
+
+.import-seg-btn {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.import-seg-btn:hover {
+  color: var(--text-primary);
+}
+
+.import-seg-btn.active {
+  background: var(--accent-primary);
+  color: var(--text-on-accent);
+  font-weight: 600;
+}
+
+.import-select,
+.import-number-input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-decorative);
+  background: var(--surface-canvas);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.import-select:focus-visible,
+.import-number-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.import-checkbox-row,
+.import-inline-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-control);
+  cursor: pointer;
+  user-select: none;
+}
+
+.import-inline-check {
+  font-size: 11px;
+  color: var(--text-muted);
+  gap: 5px;
+}
+
+.import-dims-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.import-dims-sep {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.import-bg-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.import-color-input {
+  width: 36px;
+  height: 32px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--border-decorative);
+  background: var(--surface-canvas);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.import-info-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-decorative);
+  background: var(--surface-canvas);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.import-info-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.import-info-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-decorative-subtle);
+  background: var(--surface-card);
+}
+
+.import-info-item span {
+  font-size: 10px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.import-info-item strong {
+  font-size: 12px;
+  font-family: 'DM Mono', monospace;
+  color: var(--text-primary);
+}
+
+.import-modal-foot {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 14px 20px;
+  background: var(--surface-subbar);
+}
+
+.import-modal-foot button {
+  width: auto;
+  min-width: 88px;
+}
+
+@media (max-width: 720px) {
+  .import-modal-body {
+    grid-template-columns: 1fr;
+    gap: 14px;
+    padding: 14px 16px;
+  }
+}
+
