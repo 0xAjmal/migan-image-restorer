@@ -4,6 +4,8 @@
  * Safe to import in both Web Workers and unit tests.
  */
 
+import { resizeRgbaToNchwFloat32 } from "./bilinearResize";
+
 export const YUNET_INPUT_SIZE = 640;
 export const FACE_RESTORE_INPUT_SIZE = 512;
 
@@ -120,53 +122,14 @@ export function prepareYuNetInput(
   const scale = Math.min(inputSize / Math.max(1, srcW), inputSize / Math.max(1, srcH));
   const resizedW = Math.max(1, Math.min(inputSize, Math.round(srcW * scale)));
   const resizedH = Math.max(1, Math.min(inputSize, Math.round(srcH * scale)));
-  const planeSize = inputSize * inputSize;
-  const data = new Float32Array(3 * planeSize);
-
-  const scaleX = srcW / resizedW;
-  const scaleY = srcH / resizedH;
-  const maxSrcX = Math.max(0, srcW - 1);
-  const maxSrcY = Math.max(0, srcH - 1);
-
-  for (let dy = 0; dy < resizedH; dy++) {
-    const sy = clamp((dy + 0.5) * scaleY - 0.5, 0, maxSrcY);
-    const y0 = Math.floor(sy);
-    const y1 = Math.min(maxSrcY, y0 + 1);
-    const fy = sy - y0;
-    const wy0 = 1 - fy;
-
-    const row0 = y0 * srcW;
-    const row1 = y1 * srcW;
-    const dstRow = dy * inputSize;
-
-    for (let dx = 0; dx < resizedW; dx++) {
-      const sx = clamp((dx + 0.5) * scaleX - 0.5, 0, maxSrcX);
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(maxSrcX, x0 + 1);
-      const fx = sx - x0;
-      const wx0 = 1 - fx;
-
-      const i00 = (row0 + x0) * 4;
-      const i10 = (row0 + x1) * 4;
-      const i01 = (row1 + x0) * 4;
-      const i11 = (row1 + x1) * 4;
-
-      const w00 = wx0 * wy0;
-      const w10 = fx * wy0;
-      const w01 = wx0 * fy;
-      const w11 = fx * fy;
-
-      const r = rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11;
-      const g = rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11;
-      const b = rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11;
-
-      const dstIdx = dstRow + dx;
-      // OpenCV YuNet expects BGR channel order in [0, 255]
-      data[dstIdx] = b;
-      data[planeSize + dstIdx] = g;
-      data[2 * planeSize + dstIdx] = r;
-    }
-  }
+  // OpenCV YuNet expects BGR channel order in [0, 255]
+  const data = resizeRgbaToNchwFloat32(rgba, srcW, srcH, {
+    dstW: resizedW,
+    dstH: resizedH,
+    dstStride: inputSize,
+    planeHeight: inputSize,
+    channelOrder: "bgr"
+  });
 
   return { data, scale, resizedW, resizedH };
 }

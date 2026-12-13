@@ -1,3 +1,4 @@
+import { createBilinearAxisTable, resizeRgbaToNchwFloat32 } from "./bilinearResize";
 import type { MaskPatch } from "./maskSelection";
 
 export const SAM_IMAGE_SIZE = 1024;
@@ -5,6 +6,17 @@ export const SAM_MASK_SIZE = 256;
 
 export const SAM_IMAGE_MEAN = [0.485, 0.456, 0.406] as const;
 export const SAM_IMAGE_STD = [0.229, 0.224, 0.225] as const;
+
+const SAM_CHANNEL_SCALE: readonly [number, number, number] = [
+  1 / (255 * SAM_IMAGE_STD[0]),
+  1 / (255 * SAM_IMAGE_STD[1]),
+  1 / (255 * SAM_IMAGE_STD[2])
+];
+const SAM_CHANNEL_OFFSET: readonly [number, number, number] = [
+  -SAM_IMAGE_MEAN[0] / SAM_IMAGE_STD[0],
+  -SAM_IMAGE_MEAN[1] / SAM_IMAGE_STD[1],
+  -SAM_IMAGE_MEAN[2] / SAM_IMAGE_STD[2]
+];
 
 export interface SegmentPromptPoint {
   x: number;
@@ -50,59 +62,23 @@ export function preprocessRgbaForSam(
   targetSize: number = SAM_IMAGE_SIZE
 ): { pixelValues: Float32Array; resizedW: number; resizedH: number; scale: number } {
   const { scale, resizedW, resizedH } = computeSamResizeGeometry(width, height, targetSize);
-  const planeSize = targetSize * targetSize;
-  const pixelValues = new Float32Array(3 * planeSize);
   if (width <= 0 || height <= 0 || targetSize <= 0) {
-    return { pixelValues, resizedW, resizedH, scale };
+    return {
+      pixelValues: new Float32Array(3 * Math.max(0, targetSize) * Math.max(0, targetSize)),
+      resizedW,
+      resizedH,
+      scale
+    };
   }
 
-  const xScale = width / resizedW;
-  const yScale = height / resizedH;
-  const [meanR, meanG, meanB] = SAM_IMAGE_MEAN;
-  const [stdR, stdG, stdB] = SAM_IMAGE_STD;
-  const inv255 = 1 / 255;
-
-  const rPlaneOffset = 0;
-  const gPlaneOffset = planeSize;
-  const bPlaneOffset = planeSize * 2;
-
-  for (let y = 0; y < resizedH; y++) {
-    const srcY = Math.max(0, Math.min(height - 1, (y + 0.5) * yScale - 0.5));
-    const y0 = Math.floor(srcY);
-    const y1 = Math.min(height - 1, y0 + 1);
-    const fy = srcY - y0;
-    const wy0 = 1 - fy;
-    const row0 = y0 * width;
-    const row1 = y1 * width;
-    const dstRow = y * targetSize;
-
-    for (let x = 0; x < resizedW; x++) {
-      const srcX = Math.max(0, Math.min(width - 1, (x + 0.5) * xScale - 0.5));
-      const x0 = Math.floor(srcX);
-      const x1 = Math.min(width - 1, x0 + 1);
-      const fx = srcX - x0;
-      const wx0 = 1 - fx;
-
-      const w00 = wx0 * wy0;
-      const w10 = fx * wy0;
-      const w01 = wx0 * fy;
-      const w11 = fx * fy;
-
-      const i00 = (row0 + x0) * 4;
-      const i10 = (row0 + x1) * 4;
-      const i01 = (row1 + x0) * 4;
-      const i11 = (row1 + x1) * 4;
-
-      const r = (rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11) * inv255;
-      const g = (rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11) * inv255;
-      const b = (rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11) * inv255;
-
-      const dstIdx = dstRow + x;
-      pixelValues[rPlaneOffset + dstIdx] = (r - meanR) / stdR;
-      pixelValues[gPlaneOffset + dstIdx] = (g - meanG) / stdG;
-      pixelValues[bPlaneOffset + dstIdx] = (b - meanB) / stdB;
-    }
-  }
+  const pixelValues = resizeRgbaToNchwFloat32(rgba, width, height, {
+    dstW: resizedW,
+    dstH: resizedH,
+    dstStride: targetSize,
+    planeHeight: targetSize,
+    channelScale: SAM_CHANNEL_SCALE,
+    channelOffset: SAM_CHANNEL_OFFSET
+  });
 
   return { pixelValues, resizedW, resizedH, scale };
 }
@@ -118,59 +94,20 @@ export function preprocessRgbaForSam2(
   height: number,
   targetSize: number = SAM_IMAGE_SIZE
 ): { pixelValues: Float32Array; resizedW: number; resizedH: number } {
-  const planeSize = targetSize * targetSize;
-  const pixelValues = new Float32Array(3 * planeSize);
   if (width <= 0 || height <= 0 || targetSize <= 0) {
-    return { pixelValues, resizedW: targetSize, resizedH: targetSize };
+    return {
+      pixelValues: new Float32Array(3 * Math.max(0, targetSize) * Math.max(0, targetSize)),
+      resizedW: targetSize,
+      resizedH: targetSize
+    };
   }
 
-  const xScale = width / targetSize;
-  const yScale = height / targetSize;
-  const [meanR, meanG, meanB] = SAM_IMAGE_MEAN;
-  const [stdR, stdG, stdB] = SAM_IMAGE_STD;
-  const inv255 = 1 / 255;
-
-  const rPlaneOffset = 0;
-  const gPlaneOffset = planeSize;
-  const bPlaneOffset = planeSize * 2;
-
-  for (let y = 0; y < targetSize; y++) {
-    const srcY = Math.max(0, Math.min(height - 1, (y + 0.5) * yScale - 0.5));
-    const y0 = Math.floor(srcY);
-    const y1 = Math.min(height - 1, y0 + 1);
-    const fy = srcY - y0;
-    const wy0 = 1 - fy;
-    const row0 = y0 * width;
-    const row1 = y1 * width;
-    const dstRow = y * targetSize;
-
-    for (let x = 0; x < targetSize; x++) {
-      const srcX = Math.max(0, Math.min(width - 1, (x + 0.5) * xScale - 0.5));
-      const x0 = Math.floor(srcX);
-      const x1 = Math.min(width - 1, x0 + 1);
-      const fx = srcX - x0;
-      const wx0 = 1 - fx;
-
-      const w00 = wx0 * wy0;
-      const w10 = fx * wy0;
-      const w01 = wx0 * fy;
-      const w11 = fx * fy;
-
-      const i00 = (row0 + x0) * 4;
-      const i10 = (row0 + x1) * 4;
-      const i01 = (row1 + x0) * 4;
-      const i11 = (row1 + x1) * 4;
-
-      const r = (rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11) * inv255;
-      const g = (rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11) * inv255;
-      const b = (rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11) * inv255;
-
-      const dstIdx = dstRow + x;
-      pixelValues[rPlaneOffset + dstIdx] = (r - meanR) / stdR;
-      pixelValues[gPlaneOffset + dstIdx] = (g - meanG) / stdG;
-      pixelValues[bPlaneOffset + dstIdx] = (b - meanB) / stdB;
-    }
-  }
+  const pixelValues = resizeRgbaToNchwFloat32(rgba, width, height, {
+    dstW: targetSize,
+    dstH: targetSize,
+    channelScale: SAM_CHANNEL_SCALE,
+    channelOffset: SAM_CHANNEL_OFFSET
+  });
 
   return { pixelValues, resizedW: targetSize, resizedH: targetSize };
 }
@@ -457,31 +394,40 @@ export function decodeSamLogitsToMaskPatch(
   let minY = targetH;
   let maxY = -1;
 
-  for (let y = candMinY; y <= candMaxY; y++) {
-    const srcY = Math.max(0, Math.min(maxSrcY, (y + 0.5) * yScale - 0.5));
-    const y0 = Math.floor(srcY);
-    const y1 = Math.min(maxSrcY, y0 + 1);
-    const fy = srcY - y0;
-    const wy0 = 1 - fy;
-    const row0 = planeOffset + y0 * maskW;
-    const row1 = planeOffset + y1 * maskW;
-    const dstRow = (y - candMinY) * candW;
+  const xTable = createBilinearAxisTable(maskW, candW, xScale, candMinX);
+  const yTable = createBilinearAxisTable(maskH, candH, yScale, candMinY);
+  const x0Arr = xTable.i0;
+  const x1Arr = xTable.i1;
+  const wx0Arr = xTable.w0;
+  const wx1Arr = xTable.w1;
+  const y0Arr = yTable.i0;
+  const y1Arr = yTable.i1;
+  const wy0Arr = yTable.w0;
+  const wy1Arr = yTable.w1;
 
-    for (let x = candMinX; x <= candMaxX; x++) {
-      const srcX = Math.max(0, Math.min(maxSrcX, (x + 0.5) * xScale - 0.5));
-      const x0 = Math.floor(srcX);
-      const x1 = Math.min(maxSrcX, x0 + 1);
-      const fx = srcX - x0;
-      const wx0 = 1 - fx;
+  for (let dy = 0; dy < candH; dy++) {
+    const y = candMinY + dy;
+    const row0 = planeOffset + y0Arr[dy] * maskW;
+    const row1 = planeOffset + y1Arr[dy] * maskW;
+    const wy0 = wy0Arr[dy];
+    const wy1 = wy1Arr[dy];
+    const dstRow = dy * candW;
+
+    for (let dx = 0; dx < candW; dx++) {
+      const x0 = x0Arr[dx];
+      const x1 = x1Arr[dx];
+      const wx0 = wx0Arr[dx];
+      const wx1 = wx1Arr[dx];
 
       const logit =
         predMasks[row0 + x0] * wx0 * wy0 +
-        predMasks[row0 + x1] * fx * wy0 +
-        predMasks[row1 + x0] * wx0 * fy +
-        predMasks[row1 + x1] * fx * fy;
+        predMasks[row0 + x1] * wx1 * wy0 +
+        predMasks[row1 + x0] * wx0 * wy1 +
+        predMasks[row1 + x1] * wx1 * wy1;
 
       if (logit > threshold) {
-        matched[dstRow + (x - candMinX)] = 1;
+        const x = candMinX + dx;
+        matched[dstRow + dx] = 1;
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
         if (y < minY) minY = y;
