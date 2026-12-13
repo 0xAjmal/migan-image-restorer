@@ -227,4 +227,83 @@ describe("BatchWorkspace step button target size and responsive wrapping", () =>
     // 2 enhancement steps * 3 action buttons + 1 watermark logo clear button = 7
     expect(iconBtnMatches).toHaveLength(7);
   });
+
+  it("renders Output template summary row and expanded inline naming template builder with live preview", () => {
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      export: {
+        ...DEFAULT_BATCH_RECIPE.export,
+        format: "image/webp",
+        namingTemplate: "{preset}/{name}_{seq}_{w}x{h}",
+        sequenceStart: 5,
+        sequencePad: 3
+      }
+    };
+    const firstItem: BatchQueueItem = {
+      ...makeItem("1", "sneaker-front.jpg", "queued"),
+      width: 1200,
+      height: 900
+    };
+
+    const html = renderToStaticMarkup(
+      <BatchWorkspace
+        items={[firstItem]}
+        recipe={recipe}
+        presets={[
+          {
+            id: "builtin-ecommerce-cutout",
+            name: "E-commerce Cutout",
+            builtIn: true,
+            recipe
+          }
+        ]}
+        activePresetId="builtin-ecommerce-cutout"
+        colorPresets={[]}
+        lutLibrary={[]}
+        onExportRecipeBundle={async () => {}}
+        onImportRecipeBundle={async () => {}}
+        onImportLutFile={async () => {}}
+        engine="wasm"
+        running={false}
+        busy={false}
+        zipping={false}
+        progressPct={null}
+        etaLabel={null}
+        onAddFiles={() => {}}
+        onRemoveItem={() => {}}
+        onRetryItem={() => {}}
+        onRetryFailed={() => {}}
+        onOpenInStudio={() => {}}
+        onPreviewItem={async () => false}
+        onClearQueue={() => {}}
+        onRecipeChange={() => {}}
+        onSelectPreset={() => {}}
+        onSavePreset={() => {}}
+        onDeletePreset={() => {}}
+        onDownloadItem={() => {}}
+        onRunBatch={() => {}}
+        onCancelBatch={() => {}}
+        onDownloadZip={() => {}}
+        onOpenFilePicker={() => {}}
+        initialShowExportControls
+      />
+    );
+
+    // Output summary row
+    expect(html).toContain("<span>Output</span>");
+    expect(html).toContain("{preset}/{name}_{seq}_{w}x{h}");
+    // Naming template input and token chips
+    expect(html).toContain('aria-label="Naming template"');
+    expect(html).toContain("+ Name");
+    expect(html).toContain("+ Seq");
+    expect(html).toContain("+ Date");
+    expect(html).toContain("+ Preset");
+    expect(html).toContain("+ W×H");
+    expect(html).toContain("+ Format");
+    // Sequence controls
+    expect(html).toContain('aria-label="Sequence start"');
+    expect(html).toContain('aria-label="Sequence padding"');
+    // Live ZIP path preview resolves first queued item's name, sequence, preset, and dimensions
+    expect(html).toContain("e-commerce-cutout/sneaker-front_005_1200x900.webp");
+  });
 });

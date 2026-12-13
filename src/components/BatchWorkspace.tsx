@@ -2,12 +2,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
   BATCH_MAX_ENHANCEMENT_STEPS,
+  computeCumulativeUpscaleFactor,
   computeRecipeHash,
   createBatchEnhanceStep,
   isBatchItemOutdated,
   isDefaultAdjustments,
   normalizeHexColor,
   prepareWatermarkLogoDataUrl,
+  resolveEffectiveNamingTemplate,
   type BatchBgMode,
   type BatchEnhanceMode,
   type BatchEnhanceStep,
@@ -18,6 +20,10 @@ import {
   type BatchWatermarkLayout,
   type BatchWatermarkPosition
 } from "../utils/batchRunner";
+import {
+  buildTemplatedOutputPath,
+  MAX_NAMING_TEMPLATE_LENGTH
+} from "../utils/zipPackager";
 import {
   encodeCanvas,
   extensionForFormat,
@@ -93,6 +99,7 @@ interface BatchWorkspaceProps {
   onCancelBatch: () => void;
   onDownloadZip: () => void;
   onOpenFilePicker: () => void;
+  initialShowExportControls?: boolean;
 }
 
 function summarizeAdjustments(adj: AdjustmentValues): string {
@@ -133,6 +140,15 @@ function bgModeLabel(bgMode: BatchBgMode): string {
   return "Transparent";
 }
 
+
+const NAMING_TOKEN_CHIPS: readonly { label: string; token: string }[] = [
+  { label: "+ Name", token: "{name}" },
+  { label: "+ Seq", token: "{seq}" },
+  { label: "+ Date", token: "{date}" },
+  { label: "+ Preset", token: "{preset}" },
+  { label: "+ W×H", token: "{w}x{h}" },
+  { label: "+ Format", token: "{format}" }
+];
 
 const ENHANCE_ADD_ORDER: BatchEnhanceMode[] = [
   "colorize",
@@ -175,13 +191,15 @@ export function BatchWorkspace({
   onRunBatch,
   onCancelBatch,
   onDownloadZip,
-  onOpenFilePicker
+  onOpenFilePicker,
+  initialShowExportControls = false
 }: BatchWorkspaceProps) {
   const [dragOver, setDragOver] = useState(false);
   const [showColorSliders, setShowColorSliders] = useState(false);
   const [showTransformControls, setShowTransformControls] = useState(false);
   const [showWatermarkControls, setShowWatermarkControls] = useState(false);
-  const [showExportControls, setShowExportControls] = useState(false);
+  const [showExportControls, setShowExportControls] = useState(initialShowExportControls);
+  const namingTemplateInputRef = useRef<HTMLInputElement | null>(null);
   const [expandedStepId, setExpandedStepId] = useState<string | null>(
     recipe.enhancement.steps[0]?.id ?? null
   );
@@ -222,6 +240,71 @@ export function BatchWorkspace({
 
   const targetSizeSupported = isTargetSizeSupported(recipe.export.format);
   const transparencySupported = isTransparencySupported(recipe.export.format);
+  const activePresetName = useMemo(
+    () => presets.find(p => p.id === activePresetId)?.name,
+    [presets, activePresetId]
+  );
+  const liveZipPreviewPath = useMemo(() => {
+    const firstItem = items[0];
+    const scale = computeCumulativeUpscaleFactor(recipe);
+    let previewWidth = 1080;
+    let previewHeight = 1080;
+    if (firstItem) {
+      if (firstItem.outputWidth && firstItem.outputHeight) {
+        previewWidth = firstItem.outputWidth;
+        previewHeight = firstItem.outputHeight;
+      } else if (recipe.transform.enabled && recipe.transform.resizeEnabled) {
+        previewWidth = recipe.transform.width;
+        previewHeight = recipe.transform.height;
+      } else if (firstItem.width > 0 && firstItem.height > 0) {
+        previewWidth = Math.round(firstItem.width * scale);
+        previewHeight = Math.round(firstItem.height * scale);
+      }
+    } else if (recipe.transform.enabled && recipe.transform.resizeEnabled) {
+      previewWidth = recipe.transform.width;
+      previewHeight = recipe.transform.height;
+    }
+    return buildTemplatedOutputPath({
+      originalName: firstItem?.name ?? "product-shot.jpg",
+      template: resolveEffectiveNamingTemplate(recipe.export),
+      format: recipe.export.format,
+      queueIndex: 0,
+      sequenceStart: recipe.export.sequenceStart,
+      sequencePad: recipe.export.sequencePad,
+      presetName: activePresetName,
+      width: previewWidth,
+      height: previewHeight
+    });
+  }, [items, recipe, activePresetName]);
+
+  function insertNamingToken(token: string) {
+    if (running) return;
+    const current = resolveEffectiveNamingTemplate(recipe.export);
+    const input = namingTemplateInputRef.current;
+    let next = current;
+    let nextCaret = current.length + token.length;
+    if (
+      input &&
+      typeof input.selectionStart === "number" &&
+      typeof input.selectionEnd === "number"
+    ) {
+      const start = input.selectionStart;
+      const end = input.selectionEnd;
+      next = `${current.slice(0, start)}${token}${current.slice(end)}`;
+      nextCaret = Math.min(MAX_NAMING_TEMPLATE_LENGTH, start + token.length);
+    } else {
+      next = `${current}${token}`;
+      nextCaret = Math.min(MAX_NAMING_TEMPLATE_LENGTH, next.length);
+    }
+    const clamped = next.slice(0, MAX_NAMING_TEMPLATE_LENGTH);
+    updateRecipe("export", { namingTemplate: clamped });
+    if (input) {
+      requestAnimationFrame(() => {
+        input.focus();
+        input.setSelectionRange(nextCaret, nextCaret);
+      });
+    }
+  }
 
   useEffect(() => {
     if (!confirmingClear) return;
@@ -2376,9 +2459,14 @@ export function BatchWorkspace({
                     : "Source"}
                 </b>
               </div>
-              <div className="batch-kv">
-                <span>Suffix</span>
-                <b className="accent">{recipe.export.suffix || "(none)"}</b>
+              <div className="batch-kv batch-kv-output">
+                <span>Output</span>
+                <b
+                  className="accent batch-kv-truncate"
+                  title={resolveEffectiveNamingTemplate(recipe.export) || "{name}"}
+                >
+                  {resolveEffectiveNamingTemplate(recipe.export) || "{name}"}
+                </b>
               </div>
               <div className="batch-kv">
                 <span>Metadata</span>
@@ -2526,17 +2614,92 @@ export function BatchWorkspace({
                   </span>
                 </label>
 
-                <label className="field">
-                  Filename suffix
-                  <input
-                    type="text"
-                    aria-label="Filename suffix"
-                    value={recipe.export.suffix}
-                    disabled={running}
-                    placeholder="-restored"
-                    onChange={e => updateRecipe("export", { suffix: e.target.value })}
-                  />
-                </label>
+                <div className="batch-naming-builder">
+                  <label className="field">
+                    Naming template
+                    <input
+                      ref={namingTemplateInputRef}
+                      type="text"
+                      className="batch-naming-input"
+                      aria-label="Naming template"
+                      maxLength={MAX_NAMING_TEMPLATE_LENGTH}
+                      value={resolveEffectiveNamingTemplate(recipe.export)}
+                      disabled={running}
+                      placeholder="{name}-restored"
+                      onChange={e =>
+                        updateRecipe("export", {
+                          namingTemplate: e.target.value.slice(0, MAX_NAMING_TEMPLATE_LENGTH)
+                        })
+                      }
+                    />
+                  </label>
+
+                  <div className="batch-token-chips" role="group" aria-label="Insert naming tokens">
+                    {NAMING_TOKEN_CHIPS.map(chip => (
+                      <button
+                        key={chip.token}
+                        type="button"
+                        className="batch-token-chip"
+                        disabled={running}
+                        onClick={() => insertNamingToken(chip.token)}
+                      >
+                        {chip.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="field-hint">
+                    Use <code>/</code> to create ZIP subfolders
+                  </span>
+
+                  <div className="batch-seq-grid">
+                    <label className="field">
+                      Start at
+                      <input
+                        type="number"
+                        aria-label="Sequence start"
+                        min={0}
+                        max={999999}
+                        step={1}
+                        value={recipe.export.sequenceStart}
+                        disabled={running}
+                        onChange={e => {
+                          const parsed = Number.parseInt(e.target.value, 10);
+                          const nextStart = Number.isFinite(parsed)
+                            ? Math.max(0, Math.min(999999, parsed))
+                            : 0;
+                          updateRecipe("export", { sequenceStart: nextStart });
+                        }}
+                      />
+                    </label>
+                    <label className="field">
+                      Padding
+                      <select
+                        aria-label="Sequence padding"
+                        value={recipe.export.sequencePad}
+                        disabled={running}
+                        onChange={e => {
+                          const parsed = Number.parseInt(e.target.value, 10);
+                          const nextPad = Number.isFinite(parsed)
+                            ? Math.max(1, Math.min(6, parsed))
+                            : 3;
+                          updateRecipe("export", { sequencePad: nextPad });
+                        }}
+                      >
+                        <option value={1}>1 (1 digit)</option>
+                        <option value={2}>01 (2 digits)</option>
+                        <option value={3}>001 (3 digits)</option>
+                        <option value={4}>0001 (4 digits)</option>
+                        <option value={5}>00001 (5 digits)</option>
+                        <option value={6}>000001 (6 digits)</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="batch-zip-preview" aria-live="polite">
+                    <span className="batch-zip-preview-label">Live ZIP path preview</span>
+                    <code className="batch-zip-preview-path">{liveZipPreviewPath}</code>
+                  </div>
+                </div>
               </div>
             )}
           </div>
