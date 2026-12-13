@@ -1379,6 +1379,20 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-kv span{color:var(--text-muted)}
 .batch-kv b{font:11px 'DM Mono';color:var(--text-heading);font-weight:500}
 .batch-kv b.accent{color:var(--accent-primary)}
+.batch-kv-output span{flex-shrink:0}
+.batch-kv-truncate{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}
+.batch-naming-builder{display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px solid var(--border-decorative-subtle)}
+.batch-naming-input{font:11px 'DM Mono',monospace;border-color:var(--border-accent-mid)}
+.batch-naming-input:focus{border-color:var(--accent-primary)}
+.batch-token-chips{display:flex;flex-wrap:wrap;gap:5px}
+.batch-token-chip{padding:3px 7px;min-height:var(--target-min-size);border-radius:6px;border:1px solid var(--border-control);background:var(--surface-panel);color:var(--text-control);font:500 10.5px 'DM Mono',monospace;cursor:pointer;transition:border-color .15s,color .15s,background .15s}
+.batch-token-chip:hover:not(:disabled){border-color:var(--accent-primary);color:var(--accent-primary);background:var(--accent-primary-soft)}
+.batch-token-chip:disabled{opacity:.48;cursor:not-allowed}
+.batch-seq-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.batch-seq-grid input[type=number],.batch-seq-grid select{width:100%;min-width:0}
+.batch-zip-preview{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:8px;background:var(--surface-panel);border:1px solid var(--border-decorative)}
+.batch-zip-preview-label{font-size:10px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--text-muted)}
+.batch-zip-preview-path{font:11px 'DM Mono',monospace;color:var(--accent-primary);word-break:break-all;line-height:1.45}
 .batch-actions{padding:8px 0 0;border-top:1px solid var(--border-decorative-subtle)}
 .batch-cancel-btn{border-color:var(--status-error-border);color:var(--status-error-text)}
 @media(max-width:960px){.batch-body{grid-template-columns:1fr}.batch-stage{min-height:360px;max-height:none}.batch-inspector{max-height:none}}
