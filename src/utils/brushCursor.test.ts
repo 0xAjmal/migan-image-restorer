@@ -137,4 +137,25 @@ describe("shouldShowBrushCursor", () => {
       shouldShowBrushCursor({ ...baseState, workspace: "cutout", cutoutActive: true, pointerType: "touch" })
     ).toBe(false);
   });
+
+  it("returns true for Edit workspace when editMaskTool is brush or eraser and false for gradient/null tools", () => {
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "edit", editMaskTool: "brush" })
+    ).toBe(true);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "edit", editMaskTool: "eraser" })
+    ).toBe(true);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "edit", editMaskTool: "linear" })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "edit", editMaskTool: "radial" })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "edit", editMaskTool: null })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "edit", editMaskTool: "brush", spaceDown: true })
+    ).toBe(false);
+  });
 });

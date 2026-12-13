@@ -338,8 +338,22 @@ import {
 } from "./utils/modelCache";
 import type { SegmentPromptPoint } from "./utils/segmentMask";
 import {
+  drawLinearGradientOverlay,
+  drawRadialGradientOverlay,
+  hitTestLinearGradientHandle,
+  hitTestRadialGradientHandle,
+  type EditMaskTool,
+  type LinearGradientSpec,
+  type LinearHandleTarget,
+  type RadialGradientSpec,
+  type RadialHandleTarget
+} from "./utils/editMaskGeometry";
+import {
+  applyFeatherToCanvas,
+  applyLinearGradientToCanvas,
   applyMaskPatchToCanvas,
   applyMorphToCanvas,
+  applyRadialGradientToCanvas,
   computeColorRangeMask,
   computeFloodFillMask,
   computeMorphDirtyRect,
@@ -672,6 +686,25 @@ export default function App() {
   const previewCanvas = useRef<HTMLCanvasElement>(null);
   const maskCanvas = useRef<HTMLCanvasElement>(null);
   const overlayCanvas = useRef<HTMLCanvasElement>(null);
+  const editMaskBaseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editMaskCheckpointRef = useRef<HTMLCanvasElement | null>(null);
+  const editMaskBoundsRef = useRef<Rect | null>(null);
+  const editMaskCommandsRef = useRef<MaskCommand[]>([]);
+  const editMaskCommandIdxRef = useRef<number>(0);
+  const editMaskStrokePtsRef = useRef<Point[]>([]);
+  const editMaskLastPtRef = useRef<Point | null>(null);
+  const editMaskRafRef = useRef<number | null>(null);
+  const editLinearGradientRef = useRef<LinearGradientSpec | null>(null);
+  const editRadialGradientRef = useRef<RadialGradientSpec | null>(null);
+  const editMaskFeatherRef = useRef<number>(0);
+  const editMaskFeatherCommittedRef = useRef<number>(0);
+  const editMaskShowOverlayRef = useRef<boolean>(true);
+  const editMaskDragRef = useRef<
+    | { kind: "linear"; target: LinearHandleTarget | "create"; startPt: Point; origGrad: LinearGradientSpec | null }
+    | { kind: "radial"; target: RadialHandleTarget | "create"; startPt: Point; origGrad: RadialGradientSpec | null }
+    | null
+  >(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const brushCursorRef = useRef<HTMLDivElement>(null);
   const brushCursorHoverRef = useRef<{ active: boolean; clientX: number; clientY: number; pointerType: string }>({
@@ -996,7 +1029,17 @@ export default function App() {
   const lutFileInputRef = useRef<HTMLInputElement | null>(null);
   const lutReattachInputRef = useRef<HTMLInputElement | null>(null);
   const presetBundleInputRef = useRef<HTMLInputElement | null>(null);
-  const [adjMaskOnly, setAdjMaskOnly] = useState(false);
+  const [editMaskTool, setEditMaskTool] = useState<EditMaskTool | null>(null);
+  const [editMaskBrushSize, setEditMaskBrushSize] = useState(48);
+  const [editMaskFeather, setEditMaskFeather] = useState(0);
+  const [editMaskShowOverlay, setEditMaskShowOverlay] = useState(true);
+  const [hasEditMask, setHasEditMask] = useState(false);
+  const [editMaskVersion, setEditMaskVersion] = useState(0);
+  const [editMaskCanUndo, setEditMaskCanUndo] = useState(false);
+  const [editMaskCanRedo, setEditMaskCanRedo] = useState(false);
+  const [editLinearGradient, setEditLinearGradient] = useState<LinearGradientSpec | null>(null);
+  const [editRadialGradient, setEditRadialGradient] = useState<RadialGradientSpec | null>(null);
+  const [editMaskCursor, setEditMaskCursor] = useState<string>("crosshair");
   const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
   const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
@@ -1621,7 +1664,6 @@ export default function App() {
     const active = Boolean(next);
     setHasMask(active);
     if (!active) {
-      setAdjMaskOnly(false);
       setEnhanceMaskOnly(false);
     }
   }, []);
@@ -1919,6 +1961,29 @@ export default function App() {
       }
       cancelPreviewFrame();
       invalidateMaskProxy();
+      // Reset dedicated Edit local mask to match working canvas dimensions (isolated from Restore mask)
+      if (editMaskRafRef.current !== null) {
+        cancelAnimationFrame(editMaskRafRef.current);
+        editMaskRafRef.current = null;
+      }
+      editMaskBaseCanvasRef.current = null;
+      editMaskCanvasRef.current = null;
+      editMaskCheckpointRef.current = null;
+      editMaskBoundsRef.current = null;
+      editMaskCommandsRef.current = [];
+      editMaskCommandIdxRef.current = 0;
+      editLinearGradientRef.current = null;
+      editRadialGradientRef.current = null;
+      editMaskFeatherRef.current = 0;
+      editMaskFeatherCommittedRef.current = 0;
+      editMaskDragRef.current = null;
+      setEditLinearGradient(null);
+      setEditRadialGradient(null);
+      setEditMaskFeather(0);
+      setHasEditMask(false);
+      setEditMaskCanUndo(false);
+      setEditMaskCanRedo(false);
+      setEditMaskVersion(v => v + 1);
       setDocVersion(v => v + 1);
       disposeCutoutPreviewContext();
       cutoutSourceCanvasRef.current = null;
@@ -2191,7 +2256,7 @@ export default function App() {
         previewCtxRef.current.syncSource(currentState.canvas, width, height);
         const preview = previewCtxRef.current.render(
           adj,
-          adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
+          hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
         );
         if (!preview) return;
         const outBuf = previewCtxRef.current.outputBuffer;
@@ -2304,7 +2369,8 @@ export default function App() {
     };
   }, [
     adj,
-    adjMaskOnly,
+    hasEditMask,
+    editMaskVersion,
     editShowBefore,
     hasGeometryDraft,
     geometryShowBefore,
@@ -2929,6 +2995,26 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && (undoRedoKey === "z" || (undoRedoKey === "y" && !e.shiftKey))) {
         const direction: UndoRedoDirection = undoRedoKey === "y" || e.shiftKey ? "redo" : "undo";
         const resultOpen = showResult || showResultRef.current;
+        if (
+          workspace === "edit" &&
+          activeEditSection === "color" &&
+          editMaskTool !== null &&
+          !e.altKey &&
+          !(busy || batchRunning) &&
+          !showExport &&
+          !resultOpen
+        ) {
+          if (direction === "undo" && editMaskCommandIdxRef.current > 0) {
+            e.preventDefault();
+            undoEditMaskRef.current();
+            return;
+          }
+          if (direction === "redo" && editMaskCommandIdxRef.current < editMaskCommandsRef.current.length) {
+            e.preventDefault();
+            redoEditMaskRef.current();
+            return;
+          }
+        }
         const action = resolveUndoRedoAction(direction, {
           workspace,
           tool,
@@ -3716,7 +3802,7 @@ export default function App() {
       if (state) {
         cancelPreviewFrame();
         clearEditPreviewCanvas();
-        const mask = adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null;
+        const mask = hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null;
         const out = applyCanvasAdjustments(state.canvas, adj, mask);
         pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
         setAdj(DEFAULT_ADJUSTMENTS);
@@ -3994,7 +4080,7 @@ export default function App() {
         return applyCanvasAdjustments(
           base,
           adj,
-          adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
+          hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
         );
       }
       return null;
@@ -4607,6 +4693,394 @@ export default function App() {
     ctx.restore();
   }
 
+  const undoEditMaskRef = useRef<() => void>(() => {});
+  const redoEditMaskRef = useRef<() => void>(() => {});
+
+  const ensureEditMaskCanvases = useCallback((w: number, h: number) => {
+    if (w <= 0 || h <= 0) return null;
+    if (!editMaskBaseCanvasRef.current) {
+      editMaskBaseCanvasRef.current = document.createElement("canvas");
+    }
+    if (!editMaskCanvasRef.current) {
+      editMaskCanvasRef.current = document.createElement("canvas");
+    }
+    const base = editMaskBaseCanvasRef.current;
+    const out = editMaskCanvasRef.current;
+    if (base.width !== w || base.height !== h) {
+      base.width = w;
+      base.height = h;
+      const bctx = base.getContext("2d", { willReadFrequently: true })!;
+      bctx.fillStyle = "white";
+      bctx.fillRect(0, 0, w, h);
+    }
+    if (out.width !== w || out.height !== h) {
+      out.width = w;
+      out.height = h;
+      const octx = out.getContext("2d", { willReadFrequently: true })!;
+      octx.fillStyle = "white";
+      octx.fillRect(0, 0, w, h);
+    }
+    return { base, out };
+  }, []);
+
+  const syncEditMaskHistoryFlags = useCallback(() => {
+    setEditMaskCanUndo(editMaskCommandIdxRef.current > 0);
+    setEditMaskCanRedo(editMaskCommandIdxRef.current < editMaskCommandsRef.current.length);
+  }, []);
+
+  const paintEditMaskOverlay = useCallback(() => {
+    const overlay = overlayCanvas.current;
+    if (!overlay) return;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+    const w = overlay.width;
+    const h = overlay.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const outMask = editMaskCanvasRef.current;
+    if (
+      editMaskShowOverlayRef.current &&
+      !editShowBefore &&
+      outMask &&
+      outMask.width === w &&
+      outMask.height === h &&
+      editMaskBoundsRef.current
+    ) {
+      const mctx = outMask.getContext("2d", { willReadFrequently: true });
+      if (mctx) {
+        const src = mctx.getImageData(0, 0, w, h);
+        const img = ctx.createImageData(w, h);
+        for (let i = 0; i < src.data.length; i += 4) {
+          const strength = 255 - src.data[i];
+          if (strength > 1) {
+            img.data[i] = 255;
+            img.data[i + 1] = 65;
+            img.data[i + 2] = 75;
+            img.data[i + 3] = Math.round((strength / 255) * 125);
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+      }
+    }
+
+    const renderedScale = getOverlayRenderedScale();
+    if (editLinearGradientRef.current) {
+      drawLinearGradientOverlay(ctx, editLinearGradientRef.current, w, h, renderedScale);
+    } else if (editRadialGradientRef.current) {
+      drawRadialGradientOverlay(ctx, editRadialGradientRef.current, renderedScale);
+    }
+  }, [editShowBefore]);
+
+  const syncEditMaskOutput = useCallback(
+    (featherRadius: number, baseBounds?: Rect | null) => {
+      const img = imageCanvas.current;
+      if (!img || img.width <= 0 || img.height <= 0) return;
+      const canvases = ensureEditMaskCanvases(img.width, img.height);
+      if (!canvases) return;
+      const { base, out } = canvases;
+      const octx = out.getContext("2d", { willReadFrequently: true })!;
+      octx.drawImage(base, 0, 0);
+
+      let nextBounds: Rect | null;
+      if (featherRadius > 0) {
+        const res = applyFeatherToCanvas(octx, out.width, out.height, featherRadius, baseBounds);
+        nextBounds = res.nextBounds ?? scanMaskBoundsFromCanvas(octx, out.width, out.height);
+      } else {
+        nextBounds =
+          baseBounds !== undefined
+            ? baseBounds
+            : scanMaskBoundsFromCanvas(octx, out.width, out.height);
+      }
+
+      editMaskBoundsRef.current = nextBounds;
+      setHasEditMask(Boolean(nextBounds));
+      invalidateMaskProxy();
+      setEditMaskVersion(v => v + 1);
+      paintEditMaskOverlay();
+    },
+    [ensureEditMaskCanvases, invalidateMaskProxy, paintEditMaskOverlay]
+  );
+
+  const pushEditMaskCommand = useCallback(
+    (cmd: MaskCommand) => {
+      const next = editMaskCommandsRef.current.slice(0, editMaskCommandIdxRef.current);
+      next.push(cmd);
+      const base = editMaskBaseCanvasRef.current;
+      if (next.length > MAX_COMMANDS && base) {
+        const overflow = next.shift()!;
+        const w = base.width;
+        const h = base.height;
+        if (!editMaskCheckpointRef.current || editMaskCheckpointRef.current.width !== w || editMaskCheckpointRef.current.height !== h) {
+          const cp = document.createElement("canvas");
+          cp.width = w;
+          cp.height = h;
+          const cpCtx = cp.getContext("2d", { willReadFrequently: true })!;
+          cpCtx.fillStyle = "white";
+          cpCtx.fillRect(0, 0, w, h);
+          editMaskCheckpointRef.current = cp;
+        }
+        if (overflow.kind !== "feather") {
+          const cpCtx = editMaskCheckpointRef.current.getContext("2d", { willReadFrequently: true })!;
+          drawCommand(cpCtx, overflow, w, h);
+        }
+      }
+      editMaskCommandsRef.current = next;
+      editMaskCommandIdxRef.current = next.length;
+      syncEditMaskHistoryFlags();
+    },
+    [syncEditMaskHistoryFlags]
+  );
+
+  const replayEditMask = useCallback(
+    (count: number) => {
+      const img = imageCanvas.current;
+      if (!img || img.width <= 0 || img.height <= 0) return;
+      const canvases = ensureEditMaskCanvases(img.width, img.height);
+      if (!canvases) return;
+      const { base } = canvases;
+      const bctx = base.getContext("2d", { willReadFrequently: true })!;
+      const cappedCount = Math.max(0, Math.min(count, MAX_COMMANDS, editMaskCommandsRef.current.length));
+      const cmds = editMaskCommandsRef.current.slice(0, cappedCount);
+
+      const nonFeatherCmds: MaskCommand[] = [];
+      let targetFeather = 0;
+      let lastLinear = null as LinearGradientSpec | null;
+      let lastRadial = null as RadialGradientSpec | null;
+
+      for (const cmd of cmds) {
+        if (cmd.kind === "feather") {
+          targetFeather = cmd.radius;
+        } else {
+          nonFeatherCmds.push(cmd);
+          if (cmd.kind === "linearGradient") {
+            lastLinear = { start: cmd.start, end: cmd.end, inverted: Boolean(cmd.inverted) };
+            lastRadial = null;
+          } else if (cmd.kind === "radialGradient") {
+            lastRadial = {
+              center: cmd.center,
+              radius: cmd.radius,
+              feather: cmd.feather,
+              inverted: Boolean(cmd.inverted)
+            };
+            lastLinear = null;
+            targetFeather = cmd.feather;
+          } else if (cmd.kind === "clear") {
+            lastLinear = null;
+            lastRadial = null;
+            targetFeather = 0;
+          } else if (cmd.kind === "invert") {
+            const curLin: LinearGradientSpec | null = lastLinear;
+            const curRad: RadialGradientSpec | null = lastRadial;
+            if (curLin) lastLinear = { ...curLin, inverted: !curLin.inverted };
+            if (curRad) lastRadial = { ...curRad, inverted: !curRad.inverted };
+          }
+        }
+      }
+
+      const baseBounds = replayMaskCommands(bctx, base.width, base.height, nonFeatherCmds, {
+        checkpointMask: editMaskCheckpointRef.current,
+        checkpointBounds: editMaskCheckpointRef.current ? undefined : null
+      });
+
+      editLinearGradientRef.current = lastLinear;
+      editRadialGradientRef.current = lastRadial;
+      setEditLinearGradient(lastLinear);
+      setEditRadialGradient(lastRadial);
+      editMaskFeatherRef.current = targetFeather;
+      editMaskFeatherCommittedRef.current = targetFeather;
+      setEditMaskFeather(targetFeather);
+      // Radial gradient already encodes its own feather span; feather slider applies on top for non-radial masks
+      const postFeather = lastRadial ? 0 : targetFeather;
+      syncEditMaskOutput(postFeather, baseBounds);
+      syncEditMaskHistoryFlags();
+    },
+    [ensureEditMaskCanvases, syncEditMaskHistoryFlags, syncEditMaskOutput]
+  );
+
+  const undoEditMask = useCallback(() => {
+    if (editMaskCommandIdxRef.current <= 0) return;
+    editMaskCommandIdxRef.current -= 1;
+    replayEditMask(editMaskCommandIdxRef.current);
+  }, [replayEditMask]);
+
+  const redoEditMask = useCallback(() => {
+    if (editMaskCommandIdxRef.current >= editMaskCommandsRef.current.length) return;
+    editMaskCommandIdxRef.current += 1;
+    replayEditMask(editMaskCommandIdxRef.current);
+  }, [replayEditMask]);
+
+  undoEditMaskRef.current = undoEditMask;
+  redoEditMaskRef.current = redoEditMask;
+
+  const clearEditMask = useCallback(() => {
+    const img = imageCanvas.current;
+    if (!img || img.width <= 0 || img.height <= 0) return;
+    const canvases = ensureEditMaskCanvases(img.width, img.height);
+    if (!canvases) return;
+    const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+    bctx.fillStyle = "white";
+    bctx.fillRect(0, 0, canvases.base.width, canvases.base.height);
+    editLinearGradientRef.current = null;
+    editRadialGradientRef.current = null;
+    setEditLinearGradient(null);
+    setEditRadialGradient(null);
+    editMaskFeatherRef.current = 0;
+    editMaskFeatherCommittedRef.current = 0;
+    setEditMaskFeather(0);
+    pushEditMaskCommand({ kind: "clear" });
+    syncEditMaskOutput(0, null);
+    setMessage("Local Edit mask cleared.");
+  }, [ensureEditMaskCanvases, pushEditMaskCommand, syncEditMaskOutput]);
+
+  const invertEditMask = useCallback(() => {
+    const img = imageCanvas.current;
+    if (!img || img.width <= 0 || img.height <= 0) return;
+    const canvases = ensureEditMaskCanvases(img.width, img.height);
+    if (!canvases) return;
+    const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+    drawCommand(bctx, { kind: "invert" }, canvases.base.width, canvases.base.height);
+    if (editLinearGradientRef.current) {
+      const next = { ...editLinearGradientRef.current, inverted: !editLinearGradientRef.current.inverted };
+      editLinearGradientRef.current = next;
+      setEditLinearGradient(next);
+    }
+    if (editRadialGradientRef.current) {
+      const next = { ...editRadialGradientRef.current, inverted: !editRadialGradientRef.current.inverted };
+      editRadialGradientRef.current = next;
+      setEditRadialGradient(next);
+    }
+    pushEditMaskCommand({ kind: "invert" });
+    const postFeather = editRadialGradientRef.current ? 0 : editMaskFeatherRef.current;
+    syncEditMaskOutput(postFeather);
+    setMessage("Local Edit mask inverted.");
+  }, [ensureEditMaskCanvases, pushEditMaskCommand, syncEditMaskOutput]);
+
+  const copyRestoreMaskToEdit = useCallback(() => {
+    const restoreMask = maskCanvas.current;
+    const img = imageCanvas.current;
+    if (!restoreMask || !img || !maskBoundsRef.current) return;
+    const canvases = ensureEditMaskCanvases(img.width, img.height);
+    if (!canvases) return;
+    // Duplicate Restore mask into an isolated offscreen canvas so Edit never mutates Restore
+    const cp = document.createElement("canvas");
+    cp.width = img.width;
+    cp.height = img.height;
+    cp.getContext("2d", { willReadFrequently: true })!.drawImage(restoreMask, 0, 0, img.width, img.height);
+    editMaskCheckpointRef.current = cp;
+    editMaskCommandsRef.current = [];
+    editMaskCommandIdxRef.current = 0;
+    editLinearGradientRef.current = null;
+    editRadialGradientRef.current = null;
+    setEditLinearGradient(null);
+    setEditRadialGradient(null);
+    const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+    bctx.drawImage(cp, 0, 0);
+    syncEditMaskOutput(editMaskFeatherRef.current);
+    syncEditMaskHistoryFlags();
+    setMessage("Copied Restore mask into Edit. Local mask edits stay isolated from Restore.");
+  }, [ensureEditMaskCanvases, syncEditMaskHistoryFlags, syncEditMaskOutput]);
+
+  const handleEditMaskFeatherChange = useCallback(
+    (nextRadius: number) => {
+      const clamped = Math.max(0, Math.min(100, Math.round(nextRadius)));
+      editMaskFeatherRef.current = clamped;
+      setEditMaskFeather(clamped);
+
+      if (editMaskRafRef.current !== null) {
+        cancelAnimationFrame(editMaskRafRef.current);
+      }
+      editMaskRafRef.current = requestAnimationFrame(() => {
+        editMaskRafRef.current = null;
+        const img = imageCanvas.current;
+        if (!img || img.width <= 0 || img.height <= 0) return;
+
+        if (editRadialGradientRef.current) {
+          const nextRad: RadialGradientSpec = { ...editRadialGradientRef.current, feather: clamped };
+          editRadialGradientRef.current = nextRad;
+          setEditRadialGradient(nextRad);
+          const canvases = ensureEditMaskCanvases(img.width, img.height);
+          if (!canvases) return;
+          const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+          const res = applyRadialGradientToCanvas(
+            bctx,
+            canvases.base.width,
+            canvases.base.height,
+            nextRad.center,
+            nextRad.radius,
+            nextRad.feather,
+            Boolean(nextRad.inverted)
+          );
+          syncEditMaskOutput(0, res.nextBounds);
+          return;
+        }
+
+        if (editLinearGradientRef.current) {
+          const lg = editLinearGradientRef.current;
+          const canvases = ensureEditMaskCanvases(img.width, img.height);
+          if (!canvases) return;
+          const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+          const res = applyLinearGradientToCanvas(
+            bctx,
+            canvases.base.width,
+            canvases.base.height,
+            lg.start,
+            lg.end,
+            clamped,
+            Boolean(lg.inverted)
+          );
+          syncEditMaskOutput(0, res.nextBounds);
+          return;
+        }
+
+        if (editMaskBoundsRef.current) {
+          syncEditMaskOutput(clamped);
+        }
+      });
+    },
+    [ensureEditMaskCanvases, syncEditMaskOutput]
+  );
+
+  const commitEditMaskFeather = useCallback(() => {
+    const val = editMaskFeatherRef.current;
+    if (val === editMaskFeatherCommittedRef.current) return;
+    editMaskFeatherCommittedRef.current = val;
+    if (editRadialGradientRef.current) {
+      const rg = editRadialGradientRef.current;
+      pushEditMaskCommand({
+        kind: "radialGradient",
+        center: rg.center,
+        radius: rg.radius,
+        feather: val,
+        inverted: Boolean(rg.inverted)
+      });
+    } else if (editLinearGradientRef.current) {
+      const lg = editLinearGradientRef.current;
+      pushEditMaskCommand({
+        kind: "linearGradient",
+        start: lg.start,
+        end: lg.end,
+        feather: val,
+        inverted: Boolean(lg.inverted)
+      });
+    } else if (editMaskBoundsRef.current) {
+      pushEditMaskCommand({ kind: "feather", radius: val });
+    }
+  }, [pushEditMaskCommand]);
+
+  const showEditMaskOverlay =
+    workspace === "edit" &&
+    activeEditSection === "color" &&
+    !showResult &&
+    !cropMode &&
+    !showGeometryOverlay &&
+    ((editMaskShowOverlay && hasEditMask && !editShowBefore) ||
+      Boolean(editLinearGradient) ||
+      Boolean(editRadialGradient));
+
+  useEffect(() => {
+    editMaskShowOverlayRef.current = editMaskShowOverlay;
+  }, [editMaskShowOverlay]);
+
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName || cropMode) return;
     const overlay = overlayCanvas.current;
@@ -4616,13 +5090,24 @@ export default function App() {
     ctx.clearRect(0, 0, overlay.width, overlay.height);
     if (showGeometryOverlay) {
       drawGeometryOverlay(ctx, overlay.width, overlay.height);
+    } else if (showEditMaskOverlay) {
+      paintEditMaskOverlay();
     }
   }, [
     workspace,
+    activeEditSection,
     showResult,
     fileName,
     cropMode,
     showGeometryOverlay,
+    showEditMaskOverlay,
+    editMaskShowOverlay,
+    hasEditMask,
+    editMaskVersion,
+    editLinearGradient,
+    editRadialGradient,
+    editShowBefore,
+    paintEditMaskOverlay,
     hasGeometryDraft,
     dewarpEnabled,
     dewarpQuad,
@@ -4742,7 +5227,16 @@ export default function App() {
     workspace === "cutout" && cutoutActive && !showResult && cutoutInteractionMode === "transform";
   const canPaintCutout =
     workspace === "cutout" && cutoutActive && !showResult && cutoutInteractionMode === "brush";
-  const canPaint = workspace === "restore" || canPaintCutout;
+  const canEditMask =
+    workspace === "edit" &&
+    activeEditSection === "color" &&
+    editMaskTool !== null &&
+    !cropMode &&
+    !showResult &&
+    Boolean(fileName) &&
+    !dewarpEnabled &&
+    !horizonMode;
+  const canPaint = workspace === "restore" || canPaintCutout || canEditMask;
   const canCrop = workspace === "edit" && cropMode && !showResult;
   const canOutpaint = workspace === "expand" && Boolean(fileName) && !showResult;
   const canGeometry =
@@ -5227,6 +5721,7 @@ export default function App() {
     workspace,
     tool,
     cutoutActive: cutoutActive && cutoutInteractionMode === "brush",
+    editMaskTool: canEditMask ? editMaskTool : null,
     hasImage: Boolean(fileName),
     busy,
     showResult,
@@ -5255,6 +5750,7 @@ export default function App() {
       workspace,
       tool,
       cutoutActive: cutoutActive && cutoutInteractionMode === "brush",
+      editMaskTool: canEditMask ? editMaskTool : null,
       hasImage: Boolean(fileName),
       busy,
       showResult,
@@ -5269,7 +5765,12 @@ export default function App() {
       return;
     }
 
-    const activeBrushSize = workspace === "cutout" ? cutoutBrushSize : brush;
+    const activeBrushSize =
+      workspace === "cutout"
+        ? cutoutBrushSize
+        : canEditMask
+          ? editMaskBrushSize
+          : brush;
     const canvasRect = canvas.getBoundingClientRect();
     const diameter = computeBrushCursorDiameter(activeBrushSize, canvas.width, canvasRect.width);
     if (diameter <= 0) {
@@ -5285,7 +5786,7 @@ export default function App() {
     ring.style.height = `${diameter}px`;
     ring.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
     ring.style.display = "block";
-  }, [activeBrushSize, altDown, brush, busy, cutoutActive, cutoutBrushSize, cutoutInteractionMode, fileName, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
+  }, [activeBrushSize, altDown, brush, busy, canEditMask, cutoutActive, cutoutBrushSize, cutoutInteractionMode, editMaskBrushSize, editMaskTool, fileName, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
 
   syncBrushCursorRef.current = syncBrushCursor;
 
@@ -6358,7 +6859,7 @@ export default function App() {
 
     const p = pointerPosition(e);
 
-    if (!canPaintCutout && canPaint && tool === "object") {
+    if (!canPaintCutout && !canEditMask && canPaint && tool === "object") {
       if (e.button !== 0 && e.button !== 2) return;
       e.preventDefault();
       e.stopPropagation();
@@ -6387,17 +6888,17 @@ export default function App() {
       return;
     }
 
-    if (!canPaintCutout && canPaint && tool === "dustScratch") {
+    if (!canPaintCutout && !canEditMask && canPaint && tool === "dustScratch") {
       return;
     }
 
-    if (!canPaintCutout && canPaint && (tool === "wand" || tool === "colorRange")) {
+    if (!canPaintCutout && !canEditMask && canPaint && (tool === "wand" || tool === "colorRange")) {
       const effectiveMode: SelectionMode = e.altKey ? "subtract" : selectionMode;
       void runSelectionAtPoint(p, tool, effectiveMode, tolerance, contiguous);
       return;
     }
 
-    if (!canPaintCutout && canPaint && (tool === "clone" || tool === "heal")) {
+    if (!canPaintCutout && !canEditMask && canPaint && (tool === "clone" || tool === "heal")) {
       if (e.altKey || pickingRetouchSource) {
         const clampedPt: Point = {
           x: Math.max(0, Math.min(maskCanvas.current.width - 1, Math.round(p.x))),
@@ -6532,6 +7033,91 @@ export default function App() {
       cutoutLastPtRef.current = srcPt;
       cutoutActiveStrokeRef.current = [srcPt];
       drawCutoutTouchupStroke([srcPt], effectiveBrush);
+      return;
+    }
+
+    if (canEditMask && editMaskTool) {
+      const img = imageCanvas.current;
+      if (!img) return;
+      const canvases = ensureEditMaskCanvases(img.width, img.height);
+      if (!canvases) return;
+      const cw = canvases.base.width;
+      const ch = canvases.base.height;
+      const renderedScale = getOverlayRenderedScale();
+
+      if (editMaskTool === "linear") {
+        const hit = hitTestLinearGradientHandle(p, editLinearGradientRef.current, renderedScale);
+        if (hit && editLinearGradientRef.current) {
+          editMaskDragRef.current = {
+            kind: "linear",
+            target: hit,
+            startPt: p,
+            origGrad: {
+              start: { ...editLinearGradientRef.current.start },
+              end: { ...editLinearGradientRef.current.end },
+              inverted: Boolean(editLinearGradientRef.current.inverted)
+            }
+          };
+          setEditMaskCursor("grabbing");
+        } else {
+          const initial: LinearGradientSpec = { start: p, end: p, inverted: false };
+          editLinearGradientRef.current = initial;
+          editRadialGradientRef.current = null;
+          setEditLinearGradient(initial);
+          setEditRadialGradient(null);
+          editMaskDragRef.current = { kind: "linear", target: "create", startPt: p, origGrad: initial };
+          setEditMaskCursor("crosshair");
+        }
+        return;
+      }
+
+      if (editMaskTool === "radial") {
+        const hit = hitTestRadialGradientHandle(p, editRadialGradientRef.current, renderedScale);
+        if (hit && editRadialGradientRef.current) {
+          editMaskDragRef.current = {
+            kind: "radial",
+            target: hit,
+            startPt: p,
+            origGrad: {
+              center: { ...editRadialGradientRef.current.center },
+              radius: editRadialGradientRef.current.radius,
+              feather: editRadialGradientRef.current.feather,
+              inverted: Boolean(editRadialGradientRef.current.inverted)
+            }
+          };
+          setEditMaskCursor("grabbing");
+        } else {
+          const initial: RadialGradientSpec = {
+            center: p,
+            radius: 4,
+            feather: editMaskFeatherRef.current,
+            inverted: false
+          };
+          editRadialGradientRef.current = initial;
+          editLinearGradientRef.current = null;
+          setEditRadialGradient(initial);
+          setEditLinearGradient(null);
+          editMaskDragRef.current = { kind: "radial", target: "create", startPt: p, origGrad: initial };
+          setEditMaskCursor("crosshair");
+        }
+        return;
+      }
+
+      // Brush or Eraser on dedicated Edit mask canvas
+      editLinearGradientRef.current = null;
+      editRadialGradientRef.current = null;
+      setEditLinearGradient(null);
+      setEditRadialGradient(null);
+      editMaskLastPtRef.current = p;
+      editMaskStrokePtsRef.current = [p];
+      const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+      const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
+      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, editMaskTool === "eraser", brushHardness, 100);
+      const r = Math.ceil(editMaskBrushSize / 2) + 2;
+      const dirty: Rect = { x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 };
+      const nextBaseBounds =
+        editMaskTool === "brush" ? mergeBounds(editMaskBoundsRef.current, dirty) : undefined;
+      syncEditMaskOutput(editMaskFeatherRef.current, nextBaseBounds);
       return;
     }
 
@@ -6737,12 +7323,27 @@ export default function App() {
         const hit = hitTestRedaction(p, redactRegionsRef.current, getOverlayRenderedScale(), redactSelectedIdRef.current);
         const nextCursor = !hit ? "crosshair" : hit.handle === "toggle" ? "pointer" : hit.handle === "move" ? "grab" : "nwse-resize";
         setRedactCursor(prev => (prev === nextCursor ? prev : nextCursor));
-      } else if (!canPaintCutout && canPaint && (tool === "clone" || tool === "heal") && retouchSourceRef.current && maskCanvas.current) {
+      } else if (canEditMask && !spaceDown && maskCanvas.current) {
+        const p = pointerPosition(e);
+        const renderedScale = getOverlayRenderedScale();
+        if (editMaskTool === "linear") {
+          const hit = hitTestLinearGradientHandle(p, editLinearGradientRef.current, renderedScale);
+          const nextCursor = hit ? "grab" : "crosshair";
+          setEditMaskCursor(prev => (prev === nextCursor ? prev : nextCursor));
+        } else if (editMaskTool === "radial") {
+          const hit = hitTestRadialGradientHandle(p, editRadialGradientRef.current, renderedScale);
+          const nextCursor = hit ? "grab" : "crosshair";
+          setEditMaskCursor(prev => (prev === nextCursor ? prev : nextCursor));
+        } else {
+          setEditMaskCursor(prev => (prev === "crosshair" ? prev : "crosshair"));
+        }
+      } else if (!canPaintCutout && !canEditMask && canPaint && (tool === "clone" || tool === "heal") && retouchSourceRef.current && maskCanvas.current) {
         const p = pointerPosition(e);
         retouchHoverPtRef.current = p;
         renderRetouchOverlay(p);
       } else if (
         !canPaintCutout &&
+        !canEditMask &&
         canPaint &&
         tool === "object" &&
         !spaceDown &&
@@ -6768,7 +7369,7 @@ export default function App() {
     }
     const p = pointerPosition(e);
 
-    if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+    if (!canPaintCutout && !canEditMask && (tool === "clone" || tool === "heal")) {
       const active = retouchActiveRef.current;
       const base = imageCanvas.current;
       if (!active || !base) return;
@@ -6896,6 +7497,133 @@ export default function App() {
       cutoutLastPtRef.current = srcPt;
       cutoutActiveStrokeRef.current.push(srcPt);
       drawCutoutTouchupStroke([prev, srcPt], effectiveBrush);
+      return;
+    }
+
+    if (canEditMask && editMaskTool) {
+      const img = imageCanvas.current;
+      if (!img) return;
+      const canvases = ensureEditMaskCanvases(img.width, img.height);
+      if (!canvases) return;
+      const cw = canvases.base.width;
+      const ch = canvases.base.height;
+
+      if (editMaskTool === "linear") {
+        const drag = editMaskDragRef.current;
+        if (!drag || drag.kind !== "linear" || !drag.origGrad) return;
+        let nextGrad: LinearGradientSpec;
+        if (drag.target === "create" || drag.target === "end") {
+          nextGrad = { ...drag.origGrad, end: p };
+        } else if (drag.target === "start") {
+          nextGrad = { ...drag.origGrad, start: p };
+        } else {
+          const dx = p.x - drag.startPt.x;
+          const dy = p.y - drag.startPt.y;
+          nextGrad = {
+            ...drag.origGrad,
+            start: { x: drag.origGrad.start.x + dx, y: drag.origGrad.start.y + dy },
+            end: { x: drag.origGrad.end.x + dx, y: drag.origGrad.end.y + dy }
+          };
+        }
+        editLinearGradientRef.current = nextGrad;
+        setEditLinearGradient(nextGrad);
+        if (editMaskRafRef.current === null) {
+          editMaskRafRef.current = requestAnimationFrame(() => {
+            editMaskRafRef.current = null;
+            const cur = editLinearGradientRef.current;
+            const c = editMaskBaseCanvasRef.current;
+            if (!cur || !c) return;
+            const bctx = c.getContext("2d", { willReadFrequently: true })!;
+            const res = applyLinearGradientToCanvas(
+              bctx,
+              cw,
+              ch,
+              cur.start,
+              cur.end,
+              editMaskFeatherRef.current,
+              Boolean(cur.inverted)
+            );
+            syncEditMaskOutput(0, res.nextBounds);
+          });
+        }
+        return;
+      }
+
+      if (editMaskTool === "radial") {
+        const drag = editMaskDragRef.current;
+        if (!drag || drag.kind !== "radial" || !drag.origGrad) return;
+        let nextGrad: RadialGradientSpec;
+        if (drag.target === "create" || drag.target === "radius") {
+          const r = Math.max(4, Math.hypot(p.x - drag.origGrad.center.x, p.y - drag.origGrad.center.y));
+          nextGrad = { ...drag.origGrad, radius: r };
+        } else if (drag.target === "center") {
+          const dx = p.x - drag.startPt.x;
+          const dy = p.y - drag.startPt.y;
+          nextGrad = {
+            ...drag.origGrad,
+            center: { x: drag.origGrad.center.x + dx, y: drag.origGrad.center.y + dy }
+          };
+        } else {
+          // Dragging outer feather ring updates radial feather span & slider in sync
+          const dist = Math.hypot(p.x - drag.origGrad.center.x, p.y - drag.origGrad.center.y);
+          const nextFeather = Math.max(0, Math.min(100, Math.round(dist - drag.origGrad.radius)));
+          editMaskFeatherRef.current = nextFeather;
+          setEditMaskFeather(nextFeather);
+          nextGrad = { ...drag.origGrad, feather: nextFeather };
+        }
+        editRadialGradientRef.current = nextGrad;
+        setEditRadialGradient(nextGrad);
+        if (editMaskRafRef.current === null) {
+          editMaskRafRef.current = requestAnimationFrame(() => {
+            editMaskRafRef.current = null;
+            const cur = editRadialGradientRef.current;
+            const c = editMaskBaseCanvasRef.current;
+            if (!cur || !c) return;
+            const bctx = c.getContext("2d", { willReadFrequently: true })!;
+            const res = applyRadialGradientToCanvas(
+              bctx,
+              cw,
+              ch,
+              cur.center,
+              cur.radius,
+              cur.feather,
+              Boolean(cur.inverted)
+            );
+            syncEditMaskOutput(0, res.nextBounds);
+          });
+        }
+        return;
+      }
+
+      // Brush or Eraser stroke
+      const prev = editMaskLastPtRef.current || p;
+      const dx = p.x - prev.x;
+      const dy = p.y - prev.y;
+      if (dx * dx + dy * dy < 4) return;
+      editMaskLastPtRef.current = p;
+      editMaskStrokePtsRef.current.push(p);
+      const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+      const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
+      drawStrokePath(bctx, [prev, p], editMaskBrushSize, editMaskTool === "eraser", brushHardness, 100);
+      const pad = Math.ceil(editMaskBrushSize / 2) + 2;
+      const dirty: Rect = {
+        x: Math.min(prev.x, p.x) - pad,
+        y: Math.min(prev.y, p.y) - pad,
+        w: Math.abs(p.x - prev.x) + pad * 2,
+        h: Math.abs(p.y - prev.y) + pad * 2
+      };
+      if (editMaskTool === "brush") {
+        editMaskBoundsRef.current = mergeBounds(editMaskBoundsRef.current, dirty);
+      }
+      if (editMaskRafRef.current === null) {
+        editMaskRafRef.current = requestAnimationFrame(() => {
+          editMaskRafRef.current = null;
+          syncEditMaskOutput(
+            editMaskFeatherRef.current,
+            editMaskTool === "brush" ? editMaskBoundsRef.current : undefined
+          );
+        });
+      }
       return;
     }
 
@@ -7095,6 +7823,90 @@ export default function App() {
         cutoutRafRef.current = null;
       }
       renderCutoutPreview(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
+      return;
+    }
+
+    if (canEditMask && editMaskTool) {
+      if (editMaskRafRef.current !== null) {
+        cancelAnimationFrame(editMaskRafRef.current);
+        editMaskRafRef.current = null;
+      }
+      const img = imageCanvas.current;
+      const canvases = img ? ensureEditMaskCanvases(img.width, img.height) : null;
+      if (editMaskTool === "linear") {
+        const drag = editMaskDragRef.current;
+        editMaskDragRef.current = null;
+        const cur = editLinearGradientRef.current;
+        if (drag && cur && canvases) {
+          const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+          const res = applyLinearGradientToCanvas(
+            bctx,
+            canvases.base.width,
+            canvases.base.height,
+            cur.start,
+            cur.end,
+            editMaskFeatherRef.current,
+            Boolean(cur.inverted)
+          );
+          pushEditMaskCommand({
+            kind: "linearGradient",
+            start: cur.start,
+            end: cur.end,
+            feather: editMaskFeatherRef.current,
+            inverted: Boolean(cur.inverted)
+          });
+          editMaskFeatherCommittedRef.current = editMaskFeatherRef.current;
+          syncEditMaskOutput(0, res.nextBounds);
+        }
+        setEditMaskCursor("crosshair");
+        return;
+      }
+
+      if (editMaskTool === "radial") {
+        const drag = editMaskDragRef.current;
+        editMaskDragRef.current = null;
+        const cur = editRadialGradientRef.current;
+        if (drag && cur && canvases) {
+          const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+          const res = applyRadialGradientToCanvas(
+            bctx,
+            canvases.base.width,
+            canvases.base.height,
+            cur.center,
+            cur.radius,
+            cur.feather,
+            Boolean(cur.inverted)
+          );
+          pushEditMaskCommand({
+            kind: "radialGradient",
+            center: cur.center,
+            radius: cur.radius,
+            feather: cur.feather,
+            inverted: Boolean(cur.inverted)
+          });
+          editMaskFeatherCommittedRef.current = cur.feather;
+          syncEditMaskOutput(0, res.nextBounds);
+        }
+        setEditMaskCursor("crosshair");
+        return;
+      }
+
+      // Brush or Eraser stroke commit
+      editMaskLastPtRef.current = null;
+      const pts = editMaskStrokePtsRef.current;
+      editMaskStrokePtsRef.current = [];
+      if (pts.length > 0) {
+        const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
+        pushEditMaskCommand({
+          kind: "stroke",
+          eraser: editMaskTool === "eraser",
+          brush: editMaskBrushSize,
+          hardness: brushHardness,
+          opacity: 100,
+          points: pts
+        });
+        syncEditMaskOutput(editMaskFeatherRef.current);
+      }
       return;
     }
 
@@ -7948,18 +8760,16 @@ export default function App() {
   function applyAdjustments(): boolean {
     const state = docStatesRef.current[docStateIdxRef.current];
     if (!state) return false;
-    if (adjMaskOnly && !maskBoundsRef.current) {
-      setStatus("error");
-      setMessage("Paint a mask in Restore before applying mask-only adjustments.");
-      return false;
-    }
     cancelPreviewFrame();
     clearEditPreviewCanvas();
-    const out = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
+    const activeEditMask =
+      hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null;
+    const out = applyCanvasAdjustments(state.canvas, adj, activeEditMask);
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
     setAdj(DEFAULT_ADJUSTMENTS);
     setEditShowBefore(false);
     setEyedropperTarget(null);
+    setEditMaskTool(null);
     setMessage("Adjustments applied to working image.");
     return true;
   }
@@ -10316,7 +11126,10 @@ export default function App() {
 
     const target = cutoutMaskTarget;
     if (maskBoundsRef.current) {
-      if (target === "edit") setAdjMaskOnly(true);
+      if (target === "edit") {
+        copyRestoreMaskToEdit();
+        setActiveEditSection("color");
+      }
       if (target === "enhance") setEnhanceMaskOnly(true);
     }
 
@@ -10456,12 +11269,12 @@ export default function App() {
         return applyCanvasAdjustments(
           base,
           adj,
-          adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
+          hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
         );
       }
     }
     return imageCanvas.current;
-  }, [workspace, cutoutActive, showResult, showExport, hasEditPreview, adj, adjMaskOnly, docVersion, maskVersion]);
+  }, [workspace, cutoutActive, showResult, showExport, hasEditPreview, adj, hasEditMask, editMaskVersion, docVersion, maskVersion]);
 
   const cutoutIsTransparent =
     cutoutBackdrop === "transparent" ||
@@ -11648,6 +12461,7 @@ export default function App() {
                           : showMask ||
                               Boolean(cropRect) ||
                               showGeometryOverlay ||
+                              showEditMaskOverlay ||
                               canAnnotate ||
                               canRedact ||
                               isRetouchTool ||
@@ -11672,9 +12486,11 @@ export default function App() {
                                     ? cutoutTransformCursor
                                     : canGeometry
                                       ? geometryCursor
-                                      : canOutpaint
-                                        ? "default"
-                                        : undefined
+                                      : canEditMask && (editMaskTool === "linear" || editMaskTool === "radial")
+                                        ? editMaskCursor
+                                        : canOutpaint
+                                          ? "default"
+                                          : undefined
                     }}
                     onContextMenu={e => {
                       if (workspace === "restore" && !showResult && tool === "object") {
@@ -13284,31 +14100,144 @@ export default function App() {
 
                       {colorTab === "basic" && (
                         <>
-                          <div className="row-inputs check-grid-2">
+                          <div className="row-inputs">
                             <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
-                            <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>
-                              <input type="checkbox" checked={adjMaskOnly} disabled={!hasMask} onChange={e => setAdjMaskOnly(e.target.checked)} />
-                              Mask only
+                          </div>
+
+                          <div className="local-mask-card" aria-label="Local Mask controls">
+                            <div className="local-mask-header">
+                              <span className="tone-group-label">Local Mask</span>
+                              <div className="local-mask-header-actions">
+                                <button
+                                  type="button"
+                                  className={`local-mask-btn ${editMaskShowOverlay ? "active" : ""}`}
+                                  aria-pressed={editMaskShowOverlay}
+                                  disabled={!fileName || busy || showResult}
+                                  onClick={() => {
+                                    setEditMaskShowOverlay(prev => {
+                                      const next = !prev;
+                                      editMaskShowOverlayRef.current = next;
+                                      return next;
+                                    });
+                                  }}
+                                >
+                                  Overlay
+                                </button>
+                                <button
+                                  type="button"
+                                  className="local-mask-btn"
+                                  disabled={!fileName || busy || (!hasEditMask && !editLinearGradient && !editRadialGradient)}
+                                  onClick={clearEditMask}
+                                >
+                                  Clear
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="seg-toggle seg-toggle-4" role="group" aria-label="Local mask tool">
+                              {(
+                                [
+                                  { id: "brush", label: "Brush" },
+                                  { id: "eraser", label: "Eraser" },
+                                  { id: "linear", label: "Linear" },
+                                  { id: "radial", label: "Radial" }
+                                ] as const
+                              ).map(item => (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  className={editMaskTool === item.id ? "active" : ""}
+                                  aria-pressed={editMaskTool === item.id}
+                                  disabled={!fileName || busy || showResult}
+                                  onClick={() => {
+                                    if (cropMode) cancelCrop();
+                                    setEditMaskTool(prev => (prev === item.id ? null : item.id));
+                                  }}
+                                >
+                                  {item.label}
+                                </button>
+                              ))}
+                            </div>
+
+                            {(editMaskTool === "brush" || editMaskTool === "eraser") && (
+                              <label className="slider-field">
+                                <span>
+                                  Brush Size <b>{editMaskBrushSize} px</b>
+                                </span>
+                                <input
+                                  type="range"
+                                  min={4}
+                                  max={200}
+                                  value={editMaskBrushSize}
+                                  disabled={!fileName || busy}
+                                  onChange={e => setEditMaskBrushSize(Number(e.target.value))}
+                                />
+                              </label>
+                            )}
+
+                            <label className="slider-field">
+                              <span>
+                                Feather <b className={editMaskFeather > 0 ? "changed" : ""}>{editMaskFeather} px</b>
+                              </span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={100}
+                                value={editMaskFeather}
+                                disabled={!fileName || busy}
+                                onChange={e => handleEditMaskFeatherChange(Number(e.target.value))}
+                                onPointerUp={commitEditMaskFeather}
+                                onKeyUp={commitEditMaskFeather}
+                                onBlur={commitEditMaskFeather}
+                              />
                             </label>
-                            {hasMask && (
+
+                            <div className="local-mask-actions">
                               <button
                                 type="button"
-                                className="subtle small-btn"
-                                onClick={() => setShowMask(v => !v)}
-                                disabled={!fileName || showResult}
+                                className="local-mask-btn"
+                                disabled={!fileName || busy || !hasEditMask}
+                                onClick={invertEditMask}
                               >
-                                {showMask ? "Hide mask" : "Show mask"}
+                                Invert
                               </button>
-                            )}
-                          </div>
-                          {!hasMask && (
-                            <div className="mask-hint-row">
-                              <span className="hint-text">No mask</span>
-                              <button type="button" className="link-btn" onClick={goToPaintMask} disabled={busy}>
-                                Paint in Restore →
+                              <button
+                                type="button"
+                                className="local-mask-btn"
+                                disabled={!fileName || busy || !hasMask}
+                                title={hasMask ? "Copy Restore mask into Edit (changes stay isolated)" : "No Restore mask to copy"}
+                                onClick={copyRestoreMaskToEdit}
+                              >
+                                Copy Restore
+                              </button>
+                              <button
+                                type="button"
+                                className="local-mask-icon-btn"
+                                title="Undo local mask edit"
+                                aria-label="Undo local mask edit"
+                                disabled={!fileName || busy || !editMaskCanUndo}
+                                onClick={undoEditMask}
+                              >
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                  <path d="M9 14 4 9l5-5" />
+                                  <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+                                </svg>
+                              </button>
+                              <button
+                                type="button"
+                                className="local-mask-icon-btn"
+                                title="Redo local mask edit"
+                                aria-label="Redo local mask edit"
+                                disabled={!fileName || busy || !editMaskCanRedo}
+                                onClick={redoEditMask}
+                              >
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                  <path d="m15 14 5-5-5-5" />
+                                  <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+                                </svg>
                               </button>
                             </div>
-                          )}
+                          </div>
 
                           <div className="tone-group">
                             <div className="tone-group-label">Tone Recovery</div>
