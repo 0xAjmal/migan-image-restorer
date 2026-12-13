@@ -34,6 +34,9 @@ jobs:
       - run: npm test
       - run: npm run check:contrast
       - run: npm run build
+      - name: Run benchmark smoke check (Node 22)
+        if: matrix.node-version == '22'
+        run: npm run benchmark:smoke
 
   build:
     if: github.event_name != 'pull_request'
