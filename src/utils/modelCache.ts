@@ -253,21 +253,60 @@ export function formatModelDownloadStatus(
   };
 }
 
-async function getResponseByteLength(res: Response): Promise<number | null> {
-  const headerLen = res.headers?.get("content-length");
+export function parseContentLengthHeader(headers?: Pick<Headers, "get"> | null): number | null {
+  const headerLen = headers?.get("content-length");
   if (headerLen !== null && headerLen !== undefined && headerLen.trim() !== "") {
     const parsed = Number(headerLen);
     if (Number.isFinite(parsed) && parsed >= 0) {
       return parsed;
     }
   }
+  return null;
+}
+
+async function getResponseByteLength(
+  res: Response,
+  cache?: Pick<Cache, "put">,
+  url?: string
+): Promise<number | null> {
+  const headerLen = parseContentLengthHeader(res.headers);
+  if (headerLen !== null) {
+    return headerLen;
+  }
   try {
+    let body: Blob | ArrayBuffer;
+    let sizeBytes: number;
     if (typeof res.blob === "function") {
       const blob = await res.blob();
-      return blob.size;
+      body = blob;
+      sizeBytes = blob.size;
+    } else {
+      const buf = await res.arrayBuffer();
+      body = buf;
+      sizeBytes = buf.byteLength;
     }
-    const buf = await res.arrayBuffer();
-    return buf.byteLength;
+
+    if (
+      cache &&
+      url &&
+      typeof cache.put === "function" &&
+      ((typeof Blob !== "undefined" && body instanceof Blob) ||
+        body instanceof ArrayBuffer ||
+        ArrayBuffer.isView(body))
+    ) {
+      try {
+        const headers = new Headers(res.headers ?? undefined);
+        if (!headers.has("content-type")) {
+          headers.set("Content-Type", "application/octet-stream");
+        }
+        headers.set("Content-Length", String(sizeBytes));
+        await cache.put(url, new Response(body, { headers }));
+      } catch {
+        // Ignore opportunistic Content-Length backfill errors.
+      }
+    }
+
+    return sizeBytes;
   } catch {
     return null;
   }
@@ -297,17 +336,28 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
 
   try {
     const cache = await caches.open(MODEL_CACHE_NAME);
-    const entries: ModelCacheEntryStatus[] = [];
-    let totalCachedBytes = 0;
-
-    for (const model of MODEL_CATALOG_LIST) {
-      const hit = await cache.match(model.url);
-      if (hit) {
-        const sizeBytes = await getResponseByteLength(hit);
-        if (typeof sizeBytes === "number") {
-          totalCachedBytes += sizeBytes;
+    const entries = await Promise.all(
+      MODEL_CATALOG_LIST.map(async (model): Promise<ModelCacheEntryStatus> => {
+        const hit = await cache.match(model.url);
+        if (!hit) {
+          return {
+            key: model.key,
+            name: model.name,
+            description: model.description,
+            displayName: model.displayName,
+            taskSummary: model.taskSummary,
+            technicalName: model.technicalName,
+            approxSize: model.approxSize,
+            label: model.label,
+            url: model.url,
+            maxBytes: model.maxBytes,
+            cached: false,
+            sizeBytes: null
+          };
         }
-        entries.push({
+
+        const sizeBytes = await getResponseByteLength(hit, cache, model.url);
+        return {
           key: model.key,
           name: model.name,
           description: model.description,
@@ -320,24 +370,14 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
           maxBytes: model.maxBytes,
           cached: true,
           sizeBytes
-        });
-      } else {
-        entries.push({
-          key: model.key,
-          name: model.name,
-          description: model.description,
-          displayName: model.displayName,
-          taskSummary: model.taskSummary,
-          technicalName: model.technicalName,
-          approxSize: model.approxSize,
-          label: model.label,
-          url: model.url,
-          maxBytes: model.maxBytes,
-          cached: false,
-          sizeBytes: null
-        });
-      }
-    }
+        };
+      })
+    );
+
+    const totalCachedBytes = entries.reduce(
+      (sum, entry) => (typeof entry.sizeBytes === "number" ? sum + entry.sizeBytes : sum),
+      0
+    );
 
     return { supported: true, entries, totalCachedBytes };
   } catch {
