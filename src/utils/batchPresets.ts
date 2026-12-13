@@ -15,6 +15,7 @@ import {
 import {
   encodeEmbeddedLutPayloads,
   ingestEmbeddedLutPayloads,
+  MAX_PRESET_BUNDLE_BYTES,
   sanitizeAdjustments
 } from "./colorPresets";
 import { DEFAULT_CUTOUT_OUTLINE, DEFAULT_CUTOUT_TRIM } from "./cutout";
@@ -646,6 +647,11 @@ export async function importBatchRecipeBundle(
 }> {
   let parsed: unknown = rawInput;
   if (typeof rawInput === "string") {
+    if (rawInput.length > MAX_PRESET_BUNDLE_BYTES) {
+      throw new Error(
+        `Batch recipe bundle is too large (${(rawInput.length / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_PRESET_BUNDLE_BYTES / (1024 * 1024)} MB.`
+      );
+    }
     try {
       parsed = JSON.parse(rawInput);
     } catch {

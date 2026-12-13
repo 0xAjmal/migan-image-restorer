@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  BATCH_RECIPE_BUNDLE_KIND,
+  BATCH_RECIPE_BUNDLE_VERSION,
   exportBatchRecipeBundle,
   importBatchRecipeBundle
 } from "./batchPresets";
@@ -12,15 +14,20 @@ import {
 } from "./batchRunner";
 import {
   adjustmentsEqual,
+  COLOR_PRESET_BUNDLE_KIND,
+  COLOR_PRESET_BUNDLE_VERSION,
   createCustomPreset,
   exportColorPresetsBundle,
   importColorPresetsBundle,
+  ingestEmbeddedLutPayloads,
+  MAX_EMBEDDED_LUTS_PER_BUNDLE,
+  MAX_PRESET_BUNDLE_BYTES,
   sanitizeAdjustments,
   saveCustomPresets,
   type StorageLike
 } from "./colorPresets";
 import { DEFAULT_ADJUSTMENTS } from "./imageOps";
-import { computeLutContentHash, type Lut3DSize } from "./lut3d";
+import { computeLutContentHash, encodeLutDataBase64, type Lut3DSize } from "./lut3d";
 import {
   clearLutMemoryCache,
   getCachedLut3D,
@@ -258,6 +265,73 @@ describe("Self-contained Color Preset & Batch Recipe JSON bundles", () => {
     expect(imported.recipe.color.enabled).toBe(true);
     expect(imported.recipe.color.adjustments.lut?.intensity).toBe(75);
     expect(getCachedLut3D(lut.id)?.contentHash).toBe(lut.contentHash);
+  });
+
+  it("rejects oversized preset and batch recipe bundle JSON strings before calling JSON.parse()", async () => {
+    const oversizedJson = " ".repeat(MAX_PRESET_BUNDLE_BYTES + 1);
+    const parseSpy = vi.spyOn(JSON, "parse");
+    try {
+      await expect(
+        importColorPresetsBundle(oversizedJson, [], { indexedDBFactory: null })
+      ).rejects.toThrow(/too large.*32 MB/i);
+      await expect(
+        importBatchRecipeBundle(oversizedJson, { indexedDBFactory: null })
+      ).rejects.toThrow(/too large.*32 MB/i);
+      expect(parseSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
+
+  it("rejects preset and batch recipe bundles exceeding MAX_EMBEDDED_LUTS_PER_BUNDLE", async () => {
+    const sampleLut = makeLut("lut-template", "Template", 17);
+    const sampleBase64 = encodeLutDataBase64(sampleLut.data);
+    const manyLuts = Array.from({ length: 50 }, (_, idx) => ({
+      id: `lut-bulk-${idx}`,
+      name: `Bulk LUT ${idx}`,
+      size: 17 as const,
+      domainMin: [0, 0, 0] as [number, number, number],
+      domainMax: [1, 1, 1] as [number, number, number],
+      contentHash: sampleLut.contentHash,
+      dataBase64: sampleBase64
+    }));
+
+    const colorBundle = {
+      kind: COLOR_PRESET_BUNDLE_KIND,
+      version: COLOR_PRESET_BUNDLE_VERSION,
+      exportedAt: new Date().toISOString(),
+      presets: [
+        {
+          id: "preset-1",
+          name: "Bulk Test",
+          adjustments: DEFAULT_ADJUSTMENTS
+        }
+      ],
+      luts: manyLuts
+    };
+
+    const recipeBundle = {
+      kind: BATCH_RECIPE_BUNDLE_KIND,
+      version: BATCH_RECIPE_BUNDLE_VERSION,
+      exportedAt: new Date().toISOString(),
+      name: "Bulk Recipe",
+      recipe: DEFAULT_BATCH_RECIPE,
+      luts: manyLuts
+    };
+
+    await expect(
+      ingestEmbeddedLutPayloads(manyLuts, { indexedDBFactory: null })
+    ).rejects.toThrow(new RegExp(`too many embedded 3D LUTs.*${MAX_EMBEDDED_LUTS_PER_BUNDLE}`, "i"));
+
+    await expect(
+      importColorPresetsBundle(colorBundle, [], { indexedDBFactory: null })
+    ).rejects.toThrow(new RegExp(`too many embedded 3D LUTs.*${MAX_EMBEDDED_LUTS_PER_BUNDLE}`, "i"));
+
+    await expect(
+      importBatchRecipeBundle(recipeBundle, { indexedDBFactory: null })
+    ).rejects.toThrow(new RegExp(`too many embedded 3D LUTs.*${MAX_EMBEDDED_LUTS_PER_BUNDLE}`, "i"));
+
+    expect(getCachedLut3D("lut-bulk-0")).toBeNull();
   });
 });
 
