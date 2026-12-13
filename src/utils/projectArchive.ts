@@ -1,6 +1,7 @@
 import {
   MAX_EDIT_STATES,
   MAX_MASK_COMMANDS,
+  MAX_PROJECT_SNAPSHOTS,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -9,6 +10,7 @@ import {
   type PersistedEditState,
   type PersistedSession,
   type Point,
+  type ProjectSnapshot,
   type SelectionMode,
   type WorkspaceTab
 } from "../types/document";
@@ -32,6 +34,7 @@ export const KROMA_ARCHIVE_EXTENSION = ".kroma";
 export const KROMA_MANIFEST_NAME = "manifest.json";
 export const KROMA_ARCHIVE_FORMAT = "kroma-project";
 export const MAX_ARCHIVE_EDIT_STATES = MAX_EDIT_STATES;
+export const MAX_ARCHIVE_SNAPSHOTS = MAX_PROJECT_SNAPSHOTS;
 const MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER = 4;
 export const MAX_ARCHIVE_TOTAL_PIXELS = MAX_SOURCE_PIXELS * MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER;
 const IMAGE_HEADER_SNIFF_BYTES = 65_536;
@@ -398,6 +401,22 @@ interface ArchiveEditStateManifest {
   op?: EditOperation;
 }
 
+interface ArchiveSnapshotManifest {
+  id: string;
+  name: string;
+  createdAt: number;
+  pinned: boolean;
+  note?: string;
+  file: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  crop?: { x: number; y: number; w: number; h: number };
+  opLabel?: string;
+  thumbnailFile?: string;
+  thumbnailMimeType?: string;
+}
+
 interface ArchiveManifest {
   format: typeof KROMA_ARCHIVE_FORMAT;
   schemaVersion: number;
@@ -429,6 +448,7 @@ interface ArchiveManifest {
   };
   editStates: ArchiveEditStateManifest[];
   editStateIdx: number;
+  snapshots?: ArchiveSnapshotManifest[];
   result?: {
     file: string;
     mimeType: string;
@@ -676,6 +696,38 @@ export async function serializeProjectArchive(session: PersistedSession): Promis
     thumbnailManifest = { file, mimeType };
   }
 
+  let snapshotsManifest: ArchiveSnapshotManifest[] | undefined;
+  if (Array.isArray(session.snapshots) && session.snapshots.length > 0) {
+    snapshotsManifest = session.snapshots.map((snap, idx) => {
+      const mimeType = snap.imageBlob.type || "image/png";
+      const file = `snapshots/snapshot-${idx}.${extFromMime(mimeType, "png")}`;
+      entries.push({ name: file, blob: snap.imageBlob });
+
+      let thumbnailFile: string | undefined;
+      let thumbnailMimeType: string | undefined;
+      if (snap.thumbnailBlob) {
+        thumbnailMimeType = snap.thumbnailBlob.type || "image/jpeg";
+        thumbnailFile = `snapshots/thumb-${idx}.${extFromMime(thumbnailMimeType, "jpg")}`;
+        entries.push({ name: thumbnailFile, blob: snap.thumbnailBlob });
+      }
+
+      return {
+        id: snap.id,
+        name: snap.name,
+        createdAt: snap.createdAt,
+        pinned: Boolean(snap.pinned),
+        ...(snap.note ? { note: snap.note } : {}),
+        file,
+        mimeType,
+        width: snap.width,
+        height: snap.height,
+        ...(snap.crop ? { crop: snap.crop } : {}),
+        ...(snap.opLabel ? { opLabel: snap.opLabel } : {}),
+        ...(thumbnailFile ? { thumbnailFile, thumbnailMimeType } : {})
+      };
+    });
+  }
+
   const manifest: ArchiveManifest = {
     format: KROMA_ARCHIVE_FORMAT,
     schemaVersion: session.schemaVersion,
@@ -705,6 +757,7 @@ export async function serializeProjectArchive(session: PersistedSession): Promis
     },
     editStates: editStatesManifest,
     editStateIdx: session.editStateIdx,
+    ...(snapshotsManifest ? { snapshots: snapshotsManifest } : {}),
     result: resultManifest,
     thumbnail: thumbnailManifest
   };
@@ -947,6 +1000,110 @@ export async function deserializeProjectArchive(
     }
   }
 
+  let snapshots: ProjectSnapshot[] | undefined;
+  if (m.snapshots !== undefined) {
+    if (!Array.isArray(m.snapshots)) {
+      throw new ProjectArchiveError("Invalid .kroma project file: snapshots must be an array.");
+    }
+    if (m.snapshots.length > MAX_ARCHIVE_SNAPSHOTS) {
+      throw new ProjectArchiveError(
+        `Cannot import .kroma archive: archive contains ${m.snapshots.length} snapshots, exceeding the maximum of ${MAX_ARCHIVE_SNAPSHOTS}.`
+      );
+    }
+    const parsedSnapshots: ProjectSnapshot[] = [];
+    const seenSnapshotIds = new Set<string>();
+    const seenSnapshotFiles = new Set<string>();
+    for (let idx = 0; idx < m.snapshots.length; idx++) {
+      const snap = m.snapshots[idx];
+      if (
+        !snap ||
+        typeof snap !== "object" ||
+        typeof snap.id !== "string" ||
+        !snap.id.trim() ||
+        typeof snap.name !== "string" ||
+        !snap.name.trim() ||
+        typeof snap.file !== "string" ||
+        !snap.file
+      ) {
+        throw new ProjectArchiveError(`Invalid .kroma project file: malformed snapshot at index ${idx}.`);
+      }
+      if (seenSnapshotIds.has(snap.id)) {
+        throw new ProjectArchiveError(
+          `Invalid .kroma project file: duplicate snapshot ID "${snap.id}".`
+        );
+      }
+      seenSnapshotIds.add(snap.id);
+      if (seenSnapshotFiles.has(snap.file)) {
+        throw new ProjectArchiveError(
+          `Invalid .kroma project file: duplicate snapshot image reference "${snap.file}".`
+        );
+      }
+      seenSnapshotFiles.add(snap.file);
+
+      validateDimensions(snap.width, snap.height, `snapshot ${idx}`, maxSourcePixels);
+      const snapMimeType = validateArchiveMimeType(snap.mimeType, "image/png", `snapshot ${idx}`);
+      const snapBlob = entries.get(snap.file);
+      if (!snapBlob || snapBlob.size === 0) {
+        throw new ProjectArchiveError(
+          `Invalid .kroma project file: missing snapshot image "${snap.file}".`
+        );
+      }
+      const snapHeaderDims = parseImageHeaderDimensions(await readBlobHeaderBytes(snapBlob));
+      if (snapHeaderDims) {
+        validateDimensions(snapHeaderDims.width, snapHeaderDims.height, `snapshot ${idx}`, maxSourcePixels);
+      }
+      const snapPixels = snapHeaderDims
+        ? Math.max(snap.width * snap.height, snapHeaderDims.width * snapHeaderDims.height)
+        : snap.width * snap.height;
+      assertTotalPixelBudget(snapPixels);
+
+      let snapThumbBlob: Blob | undefined;
+      if (snap.thumbnailFile !== undefined) {
+        if (typeof snap.thumbnailFile !== "string" || !snap.thumbnailFile) {
+          throw new ProjectArchiveError(
+            `Invalid .kroma project file: malformed snapshot thumbnail at index ${idx}.`
+          );
+        }
+        const snapThumbMime = validateArchiveMimeType(
+          snap.thumbnailMimeType,
+          "image/jpeg",
+          `snapshot ${idx} thumbnail`
+        );
+        const rawThumb = entries.get(snap.thumbnailFile);
+        if (rawThumb && rawThumb.size > 0) {
+          const thumbDims = parseImageHeaderDimensions(await readBlobHeaderBytes(rawThumb));
+          if (thumbDims) {
+            validateDimensions(thumbDims.width, thumbDims.height, `snapshot ${idx} thumbnail`, maxSourcePixels);
+          }
+          snapThumbBlob = rawThumb.slice(0, rawThumb.size, snapThumbMime);
+        }
+      }
+
+      parsedSnapshots.push({
+        id: snap.id,
+        name: snap.name.trim(),
+        createdAt:
+          typeof snap.createdAt === "number" && Number.isFinite(snap.createdAt)
+            ? snap.createdAt
+            : Date.now(),
+        pinned: Boolean(snap.pinned),
+        ...(typeof snap.note === "string" && snap.note.trim() ? { note: snap.note.trim() } : {}),
+        width: snap.width,
+        height: snap.height,
+        ...(snap.crop ? { crop: snap.crop } : {}),
+        ...(typeof snap.opLabel === "string" && snap.opLabel.trim()
+          ? { opLabel: snap.opLabel.trim() }
+          : {}),
+        imageBlob: snapBlob.slice(0, snapBlob.size, snapMimeType),
+        ...(snapThumbBlob ? { thumbnailBlob: snapThumbBlob } : {})
+      });
+      await maybeYield(yieldState);
+    }
+    if (parsedSnapshots.length > 0) {
+      snapshots = parsedSnapshots;
+    }
+  }
+
   const importedId = generateProjectId();
 
   return {
@@ -977,6 +1134,7 @@ export async function deserializeProjectArchive(
     },
     editStates,
     editStateIdx: m.editStateIdx,
+    ...(snapshots ? { snapshots } : {}),
     result,
     thumbnailBlob,
     imgInfo:

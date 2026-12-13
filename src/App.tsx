@@ -20,6 +20,7 @@ import {
   getEnhanceModeLabel
 } from "./utils/uiCopy";
 import { StatusToast } from "./components/StatusToast";
+import { SnapshotsPopover } from "./components/SnapshotsPopover";
 import {
   classifyStatusToastTone,
   INITIAL_STATUS_MESSAGE,
@@ -31,6 +32,7 @@ import { WorkerInferenceError, type InferenceErrorState } from "./types/inferenc
 import {
   MAX_EDIT_STATES,
   MAX_MASK_COMMANDS,
+  MAX_PROJECT_SNAPSHOTS,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -40,6 +42,7 @@ import {
   type PersistedEditState,
   type PersistedSession,
   type Point,
+  type ProjectSnapshot,
   type SelectionMode,
   type SessionSaveStatus,
   type SessionSummary,
@@ -363,6 +366,7 @@ import {
   DEFAULT_STORAGE_BUDGET_BYTES,
   deleteSessionById,
   generateProjectId,
+  generateSnapshotId,
   ImagePixelLimitError,
   listSessionSummaries,
   loadSessionById,
@@ -416,7 +420,19 @@ const DEFAULT_RETOUCH_SETTINGS: Record<RetouchTool, RetouchToolSettings> = {
 type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "frame" | "annotate" | "redact";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
-type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
+type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | "snapshot" | null;
+interface SnapshotCompareState {
+  beforeSnapshotId: string;
+  beforeLabel: string;
+  afterTarget: "current" | string;
+  afterLabel: string;
+}
+interface DiscardedBranchTip {
+  canvas: HTMLCanvasElement;
+  crop?: Rect;
+  op?: EditOperation;
+  redoCount: number;
+}
 type EyedropperTarget =
   | "wb"
   | "textColor"
@@ -1253,6 +1269,16 @@ export default function App() {
 
   const [showResult, setShowResult] = useState(false);
   const [comparisonSource, setComparisonSource] = useState<ComparisonSource>(null);
+  const comparisonSourceRef = useRef<ComparisonSource>(null);
+  comparisonSourceRef.current = comparisonSource;
+  const [snapshots, setSnapshots] = useState<ProjectSnapshot[]>([]);
+  const snapshotsRef = useRef<ProjectSnapshot[]>([]);
+  snapshotsRef.current = snapshots;
+  const [snapshotsOpen, setSnapshotsOpen] = useState(false);
+  const [snapshotCompare, setSnapshotCompare] = useState<SnapshotCompareState | null>(null);
+  const snapshotBeforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const snapshotAfterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [discardedBranchTip, setDiscardedBranchTip] = useState<DiscardedBranchTip | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<{
     targetTab: WorkspaceTab;
     draft: ActiveWorkspaceDraft;
@@ -1546,13 +1572,14 @@ export default function App() {
         },
         editStates: persistedStates,
         editStateIdx: stateIdx,
+        ...(snapshotsRef.current.length > 0 ? { snapshots: snapshotsRef.current } : {}),
         result:
           resultBlob && resultCanvas && resultCanvasRef.current === resultCanvas
             ? {
                 blob: resultBlob,
                 width: resultCanvas.width,
                 height: resultCanvas.height,
-                showResult: showResultRef.current
+                showResult: showResultRef.current && comparisonSourceRef.current !== "snapshot"
               }
             : undefined,
         thumbnailBlob: activeEntry.thumbBlob,
@@ -1567,9 +1594,19 @@ export default function App() {
         setActiveProjectId(doc.id);
         setSaveStatus("saved");
         await refreshProjectLibrary();
-        if (res.trimmedHistoryCount > 0) {
+        if (res.trimmedHistoryCount > 0 || (res.trimmedSnapshotCount ?? 0) > 0) {
+          const parts: string[] = [];
+          if (res.trimmedHistoryCount > 0) {
+            parts.push(
+              `${res.trimmedHistoryCount} older edit state${res.trimmedHistoryCount > 1 ? "s" : ""}`
+            );
+          }
+          if ((res.trimmedSnapshotCount ?? 0) > 0) {
+            const sc = res.trimmedSnapshotCount ?? 0;
+            parts.push(`${sc} unpinned checkpoint${sc > 1 ? "s" : ""}`);
+          }
           setMessage(
-            `Saved locally (trimmed ${res.trimmedHistoryCount} older edit snapshot${res.trimmedHistoryCount > 1 ? "s" : ""} to stay within browser storage budget).`
+            `Saved locally (trimmed ${parts.join(" and ")} to stay within browser storage budget).`
           );
         }
       } else {
@@ -2001,6 +2038,23 @@ export default function App() {
       snap.width = source.width;
       snap.height = source.height;
       snap.getContext("2d")!.drawImage(source, 0, 0);
+
+      const redoCount = docStatesRef.current.length - 1 - docStateIdxRef.current;
+      if (redoCount >= 2 && snapshotsRef.current.length < MAX_PROJECT_SNAPSHOTS) {
+        const redoTip = docStatesRef.current[docStatesRef.current.length - 1];
+        if (redoTip?.canvas && redoTip.canvas.width > 0 && redoTip.canvas.height > 0) {
+          const tipClone = document.createElement("canvas");
+          tipClone.width = redoTip.canvas.width;
+          tipClone.height = redoTip.canvas.height;
+          tipClone.getContext("2d")!.drawImage(redoTip.canvas, 0, 0);
+          setDiscardedBranchTip({
+            canvas: tipClone,
+            crop: redoTip.crop,
+            op: redoTip.op,
+            redoCount
+          });
+        }
+      }
 
       const next = docStatesRef.current.slice(0, docStateIdxRef.current + 1);
       next.push({ canvas: snap, crop, op });
@@ -3406,6 +3460,13 @@ export default function App() {
       showResultRef.current = false;
       setShowResult(false);
       setComparisonSource(null);
+      setSnapshotCompare(null);
+      snapshotBeforeCanvasRef.current = null;
+      snapshotAfterCanvasRef.current = null;
+      snapshotsRef.current = [];
+      setSnapshots([]);
+      setSnapshotsOpen(false);
+      setDiscardedBranchTip(null);
       docStatesRef.current = [];
       docStateIdxRef.current = -1;
       pushDocumentState(docCanvas);
@@ -3535,6 +3596,13 @@ export default function App() {
     docStatesRef.current = restoredStates;
     docStateIdxRef.current = clampedStateIdx;
     deletedActiveProjectRef.current = false;
+    const restoredSnapshots = Array.isArray(session.snapshots) ? [...session.snapshots] : [];
+    snapshotsRef.current = restoredSnapshots;
+    setSnapshots(restoredSnapshots);
+    setSnapshotCompare(null);
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    setDiscardedBranchTip(null);
     docRef.current = {
       id: session.id,
       original: {
@@ -3616,10 +3684,17 @@ export default function App() {
     setMessage(successMessage);
   }
 
-  async function openSavedProject(id: string, bypassDraftGuard = false) {
+  async function openSavedProject(
+    id: string,
+    bypassDraftGuard = false,
+    targetSnapshotId?: string
+  ) {
     if (busy || projectBusyId || importingArchive) return;
     if (id === docRef.current?.id) {
       setShowProjectsDrawer(false);
+      if (targetSnapshotId) {
+        void handleRestoreSnapshot(targetSnapshotId);
+      }
       return;
     }
     if (!bypassDraftGuard && activeDrafts.length > 0) {
@@ -3659,6 +3734,9 @@ export default function App() {
         `Opened project ${session.document.original.fileName}.`
       );
       setShowProjectsDrawer(false);
+      if (targetSnapshotId) {
+        await handleRestoreSnapshot(targetSnapshotId);
+      }
     } catch (err) {
       setStatus("error");
       setMessage(
@@ -5295,8 +5373,9 @@ export default function App() {
 
   const redrawComparisonCanvases = useCallback(() => {
     if (!showResult || compareRevision <= 0) return;
-    const beforeSrc = beforeCanvasRef.current;
-    const afterSrc = resultCanvasRef.current;
+    const isSnapshotCompare = comparisonSource === "snapshot";
+    const beforeSrc = isSnapshotCompare ? snapshotBeforeCanvasRef.current : beforeCanvasRef.current;
+    const afterSrc = isSnapshotCompare ? snapshotAfterCanvasRef.current : resultCanvasRef.current;
     if (!beforeSrc || !afterSrc) return;
     const stage = stageRef.current;
     const stageW = stage?.clientWidth ?? 0;
@@ -5316,7 +5395,7 @@ export default function App() {
         drawComparisonCanvas(afterSrc, sideAfterCanvasRef.current, halfW, stageH, dpr, activeZoom);
       }
     }
-  }, [showResult, compareRevision, compareLayout, holdingOriginal]);
+  }, [showResult, compareRevision, compareLayout, holdingOriginal, comparisonSource]);
 
   redrawComparisonCanvasesRef.current = redrawComparisonCanvases;
 
@@ -7412,8 +7491,8 @@ export default function App() {
     return inspectWorkspaceDraft({
       workspace,
       hasImage: Boolean(fileName),
-      showResult: showResult || showResultRef.current,
-      comparisonSource,
+      showResult: (showResult || showResultRef.current) && comparisonSource !== "snapshot",
+      comparisonSource: comparisonSource === "snapshot" ? null : comparisonSource,
       expandLeft,
       expandRight,
       expandTop,
@@ -10488,8 +10567,224 @@ export default function App() {
       ? "Local save off"
       : "Autosave ready";
 
+  const exitSnapshotCompare = useCallback(() => {
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    setSnapshotCompare(null);
+    setHoldingOriginal(false);
+    showResultRef.current = false;
+    setShowResult(false);
+    setComparisonSource(null);
+    const base = imageCanvas.current;
+    if (base && base.width > 0 && base.height > 0) {
+      setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
+    }
+  }, []);
+
+  const createSnapshotFromCanvas = useCallback(
+    async (
+      sourceCanvas: HTMLCanvasElement,
+      options: { name: string; pinned: boolean; note?: string; crop?: Rect; opLabel?: string }
+    ) => {
+      if (!docRef.current || snapshotsRef.current.length >= MAX_PROJECT_SNAPSHOTS) return;
+      const imageBlob = await canvasToBlob(sourceCanvas, "image/png");
+      const thumbnailBlob = await createThumbnailBlob(sourceCanvas, 96);
+      const nextSnap: ProjectSnapshot = {
+        id: generateSnapshotId(),
+        name: options.name.trim() || `Checkpoint ${snapshotsRef.current.length + 1}`,
+        createdAt: Date.now(),
+        pinned: options.pinned,
+        ...(options.note?.trim() ? { note: options.note.trim() } : {}),
+        width: sourceCanvas.width,
+        height: sourceCanvas.height,
+        ...(options.crop ? { crop: options.crop } : {}),
+        ...(options.opLabel ? { opLabel: options.opLabel } : {}),
+        imageBlob,
+        thumbnailBlob
+      };
+      const updated = [nextSnap, ...snapshotsRef.current];
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      scheduleAutosave(150);
+      setMessage(
+        `Saved ${nextSnap.pinned ? "pinned " : ""}checkpoint "${nextSnap.name}".`
+      );
+    },
+    [scheduleAutosave]
+  );
+
+  const handleCreateSnapshot = useCallback(
+    async (options: { name: string; pinned: boolean; note?: string }) => {
+      const currentEntry = docStatesRef.current[docStateIdxRef.current];
+      const sourceCanvas = currentEntry?.canvas ?? imageCanvas.current;
+      if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return;
+      await createSnapshotFromCanvas(sourceCanvas, {
+        ...options,
+        crop: currentEntry?.crop,
+        opLabel: currentEntry?.op?.label
+      });
+    },
+    [createSnapshotFromCanvas]
+  );
+
+  const handleSaveDiscardedBranch = useCallback(async () => {
+    const tip = discardedBranchTip;
+    if (!tip) return;
+    setDiscardedBranchTip(null);
+    const defaultName = tip.op?.label ? `Branch · ${tip.op.label}` : `Saved branch (${tip.redoCount} steps)`;
+    await createSnapshotFromCanvas(tip.canvas, {
+      name: defaultName,
+      pinned: true,
+      crop: tip.crop,
+      opLabel: tip.op?.label
+    });
+  }, [createSnapshotFromCanvas, discardedBranchTip]);
+
+  const handleRenameSnapshot = useCallback(
+    (id: string, name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const updated = snapshotsRef.current.map(s => (s.id === id ? { ...s, name: trimmed } : s));
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      setSnapshotCompare(prev => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          beforeLabel: prev.beforeSnapshotId === id ? trimmed : prev.beforeLabel,
+          afterLabel: prev.afterTarget === id ? trimmed : prev.afterLabel
+        };
+      });
+      scheduleAutosave(200);
+    },
+    [scheduleAutosave]
+  );
+
+  const handleTogglePinSnapshot = useCallback(
+    (id: string) => {
+      let nextPinned = false;
+      let snapName = "";
+      const updated = snapshotsRef.current.map(s => {
+        if (s.id !== id) return s;
+        nextPinned = !s.pinned;
+        snapName = s.name;
+        return { ...s, pinned: nextPinned };
+      });
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      scheduleAutosave(200);
+      if (snapName) {
+        setMessage(
+          nextPinned
+            ? `Pinned "${snapName}" (protected from storage trimming).`
+            : `Unpinned "${snapName}".`
+        );
+      }
+    },
+    [scheduleAutosave]
+  );
+
+  const handleDeleteSnapshot = useCallback(
+    (id: string) => {
+      const target = snapshotsRef.current.find(s => s.id === id);
+      const updated = snapshotsRef.current.filter(s => s.id !== id);
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      if (
+        snapshotCompare &&
+        (snapshotCompare.beforeSnapshotId === id || snapshotCompare.afterTarget === id)
+      ) {
+        exitSnapshotCompare();
+      }
+      scheduleAutosave(200);
+      if (target) {
+        setMessage(`Deleted checkpoint "${target.name}".`);
+      }
+    },
+    [exitSnapshotCompare, scheduleAutosave, snapshotCompare]
+  );
+
+  const startSnapshotCompare = useCallback(
+    async (beforeId: string, afterTarget: "current" | string = "current") => {
+      const beforeSnap = snapshotsRef.current.find(s => s.id === beforeId);
+      if (!beforeSnap) return;
+      try {
+        const beforeCanvas = await blobToCanvas(beforeSnap.imageBlob, MAX_SOURCE_PIXELS);
+        let afterCanvas: HTMLCanvasElement;
+        let afterLabel: string;
+
+        if (afterTarget === "current") {
+          const active = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+          if (!active || active.width <= 0 || active.height <= 0) return;
+          afterCanvas = document.createElement("canvas");
+          afterCanvas.width = active.width;
+          afterCanvas.height = active.height;
+          afterCanvas.getContext("2d")!.drawImage(active, 0, 0);
+          afterLabel = "Current canvas";
+        } else {
+          const afterSnap = snapshotsRef.current.find(s => s.id === afterTarget);
+          if (!afterSnap) return;
+          afterCanvas = await blobToCanvas(afterSnap.imageBlob, MAX_SOURCE_PIXELS);
+          afterLabel = afterSnap.name;
+        }
+
+        snapshotBeforeCanvasRef.current = beforeCanvas;
+        snapshotAfterCanvasRef.current = afterCanvas;
+        setSnapshotCompare({
+          beforeSnapshotId: beforeSnap.id,
+          beforeLabel: beforeSnap.name,
+          afterTarget,
+          afterLabel
+        });
+        setComparisonSource("snapshot");
+        setHoldingOriginal(false);
+        setSplit(50);
+        showResultRef.current = true;
+        setShowResult(true);
+        setCompareRevision(r => r + 1);
+        setDimensions(`${afterCanvas.width.toLocaleString()} × ${afterCanvas.height.toLocaleString()}`);
+      } catch (err) {
+        setStatus("error");
+        setMessage(
+          err instanceof Error ? err.message : "Could not decode checkpoint for comparison."
+        );
+      }
+    },
+    []
+  );
+
+  const handleRestoreSnapshot = useCallback(
+    async (id: string) => {
+      const snap = snapshotsRef.current.find(s => s.id === id);
+      if (!snap) return;
+      try {
+        const restoredCanvas = await blobToCanvas(snap.imageBlob, MAX_SOURCE_PIXELS);
+        if (comparisonSourceRef.current === "snapshot") {
+          exitSnapshotCompare();
+        }
+        setSnapshotsOpen(false);
+        pushDocumentState(
+          restoredCanvas,
+          { id: String(Date.now()), kind: "snapshot", label: `Restore: ${snap.name}`, snapshotId: snap.id },
+          snap.crop,
+          undefined,
+          { preserveViewport: true }
+        );
+        setMessage(`Restored checkpoint "${snap.name}" onto working canvas.`);
+      } catch (err) {
+        setStatus("error");
+        setMessage(
+          err instanceof Error ? err.message : "Could not restore checkpoint."
+        );
+      }
+    },
+    [exitSnapshotCompare, pushDocumentState]
+  );
+
   const comparisonLabel =
-    comparisonSource === "enhance"
+    comparisonSource === "snapshot" && snapshotCompare
+      ? `Comparing "${snapshotCompare.beforeLabel}" vs ${snapshotCompare.afterLabel}`
+      : comparisonSource === "enhance"
       ? "Enhance preview · Uncommitted"
       : comparisonSource === "expand"
       ? "Outpaint preview · Uncommitted"
@@ -10500,6 +10795,10 @@ export default function App() {
       : "Comparison preview · Uncommitted";
 
   const handleBackToEditor = () => {
+    if (comparisonSourceRef.current === "snapshot") {
+      exitSnapshotCompare();
+      return;
+    }
     showResultRef.current = false;
     setShowResult(false);
     const base = imageCanvas.current;
@@ -10533,6 +10832,14 @@ export default function App() {
     setShowMetadataInspector(false);
     showResultRef.current = false;
     setShowResult(false);
+    setComparisonSource(null);
+    setSnapshotCompare(null);
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    snapshotsRef.current = [];
+    setSnapshots([]);
+    setSnapshotsOpen(false);
+    setDiscardedBranchTip(null);
     beforeCanvasRef.current = null;
     setResultCanvas(null);
     setCompareRevision(0);
@@ -11073,6 +11380,38 @@ export default function App() {
                 >
                   ↷ Redo
                 </button>
+                <SnapshotsPopover
+                  snapshots={snapshots}
+                  totalUsedBytes={storageUsage.totalBytes}
+                  budgetBytes={storageUsage.budgetBytes}
+                  disabled={anyBusy}
+                  hasDocument={Boolean(fileName)}
+                  defaultCheckpointName={
+                    undoEditLabel ?? `Checkpoint ${snapshots.length + 1}`
+                  }
+                  activeCompareBeforeId={
+                    comparisonSource === "snapshot" ? snapshotCompare?.beforeSnapshotId ?? null : null
+                  }
+                  activeCompareAfterId={
+                    comparisonSource === "snapshot" &&
+                    snapshotCompare &&
+                    snapshotCompare.afterTarget !== "current"
+                      ? snapshotCompare.afterTarget
+                      : null
+                  }
+                  open={snapshotsOpen}
+                  onOpenChange={setSnapshotsOpen}
+                  onCreateSnapshot={handleCreateSnapshot}
+                  onRenameSnapshot={handleRenameSnapshot}
+                  onTogglePinSnapshot={handleTogglePinSnapshot}
+                  onCompareSnapshot={id => {
+                    void startSnapshotCompare(id, "current");
+                  }}
+                  onRestoreSnapshot={id => {
+                    void handleRestoreSnapshot(id);
+                  }}
+                  onDeleteSnapshot={handleDeleteSnapshot}
+                />
               </>
             )}
             <ModelCachePopover
@@ -11176,6 +11515,18 @@ export default function App() {
                           }}
                         >
                           ↷ Redo edit
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={!fileName}
+                          onClick={() => {
+                            setMobileToolbarMenuOpen(false);
+                            setSnapshotsOpen(true);
+                          }}
+                        >
+                          {snapshots.length > 0 ? `Snapshots (${snapshots.length})` : "Snapshots"}
                         </button>
                       </>
                     )}
@@ -11883,15 +12234,41 @@ export default function App() {
                           <div className="compare-handle">⇄</div>
                         </div>
                       )}
-                      <span className="compare-tag left">{holdingOriginal ? "ORIGINAL" : "BEFORE"}</span>
-                      {!holdingOriginal && <span className="compare-tag right">AFTER</span>}
+                      <span className="compare-tag left">
+                        {holdingOriginal
+                          ? "ORIGINAL"
+                          : comparisonSource === "snapshot" && snapshotCompare
+                          ? `BEFORE · ${snapshotCompare.beforeLabel}`
+                          : "BEFORE"}
+                      </span>
+                      {!holdingOriginal && (
+                        <span className="compare-tag right">
+                          {comparisonSource === "snapshot" && snapshotCompare
+                            ? `AFTER · ${snapshotCompare.afterLabel}`
+                            : "AFTER"}
+                        </span>
+                      )}
                     </div>
                   )}
                   {showResult && compareRevision > 0 && compareLayout === "side" && (
                     <>
                       <div className="side-by-side" style={{ display: holdingOriginal ? "none" : undefined }}>
-                        <div><canvas ref={sideBeforeCanvasRef} className="result-image" role="img" aria-label="Before" /><span>BEFORE</span></div>
-                        <div><canvas ref={sideAfterCanvasRef} className="result-image" role="img" aria-label="After" /><span>AFTER</span></div>
+                        <div>
+                          <canvas ref={sideBeforeCanvasRef} className="result-image" role="img" aria-label="Before" />
+                          <span>
+                            {comparisonSource === "snapshot" && snapshotCompare
+                              ? `BEFORE · ${snapshotCompare.beforeLabel}`
+                              : "BEFORE"}
+                          </span>
+                        </div>
+                        <div>
+                          <canvas ref={sideAfterCanvasRef} className="result-image" role="img" aria-label="After" />
+                          <span>
+                            {comparisonSource === "snapshot" && snapshotCompare
+                              ? `AFTER · ${snapshotCompare.afterLabel}`
+                              : "AFTER"}
+                          </span>
+                        </div>
                       </div>
                       {holdingOriginal && (
                         <div className="compare-box holding-original">
@@ -12033,7 +12410,77 @@ export default function App() {
                 )}
               </div>
 
-              {showResult && (
+              {showResult && comparisonSource === "snapshot" && snapshotCompare && (
+                <div
+                  className="snapshot-compare-pill"
+                  role="region"
+                  aria-label="Version comparison controls"
+                >
+                  <div className="snapshot-compare-seg">
+                    <button
+                      type="button"
+                      className={compareLayout === "slider" ? "active" : ""}
+                      onClick={() => setCompareLayout("slider")}
+                    >
+                      Split
+                    </button>
+                    <button
+                      type="button"
+                      className={compareLayout === "side" ? "active" : ""}
+                      onClick={() => setCompareLayout("side")}
+                    >
+                      Side by side
+                    </button>
+                  </div>
+                  {snapshots.length >= 2 && (
+                    <>
+                      <span className="snapshot-compare-sep" aria-hidden="true" />
+                      <label className="snapshot-compare-target">
+                        <span className="sr-only">Compare right side against</span>
+                        <select
+                          aria-label="Compare against"
+                          value={snapshotCompare.afterTarget}
+                          onChange={e => {
+                            const nextTarget = e.target.value;
+                            void startSnapshotCompare(
+                              snapshotCompare.beforeSnapshotId,
+                              nextTarget === "current" ? "current" : nextTarget
+                            );
+                          }}
+                        >
+                          <option value="current">vs Current canvas</option>
+                          {snapshots
+                            .filter(s => s.id !== snapshotCompare.beforeSnapshotId)
+                            .map(s => (
+                              <option key={s.id} value={s.id}>
+                                vs {s.name}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
+                  <span className="snapshot-compare-sep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="snapshot-compare-restore-btn"
+                    onClick={() => void handleRestoreSnapshot(snapshotCompare.beforeSnapshotId)}
+                    disabled={busy}
+                  >
+                    Restore checkpoint
+                  </button>
+                  <span className="snapshot-compare-sep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="primary small-btn snapshot-compare-done-btn"
+                    onClick={exitSnapshotCompare}
+                  >
+                    Done comparing
+                  </button>
+                </div>
+              )}
+
+              {showResult && comparisonSource !== "snapshot" && (
                 <div className="compare-action-bar" role="region" aria-label="Comparison actions">
                   <span className="compare-action-status">{comparisonLabel}</span>
                   <div className="compare-action-buttons">
@@ -15404,12 +15851,50 @@ export default function App() {
         onDismissDeleteUndo={handleDismissDeleteUndo}
         onClose={closeProjectsDrawer}
         onOpenProject={id => { void openSavedProject(id); }}
+        onOpenProjectSnapshot={(projectId, snapshotId) => {
+          void openSavedProject(projectId, false, snapshotId);
+        }}
         onExportProject={id => { void exportProjectArchiveById(id); }}
         onDeleteProject={id => { void deleteSavedProject(id); }}
         onImportClick={() => kromaFileRef.current?.click()}
       />
-      {((!showStatusLine && statusToast) || (deletedProjectUndo && !showProjectsDrawer)) && (
+      {((!showStatusLine && statusToast) ||
+        (deletedProjectUndo && !showProjectsDrawer) ||
+        Boolean(discardedBranchTip)) && (
         <div className="toast-stack">
+          {discardedBranchTip && (
+            <div
+              className="branch-save-banner"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <div className="undo-toast-body">
+                <div className="undo-toast-msg">
+                  <span className="undo-toast-name">
+                    Replaced {discardedBranchTip.redoCount} redo steps
+                    {discardedBranchTip.op?.label ? ` (“${discardedBranchTip.op.label}”)` : ""}. Save previous branch tip?
+                  </span>
+                </div>
+                <div className="undo-toast-actions">
+                  <button
+                    type="button"
+                    className="undo-toast-btn"
+                    onClick={() => void handleSaveDiscardedBranch()}
+                  >
+                    Save branch
+                  </button>
+                  <button
+                    type="button"
+                    className="undo-toast-dismiss-btn"
+                    onClick={() => setDiscardedBranchTip(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
           {!showStatusLine && statusToast && (
             <StatusToast
               id={statusToast.id}
