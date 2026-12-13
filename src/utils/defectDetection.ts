@@ -15,9 +15,43 @@ export interface DefectDetectionOptions {
   scopeRect?: Rect | null;
 }
 
+export type DefectResponseMapOptions = Omit<DefectDetectionOptions, "sensitivity">;
+
+export interface DefectResponseMap {
+  response: Uint8Array;
+  opaque: Uint8Array;
+  ww: number;
+  wh: number;
+  sx0: number;
+  sy0: number;
+  sw: number;
+  sh: number;
+  localX0: number;
+  localY0: number;
+}
+
 export interface DefectDetectionResult {
   patch: MaskPatch | null;
   regionCount: number;
+}
+
+export function normalizeDefectMaxSize(maxSize: number): number {
+  return Math.max(1, Math.min(16, Math.round(maxSize)));
+}
+
+export function normalizeDefectScopeRect(
+  scopeRect: Rect | null | undefined,
+  width: number,
+  height: number
+): Rect | null {
+  if (!scopeRect) return null;
+  const clampedW = Math.max(0, width);
+  const clampedH = Math.max(0, height);
+  const sx0 = Math.max(0, Math.min(clampedW, Math.floor(scopeRect.x)));
+  const sy0 = Math.max(0, Math.min(clampedH, Math.floor(scopeRect.y)));
+  const sx1 = Math.max(sx0, Math.min(clampedW, Math.ceil(scopeRect.x + scopeRect.w)));
+  const sy1 = Math.max(sy0, Math.min(clampedH, Math.ceil(scopeRect.y + scopeRect.h)));
+  return { x: sx0, y: sy0, w: sx1 - sx0, h: sy1 - sy0 };
 }
 
 /**
@@ -191,23 +225,36 @@ function accumulateDirectionalLineOpen(
   }
 }
 
+function createEmptyDefectResponseMap(): DefectResponseMap {
+  return {
+    response: new Uint8Array(0),
+    opaque: new Uint8Array(0),
+    ww: 0,
+    wh: 0,
+    sx0: 0,
+    sy0: 0,
+    sw: 0,
+    sh: 0,
+    localX0: 0,
+    localY0: 0
+  };
+}
+
 /**
- * Deterministic CPU dust & scratch detector using morphological top-hat (bright specks),
- * bottom-hat (dark specks), and 4-orientation directional line-opening filters for hairline scratches.
- * Returns a tightly bounded MaskPatch and connected defect region count.
+ * Computes the sensitivity-independent morphological response map (luma, opaque mask,
+ * 2D box top-hat/bottom-hat passes, and optional 4-orientation directional line-opening passes).
  */
-export function detectDustAndScratches(
+export function computeDefectResponseMap(
   imageRgba: Uint8ClampedArray,
   width: number,
   height: number,
-  options: DefectDetectionOptions
-): DefectDetectionResult {
-  const sensitivity = Math.max(0, Math.min(100, options.sensitivity));
-  if (width <= 0 || height <= 0 || sensitivity <= 0) {
-    return { patch: null, regionCount: 0 };
+  options: DefectResponseMapOptions
+): DefectResponseMap {
+  if (width <= 0 || height <= 0) {
+    return createEmptyDefectResponseMap();
   }
 
-  const maxSize = Math.max(1, Math.min(16, Math.round(options.maxSize)));
+  const maxSize = normalizeDefectMaxSize(options.maxSize);
   const radius = Math.max(1, Math.min(8, Math.ceil(maxSize / 2)));
   const scratchHalfLen = Math.max(3, Math.min(12, maxSize + 2));
 
@@ -216,13 +263,14 @@ export function detectDustAndScratches(
   let sy0 = 0;
   let sx1 = width;
   let sy1 = height;
-  if (options.scopeRect) {
-    sx0 = Math.max(0, Math.min(width, Math.floor(options.scopeRect.x)));
-    sy0 = Math.max(0, Math.min(height, Math.floor(options.scopeRect.y)));
-    sx1 = Math.max(sx0, Math.min(width, Math.ceil(options.scopeRect.x + options.scopeRect.w)));
-    sy1 = Math.max(sy0, Math.min(height, Math.ceil(options.scopeRect.y + options.scopeRect.h)));
+  const normalizedScope = normalizeDefectScopeRect(options.scopeRect, width, height);
+  if (normalizedScope) {
+    sx0 = normalizedScope.x;
+    sy0 = normalizedScope.y;
+    sx1 = normalizedScope.x + normalizedScope.w;
+    sy1 = normalizedScope.y + normalizedScope.h;
     if (sx1 <= sx0 || sy1 <= sy0) {
-      return { patch: null, regionCount: 0 };
+      return createEmptyDefectResponseMap();
     }
   }
 
@@ -311,15 +359,38 @@ export function detectDustAndScratches(
     }
   }
 
+  return {
+    response,
+    opaque,
+    ww,
+    wh,
+    sx0,
+    sy0,
+    sw: sx1 - sx0,
+    sh: sy1 - sy0,
+    localX0: sx0 - wx0,
+    localY0: sy0 - wy0
+  };
+}
+
+/**
+ * Applies the sensitivity threshold curve to a precomputed DefectResponseMap,
+ * trims the tight bounding box, and counts 8-connected defect regions.
+ */
+export function thresholdDefectResponseMap(
+  responseMap: DefectResponseMap,
+  sensitivity: number
+): DefectDetectionResult {
+  const clampedSensitivity = Math.max(0, Math.min(100, sensitivity));
+  const { response, opaque, ww, sx0, sy0, sw, sh, localX0, localY0 } = responseMap;
+  if (!(clampedSensitivity > 0) || sw <= 0 || sh <= 0) {
+    return { patch: null, regionCount: 0 };
+  }
+
   // Sensitivity curve: 100 -> threshold 8, 62 -> threshold 38, 1 -> threshold 118
-  const threshold = Math.round(8 + Math.pow((100 - sensitivity) / 100, 1.35) * 112);
+  const threshold = Math.round(8 + Math.pow((100 - clampedSensitivity) / 100, 1.35) * 112);
 
   // Threshold inside the unpadded scope region and compute tight bounding box
-  const sw = sx1 - sx0;
-  const sh = sy1 - sy0;
-  const localX0 = sx0 - wx0;
-  const localY0 = sy0 - wy0;
-
   const mask = new Uint8Array(sw * sh);
   let minX = sw;
   let minY = sh;
@@ -396,4 +467,24 @@ export function detectDustAndScratches(
     },
     regionCount
   };
+}
+
+/**
+ * Deterministic CPU dust & scratch detector using morphological top-hat (bright specks),
+ * bottom-hat (dark specks), and 4-orientation directional line-opening filters for hairline scratches.
+ * Returns a tightly bounded MaskPatch and connected defect region count.
+ */
+export function detectDustAndScratches(
+  imageRgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  options: DefectDetectionOptions
+): DefectDetectionResult {
+  const sensitivity = Math.max(0, Math.min(100, options.sensitivity));
+  if (width <= 0 || height <= 0 || !(sensitivity > 0)) {
+    return { patch: null, regionCount: 0 };
+  }
+
+  const responseMap = computeDefectResponseMap(imageRgba, width, height, options);
+  return thresholdDefectResponseMap(responseMap, sensitivity);
 }
