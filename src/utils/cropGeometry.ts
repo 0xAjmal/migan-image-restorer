@@ -545,3 +545,170 @@ export function updateCropDimension(
   const y = Math.round(clamp(rect.y, 0, Math.max(0, safeH - h)));
   return { x, y, w, h };
 }
+
+export type CropOverlayGuide = "thirds" | "golden" | "diagonal" | "center" | "grid" | "none";
+export type ActiveCropOverlayGuide = Exclude<CropOverlayGuide, "none">;
+
+export interface CropOverlayGuideOption {
+  id: CropOverlayGuide;
+  label: string;
+}
+
+export interface CropGuideSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export type CropGuideStorageLike = Pick<Storage, "getItem" | "setItem">;
+
+export const DEFAULT_CROP_OVERLAY_GUIDE: ActiveCropOverlayGuide = "thirds";
+export const CROP_OVERLAY_GUIDE_STORAGE_KEY = "kroma:crop:overlay-guide:v1";
+
+export const CROP_OVERLAY_GUIDES: readonly CropOverlayGuideOption[] = [
+  { id: "thirds", label: "Rule of thirds" },
+  { id: "golden", label: "Golden ratio" },
+  { id: "diagonal", label: "Diagonal" },
+  { id: "center", label: "Center" },
+  { id: "grid", label: "Grid" },
+  { id: "none", label: "Off" }
+];
+
+const CROP_OVERLAY_GUIDE_SET = new Set<CropOverlayGuide>(CROP_OVERLAY_GUIDES.map(g => g.id));
+const PHI = (1 + Math.sqrt(5)) / 2;
+const GOLDEN_MINOR = 1 - 1 / PHI; // ~0.381966
+const GOLDEN_MAJOR = 1 / PHI; // ~0.618034
+const FINE_GRID_DIVISIONS = 6;
+
+function resolveCropGuideStorage(storage?: CropGuideStorageLike | null): CropGuideStorageLike | null {
+  if (storage !== undefined) return storage;
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function sanitizeCropOverlayGuide(value: unknown): CropOverlayGuide {
+  if (typeof value === "string" && CROP_OVERLAY_GUIDE_SET.has(value as CropOverlayGuide)) {
+    return value as CropOverlayGuide;
+  }
+  return DEFAULT_CROP_OVERLAY_GUIDE;
+}
+
+export function loadCropOverlayGuide(storage?: CropGuideStorageLike | null): CropOverlayGuide {
+  const store = resolveCropGuideStorage(storage);
+  if (!store) return DEFAULT_CROP_OVERLAY_GUIDE;
+  try {
+    return sanitizeCropOverlayGuide(store.getItem(CROP_OVERLAY_GUIDE_STORAGE_KEY));
+  } catch {
+    return DEFAULT_CROP_OVERLAY_GUIDE;
+  }
+}
+
+export function saveCropOverlayGuide(
+  guide: CropOverlayGuide,
+  storage?: CropGuideStorageLike | null
+): void {
+  const store = resolveCropGuideStorage(storage);
+  if (!store) return;
+  try {
+    store.setItem(CROP_OVERLAY_GUIDE_STORAGE_KEY, sanitizeCropOverlayGuide(guide));
+  } catch {
+    // Ignore storage quota / security errors.
+  }
+}
+
+export function getCropOverlayGuideLabel(guide: CropOverlayGuide): string {
+  const found = CROP_OVERLAY_GUIDES.find(g => g.id === guide);
+  return found ? found.label : "Rule of thirds";
+}
+
+export function cycleCropOverlayGuide(
+  current: CropOverlayGuide,
+  direction: 1 | -1 = 1
+): CropOverlayGuide {
+  const idx = CROP_OVERLAY_GUIDES.findIndex(g => g.id === current);
+  const safeIdx = idx >= 0 ? idx : 0;
+  const count = CROP_OVERLAY_GUIDES.length;
+  const nextIdx = (safeIdx + direction + count) % count;
+  return CROP_OVERLAY_GUIDES[nextIdx].id;
+}
+
+export function toggleCropOverlayGuideVisibility(
+  current: CropOverlayGuide,
+  lastActive: ActiveCropOverlayGuide = DEFAULT_CROP_OVERLAY_GUIDE
+): { guide: CropOverlayGuide; lastActive: ActiveCropOverlayGuide } {
+  const safeLast: ActiveCropOverlayGuide = lastActive || DEFAULT_CROP_OVERLAY_GUIDE;
+  if (current === "none") {
+    return { guide: safeLast, lastActive: safeLast };
+  }
+  return { guide: "none", lastActive: current };
+}
+
+export function getCropGuideSegments(rect: Rect, guide: CropOverlayGuide): CropGuideSegment[] {
+  if (guide === "none" || rect.w < MIN_CROP_SIZE || rect.h < MIN_CROP_SIZE) {
+    return [];
+  }
+  const { x, y, w, h } = rect;
+  const xEnd = x + w;
+  const yEnd = y + h;
+
+  switch (guide) {
+    case "thirds": {
+      const x1 = x + w / 3;
+      const x2 = x + (w * 2) / 3;
+      const y1 = y + h / 3;
+      const y2 = y + (h * 2) / 3;
+      return [
+        { x1, y1: y, x2: x1, y2: yEnd },
+        { x1: x2, y1: y, x2, y2: yEnd },
+        { x1: x, y1, x2: xEnd, y2: y1 },
+        { x1: x, y1: y2, x2: xEnd, y2 }
+      ];
+    }
+    case "golden": {
+      const x1 = x + w * GOLDEN_MINOR;
+      const x2 = x + w * GOLDEN_MAJOR;
+      const y1 = y + h * GOLDEN_MINOR;
+      const y2 = y + h * GOLDEN_MAJOR;
+      return [
+        { x1, y1: y, x2: x1, y2: yEnd },
+        { x1: x2, y1: y, x2, y2: yEnd },
+        { x1: x, y1, x2: xEnd, y2: y1 },
+        { x1: x, y1: y2, x2: xEnd, y2 }
+      ];
+    }
+    case "diagonal":
+      return [
+        { x1: x, y1: y, x2: xEnd, y2: yEnd },
+        { x1: xEnd, y1: y, x2: x, y2: yEnd }
+      ];
+    case "center": {
+      const cx = x + w / 2;
+      const cy = y + h / 2;
+      return [
+        { x1: cx, y1: y, x2: cx, y2: yEnd },
+        { x1: x, y1: cy, x2: xEnd, y2: cy }
+      ];
+    }
+    case "grid": {
+      const segments: CropGuideSegment[] = [];
+      for (let i = 1; i < FINE_GRID_DIVISIONS; i++) {
+        const gx = x + (w * i) / FINE_GRID_DIVISIONS;
+        segments.push({ x1: gx, y1: y, x2: gx, y2: yEnd });
+      }
+      for (let j = 1; j < FINE_GRID_DIVISIONS; j++) {
+        const gy = y + (h * j) / FINE_GRID_DIVISIONS;
+        segments.push({ x1: x, y1: gy, x2: xEnd, y2: gy });
+      }
+      return segments;
+    }
+    default:
+      return [];
+  }
+}

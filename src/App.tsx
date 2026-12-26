@@ -162,22 +162,32 @@ import {
 } from "./utils/healing";
 import { createCanvasTileReader, RetouchTileCache } from "./utils/retouchTileCache";
 import {
+  CROP_OVERLAY_GUIDES,
   CROP_PRESETS,
+  DEFAULT_CROP_OVERLAY_GUIDE,
   MIN_CROP_SIZE,
   createCropRectFromDrag,
   createInitialCropRect,
   cursorForCropTarget,
+  cycleCropOverlayGuide,
   findMatchingPreset,
+  getCropGuideSegments,
   getCropHandlePositions,
+  getCropOverlayGuideLabel,
   hitTestCrop,
+  loadCropOverlayGuide,
   moveCropRect,
   nudgeCropRect,
   resizeCropRect,
   resolvePresetRatio,
+  saveCropOverlayGuide,
   swapCropOrientation,
+  toggleCropOverlayGuideVisibility,
   updateCropDimension,
+  type ActiveCropOverlayGuide,
   type CropAspectPreset,
-  type CropHandle
+  type CropHandle,
+  type CropOverlayGuide
 } from "./utils/cropGeometry";
 import {
   computeUpscalePlan,
@@ -361,6 +371,7 @@ import {
   resolveUndoRedoAction,
   resolveZoomShortcut,
   saveSingleKeyShortcutMode,
+  resolveCropShortcut,
   TOOL_SHORTCUT_KEYS,
   type EditorTool,
   type SingleKeyShortcutMode,
@@ -1448,14 +1459,17 @@ export default function App() {
   const [cropRect, setCropRect] = useState<Rect | null>(null);
   const [cropPreset, setCropPreset] = useState<CropAspectPreset | null>("free");
   const [cropRatioOverride, setCropRatioOverride] = useState<number | null>(null);
-  const [showCropGrid, setShowCropGrid] = useState(true);
+  const [cropOverlayGuide, setCropOverlayGuide] = useState<CropOverlayGuide>(() => loadCropOverlayGuide());
   const [cropCursor, setCropCursor] = useState<string>("crosshair");
   const [cropWInput, setCropWInput] = useState("");
   const [cropHInput, setCropHInput] = useState("");
   const showMaskRef = useRef(showMask);
   showMaskRef.current = showMask;
-  const showCropGridRef = useRef(showCropGrid);
-  showCropGridRef.current = showCropGrid;
+  const cropOverlayGuideRef = useRef<CropOverlayGuide>(cropOverlayGuide);
+  cropOverlayGuideRef.current = cropOverlayGuide;
+  const lastActiveCropGuideRef = useRef<ActiveCropOverlayGuide>(
+    cropOverlayGuide !== "none" ? cropOverlayGuide : DEFAULT_CROP_OVERLAY_GUIDE
+  );
   const toolRef = useRef<Tool>(tool);
   toolRef.current = tool;
   const cropRectRef = useRef<Rect | null>(null);
@@ -1488,6 +1502,9 @@ export default function App() {
   const applyCropRef = useRef<() => void>(() => {});
   const cancelCropRef = useRef<() => void>(() => {});
   const nudgeCropRef = useRef<(dx: number, dy: number) => void>(() => {});
+  const swapCropOrientationRef = useRef<() => void>(() => {});
+  const cycleCropGuideRef = useRef<(direction: 1 | -1) => void>(() => {});
+  const toggleCropGuideRef = useRef<() => void>(() => {});
   const handleBackToEditorRef = useRef<() => void>(() => {});
 
   const syncHistoryFlags = useCallback(() => {
@@ -3242,7 +3259,7 @@ export default function App() {
     } else {
       paintOverlay(null);
     }
-  }, [showMask, fileName, paintOverlay, cropMode, showCropGrid, zoom]);
+  }, [showMask, fileName, paintOverlay, cropMode, cropOverlayGuide, zoom]);
 
   useEffect(() => {
     let cancelled = false;
@@ -3471,6 +3488,27 @@ export default function App() {
         if (e.key === "Enter") {
           e.preventDefault();
           applyCropRef.current();
+          return;
+        }
+        const cropAction = resolveCropShortcut(e, singleKeyShortcutMode);
+        if (cropAction === "swap-orientation") {
+          e.preventDefault();
+          swapCropOrientationRef.current();
+          return;
+        }
+        if (cropAction === "cycle-guide-next") {
+          e.preventDefault();
+          cycleCropGuideRef.current(1);
+          return;
+        }
+        if (cropAction === "cycle-guide-prev") {
+          e.preventDefault();
+          cycleCropGuideRef.current(-1);
+          return;
+        }
+        if (cropAction === "toggle-guide") {
+          e.preventDefault();
+          toggleCropGuideRef.current();
           return;
         }
         const step = e.shiftKey ? 10 : 1;
@@ -4747,7 +4785,7 @@ export default function App() {
     ch: number,
     r: Rect,
     renderedScale: number = getOverlayRenderedScale(),
-    showGrid: boolean = showCropGridRef.current
+    guide: CropOverlayGuide = cropOverlayGuideRef.current
   ) {
     const invScale = 1 / Math.max(0.01, renderedScale);
     ctx.save();
@@ -4755,22 +4793,15 @@ export default function App() {
     ctx.fillRect(0, 0, cw, ch);
     ctx.clearRect(r.x, r.y, r.w, r.h);
 
-    if (showGrid && r.w >= MIN_CROP_SIZE && r.h >= MIN_CROP_SIZE) {
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+    const guideSegments = getCropGuideSegments(r, guide);
+    if (guideSegments.length > 0) {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.32)";
       ctx.lineWidth = Math.max(0.75, invScale);
       ctx.beginPath();
-      const x1 = r.x + r.w / 3;
-      const x2 = r.x + (r.w * 2) / 3;
-      const y1 = r.y + r.h / 3;
-      const y2 = r.y + (r.h * 2) / 3;
-      ctx.moveTo(x1, r.y);
-      ctx.lineTo(x1, r.y + r.h);
-      ctx.moveTo(x2, r.y);
-      ctx.lineTo(x2, r.y + r.h);
-      ctx.moveTo(r.x, y1);
-      ctx.lineTo(r.x + r.w, y1);
-      ctx.moveTo(r.x, y2);
-      ctx.lineTo(r.x + r.w, y2);
+      for (const seg of guideSegments) {
+        ctx.moveTo(seg.x1, seg.y1);
+        ctx.lineTo(seg.x2, seg.y2);
+      }
       ctx.stroke();
     }
 
@@ -5763,6 +5794,40 @@ export default function App() {
     }
     updateActiveCropRect(next);
     setMessage(`Swapped crop orientation: ${next.w} × ${next.h} px.`);
+  }
+
+  function handleSelectCropOverlayGuide(next: CropOverlayGuide, announce = false) {
+    cropOverlayGuideRef.current = next;
+    if (next !== "none") {
+      lastActiveCropGuideRef.current = next;
+    }
+    setCropOverlayGuide(next);
+    saveCropOverlayGuide(next);
+    const activeCrop = cropRectRef.current;
+    if (cropMode && activeCrop) {
+      renderCropOverlay(activeCrop);
+    }
+    if (announce) {
+      setMessage(
+        next === "none"
+          ? "Crop guide hidden."
+          : `Crop guide: ${getCropOverlayGuideLabel(next)}.`
+      );
+    }
+  }
+
+  function handleCycleCropOverlayGuide(direction: 1 | -1) {
+    const next = cycleCropOverlayGuide(cropOverlayGuideRef.current, direction);
+    handleSelectCropOverlayGuide(next, true);
+  }
+
+  function handleToggleCropOverlayGuide() {
+    const toggled = toggleCropOverlayGuideVisibility(
+      cropOverlayGuideRef.current,
+      lastActiveCropGuideRef.current
+    );
+    lastActiveCropGuideRef.current = toggled.lastActive;
+    handleSelectCropOverlayGuide(toggled.guide, true);
   }
 
   function handleCropDimChange(axis: "w" | "h", raw: string) {
@@ -8794,6 +8859,9 @@ export default function App() {
   applyCropRef.current = applyCrop;
   cancelCropRef.current = cancelCrop;
   nudgeCropRef.current = nudgeCrop;
+  swapCropOrientationRef.current = handleSwapCropOrientation;
+  cycleCropGuideRef.current = handleCycleCropOverlayGuide;
+  toggleCropGuideRef.current = handleToggleCropOverlayGuide;
 
   function getActiveWorkspaceDraft(): ActiveWorkspaceDraft | null {
     const committed = docStatesRef.current[docStateIdxRef.current];
@@ -12688,6 +12756,19 @@ export default function App() {
             <span><b>Alt + Click</b> Subtract Wand / Color Range · Sample Clone / Heal source</span>
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("O", singleKeyShortcutMode)}
+              </b>{" "}
+              Cycle crop guide
+            </span>
+            <span><b>{primaryMod}+O</b> Show / Hide crop guide</span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("X", singleKeyShortcutMode)}
+              </b>{" "}
+              Swap crop orientation
+            </span>
             <span><b>Esc</b> Exit comparison mode</span>
             <span>
               <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
@@ -14043,7 +14124,16 @@ export default function App() {
                       ? "Scroll to zoom toward cursor · Space + drag to pan · Esc to exit comparison"
                       : canPaintCutout
                         ? "Touch-up ready · [ / ] brush size · Ctrl+Z undo stroke · Space + drag to pan"
-                        : "Scroll to zoom toward cursor · Space + drag to pan"}
+                        : workspace === "edit" && cropMode
+                          ? (() => {
+                              const guideKey = formatCharacterShortcutHint("O", singleKeyShortcutMode);
+                              const swapKey = formatCharacterShortcutHint("X", singleKeyShortcutMode);
+                              if (guideKey && swapKey) {
+                                return `Scroll to zoom · Space + drag to pan · ${guideKey} cycle guide · ${swapKey} swap orientation`;
+                              }
+                              return `Scroll to zoom toward cursor · Space + drag to pan · ${primaryMod}+O toggle guide`;
+                            })()
+                          : "Scroll to zoom toward cursor · Space + drag to pan"}
                 </span>
                 <span className="canvas-foot-status">
                   {showResult
@@ -14689,24 +14779,58 @@ export default function App() {
                             ))}
                           </div>
                           <div className="crop-options-row">
-                            <button
-                              type="button"
-                              className="subtle small-btn"
-                              onClick={handleSwapCropOrientation}
-                              disabled={!cropRect || busy || showResult}
-                              title="Swap crop width and height"
-                            >
-                              ⇄ Swap
-                            </button>
-                            <label className="check-pill">
-                              <input
-                                type="checkbox"
-                                checked={showCropGrid}
-                                onChange={e => setShowCropGrid(e.target.checked)}
-                                disabled={busy}
-                              />
-                              Rule of thirds
-                            </label>
+                            {(() => {
+                              const swapHint = formatCharacterShortcutHint("X", singleKeyShortcutMode);
+                              const guideHint = formatCharacterShortcutHint("O", singleKeyShortcutMode);
+                              return (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="subtle small-btn crop-swap-btn"
+                                    onClick={handleSwapCropOrientation}
+                                    disabled={!cropRect || busy || showResult}
+                                    title={swapHint ? `Swap crop width and height (${swapHint})` : "Swap crop width and height"}
+                                  >
+                                    <span>⇄ Swap</span>
+                                    {swapHint && (
+                                      <kbd className="kbd-hint" aria-hidden="true">
+                                        {swapHint}
+                                      </kbd>
+                                    )}
+                                  </button>
+                                  <label
+                                    className={`crop-guide-control${busy ? " disabled" : ""}`}
+                                    title={
+                                      guideHint
+                                        ? `Crop overlay guide (${guideHint} to cycle, ${primaryMod}+O to show/hide)`
+                                        : `Crop overlay guide (${primaryMod}+O to show/hide)`
+                                    }
+                                  >
+                                    <span className="crop-guide-label">Guide</span>
+                                    <select
+                                      className="crop-guide-select"
+                                      aria-label="Crop overlay guide"
+                                      value={cropOverlayGuide}
+                                      onChange={e =>
+                                        handleSelectCropOverlayGuide(e.target.value as CropOverlayGuide)
+                                      }
+                                      disabled={busy}
+                                    >
+                                      {CROP_OVERLAY_GUIDES.map(option => (
+                                        <option key={option.id} value={option.id}>
+                                          {option.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {guideHint && (
+                                      <kbd className="kbd-hint" aria-hidden="true">
+                                        {guideHint}
+                                      </kbd>
+                                    )}
+                                  </label>
+                                </>
+                              );
+                            })()}
                           </div>
                           <div className="crop-dims-row">
                             <label className="crop-dim-field">

@@ -240,7 +240,16 @@ a:focus-visible,
 .crop-dims { font: 11px 'DM Mono'; color: var(--accent-primary); }
 .tool-pills.crop-ratio-grid { grid-template-columns: repeat(4, 1fr); gap: 5px; }
 .tool-pills.crop-ratio-grid .tool-btn { padding: 6px 4px; font-size: 10px; text-align: center; }
-.crop-options-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.crop-options-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.crop-swap-btn { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; font-size: 11px; flex-shrink: 0; white-space: nowrap; }
+.crop-guide-control { display: inline-flex; align-items: center; gap: 5px; flex: 1 1 140px; min-width: 0; justify-content: space-between; padding: 4px 7px; border: 1px solid var(--border-control); border-radius: 7px; background: var(--surface-pill); color: var(--text-secondary); font: 10.5px 'DM Sans', sans-serif; }
+.crop-guide-control:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; box-shadow: 0 0 0 2px var(--focus-offset-bg); }
+.crop-guide-control.disabled { opacity: .48; cursor: not-allowed; }
+.crop-guide-label { color: var(--text-muted); flex-shrink: 0; }
+.crop-guide-select { flex: 1 1 0; width: 0; min-width: 72px; background: transparent; border: 0; color: var(--text-bright); font: 600 11px 'DM Sans', sans-serif; padding: 2px 0; cursor: pointer; outline: none; text-overflow: ellipsis; }
+.crop-guide-select:focus-visible { outline: none; box-shadow: none; }
+.crop-guide-select option { background: var(--surface-panel); color: var(--text-bright); }
+.crop-guide-select:disabled { cursor: not-allowed; }
 .crop-dims-row { display: flex; align-items: center; gap: 6px; }
 .crop-dim-field { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; background: var(--surface-input); border: 1px solid var(--border-control); border-radius: 6px; padding: 5px 8px; }
 .crop-dim-field:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; box-shadow: 0 0 0 2px var(--focus-offset-bg); }
