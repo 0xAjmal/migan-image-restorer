@@ -5,6 +5,7 @@ import {
   applyRedactionsToRgba,
   applyRegionClippedBlurRgba,
   buildRedactionMask,
+  compositeAnnotateAndRedactOnCanvas,
   computeBrushBounds,
   DEFAULT_BLACKOUT_RGB,
   faceToRedactionRegion,
@@ -287,5 +288,124 @@ describe("annotateRedact pixel-level redaction", () => {
     const mask = new Uint8Array([255, 0]);
     const out = applyBlackoutRgba(src, 2, 1, mask, [0, 0, 0]);
     expect(Array.from(out)).toEqual([0, 0, 0, 255, 200, 100, 50, 255]);
+  });
+
+  it("compositeAnnotateAndRedactOnCanvas composites active redactions and annotations without mutating source", () => {
+    const w = 16;
+    const h = 16;
+    const srcPixels = new Uint8ClampedArray(w * h * 4);
+    srcPixels.fill(200);
+
+    const makeMockCanvas = (initialPixels?: Uint8ClampedArray) => {
+      let pixels = initialPixels ? new Uint8ClampedArray(initialPixels) : new Uint8ClampedArray(w * h * 4);
+      const calls: string[] = [];
+      const ctx = {
+        save: () => calls.push("save"),
+        restore: () => calls.push("restore"),
+        beginPath: () => calls.push("beginPath"),
+        closePath: () => calls.push("closePath"),
+        moveTo: () => calls.push("moveTo"),
+        lineTo: () => calls.push("lineTo"),
+        rect: () => calls.push("rect"),
+        strokeRect: () => calls.push("strokeRect"),
+        fillRect: () => calls.push("fillRect"),
+        stroke: () => calls.push("stroke"),
+        fill: () => calls.push("fill"),
+        setLineDash: () => calls.push("setLineDash"),
+        drawImage: () => calls.push("drawImage"),
+        getImageData: () => ({ data: new Uint8ClampedArray(pixels), width: w, height: h }),
+        putImageData: (imgData: { data: Uint8ClampedArray }) => {
+          calls.push("putImageData");
+          pixels = new Uint8ClampedArray(imgData.data);
+        }
+      };
+      return {
+        width: w,
+        height: h,
+        calls,
+        getPixels: () => pixels,
+        getContext: () => ctx
+      };
+    };
+
+    const origDocument = globalThis.document;
+    const origImageData = globalThis.ImageData;
+    const createdCanvases: Array<ReturnType<typeof makeMockCanvas>> = [];
+
+    (globalThis as unknown as { document: unknown }).document = {
+      createElement: () => {
+        const c = makeMockCanvas();
+        createdCanvases.push(c);
+        return c;
+      }
+    };
+    (globalThis as unknown as { ImageData: unknown }).ImageData = class {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(data: Uint8ClampedArray, width: number, height: number) {
+        this.data = data;
+        this.width = width;
+        this.height = height;
+      }
+    };
+
+    try {
+      const source = makeMockCanvas(srcPixels);
+      // No active redactions or annotations -> returns source unchanged
+      const passthrough = compositeAnnotateAndRedactOnCanvas(
+        source as unknown as HTMLCanvasElement,
+        {
+          redactRegions: [
+            { id: "r0", kind: "box", rect: { x: 0, y: 0, w: 8, h: 8 }, active: false, source: "face" }
+          ],
+          redactStyle: "blackout",
+          redactStrength: 16,
+          annotateItems: []
+        }
+      );
+      expect(passthrough).toBe(source);
+      expect(createdCanvases).toHaveLength(0);
+
+      // Active redaction + annotation -> creates new canvas, applies redaction then renders annotation
+      const out = compositeAnnotateAndRedactOnCanvas(
+        source as unknown as HTMLCanvasElement,
+        {
+          redactRegions: [
+            { id: "r1", kind: "box", rect: { x: 2, y: 2, w: 6, h: 6 }, active: true, source: "manual" }
+          ],
+          redactStyle: "blackout",
+          redactStrength: 16,
+          annotateItems: [
+            {
+              id: "a1",
+              kind: "rect",
+              x1: 8,
+              y1: 8,
+              x2: 14,
+              y2: 14,
+              strokeColor: "#ff0000",
+              fillColor: "#ff0000",
+              fillEnabled: false,
+              strokeWidth: 2,
+              opacity: 100
+            }
+          ]
+        }
+      );
+      expect(out).not.toBe(source);
+      expect(createdCanvases).toHaveLength(1);
+      const outMock = createdCanvases[0];
+      expect(outMock.calls).toContain("putImageData");
+      expect(outMock.calls).toContain("strokeRect");
+      // Pixel inside redacted box (4, 4) is blacked out
+      const redactedIdx = (4 * w + 4) * 4;
+      expect(outMock.getPixels()[redactedIdx]).toBe(DEFAULT_BLACKOUT_RGB[0]);
+      // Pixel outside redacted box (0, 0) remains original
+      expect(outMock.getPixels()[0]).toBe(200);
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = origDocument;
+      (globalThis as unknown as { ImageData: unknown }).ImageData = origImageData;
+    }
   });
 });

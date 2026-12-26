@@ -1090,3 +1090,60 @@ export function renderRedactionOverlay(
     ctx.restore();
   }
 }
+
+export interface LiveAnnotateRedactOptions {
+  redactRegions: readonly RedactionRegion[];
+  redactStyle: RedactStyle;
+  redactStrength: number;
+  annotateItems: readonly AnnotationItem[];
+}
+
+/**
+ * Composites active redaction regions (pixel-level) and annotation items (vector overlay)
+ * onto a canvas copy of `source`. Returns `source` directly if neither is active.
+ */
+export function compositeAnnotateAndRedactOnCanvas(
+  source: HTMLCanvasElement,
+  options: LiveAnnotateRedactOptions
+): HTMLCanvasElement {
+  const { redactRegions, redactStyle, redactStrength, annotateItems } = options;
+  const activeRedactions = redactRegions.filter(r => r.active);
+  const hasRedactions = activeRedactions.length > 0;
+  const hasAnnotations = annotateItems.length > 0;
+  if ((!hasRedactions && !hasAnnotations) || source.width <= 0 || source.height <= 0) {
+    return source;
+  }
+
+  const out = document.createElement("canvas");
+  out.width = source.width;
+  out.height = source.height;
+  const ctx = out.getContext("2d");
+  if (!ctx) return source;
+
+  if (hasRedactions) {
+    const sctx = source.getContext("2d", { willReadFrequently: true });
+    if (sctx) {
+      const srcData = sctx.getImageData(0, 0, source.width, source.height);
+      const redacted = applyRedactionsToRgba(
+        srcData.data,
+        source.width,
+        source.height,
+        activeRedactions,
+        redactStyle,
+        redactStrength
+      );
+      ctx.putImageData(new ImageData(redacted, source.width, source.height), 0, 0);
+    } else {
+      ctx.drawImage(source, 0, 0);
+    }
+  } else {
+    ctx.drawImage(source, 0, 0);
+  }
+
+  if (hasAnnotations) {
+    renderAnnotationsToContext(ctx, annotateItems, null, 1);
+  }
+
+  return out;
+}
+
