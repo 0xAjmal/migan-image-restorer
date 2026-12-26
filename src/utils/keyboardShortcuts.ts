@@ -13,6 +13,11 @@ export type EditorTool =
   | "clone"
   | "heal";
 export type ZoomShortcutAction = "in" | "out" | "fit" | "actual";
+export type CropShortcutAction =
+  | "swap-orientation"
+  | "cycle-guide-next"
+  | "cycle-guide-prev"
+  | "toggle-guide";
 export type SingleKeyShortcutMode = "single" | "alt-shift" | "off";
 
 export const DEFAULT_SINGLE_KEY_SHORTCUT_MODE: SingleKeyShortcutMode = "single";
@@ -274,6 +279,27 @@ export function resolveZoomShortcut(
     if (e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract") return "out";
     if (e.key === ")" || e.code === "Digit0" || e.code === "Numpad0") return "fit";
     if (e.key === "!" || e.code === "Digit1" || e.code === "Numpad1") return "actual";
+  }
+  return null;
+}
+
+export function resolveCropShortcut(
+  e: KeyEventLike,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): CropShortcutAction | null {
+  const key = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (key === "o" || e.code === "KeyO")) {
+    return "toggle-guide";
+  }
+  if (!matchesCharacterShortcutMode(e, mode)) return null;
+  if (key === "x" || (mode === "alt-shift" && e.code === "KeyX")) {
+    return "swap-orientation";
+  }
+  if (key === "o" || (mode === "alt-shift" && e.code === "KeyO")) {
+    if (mode === "single" && e.shiftKey) {
+      return "cycle-guide-prev";
+    }
+    return "cycle-guide-next";
   }
   return null;
 }

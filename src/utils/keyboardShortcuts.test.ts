@@ -18,6 +18,7 @@ import {
   loadSingleKeyShortcutMode,
   matchesCharacterShortcutMode,
   resolveBrushShortcut,
+  resolveCropShortcut,
   resolveHelpShortcut,
   resolveToolShortcut,
   resolveUndoRedoAction,
@@ -773,5 +774,39 @@ describe("canTriggerExportShortcut", () => {
     expect(canTriggerExportShortcut(createExportContext({ textActive: true }))).toBe(false);
     expect(canTriggerExportShortcut(createExportContext({ pendingSwitch: true }))).toBe(false);
     expect(canTriggerExportShortcut(createExportContext({ pendingWorkspaceTab: true }))).toBe(false);
+  });
+});
+
+describe("resolveCropShortcut", () => {
+  it("handles X, O, Shift+O, and Ctrl/Cmd+O in single-key mode", () => {
+    expect(resolveCropShortcut({ key: "x" }, "single")).toBe("swap-orientation");
+    expect(resolveCropShortcut({ key: "X" }, "single")).toBe("swap-orientation");
+    expect(resolveCropShortcut({ key: "o" }, "single")).toBe("cycle-guide-next");
+    expect(resolveCropShortcut({ key: "O", shiftKey: true }, "single")).toBe("cycle-guide-prev");
+    expect(resolveCropShortcut({ key: "o", ctrlKey: true }, "single")).toBe("toggle-guide");
+    expect(resolveCropShortcut({ key: "o", metaKey: true }, "single")).toBe("toggle-guide");
+    expect(resolveCropShortcut({ key: "O", ctrlKey: true, shiftKey: true }, "single")).toBeNull();
+    expect(resolveCropShortcut({ key: "x", ctrlKey: true }, "single")).toBeNull();
+    expect(resolveCropShortcut({ key: "b" }, "single")).toBeNull();
+  });
+
+  it("requires Alt+Shift for X and O in alt-shift mode while keeping Ctrl/Cmd+O active", () => {
+    expect(resolveCropShortcut({ key: "x" }, "alt-shift")).toBeNull();
+    expect(resolveCropShortcut({ key: "o" }, "alt-shift")).toBeNull();
+    expect(resolveCropShortcut({ key: "X", altKey: true, shiftKey: true }, "alt-shift")).toBe("swap-orientation");
+    expect(resolveCropShortcut({ key: "˛", code: "KeyX", altKey: true, shiftKey: true }, "alt-shift")).toBe("swap-orientation");
+    expect(resolveCropShortcut({ key: "O", altKey: true, shiftKey: true }, "alt-shift")).toBe("cycle-guide-next");
+    expect(resolveCropShortcut({ key: "Ø", code: "KeyO", altKey: true, shiftKey: true }, "alt-shift")).toBe("cycle-guide-next");
+    expect(resolveCropShortcut({ key: "o", ctrlKey: true }, "alt-shift")).toBe("toggle-guide");
+    expect(resolveCropShortcut({ key: "o", metaKey: true }, "alt-shift")).toBe("toggle-guide");
+  });
+
+  it("disables character shortcuts X and O in off mode while keeping Ctrl/Cmd+O active", () => {
+    expect(resolveCropShortcut({ key: "x" }, "off")).toBeNull();
+    expect(resolveCropShortcut({ key: "o" }, "off")).toBeNull();
+    expect(resolveCropShortcut({ key: "X", altKey: true, shiftKey: true }, "off")).toBeNull();
+    expect(resolveCropShortcut({ key: "O", altKey: true, shiftKey: true }, "off")).toBeNull();
+    expect(resolveCropShortcut({ key: "o", ctrlKey: true }, "off")).toBe("toggle-guide");
+    expect(resolveCropShortcut({ key: "o", metaKey: true }, "off")).toBe("toggle-guide");
   });
 });

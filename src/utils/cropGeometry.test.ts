@@ -1,20 +1,31 @@
 import { describe, expect, it } from "vitest";
 import {
+  CROP_OVERLAY_GUIDE_STORAGE_KEY,
+  CROP_OVERLAY_GUIDES,
+  DEFAULT_CROP_OVERLAY_GUIDE,
   clampCropRect,
   computeHandleHitRadius,
   createCropRectFromDrag,
   createInitialCropRect,
   cursorForCropTarget,
+  cycleCropOverlayGuide,
   findMatchingPreset,
+  getCropGuideSegments,
+  getCropOverlayGuideLabel,
   hitTestCrop,
+  loadCropOverlayGuide,
   MIN_CROP_SIZE,
   MIN_HANDLE_HIT_SCREEN_PX,
   moveCropRect,
   nudgeCropRect,
   resizeCropRect,
   resolvePresetRatio,
+  sanitizeCropOverlayGuide,
+  saveCropOverlayGuide,
   swapCropOrientation,
-  updateCropDimension
+  toggleCropOverlayGuideVisibility,
+  updateCropDimension,
+  type CropGuideStorageLike
 } from "./cropGeometry";
 
 describe("cropGeometry", () => {
@@ -219,6 +230,99 @@ describe("cropGeometry", () => {
 
       const lockedUpdated = updateCropDimension({ x: 100, y: 100, w: 400, h: 500 }, "w", 320, 1000, 800, 4 / 5);
       expect(lockedUpdated).toEqual({ x: 100, y: 100, w: 320, h: 400 });
+    });
+  });
+
+  describe("crop overlay guides", () => {
+    it("sanitizes, loads, and saves CropOverlayGuide values in storage", () => {
+      const store = new Map<string, string>();
+      const mockStorage: CropGuideStorageLike = {
+        getItem: key => store.get(key) ?? null,
+        setItem: (key, value) => {
+          store.set(key, value);
+        }
+      };
+
+      expect(loadCropOverlayGuide(mockStorage)).toBe(DEFAULT_CROP_OVERLAY_GUIDE);
+      saveCropOverlayGuide("golden", mockStorage);
+      expect(store.get(CROP_OVERLAY_GUIDE_STORAGE_KEY)).toBe("golden");
+      expect(loadCropOverlayGuide(mockStorage)).toBe("golden");
+
+      store.set(CROP_OVERLAY_GUIDE_STORAGE_KEY, "invalid-guide");
+      expect(loadCropOverlayGuide(mockStorage)).toBe(DEFAULT_CROP_OVERLAY_GUIDE);
+      expect(sanitizeCropOverlayGuide("diagonal")).toBe("diagonal");
+      expect(sanitizeCropOverlayGuide(null)).toBe(DEFAULT_CROP_OVERLAY_GUIDE);
+      expect(loadCropOverlayGuide(null)).toBe(DEFAULT_CROP_OVERLAY_GUIDE);
+    });
+
+    it("cycles forward and backward across all six guides with wrap-around", () => {
+      const ids = CROP_OVERLAY_GUIDES.map(g => g.id);
+      expect(ids).toEqual(["thirds", "golden", "diagonal", "center", "grid", "none"]);
+
+      let current = ids[0];
+      for (let i = 1; i <= ids.length; i++) {
+        current = cycleCropOverlayGuide(current, 1);
+        expect(current).toBe(ids[i % ids.length]);
+      }
+
+      expect(cycleCropOverlayGuide("thirds", -1)).toBe("none");
+      expect(cycleCropOverlayGuide("none", -1)).toBe("grid");
+      expect(cycleCropOverlayGuide("golden", -1)).toBe("thirds");
+      expect(getCropOverlayGuideLabel("golden")).toBe("Golden ratio");
+      expect(getCropOverlayGuideLabel("none")).toBe("Off");
+    });
+
+    it("hides active guide and restores last active guide on toggle", () => {
+      const hidden = toggleCropOverlayGuideVisibility("golden", "thirds");
+      expect(hidden).toEqual({ guide: "none", lastActive: "golden" });
+
+      const restored = toggleCropOverlayGuideVisibility(hidden.guide, hidden.lastActive);
+      expect(restored).toEqual({ guide: "golden", lastActive: "golden" });
+
+      const fromOffFallback = toggleCropOverlayGuideVisibility("none");
+      expect(fromOffFallback).toEqual({ guide: "thirds", lastActive: "thirds" });
+    });
+
+    it("computes bounded geometry segments for every guide mode", () => {
+      const rect = { x: 100, y: 50, w: 600, h: 300 };
+
+      const thirds = getCropGuideSegments(rect, "thirds");
+      expect(thirds).toHaveLength(4);
+      expect(thirds[0]).toEqual({ x1: 300, y1: 50, x2: 300, y2: 350 });
+      expect(thirds[1]).toEqual({ x1: 500, y1: 50, x2: 500, y2: 350 });
+      expect(thirds[2]).toEqual({ x1: 100, y1: 150, x2: 700, y2: 150 });
+      expect(thirds[3]).toEqual({ x1: 100, y1: 250, x2: 700, y2: 250 });
+
+      const golden = getCropGuideSegments(rect, "golden");
+      expect(golden).toHaveLength(4);
+      expect(golden[0].x1).toBeCloseTo(100 + 600 * 0.381966, 2);
+      expect(golden[1].x1).toBeCloseTo(100 + 600 * 0.618034, 2);
+      expect(golden[2].y1).toBeCloseTo(50 + 300 * 0.381966, 2);
+      expect(golden[3].y1).toBeCloseTo(50 + 300 * 0.618034, 2);
+
+      const diagonal = getCropGuideSegments(rect, "diagonal");
+      expect(diagonal).toEqual([
+        { x1: 100, y1: 50, x2: 700, y2: 350 },
+        { x1: 700, y1: 50, x2: 100, y2: 350 }
+      ]);
+
+      const center = getCropGuideSegments(rect, "center");
+      expect(center).toEqual([
+        { x1: 400, y1: 50, x2: 400, y2: 350 },
+        { x1: 100, y1: 200, x2: 700, y2: 200 }
+      ]);
+
+      const grid = getCropGuideSegments(rect, "grid");
+      expect(grid).toHaveLength(10);
+      for (const seg of grid) {
+        expect(seg.x1).toBeGreaterThanOrEqual(rect.x);
+        expect(seg.x2).toBeLessThanOrEqual(rect.x + rect.w);
+        expect(seg.y1).toBeGreaterThanOrEqual(rect.y);
+        expect(seg.y2).toBeLessThanOrEqual(rect.y + rect.h);
+      }
+
+      expect(getCropGuideSegments(rect, "none")).toEqual([]);
+      expect(getCropGuideSegments({ x: 0, y: 0, w: 8, h: 8 }, "thirds")).toEqual([]);
     });
   });
 });
