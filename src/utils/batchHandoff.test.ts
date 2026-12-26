@@ -12,6 +12,7 @@ function makeQueueItem(overrides: Partial<BatchQueueItem> = {}): BatchQueueItem 
     width: 640,
     height: 480,
     thumbnailUrl: "blob:thumb-source",
+    included: true,
     status: "queued",
     progress: 0,
     stageLabel: "Queued",

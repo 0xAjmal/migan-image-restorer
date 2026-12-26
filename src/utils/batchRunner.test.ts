@@ -75,6 +75,7 @@ function makeQueueItem(id: string, name: string, width = 800, height = 600): Bat
     width,
     height,
     thumbnailUrl: "",
+    included: true,
     status: "queued",
     progress: 0,
     stageLabel: "Queued"
@@ -2181,6 +2182,7 @@ describe("batch metadataPolicy hashing and per-item extraction", () => {
       width: 64,
       height: 64,
       thumbnailUrl: "",
+      included: true,
       status: "queued",
       progress: 0,
       stageLabel: "Queued"
