@@ -60,6 +60,7 @@ import {
 import {
   applyRedactionsToRgba,
   computeBrushBounds,
+  constrainSquarePoint,
   faceToRedactionRegion,
   hitTestAnnotation,
   hitTestRedaction,
@@ -73,6 +74,7 @@ import {
   resizeRedaction,
   scaleRedactionRegionsForProxy,
   scaleRedactStrengthForProxy,
+  snapAnglePoint,
   type AnnotationHandle,
   type AnnotationItem,
   type AnnotationTool,
@@ -7100,6 +7102,7 @@ export default function App() {
       const cw = maskCanvas.current.width;
       const ch = maskCanvas.current.height;
       if (!drag) return;
+      const constrain = e.shiftKey;
       if (drag.mode === "create") {
         if (drag.item.kind === "highlighter") {
           const pts = drag.item.points ?? [drag.startPoint];
@@ -7108,6 +7111,12 @@ export default function App() {
             pts.push(p);
           }
           drag.item = { ...drag.item, x2: p.x, y2: p.y, points: pts };
+        } else if (drag.item.kind === "arrow" || drag.item.kind === "line") {
+          const nextPt = constrain ? snapAnglePoint(drag.startPoint, p, cw, ch) : p;
+          drag.item = { ...drag.item, x2: nextPt.x, y2: nextPt.y };
+        } else if (drag.item.kind === "rect" || drag.item.kind === "ellipse") {
+          const nextPt = constrain ? constrainSquarePoint(drag.startPoint, p, cw, ch) : p;
+          drag.item = { ...drag.item, x2: nextPt.x, y2: nextPt.y };
         } else {
           drag.item = { ...drag.item, x2: p.x, y2: p.y };
         }
@@ -7118,7 +7127,7 @@ export default function App() {
         annotateItemsRef.current = next;
         renderAnnotateOverlay(next, drag.id);
       } else if (drag.mode === "resize") {
-        const resized = resizeAnnotation(drag.origItem, drag.handle, p, cw, ch);
+        const resized = resizeAnnotation(drag.origItem, drag.handle, p, cw, ch, constrain);
         const next = annotateItemsRef.current.map(i => (i.id === drag.id ? resized : i));
         annotateItemsRef.current = next;
         renderAnnotateOverlay(next, drag.id);
@@ -7131,6 +7140,7 @@ export default function App() {
       const cw = maskCanvas.current.width;
       const ch = maskCanvas.current.height;
       if (!drag) return;
+      const constrain = e.shiftKey;
       if (drag.mode === "create") {
         if (drag.region.kind === "brush") {
           const pts = drag.region.points ?? [drag.startPoint];
@@ -7144,7 +7154,7 @@ export default function App() {
             rect: computeBrushBounds(pts, drag.region.brushSize ?? redactBrushSize, cw, ch)
           };
         } else {
-          drag.region = { ...drag.region, rect: normalizeBox(drag.startPoint, p, cw, ch) };
+          drag.region = { ...drag.region, rect: normalizeBox(drag.startPoint, p, cw, ch, constrain) };
         }
         renderRedactOverlayCanvas([...redactRegionsRef.current, drag.region], drag.region.id);
       } else if (drag.mode === "move") {
@@ -7153,7 +7163,7 @@ export default function App() {
         redactRegionsRef.current = next;
         renderRedactOverlayCanvas(next, drag.id);
       } else if (drag.mode === "resize") {
-        const resized = resizeRedaction(drag.origRegion, drag.handle, p, cw, ch);
+        const resized = resizeRedaction(drag.origRegion, drag.handle, p, cw, ch, constrain);
         const next = redactRegionsRef.current.map(r => (r.id === drag.id ? resized : r));
         redactRegionsRef.current = next;
         renderRedactOverlayCanvas(next, drag.id);
@@ -14011,6 +14021,9 @@ export default function App() {
                           </button>
                         ))}
                       </div>
+                      <p className="hint-text" style={{ margin: 0 }}>
+                        Hold Shift while dragging to snap lines/arrows to 15° or lock boxes/ellipses to 1:1.
+                      </p>
 
                       <div className="row-inputs" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "nowrap", gap: 6 }}>
                         <span className="row-inputs" style={{ gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
@@ -14192,6 +14205,9 @@ export default function App() {
                           </button>
                         ))}
                       </div>
+                      <p className="hint-text" style={{ margin: 0 }}>
+                        Hold Shift while dragging to lock Box or Ellipse regions to 1:1.
+                      </p>
 
                       {redactTool === "brush" && (
                         <label className="slider-field">
