@@ -13,7 +13,9 @@ export type ModelKey =
   | "samEncoder"
   | "samDecoder"
   | "colorize"
-  | "depth";
+  | "depth"
+  | "nitroDit"
+  | "nitroVae";
 
 export interface ModelCatalogEntry {
   key: ModelKey;
@@ -162,6 +164,30 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     label: "Depth Estimation (~26 MB)",
     ...modelManifest.depth,
     maxBytes: 27_258_801
+  },
+  nitroDit: {
+    key: "nitroDit",
+    name: "Nitro-E Text-to-Image DiT",
+    displayName: "Nitro-E Generator (Q4)",
+    taskSummary: "Generates 512×512 images from text prompts in 4 steps",
+    technicalName: "Nitro-E 512px Q4",
+    description: "4-step flow-matching diffusion transformer (Q4)",
+    approxSize: "~258 MB",
+    label: "Nitro-E DiT Q4 (~258 MB)",
+    ...modelManifest.nitroDit,
+    maxBytes: 257_932_798
+  },
+  nitroVae: {
+    key: "nitroVae",
+    name: "Nitro-E DC-AE Decoder",
+    displayName: "Nitro-E Decoder (INT8)",
+    taskSummary: "Decodes generated 32-channel latents into 512×512 pixels",
+    technicalName: "DC-AE f32c32 INT8",
+    description: "INT8 latent image decoder for Nitro-E generation",
+    approxSize: "~160 MB",
+    label: "DC-AE Decoder INT8 (~160 MB)",
+    ...modelManifest.nitroVae,
+    maxBytes: 160_398_443
   }
 };
 
@@ -176,7 +202,9 @@ export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.samEncoder,
   MODEL_CATALOG.samDecoder,
   MODEL_CATALOG.colorize,
-  MODEL_CATALOG.depth
+  MODEL_CATALOG.depth,
+  MODEL_CATALOG.nitroDit,
+  MODEL_CATALOG.nitroVae
 ];
 
 export interface ModelCacheEntryStatus {

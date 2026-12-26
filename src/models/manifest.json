@@ -53,5 +53,15 @@
     "localFile": "depth_anything_v2_small_quantized.onnx",
     "url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_quantized.onnx",
     "sha256": "fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d"
+  },
+  "nitroDit": {
+    "localFile": "nitro_e_dit_q4.onnx",
+    "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/bfd1afac1d388f36dbeecb8d4d9c1e6a2a8c1d30/nitro_e_dit_q4.onnx",
+    "sha256": "8b32cc67b7f638ebf09e14341c57680cc1e5b1b940e577b6480bd9cf20adb31c"
+  },
+  "nitroVae": {
+    "localFile": "dcae_decoder_int8.onnx",
+    "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/bfd1afac1d388f36dbeecb8d4d9c1e6a2a8c1d30/dcae_decoder_int8.onnx",
+    "sha256": "cb6b814d7a6fa1dda52e9c7bd01619b79aa6b87a00bba9e1f87a7f7c2de3f102"
   }
 }
