@@ -3,7 +3,9 @@ import {
   applyAlphaMatteToRgba,
   applyAlphaMatteToRgbaInto,
   blurRgba,
+  blurRgbaInto,
   boxBlurAlphaInto,
+  boxBlurRgbaPassInto,
   compositeCutoutResult,
   compositeCutoutRgba,
   compositeCutoutRgbaInto,
@@ -1303,6 +1305,212 @@ describe("createCutoutPreviewContext", () => {
     expect(ctx.outputBuffer![2 * 4 + 3]).toBe(0);
 
     // Dispose releases all scratch buffers and canvases
+    ctx.dispose();
+    expect(ctx.outputBuffer).toBeNull();
+    expect(ctx.outputCanvas).toBeNull();
+  });
+
+  it("matches reference 2-pass box blur bit-for-bit across interior, border, and small dimensions while reusing buffers", () => {
+    function referenceBoxBlurPass(src: Uint8ClampedArray, w: number, h: number, r: number): Uint8ClampedArray {
+      const windowSize = r * 2 + 1;
+      const tmp = new Uint8ClampedArray(w * h * 4);
+      const dst = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          let sr = 0, sg = 0, sb = 0, sa = 0;
+          for (let k = -r; k <= r; k++) {
+            const cx = Math.max(0, Math.min(w - 1, x + k));
+            const idx = (y * w + cx) * 4;
+            sr += src[idx];
+            sg += src[idx + 1];
+            sb += src[idx + 2];
+            sa += src[idx + 3];
+          }
+          const outIdx = (y * w + x) * 4;
+          tmp[outIdx] = Math.round(sr / windowSize);
+          tmp[outIdx + 1] = Math.round(sg / windowSize);
+          tmp[outIdx + 2] = Math.round(sb / windowSize);
+          tmp[outIdx + 3] = Math.round(sa / windowSize);
+        }
+      }
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          let sr = 0, sg = 0, sb = 0, sa = 0;
+          for (let k = -r; k <= r; k++) {
+            const cy = Math.max(0, Math.min(h - 1, y + k));
+            const idx = (cy * w + x) * 4;
+            sr += tmp[idx];
+            sg += tmp[idx + 1];
+            sb += tmp[idx + 2];
+            sa += tmp[idx + 3];
+          }
+          const outIdx = (y * w + x) * 4;
+          dst[outIdx] = Math.round(sr / windowSize);
+          dst[outIdx + 1] = Math.round(sg / windowSize);
+          dst[outIdx + 2] = Math.round(sb / windowSize);
+          dst[outIdx + 3] = Math.round(sa / windowSize);
+        }
+      }
+      return dst;
+    }
+
+    function referenceBlurRgba(src: Uint8ClampedArray, w: number, h: number, radius: number): Uint8ClampedArray {
+      const passRadius = Math.max(1, Math.round(radius * 0.65));
+      return referenceBoxBlurPass(referenceBoxBlurPass(src, w, h, passRadius), w, h, passRadius);
+    }
+
+    function makePattern(w: number, h: number): Uint8ClampedArray {
+      const buf = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < buf.length; i++) {
+        buf[i] = (i * 73 + 19) & 255;
+      }
+      return buf;
+    }
+
+    // Covers interior+border split (w > 2r+1, h > 2r+1), exact threshold (w === 2r+1, 2r+2),
+    // and narrow/short images (w <= 2r+1 or h <= 2r+1)
+    const cases: Array<[number, number, number]> = [
+      [17, 13, 2],
+      [17, 13, 5],
+      [7, 7, 5], // passRadius = 3, windowSize = 7 === w === h
+      [8, 8, 5], // passRadius = 3, windowSize = 7 < w === h
+      [4, 1, 2],
+      [1, 4, 2],
+      [1, 1, 6],
+      [3, 5, 10]
+    ];
+
+    for (const [w, h, radius] of cases) {
+      const src = makePattern(w, h);
+      const srcCopy = new Uint8ClampedArray(src);
+      const expected = referenceBlurRgba(src, w, h, radius);
+
+      // blurRgba parity
+      const actual = blurRgba(src, w, h, radius);
+      expect(Array.from(actual), `blurRgba ${w}x${h} r=${radius}`).toEqual(Array.from(expected));
+      expect(Array.from(src)).toEqual(Array.from(srcCopy));
+
+      // blurRgbaInto with caller-provided scratch buffer
+      const out = new Uint8ClampedArray(w * h * 4);
+      const tmp = new Uint8ClampedArray(w * h * 4);
+      const returned = blurRgbaInto(src, out, w, h, radius, tmp);
+      expect(returned).toBe(out);
+      expect(Array.from(out), `blurRgbaInto ${w}x${h} r=${radius}`).toEqual(Array.from(expected));
+      expect(Array.from(src)).toEqual(Array.from(srcCopy));
+    }
+
+    // Single-pass boxBlurRgbaPassInto parity
+    const passSrc = makePattern(11, 9);
+    const passTmp = new Uint8ClampedArray(11 * 9 * 4);
+    const passDst = new Uint8ClampedArray(11 * 9 * 4);
+    expect(boxBlurRgbaPassInto(passSrc, passTmp, passDst, 11, 9, 2)).toBe(passDst);
+    expect(Array.from(passDst)).toEqual(Array.from(referenceBoxBlurPass(passSrc, 11, 9, 2)));
+
+    // Fallback when tmp is omitted, undersized, or aliased to out/src
+    const smallSrc = makePattern(9, 7);
+    const expectedSmall = referenceBlurRgba(smallSrc, 9, 7, 3);
+    const outOmitted = new Uint8ClampedArray(9 * 7 * 4);
+    blurRgbaInto(smallSrc, outOmitted, 9, 7, 3);
+    expect(Array.from(outOmitted)).toEqual(Array.from(expectedSmall));
+
+    const outUndersized = new Uint8ClampedArray(9 * 7 * 4);
+    blurRgbaInto(smallSrc, outUndersized, 9, 7, 3, new Uint8ClampedArray(4));
+    expect(Array.from(outUndersized)).toEqual(Array.from(expectedSmall));
+
+    const outAliasedTmp = new Uint8ClampedArray(9 * 7 * 4);
+    blurRgbaInto(smallSrc, outAliasedTmp, 9, 7, 3, outAliasedTmp);
+    expect(Array.from(outAliasedTmp)).toEqual(Array.from(expectedSmall));
+
+    // In-place blurRgbaInto (out === srcRgba)
+    const inPlace = new Uint8ClampedArray(smallSrc);
+    blurRgbaInto(inPlace, inPlace, 9, 7, 3, new Uint8ClampedArray(9 * 7 * 4));
+    expect(Array.from(inPlace)).toEqual(Array.from(expectedSmall));
+
+    // radius <= 0 and non-finite copy src into out without modifying src
+    const zeroOut = new Uint8ClampedArray(smallSrc.length);
+    expect(blurRgbaInto(smallSrc, zeroOut, 9, 7, 0)).toBe(zeroOut);
+    expect(Array.from(zeroOut)).toEqual(Array.from(smallSrc));
+
+    const negOut = new Uint8ClampedArray(smallSrc.length);
+    blurRgbaInto(smallSrc, negOut, 9, 7, -4);
+    expect(Array.from(negOut)).toEqual(Array.from(smallSrc));
+
+    const nanOut = new Uint8ClampedArray(smallSrc.length);
+    blurRgbaInto(smallSrc, nanOut, 9, 7, Number.NaN);
+    expect(Array.from(nanOut)).toEqual(Array.from(smallSrc));
+  });
+
+  it("caches blurred source by effective passRadius and reuses scratch buffers in createCutoutPreviewContext", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0
+    };
+    const ctx = createCutoutPreviewContext({ createCanvas: createMockCanvasFactory(metrics) });
+
+    const w = 12;
+    const h = 8;
+    const srcPixelsA = new Uint8ClampedArray(w * h * 4);
+    const srcPixelsB = new Uint8ClampedArray(w * h * 4);
+    const rawAlpha = new Uint8ClampedArray(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        const p = i * 4;
+        const isSubject = x >= 4 && x <= 7 && y >= 2 && y <= 5;
+        rawAlpha[i] = isSubject ? 255 : 0;
+        srcPixelsA[p] = x === 0 ? 240 : 20;
+        srcPixelsA[p + 1] = y * 30;
+        srcPixelsA[p + 2] = 180;
+        srcPixelsA[p + 3] = 255;
+
+        srcPixelsB[p] = 10;
+        srcPixelsB[p + 1] = 220;
+        srcPixelsB[p + 2] = 40;
+        srcPixelsB[p + 3] = 255;
+      }
+    }
+
+    const srcCanvasA = createPixelCanvas(w, h, srcPixelsA);
+    const srcCanvasB = createPixelCanvas(w, h, srcPixelsB);
+    ctx.syncSource(srcCanvasA, rawAlpha, w, h);
+
+    // First blur render at radius 3 (passRadius = Math.round(3 * 0.65) = 2)
+    ctx.render(0, 50, null, { backdrop: { mode: "blur", blurRadius: 3 } });
+    const expectedR3 = compositeCutoutRgba(srcPixelsA, rawAlpha, w, h, {
+      backdrop: { mode: "blur", blurRadius: 3 }
+    });
+    expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expectedR3));
+
+    const canvasesAfterInit = metrics.canvasesCreated;
+    const createImageDataAfterInit = metrics.createImageDataCalls;
+
+    // Distinct blurRadius (3.5) with identical effective passRadius (Math.round(3.5 * 0.65) = 2) hits cache
+    ctx.render(0, 50, null, { backdrop: { mode: "blur", blurRadius: 3.5 } });
+    expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expectedR3));
+    expect(metrics.canvasesCreated).toBe(canvasesAfterInit);
+    expect(metrics.createImageDataCalls).toBe(createImageDataAfterInit);
+
+    // Changing to a radius with a different passRadius (8 -> passRadius 5) recomputes into reused buffers
+    ctx.render(0, 50, null, { backdrop: { mode: "blur", blurRadius: 8 } });
+    const expectedR8 = compositeCutoutRgba(srcPixelsA, rawAlpha, w, h, {
+      backdrop: { mode: "blur", blurRadius: 8 }
+    });
+    expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expectedR8));
+    expect(metrics.canvasesCreated).toBe(canvasesAfterInit);
+    expect(metrics.createImageDataCalls).toBe(createImageDataAfterInit);
+
+    // Syncing a new source at the same dimensions invalidates the cached blur
+    ctx.syncSource(srcCanvasB, rawAlpha, w, h);
+    ctx.render(0, 50, null, { backdrop: { mode: "blur", blurRadius: 8 } });
+    const expectedB = compositeCutoutRgba(srcPixelsB, rawAlpha, w, h, {
+      backdrop: { mode: "blur", blurRadius: 8 }
+    });
+    expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expectedB));
+
+    // Dispose releases all state cleanly
     ctx.dispose();
     expect(ctx.outputBuffer).toBeNull();
     expect(ctx.outputCanvas).toBeNull();
