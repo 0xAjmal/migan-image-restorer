@@ -1306,6 +1306,99 @@ describe("projectArchive", () => {
     expect(parseImageHeaderDimensions(makeBytes("not-an-image"))).toBeNull();
   });
 
+  it("round-trips named snapshots with pin flags, notes, thumbnails, and metadata in .kroma archives", async () => {
+    const snap1ImageBytes = makePngHeaderBytes(2048, 1536, "snapshot-1-image");
+    const snap1ThumbBytes = makeJpegHeaderBytes(96, 72, { tag: "snapshot-1-thumb" });
+    const snap2ImageBytes = makePngHeaderBytes(2048, 1536, "snapshot-2-image");
+    const session: PersistedSession = {
+      ...makeFullSession(),
+      snapshots: [
+        {
+          id: "snap-1",
+          name: "Clean sign removal",
+          createdAt: 1_700_000_100_000,
+          pinned: true,
+          note: "Before color grade",
+          width: 2048,
+          height: 1536,
+          opLabel: "Restore 2 regions",
+          imageBlob: new Blob([snap1ImageBytes], { type: "image/png" }),
+          thumbnailBlob: new Blob([snap1ThumbBytes], { type: "image/jpeg" })
+        },
+        {
+          id: "snap-2",
+          name: "Warm neon grade",
+          createdAt: 1_700_000_200_000,
+          pinned: false,
+          width: 2048,
+          height: 1536,
+          imageBlob: new Blob([snap2ImageBytes], { type: "image/png" })
+        }
+      ]
+    };
+
+    const archiveBlob = await serializeProjectArchive(session);
+    const restored = await deserializeProjectArchive(archiveBlob);
+
+    expect(restored.snapshots).toHaveLength(2);
+    expect(restored.snapshots?.[0].id).toBe("snap-1");
+    expect(restored.snapshots?.[0].name).toBe("Clean sign removal");
+    expect(restored.snapshots?.[0].pinned).toBe(true);
+    expect(restored.snapshots?.[0].note).toBe("Before color grade");
+    expect(restored.snapshots?.[0].opLabel).toBe("Restore 2 regions");
+    expect(new Uint8Array(await restored.snapshots![0].imageBlob.arrayBuffer())).toEqual(snap1ImageBytes);
+    expect(new Uint8Array(await restored.snapshots![0].thumbnailBlob!.arrayBuffer())).toEqual(snap1ThumbBytes);
+
+    expect(restored.snapshots?.[1].id).toBe("snap-2");
+    expect(restored.snapshots?.[1].pinned).toBe(false);
+    expect(restored.snapshots?.[1].thumbnailBlob).toBeUndefined();
+    expect(new Uint8Array(await restored.snapshots![1].imageBlob.arrayBuffer())).toEqual(snap2ImageBytes);
+  });
+
+  it("imports legacy v1 .kroma archives that omit snapshots cleanly", async () => {
+    const legacy = makeFullSession();
+    delete legacy.snapshots;
+    const archiveBlob = await serializeProjectArchive(legacy);
+    const restored = await deserializeProjectArchive(archiveBlob);
+
+    expect(restored.snapshots).toBeUndefined();
+    expect(restored.editStates).toHaveLength(2);
+  });
+
+  it("rejects .kroma archives exceeding the maximum snapshot limit", async () => {
+    const manySnapshots = Array.from({ length: 13 }, (_, idx) => ({
+      id: `snap-${idx}`,
+      name: `Checkpoint ${idx + 1}`,
+      createdAt: 1_700_000_000_000 + idx,
+      pinned: false,
+      file: `snapshots/snapshot-${idx}.png`,
+      mimeType: "image/png",
+      width: 100,
+      height: 100
+    }));
+    const manifest = {
+      format: KROMA_ARCHIVE_FORMAT,
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      workspace: "restore",
+      document: {
+        id: "1",
+        original: { fileName: "a.png", width: 100, height: 100, format: "image/png" },
+        working: { width: 100, height: 100 },
+        operations: [],
+        mask: { commands: [], commandIdx: 0 }
+      },
+      editStates: [{ file: "states/state-0.png", mimeType: "image/png", width: 100, height: 100 }],
+      editStateIdx: 0,
+      snapshots: manySnapshots
+    };
+    const zip = await createZipBlob([
+      { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)]) },
+      { name: "states/state-0.png", blob: new Blob([makePngHeaderBytes(100, 100)], { type: "image/png" }) }
+    ]);
+
+    await expect(deserializeProjectArchive(zip)).rejects.toThrow(/exceeding the maximum/i);
+  });
+
   it("rejects manifest.json larger than MAX_ARCHIVE_MANIFEST_BYTES before calling JSON.parse", async () => {
     const oversizedBytes = new Uint8Array(MAX_ARCHIVE_MANIFEST_BYTES + 1024 * 1024);
     oversizedBytes.fill(0x20); // spaces (would fail JSON.parse if parsed)
