@@ -97,6 +97,7 @@ const VALID_WORKSPACES = new Set<WorkspaceTab>([
   "expand",
   "enhance",
   "cutout",
+  "generate",
   "batch",
   "collage"
 ]);

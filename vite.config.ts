@@ -35,7 +35,8 @@ function collectFilesRecursive(baseDir: string, subDir: string): string[] {
       !entry.name.endsWith(".onnx") &&
       !entry.name.endsWith(".map") &&
       !entry.name.includes("avif_enc") &&
-      !entry.name.includes("avifEncoderWorker")
+      !entry.name.includes("avifEncoderWorker") &&
+      !entry.name.includes("libraw")
     ) {
       results.push(rel);
     }

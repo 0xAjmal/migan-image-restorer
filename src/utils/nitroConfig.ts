@@ -80,7 +80,8 @@ export function buildFlowMatchSchedule(steps: number): {
   timesteps: number[];
   sigmas: number[];
 } {
-  const n = Math.max(2, Math.min(16, Math.round(steps)));
+  const safeSteps = Number.isFinite(steps) ? steps : NITRO_SCHEDULER.steps;
+  const n = Math.max(2, Math.min(16, Math.round(safeSteps)));
   const timesteps: number[] = [];
   const sigmas: number[] = [];
   for (let i = 0; i < n; i++) {

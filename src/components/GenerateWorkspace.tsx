@@ -687,7 +687,7 @@ export function GenerateWorkspace({
                     aria-pressed={effectiveViewMode === "grid"}
                     onClick={() => setViewMode("grid")}
                   >
-                    2x2 Grid
+                    {gridSlotCount === 2 ? "1×2 Grid" : "2×2 Grid"}
                   </button>
                   <button
                     type="button"

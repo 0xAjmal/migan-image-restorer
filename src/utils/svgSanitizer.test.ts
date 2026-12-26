@@ -72,4 +72,33 @@ describe("svgSanitizer", () => {
     expect(scaled).toContain('width="800"');
     expect(scaled).toContain('height="400"');
   });
+
+  it("blocks animation by/to/from/values javascript URLs, slash-delimited handlers, CSS escapes/comments, external fill url(), and math elements", () => {
+    const byRes = sanitizeSvgMarkup(
+      '<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="href" by="javascript:alert(1)" to="javascript:alert(2)" /></svg>'
+    );
+    expect(byRes.sanitizedSvg).not.toMatch(/javascript:/i);
+    expect(byRes.strippedCount).toBeGreaterThanOrEqual(2);
+
+    const slashRes = sanitizeSvgMarkup('<svg/onload=alert(1) xmlns="http://www.w3.org/2000/svg"></svg>');
+    expect(slashRes.sanitizedSvg).not.toMatch(/onload/i);
+    expect(slashRes.strippedCount).toBeGreaterThanOrEqual(1);
+
+    const cssEscRes = sanitizeSvgMarkup(
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:u\\72 l(https://evil.test/x)} @im/**/port url(https://evil.test/a.css);</style></svg>'
+    );
+    expect(cssEscRes.sanitizedSvg).not.toMatch(/evil\.test/i);
+    expect(cssEscRes.sanitizedSvg).not.toMatch(/@import/i);
+
+    const fillRes = sanitizeSvgMarkup(
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.test/grad#a)" style=background:url(https://evil.test/x) /></svg>'
+    );
+    expect(fillRes.sanitizedSvg).not.toMatch(/evil\.test/i);
+
+    const mathRes = sanitizeSvgMarkup(
+      '<svg xmlns="http://www.w3.org/2000/svg"><math><mi>x</mi></math></svg>'
+    );
+    expect(mathRes.sanitizedSvg).not.toMatch(/<math\b/i);
+    expect(mathRes.strippedCount).toBeGreaterThanOrEqual(1);
+  });
 });

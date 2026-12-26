@@ -14045,7 +14045,11 @@ export default function App() {
     container.scrollTop = Math.max(0, cardTop - 8);
   }, [workspace, activeEditSection, colorTab]);
 
-  const showUndoRedoActions = workspace !== "batch" && workspace !== "collage" && Boolean(fileName);
+  const showUndoRedoActions =
+    workspace !== "batch" &&
+    workspace !== "collage" &&
+    workspace !== "generate" &&
+    Boolean(fileName);
   const isObjectSelectBusy = workspace === "restore" && tool === "object" && status !== "error";
   const showStatusLine =
     (anyBusy && !isObjectSelectBusy) ||
@@ -19821,18 +19825,7 @@ export default function App() {
             <div className="confirm-modal-body">
               <p>
                 You have {changedAdjCount === 1 ? "1 uncommitted color adjustment" : `${changedAdjCount} uncommitted color adjustments`}. Apply or discard before switching to{" "}
-                {pendingWorkspaceTab === "restore"
-                  ? "Restore"
-                  : pendingWorkspaceTab === "expand"
-                  ? "Outpaint"
-                  : pendingWorkspaceTab === "enhance"
-                  ? "Enhance"
-                  : pendingWorkspaceTab === "cutout"
-                  ? "Cutout"
-                  : pendingWorkspaceTab === "collage"
-                  ? "Collage"
-                  : "Batch"}
-                ?
+                {getWorkspaceTabLabel(pendingWorkspaceTab)}?
               </p>
             </div>
             <div className="modal-foot">

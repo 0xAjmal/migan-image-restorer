@@ -165,8 +165,7 @@ workerScope.onmessage = (event: MessageEvent<TiffWorkerRequest>) => {
       req.maxPixels &&
       headerW > 0 &&
       headerH > 0 &&
-      headerW * headerH > req.maxPixels &&
-      !req.maxDim
+      headerW * headerH > req.maxPixels
     ) {
       workerScope.postMessage({
         id: req.id,
@@ -191,7 +190,7 @@ workerScope.onmessage = (event: MessageEvent<TiffWorkerRequest>) => {
       return;
     }
 
-    if (req.maxPixels && sourceWidth * sourceHeight > req.maxPixels && !req.maxDim) {
+    if (req.maxPixels && sourceWidth * sourceHeight > req.maxPixels) {
       workerScope.postMessage({
         id: req.id,
         type: "oversized",

@@ -30,7 +30,8 @@ const FORBIDDEN_ELEMENTS = new Set([
   "base",
   "handler",
   "image",
-  "feimage"
+  "feimage",
+  "math"
 ]);
 
 const URL_ATTRS = new Set([
@@ -41,6 +42,7 @@ const URL_ATTRS = new Set([
   "formaction",
   "from",
   "to",
+  "by",
   "values",
   "poster"
 ]);
@@ -99,9 +101,20 @@ function isUnsafeUrl(value: string): boolean {
   return true;
 }
 
+function decodeCssEscapes(css: string): string {
+  return css
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_m, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/\\([^\n\r\f])/g, "$1");
+}
+
 function sanitizeCssText(css: string): { css: string; stripped: number } {
   let stripped = 0;
-  let cleaned = css.replace(/@import\b[^;]*(?:;|$)/gi, () => {
+  let cleaned = decodeCssEscapes(css);
+  cleaned = cleaned.replace(/@import\b[^;]*(?:;|$)/gi, () => {
     stripped += 1;
     return "";
   });
@@ -327,30 +340,46 @@ function sanitizeSvgWithStringFallback(rawSvg: string): SanitizedSvgResult {
     }
   );
 
-  // Strip inline event handler attributes (on*="..." or on*='...')
-  markup = markup.replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, () => {
+  // Strip inline event handler attributes (supports whitespace or slash delimiters like <svg/onload=...>)
+  markup = markup.replace(/[\s/]+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, () => {
     strippedCount += 1;
-    return "";
+    return " ";
   });
 
-  // Strip unsafe href / xlink:href / src / action attributes
+  // Strip unsafe href / xlink:href / src / action / animation URL attributes
   markup = markup.replace(
-    /\s+((?:xlink:)?href|src|action|formaction|poster)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
-    (full, _attr: string, dq?: string, sq?: string) => {
-      const val = dq ?? sq ?? "";
+    /[\s/]+((?:xlink:)?href|src|action|formaction|from|to|by|values|poster)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (full, _attr: string, dq?: string, sq?: string, uq?: string) => {
+      const val = dq ?? sq ?? uq ?? "";
       if (isUnsafeUrl(val)) {
         strippedCount += 1;
-        return "";
+        return " ";
       }
       return full;
     }
   );
 
-  // Sanitize inline style="..." attributes
+  // Strip unsafe url(...) references in quoted SVG presentation attributes (e.g. fill="url(https://...)")
   markup = markup.replace(
-    /\s+style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
-    (_full, dq?: string, sq?: string) => {
+    /([\s/]+[a-z0-9_:-]+\s*=\s*)(?:"([^"]*url\s*\([^"]*)"|'([^']*url\s*\([^']*)')/gi,
+    (full, prefix: string, dq?: string, sq?: string) => {
       const val = dq ?? sq ?? "";
+      if (/url\s*\(/i.test(val)) {
+        const res = sanitizeCssText(val);
+        if (res.stripped > 0) {
+          strippedCount += res.stripped;
+          return `${prefix}"${res.css.replace(/"/g, "&quot;")}"`;
+        }
+      }
+      return full;
+    }
+  );
+
+  // Sanitize inline style="..." or unquoted style=... attributes
+  markup = markup.replace(
+    /[\s/]+style\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (_full, dq?: string, sq?: string, uq?: string) => {
+      const val = dq ?? sq ?? uq ?? "";
       const res = sanitizeCssText(val);
       strippedCount += res.stripped;
       return ` style="${res.css.replace(/"/g, "&quot;")}"`;

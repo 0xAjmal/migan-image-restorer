@@ -101,7 +101,7 @@ describe("GenerateWorkspace", () => {
     );
 
     expect(html).toContain('aria-label="Canvas view mode"');
-    expect(html).toContain(">2x2 Grid</button>");
+    expect(html).toContain(">2×2 Grid</button>");
     expect(html).toContain(">Focus</button>");
     expect(html).toContain('data-testid="generate-variation-grid"');
     expect(html).toContain("Seed 42");

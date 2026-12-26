@@ -199,14 +199,24 @@ async function loadCachedVocabsOnly(): Promise<boolean> {
       const vocabHit = await cache.match(NITRO_ASSETS.lutVocab.url);
       if (vocabHit) {
         const buf = await vocabHit.arrayBuffer();
-        cachedVocab = JSON.parse(decoder.decode(buf)) as NitroLutVocab;
+        try {
+          await verifyIntegrity(new Uint8Array(buf), NITRO_ASSETS.lutVocab.sha256, NITRO_ASSETS.lutVocab.label);
+          cachedVocab = JSON.parse(decoder.decode(buf)) as NitroLutVocab;
+        } catch {
+          await cache.delete(NITRO_ASSETS.lutVocab.url);
+        }
       }
     }
     if (!cachedTokVocab) {
       const tokHit = await cache.match(NITRO_ASSETS.tokenizer.url);
       if (tokHit) {
         const buf = await tokHit.arrayBuffer();
-        cachedTokVocab = extractTokenizerVocab(JSON.parse(decoder.decode(buf)));
+        try {
+          await verifyIntegrity(new Uint8Array(buf), NITRO_ASSETS.tokenizer.sha256, NITRO_ASSETS.tokenizer.label);
+          cachedTokVocab = extractTokenizerVocab(JSON.parse(decoder.decode(buf)));
+        } catch {
+          await cache.delete(NITRO_ASSETS.tokenizer.url);
+        }
       }
     }
   } catch {
@@ -260,21 +270,28 @@ async function createSessionWithFallback(
   throw new Error(`Failed to initialize ${label}: ${msg}`);
 }
 
+let ditWebGpuFailed = false;
+
 async function ensureSessions(
   requestId: number,
   preferredEngine: InferenceEngine
 ): Promise<InferenceEngine> {
-  let effectiveEngine: InferenceEngine = preferredEngine;
+  const targetEngine: InferenceEngine =
+    preferredEngine === "webgpu" && ditWebGpuFailed ? "wasm" : preferredEngine;
+  let effectiveEngine: InferenceEngine = targetEngine;
 
-  if (!ditSession || ditEngine !== preferredEngine) {
+  if (!ditSession || ditEngine !== targetEngine) {
     if (ditSession) {
       await ditSession.release().catch(() => undefined);
       ditSession = null;
       ditEngine = null;
     }
     const ditBuf = await fetchAndCacheAsset(NITRO_ASSETS.dit, requestId);
-    postProgress(requestId, "loading", `Loading Nitro-E DiT (${preferredEngine.toUpperCase()})...`, null);
-    const created = await createSessionWithFallback(ditBuf, preferredEngine, "Nitro-E DiT");
+    postProgress(requestId, "loading", `Loading Nitro-E DiT (${targetEngine.toUpperCase()})...`, null);
+    const created = await createSessionWithFallback(ditBuf, targetEngine, "Nitro-E DiT");
+    if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+      ditWebGpuFailed = true;
+    }
     ditSession = created.session;
     ditEngine = created.actualEngine;
     effectiveEngine = created.actualEngine;

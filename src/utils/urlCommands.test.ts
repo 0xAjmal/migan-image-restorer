@@ -71,5 +71,9 @@ describe("buildUrlForState and getSeoMetaForState", () => {
 
     const upscaleSeo = getSeoMetaForState({ workspace: "enhance", enhanceMode: "span4x" });
     expect(upscaleSeo.title).toContain("4× AI Image Upscaler");
+
+    const generateSeo = getSeoMetaForState({ workspace: "generate" });
+    expect(generateSeo.title).toContain("Nitro-E");
+    expect(generateSeo.title).not.toMatch(/Object Removal/i);
   });
 });

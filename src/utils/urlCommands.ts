@@ -281,6 +281,12 @@ export function getSeoMetaForState(state: {
       description: "Assemble 2 to 16 images into grids, hero strips, and contact sheets locally in your browser."
     };
   }
+  if (state.workspace === "generate") {
+    return {
+      title: `Text-to-Image Generator (Nitro-E) — ${APP_BRAND_NAME}`,
+      description: "Generate 512×512 images from text prompts privately in your browser with local WebGPU and WASM."
+    };
+  }
   if (state.workspace === "enhance") {
     const modeTitles: Record<EnhanceModeKey, string> = {
       sharpen: "Sharpen Image",
