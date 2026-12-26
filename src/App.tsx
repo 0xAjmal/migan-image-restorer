@@ -25,8 +25,12 @@ import {
 import { StatusToast } from "./components/StatusToast";
 import {
   classifyStatusToastTone,
+  getStatusToastTimingModeAnnouncement,
   INITIAL_STATUS_MESSAGE,
+  loadStatusToastTimingMode,
+  saveStatusToastTimingMode,
   shouldShowStatusToast,
+  type StatusToastTimingMode,
   type StatusToastTone
 } from "./utils/statusToast";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
@@ -973,6 +977,9 @@ export default function App() {
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [singleKeyShortcutMode, setSingleKeyShortcutMode] = useState<SingleKeyShortcutMode>(() =>
     loadSingleKeyShortcutMode()
+  );
+  const [statusToastTimingMode, setStatusToastTimingMode] = useState<StatusToastTimingMode>(() =>
+    loadStatusToastTimingMode()
   );
   const [shortcutModeAnnouncement, setShortcutModeAnnouncement] = useState("");
   const [showAdvancedBrush, setShowAdvancedBrush] = useState(false);
@@ -2900,6 +2907,11 @@ export default function App() {
           setMessage("Object selection cancelled.");
           return;
         }
+        if (statusToast) {
+          e.preventDefault();
+          setStatusToast(null);
+          return;
+        }
         return;
       }
       if (isExportShortcut(e)) {
@@ -3145,7 +3157,8 @@ export default function App() {
     dustMaxSize,
     dustScratchBoost,
     selectionMode,
-    openExportModal
+    openExportModal,
+    statusToast
   ]);
 
   useEffect(() => {
@@ -10829,40 +10842,78 @@ export default function App() {
                 Turn off or require Alt+Shift to prevent accidental single-key triggers.
               </span>
             </div>
-            <div className="shortcuts-mode-control">
-              <span className="shortcuts-mode-label" id="single-key-shortcuts-label">
-                Single-key shortcuts
-              </span>
-              <div
-                className="shortcuts-mode-group"
-                role="group"
-                aria-labelledby="single-key-shortcuts-label"
-              >
-                {(
-                  [
-                    { value: "single", label: "Single key" },
-                    { value: "alt-shift", label: "Alt+Shift" },
-                    { value: "off", label: "Off" }
-                  ] as const
-                ).map(opt => {
-                  const active = singleKeyShortcutMode === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      className={`shortcuts-mode-btn${active ? " active" : ""}`}
-                      aria-pressed={active}
-                      onClick={() => {
-                        if (opt.value === singleKeyShortcutMode) return;
-                        setSingleKeyShortcutMode(opt.value);
-                        saveSingleKeyShortcutMode(opt.value);
-                        setShortcutModeAnnouncement(getSingleKeyShortcutModeAnnouncement(opt.value));
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
+            <div className="shortcuts-bar-controls">
+              <div className="shortcuts-mode-control">
+                <span className="shortcuts-mode-label" id="single-key-shortcuts-label">
+                  Single-key shortcuts
+                </span>
+                <div
+                  className="shortcuts-mode-group"
+                  role="group"
+                  aria-labelledby="single-key-shortcuts-label"
+                >
+                  {(
+                    [
+                      { value: "single", label: "Single key" },
+                      { value: "alt-shift", label: "Alt+Shift" },
+                      { value: "off", label: "Off" }
+                    ] as const
+                  ).map(opt => {
+                    const active = singleKeyShortcutMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`shortcuts-mode-btn${active ? " active" : ""}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          if (opt.value === singleKeyShortcutMode) return;
+                          setSingleKeyShortcutMode(opt.value);
+                          saveSingleKeyShortcutMode(opt.value);
+                          setShortcutModeAnnouncement(getSingleKeyShortcutModeAnnouncement(opt.value));
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="shortcuts-mode-control">
+                <span className="shortcuts-mode-label" id="notification-timing-label">
+                  Notifications
+                </span>
+                <div
+                  className="shortcuts-mode-group"
+                  role="group"
+                  aria-labelledby="notification-timing-label"
+                >
+                  {(
+                    [
+                      { value: "off", label: "Stay open" },
+                      { value: "extended", label: "50s" },
+                      { value: "auto", label: "5s" }
+                    ] as const
+                  ).map(opt => {
+                    const active = statusToastTimingMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`shortcuts-mode-btn${active ? " active" : ""}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          if (opt.value === statusToastTimingMode) return;
+                          setStatusToastTimingMode(opt.value);
+                          saveStatusToastTimingMode(opt.value);
+                          setShortcutModeAnnouncement(getStatusToastTimingModeAnnouncement(opt.value));
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>
@@ -15446,6 +15497,7 @@ export default function App() {
               id={statusToast.id}
               message={statusToast.message}
               tone={statusToast.tone}
+              timingMode={statusToastTimingMode}
               onDismiss={() => setStatusToast(null)}
             />
           )}

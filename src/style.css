@@ -169,6 +169,7 @@ a:focus-visible,
 .shortcuts-bar-title-group { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .shortcuts-bar-title { font-size: 12px; font-weight: 700; color: var(--text-primary); }
 .shortcuts-bar-desc { font-size: 11px; color: var(--text-secondary); }
+.shortcuts-bar-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
 .shortcuts-mode-control { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .shortcuts-mode-label { font-size: 11px; font-weight: 500; color: var(--text-secondary); }
 .shortcuts-mode-group { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px; background: var(--surface-subbar); border: 1px solid var(--border-control); }
