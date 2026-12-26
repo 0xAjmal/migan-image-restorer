@@ -197,9 +197,46 @@ export function extractImageUrlFromClipboardEvent(event: ClipboardEventLike): st
   return parseHttpsUrl(plainText, false);
 }
 
+export const MAX_CLIPBOARD_URL_IMAGE_BYTES = 50 * 1024 * 1024;
+export const CLIPBOARD_URL_FETCH_TIMEOUT_MS = 30_000;
+
+export interface FetchImageFromUrlOptions {
+  maxBytes?: number;
+  timeoutMs?: number;
+}
+
+function formatMaxSizeLabel(maxBytes: number): string {
+  const mib = maxBytes / (1024 * 1024);
+  if (mib >= 1) {
+    const rounded = Number.isInteger(mib) ? String(mib) : mib.toFixed(1);
+    return `${rounded} MB`;
+  }
+  const kib = maxBytes / 1024;
+  if (kib >= 1) {
+    const rounded = Number.isInteger(kib) ? String(kib) : kib.toFixed(1);
+    return `${rounded} KB`;
+  }
+  return `${maxBytes} bytes`;
+}
+
+function createTooLargeClipboardError(maxBytes: number): ClipboardError {
+  return new ClipboardError(
+    "fetch-failed",
+    `The pasted image URL exceeds the maximum allowed size (${formatMaxSizeLabel(maxBytes)}). Download and open the file directly instead.`
+  );
+}
+
+function createTimeoutClipboardError(): ClipboardError {
+  return new ClipboardError(
+    "fetch-failed",
+    "Timed out while loading image from URL. Copy or save the image directly instead."
+  );
+}
+
 export async function fetchImageFromUrl(
   rawUrl: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  options?: FetchImageFromUrlOptions
 ): Promise<File> {
   const validUrl = parseHttpsUrl(rawUrl, false);
   if (!validUrl) {
@@ -209,34 +246,131 @@ export async function fetchImageFromUrl(
     );
   }
 
-  let response: Response;
+  const maxBytes =
+    options?.maxBytes !== undefined && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : MAX_CLIPBOARD_URL_IMAGE_BYTES;
+  const timeoutMs =
+    options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : CLIPBOARD_URL_FETCH_TIMEOUT_MS;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const onAbort = () => {
+    void activeReader?.cancel().catch(() => {});
+  };
+  controller.signal.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+    void activeReader?.cancel().catch(() => {});
+  }, timeoutMs);
+
   try {
-    response = await fetchImpl(validUrl, { mode: "cors" });
-  } catch {
+    const response = await fetchImpl(validUrl, {
+      mode: "cors",
+      credentials: "omit",
+      signal: controller.signal
+    });
+
+    if (timedOut) {
+      await response.body?.cancel().catch(() => {});
+      throw createTimeoutClipboardError();
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new ClipboardError(
+        "fetch-failed",
+        `Could not load image from URL (HTTP ${response.status}). Copy or save the image directly instead.`
+      );
+    }
+
+    const contentType = normalizeImageMimeType(response.headers.get("content-type") ?? "");
+    if (!isAllowedRasterImageMimeType(contentType)) {
+      await response.body?.cancel().catch(() => {});
+      throw new ClipboardError(
+        "no-image",
+        "The pasted URL did not return an image (PNG, JPG, WebP, BMP, GIF, or AVIF). Copy the image directly or paste a direct image URL."
+      );
+    }
+
+    const rawContentLength = response.headers.get("content-length");
+    const parsedContentLength =
+      rawContentLength !== null && rawContentLength.trim() !== "" ? Number(rawContentLength) : NaN;
+    if (Number.isFinite(parsedContentLength) && parsedContentLength > maxBytes) {
+      controller.abort();
+      await response.body?.cancel().catch(() => {});
+      throw createTooLargeClipboardError(maxBytes);
+    }
+
+    const reader = response.body?.getReader();
+    let bytes: Uint8Array<ArrayBuffer>;
+    if (!reader) {
+      const buf = new Uint8Array(await response.arrayBuffer());
+      if (timedOut) {
+        throw createTimeoutClipboardError();
+      }
+      if (buf.byteLength > maxBytes) {
+        throw createTooLargeClipboardError(maxBytes);
+      }
+      bytes = buf;
+    } else {
+      activeReader = reader;
+      const chunks: Uint8Array[] = [];
+      let loaded = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (timedOut) {
+            throw createTimeoutClipboardError();
+          }
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          const nextLoaded = loaded + value.byteLength;
+          if (nextLoaded > maxBytes) {
+            controller.abort();
+            await reader.cancel().catch(() => {});
+            throw createTooLargeClipboardError(maxBytes);
+          }
+          chunks.push(value);
+          loaded = nextLoaded;
+        }
+      } finally {
+        activeReader = null;
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore if stream was already cancelled/closed.
+        }
+      }
+      const merged = new Uint8Array(loaded);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      bytes = merged;
+    }
+
+    const blob = new Blob([bytes], { type: contentType });
+    const fileName = filenameFromImageUrl(validUrl, contentType);
+    return ensureNamedImageFile(blob, contentType, fileName);
+  } catch (error) {
+    if (error instanceof ClipboardError) throw error;
+    if (timedOut) {
+      throw createTimeoutClipboardError();
+    }
     throw new ClipboardError(
       "fetch-failed",
       "Could not load image from URL (blocked by CORS or network error). Copy or save the image directly instead."
     );
+  } finally {
+    clearTimeout(timer);
+    controller.signal.removeEventListener("abort", onAbort);
   }
-
-  if (!response.ok) {
-    throw new ClipboardError(
-      "fetch-failed",
-      `Could not load image from URL (HTTP ${response.status}). Copy or save the image directly instead.`
-    );
-  }
-
-  const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-  if (!contentType.startsWith("image/")) {
-    throw new ClipboardError(
-      "no-image",
-      "The pasted URL did not return an image. Copy the image directly or paste a direct image URL."
-    );
-  }
-
-  const blob = await response.blob();
-  const fileName = filenameFromImageUrl(validUrl, contentType);
-  return ensureNamedImageFile(blob, contentType, fileName);
 }
 
 export async function readImageFromClipboard(
