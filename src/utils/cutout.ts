@@ -3,6 +3,10 @@
  * Safe to import in both the Web Worker and the main UI thread.
  */
 
+import { resizeRgbaToNchwFloat32, resizeSingleChannelToUint8 } from "./bilinearResize";
+
+const INV_255 = 1 / 255;
+
 export function hasTransparency(rgba: Uint8ClampedArray): boolean {
   for (let i = 3; i < rgba.length; i += 4) {
     if (rgba[i] < 255) return true;
@@ -21,51 +25,11 @@ export function resizeRgbaToRgbNchwFloat32(
   dstW: number,
   dstH: number
 ): Float32Array {
-  const dstPixels = dstW * dstH;
-  const out = new Float32Array(3 * dstPixels);
-  const scaleX = srcW / dstW;
-  const scaleY = srcH / dstH;
-  const maxSrcX = srcW - 1;
-  const maxSrcY = srcH - 1;
-
-  for (let dy = 0; dy < dstH; dy++) {
-    const sy = Math.max(0, Math.min(maxSrcY, (dy + 0.5) * scaleY - 0.5));
-    const y0 = Math.floor(sy);
-    const y1 = Math.min(maxSrcY, y0 + 1);
-    const fy = sy - y0;
-    const wy0 = 1 - fy;
-
-    const row0 = y0 * srcW;
-    const row1 = y1 * srcW;
-    const dstRow = dy * dstW;
-
-    for (let dx = 0; dx < dstW; dx++) {
-      const sx = Math.max(0, Math.min(maxSrcX, (dx + 0.5) * scaleX - 0.5));
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(maxSrcX, x0 + 1);
-      const fx = sx - x0;
-      const wx0 = 1 - fx;
-
-      const i00 = (row0 + x0) * 4;
-      const i10 = (row0 + x1) * 4;
-      const i01 = (row1 + x0) * 4;
-      const i11 = (row1 + x1) * 4;
-
-      const w00 = wx0 * wy0;
-      const w10 = fx * wy0;
-      const w01 = wx0 * fy;
-      const w11 = fx * fy;
-
-      const dstIdx = dstRow + dx;
-      out[dstIdx] = (rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11) / 255;
-      out[dstPixels + dstIdx] =
-        (rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11) / 255;
-      out[2 * dstPixels + dstIdx] =
-        (rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11) / 255;
-    }
-  }
-
-  return out;
+  return resizeRgbaToNchwFloat32(rgba, srcW, srcH, {
+    dstW,
+    dstH,
+    channelScale: [INV_255, INV_255, INV_255]
+  });
 }
 
 /**
@@ -78,41 +42,7 @@ export function resizeAlphaFloat32ToUint8(
   dstW: number,
   dstH: number
 ): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(dstW * dstH);
-  const scaleX = srcW / dstW;
-  const scaleY = srcH / dstH;
-  const maxSrcX = srcW - 1;
-  const maxSrcY = srcH - 1;
-
-  for (let dy = 0; dy < dstH; dy++) {
-    const sy = Math.max(0, Math.min(maxSrcY, (dy + 0.5) * scaleY - 0.5));
-    const y0 = Math.floor(sy);
-    const y1 = Math.min(maxSrcY, y0 + 1);
-    const fy = sy - y0;
-    const wy0 = 1 - fy;
-
-    const row0 = y0 * srcW;
-    const row1 = y1 * srcW;
-    const dstRow = dy * dstW;
-
-    for (let dx = 0; dx < dstW; dx++) {
-      const sx = Math.max(0, Math.min(maxSrcX, (dx + 0.5) * scaleX - 0.5));
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(maxSrcX, x0 + 1);
-      const fx = sx - x0;
-      const wx0 = 1 - fx;
-
-      const v =
-        alpha[row0 + x0] * wx0 * wy0 +
-        alpha[row0 + x1] * fx * wy0 +
-        alpha[row1 + x0] * wx0 * fy +
-        alpha[row1 + x1] * fx * fy;
-
-      out[dstRow + dx] = Math.max(0, Math.min(255, Math.round(v * 255)));
-    }
-  }
-
-  return out;
+  return resizeSingleChannelToUint8(alpha, srcW, srcH, dstW, dstH, 255);
 }
 
 /**
@@ -608,45 +538,13 @@ export function resizeAlphaUint8(
   dstW: number,
   dstH: number
 ): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(dstW * dstH);
   if (srcW === dstW && srcH === dstH) {
+    const out = new Uint8ClampedArray(dstW * dstH);
     out.set(alpha.length === dstW * dstH ? alpha : alpha.subarray(0, dstW * dstH));
     return out;
   }
 
-  const scaleX = srcW / dstW;
-  const scaleY = srcH / dstH;
-  const maxSrcX = srcW - 1;
-  const maxSrcY = srcH - 1;
-
-  for (let dy = 0; dy < dstH; dy++) {
-    const sy = Math.max(0, Math.min(maxSrcY, (dy + 0.5) * scaleY - 0.5));
-    const y0 = Math.floor(sy);
-    const y1 = Math.min(maxSrcY, y0 + 1);
-    const fy = sy - y0;
-    const wy0 = 1 - fy;
-
-    const row0 = y0 * srcW;
-    const row1 = y1 * srcW;
-    const dstRow = dy * dstW;
-
-    for (let dx = 0; dx < dstW; dx++) {
-      const sx = Math.max(0, Math.min(maxSrcX, (dx + 0.5) * scaleX - 0.5));
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(maxSrcX, x0 + 1);
-      const fx = sx - x0;
-      const wx0 = 1 - fx;
-
-      const v =
-        alpha[row0 + x0] * wx0 * wy0 +
-        alpha[row0 + x1] * fx * wy0 +
-        alpha[row1 + x0] * wx0 * fy +
-        alpha[row1 + x1] * fx * fy;
-
-      out[dstRow + dx] = Math.max(0, Math.min(255, Math.round(v)));
-    }
-  }
-  return out;
+  return resizeSingleChannelToUint8(alpha, srcW, srcH, dstW, dstH, 1);
 }
 
 export type CutoutBackdropMode = "transparent" | "solid" | "gradient" | "image" | "blur";
