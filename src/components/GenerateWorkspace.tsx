@@ -17,6 +17,8 @@ import {
   NITRO_EXAMPLE_PROMPTS,
   NITRO_HF_REPO,
   NITRO_RESOLUTION,
+  NITRO_STEP_OPTIONS,
+  NITRO_STYLE_PRESETS,
   NITRO_TOTAL_BYTES
 } from "../utils/nitroConfig";
 
@@ -74,7 +76,10 @@ export function GenerateWorkspace({
   const [prompt, setPrompt] = useState<string>(
     initialSelected?.prompt ?? NITRO_EXAMPLE_PROMPTS[0]
   );
+  const [stylePreset, setStylePreset] = useState<string>("none");
+  const [steps, setSteps] = useState<number>(4);
   const [seed, setSeed] = useState<number>(initialSelected?.seed ?? 42);
+  const [seedLocked, setSeedLocked] = useState<boolean>(false);
   const [variations, setVariations] = useState<VariationCount>(
     sanitizeVariationCount(initialVariations)
   );
@@ -295,7 +300,12 @@ export function GenerateWorkspace({
       setErrorMsg("Enter a prompt first.");
       return;
     }
-    const baseSeed = Number.isFinite(seed) ? Math.floor(seed) : 42;
+    const preset = NITRO_STYLE_PRESETS.find(p => p.id === stylePreset);
+    const effectivePrompt =
+      preset && preset.suffix && !trimmed.toLowerCase().includes(preset.id)
+        ? `${trimmed}${preset.suffix}`
+        : trimmed;
+    const baseSeed = seedLocked ? seed : Number.isFinite(seed) ? Math.floor(seed) : 42;
     const requestId = reqIdRef.current + 1;
     reqIdRef.current = requestId;
     pendingEncodingsRef.current = 0;
@@ -306,7 +316,7 @@ export function GenerateWorkspace({
       requestId,
       baseSeed,
       total: variations,
-      prompt: trimmed,
+      prompt: effectivePrompt,
       currentVariationIndex: 0
     };
     activeBatchRef.current = batch;
@@ -324,8 +334,9 @@ export function GenerateWorkspace({
     ensureWorker().postMessage({
       type: "generate",
       requestId,
-      prompt: trimmed,
+      prompt: effectivePrompt,
       seed: baseSeed,
+      steps,
       engine,
       variations
     });
@@ -418,7 +429,7 @@ export function GenerateWorkspace({
             <span>GENERATE · NITRO-E 512PX</span>
             <div className="head-right">
               <span>
-                {NITRO_RESOLUTION} × {NITRO_RESOLUTION} · 4 steps · On-device
+                {NITRO_RESOLUTION} × {NITRO_RESOLUTION} · {steps} steps · On-device
               </span>
               {canShowGrid && (
                 <div
@@ -667,6 +678,20 @@ export function GenerateWorkspace({
                 </button>
               ))}
             </div>
+            <div className="insp-title">STYLE PRESET</div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "5px" }}>
+              {NITRO_STYLE_PRESETS.map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={stylePreset === p.id ? "primary small-btn" : "subtle small-btn"}
+                  disabled={running}
+                  onClick={() => setStylePreset(p.id)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="insp-section">
@@ -704,25 +729,53 @@ export function GenerateWorkspace({
               </div>
             </div>
             <label className="slider-field">
+              <span>Sampling Steps ({steps})</span>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "6px" }}>
+                {NITRO_STEP_OPTIONS.map(opt => (
+                  <button
+                    key={opt}
+                    type="button"
+                    className={steps === opt ? "primary small-btn" : "subtle small-btn"}
+                    disabled={running}
+                    onClick={() => setSteps(opt)}
+                  >
+                    {opt} steps
+                  </button>
+                ))}
+              </div>
+            </label>
+            <label className="slider-field">
               <span>Seed</span>
               <div className="generate-seed-row">
                 <input
                   type="number"
                   value={seed}
                   onChange={e => setSeed(Number(e.target.value))}
-                  disabled={running}
+                  disabled={running || seedLocked}
                   className="generate-seed-input"
                 />
                 <button
                   type="button"
-                  className="subtle small-btn"
+                  className={seedLocked ? "primary small-btn" : "subtle small-btn"}
                   disabled={running}
+                  onClick={() => setSeedLocked(v => !v)}
+                  title="Lock seed for reproducible edits"
+                >
+                  {seedLocked ? "Locked" : "Lock"}
+                </button>
+                <button
+                  type="button"
+                  className="subtle small-btn"
+                  disabled={running || seedLocked}
                   onClick={handleRandomSeed}
                 >
                   Random
                 </button>
               </div>
             </label>
+            <div style={{ fontSize: "11px", color: "var(--text-muted)", lineHeight: 1.4 }}>
+              Nitro-E is CFG-distilled (guidance_scale = 0), so negative prompts have no effect.
+            </div>
           </div>
 
           <div className="insp-section">

@@ -2,6 +2,7 @@ import * as ort from "onnxruntime-web";
 import type { InferenceEngine } from "../types/inference";
 import { MODEL_CACHE_NAME } from "../utils/modelCache";
 import {
+  buildFlowMatchSchedule,
   NITRO_ASSETS,
   NITRO_HIDDEN_DIM,
   NITRO_LATENT_SHAPE,
@@ -37,6 +38,7 @@ type NitroRequest =
       requestId: number;
       prompt: string;
       seed: number;
+      steps?: number;
       engine: InferenceEngine;
       variations?: VariationCount;
     }
@@ -277,7 +279,8 @@ async function handleGenerate(
   prompt: string,
   seed: number,
   engine: InferenceEngine,
-  variations: VariationCount = 1
+  variations: VariationCount = 1,
+  steps: number = NITRO_SCHEDULER.steps
 ): Promise<void> {
   const batchStartedAt = performance.now();
   const variationTotal = sanitizeVariationCount(variations);
@@ -299,7 +302,11 @@ async function handleGenerate(
   if (isCancelled(requestId)) return;
 
   const [b, c, h, w] = NITRO_LATENT_SHAPE;
-  const totalSteps = NITRO_SCHEDULER.steps;
+  const schedule =
+    steps === NITRO_SCHEDULER.steps
+      ? { timesteps: NITRO_SCHEDULER.timesteps, sigmas: NITRO_SCHEDULER.sigmas }
+      : buildFlowMatchSchedule(steps);
+  const totalSteps = schedule.timesteps.length;
   const embedTensor = new ort.Tensor("float32", encoded.embeddings, [
     1,
     NITRO_SEQ_LEN,
@@ -330,9 +337,9 @@ async function handleGenerate(
       const ditStartedAt = performance.now();
       for (let step = 0; step < totalSteps; step++) {
         if (isCancelled(requestId)) return;
-        const tVal = NITRO_SCHEDULER.timesteps[step];
-        const sigma = NITRO_SCHEDULER.sigmas[step];
-        const sigmaNext = NITRO_SCHEDULER.sigmas[step + 1];
+        const tVal = schedule.timesteps[step];
+        const sigma = schedule.sigmas[step];
+        const sigmaNext = schedule.sigmas[step + 1];
 
         postProgress(
           requestId,
@@ -526,7 +533,8 @@ self.onmessage = async (event: MessageEvent<NitroRequest>) => {
         msg.prompt,
         msg.seed,
         msg.engine,
-        sanitizeVariationCount(msg.variations)
+        sanitizeVariationCount(msg.variations),
+        msg.steps
       );
     } catch (err) {
       if (isCancelled(msg.requestId)) return;
