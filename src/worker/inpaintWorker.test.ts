@@ -1101,31 +1101,6 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(createdSessions[0].id).toContain("faceDetect");
   });
 
-  it("handles standalone detectFaces using only YuNet without loading CodeFormer", async () => {
-    await loadWorker({ webgpuAvailable: true, detectFace: true });
-
-    const rgba = new Uint8ClampedArray(64 * 64 * 4).fill(128);
-    await dispatch({
-      type: "detectFaces",
-      requestId: 1101,
-      ortPath: "/ort/",
-      engine: "webgpu",
-      width: 64,
-      height: 64,
-      imageRgba: rgba.buffer
-    });
-
-    const detected = postedMessages.find(m => m.requestId === 1101 && m.type === "facesDetected");
-    expect(detected).toBeDefined();
-    expect(Array.isArray(detected?.faces)).toBe(true);
-    expect((detected?.faces as unknown[]).length).toBe(1);
-    expect(detected?.engine).toBe("webgpu");
-    // Must load ONLY YuNet faceDetect and never CodeFormer faceRestore
-    expect(createdSessions).toHaveLength(1);
-    expect(createdSessions[0].id).toContain("faceDetect");
-    expect(createdSessions.some(s => s.id.includes("faceRestore"))).toBe(false);
-  });
-
   it("runs two-stage face detection and restoration within bounded LRU session cache when a face is detected", async () => {
     await loadWorker({ webgpuAvailable: true, detectFace: true });
 
@@ -2091,6 +2066,9 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(detectedMsg).toBeDefined();
     expect(Array.isArray(detectedMsg?.faces)).toBe(true);
     expect((detectedMsg?.faces as unknown[]).length).toBe(3);
+    expect(detectedMsg?.width).toBe(w);
+    expect(detectedMsg?.height).toBe(h);
+    expect(detectedMsg?.engine).toBe("webgpu");
   });
 
   it("routes per-face fidelityPct and blendPct when faces targets are supplied and skips YuNet", async () => {
