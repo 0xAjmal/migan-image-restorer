@@ -850,6 +850,8 @@ export default function App() {
   const [workspace, setWorkspace] = useState<WorkspaceTab>(initialRouteCmd?.workspace ?? "restore");
   const [stageDragOver, setStageDragOver] = useState(false);
   const [loadingSampleId, setLoadingSampleId] = useState<string | null>(null);
+  const [loadingUrl, setLoadingUrl] = useState(false);
+  const [urlError, setUrlError] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [docVersion, setDocVersion] = useState(0);
   const [maskVersion, setMaskVersion] = useState(0);
@@ -1369,6 +1371,7 @@ export default function App() {
   const activeDrawingPointerIdRef = useRef<number | null>(null);
   const cancelAccidentalStrokeRef = useRef<() => void>(() => {});
   const openImageRef = useRef<(file?: File) => void>(() => {});
+  const openImageUrlRef = useRef<(rawUrl: string) => Promise<void>>(async () => {});
   const copyActiveImageRef = useRef<(sourceLabel?: string) => Promise<void>>(async () => {});
   const applyCropRef = useRef<() => void>(() => {});
   const cancelCropRef = useRef<() => void>(() => {});
@@ -3218,24 +3221,7 @@ export default function App() {
       const imageUrl = extractImageUrlFromClipboardEvent(e);
       if (imageUrl) {
         e.preventDefault();
-        const startDocId = docIdRef.current;
-        setStatus("loading");
-        setMessage("Fetching pasted image URL…");
-        void fetchImageFromUrl(imageUrl)
-          .then(fetchedFile => {
-            if (docIdRef.current !== startDocId) return;
-            openImageRef.current(fetchedFile);
-          })
-          .catch(error => {
-            if (docIdRef.current !== startDocId) return;
-            setStatus("error");
-            setMessage(
-              getClipboardErrorMessage(
-                error,
-                "Could not load image from URL. Copy or save the image directly instead."
-              )
-            );
-          });
+        void openImageUrlRef.current(imageUrl);
         return;
       }
       if (
@@ -3386,6 +3372,7 @@ export default function App() {
 
   function openImage(file?: File, bypassDraftGuard = false) {
     if (!file) return;
+    setUrlError(null);
     setPendingOversizedImage(null);
     if (isKromaArchiveFile(file)) {
       void importKromaArchive(file);
@@ -3575,9 +3562,36 @@ export default function App() {
     }
   }
 
-  async function handleOpenSample(sample: SampleImage) {
-    if (busy || loadingSampleId) return;
+  async function handleOpenImageUrl(rawUrl: string) {
+    const trimmed = rawUrl.trim();
+    if (!trimmed || busy || loadingSampleId || loadingUrl) return;
     const startDocId = docIdRef.current;
+    setLoadingUrl(true);
+    setUrlError(null);
+    setStatus("loading");
+    setMessage("Fetching image from URL…");
+    try {
+      const fetchedFile = await fetchImageFromUrl(trimmed);
+      if (docIdRef.current !== startDocId) return;
+      openImageRef.current(fetchedFile);
+    } catch (error) {
+      if (docIdRef.current !== startDocId) return;
+      const errorMessage = getClipboardErrorMessage(
+        error,
+        "Could not load image from URL. Copy or save the image directly instead."
+      );
+      setStatus("error");
+      setMessage(errorMessage);
+      setUrlError(errorMessage);
+    } finally {
+      setLoadingUrl(false);
+    }
+  }
+
+  async function handleOpenSample(sample: SampleImage) {
+    if (busy || loadingSampleId || loadingUrl) return;
+    const startDocId = docIdRef.current;
+    setUrlError(null);
     setLoadingSampleId(sample.id);
     setStatus("loading");
     setMessage(`Loading sample "${sample.label}"…`);
@@ -4142,6 +4156,7 @@ export default function App() {
   }
 
   openImageRef.current = openImage;
+  openImageUrlRef.current = handleOpenImageUrl;
   copyActiveImageRef.current = copyActiveImage;
 
   function pointerPosition(e: React.PointerEvent<HTMLCanvasElement>): Point {
@@ -12232,12 +12247,16 @@ export default function App() {
                   <EmptyCanvasDropzone
                     samples={SAMPLE_IMAGES}
                     dragOver={stageDragOver}
-                    disabled={busy || Boolean(loadingSampleId)}
+                    disabled={busy || Boolean(loadingSampleId) || loadingUrl}
                     loadingSampleId={loadingSampleId}
+                    loadingUrl={loadingUrl}
+                    urlError={urlError}
                     onBrowse={() => {
-                      if (!busy && !loadingSampleId) fileRef.current?.click();
+                      if (!busy && !loadingSampleId && !loadingUrl) fileRef.current?.click();
                     }}
                     onSelectSample={handleOpenSample}
+                    onOpenUrl={handleOpenImageUrl}
+                    onClearUrlError={() => setUrlError(null)}
                   />
                 )}
               </div>
