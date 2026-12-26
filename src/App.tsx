@@ -3907,7 +3907,7 @@ export default function App() {
       // fall back to generating a fresh thumbnail from the active canvas if missing or undecodable.
       if (session.thumbnailBlob) {
         try {
-          const thumbCanvas = await blobToCanvas(session.thumbnailBlob);
+          const thumbCanvas = await blobToCanvas(session.thumbnailBlob, MAX_SOURCE_PIXELS);
           session.thumbnailBlob = await createThumbnailBlob(thumbCanvas, 96);
         } catch {
           session.thumbnailBlob = undefined;
