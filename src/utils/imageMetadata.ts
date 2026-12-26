@@ -834,7 +834,7 @@ function parseIptcIimBlock(block: Uint8Array, out: ParsedIptcSummary): void {
 }
 
 // ============================================================================
-// XMP Lightweight Parsing & GPS Scrubbing
+// XMP Namespace-Aware Parsing & Fail-Closed GPS Scrubbing
 // ============================================================================
 
 interface ParsedXmpSummary {
@@ -845,10 +845,348 @@ interface ParsedXmpSummary {
   hasGps: boolean;
 }
 
+const EXIF_XMP_NAMESPACE_URIS = new Set([
+  "http://ns.adobe.com/exif/1.0",
+  "http://ns.adobe.com/exif/1.0/aux",
+  "http://cipa.jp/exif/1.0"
+]);
+
+const XML_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]*(?::[A-Za-z_][A-Za-z0-9_.-]*)?$/;
+const GPS_LOCAL_NAME_RE = /^GPS[A-Za-z0-9_.-]*$/i;
+const RESIDUAL_XMP_GPS_TOKEN_RE =
+  /(?:<\/?(?:[A-Za-z_][A-Za-z0-9_.-]*:)?GPS[A-Za-z0-9_.-]*(?=[\s/>])|(?:^|[\s])(?:[A-Za-z_][A-Za-z0-9_.-]*:)?GPS[A-Za-z0-9_.-]*\s*=)/i;
+
+function normalizeXmlNamespaceUri(uri: string): string {
+  return uri.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function splitXmlQName(qname: string): { prefix: string | null; localName: string } {
+  const colonIdx = qname.indexOf(":");
+  if (colonIdx === -1) {
+    return { prefix: null, localName: qname };
+  }
+  return {
+    prefix: qname.slice(0, colonIdx),
+    localName: qname.slice(colonIdx + 1)
+  };
+}
+
+function isXmlWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+}
+
+function isXmlNameChar(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 65 && c <= 90) || // A-Z
+    (c >= 97 && c <= 122) || // a-z
+    (c >= 48 && c <= 57) || // 0-9
+    ch === "_" ||
+    ch === "-" ||
+    ch === "." ||
+    ch === ":"
+  );
+}
+
+interface ParsedXmlAttr {
+  name: string;
+  quote: '"' | "'";
+  value: string;
+  raw: string;
+}
+
+interface XmpScopeFrame {
+  tagName: string;
+  isGpsSubtree: boolean;
+  exifPrefixes: Set<string>;
+  defaultNsIsExif: boolean;
+}
+
+interface XmpScanResult {
+  valid: boolean;
+  hasGps: boolean;
+  scrubbedXml?: string;
+}
+
+/**
+ * Deterministic, single-pass, namespace-aware XML scanner for XMP packets.
+ * Works identically in browsers and Node/Vitest without DOMParser dependency.
+ * Validates tag nesting, attribute quoting, and comments/PIs/CDATA, resolves
+ * scoped xmlns bindings to EXIF/AUX namespaces, detects GPS nodes/attributes,
+ * and emits a GPS-scrubbed XML string when valid.
+ */
+function scanAndScrubXmpXml(xml: string, emitScrubbed: boolean): XmpScanResult {
+  const len = xml.length;
+  let pos = 0;
+  // Skip optional UTF-8 BOM
+  if (len > 0 && xml.charCodeAt(0) === 0xfeff) {
+    pos = 1;
+  }
+
+  const stack: XmpScopeFrame[] = [];
+  const baseExifPrefixes = new Set<string>(["exif"]);
+  let sawRootElement = false;
+  let hasGps = false;
+  const out: string[] = [];
+
+  const inGpsSubtree = (): boolean => stack.length > 0 && stack[stack.length - 1].isGpsSubtree;
+
+  while (pos < len) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) {
+      const trailingText = xml.slice(pos);
+      if (stack.length === 0 && trailingText.trim().length > 0) {
+        return { valid: false, hasGps };
+      }
+      if (emitScrubbed && !inGpsSubtree()) {
+        out.push(trailingText);
+      }
+      pos = len;
+      break;
+    }
+
+    if (lt > pos) {
+      const textChunk = xml.slice(pos, lt);
+      if (stack.length === 0 && textChunk.trim().length > 0) {
+        return { valid: false, hasGps };
+      }
+      if (emitScrubbed && !inGpsSubtree()) {
+        out.push(textChunk);
+      }
+      pos = lt;
+    }
+
+    // Comment: <!-- ... -->
+    if (xml.startsWith("<!--", pos)) {
+      const end = xml.indexOf("-->", pos + 4);
+      if (end === -1) return { valid: false, hasGps };
+      const commentRaw = xml.slice(pos, end + 3);
+      if (RESIDUAL_XMP_GPS_TOKEN_RE.test(commentRaw)) {
+        hasGps = true;
+      }
+      if (emitScrubbed && !inGpsSubtree() && !RESIDUAL_XMP_GPS_TOKEN_RE.test(commentRaw)) {
+        out.push(commentRaw);
+      }
+      pos = end + 3;
+      continue;
+    }
+
+    // CDATA: <![CDATA[ ... ]]>
+    if (xml.startsWith("<![CDATA[", pos)) {
+      const end = xml.indexOf("]]>", pos + 9);
+      if (end === -1) return { valid: false, hasGps };
+      if (emitScrubbed && !inGpsSubtree()) {
+        out.push(xml.slice(pos, end + 3));
+      }
+      pos = end + 3;
+      continue;
+    }
+
+    // Processing Instruction: <? ... ?> (e.g. <?xpacket ...?>)
+    if (xml.startsWith("<?", pos)) {
+      const end = xml.indexOf("?>", pos + 2);
+      if (end === -1) return { valid: false, hasGps };
+      if (emitScrubbed && !inGpsSubtree()) {
+        out.push(xml.slice(pos, end + 2));
+      }
+      pos = end + 2;
+      continue;
+    }
+
+    // Disallow DOCTYPE / ENTITY / other <! declarations in XMP (fail closed)
+    if (xml.startsWith("<!", pos)) {
+      return { valid: false, hasGps };
+    }
+
+    // Closing tag: </name>
+    if (xml.startsWith("</", pos)) {
+      let cur = pos + 2;
+      const nameStart = cur;
+      while (cur < len && isXmlNameChar(xml[cur])) cur++;
+      const closeName = xml.slice(nameStart, cur);
+      if (!closeName || !XML_NAME_RE.test(closeName)) {
+        return { valid: false, hasGps };
+      }
+      while (cur < len && isXmlWhitespace(xml[cur])) cur++;
+      if (cur >= len || xml[cur] !== ">") {
+        return { valid: false, hasGps };
+      }
+      const top = stack.pop();
+      if (!top || top.tagName !== closeName) {
+        return { valid: false, hasGps };
+      }
+      if (emitScrubbed && !top.isGpsSubtree) {
+        out.push(xml.slice(pos, cur + 1));
+      }
+      pos = cur + 1;
+      continue;
+    }
+
+    // Opening or self-closing tag: <name ... > or <name ... />
+    let cur = pos + 1;
+    const nameStart = cur;
+    while (cur < len && isXmlNameChar(xml[cur])) cur++;
+    const tagName = xml.slice(nameStart, cur);
+    if (!tagName || !XML_NAME_RE.test(tagName)) {
+      return { valid: false, hasGps };
+    }
+
+    const attrs: ParsedXmlAttr[] = [];
+    let selfClosing = false;
+    let closedTag = false;
+
+    while (cur < len) {
+      const wsStart = cur;
+      while (cur < len && isXmlWhitespace(xml[cur])) cur++;
+      if (cur >= len) return { valid: false, hasGps };
+
+      if (xml[cur] === ">") {
+        closedTag = true;
+        cur += 1;
+        break;
+      }
+      if (xml[cur] === "/" && cur + 1 < len && xml[cur + 1] === ">") {
+        selfClosing = true;
+        closedTag = true;
+        cur += 2;
+        break;
+      }
+
+      // Attributes must be separated from tag name or prior attribute by whitespace
+      if (cur === wsStart) {
+        return { valid: false, hasGps };
+      }
+
+      const attrNameStart = cur;
+      while (cur < len && isXmlNameChar(xml[cur])) cur++;
+      const attrName = xml.slice(attrNameStart, cur);
+      if (!attrName || !XML_NAME_RE.test(attrName)) {
+        return { valid: false, hasGps };
+      }
+
+      while (cur < len && isXmlWhitespace(xml[cur])) cur++;
+      if (cur >= len || xml[cur] !== "=") {
+        return { valid: false, hasGps };
+      }
+      cur += 1; // consume '='
+      while (cur < len && isXmlWhitespace(xml[cur])) cur++;
+      if (cur >= len || (xml[cur] !== '"' && xml[cur] !== "'")) {
+        return { valid: false, hasGps };
+      }
+
+      const quote = xml[cur] as '"' | "'";
+      cur += 1;
+      const valStart = cur;
+      const valEnd = xml.indexOf(quote, cur);
+      if (valEnd === -1) {
+        return { valid: false, hasGps };
+      }
+      const value = xml.slice(valStart, valEnd);
+      cur = valEnd + 1;
+      attrs.push({
+        name: attrName,
+        quote,
+        value,
+        raw: xml.slice(wsStart, cur)
+      });
+    }
+
+    if (!closedTag) {
+      return { valid: false, hasGps };
+    }
+
+    sawRootElement = true;
+
+    // Resolve namespace bindings declared on this element
+    const parentFrame = stack.length > 0 ? stack[stack.length - 1] : null;
+    let exifPrefixes = parentFrame ? parentFrame.exifPrefixes : baseExifPrefixes;
+    let defaultNsIsExif = parentFrame ? parentFrame.defaultNsIsExif : false;
+    let clonedPrefixes = false;
+
+    for (const attr of attrs) {
+      if (attr.name === "xmlns") {
+        defaultNsIsExif = EXIF_XMP_NAMESPACE_URIS.has(normalizeXmlNamespaceUri(attr.value));
+      } else if (attr.name.startsWith("xmlns:")) {
+        const boundPrefix = attr.name.slice(6);
+        if (boundPrefix) {
+          const isExifNs = EXIF_XMP_NAMESPACE_URIS.has(normalizeXmlNamespaceUri(attr.value));
+          if (isExifNs !== exifPrefixes.has(boundPrefix)) {
+            if (!clonedPrefixes) {
+              exifPrefixes = new Set(exifPrefixes);
+              clonedPrefixes = true;
+            }
+            if (isExifNs) {
+              exifPrefixes.add(boundPrefix);
+            } else {
+              exifPrefixes.delete(boundPrefix);
+            }
+          }
+        }
+      }
+    }
+
+    const { prefix: tagPrefix, localName: tagLocalName } = splitXmlQName(tagName);
+    const tagIsGps =
+      GPS_LOCAL_NAME_RE.test(tagLocalName) &&
+      ((tagPrefix !== null && exifPrefixes.has(tagPrefix)) ||
+        (tagPrefix === null && defaultNsIsExif));
+
+    if (tagIsGps) {
+      hasGps = true;
+    }
+
+    const elemInGpsSubtree = inGpsSubtree() || tagIsGps;
+
+    const keptAttrs: ParsedXmlAttr[] = [];
+    for (const attr of attrs) {
+      const { prefix: attrPrefix, localName: attrLocalName } = splitXmlQName(attr.name);
+      const attrIsGps =
+        attrPrefix !== null &&
+        exifPrefixes.has(attrPrefix) &&
+        GPS_LOCAL_NAME_RE.test(attrLocalName);
+      if (attrIsGps) {
+        hasGps = true;
+      } else if (emitScrubbed && !elemInGpsSubtree) {
+        keptAttrs.push(attr);
+      }
+    }
+
+    if (emitScrubbed && !elemInGpsSubtree) {
+      out.push("<", tagName);
+      for (const attr of keptAttrs) {
+        out.push(attr.raw);
+      }
+      out.push(selfClosing ? "/>" : ">");
+    }
+
+    if (!selfClosing) {
+      stack.push({
+        tagName,
+        isGpsSubtree: elemInGpsSubtree,
+        exifPrefixes,
+        defaultNsIsExif
+      });
+    }
+
+    pos = cur;
+  }
+
+  if (!sawRootElement || stack.length > 0) {
+    return { valid: false, hasGps };
+  }
+
+  return {
+    valid: true,
+    hasGps,
+    scrubbedXml: emitScrubbed ? out.join("") : undefined
+  };
+}
+
 function parseXmpPacket(xmpBytes: Uint8Array): ParsedXmpSummary {
   const xml = textDecoderUtf8.decode(xmpBytes);
+  const scan = scanAndScrubXmpXml(xml, false);
   const result: ParsedXmpSummary = {
-    hasGps: /exif:GPS[A-Za-z0-9]+/i.test(xml)
+    hasGps: scan.hasGps || RESIDUAL_XMP_GPS_TOKEN_RE.test(xml)
   };
 
   const creatorMatch = /<dc:creator[\s\S]*?<rdf:li[^>]*>([^<]+)<\/rdf:li>/i.exec(xml);
@@ -859,31 +1197,78 @@ function parseXmpPacket(xmpBytes: Uint8Array): ParsedXmpSummary {
 
   const creditMatch =
     /<photoshop:Credit[^>]*>([^<]+)<\/photoshop:Credit>/i.exec(xml) ??
-    /photoshop:Credit="([^"]+)"/i.exec(xml);
-  if (creditMatch) result.credit = sanitizeCleanText(creditMatch[1]);
+    /photoshop:Credit\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(xml);
+  if (creditMatch) result.credit = sanitizeCleanText(creditMatch[1] ?? creditMatch[2] ?? "");
 
   const dateMatch =
-    /<exif:DateTimeOriginal[^>]*>([^<]+)<\/exif:DateTimeOriginal>/i.exec(xml) ??
-    /exif:DateTimeOriginal="([^"]+)"/i.exec(xml) ??
+    /<[A-Za-z_][A-Za-z0-9_.-]*:DateTimeOriginal[^>]*>([^<]+)<\/[A-Za-z_][A-Za-z0-9_.-]*:DateTimeOriginal>/i.exec(
+      xml
+    ) ??
+    /[A-Za-z_][A-Za-z0-9_.-]*:DateTimeOriginal\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(xml) ??
     /<xmp:CreateDate[^>]*>([^<]+)<\/xmp:CreateDate>/i.exec(xml) ??
-    /xmp:CreateDate="([^"]+)"/i.exec(xml);
+    /xmp:CreateDate\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(xml);
   if (dateMatch) {
-    result.dateTaken = sanitizeCleanText(dateMatch[1]).replace("T", " ").replace(/Z$/, "");
+    result.dateTaken = sanitizeCleanText(dateMatch[1] ?? dateMatch[2] ?? "")
+      .replace("T", " ")
+      .replace(/Z$/, "");
   }
 
   return result;
 }
 
-export function scrubXmpGps(xmpBytes: Uint8Array): Uint8Array {
+export function scrubXmpGps(xmpBytes: Uint8Array): Uint8Array | undefined {
   const xml = textDecoderUtf8.decode(xmpBytes);
-  const scrubbed = xml
-    // Remove <exif:GPS...>...</exif:GPS...> elements
-    .replace(/<exif:GPS[A-Za-z0-9]+[^>]*>[\s\S]*?<\/exif:GPS[A-Za-z0-9]+>/gi, "")
-    // Remove self-closing <exif:GPS.../> elements
-    .replace(/<exif:GPS[A-Za-z0-9]+[^>]*\/>/gi, "")
-    // Remove exif:GPS...="..." attributes
-    .replace(/\s+exif:GPS[A-Za-z0-9]+="[^"]*"/gi, "");
-  return textEncoder.encode(scrubbed);
+  const scan = scanAndScrubXmpXml(xml, true);
+  if (!scan.valid || scan.scrubbedXml === undefined) {
+    return undefined;
+  }
+  if (RESIDUAL_XMP_GPS_TOKEN_RE.test(scan.scrubbedXml)) {
+    return undefined;
+  }
+  return textEncoder.encode(scan.scrubbedXml);
+}
+
+// ============================================================================
+// PNG Text Chunk Allowlist & GPS / Raw Profile Detection
+// ============================================================================
+
+const SAFE_PNG_TEXT_KEYWORDS = new Set([
+  "author",
+  "copyright",
+  "description",
+  "title",
+  "software",
+  "creation time",
+  "comment"
+]);
+
+const PNG_TEXT_GPS_KEYWORD_RE =
+  /^(?:raw profile type (?:exif|xmp|app1)|xml:com\.adobe\.xmp)$|(?:^|[:._-])gps[a-z0-9_-]*$/i;
+
+const PNG_TEXT_GPS_CONTENT_RE =
+  /(?:^|[\s<:/])(?:[A-Za-z_][A-Za-z0-9_.-]*:)?GPS(?:Latitude|Longitude|Altitude|Position|DateStamp|TimeStamp|MapDatum|ImgDirection|Speed|Track|Dest|AreaInformation|ProcessingMethod|VersionID|Satellites|Status|MeasureMode|DOP|Differential|HPositioningError)[A-Za-z0-9_]*\b|raw profile type (?:exif|xmp)|xml:com\.adobe\.xmp/i;
+
+function pngTextChunkMayContainGps(chunk: PngTextChunk): boolean {
+  const normalizedKeyword = chunk.keyword.trim().toLowerCase();
+  if (PNG_TEXT_GPS_KEYWORD_RE.test(normalizedKeyword)) {
+    return true;
+  }
+  if (PNG_TEXT_GPS_CONTENT_RE.test(chunk.text)) {
+    return true;
+  }
+  return false;
+}
+
+function filterSafePngTextChunks(chunks?: PngTextChunk[]): PngTextChunk[] | undefined {
+  if (!chunks || chunks.length === 0) return undefined;
+  const filtered = chunks.filter((chunk) => {
+    const normalizedKeyword = chunk.keyword.trim().toLowerCase();
+    if (!SAFE_PNG_TEXT_KEYWORDS.has(normalizedKeyword)) {
+      return false;
+    }
+    return !pngTextChunkMayContainGps(chunk);
+  });
+  return filtered.length > 0 ? filtered : undefined;
 }
 
 // ============================================================================
@@ -984,7 +1369,8 @@ function buildSummary(parts: {
     attribution = creator || rights || undefined;
   }
 
-  const hasGps = Boolean(exifParsed?.hasGps || xmpParsed?.hasGps);
+  const hasPngTextGps = Boolean(parts.pngTextChunks?.some(pngTextChunkMayContainGps));
+  const hasGps = Boolean(exifParsed?.hasGps || xmpParsed?.hasGps || hasPngTextGps);
 
   return {
     summary: {
@@ -1205,8 +1591,11 @@ async function extractPngMetadata(bytes: Uint8Array): Promise<ExtractedMetadata>
               textBytes = await zlibInflate(textBytes);
             }
             if (textBytes && textBytes.length > 0) {
-              if (keyword === "XML:com.adobe.xmp" && !xmp) {
-                xmp = textBytes.slice();
+              if (keyword.toLowerCase() === "xml:com.adobe.xmp") {
+                if (!xmp) {
+                  xmp = textBytes.slice();
+                }
+                // Discard duplicate XML:com.adobe.xmp chunks instead of storing in pngTextChunks
               } else {
                 const text = sanitizeCleanText(textDecoderUtf8.decode(textBytes));
                 if (keyword && text) {
@@ -1523,12 +1912,22 @@ function preparePayloadsForPolicy(
     }
   }
 
-  const xmp =
-    metadata.xmp && metadata.xmp.length > 0
-      ? stripGps
-        ? scrubXmpGps(metadata.xmp)
-        : metadata.xmp
-      : undefined;
+  let xmp: Uint8Array | undefined;
+  if (metadata.xmp && metadata.xmp.length > 0) {
+    if (stripGps) {
+      xmp = scrubXmpGps(metadata.xmp);
+      if (!xmp && !fallbackNotice) {
+        fallbackNotice =
+          "Source XMP metadata was malformed or could not be safely scrubbed of GPS data and was omitted.";
+      }
+    } else {
+      xmp = metadata.xmp;
+    }
+  }
+
+  const pngTextChunks = stripGps
+    ? filterSafePngTextChunks(metadata.pngTextChunks)
+    : metadata.pngTextChunks;
 
   return {
     exif,
@@ -1536,7 +1935,7 @@ function preparePayloadsForPolicy(
     xmp,
     icc: metadata.icc && metadata.icc.length > 0 ? metadata.icc : undefined,
     iccName: metadata.iccName,
-    pngTextChunks: metadata.pngTextChunks,
+    pngTextChunks,
     fallbackNotice
   };
 }

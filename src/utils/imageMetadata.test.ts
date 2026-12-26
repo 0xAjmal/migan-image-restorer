@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   compactMetadataForPersistence,
   computeCrc32,
+  DEFAULT_METADATA_POLICY,
   deserializeExtractedMetadata,
   estimateMetadataOverheadBytes,
   extractImageMetadata,
@@ -11,6 +12,7 @@ import {
   parseExifTiff,
   parseIccDescription,
   sanitizeExifTiff,
+  scrubXmpGps,
   serializeExtractedMetadata
 } from "./imageMetadata";
 
@@ -240,20 +242,48 @@ function buildMinimalJpeg(): Uint8Array {
   );
 }
 
-/** Builds a minimal valid PNG byte stream (signature + IHDR + IDAT + IEND) with valid CRCs. */
-function buildMinimalPng(): Uint8Array {
+/** Builds a single PNG chunk with valid CRC-32. */
+function buildPngChunkForTest(type: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.length);
+  out.set(u32be(data.length), 0);
+  out.set(enc.encode(type), 4);
+  out.set(data, 8);
+  out.set(u32be(computeCrc32(out, 4, 8 + data.length)), 8 + data.length);
+  return out;
+}
+
+/** Builds a minimal valid PNG byte stream (signature + IHDR + optional extra chunks + IDAT + IEND) with valid CRCs. */
+function buildMinimalPng(extraChunks: Uint8Array[] = []): Uint8Array {
   const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const mkChunk = (type: string, data: Uint8Array) => {
-    const out = new Uint8Array(12 + data.length);
-    out.set(u32be(data.length), 0);
-    out.set(enc.encode(type), 4);
-    out.set(data, 8);
-    out.set(u32be(computeCrc32(out, 4, 8 + data.length)), 8 + data.length);
-    return out;
-  };
   const ihdr = new Uint8Array([...u32be(16), ...u32be(12), 8, 2, 0, 0, 0]);
   const idat = new Uint8Array([0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01]);
-  return concatBytes(sig, mkChunk("IHDR", ihdr), mkChunk("IDAT", idat), mkChunk("IEND", new Uint8Array(0)));
+  return concatBytes(
+    sig,
+    buildPngChunkForTest("IHDR", ihdr),
+    ...extraChunks,
+    buildPngChunkForTest("IDAT", idat),
+    buildPngChunkForTest("IEND", new Uint8Array(0))
+  );
+}
+
+function buildPngTextChunk(keyword: string, text: string): Uint8Array {
+  const kw = enc.encode(keyword);
+  const txt = enc.encode(text);
+  const data = new Uint8Array(kw.length + 1 + txt.length);
+  data.set(kw, 0);
+  data[kw.length] = 0;
+  data.set(txt, kw.length + 1);
+  return buildPngChunkForTest("tEXt", data);
+}
+
+function buildPngItxtChunk(keyword: string, text: string): Uint8Array {
+  const kw = enc.encode(keyword);
+  const txt = enc.encode(text);
+  const data = new Uint8Array(kw.length + 5 + txt.length);
+  data.set(kw, 0);
+  // \0, compFlag=0, compMethod=0, langTag="", \0, translatedKw="", \0
+  data.set(txt, kw.length + 5);
+  return buildPngChunkForTest("iTXt", data);
 }
 
 /** Builds a minimal valid simple lossy WebP (`RIFF....WEBP` + `VP8 ` keyframe). */
@@ -580,5 +610,161 @@ describe("imageMetadata pipeline", () => {
     expect(formatMetadataPolicyStatus(meta, "strip_all", "image/jpeg")).toBe(
       "Stripping all EXIF, IPTC, XMP & ICC metadata."
     );
+  });
+
+  it("scrubs single-quoted, spaced-equals, and alternate-namespace XMP GPS while preserving non-GPS fields", async () => {
+    const cases: Array<{ name: string; xmp: string }> = [
+      {
+        name: "single-quoted XMP attr",
+        xmp: `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" exif:GPSLatitude='0,0.0N' photoshop:Credit='Studio Alpha' xmp:CreateDate='2025-03-10T12:00:00Z'><dc:creator><rdf:Seq><rdf:li>Jane Doe</rdf:li></rdf:Seq></dc:creator><dc:rights><rdf:Alt><rdf:li>All Rights Reserved</rdf:li></rdf:Alt></dc:rights></rdf:Description></rdf:RDF></x:xmpmeta>`
+      },
+      {
+        name: "spaced equals XMP attr",
+        xmp: `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" exif:GPSLatitude = "0,0.0N" photoshop:Credit = "Studio Alpha" xmp:CreateDate = "2025-03-10T12:00:00Z"><dc:creator><rdf:Seq><rdf:li>Jane Doe</rdf:li></rdf:Seq></dc:creator><dc:rights><rdf:Alt><rdf:li>All Rights Reserved</rdf:li></rdf:Alt></dc:rights></rdf:Description></rdf:RDF></x:xmpmeta>`
+      },
+      {
+        name: "alternate EXIF namespace prefix element and attribute",
+        xmp: `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description e:GPSLongitude = '122,25.16W' xmlns:e="http://ns.adobe.com/exif/1.0/" xmlns:a="http://ns.adobe.com/exif/1.0/aux/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" photoshop:Credit="Studio Alpha" xmp:CreateDate="2025-03-10T12:00:00Z"><e:GPSLatitude>0,0.0N</e:GPSLatitude><a:GPSAltitude>42/1</a:GPSAltitude><dc:creator><rdf:Seq><rdf:li>Jane Doe</rdf:li></rdf:Seq></dc:creator><dc:rights><rdf:Alt><rdf:li>All Rights Reserved</rdf:li></rdf:Alt></dc:rights></rdf:Description></rdf:RDF></x:xmpmeta>`
+      },
+      {
+        name: "default EXIF namespace element",
+        xmp: `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns="http://ns.adobe.com/exif/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" photoshop:Credit="Studio Alpha" xmp:CreateDate="2025-03-10T12:00:00Z"><GPSLatitude>0,0.0N</GPSLatitude><dc:creator><rdf:Seq><rdf:li>Jane Doe</rdf:li></rdf:Seq></dc:creator><dc:rights><rdf:Alt><rdf:li>All Rights Reserved</rdf:li></rdf:Alt></dc:rights></rdf:Description></rdf:RDF></x:xmpmeta>`
+      }
+    ];
+
+    for (const testCase of cases) {
+      const srcPng = buildMinimalPng([buildPngItxtChunk("XML:com.adobe.xmp", testCase.xmp)]);
+      const srcBlob = new Blob([srcPng.buffer as ArrayBuffer], { type: "image/png" });
+      const cleanBlob = new Blob([buildMinimalPng().buffer as ArrayBuffer], { type: "image/png" });
+
+      const extracted = await extractImageMetadata(srcBlob, "image/png");
+      expect(extracted, testCase.name).not.toBeNull();
+      expect(extracted!.summary.hasGps, testCase.name).toBe(true);
+
+      const injected = await injectImageMetadata(
+        cleanBlob,
+        "image/png",
+        extracted,
+        DEFAULT_METADATA_POLICY
+      );
+      expect(injected.injected, testCase.name).toBe(true);
+      expect(injected.fallbackNotice, testCase.name).toBeUndefined();
+
+      const outText = new TextDecoder().decode(new Uint8Array(await injected.blob.arrayBuffer()));
+      expect(outText, testCase.name).not.toContain("0,0.0N");
+      expect(outText, testCase.name).not.toContain("122,25.16W");
+      expect(outText, testCase.name).not.toContain("GPSLatitude");
+      expect(outText, testCase.name).not.toContain("GPSLongitude");
+      expect(outText, testCase.name).not.toContain("GPSAltitude");
+
+      // Non-GPS XMP fields must remain intact
+      const reExtracted = await extractImageMetadata(injected.blob, "image/png");
+      expect(reExtracted?.summary.hasGps, testCase.name).toBe(false);
+      expect(reExtracted?.summary.hasXmp, testCase.name).toBe(true);
+      expect(reExtracted?.summary.attribution, testCase.name).toBe("Jane Doe · All Rights Reserved");
+      expect(reExtracted?.summary.dateTaken, testCase.name).toBe("2025-03-10 12:00:00");
+      expect(outText, testCase.name).toContain("Studio Alpha");
+    }
+  });
+
+  it("filters sensitive PNG tEXt chunks and discards duplicate XML:com.adobe.xmp iTXt chunks under strip_gps", async () => {
+    const primaryXmp = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator><rdf:Seq><rdf:li>M. Lin</rdf:li></rdf:Seq></dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>`;
+    const duplicateXmpWithGps = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:e="http://ns.adobe.com/exif/1.0/" e:GPSLatitude='0,0.0N'/></rdf:RDF></x:xmpmeta>`;
+
+    const srcPng = buildMinimalPng([
+      buildPngTextChunk("Author", "M. Lin"),
+      buildPngTextChunk("Copyright", "2025 Studio"),
+      buildPngTextChunk("Software", "Kroma"),
+      buildPngTextChunk("exif:GPSLatitude", "0,0.0N"),
+      buildPngTextChunk("GPSPosition", "37.7749 N, 122.4194 W"),
+      buildPngTextChunk("Raw profile type exif", "\nexif\n   12\n457869660000"),
+      buildPngTextChunk("Raw profile type xmp", "\nxmp\n   12\n3c783a786d70"),
+      buildPngItxtChunk("XML:com.adobe.xmp", primaryXmp),
+      buildPngItxtChunk("XML:com.adobe.xmp", duplicateXmpWithGps)
+    ]);
+
+    const srcBlob = new Blob([srcPng.buffer as ArrayBuffer], { type: "image/png" });
+    const cleanBlob = new Blob([buildMinimalPng().buffer as ArrayBuffer], { type: "image/png" });
+
+    const extracted = await extractImageMetadata(srcBlob, "image/png");
+    expect(extracted).not.toBeNull();
+    // Duplicate XML:com.adobe.xmp must not be stored in pngTextChunks
+    expect(
+      extracted!.pngTextChunks?.some((c) => c.keyword.toLowerCase() === "xml:com.adobe.xmp")
+    ).toBe(false);
+    // PNG text GPS / raw EXIF profile must set summary.hasGps === true
+    expect(extracted!.summary.hasGps).toBe(true);
+
+    // Under strip_gps, sensitive PNG text chunks and duplicate XMP GPS are removed
+    const stripped = await injectImageMetadata(cleanBlob, "image/png", extracted, "strip_gps");
+    expect(stripped.injected).toBe(true);
+    const outText = new TextDecoder().decode(new Uint8Array(await stripped.blob.arrayBuffer()));
+    expect(outText).not.toContain("0,0.0N");
+    expect(outText).not.toContain("GPSLatitude");
+    expect(outText).not.toContain("GPSPosition");
+    expect(outText).not.toContain("Raw profile type exif");
+    expect(outText).not.toContain("Raw profile type xmp");
+
+    // Safe PNG text chunks remain intact
+    const reExtracted = await extractImageMetadata(stripped.blob, "image/png");
+    expect(reExtracted?.summary.hasGps).toBe(false);
+    expect(reExtracted?.summary.attribution).toBe("M. Lin · 2025 Studio");
+    expect(reExtracted?.pngTextChunks?.map((c) => c.keyword)).toEqual([
+      "Author",
+      "Copyright",
+      "Software"
+    ]);
+
+    // Under preserve_all, raw tEXt chunks (other than discarded duplicate XMP iTXt) are preserved
+    const preserved = await injectImageMetadata(cleanBlob, "image/png", extracted, "preserve_all");
+    expect(preserved.injected).toBe(true);
+    const preservedText = new TextDecoder().decode(
+      new Uint8Array(await preserved.blob.arrayBuffer())
+    );
+    expect(preservedText).toContain("Raw profile type exif");
+    expect(preservedText).toContain("exif:GPSLatitude");
+  });
+
+  it("fails closed and drops malformed or unscrubbable XMP under strip_gps while keeping safe EXIF/ICC", async () => {
+    const malformedCases = [
+      `<x:xmpmeta><rdf:RDF><rdf:Description exif:GPSLatitude="0,0.0N"`, // unclosed tag
+      `<x:xmpmeta><rdf:RDF><rdf:Description exif:GPSLatitude="0,0.0N></rdf:RDF></x:xmpmeta>`, // unclosed quote
+      `<x:xmpmeta><rdf:RDF></x:xmpmeta>`, // mismatched tags
+      `<!DOCTYPE foo [<!ENTITY xxe "0,0.0N">]><x:xmpmeta/>`, // disallowed DOCTYPE
+      `<x:xmpmeta><rdf:RDF><rdf:Description custom:GPSLatitude="0,0.0N"/></rdf:RDF></x:xmpmeta>` // unknown prefix residual GPS token
+    ];
+
+    for (const badXml of malformedCases) {
+      expect(scrubXmpGps(enc.encode(badXml))).toBeUndefined();
+    }
+
+    // Inject with malformed XMP + valid ICC under strip_gps: XMP is dropped, ICC is preserved
+    const icc = buildSyntheticIccProfile("Display P3");
+    const badXmp = enc.encode(`<x:xmpmeta><rdf:RDF><rdf:Description exif:GPSLatitude="0,0.0N"`);
+    const cleanBlob = new Blob([buildMinimalPng().buffer as ArrayBuffer], { type: "image/png" });
+    const injected = await injectImageMetadata(
+      cleanBlob,
+      "image/png",
+      {
+        sourceFormat: "image/png",
+        xmp: badXmp,
+        icc,
+        iccName: "Display P3",
+        summary: { hasGps: true, hasExif: false, hasIptc: false, hasIcc: true, hasXmp: true },
+        totalBytes: badXmp.length + icc.length
+      },
+      "strip_gps"
+    );
+
+    expect(injected.injected).toBe(true);
+    expect(injected.fallbackNotice).toContain("XMP");
+    const outText = new TextDecoder().decode(new Uint8Array(await injected.blob.arrayBuffer()));
+    expect(outText).not.toContain("0,0.0N");
+    expect(outText).not.toContain("GPSLatitude");
+
+    const reExtracted = await extractImageMetadata(injected.blob, "image/png");
+    expect(reExtracted?.summary.hasXmp).toBe(false);
+    expect(reExtracted?.summary.hasIcc).toBe(true);
+    expect(reExtracted?.summary.colorProfile).toBe("Display P3 (ICC)");
   });
 });
