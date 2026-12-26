@@ -14900,7 +14900,7 @@ export default function App() {
           </section>
         )}
 
-        {projectSummaries.length > 0 && !fileName && workspace !== "batch" && (
+        {projectSummaries.length > 0 && !fileName && workspace !== "batch" && workspace !== "generate" && workspace !== "collage" && (
           <RecentProjectsStrip
             projects={projectSummaries}
             busyProjectId={projectBusyId}

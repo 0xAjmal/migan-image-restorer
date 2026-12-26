@@ -2734,6 +2734,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 
 .gen-primary-btn {
   width: 100%;
+}
+
 /* ============================================================
    Edit Image Overlay Accordion Controls
    ============================================================ */
@@ -3144,6 +3146,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   .collage-inspector {
     max-height: none;
   }
+}
+
 /* Generate Workspace Post-Generation Inline Canvas Handoff Dock */
 .canvas-stage.generate-stage {
   height: auto;

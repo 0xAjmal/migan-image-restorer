@@ -498,8 +498,8 @@ export function GenerateWorkspace({ defaultEngine, onHandoffToWorkspace }: Gener
                     On-device Nitro-E Generator
                   </div>
                   <div>
-                    Generates 512×512 images locally using a 4-step DiT (Q4) and compact 4.3 MB
-                    lookup table instead of the 2.4 GB text encoder.
+                    Generates 512×512 images locally using a 4-step DiT (Q4) and compact 10.5 MB
+                    BoPTW lookup table instead of the 2.4 GB text encoder.
                   </div>
                 </div>
               )}
