@@ -5,6 +5,15 @@ import {
   type PersistedSession,
   type SessionSummary
 } from "../types/document";
+import {
+  getAllFromStore,
+  getRecordFromStore,
+  isQuotaError,
+  isUnavailableError,
+  openDatabase,
+  runWriteTransaction,
+  withDatabase
+} from "./idbHelpers";
 
 export const SESSION_DB_NAME = "kroma-studio-sessions";
 export const SESSION_DB_VERSION = 2;
@@ -61,36 +70,6 @@ export function isValidPersistedSession(record: unknown): record is PersistedSes
   );
 }
 
-function isQuotaError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const e = err as { name?: string; code?: number; message?: string };
-  if (e.name === "QuotaExceededError" || e.name === "NS_ERROR_DOM_QUOTA_REACHED") return true;
-  if (e.code === 22 || e.code === 1014) return true;
-  if (typeof e.message === "string" && /quota/i.test(e.message)) return true;
-  return false;
-}
-
-function isUnavailableError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const e = err as { name?: string };
-  return (
-    e.name === "SecurityError" ||
-    e.name === "InvalidStateError" ||
-    e.name === "VersionError" ||
-    e.name === "NotSupportedError"
-  );
-}
-
-function getIdbFactory(override?: IDBFactory | null): IDBFactory | null {
-  if (override !== undefined) return override;
-  if (typeof globalThis === "undefined" || !("indexedDB" in globalThis)) return null;
-  try {
-    return globalThis.indexedDB ?? null;
-  } catch {
-    return null;
-  }
-}
-
 function isValidStoredSessionSummary(record: unknown): record is StoredSessionSummary {
   if (!record || typeof record !== "object") return false;
   const parsed = record as Partial<StoredSessionSummary>;
@@ -131,25 +110,11 @@ function hasSummaryStore(db: IDBDatabase): boolean {
 }
 
 export function openSessionDb(overrideFactory?: IDBFactory | null): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const idb = getIdbFactory(overrideFactory);
-    if (!idb) {
-      const err = new Error("IndexedDB is not available in this browser context.");
-      err.name = "NotSupportedError";
-      reject(err);
-      return;
-    }
-
-    let req: IDBOpenDBRequest;
-    try {
-      req = idb.open(SESSION_DB_NAME, SESSION_DB_VERSION);
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
-    req.onupgradeneeded = () => {
-      const db = req.result;
+  return openDatabase({
+    factory: overrideFactory,
+    dbName: SESSION_DB_NAME,
+    version: SESSION_DB_VERSION,
+    onUpgradeNeeded: (db, req) => {
       const hadSessionsStore = db.objectStoreNames.contains(SESSION_STORE_NAME);
       if (!hadSessionsStore) {
         db.createObjectStore(SESSION_STORE_NAME, { keyPath: "id" });
@@ -177,10 +142,12 @@ export function openSessionDb(overrideFactory?: IDBFactory | null): Promise<IDBD
           // Ignore upgrade backfill errors; lazy backfill on first read can recover if needed
         }
       }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("Failed to open IndexedDB."));
-    req.onblocked = () => reject(new Error("IndexedDB upgrade blocked by another tab."));
+    },
+    messages: {
+      unavailable: "IndexedDB is not available in this browser context.",
+      openError: "Failed to open IndexedDB.",
+      blocked: "IndexedDB upgrade blocked by another tab."
+    }
   });
 }
 
@@ -312,108 +279,15 @@ async function resolveStorageBudget(overrideBytes?: number): Promise<number> {
   return DEFAULT_STORAGE_BUDGET_BYTES;
 }
 
-interface WriteTransactionMessages {
-  txError: string;
-  txAbort: string;
-  requestError?: string;
-}
-
-function runWriteTransaction(
-  db: IDBDatabase,
-  storeNames: string | string[],
-  execute: (
-    tx: IDBTransaction,
-    watchRequest: (req: IDBRequest | null | undefined, errorMessage?: string) => void
-  ) => void,
-  messages: WriteTransactionMessages
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    let tx: IDBTransaction;
-    try {
-      tx = db.transaction(storeNames, "readwrite");
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
-    let settled = false;
-    const fail = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
-    };
-
-    const watchRequest = (req: IDBRequest | null | undefined, errorMessage?: string) => {
-      if (!req || typeof req !== "object") return;
-      req.onerror = () =>
-        fail(req.error ?? new Error(errorMessage ?? messages.requestError ?? messages.txError));
-    };
-
-    tx.oncomplete = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
-    tx.onerror = () => fail(tx.error ?? new Error(messages.txError));
-    tx.onabort = () => fail(tx.error ?? new Error(messages.txAbort));
-
-    try {
-      execute(tx, watchRequest);
-    } catch (err) {
-      fail(err);
-      try {
-        tx.abort();
-      } catch {
-        // Ignore abort errors if transaction already ended or mock lacks abort()
-      }
-    }
-  });
-}
-
-function getAllFromStore<T>(
-  db: IDBDatabase,
-  storeName: string,
-  guard: (record: unknown) => record is T
-): Promise<T[]> {
-  return new Promise(resolve => {
-    try {
-      const tx = db.transaction(storeName, "readonly");
-      const store = tx.objectStore(storeName);
-      if (typeof store.getAll !== "function") {
-        resolve([]);
-        return;
-      }
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const raw = Array.isArray(req.result) ? req.result : [];
-        resolve(raw.filter(guard));
-      };
-      req.onerror = () => resolve([]);
-    } catch {
-      resolve([]);
-    }
-  });
-}
-
 async function withSessionDb<T>(
   overrideFactory: IDBFactory | null | undefined,
   fallback: T,
   operation: (db: IDBDatabase) => Promise<T>
 ): Promise<T> {
-  let db: IDBDatabase;
   try {
-    db = await openSessionDb(overrideFactory);
+    return await withDatabase(() => openSessionDb(overrideFactory), operation);
   } catch {
     return fallback;
-  }
-
-  try {
-    return await operation(db);
-  } catch {
-    return fallback;
-  } finally {
-    db.close();
   }
 }
 
@@ -439,7 +313,10 @@ function putRecord(db: IDBDatabase, record: PersistedSession): Promise<void> {
 }
 
 function getAllRecords(db: IDBDatabase): Promise<PersistedSession[]> {
-  return getAllFromStore(db, SESSION_STORE_NAME, isValidPersistedSession);
+  return getAllFromStore(db, SESSION_STORE_NAME, {
+    guard: isValidPersistedSession,
+    onError: "resolve-empty"
+  });
 }
 
 function getStoreRecordCount(db: IDBDatabase, storeName: string): Promise<number> {
@@ -485,11 +362,10 @@ function putSummaryRecords(db: IDBDatabase, summaries: StoredSessionSummary[]): 
 }
 
 async function getAllSummaryRecords(db: IDBDatabase): Promise<StoredSessionSummary[]> {
-  const summaries = await getAllFromStore(
-    db,
-    SESSION_SUMMARY_STORE_NAME,
-    isValidStoredSessionSummary
-  );
+  const summaries = await getAllFromStore(db, SESSION_SUMMARY_STORE_NAME, {
+    guard: isValidStoredSessionSummary,
+    onError: "resolve-empty"
+  });
 
   // Lazy backfill on first read if `session_summaries` is empty while `sessions` still has records
   if (summaries.length === 0) {
@@ -509,20 +385,11 @@ async function getAllSummaryRecords(db: IDBDatabase): Promise<StoredSessionSumma
   return summaries;
 }
 
-function getRecordById(db: IDBDatabase, id: string): Promise<PersistedSession | null> {
-  return new Promise((resolve, reject) => {
-    try {
-      const tx = db.transaction(SESSION_STORE_NAME, "readonly");
-      const req = tx.objectStore(SESSION_STORE_NAME).get(id);
-      req.onsuccess = () => {
-        const result = req.result ?? null;
-        resolve(isValidPersistedSession(result) ? result : null);
-      };
-      req.onerror = () => reject(req.error ?? new Error("Failed to read session."));
-    } catch (err) {
-      reject(err);
-    }
+async function getRecordById(db: IDBDatabase, id: string): Promise<PersistedSession | null> {
+  const result = await getRecordFromStore(db, SESSION_STORE_NAME, id, {
+    errorMessage: "Failed to read session."
   });
+  return isValidPersistedSession(result) ? result : null;
 }
 
 function deleteRecordById(db: IDBDatabase, id: string): Promise<void> {

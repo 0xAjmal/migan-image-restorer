@@ -1,4 +1,14 @@
 import {
+  getAllFromStore,
+  getIdbFactory,
+  getRecordFromStore,
+  isQuotaError,
+  isUnavailableError,
+  openDatabase,
+  runWriteTransaction,
+  withDatabase
+} from "./idbHelpers";
+import {
   computeLutContentHash,
   isSupportedLut3DSize,
   type Lut3DSize,
@@ -82,36 +92,6 @@ export function generateLutId(): string {
   return `lut-${Date.now().toString(36)}-${rand}-${rand2}`;
 }
 
-function isQuotaError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const e = err as { name?: string; code?: number; message?: string };
-  if (e.name === "QuotaExceededError" || e.name === "NS_ERROR_DOM_QUOTA_REACHED") return true;
-  if (e.code === 22 || e.code === 1014) return true;
-  if (typeof e.message === "string" && /quota/i.test(e.message)) return true;
-  return false;
-}
-
-function isUnavailableError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const e = err as { name?: string };
-  return (
-    e.name === "SecurityError" ||
-    e.name === "InvalidStateError" ||
-    e.name === "VersionError" ||
-    e.name === "NotSupportedError"
-  );
-}
-
-function getIdbFactory(override?: IDBFactory | null): IDBFactory | null {
-  if (override !== undefined) return override;
-  if (typeof globalThis === "undefined" || !("indexedDB" in globalThis)) return null;
-  try {
-    return globalThis.indexedDB ?? null;
-  } catch {
-    return null;
-  }
-}
-
 function normalizeStoredLut(raw: unknown): StoredLut3D | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Partial<StoredLut3D> & { data?: unknown };
@@ -166,70 +146,68 @@ function normalizeStoredLut(raw: unknown): StoredLut3D | null {
   };
 }
 
-function openLutDatabase(factory: IDBFactory): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    let request: IDBOpenDBRequest;
-    try {
-      request = factory.open(LUT_DB_NAME, LUT_DB_VERSION);
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
-    request.onupgradeneeded = () => {
-      const db = request.result;
+function openLutDatabase(factory?: IDBFactory | null): Promise<IDBDatabase> {
+  return openDatabase({
+    factory,
+    dbName: LUT_DB_NAME,
+    version: LUT_DB_VERSION,
+    onUpgradeNeeded: db => {
       if (!db.objectStoreNames.contains(LUT_STORE_NAME)) {
         db.createObjectStore(LUT_STORE_NAME, { keyPath: "id" });
       }
-    };
-
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("Failed to open IndexedDB LUT store."));
+    },
+    messages: {
+      openError: "Failed to open IndexedDB LUT store.",
+      blocked: "IndexedDB LUT upgrade blocked by another tab."
+    }
   });
 }
 
 function putRecord(db: IDBDatabase, record: StoredLut3D): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(LUT_STORE_NAME, "readwrite");
-    const store = tx.objectStore(LUT_STORE_NAME);
-    const req = store.put(record);
-    req.onerror = () => reject(req.error ?? tx.error ?? new Error("Failed to write 3D LUT to IndexedDB."));
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? req.error ?? new Error("IndexedDB LUT write transaction failed."));
-    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB LUT write transaction aborted."));
-  });
+  return runWriteTransaction(
+    db,
+    LUT_STORE_NAME,
+    (tx, watchRequest) => {
+      watchRequest(
+        tx.objectStore(LUT_STORE_NAME).put(record),
+        "Failed to write 3D LUT to IndexedDB."
+      );
+    },
+    {
+      txError: "IndexedDB LUT write transaction failed.",
+      txAbort: "IndexedDB LUT write transaction aborted."
+    }
+  );
 }
 
 function getRecord(db: IDBDatabase, id: string): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(LUT_STORE_NAME, "readonly");
-    const store = tx.objectStore(LUT_STORE_NAME);
-    const req = store.get(id);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("Failed to read 3D LUT from IndexedDB."));
+  return getRecordFromStore(db, LUT_STORE_NAME, id, {
+    errorMessage: "Failed to read 3D LUT from IndexedDB."
   });
 }
 
 function getAllRecords(db: IDBDatabase): Promise<unknown[]> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(LUT_STORE_NAME, "readonly");
-    const store = tx.objectStore(LUT_STORE_NAME);
-    const req = store.getAll();
-    req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
-    req.onerror = () => reject(req.error ?? new Error("Failed to list 3D LUTs from IndexedDB."));
+  return getAllFromStore(db, LUT_STORE_NAME, {
+    onError: "reject",
+    errorMessage: "Failed to list 3D LUTs from IndexedDB."
   });
 }
 
 function deleteRecord(db: IDBDatabase, id: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(LUT_STORE_NAME, "readwrite");
-    const store = tx.objectStore(LUT_STORE_NAME);
-    const req = store.delete(id);
-    req.onerror = () => reject(req.error ?? tx.error ?? new Error("Failed to delete 3D LUT from IndexedDB."));
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? req.error ?? new Error("IndexedDB LUT delete transaction failed."));
-    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB LUT delete transaction aborted."));
-  });
+  return runWriteTransaction(
+    db,
+    LUT_STORE_NAME,
+    (tx, watchRequest) => {
+      watchRequest(
+        tx.objectStore(LUT_STORE_NAME).delete(id),
+        "Failed to delete 3D LUT from IndexedDB."
+      );
+    },
+    {
+      txError: "IndexedDB LUT delete transaction failed.",
+      txAbort: "IndexedDB LUT delete transaction aborted."
+    }
+  );
 }
 
 export async function saveLut3D(
@@ -248,10 +226,11 @@ export async function saveLut3D(
     };
   }
 
-  let db: IDBDatabase | null = null;
   try {
-    db = await openLutDatabase(factory);
-    await putRecord(db, record);
+    await withDatabase(
+      () => openLutDatabase(factory),
+      db => putRecord(db, record)
+    );
     return { ok: true, record };
   } catch (err) {
     if (isQuotaError(err)) {
@@ -273,8 +252,6 @@ export async function saveLut3D(
       reason: "error",
       message: err instanceof Error ? err.message : "Failed to save 3D LUT."
     };
-  } finally {
-    db?.close();
   }
 }
 
@@ -328,19 +305,20 @@ export async function loadLut3D(
     return getCachedLut3D(id);
   }
 
-  let db: IDBDatabase | null = null;
   try {
-    db = await openLutDatabase(factory);
-    const raw = await getRecord(db, id);
-    const normalized = normalizeStoredLut(raw);
-    if (normalized) {
-      setCachedLut3D(normalized);
-    }
-    return normalized;
+    return await withDatabase(
+      () => openLutDatabase(factory),
+      async db => {
+        const raw = await getRecord(db, id);
+        const normalized = normalizeStoredLut(raw);
+        if (normalized) {
+          setCachedLut3D(normalized);
+        }
+        return normalized;
+      }
+    );
   } catch {
     return getCachedLut3D(id);
-  } finally {
-    db?.close();
   }
 }
 
@@ -361,22 +339,23 @@ export async function listLut3Ds(
     return getCachedLutMetadataList();
   }
 
-  let db: IDBDatabase | null = null;
   try {
-    db = await openLutDatabase(factory);
-    const records = await getAllRecords(db);
-    const result: Lut3DMetadata[] = [];
-    for (const raw of records) {
-      const normalized = normalizeStoredLut(raw);
-      if (!normalized) continue;
-      setCachedLut3D(normalized);
-      result.push(toLutMetadata(normalized));
-    }
-    return result.sort((a, b) => b.createdAt - a.createdAt);
+    return await withDatabase(
+      () => openLutDatabase(factory),
+      async db => {
+        const records = await getAllRecords(db);
+        const result: Lut3DMetadata[] = [];
+        for (const raw of records) {
+          const normalized = normalizeStoredLut(raw);
+          if (!normalized) continue;
+          setCachedLut3D(normalized);
+          result.push(toLutMetadata(normalized));
+        }
+        return result.sort((a, b) => b.createdAt - a.createdAt);
+      }
+    );
   } catch {
     return getCachedLutMetadataList();
-  } finally {
-    db?.close();
   }
 }
 
@@ -395,14 +374,13 @@ export async function deleteLut3D(
   const factory = getIdbFactory(options?.indexedDBFactory);
   if (!factory) return true;
 
-  let db: IDBDatabase | null = null;
   try {
-    db = await openLutDatabase(factory);
-    await deleteRecord(db, id);
+    await withDatabase(
+      () => openLutDatabase(factory),
+      db => deleteRecord(db, id)
+    );
     return true;
   } catch {
     return false;
-  } finally {
-    db?.close();
   }
 }
