@@ -45,18 +45,18 @@ export const NITRO_ASSETS = {
     label: "DC-AE Decoder FP16 (~319 MB)"
   },
   lutBin: {
-    localFile: "nitro_e_lut_40k_svd256_i8.bin",
-    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_40k_svd256_i8.bin`,
-    sha256: "eeb42dc28d9f64c33d26f7308dec69a776f183a8f4a98e15f8298578b8694a20",
-    maxBytes: 11_403_648,
-    label: "Nitro-E Text LUT 40K (~11.4 MB)"
+    localFile: "nitro_e_lut_svd256_i8.bin",
+    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_svd256_i8.bin`,
+    sha256: "2ffbec2a9a00a3b8a449614d858fda9cc5bf50d25a1f6e6df370d2bd100ddf43",
+    maxBytes: 4_160_814,
+    label: "Nitro-E Text LUT SVD-256 (~4.2 MB)"
   },
   lutVocab: {
-    localFile: "nitro_e_lut_40k_vocab.json",
-    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_40k_vocab.json`,
-    sha256: "9b2ca9135615670152b90a968968e23d02a0cf8c4217d21827f653d041ed5105",
-    maxBytes: 541_469,
-    label: "Nitro-E LUT Vocab 40K (~541 KB)"
+    localFile: "nitro_e_lut_vocab.json",
+    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_vocab.json`,
+    sha256: "d28a4142ad50d8f82bb8221d5a0b7f8bd5bae32f6810da2b732854d94559c8dc",
+    maxBytes: 172_340,
+    label: "Nitro-E LUT Vocab (~172 KB)"
   },
   tokenizer: {
     localFile: "llama32_tokenizer.json",
@@ -75,8 +75,8 @@ export const NITRO_TOTAL_BYTES =
   NITRO_ASSETS.tokenizer.maxBytes;
 
 export const NITRO_EXAMPLE_PROMPTS = [
-  "a red ceramic vase with sunflowers on a wooden table, soft morning sunlight",
   "a futuristic greenhouse inside a misty pine forest, photorealistic",
-  "two green apples and one orange on a marble kitchen counter",
+  "a watercolor lighthouse beside a calm waterfall at sunset",
+  "a ceramic teacup beside fresh lavender in a sunlit meadow, minimalist",
   "a happy corgi sitting on fresh snow under an aurora sky, cinematic"
 ] as const;
