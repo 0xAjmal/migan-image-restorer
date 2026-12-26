@@ -176,7 +176,7 @@ export function ExportModal({
   const decodedOriginalRef = useRef<{ blob: Blob; canvas: HTMLCanvasElement } | null>(null);
   const comparisonCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const isCompareMode = canCompare && outputMode === "compare";
+  const isCompareMode = exportMode === "single" && canCompare && outputMode === "compare";
   const activeSourceCanvas = isCompareMode && comparisonCanvas ? comparisonCanvas : sourceCanvas;
   const comparePending = isCompareMode && !comparisonCanvas;
 
@@ -641,6 +641,8 @@ export function ExportModal({
         format,
         quality,
         targetKb: parsedTargetKb,
+        metadata,
+        metadataPolicy,
         signal: controller.signal,
         onProgress: progress => {
           if (isMountedRef.current && !controller.signal.aborted) {
@@ -1218,6 +1220,7 @@ export function ExportModal({
               <select
                 aria-label="Metadata policy"
                 value={metadataPolicy}
+                disabled={exporting}
                 onChange={e => handleMetadataPolicyChange(e.target.value as MetadataPolicy)}
               >
                 <option value="strip_gps">Strip GPS / Preserve Safe</option>
