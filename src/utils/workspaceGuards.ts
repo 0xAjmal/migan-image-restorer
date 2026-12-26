@@ -8,6 +8,7 @@ export type ActiveDraftKind =
   | "text"
   | "annotate"
   | "redact"
+  | "overlay"
   | "outpaint"
   | "cutout";
 
@@ -19,6 +20,7 @@ export interface DraftStateInput {
   hasTextDraft: boolean;
   hasAnnotateDraft?: boolean;
   hasRedactDraft?: boolean;
+  hasOverlayDraft?: boolean;
   hasOutpaintDraft: boolean;
   hasCutoutDraft: boolean;
 }
@@ -43,6 +45,7 @@ const DRAFT_LABELS: Record<ActiveDraftKind, string> = {
   text: "Text",
   annotate: "Annotate",
   redact: "Redact",
+  overlay: "Image Overlay",
   outpaint: "Outpaint",
   cutout: "Cutout"
 };
@@ -56,6 +59,7 @@ export function getActiveDraftKinds(input: DraftStateInput): ActiveDraftKind[] {
   if (input.hasTextDraft) drafts.push("text");
   if (input.hasAnnotateDraft) drafts.push("annotate");
   if (input.hasRedactDraft) drafts.push("redact");
+  if (input.hasOverlayDraft) drafts.push("overlay");
   if (input.hasOutpaintDraft) drafts.push("outpaint");
   if (input.hasCutoutDraft) drafts.push("cutout");
   return drafts;

@@ -1,5 +1,6 @@
+import type { AvifEncodingSpeed } from "./avifEncoder";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
-import { encodeCanvas, type ExportFormat } from "./exportImage";
+import { encodeCanvas, type EncodeCanvasOptions, type ExportFormat } from "./exportImage";
 
 export { encodeCanvas, type ExportFormat };
 
@@ -14,6 +15,7 @@ export interface PrepareCanvasParams {
 export interface EncodeExportParams extends PrepareCanvasParams {
   format: ExportFormat;
   quality: number;
+  avifSpeed?: AvifEncodingSpeed;
 }
 
 export interface FittedExportParams extends EncodeExportParams {
@@ -40,7 +42,8 @@ export type ResizeCanvasFn = (
 export type EncodeCanvasFn = (
   canvas: HTMLCanvasElement,
   format: ExportFormat,
-  quality?: number
+  quality?: number,
+  options?: EncodeCanvasOptions
 ) => Promise<Blob>;
 
 export interface ExportCacheDeps {
@@ -73,6 +76,7 @@ interface PreparedCanvasEntry extends PreparedCanvasKey {
 interface EncodedBlobEntry extends PreparedCanvasKey {
   format: ExportFormat;
   effectiveQuality: number | undefined;
+  effectiveAvifSpeed: AvifEncodingSpeed | undefined;
   promise: Promise<Blob>;
 }
 
@@ -89,6 +93,7 @@ function normalizeCanvasKey(params: PrepareCanvasParams): PreparedCanvasKey {
 function serializeFittedKey(params: FittedExportParams): string {
   const key = normalizeCanvasKey(params);
   const clampedQuality = Math.max(10, Math.min(100, Math.round(params.quality)));
+  const effectiveAvifSpeed = params.format === "image/avif" ? (params.avifSpeed ?? "balanced") : "";
   return JSON.stringify([
     key.width,
     key.height,
@@ -97,7 +102,8 @@ function serializeFittedKey(params: FittedExportParams): string {
     params.format,
     clampedQuality,
     params.targetBytes,
-    params.dpi ?? null
+    params.dpi ?? null,
+    effectiveAvifSpeed
   ]);
 }
 
@@ -152,12 +158,15 @@ export function createExportCache(deps: ExportCacheDeps = {}): ExportCache {
     syncFittedSourceCanvas(params.sourceCanvas);
     const key = normalizeCanvasKey(params);
     const effectiveQuality = params.format === "image/png" ? undefined : params.quality / 100;
+    const effectiveAvifSpeed =
+      params.format === "image/avif" ? (params.avifSpeed ?? "balanced") : undefined;
 
     if (
       blobEntry &&
       sameCanvasKey(blobEntry, key) &&
       blobEntry.format === params.format &&
-      blobEntry.effectiveQuality === effectiveQuality
+      blobEntry.effectiveQuality === effectiveQuality &&
+      blobEntry.effectiveAvifSpeed === effectiveAvifSpeed
     ) {
       return blobEntry.promise;
     }
@@ -165,7 +174,9 @@ export function createExportCache(deps: ExportCacheDeps = {}): ExportCache {
     const canvas = getPreparedCanvas(params);
     let promise: Promise<Blob>;
     try {
-      promise = encode(canvas, params.format, effectiveQuality);
+      promise = effectiveAvifSpeed
+        ? encode(canvas, params.format, effectiveQuality, { avifSpeed: effectiveAvifSpeed })
+        : encode(canvas, params.format, effectiveQuality);
     } catch (err) {
       return Promise.reject(err);
     }
@@ -174,6 +185,7 @@ export function createExportCache(deps: ExportCacheDeps = {}): ExportCache {
       ...key,
       format: params.format,
       effectiveQuality,
+      effectiveAvifSpeed,
       promise
     };
     blobEntry = entry;

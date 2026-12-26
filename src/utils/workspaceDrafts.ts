@@ -9,7 +9,8 @@ export type WorkspaceDraftKind =
   | "geometry"
   | "text"
   | "annotate"
-  | "redact";
+  | "redact"
+  | "overlay";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
@@ -37,6 +38,7 @@ export interface WorkspaceDraftInspectionInput {
   hasAnnotateDraft?: boolean;
   hasRedactDraft?: boolean;
   canApplyRedactDraft?: boolean;
+  overlayCount?: number;
   hasSegmentDraft?: boolean;
   canApplySegmentDraft?: boolean;
 }
@@ -48,7 +50,8 @@ export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
   enhance: "Enhance",
   cutout: "Cutout",
   generate: "Generate",
-  batch: "Batch"
+  batch: "Batch",
+  collage: "Collage"
 };
 
 export function getWorkspaceTabLabel(tab: WorkspaceTab): string {
@@ -58,7 +61,7 @@ export function getWorkspaceTabLabel(tab: WorkspaceTab): string {
 export function inspectWorkspaceDraft(
   input: WorkspaceDraftInspectionInput
 ): ActiveWorkspaceDraft | null {
-  if (!input.hasImage || input.workspace === "batch" || input.workspace === "generate") {
+  if (!input.hasImage || input.workspace === "batch" || input.workspace === "collage" || input.workspace === "generate") {
     return null;
   }
 
@@ -167,6 +170,15 @@ export function inspectWorkspaceDraft(
     };
   }
 
+  if ((input.overlayCount ?? 0) > 0) {
+    return {
+      kind: "overlay",
+      title: "Unapplied image overlays",
+      description:
+        "You have staged foreground image overlays on the canvas. Apply them to the image or discard them before switching tabs.",
+      canApply: true
+    };
+  }
   return null;
 }
 
@@ -177,6 +189,9 @@ export function getWorkspaceReadyMessage(
 ): string {
   if (tab === "batch") {
     return "Batch ready. Add images and configure a recipe to process.";
+  }
+  if (tab === "collage") {
+    return "Collage ready. Add 2 to 16 images and choose a grid or contact sheet layout.";
   }
   if (tab === "generate") {
     return "Generate ready. Enter a prompt to create a 512×512 image locally.";

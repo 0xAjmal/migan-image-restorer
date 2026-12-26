@@ -6,6 +6,7 @@ import {
   deserializeExtractedMetadata,
   estimateMetadataOverheadBytes,
   extractImageMetadata,
+  formatMetadataPolicyDescription,
   formatMetadataPolicyStatus,
   injectImageMetadata,
   MAX_PERSISTED_METADATA_BYTES,
@@ -612,6 +613,19 @@ describe("imageMetadata pipeline", () => {
     expect(formatMetadataPolicyStatus(meta, "strip_all", "image/jpeg")).toBe(
       "Stripping all EXIF, IPTC, XMP & ICC metadata."
     );
+    expect(formatMetadataPolicyDescription("strip_gps", "image/avif")).toBe(
+      "AVIF exports clean pixels without re-injected EXIF or IPTC metadata."
+    );
+    expect(formatMetadataPolicyDescription("preserve_all", "image/avif")).toBe(
+      "AVIF exports clean pixels without re-injected EXIF or IPTC metadata."
+    );
+    expect(formatMetadataPolicyStatus(meta, "strip_gps", "image/avif")).toBe(
+      "AVIF output · clean pixels without embedded metadata."
+    );
+    expect(formatMetadataPolicyStatus(meta, "preserve_all", "image/avif")).toBe(
+      "AVIF output · clean pixels without embedded metadata."
+    );
+    expect(estimateMetadataOverheadBytes(meta, "image/avif", "preserve_all")).toBe(0);
   });
 
   it("extracts EXIF, camera, lens, and ICC metadata from standalone TIFF and TIFF-based RAW files", async () => {

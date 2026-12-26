@@ -10,6 +10,7 @@ import {
   type CutoutOutlineOptions,
   type CutoutTrimOptions
 } from "./cutout";
+import type { AvifEncodingSpeed } from "./avifEncoder";
 import { encodeCanvasWithTargetSize, type ExportFormat } from "./exportImage";
 import { classifyImageFile, isSupportedImageFile, normalizeImageMimeType } from "./fileImport";
 import { decodeImageFile, getBatchDefaultImportOptions } from "./imageDecoder";
@@ -144,6 +145,7 @@ export interface BatchRecipe {
     bgMode: BatchBgMode;
     customBg: string;
     metadataPolicy: MetadataPolicy;
+    avifSpeed?: AvifEncodingSpeed;
   };
 }
 
@@ -1175,7 +1177,8 @@ export class BatchQueueRunner {
           r.transform.mode,
           effectiveBg,
           metadata,
-          r.export.metadataPolicy
+          r.export.metadataPolicy,
+          r.export.avifSpeed
         ));
 
     const activeEnhancementSteps = recipe.enhancement.enabled

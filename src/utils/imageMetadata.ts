@@ -2878,7 +2878,13 @@ export function formatMetadataPolicyShortLabel(policy: MetadataPolicy): string {
   return "Strip GPS";
 }
 
-export function formatMetadataPolicyDescription(policy: MetadataPolicy): string {
+export function formatMetadataPolicyDescription(
+  policy: MetadataPolicy,
+  format?: ExportFormat
+): string {
+  if (format === "image/avif") {
+    return "AVIF exports clean pixels without re-injected EXIF or IPTC metadata.";
+  }
   if (policy === "preserve_all") {
     return "Preserves all source EXIF, IPTC, XMP, ICC profile, and GPS coordinates for JPEG, PNG, and WebP.";
   }
@@ -2893,6 +2899,9 @@ export function formatMetadataPolicyStatus(
   policy: MetadataPolicy,
   format?: ExportFormat
 ): string {
+  if (format === "image/avif") {
+    return "AVIF output · clean pixels without embedded metadata.";
+  }
   if (policy === "strip_all") {
     return "Stripping all EXIF, IPTC, XMP & ICC metadata.";
   }
