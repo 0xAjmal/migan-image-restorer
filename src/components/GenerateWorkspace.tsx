@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import type { WorkspaceTab } from "../types/document";
 import type { InferenceEngine } from "../types/inference";
+import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
 import { formatCacheSize } from "../utils/modelCache";
 import {
   NITRO_ASSETS,
@@ -8,10 +10,104 @@ import {
   NITRO_RESOLUTION,
   NITRO_TOTAL_BYTES
 } from "../utils/nitroConfig";
+import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
+
+export type GenerateHandoffTab = Extract<
+  WorkspaceTab,
+  "enhance" | "expand" | "cutout" | "edit" | "restore"
+>;
+
+export interface GenerateHandoffAction {
+  tab: GenerateHandoffTab;
+  label: string;
+  workspaceLabel: string;
+  accent?: boolean;
+}
+
+export const GENERATE_HANDOFF_ACTIONS: readonly GenerateHandoffAction[] = [
+  { tab: "enhance", label: "Upscale", workspaceLabel: WORKSPACE_TAB_LABELS.enhance, accent: true },
+  { tab: "expand", label: "Outpaint", workspaceLabel: WORKSPACE_TAB_LABELS.expand },
+  { tab: "cutout", label: "Cutout", workspaceLabel: WORKSPACE_TAB_LABELS.cutout },
+  { tab: "edit", label: "Edit", workspaceLabel: WORKSPACE_TAB_LABELS.edit },
+  { tab: "restore", label: "Restore", workspaceLabel: WORKSPACE_TAB_LABELS.restore }
+];
+
+export type CopyFeedbackState = "idle" | "copying" | "copied";
+
+export interface GenerateHandoffDockProps {
+  onHandoff: (targetTab: GenerateHandoffTab) => void;
+  onCopy: () => void;
+  onDownload: () => void;
+  copyState: CopyFeedbackState;
+  copyError: string | null;
+}
+
+export function GenerateHandoffDock({
+  onHandoff,
+  onCopy,
+  onDownload,
+  copyState,
+  copyError
+}: GenerateHandoffDockProps) {
+  return (
+    <div className="generate-handoff-wrap">
+      <div
+        className="generate-handoff-dock"
+        role="toolbar"
+        aria-label="Post-generation actions"
+      >
+        {GENERATE_HANDOFF_ACTIONS.map(action => (
+          <button
+            key={action.tab}
+            type="button"
+            className={`generate-handoff-btn${action.accent ? " generate-handoff-btn--accent" : ""}`}
+            onClick={() => onHandoff(action.tab)}
+            title={`Open generated image in ${action.workspaceLabel}`}
+          >
+            {action.label}
+          </button>
+        ))}
+        <span className="generate-handoff-divider" aria-hidden="true" />
+        <button
+          type="button"
+          className={`generate-handoff-btn copy-action-btn${copyState === "copied" ? " copied" : ""}`}
+          onClick={onCopy}
+          disabled={copyState === "copying"}
+        >
+          {copyState === "copied" ? "Copied" : copyState === "copying" ? "Copying…" : "Copy"}
+        </button>
+        <button
+          type="button"
+          className="generate-handoff-btn"
+          onClick={onDownload}
+        >
+          Download PNG
+        </button>
+      </div>
+      {copyState === "copied" && !copyError && (
+        <div
+          className="generate-handoff-feedback is-success"
+          role="status"
+          aria-live="polite"
+        >
+          Copied PNG to clipboard.
+        </div>
+      )}
+      {copyError && (
+        <div
+          className="generate-handoff-feedback is-error"
+          role="alert"
+        >
+          {copyError}
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface GenerateWorkspaceProps {
   defaultEngine: InferenceEngine;
-  onOpenInEditor: (file: File) => void;
+  onHandoffToWorkspace: (file: File, targetTab: GenerateHandoffTab) => void;
 }
 
 interface NitroResultMeta {
@@ -28,7 +124,9 @@ interface NitroResultMeta {
   blob: Blob;
 }
 
-export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWorkspaceProps) {
+const COPY_CONFIRM_MS = 2500;
+
+export function GenerateWorkspace({ defaultEngine, onHandoffToWorkspace }: GenerateWorkspaceProps) {
   const [prompt, setPrompt] = useState<string>(NITRO_EXAMPLE_PROMPTS[0]);
   const [seed, setSeed] = useState<number>(42);
   const [engine, setEngine] = useState<InferenceEngine>(defaultEngine);
@@ -37,13 +135,29 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
   const [progressPct, setProgressPct] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<NitroResultMeta | null>(null);
+  const [copyState, setCopyState] = useState<CopyFeedbackState>("idle");
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const copyResetTimerRef = useRef<number | null>(null);
+
+  const clearCopyFeedback = () => {
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+    setCopyState("idle");
+    setCopyError(null);
+  };
 
   useEffect(() => {
     return () => {
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
       workerRef.current?.terminate();
       workerRef.current = null;
     };
@@ -142,6 +256,7 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
       setErrorMsg("Enter a prompt first.");
       return;
     }
+    clearCopyFeedback();
     setErrorMsg(null);
     setRunning(true);
     setProgressPct(null);
@@ -180,10 +295,34 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const handleOpenInEditor = () => {
+  const handleHandoff = (targetTab: GenerateHandoffTab) => {
     if (!result) return;
     const file = new File([result.blob], `nitro-e-${seed}.png`, { type: "image/png" });
-    onOpenInEditor(file);
+    onHandoffToWorkspace(file, targetTab);
+  };
+
+  const handleCopyImage = async () => {
+    const canvas = canvasRef.current;
+    if (!result || !canvas || copyState === "copying") return;
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+    setCopyError(null);
+    setCopyState("copying");
+    try {
+      await writeCanvasToClipboard(canvas);
+      setCopyState("copied");
+      copyResetTimerRef.current = window.setTimeout(() => {
+        copyResetTimerRef.current = null;
+        setCopyState("idle");
+      }, COPY_CONFIRM_MS);
+    } catch (err) {
+      setCopyState("idle");
+      setCopyError(
+        getClipboardErrorMessage(err, "Could not copy image to clipboard. Use Download PNG to save a file.")
+      );
+    }
   };
 
   return (
@@ -199,30 +338,8 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
             </div>
           </div>
 
-          <div
-            className="canvas-stage"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              padding: "18px"
-            }}
-          >
-            <div
-              style={{
-                position: "relative",
-                width: "min(480px, 100%)",
-                maxHeight: "100%",
-                aspectRatio: "1 / 1",
-                borderRadius: "10px",
-                border: "1px solid var(--border-decorative)",
-                background: "var(--surface-panel)",
-                overflow: "hidden",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center"
-              }}
-            >
+          <div className="canvas-stage generate-stage">
+            <div className="generate-canvas-box">
               <canvas
                 ref={canvasRef}
                 width={NITRO_RESOLUTION}
@@ -309,6 +426,17 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
                 </div>
               )}
             </div>
+            {result && !running && (
+              <GenerateHandoffDock
+                onHandoff={handleHandoff}
+                onCopy={() => {
+                  void handleCopyImage();
+                }}
+                onDownload={handleDownload}
+                copyState={copyState}
+                copyError={copyError}
+              />
+            )}
           </div>
 
           <div className="canvas-foot">
@@ -432,16 +560,6 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
         </div>
 
         <div className="insp-actions">
-          {result && !running && (
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
-              <button type="button" className="subtle small-btn" onClick={handleDownload}>
-                Download PNG
-              </button>
-              <button type="button" className="subtle small-btn" onClick={handleOpenInEditor}>
-                Open in Editor
-              </button>
-            </div>
-          )}
           {running ? (
             <button type="button" className="subtle" onClick={handleCancel}>
               Cancel Generation

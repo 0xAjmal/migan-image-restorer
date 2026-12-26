@@ -860,7 +860,7 @@ export default function App() {
     wasActive: boolean;
   } | null>(null);
   const [pendingOpenGuard, setPendingOpenGuard] = useState<
-    | { kind: "openImage"; file: File; label: string }
+    | { kind: "openImage"; file: File; label: string; targetTab?: WorkspaceTab }
     | { kind: "openProject"; projectId: string; label: string }
     | null
   >(null);
@@ -3384,12 +3384,12 @@ export default function App() {
     };
   }, [fileName]);
 
-  function openImage(file?: File, bypassDraftGuard = false) {
-    if (!file) return;
+  function openImage(file?: File, bypassDraftGuard = false, targetTab?: WorkspaceTab): boolean {
+    if (!file) return false;
     setPendingOversizedImage(null);
     if (isKromaArchiveFile(file)) {
       void importKromaArchive(file);
-      return;
+      return false;
     }
     if (!isSupportedImageFile(file)) {
       setStatus("error");
@@ -3397,14 +3397,14 @@ export default function App() {
         getUnsupportedFormatGuidance(file) ??
           "Please choose a supported image file or .kroma project archive."
       );
-      return;
+      return false;
     }
     const resolvedMime = resolveImageMimeType(file);
     const formatLabel = resolveImageFormatLabel(file);
     if (!bypassDraftGuard && activeDrafts.length > 0) {
       setShowProjectsDrawer(false);
-      setPendingOpenGuard({ kind: "openImage", file, label: file.name });
-      return;
+      setPendingOpenGuard({ kind: "openImage", file, label: file.name, targetTab });
+      return false;
     }
     setPendingOpenGuard(null);
     const url = URL.createObjectURL(file);
@@ -3512,6 +3512,7 @@ export default function App() {
       setMessage(getUnsupportedFormatGuidance(file) ?? "Could not decode this image.");
     };
     img.src = url;
+    return true;
   }
 
   async function handleResizeAndOpenOversized() {
@@ -3839,6 +3840,13 @@ export default function App() {
     }
   }
 
+  function applyWorkspaceHandoffTarget(targetTab: WorkspaceTab) {
+    if (targetTab === "enhance") {
+      setEnhanceMode(prev => (getUpscaleScale(prev) ? prev : "span2x"));
+    }
+    switchWorkspace(targetTab, { skipDraftCleanup: true });
+  }
+
   function handleConfirmPendingOpenGuard(mode: "commit" | "discard") {
     const target = pendingOpenGuard;
     if (!target) return;
@@ -3850,6 +3858,9 @@ export default function App() {
     }
     if (target.kind === "openImage") {
       openImage(target.file, true);
+      if (target.targetTab) {
+        applyWorkspaceHandoffTarget(target.targetTab);
+      }
     } else {
       void openSavedProject(target.projectId, true);
     }
@@ -11657,9 +11668,10 @@ export default function App() {
         {workspace === "generate" && (
           <GenerateWorkspace
             defaultEngine={engine}
-            onOpenInEditor={file => {
-              openImage(file);
-              switchWorkspace("restore", { skipDraftCleanup: true });
+            onHandoffToWorkspace={(file, targetTab) => {
+              if (openImage(file, false, targetTab)) {
+                applyWorkspaceHandoffTarget(targetTab);
+              }
             }}
           />
         )}
