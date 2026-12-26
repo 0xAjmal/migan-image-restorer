@@ -24,6 +24,7 @@ import { DEFAULT_METADATA_POLICY, type MetadataPolicy } from "./imageMetadata";
 import { DEFAULT_ADJUSTMENTS, type ResizeMode } from "./imageOps";
 import { type EmbeddedLutPayload } from "./lut3d";
 import { ensureLutHydrated, type LutStorageOptions } from "./lutStorage";
+import { MAX_NAMING_TEMPLATE_LENGTH } from "./zipPackager";
 
 export const ACTIVE_RECIPE_STORAGE_KEY = "kroma:batch:active-recipe:v1";
 export const USER_PRESETS_STORAGE_KEY = "kroma:batch:user-presets:v1";
@@ -61,6 +62,9 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
         quality: 90,
         targetKb: "",
         suffix: "-cutout",
+        namingTemplate: "{name}-cutout",
+        sequenceStart: 1,
+        sequencePad: 3,
         bgMode: "custom",
         customBg: "#f4f4f5",
         metadataPolicy: DEFAULT_METADATA_POLICY
@@ -100,6 +104,9 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
         quality: 88,
         targetKb: "",
         suffix: "-social",
+        namingTemplate: "{name}-social",
+        sequenceStart: 1,
+        sequencePad: 3,
         bgMode: "transparent",
         customBg: "#ffffff",
         metadataPolicy: DEFAULT_METADATA_POLICY
@@ -125,6 +132,9 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
         quality: 85,
         targetKb: "500",
         suffix: "-web",
+        namingTemplate: "{name}-web",
+        sequenceStart: 1,
+        sequencePad: 3,
         bgMode: "transparent",
         customBg: "#ffffff",
         metadataPolicy: DEFAULT_METADATA_POLICY
@@ -365,6 +375,18 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
       quality: Math.round(clampNumber(expRaw.quality, 10, 100, DEFAULT_BATCH_RECIPE.export.quality)),
       targetKb,
       suffix: asString(expRaw.suffix, DEFAULT_BATCH_RECIPE.export.suffix, 64),
+      namingTemplate:
+        typeof expRaw.namingTemplate === "string"
+          ? expRaw.namingTemplate.slice(0, MAX_NAMING_TEMPLATE_LENGTH)
+          : typeof expRaw.suffix === "string"
+          ? `{name}${expRaw.suffix.slice(0, 64)}`.slice(0, MAX_NAMING_TEMPLATE_LENGTH)
+          : DEFAULT_BATCH_RECIPE.export.namingTemplate,
+      sequenceStart: Math.round(
+        clampNumber(expRaw.sequenceStart, 0, 999999, DEFAULT_BATCH_RECIPE.export.sequenceStart)
+      ),
+      sequencePad: Math.round(
+        clampNumber(expRaw.sequencePad, 1, 6, DEFAULT_BATCH_RECIPE.export.sequencePad)
+      ),
       bgMode,
       customBg: normalizeHexColor(
         asString(expRaw.customBg, DEFAULT_BATCH_RECIPE.export.customBg, 16),

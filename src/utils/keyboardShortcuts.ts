@@ -304,6 +304,16 @@ export function resolveCropShortcut(
   return null;
 }
 
+export function resolveBeforeAfterShortcut(
+  e: KeyEventLike,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): boolean {
+  if (!matchesCharacterShortcutMode(e, mode)) return false;
+  if (e.key === "\\") return true;
+  if (mode === "alt-shift" && (e.key === "|" || e.code === "Backslash")) return true;
+  return false;
+}
+
 export function resolveUndoRedoAction(
   direction: UndoRedoDirection,
   ctx: UndoRedoRoutingContext
