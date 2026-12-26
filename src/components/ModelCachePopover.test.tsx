@@ -172,7 +172,7 @@ describe("ModelCachePopover helpers", () => {
     expect(applyDownloadedModelToInspection(null, "migan", 100)).toBeNull();
   });
 
-  it("downloads all 10 uncached models with suppressCacheRefresh, updates state incrementally, and runs only 1 reconciliation refresh", async () => {
+  it("downloads all uncached models with suppressCacheRefresh, updates state incrementally, and runs only 1 reconciliation refresh", async () => {
     let inspection: ModelCacheInspection | null = {
       supported: true,
       entries: MODEL_CATALOG_LIST.map(entry => ({
@@ -226,7 +226,7 @@ describe("ModelCachePopover helpers", () => {
     for (const call of onDownloadModel.mock.calls) {
       expect(call[2]).toEqual({ suppressCacheRefresh: true });
     }
-    expect(observedCounts).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(observedCounts).toEqual(MODEL_CATALOG_LIST.map((_, index) => index + 1));
     const expectedTotal = MODEL_CATALOG_LIST.reduce((sum, entry) => sum + entry.maxBytes, 0);
     expect(inspection?.totalCachedBytes).toBe(expectedTotal);
     expect(refresh).toHaveBeenCalledTimes(1);
