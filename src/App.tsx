@@ -268,15 +268,22 @@ import {
   computeHorizonAngleDeg,
   createDefaultDewarpQuad,
   hitTestPerspectiveHandle,
+  isAffineHomography,
   isDewarpQuadModified,
   PERSPECTIVE_CORNER_KEYS,
   scaleQuad,
   validateQuad,
   warpPerspectiveCanvas,
   type EdgeFillMode,
+  type Matrix3x3,
   type PerspectiveCornerKey,
-  type Quad
+  type Quad,
+  type WarpCanvasScratch
 } from "./utils/perspective";
+import type {
+  GeometrySourceSlot,
+  GeometryWorkerResponse
+} from "./worker/geometryWorker";
 import {
   buildUrlForState,
   getSeoMetaForState,
@@ -982,6 +989,35 @@ export default function App() {
     width: number;
     height: number;
   } | null>(null);
+  const geometryWorkerRef = useRef<Worker | null>(null);
+  const geometryReqIdRef = useRef<number>(0);
+  const geometryWorkerSourceKeysRef = useRef<Record<GeometrySourceSlot, string | null>>({
+    preview: null,
+    apply: null
+  });
+  const geometryPreviewScratchRef = useRef<WarpCanvasScratch | null>(null);
+  const geometryPreviewRecycleBufRef = useRef<ArrayBuffer | null>(null);
+  const geometryPreviewEpochRef = useRef<number>(0);
+  const geometryPreviewInFlightRef = useRef<boolean>(false);
+  const geometryPreviewActiveReqIdRef = useRef<number>(0);
+  const geometryAdjSourceMetaRef = useRef<{
+    adj: AdjustmentValues;
+    adjMaskOnly: boolean;
+    docVersion: number;
+    width: number;
+    height: number;
+    rev: number;
+  } | null>(null);
+  const pendingGeometryPreviewRef = useRef<{
+    sourceCanvas: HTMLCanvasElement;
+    sourceKey: string;
+    dstToSrc: Matrix3x3;
+    outWidth: number;
+    outHeight: number;
+    baseWidth: number;
+    baseHeight: number;
+    epoch: number;
+  } | null>(null);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
   const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl" | "lut">(initialRouteCmd?.colorTab ?? "basic");
   const resetAdjSlider = useCallback((key: NumericAdjustmentKey) => {
@@ -1422,6 +1458,8 @@ export default function App() {
   }, [committedDims, upscaleScale]);
 
   const clearEditPreviewCanvas = useCallback(() => {
+    geometryPreviewEpochRef.current += 1;
+    pendingGeometryPreviewRef.current = null;
     const preview = previewCanvas.current;
     if (!preview) return;
     const ctx = preview.getContext("2d");
@@ -1460,6 +1498,12 @@ export default function App() {
     requestControllerRef.current?.postNotification({ type: "clearSegmentEmbedding" });
     if (maskWorkerRef.current) {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
+    }
+    geometryWorkerSourceKeysRef.current = { preview: null, apply: null };
+    geometryPreviewEpochRef.current += 1;
+    pendingGeometryPreviewRef.current = null;
+    if (geometryWorkerRef.current) {
+      geometryWorkerRef.current.postMessage({ type: "clearSourceImage" });
     }
   }, []);
 
@@ -2134,6 +2178,244 @@ export default function App() {
     !geometryShowBefore &&
     (hasGeometryDraft || dewarpEnabled || horizonMode);
 
+  const getGeometryWorker = useCallback((): Worker => {
+    if (!geometryWorkerRef.current) {
+      geometryWorkerRef.current = new Worker(
+        new URL("./worker/geometryWorker.ts", import.meta.url),
+        { type: "module" }
+      );
+    }
+    return geometryWorkerRef.current;
+  }, []);
+
+  const getGeometryPreviewScratch = useCallback((): WarpCanvasScratch => {
+    if (!geometryPreviewScratchRef.current) {
+      geometryPreviewScratchRef.current = {
+        canvas: document.createElement("canvas"),
+        imageData: null
+      };
+    }
+    return geometryPreviewScratchRef.current;
+  }, []);
+
+  const syncGeometryWorkerSource = useCallback(
+    (worker: Worker, slot: GeometrySourceSlot, canvas: HTMLCanvasElement, sourceKey: string) => {
+      if (geometryWorkerSourceKeysRef.current[slot] === sourceKey) return;
+      const imgData = canvas
+        .getContext("2d", { willReadFrequently: true })!
+        .getImageData(0, 0, canvas.width, canvas.height);
+      const buffer = imgData.data.buffer;
+      worker.postMessage(
+        {
+          type: "setSourceImage",
+          slot,
+          sourceKey,
+          imageRgba: buffer,
+          width: imgData.width,
+          height: imgData.height
+        },
+        [buffer]
+      );
+      geometryWorkerSourceKeysRef.current[slot] = sourceKey;
+    },
+    []
+  );
+
+  const runGeometryWorkerWarp = useCallback(
+    (
+      slot: GeometrySourceSlot,
+      sourceCanvas: HTMLCanvasElement,
+      sourceKey: string,
+      dstToSrc: Matrix3x3,
+      outWidth: number,
+      outHeight: number,
+      requestId: number,
+      recycleBuffer?: ArrayBuffer | null,
+      retried = false
+    ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> => {
+      return new Promise((resolve, reject) => {
+        const worker = getGeometryWorker();
+        syncGeometryWorkerSource(worker, slot, sourceCanvas, sourceKey);
+        const onMessage = (event: MessageEvent<GeometryWorkerResponse>) => {
+          const msg = event.data;
+          if (msg.requestId !== requestId) return;
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          if (msg.type === "warpResult") {
+            resolve({ rgba: msg.rgba, width: msg.width, height: msg.height });
+          } else if (msg.type === "error") {
+            if (msg.code === "SOURCE_MISMATCH" && !retried) {
+              geometryWorkerSourceKeysRef.current[slot] = null;
+              const retryId = ++geometryReqIdRef.current;
+              if (slot === "preview" && geometryPreviewActiveReqIdRef.current === requestId) {
+                geometryPreviewActiveReqIdRef.current = retryId;
+              }
+              runGeometryWorkerWarp(
+                slot,
+                sourceCanvas,
+                sourceKey,
+                dstToSrc,
+                outWidth,
+                outHeight,
+                retryId,
+                null,
+                true
+              ).then(resolve, reject);
+            } else {
+              reject(new Error(msg.message));
+            }
+          }
+        };
+        const onError = (err: ErrorEvent) => {
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          reject(new Error(err.message || "Geometry worker error"));
+        };
+        worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", onError);
+
+        const outW = Math.max(1, Math.round(outWidth));
+        const outH = Math.max(1, Math.round(outHeight));
+        const expectedBytes = outW * outH * 4;
+        const canRecycle = Boolean(recycleBuffer && recycleBuffer.byteLength === expectedBytes);
+        const payload = canRecycle
+          ? {
+              type: "warp" as const,
+              requestId,
+              slot,
+              sourceKey,
+              dstToSrc,
+              outWidth: outW,
+              outHeight: outH,
+              recycleBuffer: recycleBuffer!
+            }
+          : {
+              type: "warp" as const,
+              requestId,
+              slot,
+              sourceKey,
+              dstToSrc,
+              outWidth: outW,
+              outHeight: outH
+            };
+        if (canRecycle) {
+          worker.postMessage(payload, [recycleBuffer!]);
+        } else {
+          worker.postMessage(payload);
+        }
+      });
+    },
+    [getGeometryWorker, syncGeometryWorkerSource]
+  );
+
+  const drawGeometryResultToPreview = useCallback(
+    (finalPreview: HTMLCanvasElement, baseWidth: number, baseHeight: number, activeGeo: boolean) => {
+      const currentPreview = previewCanvas.current;
+      if (!currentPreview) return;
+      if (currentPreview.width !== baseWidth || currentPreview.height !== baseHeight) {
+        currentPreview.width = baseWidth;
+        currentPreview.height = baseHeight;
+      }
+      const pCtx = currentPreview.getContext("2d", { willReadFrequently: true })!;
+      pCtx.imageSmoothingEnabled = true;
+      pCtx.imageSmoothingQuality = "high";
+      pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
+
+      if (activeGeo) {
+        // Aspect-fit centered inside previewCanvas so non-uniform inscribed crops and expanded boxes never distort
+        const fitScale = Math.min(
+          currentPreview.width / Math.max(1, finalPreview.width),
+          currentPreview.height / Math.max(1, finalPreview.height)
+        );
+        const drawW = finalPreview.width * fitScale;
+        const drawH = finalPreview.height * fitScale;
+        const drawX = (currentPreview.width - drawW) / 2;
+        const drawY = (currentPreview.height - drawH) / 2;
+        pCtx.drawImage(
+          finalPreview,
+          0,
+          0,
+          finalPreview.width,
+          finalPreview.height,
+          drawX,
+          drawY,
+          drawW,
+          drawH
+        );
+      } else {
+        pCtx.drawImage(
+          finalPreview,
+          0,
+          0,
+          finalPreview.width,
+          finalPreview.height,
+          0,
+          0,
+          currentPreview.width,
+          currentPreview.height
+        );
+      }
+    },
+    []
+  );
+
+  const flushPendingGeometryPreview = useCallback(async () => {
+    if (geometryPreviewInFlightRef.current) return;
+    const job = pendingGeometryPreviewRef.current;
+    if (!job) return;
+    pendingGeometryPreviewRef.current = null;
+    if (job.epoch !== geometryPreviewEpochRef.current) return;
+
+    geometryPreviewInFlightRef.current = true;
+    const requestId = ++geometryReqIdRef.current;
+    geometryPreviewActiveReqIdRef.current = requestId;
+
+    const recycleBuf = geometryPreviewRecycleBufRef.current;
+    const expectedBytes =
+      Math.max(1, Math.round(job.outWidth)) * Math.max(1, Math.round(job.outHeight)) * 4;
+    const passedRecycle = recycleBuf && recycleBuf.byteLength === expectedBytes ? recycleBuf : null;
+    if (passedRecycle) {
+      geometryPreviewRecycleBufRef.current = null;
+    }
+
+    try {
+      const res = await runGeometryWorkerWarp(
+        "preview",
+        job.sourceCanvas,
+        job.sourceKey,
+        job.dstToSrc,
+        job.outWidth,
+        job.outHeight,
+        requestId,
+        passedRecycle
+      );
+      if (job.epoch !== geometryPreviewEpochRef.current) {
+        geometryPreviewRecycleBufRef.current = res.rgba;
+        return;
+      }
+      const scratch = getGeometryPreviewScratch();
+      if (scratch.canvas.width !== res.width || scratch.canvas.height !== res.height) {
+        scratch.canvas.width = res.width;
+        scratch.canvas.height = res.height;
+      }
+      const sCtx = scratch.canvas.getContext("2d", { willReadFrequently: true })!;
+      sCtx.putImageData(
+        new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+        0,
+        0
+      );
+      geometryPreviewRecycleBufRef.current = res.rgba;
+      drawGeometryResultToPreview(scratch.canvas, job.baseWidth, job.baseHeight, true);
+    } catch {
+      // Ignore stale or transient worker preview errors
+    } finally {
+      geometryPreviewInFlightRef.current = false;
+      if (pendingGeometryPreviewRef.current) {
+        void flushPendingGeometryPreview();
+      }
+    }
+  }, [drawGeometryResultToPreview, getGeometryPreviewScratch, runGeometryWorkerWarp]);
+
   // Live preview of ALL Edit adjustments and Geometry transforms on a dedicated non-destructive preview canvas layer
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) {
@@ -2185,6 +2467,7 @@ export default function App() {
       );
 
       let sourceForGeo: HTMLCanvasElement | null = null;
+      let geoSourceKey = `preview:${docVersion}:${width}x${height}`;
       if (activeAdj) {
         if (!previewCtxRef.current) {
           previewCtxRef.current = createPreviewAdjustmentContext();
@@ -2198,6 +2481,28 @@ export default function App() {
         const outBuf = previewCtxRef.current.outputBuffer;
         if (outBuf) {
           setHistogram(computeHistogram(outBuf));
+        }
+        const prevMeta = geometryAdjSourceMetaRef.current;
+        if (
+          !prevMeta ||
+          prevMeta.adj !== adj ||
+          prevMeta.adjMaskOnly !== adjMaskOnly ||
+          prevMeta.docVersion !== docVersion ||
+          prevMeta.width !== width ||
+          prevMeta.height !== height
+        ) {
+          const nextRev = (prevMeta?.rev ?? 0) + 1;
+          geometryAdjSourceMetaRef.current = {
+            adj,
+            adjMaskOnly,
+            docVersion,
+            width,
+            height,
+            rev: nextRev
+          };
+          geoSourceKey = `preview-adj:${docVersion}:${maskVersion}:${lutCacheVersion}:${nextRev}:${width}x${height}`;
+        } else {
+          geoSourceKey = `preview-adj:${docVersion}:${maskVersion}:${lutCacheVersion}:${prevMeta.rev}:${width}x${height}`;
         }
         sourceForGeo = preview;
       } else {
@@ -2229,7 +2534,6 @@ export default function App() {
 
       if (!sourceForGeo) return;
 
-      let finalPreview: HTMLCanvasElement = sourceForGeo;
       if (activeGeo) {
         const scaleX = sourceForGeo.width / Math.max(1, currentState.canvas.width);
         const scaleY = sourceForGeo.height / Math.max(1, currentState.canvas.height);
@@ -2247,57 +2551,54 @@ export default function App() {
           return;
         }
         setGeometryError(null);
-        finalPreview = warpPerspectiveCanvas(
-          sourceForGeo,
-          composed.dstToSrc,
-          composed.outWidth,
-          composed.outHeight
-        );
+
+        const isPureAffine = isAffineHomography(composed.srcToDst);
+        if (isPureAffine || typeof Worker === "undefined") {
+          // Cancel any stale projective worker preview before painting synchronously
+          geometryPreviewEpochRef.current += 1;
+          pendingGeometryPreviewRef.current = null;
+          const warpedPreview = warpPerspectiveCanvas(
+            sourceForGeo,
+            composed.dstToSrc,
+            composed.outWidth,
+            composed.outHeight,
+            {
+              srcToDst: composed.srcToDst,
+              scratch: getGeometryPreviewScratch()
+            }
+          );
+          drawGeometryResultToPreview(
+            warpedPreview,
+            currentState.canvas.width,
+            currentState.canvas.height,
+            true
+          );
+          return;
+        }
+
+        // Projective preview: coalesce in single-flight geometry worker
+        pendingGeometryPreviewRef.current = {
+          sourceCanvas: sourceForGeo,
+          sourceKey: geoSourceKey,
+          dstToSrc: composed.dstToSrc,
+          outWidth: composed.outWidth,
+          outHeight: composed.outHeight,
+          baseWidth: currentState.canvas.width,
+          baseHeight: currentState.canvas.height,
+          epoch: geometryPreviewEpochRef.current
+        };
+        void flushPendingGeometryPreview();
+        return;
       }
 
-      if (currentPreview.width !== currentState.canvas.width || currentPreview.height !== currentState.canvas.height) {
-        currentPreview.width = currentState.canvas.width;
-        currentPreview.height = currentState.canvas.height;
-      }
-      const pCtx = currentPreview.getContext("2d", { willReadFrequently: true })!;
-      pCtx.imageSmoothingEnabled = true;
-      pCtx.imageSmoothingQuality = "high";
-      pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
-
-      if (activeGeo) {
-        // Aspect-fit centered inside previewCanvas so non-uniform inscribed crops and expanded boxes never distort
-        const fitScale = Math.min(
-          currentPreview.width / Math.max(1, finalPreview.width),
-          currentPreview.height / Math.max(1, finalPreview.height)
-        );
-        const drawW = finalPreview.width * fitScale;
-        const drawH = finalPreview.height * fitScale;
-        const drawX = (currentPreview.width - drawW) / 2;
-        const drawY = (currentPreview.height - drawH) / 2;
-        pCtx.drawImage(
-          finalPreview,
-          0,
-          0,
-          finalPreview.width,
-          finalPreview.height,
-          drawX,
-          drawY,
-          drawW,
-          drawH
-        );
-      } else {
-        pCtx.drawImage(
-          finalPreview,
-          0,
-          0,
-          finalPreview.width,
-          finalPreview.height,
-          0,
-          0,
-          currentPreview.width,
-          currentPreview.height
-        );
-      }
+      geometryPreviewEpochRef.current += 1;
+      pendingGeometryPreviewRef.current = null;
+      drawGeometryResultToPreview(
+        sourceForGeo,
+        currentState.canvas.width,
+        currentState.canvas.height,
+        false
+      );
     });
 
     return () => {
@@ -2322,7 +2623,10 @@ export default function App() {
     maskVersion,
     lutCacheVersion,
     cancelPreviewFrame,
-    clearEditPreviewCanvas
+    clearEditPreviewCanvas,
+    drawGeometryResultToPreview,
+    flushPendingGeometryPreview,
+    getGeometryPreviewScratch
   ]);
 
   // Hydrate persistent IndexedDB 3D LUT library into synchronous memory cache on startup
@@ -2757,6 +3061,14 @@ export default function App() {
       requestControllerRef.current?.dispose();
       requestControllerRef.current = null;
       maskWorkerRef.current?.terminate();
+      pendingGeometryPreviewRef.current = null;
+      geometryPreviewInFlightRef.current = false;
+      geometryPreviewEpochRef.current += 1;
+      geometryPreviewRecycleBufRef.current = null;
+      geometryPreviewScratchRef.current = null;
+      geometryWorkerSourceKeysRef.current = { preview: null, apply: null };
+      geometryWorkerRef.current?.terminate();
+      geometryWorkerRef.current = null;
       beforeCanvasRef.current = null;
       setResultCanvas(null);
       for (const item of batchItemsRef.current) {
@@ -7773,12 +8085,60 @@ export default function App() {
 
     cancelPreviewFrame();
     clearEditPreviewCanvas();
-    const warped = warpPerspectiveCanvas(
-      base,
-      composed.dstToSrc,
-      composed.outWidth,
-      composed.outHeight
-    );
+
+    const activeDocId = docIdRef.current;
+    const runCancelEpoch = cancelEpochRef.current;
+    let warped: HTMLCanvasElement;
+    let setBusyForWarp = false;
+
+    if (isAffineHomography(composed.srcToDst) || typeof Worker === "undefined") {
+      warped = warpPerspectiveCanvas(
+        base,
+        composed.dstToSrc,
+        composed.outWidth,
+        composed.outHeight,
+        { srcToDst: composed.srcToDst }
+      );
+    } else {
+      setBusyForWarp = true;
+      setBusy(true);
+      setStatus("loading");
+      setProgress(null);
+      setMessage("Applying geometry transform…");
+      try {
+        const applyKey = `apply:${sourceImageVersionRef.current}:${base.width}x${base.height}`;
+        const reqId = ++geometryReqIdRef.current;
+        const res = await runGeometryWorkerWarp(
+          "apply",
+          base,
+          applyKey,
+          composed.dstToSrc,
+          composed.outWidth,
+          composed.outHeight,
+          reqId
+        );
+        if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) {
+          setBusy(false);
+          setStatus("idle");
+          return false;
+        }
+        warped = document.createElement("canvas");
+        warped.width = res.width;
+        warped.height = res.height;
+        warped.getContext("2d", { willReadFrequently: true })!.putImageData(
+          new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+          0,
+          0
+        );
+      } catch (err) {
+        setBusy(false);
+        setStatus("idle");
+        setGeometryError(
+          err instanceof Error ? err.message : "Failed to apply geometry transform."
+        );
+        return false;
+      }
+    }
 
     const parts: string[] = [];
     if (Math.abs(straightenDeg) > 1e-6) {
@@ -7797,12 +8157,12 @@ export default function App() {
       if (hasTransparentPixels && bounds) {
         const clusters = extractRoiClusters(mask, bounds, Number(procRes));
         if (clusters.length > 0) {
-          const activeDocId = docIdRef.current;
-          const runCancelEpoch = cancelEpochRef.current;
           setInferenceError(null);
-          setBusy(true);
-          setStatus("loading");
-          setProgress(null);
+          if (!setBusyForWarp) {
+            setBusy(true);
+            setStatus("loading");
+            setProgress(null);
+          }
 
           const outCanvas = document.createElement("canvas");
           outCanvas.width = warped.width;
@@ -7905,6 +8265,10 @@ export default function App() {
       }
     }
 
+    if (setBusyForWarp) {
+      setBusy(false);
+      setStatus("idle");
+    }
     resetGeometryDraft(false);
     pushDocumentState(warped, {
       id: String(Date.now()),
