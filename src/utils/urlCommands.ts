@@ -33,6 +33,7 @@ const VALID_WORKSPACES = new Set<WorkspaceTab>([
   "expand",
   "enhance",
   "cutout",
+  "generate",
   "batch"
 ]);
 
@@ -113,6 +114,10 @@ const SLUG_ALIASES: Record<string, RouteCommand> = {
   "upscale-4x": { workspace: "enhance", enhanceMode: "span4x" },
   cutout: { workspace: "cutout" },
   "remove-background": { workspace: "cutout" },
+  generate: { workspace: "generate" },
+  txt2img: { workspace: "generate" },
+  "text-to-image": { workspace: "generate" },
+  nitro: { workspace: "generate" },
   batch: { workspace: "batch" }
 };
 
