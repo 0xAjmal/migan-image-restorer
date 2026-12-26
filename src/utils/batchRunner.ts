@@ -212,6 +212,7 @@ export interface BatchQueueItem {
   height: number;
   thumbnailUrl: string;
   outputThumbnailUrl?: string;
+  included: boolean;
   status: BatchItemStatus;
   progress: number;
   stageLabel: string;
@@ -693,6 +694,7 @@ export async function inspectFilesForQueue(
           width: meta.width,
           height: meta.height,
           thumbnailUrl: meta.thumbnailUrl,
+          included: true,
           status: "queued",
           progress: 0,
           stageLabel: "Queued"
@@ -707,6 +709,7 @@ export async function inspectFilesForQueue(
           width: 0,
           height: 0,
           thumbnailUrl: "",
+          included: true,
           status: "error",
           progress: 0,
           stageLabel: "Failed",

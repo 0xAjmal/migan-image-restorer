@@ -114,6 +114,13 @@ import {
   type BatchRecipe,
   type BatchRunSummary
 } from "./utils/batchRunner";
+import {
+  getBatchRunCandidates,
+  getBatchZipExportPlan,
+  isBatchItemIncluded,
+  restoreRemovedBatchItems,
+  type BatchRemovedEntry
+} from "./utils/batchSelection";
 import { drawComparisonCanvas } from "./utils/comparisonCanvas";
 import {
   computeBrushCursorDiameter,
@@ -731,6 +738,9 @@ export default function App() {
   const removedBatchIdsRef = useRef<Set<string>>(new Set());
   const batchAbortRef = useRef<AbortController | null>(null);
   const batchItemsRef = useRef<BatchQueueItem[]>([]);
+  const batchRemoveUndoRef = useRef<{ id: number; entries: BatchRemovedEntry[] } | null>(null);
+  const batchRemoveUndoTimerRef = useRef<number | null>(null);
+  const batchUndoIdRef = useRef<number>(0);
 
   const docRef = useRef<ImageDocument | null>(null);
   const docStatesRef = useRef<
@@ -907,6 +917,10 @@ export default function App() {
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchZipping, setBatchZipping] = useState(false);
   const [addingToBatch, setAddingToBatch] = useState(false);
+  const [batchRemoveUndo, setBatchRemoveUndo] = useState<{
+    id: number;
+    entries: BatchRemovedEntry[];
+  } | null>(null);
   const [batchTelemetry, setBatchTelemetry] = useState<{
     progressPct: number;
     etaMs: number | null;
@@ -2826,6 +2840,17 @@ export default function App() {
       for (const item of batchItemsRef.current) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.outputThumbnailUrl) URL.revokeObjectURL(item.outputThumbnailUrl);
+      }
+      if (batchRemoveUndoTimerRef.current !== null) {
+        window.clearTimeout(batchRemoveUndoTimerRef.current);
+        batchRemoveUndoTimerRef.current = null;
+      }
+      if (batchRemoveUndoRef.current) {
+        for (const entry of batchRemoveUndoRef.current.entries) {
+          if (entry.item.thumbnailUrl) URL.revokeObjectURL(entry.item.thumbnailUrl);
+          if (entry.item.outputThumbnailUrl) URL.revokeObjectURL(entry.item.outputThumbnailUrl);
+        }
+        batchRemoveUndoRef.current = null;
       }
     };
   }, [disposeCutoutPreviewContext, disposePreviewContext]);
@@ -9278,6 +9303,86 @@ export default function App() {
     }
   }
 
+  function clearBatchRemoveUndo(revokeUrls: boolean) {
+    if (batchRemoveUndoTimerRef.current !== null) {
+      window.clearTimeout(batchRemoveUndoTimerRef.current);
+      batchRemoveUndoTimerRef.current = null;
+    }
+    const pending = batchRemoveUndoRef.current;
+    if (pending && revokeUrls) {
+      for (const entry of pending.entries) {
+        if (entry.item.thumbnailUrl) URL.revokeObjectURL(entry.item.thumbnailUrl);
+        if (entry.item.outputThumbnailUrl) URL.revokeObjectURL(entry.item.outputThumbnailUrl);
+      }
+    }
+    batchRemoveUndoRef.current = null;
+    setBatchRemoveUndo(null);
+  }
+
+  function toggleBatchItemIncluded(id: string) {
+    if (batchRunning) return;
+    setBatchItems(prev =>
+      prev.map(item =>
+        item.id === id ? { ...item, included: !isBatchItemIncluded(item) } : item
+      )
+    );
+  }
+
+  function setBatchItemsIncluded(ids: string[], included: boolean) {
+    if (batchRunning || ids.length === 0) return;
+    const idSet = new Set(ids);
+    setBatchItems(prev =>
+      prev.map(item => (idSet.has(item.id) ? { ...item, included } : item))
+    );
+  }
+
+  function removeSelectedBatchItems(ids: string[]) {
+    if (batchRunning || ids.length === 0) return;
+    const idSet = new Set(ids);
+    const current = batchItemsRef.current;
+    const removedEntries: BatchRemovedEntry[] = [];
+    const remaining: BatchQueueItem[] = [];
+    current.forEach((item, index) => {
+      if (idSet.has(item.id)) {
+        removedBatchIdsRef.current.add(item.id);
+        removedEntries.push({ item, index });
+      } else {
+        remaining.push(item);
+      }
+    });
+    if (removedEntries.length === 0) return;
+    clearBatchRemoveUndo(true);
+    setBatchItems(remaining);
+    const nextUndo = {
+      id: ++batchUndoIdRef.current,
+      entries: removedEntries
+    };
+    batchRemoveUndoRef.current = nextUndo;
+    setBatchRemoveUndo(nextUndo);
+    batchRemoveUndoTimerRef.current = window.setTimeout(() => {
+      clearBatchRemoveUndo(true);
+    }, 8000);
+  }
+
+  function undoRemoveBatchItems() {
+    if (batchRunning) return;
+    const pending = batchRemoveUndoRef.current;
+    if (!pending) return;
+    clearBatchRemoveUndo(false);
+    for (const entry of pending.entries) {
+      removedBatchIdsRef.current.delete(entry.item.id);
+    }
+    setBatchItems(prev => restoreRemovedBatchItems(prev, pending.entries));
+    setStatus("ready");
+    setMessage(
+      `Restored ${pending.entries.length} ${pending.entries.length === 1 ? "item" : "items"} to batch queue.`
+    );
+  }
+
+  function dismissBatchRemoveUndo() {
+    clearBatchRemoveUndo(true);
+  }
+
   function removeBatchItem(id: string) {
     removedBatchIdsRef.current.add(id);
     setBatchItems(prev => {
@@ -9292,6 +9397,7 @@ export default function App() {
     if (batchRunning) return;
     batchImportGenRef.current += 1;
     removedBatchIdsRef.current.clear();
+    clearBatchRemoveUndo(true);
     setBatchItems(prev => {
       for (const item of prev) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
@@ -9494,13 +9600,17 @@ export default function App() {
     const current = batchItemsRef.current;
     if (current.length === 0) return;
     const currentHash = computeRecipeHash(batchRecipe);
-    const pending = current.filter(
-      i => i.status !== "done" || isBatchItemOutdated(i, currentHash)
+    const { includedItems, pendingItems, shouldResetIncluded } = getBatchRunCandidates(
+      current,
+      currentHash
     );
-    if (pending.length > 0) {
-      void executeBatchRun(pending, current);
-    } else {
+    if (includedItems.length === 0) return;
+    if (pendingItems.length > 0) {
+      void executeBatchRun(pendingItems, current);
+    } else if (shouldResetIncluded) {
+      const includedIds = new Set(includedItems.map(i => i.id));
       const reset = current.map(i => {
+        if (!includedIds.has(i.id)) return i;
         if (i.outputThumbnailUrl) URL.revokeObjectURL(i.outputThumbnailUrl);
         return {
           ...i,
@@ -9513,8 +9623,9 @@ export default function App() {
           outputThumbnailUrl: undefined
         };
       });
+      const toRun = reset.filter(i => includedIds.has(i.id));
       setBatchItems(reset);
-      void executeBatchRun(reset, reset);
+      void executeBatchRun(toRun, reset);
     }
   }
 
@@ -9605,15 +9716,15 @@ export default function App() {
 
   async function downloadBatchZip() {
     const currentHash = computeRecipeHash(batchRecipe);
-    const hasOutdated = batchItemsRef.current.some(i => isBatchItemOutdated(i, currentHash));
-    if (hasOutdated) {
+    const { hasOutdatedIncluded, readyItems: ready } = getBatchZipExportPlan(
+      batchItemsRef.current,
+      currentHash
+    );
+    if (hasOutdatedIncluded) {
       setStatus("error");
-      setMessage("Recipe changed since the last run. Re-run outdated items before downloading ZIP.");
+      setMessage("Recipe changed since the last run. Re-run outdated selected items before downloading ZIP.");
       return;
     }
-    const ready = batchItemsRef.current.filter(
-      (i): i is BatchQueueItem & { outputBlob: Blob } => i.status === "done" && Boolean(i.outputBlob)
-    );
     if (ready.length === 0 || batchZipping) return;
     setBatchZipping(true);
     try {
@@ -10620,6 +10731,7 @@ export default function App() {
 
   const anyBusy = busy || batchRunning || prefetchingModel;
   const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
+  const batchIncludedCount = batchItems.filter(isBatchItemIncluded).length;
 
   const saveStatusLabel =
     saveStatus === "saving"
@@ -11113,10 +11225,14 @@ export default function App() {
               <div className="file-meta">
                 <strong>
                   {batchItems.length > 0
-                    ? `${batchItems.length} ${batchItems.length === 1 ? "image" : "images"} queued · ${formatBytes(batchTotalBytes)}`
+                    ? `${batchItems.length} ${batchItems.length === 1 ? "image" : "images"} queued · ${batchIncludedCount} selected`
                     : "No images queued"}
                 </strong>
-                <span>PNG · JPG · WEBP · BMP</span>
+                <span>
+                  {batchItems.length > 0
+                    ? `PNG · JPG · WEBP · BMP · ${formatBytes(batchTotalBytes)}`
+                    : "PNG · JPG · WEBP · BMP"}
+                </span>
               </div>
             </div>
           ) : (
@@ -11631,6 +11747,9 @@ export default function App() {
             progressPct={batchTelemetry?.progressPct ?? null}
             etaLabel={formatBatchEta(batchTelemetry?.etaMs ?? null)}
             onAddFiles={files => { void addBatchFiles(files); }}
+            onToggleItemIncluded={toggleBatchItemIncluded}
+            onSetItemsIncluded={setBatchItemsIncluded}
+            onRemoveSelected={removeSelectedBatchItems}
             onRemoveItem={removeBatchItem}
             onRetryItem={retryBatchItem}
             onRetryFailed={() => retryFailedBatchItems()}
@@ -15732,7 +15851,7 @@ export default function App() {
         onDeleteProject={id => { void deleteSavedProject(id); }}
         onImportClick={() => kromaFileRef.current?.click()}
       />
-      {((!showStatusLine && statusToast) || (deletedProjectUndo && !showProjectsDrawer)) && (
+      {((!showStatusLine && statusToast) || (deletedProjectUndo && !showProjectsDrawer) || (batchRemoveUndo && workspace === "batch")) && (
         <div className="toast-stack">
           {!showStatusLine && statusToast && (
             <StatusToast
@@ -15742,6 +15861,42 @@ export default function App() {
               timingMode={statusToastTimingMode}
               onDismiss={() => setStatusToast(null)}
             />
+          )}
+          {batchRemoveUndo && workspace === "batch" && (
+            <div
+              className="undo-toast batch-undo-toast"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <div className="undo-toast-body">
+                <div className="undo-toast-msg">
+                  <span className="batch-undo-icon" aria-hidden="true">i</span>
+                  <span className="undo-toast-name">
+                    Removed {batchRemoveUndo.entries.length}{" "}
+                    {batchRemoveUndo.entries.length === 1 ? "item" : "items"}
+                  </span>
+                </div>
+                <div className="undo-toast-actions">
+                  <button
+                    type="button"
+                    className="undo-toast-btn"
+                    onClick={undoRemoveBatchItems}
+                    disabled={batchRunning}
+                  >
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    className="status-toast-close"
+                    aria-label="Dismiss notification"
+                    onClick={dismissBatchRemoveUndo}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
           {deletedProjectUndo && !showProjectsDrawer && (
             <div
