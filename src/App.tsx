@@ -94,7 +94,7 @@ import {
   computeRecipeHash,
   decodeFileToCanvas,
   formatBatchEta,
-  inspectFileForQueue,
+  inspectFilesForQueue,
   isBatchItemOutdated,
   type BatchItemUpdate,
   type BatchQueueItem,
@@ -705,6 +705,8 @@ export default function App() {
   const toleranceRafRef = useRef<number | null>(null);
   const docIdRef = useRef<number>(0);
   const batchIdRef = useRef<number>(0);
+  const batchImportGenRef = useRef<number>(0);
+  const removedBatchIdsRef = useRef<Set<string>>(new Set());
   const batchAbortRef = useRef<AbortController | null>(null);
   const batchItemsRef = useRef<BatchQueueItem[]>([]);
 
@@ -9041,47 +9043,49 @@ export default function App() {
       return;
     }
 
-    const newItems: BatchQueueItem[] = [];
-    for (const file of incoming) {
-      const id = `batch-${++batchIdRef.current}`;
-      try {
-        const meta = await inspectFileForQueue(file);
-        newItems.push({
-          id,
-          file,
-          name: file.name,
-          fileSize: file.size,
-          width: meta.width,
-          height: meta.height,
-          thumbnailUrl: meta.thumbnailUrl,
-          status: "queued",
-          progress: 0,
-          stageLabel: "Queued"
-        });
-      } catch (err) {
-        newItems.push({
-          id,
-          file,
-          name: file.name,
-          fileSize: file.size,
-          width: 0,
-          height: 0,
-          thumbnailUrl: "",
-          status: "error",
-          progress: 0,
-          stageLabel: "Failed",
-          error: err instanceof Error ? err.message : `Could not decode "${file.name}".`
+    const importGen = batchImportGenRef.current;
+    const entries = incoming.map(file => ({
+      id: `batch-${++batchIdRef.current}`,
+      file
+    }));
+
+    await inspectFilesForQueue(entries, {
+      isCancelled: () => batchImportGenRef.current !== importGen,
+      onBatchReady: readyBatch => {
+        if (batchImportGenRef.current !== importGen) {
+          for (const item of readyBatch) {
+            if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+          }
+          return;
+        }
+        const activeBatch: BatchQueueItem[] = [];
+        for (const item of readyBatch) {
+          if (removedBatchIdsRef.current.has(item.id)) {
+            if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+          } else {
+            activeBatch.push(item);
+          }
+        }
+        if (activeBatch.length === 0) return;
+        setBatchItems(prev => {
+          const existingIds = new Set(prev.map(item => item.id));
+          const uniqueItems = activeBatch.filter(item => !existingIds.has(item.id));
+          if (uniqueItems.length === 0) return prev;
+          return [...prev, ...uniqueItems];
         });
       }
+    });
+
+    if (batchImportGenRef.current !== importGen) {
+      return;
     }
 
-    setBatchItems(prev => [...prev, ...newItems]);
     setStatus("ready");
     const skippedNote =
       skippedCount > 0
         ? ` (skipped ${skippedCount} unsupported ${skippedCount === 1 ? "file" : "files"})`
         : "";
-    setMessage(`Added ${newItems.length} ${newItems.length === 1 ? "image" : "images"} to batch queue${skippedNote}.`);
+    setMessage(`Added ${entries.length} ${entries.length === 1 ? "image" : "images"} to batch queue${skippedNote}.`);
   }
 
   function handleDroppedFiles(fileList: FileList | readonly File[] | null | undefined) {
@@ -9190,6 +9194,7 @@ export default function App() {
   }
 
   function removeBatchItem(id: string) {
+    removedBatchIdsRef.current.add(id);
     setBatchItems(prev => {
       const target = prev.find(item => item.id === id);
       if (target?.thumbnailUrl) URL.revokeObjectURL(target.thumbnailUrl);
@@ -9200,6 +9205,8 @@ export default function App() {
 
   function clearBatchQueue() {
     if (batchRunning) return;
+    batchImportGenRef.current += 1;
+    removedBatchIdsRef.current.clear();
     setBatchItems(prev => {
       for (const item of prev) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
