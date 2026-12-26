@@ -8,6 +8,7 @@ import {
   NITRO_RESOLUTION,
   NITRO_SCHEDULER,
   NITRO_SEQ_LEN,
+  NITRO_STEP_OPTIONS,
   NITRO_STYLE_PRESETS,
   NITRO_TOTAL_BYTES,
   hasStyleInPrompt,
@@ -24,6 +25,7 @@ interface GenerateWorkspaceProps {
 
 interface NitroResultMeta {
   seed: number;
+  steps: number;
   prompt: string;
   width: number;
   height: number;
@@ -64,6 +66,7 @@ export function shouldTriggerPromptSubmit(
 
 export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWorkspaceProps) {
   const [prompt, setPrompt] = useState<string>(NITRO_PROMPT_PRESETS[0].prompt);
+  const [steps, setSteps] = useState<number>(NITRO_SCHEDULER.steps);
   const [seed, setSeed] = useState<number>(() => generateRandomSeed());
   const [seedLocked, setSeedLocked] = useState<boolean>(false);
   const [engine, setEngine] = useState<InferenceEngine>(defaultEngine);
@@ -77,7 +80,12 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
   const workerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
   const validateReqIdRef = useRef<number>(0);
-  const pendingRunRef = useRef<{ requestId: number; seed: number; prompt: string } | null>(null);
+  const pendingRunRef = useRef<{
+    requestId: number;
+    seed: number;
+    steps: number;
+    prompt: string;
+  } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const tokenEstimate = useMemo(() => estimatePromptTokens(prompt, NITRO_SEQ_LEN), [prompt]);
@@ -147,6 +155,7 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
               ? Math.floor(resultSeedFromWorker)
               : (pending?.seed ?? 0);
           const resolvedPrompt = pending?.prompt ?? "";
+          const resolvedSteps = pending?.steps ?? NITRO_SCHEDULER.steps;
           const canvas = canvasRef.current;
           if (canvas) {
             canvas.width = width;
@@ -163,6 +172,7 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
               if (blob) {
                 setResult({
                   seed: resolvedSeed,
+                  steps: resolvedSteps,
                   prompt: resolvedPrompt,
                   width,
                   height,
@@ -234,12 +244,13 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
     setStatusMessage("Starting Nitro-E generator...");
     const requestId = reqIdRef.current + 1;
     reqIdRef.current = requestId;
-    pendingRunRef.current = { requestId, seed: runSeed, prompt: trimmed };
+    pendingRunRef.current = { requestId, seed: runSeed, steps, prompt: trimmed };
     ensureWorker().postMessage({
       type: "generate",
       requestId,
       prompt: trimmed,
       seed: runSeed,
+      steps,
       engine
     });
   };
@@ -279,7 +290,7 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
     if (!result) return;
     const exportBlob = await embedPngParametersBlob(result.blob, {
       prompt: result.prompt,
-      steps: NITRO_SCHEDULER.steps,
+      steps: result.steps,
       seed: result.seed,
       width: result.width,
       height: result.height,
@@ -307,7 +318,7 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
             <span>GENERATE · NITRO-E 512PX</span>
             <div className="head-right">
               <span>
-                {NITRO_RESOLUTION} × {NITRO_RESOLUTION} · 4 steps · On-device
+                {NITRO_RESOLUTION} × {NITRO_RESOLUTION} · {steps} steps · On-device
               </span>
             </div>
           </div>
@@ -522,6 +533,23 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
               </select>
             </label>
             <div className="slider-field">
+              <span>Sampling Steps ({steps})</span>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "6px" }}>
+                {NITRO_STEP_OPTIONS.map(opt => (
+                  <button
+                    key={opt}
+                    type="button"
+                    className={steps === opt ? "primary small-btn" : "subtle small-btn"}
+                    aria-pressed={steps === opt}
+                    disabled={running}
+                    onClick={() => setSteps(opt)}
+                  >
+                    {opt} steps
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="slider-field">
               <label htmlFor="nitro-seed-input">Seed</label>
               <div className="gen-seed-row">
                 <input
@@ -583,6 +611,9 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
                   ? "Seed locked. Reuses this seed each run."
                   : "Auto-randomizes each run. Lock to reuse seed."}
               </div>
+            </div>
+            <div style={{ fontSize: "11px", color: "var(--text-muted)", lineHeight: 1.4 }}>
+              Nitro-E is CFG-distilled (guidance_scale = 0), so negative prompts have no effect.
             </div>
           </div>
 
