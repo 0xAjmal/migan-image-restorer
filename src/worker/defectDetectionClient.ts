@@ -3,7 +3,7 @@ import {
   type DefectDetectionOptions,
   type DefectDetectionResult
 } from "../utils/defectDetection";
-import type { MaskWorkerRequest, MaskWorkerResponse } from "./maskWorker";
+import { sendMaskWorkerSourceRequest, type MaskWorkerTarget } from "./maskWorkerClient";
 
 export interface DefectDetectionCanvasLike {
   width: number;
@@ -14,13 +14,7 @@ export interface DefectDetectionCanvasLike {
   ): Pick<CanvasRenderingContext2D, "getImageData"> | null;
 }
 
-export interface DefectDetectionWorkerLike {
-  addEventListener(type: "message", listener: (event: MessageEvent<MaskWorkerResponse>) => void): void;
-  addEventListener(type: "error", listener: (event: ErrorEvent) => void): void;
-  removeEventListener(type: "message", listener: (event: MessageEvent<MaskWorkerResponse>) => void): void;
-  removeEventListener(type: "error", listener: (event: ErrorEvent) => void): void;
-  postMessage(message: MaskWorkerRequest, transfer?: Transferable[]): void;
-}
+export type DefectDetectionWorkerLike = MaskWorkerTarget;
 
 export interface ExecuteDefectDetectionParams<
   TCanvas extends DefectDetectionCanvasLike = HTMLCanvasElement,
@@ -29,7 +23,6 @@ export interface ExecuteDefectDetectionParams<
   base: TCanvas;
   options: DefectDetectionOptions;
   requestId: number;
-  retried?: boolean;
   getMaskWorker: () => TWorker;
   syncWorkerSourceImage: (worker: TWorker, base: TCanvas, imageVersion: number) => void;
   getSourceImageVersion: () => number;
@@ -49,7 +42,6 @@ export function executeDefectDetection<
     base,
     options,
     requestId,
-    retried = false,
     getMaskWorker,
     syncWorkerSourceImage,
     getSourceImageVersion,
@@ -64,43 +56,13 @@ export function executeDefectDetection<
     return Promise.resolve(detectSync(data, width, height, options));
   }
 
-  return new Promise((resolve, reject) => {
-    const worker = getMaskWorker();
-    const imageVersion = getSourceImageVersion();
-    syncWorkerSourceImage(worker, base, imageVersion);
-    const onMessage = (event: MessageEvent<MaskWorkerResponse>) => {
-      const msg = event.data;
-      if (!("requestId" in msg) || msg.requestId !== requestId) return;
-      worker.removeEventListener("message", onMessage);
-      worker.removeEventListener("error", onError);
-      if (msg.type === "patchResult") {
-        resolve({
-          patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
-          regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
-        });
-      } else if (msg.type === "error") {
-        if (msg.code === "IMAGE_VERSION_MISMATCH") {
-          resetWorkerImageVersion();
-          if (!retried && getSourceImageVersion() === imageVersion) {
-            executeDefectDetection({
-              ...params,
-              retried: true
-            }).then(resolve, reject);
-            return;
-          }
-        }
-        reject(new Error(msg.message));
-      }
-    };
-    const onError = (err: ErrorEvent) => {
-      worker.removeEventListener("message", onMessage);
-      worker.removeEventListener("error", onError);
-      resetWorkerImageVersion();
-      reject(new Error(err.message || "Mask worker failed."));
-    };
-    worker.addEventListener("message", onMessage);
-    worker.addEventListener("error", onError);
-    worker.postMessage({
+  const worker = getMaskWorker();
+  return sendMaskWorkerSourceRequest({
+    worker,
+    getCurrentImageVersion: getSourceImageVersion,
+    syncSourceImage: (_worker, imageVersion) => syncWorkerSourceImage(worker, base, imageVersion),
+    onResetWorkerImageVersion: resetWorkerImageVersion,
+    buildRequest: imageVersion => ({
       type: "detectDefects",
       requestId,
       imageVersion,
@@ -109,6 +71,9 @@ export function executeDefectDetection<
       maxSize: options.maxSize,
       scratchBoost: options.scratchBoost,
       scopeRect: options.scopeRect ?? null
-    });
-  });
+    })
+  }).then(msg => ({
+    patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
+    regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
+  }));
 }
