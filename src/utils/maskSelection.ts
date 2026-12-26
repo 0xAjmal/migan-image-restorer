@@ -1,4 +1,4 @@
-import type { MorphOp, SelectionMode } from "../types/document";
+import type { MorphOp, Point, SelectionMode } from "../types/document";
 import type { Rect } from "./maskRoi";
 
 export interface MaskPatch {
@@ -481,8 +481,8 @@ function dilateBinaryDisk(src: Uint8Array, w: number, h: number, radius: number)
 /**
  * Separable sliding-window box blur on a 0..255 grayscale array, O(w * h) independent of radius.
  */
-function boxBlurGray(src: Uint8Array, w: number, h: number, radius: number): Uint8Array {
-  const r = Math.max(1, Math.min(24, Math.round(radius)));
+function boxBlurGray(src: Uint8Array, w: number, h: number, radius: number, maxRadius = 24): Uint8Array {
+  const r = Math.max(1, Math.min(maxRadius, Math.round(radius)));
   const tmp = new Uint8Array(w * h);
   const out = new Uint8Array(w * h);
 
@@ -831,4 +831,351 @@ export function applyMorphToCanvas(
     ? { x: rx + localBounds.x, y: ry + localBounds.y, w: localBounds.w, h: localBounds.h }
     : null;
   return { dirtyRect, nextBounds };
+}
+
+export const MAX_CONTINUOUS_FEATHER_RADIUS = 100;
+
+/**
+ * Computes the bounded dirty rect for continuous feathering so blur computation
+ * only touches the neighborhood around existing selected pixels.
+ */
+export function computeFeatherDirtyRect(
+  bounds: Rect | null,
+  width: number,
+  height: number,
+  radius: number
+): Rect | null {
+  if (!bounds || width <= 0 || height <= 0) return null;
+  const r = Math.max(0, Math.min(MAX_CONTINUOUS_FEATHER_RADIUS, Math.round(radius)));
+  if (r <= 0) return null;
+  // 3 passes of separable box blur expand support by up to 3 * passRadius
+  const passR = Math.max(1, Math.round(r * 0.5));
+  const pad = passR * 3 + 2;
+  const rx = Math.max(0, Math.floor(bounds.x) - pad);
+  const ry = Math.max(0, Math.floor(bounds.y) - pad);
+  const rx2 = Math.min(width, Math.ceil(bounds.x + bounds.w) + pad);
+  const ry2 = Math.min(height, Math.ceil(bounds.y + bounds.h) + pad);
+  const rw = rx2 - rx;
+  const rh = ry2 - ry;
+  if (rw <= 0 || rh <= 0) return null;
+  return { x: rx, y: ry, w: rw, h: rh };
+}
+
+/**
+ * Applies continuous 0..255 Gaussian-approximated feathering (3-pass separable box blur)
+ * to a cropped grayscale mask RGBA ROI WITHOUT binary 128 thresholding.
+ * Convention: 0 = fully selected, 255 = unmasked.
+ */
+export function applyFeatherToRoiRgba(
+  roiRgba: Uint8ClampedArray,
+  rw: number,
+  rh: number,
+  radius: number
+): { rgba: Uint8ClampedArray; localBounds: Rect | null } {
+  if (rw <= 0 || rh <= 0) {
+    return { rgba: new Uint8ClampedArray(0), localBounds: null };
+  }
+
+  const r = Math.max(0, Math.min(MAX_CONTINUOUS_FEATHER_RADIUS, Math.round(radius)));
+  const total = rw * rh;
+  const out = new Uint8ClampedArray(total * 4);
+
+  if (r <= 0) {
+    out.set(roiRgba);
+    return { rgba: out, localBounds: computeMaskBoundsFromRgba(out, rw, rh) };
+  }
+
+  const gray = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    gray[i] = roiRgba[i * 4];
+  }
+
+  // Three passes of O(N) sliding-window box blur closely approximate a continuous Gaussian blur
+  const passR = Math.max(1, Math.round(r * 0.5));
+  const pass1 = boxBlurGray(gray, rw, rh, passR, MAX_CONTINUOUS_FEATHER_RADIUS);
+  const pass2 = boxBlurGray(pass1, rw, rh, passR, MAX_CONTINUOUS_FEATHER_RADIUS);
+  const blurred = boxBlurGray(pass2, rw, rh, passR, MAX_CONTINUOUS_FEATHER_RADIUS);
+
+  let minX = rw;
+  let minY = rh;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < rh; y++) {
+    const row = y * rw;
+    for (let x = 0; x < rw; x++) {
+      const val = blurred[row + x];
+      const off = (row + x) * 4;
+      out[off] = val;
+      out[off + 1] = val;
+      out[off + 2] = val;
+      out[off + 3] = 255;
+      if (val < 250) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  const localBounds =
+    maxX >= minX && maxY >= minY
+      ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 }
+      : null;
+
+  return { rgba: out, localBounds };
+}
+
+/**
+ * Applies continuous 0..255 feathering to a full grayscale mask RGBA buffer.
+ * Preserves smooth grayscale transitions (no binary 128 threshold).
+ */
+export function applyFeatherToMaskRgba(
+  maskRgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  radius: number,
+  knownBounds?: Rect | null
+): { rgba: Uint8ClampedArray; dirtyRect: Rect | null; nextBounds: Rect | null } {
+  const out = new Uint8ClampedArray(maskRgba);
+  const bounds = knownBounds !== undefined ? knownBounds : computeMaskBoundsFromRgba(maskRgba, width, height);
+  const r = Math.max(0, Math.min(MAX_CONTINUOUS_FEATHER_RADIUS, Math.round(radius)));
+  if (!bounds || r <= 0) {
+    return { rgba: out, dirtyRect: null, nextBounds: bounds };
+  }
+
+  const dirtyRect = computeFeatherDirtyRect(bounds, width, height, r);
+  if (!dirtyRect) {
+    return { rgba: out, dirtyRect: null, nextBounds: bounds };
+  }
+
+  const { x: rx, y: ry, w: rw, h: rh } = dirtyRect;
+  const roi = new Uint8ClampedArray(rw * rh * 4);
+  const rowBytes = rw * 4;
+  for (let y = 0; y < rh; y++) {
+    const srcStart = ((ry + y) * width + rx) * 4;
+    roi.set(maskRgba.subarray(srcStart, srcStart + rowBytes), y * rowBytes);
+  }
+
+  const { rgba: featheredRoi, localBounds } = applyFeatherToRoiRgba(roi, rw, rh, r);
+  for (let y = 0; y < rh; y++) {
+    const dstStart = ((ry + y) * width + rx) * 4;
+    out.set(featheredRoi.subarray(y * rowBytes, (y + 1) * rowBytes), dstStart);
+  }
+
+  const nextBounds = localBounds
+    ? { x: rx + localBounds.x, y: ry + localBounds.y, w: localBounds.w, h: localBounds.h }
+    : null;
+  return { rgba: out, dirtyRect, nextBounds };
+}
+
+/**
+ * Applies continuous 0..255 feathering directly onto a mask CanvasRenderingContext2D.
+ */
+export function applyFeatherToCanvas(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  radius: number,
+  knownBounds?: Rect | null
+): { dirtyRect: Rect | null; nextBounds: Rect | null } {
+  const r = Math.max(0, Math.min(MAX_CONTINUOUS_FEATHER_RADIUS, Math.round(radius)));
+  if (width <= 0 || height <= 0 || r <= 0) {
+    return { dirtyRect: null, nextBounds: knownBounds ?? null };
+  }
+
+  if (knownBounds) {
+    const dirtyRect = computeFeatherDirtyRect(knownBounds, width, height, r);
+    if (!dirtyRect) return { dirtyRect: null, nextBounds: null };
+    const roiImg = ctx.getImageData(dirtyRect.x, dirtyRect.y, dirtyRect.w, dirtyRect.h);
+    const { rgba, localBounds } = applyFeatherToRoiRgba(roiImg.data, dirtyRect.w, dirtyRect.h, r);
+    roiImg.data.set(rgba);
+    ctx.putImageData(roiImg, dirtyRect.x, dirtyRect.y);
+    const nextBounds = localBounds
+      ? { x: dirtyRect.x + localBounds.x, y: dirtyRect.y + localBounds.y, w: localBounds.w, h: localBounds.h }
+      : null;
+    return { dirtyRect, nextBounds };
+  }
+
+  const fullImg = ctx.getImageData(0, 0, width, height);
+  const bounds = computeMaskBoundsFromRgba(fullImg.data, width, height);
+  const dirtyRect = computeFeatherDirtyRect(bounds, width, height, r);
+  if (!dirtyRect) return { dirtyRect: null, nextBounds: bounds };
+
+  const { x: rx, y: ry, w: rw, h: rh } = dirtyRect;
+  const roi = new Uint8ClampedArray(rw * rh * 4);
+  const rowBytes = rw * 4;
+  for (let y = 0; y < rh; y++) {
+    const srcStart = ((ry + y) * width + rx) * 4;
+    roi.set(fullImg.data.subarray(srcStart, srcStart + rowBytes), y * rowBytes);
+  }
+  const { rgba, localBounds } = applyFeatherToRoiRgba(roi, rw, rh, r);
+  for (let y = 0; y < rh; y++) {
+    const dstStart = ((ry + y) * width + rx) * 4;
+    fullImg.data.set(rgba.subarray(y * rowBytes, (y + 1) * rowBytes), dstStart);
+  }
+  ctx.putImageData(fullImg, 0, 0, rx, ry, rw, rh);
+  const nextBounds = localBounds
+    ? { x: rx + localBounds.x, y: ry + localBounds.y, w: localBounds.w, h: localBounds.h }
+    : null;
+  return { dirtyRect, nextBounds };
+}
+
+/**
+ * Generates a continuous 0..255 grayscale linear gradient mask RGBA buffer.
+ * Convention: 0 = fully selected (at `start`), 255 = unmasked (at `end`).
+ * Smoothstep interpolation creates natural feathered transitions with no binary 128 edges.
+ */
+export function generateLinearGradientMaskRgba(
+  width: number,
+  height: number,
+  start: Point,
+  end: Point,
+  feather = 0,
+  inverted = false
+): Uint8ClampedArray {
+  if (width <= 0 || height <= 0) return new Uint8ClampedArray(0);
+  const out = new Uint8ClampedArray(width * height * 4);
+
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const len = Math.hypot(dx, dy);
+  const safeFeather = Math.max(0, Number.isFinite(feather) ? feather : 0);
+
+  if (len < 1e-4) {
+    const v = inverted ? 255 : 0;
+    for (let i = 0; i < out.length; i += 4) {
+      out[i] = v;
+      out[i + 1] = v;
+      out[i + 2] = v;
+      out[i + 3] = 255;
+    }
+    return out;
+  }
+
+  const ux = dx / len;
+  const uy = dy / len;
+  // Feather expands the transition band symmetrically around [0, len]
+  const tStart = -safeFeather;
+  const tSpan = Math.max(1e-4, len + safeFeather * 2);
+  const invSpan = 1 / tSpan;
+
+  for (let y = 0; y < height; y++) {
+    const relY = y - start.y;
+    const rowOff = y * width;
+    for (let x = 0; x < width; x++) {
+      const proj = (x - start.x) * ux + relY * uy;
+      let t = (proj - tStart) * invSpan;
+      if (t <= 0) t = 0;
+      else if (t >= 1) t = 1;
+      // Smoothstep falloff for continuous transition
+      const s = t * t * (3 - 2 * t);
+      const val = inverted ? Math.round((1 - s) * 255) : Math.round(s * 255);
+      const off = (rowOff + x) * 4;
+      out[off] = val;
+      out[off + 1] = val;
+      out[off + 2] = val;
+      out[off + 3] = 255;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Renders a continuous 0..255 grayscale linear gradient mask onto a CanvasRenderingContext2D.
+ */
+export function applyLinearGradientToCanvas(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  start: Point,
+  end: Point,
+  feather = 0,
+  inverted = false
+): { dirtyRect: Rect | null; nextBounds: Rect | null } {
+  if (width <= 0 || height <= 0) {
+    return { dirtyRect: null, nextBounds: null };
+  }
+  const rgba = generateLinearGradientMaskRgba(width, height, start, end, feather, inverted);
+  const img = ctx.createImageData(width, height);
+  img.data.set(rgba);
+  ctx.putImageData(img, 0, 0);
+  const full: Rect = { x: 0, y: 0, w: width, h: height };
+  const nextBounds = computeMaskBoundsFromRgba(rgba, width, height);
+  return { dirtyRect: full, nextBounds };
+}
+
+/**
+ * Generates a continuous 0..255 grayscale radial gradient mask RGBA buffer.
+ * Convention: 0 = fully selected inside `radius`, smooth continuous falloff across
+ * `[radius, radius + feather]`, 255 = unmasked beyond `radius + feather`.
+ */
+export function generateRadialGradientMaskRgba(
+  width: number,
+  height: number,
+  center: Point,
+  radius: number,
+  feather: number,
+  inverted = false
+): Uint8ClampedArray {
+  if (width <= 0 || height <= 0) return new Uint8ClampedArray(0);
+  const out = new Uint8ClampedArray(width * height * 4);
+
+  const innerR = Math.max(0, Number.isFinite(radius) ? radius : 0);
+  const featherSpan = Math.max(0, Number.isFinite(feather) ? feather : 0);
+  const outerR = innerR + featherSpan;
+  const invSpan = featherSpan > 1e-4 ? 1 / featherSpan : 0;
+
+  for (let y = 0; y < height; y++) {
+    const dy = y - center.y;
+    const dySq = dy * dy;
+    const rowOff = y * width;
+    for (let x = 0; x < width; x++) {
+      const dx = x - center.x;
+      const d = Math.sqrt(dx * dx + dySq);
+      let s: number;
+      if (d <= innerR) {
+        s = 0;
+      } else if (featherSpan <= 1e-4 || d >= outerR) {
+        s = 1;
+      } else {
+        const t = (d - innerR) * invSpan;
+        s = t * t * (3 - 2 * t);
+      }
+      const val = inverted ? Math.round((1 - s) * 255) : Math.round(s * 255);
+      const off = (rowOff + x) * 4;
+      out[off] = val;
+      out[off + 1] = val;
+      out[off + 2] = val;
+      out[off + 3] = 255;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Renders a continuous 0..255 grayscale radial gradient mask onto a CanvasRenderingContext2D.
+ */
+export function applyRadialGradientToCanvas(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  center: Point,
+  radius: number,
+  feather: number,
+  inverted = false
+): { dirtyRect: Rect | null; nextBounds: Rect | null } {
+  if (width <= 0 || height <= 0) {
+    return { dirtyRect: null, nextBounds: null };
+  }
+  const rgba = generateRadialGradientMaskRgba(width, height, center, radius, feather, inverted);
+  const img = ctx.createImageData(width, height);
+  img.data.set(rgba);
+  ctx.putImageData(img, 0, 0);
+  const full: Rect = { x: 0, y: 0, w: width, h: height };
+  const nextBounds = computeMaskBoundsFromRgba(rgba, width, height);
+  return { dirtyRect: full, nextBounds };
 }

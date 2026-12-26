@@ -25,6 +25,7 @@ function getOperationLabel(operation: InferenceErrorState["operation"]): string 
   if (operation === "enhance") return "Enhance";
   if (operation === "cutout") return "Cutout";
   if (operation === "segment") return "Object selection";
+  if (operation === "face_detect") return "Face detection";
   return "Restore";
 }
 
