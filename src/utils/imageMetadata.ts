@@ -341,13 +341,47 @@ function readTiffHeader(tiff: Uint8Array): { le: boolean; ifd0Offset: number } |
   return { le, ifd0Offset };
 }
 
+const MAX_IFD_ENTRIES = 512;
+const MAX_EXIF_PARSE_BYTES = 1024 * 1024; // 1 MiB cumulative value budget
+const MAX_IFD_NODES = 16;
+const MAX_SERIALIZED_EXIF_BYTES = 512 * 1024; // 512 KiB output cap
+
+interface ExifParseBudget {
+  usedBytes: number;
+  maxBytes: number;
+  exceeded: boolean;
+}
+
+interface IfdTraversalState {
+  visitedOffsets: Set<number>;
+  nodeCount: number;
+  maxNodes: number;
+  budget: ExifParseBudget;
+}
+
+function createExifParseBudget(tiffLength: number): ExifParseBudget {
+  return {
+    usedBytes: 0,
+    maxBytes: Math.min(Math.max(tiffLength * 2, 0), MAX_EXIF_PARSE_BYTES),
+    exceeded: false
+  };
+}
+
 function parseIfdEntries(
   tiff: Uint8Array,
   ifdOffset: number,
-  le: boolean
+  le: boolean,
+  options?: { budget?: ExifParseBudget; copyValues?: boolean }
 ): { entries: RawIfdEntry[]; nextIfdOffset: number } | null {
   if (ifdOffset < 8 || ifdOffset + 2 > tiff.length) return null;
+  const budget = options?.budget ?? createExifParseBudget(tiff.length);
+  const copyValues = options?.copyValues ?? true;
+
   const count = readU16(tiff, ifdOffset, le);
+  if (count > MAX_IFD_ENTRIES) {
+    budget.exceeded = true;
+    return null;
+  }
   const tableEnd = ifdOffset + 2 + count * 12;
   if (tableEnd > tiff.length) return null;
 
@@ -361,14 +395,24 @@ function parseIfdEntries(
     if (!typeSize || valueCount > 0x01000000) continue;
 
     const totalSize = valueCount * typeSize;
-    let valueBytes: Uint8Array;
+    let valueStart: number;
     if (totalSize <= 4) {
-      valueBytes = tiff.slice(entryOffset + 8, entryOffset + 8 + totalSize);
+      valueStart = entryOffset + 8;
     } else {
       const valueOffset = readU32(tiff, entryOffset + 8, le);
       if (valueOffset < 8 || valueOffset + totalSize > tiff.length) continue;
-      valueBytes = tiff.slice(valueOffset, valueOffset + totalSize);
+      valueStart = valueOffset;
     }
+
+    if (budget.usedBytes + totalSize > budget.maxBytes) {
+      budget.exceeded = true;
+      return null;
+    }
+    budget.usedBytes += totalSize;
+
+    const valueBytes = copyValues
+      ? tiff.slice(valueStart, valueStart + totalSize)
+      : tiff.subarray(valueStart, valueStart + totalSize);
 
     entries.push({ tag, type, count: valueCount, valueBytes });
   }
@@ -415,7 +459,12 @@ export function parseExifTiff(tiff: Uint8Array): ParsedExifSummary {
   const header = readTiffHeader(tiff);
   if (!header) return { hasGps: false, valid: false };
 
-  const ifd0 = parseIfdEntries(tiff, header.ifd0Offset, header.le);
+  const budget = createExifParseBudget(tiff.length);
+  const visitedOffsets = new Set<number>([header.ifd0Offset]);
+  const ifd0 = parseIfdEntries(tiff, header.ifd0Offset, header.le, {
+    budget,
+    copyValues: false
+  });
   if (!ifd0) return { hasGps: false, valid: false };
 
   const result: ParsedExifSummary = { hasGps: false, valid: true };
@@ -444,10 +493,14 @@ export function parseExifTiff(tiff: Uint8Array): ParsedExifSummary {
         result.copyright = readEntryAscii(entry);
         break;
       case 0x8769:
-        exifIfdOffset = readEntryU32(entry, header.le);
+        if (exifIfdOffset === undefined) {
+          exifIfdOffset = readEntryU32(entry, header.le);
+        }
         break;
       case 0x8825:
-        gpsIfdOffset = readEntryU32(entry, header.le);
+        if (gpsIfdOffset === undefined) {
+          gpsIfdOffset = readEntryU32(entry, header.le);
+        }
         result.hasGps = true;
         break;
       default:
@@ -455,8 +508,13 @@ export function parseExifTiff(tiff: Uint8Array): ParsedExifSummary {
     }
   }
 
-  if (exifIfdOffset !== undefined) {
-    const exifIfd = parseIfdEntries(tiff, exifIfdOffset, header.le);
+  if (exifIfdOffset !== undefined && !visitedOffsets.has(exifIfdOffset)) {
+    visitedOffsets.add(exifIfdOffset);
+    const exifIfd = parseIfdEntries(tiff, exifIfdOffset, header.le, {
+      budget,
+      copyValues: false
+    });
+    if (budget.exceeded) return { hasGps: false, valid: false };
     if (exifIfd) {
       let createDate: string | undefined;
       for (const entry of exifIfd.entries) {
@@ -493,8 +551,13 @@ export function parseExifTiff(tiff: Uint8Array): ParsedExifSummary {
     result.dateTaken = dateTimeFallback;
   }
 
-  if (gpsIfdOffset !== undefined) {
-    const gpsIfd = parseIfdEntries(tiff, gpsIfdOffset, header.le);
+  if (gpsIfdOffset !== undefined && !visitedOffsets.has(gpsIfdOffset)) {
+    visitedOffsets.add(gpsIfdOffset);
+    const gpsIfd = parseIfdEntries(tiff, gpsIfdOffset, header.le, {
+      budget,
+      copyValues: false
+    });
+    if (budget.exceeded) return { hasGps: false, valid: false };
     if (gpsIfd) {
       result.hasGps = gpsIfd.entries.length > 0;
     }
@@ -514,19 +577,35 @@ function buildSubIfdNode(
   tiff: Uint8Array,
   offset: number,
   le: boolean,
-  depth = 0
+  state: IfdTraversalState,
+  depth = 0,
+  allowInterop = false
 ): BuiltIfdNode | null {
-  if (depth > 3) return null;
-  const parsed = parseIfdEntries(tiff, offset, le);
+  if (depth > 3 || state.nodeCount >= state.maxNodes || state.visitedOffsets.has(offset)) {
+    return null;
+  }
+  state.visitedOffsets.add(offset);
+  state.nodeCount += 1;
+
+  const parsed = parseIfdEntries(tiff, offset, le, {
+    budget: state.budget,
+    copyValues: true
+  });
   if (!parsed) return null;
 
   const entries: BuiltIfdNode["entries"] = [];
+  let hasInteropSubIfd = false;
   for (const entry of parsed.entries) {
     if (entry.tag === 0xa005) {
-      // Interop IFD pointer inside Exif Sub-IFD
+      // Interop IFD pointer inside Exif Sub-IFD (at most one per Exif sub-IFD)
+      if (!allowInterop || hasInteropSubIfd) {
+        continue;
+      }
+      hasInteropSubIfd = true;
       const subOffset = readEntryU32(entry, le);
       if (subOffset !== undefined) {
-        const child = buildSubIfdNode(tiff, subOffset, le, depth + 1);
+        const child = buildSubIfdNode(tiff, subOffset, le, state, depth + 1, false);
+        if (state.budget.exceeded) return null;
         if (child && child.entries.length > 0) {
           entries.push({ kind: "subifd", tag: entry.tag, child });
         }
@@ -546,7 +625,11 @@ function buildSubIfdNode(
   return { entries };
 }
 
-function serializeIfdTree(root: BuiltIfdNode, le: boolean): Uint8Array {
+function serializeIfdTree(
+  root: BuiltIfdNode,
+  le: boolean,
+  maxOutputBytes = MAX_SERIALIZED_EXIF_BYTES
+): Uint8Array {
   // Two-pass layout: compute offsets for each IFD table and its out-of-line data
   interface PlannedIfd {
     node: BuiltIfdNode;
@@ -557,10 +640,17 @@ function serializeIfdTree(root: BuiltIfdNode, le: boolean): Uint8Array {
 
   let cursor = 8; // 8-byte TIFF header
 
+  function assertOutputBudget(): void {
+    if (cursor > maxOutputBytes) {
+      throw new Error("Sanitized EXIF payload exceeds maximum output size.");
+    }
+  }
+
   function planNode(node: BuiltIfdNode): PlannedIfd {
     const tableOffset = cursor;
     const tableSize = 2 + node.entries.length * 12 + 4;
     cursor += tableSize;
+    assertOutputBudget();
 
     const dataOffsets = new Map<number, number>();
     const childPlans = new Map<number, PlannedIfd>();
@@ -571,6 +661,7 @@ function serializeIfdTree(root: BuiltIfdNode, le: boolean): Uint8Array {
         if ((cursor & 1) !== 0) cursor += 1;
         dataOffsets.set(i, cursor);
         cursor += entry.valueBytes.length;
+        assertOutputBudget();
       }
     }
 
@@ -578,6 +669,7 @@ function serializeIfdTree(root: BuiltIfdNode, le: boolean): Uint8Array {
       const entry = node.entries[i];
       if (entry.kind === "subifd") {
         if ((cursor & 1) !== 0) cursor += 1;
+        assertOutputBudget();
         childPlans.set(i, planNode(entry.child));
       }
     }
@@ -643,23 +735,44 @@ export function sanitizeExifTiff(
   if (!header) {
     throw new Error("Malformed EXIF TIFF header.");
   }
-  const ifd0 = parseIfdEntries(tiff, header.ifd0Offset, header.le);
+
+  const budget = createExifParseBudget(tiff.length);
+  const traversalState: IfdTraversalState = {
+    visitedOffsets: new Set<number>([header.ifd0Offset]),
+    nodeCount: 1,
+    maxNodes: MAX_IFD_NODES,
+    budget
+  };
+
+  const ifd0 = parseIfdEntries(tiff, header.ifd0Offset, header.le, {
+    budget,
+    copyValues: true
+  });
   if (!ifd0) {
+    if (budget.exceeded) {
+      throw new Error("EXIF metadata exceeds safety budget.");
+    }
     throw new Error("Malformed EXIF IFD0 table.");
   }
 
   const rootEntries: BuiltIfdNode["entries"] = [];
   let hasOrientation = false;
+  let hasExifSubIfd = false;
+  let hasGpsSubIfd = false;
 
   for (const entry of ifd0.entries) {
     if (entry.tag === 0x8825) {
-      // GPSInfoIFDPointer
-      if (options.stripGps) {
+      // GPSInfoIFDPointer (at most one in IFD0)
+      if (options.stripGps || hasGpsSubIfd) {
         continue;
       }
+      hasGpsSubIfd = true;
       const gpsOffset = readEntryU32(entry, header.le);
       if (gpsOffset !== undefined) {
-        const gpsNode = buildSubIfdNode(tiff, gpsOffset, header.le, 1);
+        const gpsNode = buildSubIfdNode(tiff, gpsOffset, header.le, traversalState, 1, false);
+        if (budget.exceeded) {
+          throw new Error("EXIF metadata exceeds safety budget.");
+        }
         if (gpsNode && gpsNode.entries.length > 0) {
           rootEntries.push({ kind: "subifd", tag: 0x8825, child: gpsNode });
         }
@@ -668,10 +781,17 @@ export function sanitizeExifTiff(
     }
 
     if (entry.tag === 0x8769) {
-      // ExifIFDPointer
+      // ExifIFDPointer (at most one in IFD0)
+      if (hasExifSubIfd) {
+        continue;
+      }
+      hasExifSubIfd = true;
       const exifOffset = readEntryU32(entry, header.le);
       if (exifOffset !== undefined) {
-        const exifNode = buildSubIfdNode(tiff, exifOffset, header.le, 1);
+        const exifNode = buildSubIfdNode(tiff, exifOffset, header.le, traversalState, 1, true);
+        if (budget.exceeded) {
+          throw new Error("EXIF metadata exceeds safety budget.");
+        }
         if (exifNode && exifNode.entries.length > 0) {
           rootEntries.push({ kind: "subifd", tag: 0x8769, child: exifNode });
         }
@@ -703,7 +823,8 @@ export function sanitizeExifTiff(
   }
 
   rootEntries.sort((a, b) => a.tag - b.tag);
-  return serializeIfdTree({ entries: rootEntries }, header.le);
+  const maxOutputBytes = Math.min(Math.max(tiff.length * 2, 4096), MAX_SERIALIZED_EXIF_BYTES);
+  return serializeIfdTree({ entries: rootEntries }, header.le, maxOutputBytes);
 }
 
 // ============================================================================

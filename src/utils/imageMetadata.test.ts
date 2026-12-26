@@ -581,4 +581,230 @@ describe("imageMetadata pipeline", () => {
       "Stripping all EXIF, IPTC, XMP & ICC metadata."
     );
   });
+
+  it("rejects overlapping IFD entry slices (Vector A) in parseExifTiff, sanitizeExifTiff, and injectImageMetadata", async () => {
+    // Vector A: 100 IFD0 entries all pointing to offset=8, size=tiff.length-8 (1214B -> 120608B before fix)
+    const entryCount = 100;
+    const totalLen = 8 + 2 + entryCount * 12 + 4; // 1214 bytes
+    const overlapTiff = new Uint8Array(totalLen);
+    const dv = new DataView(overlapTiff.buffer);
+    overlapTiff[0] = 0x49;
+    overlapTiff[1] = 0x49;
+    dv.setUint16(2, 42, true);
+    dv.setUint32(4, 8, true);
+    dv.setUint16(8, entryCount, true);
+
+    const payloadLen = totalLen - 8;
+    for (let i = 0; i < entryCount; i++) {
+      const off = 10 + i * 12;
+      dv.setUint16(off, 0x010e + i, true); // ImageDescription and custom tags
+      dv.setUint16(off + 2, 7, true); // UNDEFINED (1 byte/elem)
+      dv.setUint32(off + 4, payloadLen, true);
+      dv.setUint32(off + 8, 8, true); // all alias offset 8
+    }
+
+    const parsed = parseExifTiff(overlapTiff);
+    expect(parsed.valid).toBe(false);
+
+    expect(() =>
+      sanitizeExifTiff(overlapTiff, { stripGps: true, resetOrientation: true })
+    ).toThrow(/safety budget/i);
+
+    const cleanBlob = new Blob([buildMinimalJpeg().buffer as ArrayBuffer], { type: "image/jpeg" });
+    const res = await injectImageMetadata(
+      cleanBlob,
+      "image/jpeg",
+      {
+        sourceFormat: "image/jpeg",
+        exif: overlapTiff,
+        summary: { hasGps: false, hasExif: true, hasIptc: false, hasIcc: false, hasXmp: false },
+        totalBytes: overlapTiff.length
+      },
+      "strip_gps"
+    );
+    expect(res.injected).toBe(false);
+    expect(res.blob).toBe(cleanBlob);
+    expect(res.fallbackNotice).toContain("malformed");
+  });
+
+  it("bounds cyclic and duplicate 0x8769/0xa005 sub-IFD pointers (Vector B) without amplification", async () => {
+    // Vector B: 10x 0x8769 pointers in IFD0 -> sub-IFD with 10x self-referencing 0xa005 pointers (272B -> 33326B before fix)
+    const ifd0Count = 10;
+    const subCount = 10;
+    const subOffset = 8 + 2 + ifd0Count * 12 + 4; // 134
+    const totalLen = subOffset + 2 + subCount * 12 + 4; // 260 (plus 12B padding -> 272B)
+    const cyclicTiff = new Uint8Array(totalLen + 12);
+    const dv = new DataView(cyclicTiff.buffer);
+    cyclicTiff[0] = 0x49;
+    cyclicTiff[1] = 0x49;
+    dv.setUint16(2, 42, true);
+    dv.setUint32(4, 8, true);
+
+    // IFD0: 10 duplicate 0x8769 pointers all pointing to subOffset
+    dv.setUint16(8, ifd0Count, true);
+    for (let i = 0; i < ifd0Count; i++) {
+      const off = 10 + i * 12;
+      dv.setUint16(off, 0x8769, true);
+      dv.setUint16(off + 2, 4, true); // LONG
+      dv.setUint32(off + 4, 1, true);
+      dv.setUint32(off + 8, subOffset, true);
+    }
+
+    // Sub-IFD: 10 self-referencing 0xa005 pointers pointing back to subOffset
+    dv.setUint16(subOffset, subCount, true);
+    for (let i = 0; i < subCount; i++) {
+      const off = subOffset + 2 + i * 12;
+      dv.setUint16(off, 0xa005, true);
+      dv.setUint16(off + 2, 4, true); // LONG
+      dv.setUint32(off + 4, 1, true);
+      dv.setUint32(off + 8, subOffset, true);
+    }
+
+    const parsed = parseExifTiff(cyclicTiff);
+    expect(parsed.valid).toBe(true);
+
+    const sanitized = sanitizeExifTiff(cyclicTiff, { stripGps: true, resetOrientation: true });
+    expect(sanitized.byteLength).toBeLessThan(cyclicTiff.byteLength * 2);
+
+    const cleanBlob = new Blob([buildMinimalJpeg().buffer as ArrayBuffer], { type: "image/jpeg" });
+    const res = await injectImageMetadata(
+      cleanBlob,
+      "image/jpeg",
+      {
+        sourceFormat: "image/jpeg",
+        exif: cyclicTiff,
+        summary: { hasGps: false, hasExif: true, hasIptc: false, hasIcc: false, hasXmp: false },
+        totalBytes: cyclicTiff.length
+      },
+      "strip_gps"
+    );
+    expect(res.blob.size).toBeLessThan(cleanBlob.size + cyclicTiff.byteLength * 4);
+  });
+
+  it("rejects IFD tables exceeding the entry count cap and payloads exceeding the serialized output cap", () => {
+    // 1. Excessive entry count (> 512)
+    const excessiveCount = 600;
+    const hugeIfd = new Uint8Array(8 + 2 + excessiveCount * 12 + 4);
+    const dv = new DataView(hugeIfd.buffer);
+    hugeIfd[0] = 0x49;
+    hugeIfd[1] = 0x49;
+    dv.setUint16(2, 42, true);
+    dv.setUint32(4, 8, true);
+    dv.setUint16(8, excessiveCount, true);
+
+    expect(parseExifTiff(hugeIfd).valid).toBe(false);
+    expect(() =>
+      sanitizeExifTiff(hugeIfd, { stripGps: true, resetOrientation: true })
+    ).toThrow(/safety budget/i);
+
+    // 2. Output size cap (> 512 KiB): 300 KiB TIFF with 2 aliased 270 KiB entries (540 KiB <= 600 KiB parse budget, > 512 KiB serialize cap)
+    const tiffSize = 300 * 1024;
+    const blobLen = 270 * 1024;
+    const capTiff = new Uint8Array(tiffSize);
+    const capDv = new DataView(capTiff.buffer);
+    capTiff[0] = 0x49;
+    capTiff[1] = 0x49;
+    capDv.setUint16(2, 42, true);
+    capDv.setUint32(4, 8, true);
+    capDv.setUint16(8, 2, true);
+    for (let i = 0; i < 2; i++) {
+      const off = 10 + i * 12;
+      capDv.setUint16(off, 0x927c + i, true);
+      capDv.setUint16(off + 2, 7, true); // UNDEFINED
+      capDv.setUint32(off + 4, blobLen, true);
+      capDv.setUint32(off + 8, 64, true);
+    }
+
+    expect(() =>
+      sanitizeExifTiff(capTiff, { stripGps: true, resetOrientation: true })
+    ).toThrow(/maximum output size/i);
+  });
+
+  it("preserves legitimate IFD0, Exif, Interop (0xa005), and GPS sub-IFDs without regression", () => {
+    // Build a valid LE TIFF with IFD0 (Make + 0x8769 + 0x8825), Exif (DateTimeOriginal + 0xa005),
+    // Interop (0x0001 "R98\0"), and GPS (0x0001 "N\0").
+    const buf = new Uint8Array(1024);
+    const dv = new DataView(buf.buffer);
+    buf[0] = 0x49;
+    buf[1] = 0x49;
+    dv.setUint16(2, 42, true);
+    dv.setUint32(4, 8, true);
+
+    // IFD0 at 8: 3 entries (Make=0x010f, ExifIFD=0x8769, GPSIFD=0x8825)
+    const ifd0End = 8 + 2 + 3 * 12 + 4; // 50
+    const makeBytes = enc.encode("Canon\0");
+    const makeOff = ifd0End; // 50
+    buf.set(makeBytes, makeOff);
+
+    const exifOff = 60;
+    const interopOff = 120;
+    const gpsOff = 160;
+
+    dv.setUint16(8, 3, true);
+    // Entry 0: Make
+    dv.setUint16(10, 0x010f, true);
+    dv.setUint16(12, 2, true);
+    dv.setUint32(14, makeBytes.length, true);
+    dv.setUint32(18, makeOff, true);
+    // Entry 1: ExifIFD
+    dv.setUint16(22, 0x8769, true);
+    dv.setUint16(24, 4, true);
+    dv.setUint32(26, 1, true);
+    dv.setUint32(30, exifOff, true);
+    // Entry 2: GPSIFD
+    dv.setUint16(34, 0x8825, true);
+    dv.setUint16(36, 4, true);
+    dv.setUint32(38, 1, true);
+    dv.setUint32(42, gpsOff, true);
+
+    // Exif sub-IFD at 60: 2 entries (DateTimeOriginal=0x9003, InteropIFD=0xa005)
+    const dateBytes = enc.encode("2025:06:01 12:00:00\0");
+    const dateOff = 92;
+    buf.set(dateBytes, dateOff);
+    dv.setUint16(exifOff, 2, true);
+    dv.setUint16(exifOff + 2, 0x9003, true);
+    dv.setUint16(exifOff + 4, 2, true);
+    dv.setUint32(exifOff + 6, dateBytes.length, true);
+    dv.setUint32(exifOff + 10, dateOff, true);
+    dv.setUint16(exifOff + 14, 0xa005, true);
+    dv.setUint16(exifOff + 16, 4, true);
+    dv.setUint32(exifOff + 18, 1, true);
+    dv.setUint32(exifOff + 22, interopOff, true);
+
+    // Interop sub-IFD at 120: 1 entry (InteropIndex=0x0001 "R98\0")
+    dv.setUint16(interopOff, 1, true);
+    dv.setUint16(interopOff + 2, 0x0001, true);
+    dv.setUint16(interopOff + 4, 2, true);
+    dv.setUint32(interopOff + 6, 4, true);
+    buf.set(enc.encode("R98\0"), interopOff + 10);
+
+    // GPS sub-IFD at 160: 1 entry (GPSLatitudeRef=0x0001 "N\0")
+    dv.setUint16(gpsOff, 1, true);
+    dv.setUint16(gpsOff + 2, 0x0001, true);
+    dv.setUint16(gpsOff + 4, 2, true);
+    dv.setUint32(gpsOff + 6, 2, true);
+    buf.set(enc.encode("N\0"), gpsOff + 10);
+
+    const validTiff = buf.slice(0, 190);
+    const parsedBefore = parseExifTiff(validTiff);
+    expect(parsedBefore.valid).toBe(true);
+    expect(parsedBefore.make).toBe("Canon");
+    expect(parsedBefore.dateTaken).toBe("2025-06-01 12:00:00");
+    expect(parsedBefore.hasGps).toBe(true);
+
+    const stripped = sanitizeExifTiff(validTiff, { stripGps: true, resetOrientation: true });
+    const parsedStripped = parseExifTiff(stripped);
+    expect(parsedStripped.valid).toBe(true);
+    expect(parsedStripped.make).toBe("Canon");
+    expect(parsedStripped.dateTaken).toBe("2025-06-01 12:00:00");
+    expect(parsedStripped.hasGps).toBe(false);
+    expect(parsedStripped.orientation).toBe(1);
+    expect(new TextDecoder("latin1").decode(stripped)).toContain("R98");
+
+    const preserved = sanitizeExifTiff(validTiff, { stripGps: false, resetOrientation: false });
+    const parsedPreserved = parseExifTiff(preserved);
+    expect(parsedPreserved.valid).toBe(true);
+    expect(parsedPreserved.hasGps).toBe(true);
+    expect(new TextDecoder("latin1").decode(preserved)).toContain("R98");
+  });
 });
