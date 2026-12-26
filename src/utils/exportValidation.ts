@@ -1,7 +1,21 @@
 import type { ExportFormat } from "./exportImage";
+import type { ResizeMode } from "./imageOps";
 
 export const MIN_DIMENSION = 1;
 export const MAX_DIMENSION = 8192;
+
+export type DimensionUnit = "px" | "in" | "cm" | "mm";
+export type PhysicalUnit = Exclude<DimensionUnit, "px">;
+
+export const DIMENSION_UNITS: ReadonlyArray<DimensionUnit> = ["px", "in", "cm", "mm"];
+export const DPI_PRESETS = [72, 150, 300, 600] as const;
+export const MIN_DPI = 36;
+export const MAX_DPI = 1200;
+export const DEFAULT_DPI = 72;
+export const PRINT_QUALITY_MIN_DPI = 150;
+export const ID_QUALITY_MIN_DPI = 300;
+export const CM_PER_INCH = 2.54;
+export const MM_PER_INCH = 25.4;
 
 export type ExportBgMode = "transparent" | "white" | "black" | "custom";
 export type PresetSelection = "custom" | string;
@@ -9,6 +23,160 @@ export type PresetSelection = "custom" | string;
 export interface ExportPresetDimensions {
   w?: number;
   h?: number;
+}
+
+export function clampDpi(value: number, min = MIN_DPI, max = MAX_DPI): number {
+  if (!Number.isFinite(value)) return DEFAULT_DPI;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+export function parseDpiDraft(
+  draft: string,
+  fallback: number,
+  min = MIN_DPI,
+  max = MAX_DPI
+): number {
+  const safeFallback = clampDpi(fallback, min, max);
+  const trimmed = draft.trim();
+  if (!trimmed) return safeFallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return safeFallback;
+  return clampDpi(parsed, min, max);
+}
+
+export function physicalToInches(value: number, unit: PhysicalUnit): number {
+  if (unit === "cm") return value / CM_PER_INCH;
+  if (unit === "mm") return value / MM_PER_INCH;
+  return value;
+}
+
+export function inchesToPhysical(inches: number, unit: PhysicalUnit): number {
+  if (unit === "cm") return inches * CM_PER_INCH;
+  if (unit === "mm") return inches * MM_PER_INCH;
+  return inches;
+}
+
+export function physicalToPixels(
+  value: number,
+  unit: DimensionUnit,
+  dpi: number,
+  min = MIN_DIMENSION,
+  max = MAX_DIMENSION
+): number {
+  if (!Number.isFinite(value)) return min;
+  if (unit === "px") return clampDimension(value, min, max);
+  const safeDpi = clampDpi(dpi);
+  return clampDimension(Math.round(physicalToInches(value, unit) * safeDpi), min, max);
+}
+
+export function pixelsToPhysical(pixels: number, unit: DimensionUnit, dpi: number): number {
+  if (unit === "px") return Math.round(pixels);
+  const safeDpi = clampDpi(dpi);
+  return inchesToPhysical(pixels / safeDpi, unit);
+}
+
+export function formatDimensionValue(value: number, unit: DimensionUnit): string {
+  if (!Number.isFinite(value)) return unit === "px" ? "1" : "0.00";
+  if (unit === "px") return String(Math.round(value));
+  if (unit === "mm") return value.toFixed(1);
+  return value.toFixed(2);
+}
+
+export function formatPhysicalDimensions(
+  widthPx: number,
+  heightPx: number,
+  unit: DimensionUnit,
+  dpi: number
+): string {
+  const displayUnit: PhysicalUnit = unit === "px" ? "in" : unit;
+  const wPhys = pixelsToPhysical(widthPx, displayUnit, dpi);
+  const hPhys = pixelsToPhysical(heightPx, displayUnit, dpi);
+  return `${formatDimensionValue(wPhys, displayUnit)} × ${formatDimensionValue(hPhys, displayUnit)} ${displayUnit}`;
+}
+
+export function parsePhysicalDimensionDraft(
+  draft: string,
+  fallbackPx: number,
+  unit: DimensionUnit,
+  dpi: number,
+  min = MIN_DIMENSION,
+  max = MAX_DIMENSION
+): number {
+  if (unit === "px") {
+    return parseDimensionDraft(draft, fallbackPx, min, max);
+  }
+  const safeFallback = clampDimension(fallbackPx, min, max);
+  const trimmed = draft.trim();
+  if (!trimmed) return safeFallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return safeFallback;
+  return physicalToPixels(parsed, unit, dpi, min, max);
+}
+
+export interface PrintQualityWarning {
+  effectiveDpi: number;
+  recommendedDpi: number;
+  thresholdDpi: number;
+  sizeLabel: string;
+  message: string;
+}
+
+export function computeEffectivePrintDpi(
+  sourceWidth: number,
+  sourceHeight: number,
+  targetWidthPx: number,
+  targetHeightPx: number,
+  targetDpi: number,
+  resizeMode: ResizeMode
+): number {
+  const safeDpi = clampDpi(targetDpi);
+  const targetWidthIn = Math.max(1, targetWidthPx) / safeDpi;
+  const targetHeightIn = Math.max(1, targetHeightPx) / safeDpi;
+  const dpiX = Math.max(1, sourceWidth) / targetWidthIn;
+  const dpiY = Math.max(1, sourceHeight) / targetHeightIn;
+  const effective = resizeMode === "fit" ? Math.max(dpiX, dpiY) : Math.min(dpiX, dpiY);
+  return Math.max(1, Math.floor(effective));
+}
+
+export function evaluatePrintQualityWarning(options: {
+  sourceWidth: number;
+  sourceHeight: number;
+  targetWidthPx: number;
+  targetHeightPx: number;
+  targetDpi: number;
+  unit: DimensionUnit;
+  resizeMode: ResizeMode;
+  isIdPreset: boolean;
+  sizeLabel?: string;
+}): PrintQualityWarning | null {
+  const effectiveDpi = computeEffectivePrintDpi(
+    options.sourceWidth,
+    options.sourceHeight,
+    options.targetWidthPx,
+    options.targetHeightPx,
+    options.targetDpi,
+    options.resizeMode
+  );
+  const thresholdDpi = options.isIdPreset ? ID_QUALITY_MIN_DPI : PRINT_QUALITY_MIN_DPI;
+  if (effectiveDpi >= thresholdDpi) {
+    return null;
+  }
+  const recommendedDpi = 300;
+  const sizeLabel =
+    options.sizeLabel ??
+    formatPhysicalDimensions(
+      options.targetWidthPx,
+      options.targetHeightPx,
+      options.unit,
+      options.targetDpi
+    );
+  return {
+    effectiveDpi,
+    recommendedDpi,
+    thresholdDpi,
+    sizeLabel,
+    message: `Low print sharpness: source is ${effectiveDpi} DPI at ${sizeLabel} (recommended ${recommendedDpi} DPI).`
+  };
 }
 
 export function clampDimension(

@@ -28,6 +28,7 @@ import {
   getEnhanceModeLabel
 } from "./utils/uiCopy";
 import { StatusToast } from "./components/StatusToast";
+import { SnapshotsPopover } from "./components/SnapshotsPopover";
 import {
   classifyStatusToastTone,
   getStatusToastTimingModeAnnouncement,
@@ -43,6 +44,7 @@ import { WorkerInferenceError, type InferenceErrorState } from "./types/inferenc
 import {
   MAX_EDIT_STATES,
   MAX_MASK_COMMANDS,
+  MAX_PROJECT_SNAPSHOTS,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -52,6 +54,7 @@ import {
   type PersistedEditState,
   type PersistedSession,
   type Point,
+  type ProjectSnapshot,
   type SelectionMode,
   type SessionSaveStatus,
   type SessionSummary,
@@ -59,6 +62,7 @@ import {
 } from "./types/document";
 import {
   applyRedactionsToRgba,
+  compositeAnnotateAndRedactOnCanvas,
   computeBrushBounds,
   constrainSquarePoint,
   faceToRedactionRegion,
@@ -117,6 +121,13 @@ import {
   type BatchRecipe,
   type BatchRunSummary
 } from "./utils/batchRunner";
+import {
+  getBatchRunCandidates,
+  getBatchZipExportPlan,
+  isBatchItemIncluded,
+  restoreRemovedBatchItems,
+  type BatchRemovedEntry
+} from "./utils/batchSelection";
 import { drawComparisonCanvas } from "./utils/comparisonCanvas";
 import {
   computeBrushCursorDiameter,
@@ -157,24 +168,43 @@ import {
   HEAL_BOUNDARY_RING_PX,
   type HealBlendMode
 } from "./utils/healing";
+import {
+  DEFAULT_LENS_BLUR_PARAMS,
+  findForegroundFocusPoint,
+  formatFocusDepthLabel,
+  LENS_BLUR_PROXY_MAX_EDGE,
+  renderDepthLensBlur,
+  renderDepthMapPreview,
+  sampleDepthAt
+} from "./utils/lensBlur";
 import { createCanvasTileReader, RetouchTileCache } from "./utils/retouchTileCache";
 import {
+  CROP_OVERLAY_GUIDES,
   CROP_PRESETS,
+  DEFAULT_CROP_OVERLAY_GUIDE,
   MIN_CROP_SIZE,
   createCropRectFromDrag,
   createInitialCropRect,
   cursorForCropTarget,
+  cycleCropOverlayGuide,
   findMatchingPreset,
+  getCropGuideSegments,
   getCropHandlePositions,
+  getCropOverlayGuideLabel,
   hitTestCrop,
+  loadCropOverlayGuide,
   moveCropRect,
   nudgeCropRect,
   resizeCropRect,
   resolvePresetRatio,
+  saveCropOverlayGuide,
   swapCropOrientation,
+  toggleCropOverlayGuideVisibility,
   updateCropDimension,
+  type ActiveCropOverlayGuide,
   type CropAspectPreset,
-  type CropHandle
+  type CropHandle,
+  type CropOverlayGuide
 } from "./utils/cropGeometry";
 import {
   computeUpscalePlan,
@@ -298,6 +328,7 @@ import {
   computeHorizonAngleDeg,
   createDefaultDewarpQuad,
   hitTestPerspectiveHandle,
+  isAffineHomography,
   isDewarpQuadModified,
   parseStraightenDraft,
   PERSPECTIVE_CORNER_KEYS,
@@ -305,9 +336,15 @@ import {
   validateQuad,
   warpPerspectiveCanvas,
   type EdgeFillMode,
+  type Matrix3x3,
   type PerspectiveCornerKey,
-  type Quad
+  type Quad,
+  type WarpCanvasScratch
 } from "./utils/perspective";
+import type {
+  GeometrySourceSlot,
+  GeometryWorkerResponse
+} from "./worker/geometryWorker";
 import {
   buildUrlForState,
   getSeoMetaForState,
@@ -361,6 +398,7 @@ import {
   resolveUndoRedoAction,
   resolveZoomShortcut,
   saveSingleKeyShortcutMode,
+  resolveCropShortcut,
   TOOL_SHORTCUT_KEYS,
   type EditorTool,
   type SingleKeyShortcutMode,
@@ -415,6 +453,7 @@ import {
   DEFAULT_STORAGE_BUDGET_BYTES,
   deleteSessionById,
   generateProjectId,
+  generateSnapshotId,
   ImagePixelLimitError,
   listSessionSummaries,
   loadSessionById,
@@ -449,7 +488,7 @@ import {
   type PinchStartState
 } from "./utils/touchGestures";
 type Engine = "webgpu" | "wasm";
-type EnhanceMode = "sharpen" | "sharpen_grain" | "denoise" | "face_restore" | "colorize" | "span2x" | "span4x";
+type EnhanceMode = "sharpen" | "sharpen_grain" | "lens_blur" | "denoise" | "face_restore" | "colorize" | "span2x" | "span4x";
 type CutoutBrushMode = "keep" | "remove";
 type CutoutMaskTarget = "edit" | "restore" | "enhance";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
@@ -469,7 +508,19 @@ const DEFAULT_RETOUCH_SETTINGS: Record<RetouchTool, RetouchToolSettings> = {
 type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "frame" | "annotate" | "redact";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
-type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
+type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | "snapshot" | null;
+interface SnapshotCompareState {
+  beforeSnapshotId: string;
+  beforeLabel: string;
+  afterTarget: "current" | string;
+  afterLabel: string;
+}
+interface DiscardedBranchTip {
+  canvas: HTMLCanvasElement;
+  crop?: Rect;
+  op?: EditOperation;
+  redoCount: number;
+}
 type EyedropperTarget =
   | "wb"
   | "textColor"
@@ -780,6 +831,9 @@ export default function App() {
   const removedBatchIdsRef = useRef<Set<string>>(new Set());
   const batchAbortRef = useRef<AbortController | null>(null);
   const batchItemsRef = useRef<BatchQueueItem[]>([]);
+  const batchRemoveUndoRef = useRef<{ id: number; entries: BatchRemovedEntry[] } | null>(null);
+  const batchRemoveUndoTimerRef = useRef<number | null>(null);
+  const batchUndoIdRef = useRef<number>(0);
 
   const docRef = useRef<ImageDocument | null>(null);
   const docStatesRef = useRef<
@@ -827,8 +881,8 @@ export default function App() {
   const cutoutBgSourceRef = useRef<HTMLCanvasElement | null>(null);
   const cutoutBgScaledRef = useRef<{ source: HTMLCanvasElement; w: number; h: number; rgba: Uint8ClampedArray } | null>(null);
   const cutoutBlurCacheRef = useRef<{ source: Uint8ClampedArray; radius: number; w: number; h: number; rgba: Uint8ClampedArray } | null>(null);
-  const cutoutTransformManualRef = useRef<boolean>(false);
   const cutoutFullResScratchRef = useRef<{ w: number; h: number; scratch: CompositeCutoutScratch } | null>(null);
+  const cutoutTransformManualRef = useRef<boolean>(false);
   const cutoutLastPtRef = useRef<Point | null>(null);
   const cutoutRafRef = useRef<number | null>(null);
   const cutoutCommandsRef = useRef<CutoutTouchupCommand[]>([]);
@@ -960,6 +1014,10 @@ export default function App() {
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchZipping, setBatchZipping] = useState(false);
   const [addingToBatch, setAddingToBatch] = useState(false);
+  const [batchRemoveUndo, setBatchRemoveUndo] = useState<{
+    id: number;
+    entries: BatchRemovedEntry[];
+  } | null>(null);
   const [batchTelemetry, setBatchTelemetry] = useState<{
     progressPct: number;
     etaMs: number | null;
@@ -1085,6 +1143,35 @@ export default function App() {
     width: number;
     height: number;
   } | null>(null);
+  const geometryWorkerRef = useRef<Worker | null>(null);
+  const geometryReqIdRef = useRef<number>(0);
+  const geometryWorkerSourceKeysRef = useRef<Record<GeometrySourceSlot, string | null>>({
+    preview: null,
+    apply: null
+  });
+  const geometryPreviewScratchRef = useRef<WarpCanvasScratch | null>(null);
+  const geometryPreviewRecycleBufRef = useRef<ArrayBuffer | null>(null);
+  const geometryPreviewEpochRef = useRef<number>(0);
+  const geometryPreviewInFlightRef = useRef<boolean>(false);
+  const geometryPreviewActiveReqIdRef = useRef<number>(0);
+  const geometryAdjSourceMetaRef = useRef<{
+    adj: AdjustmentValues;
+    hasEditMask: boolean;
+    docVersion: number;
+    width: number;
+    height: number;
+    rev: number;
+  } | null>(null);
+  const pendingGeometryPreviewRef = useRef<{
+    sourceCanvas: HTMLCanvasElement;
+    sourceKey: string;
+    dstToSrc: Matrix3x3;
+    outWidth: number;
+    outHeight: number;
+    baseWidth: number;
+    baseHeight: number;
+    epoch: number;
+  } | null>(null);
   const redactProxySourceRef = useRef<{
     docVersion: number;
     width: number;
@@ -1190,6 +1277,22 @@ export default function App() {
     | { mode: "resize"; id: string; handle: AnnotationHandle; origItem: AnnotationItem }
     | null
   >(null);
+  const annotateSliderDirtyRef = useRef(false);
+  const annotateRedactActionsRef = useRef<{
+    undoAnnotate: () => void;
+    redoAnnotate: () => void;
+    undoRedact: () => void;
+    redoRedact: () => void;
+    deleteAnnotation: () => void;
+    deleteRedaction: () => void;
+  }>({
+    undoAnnotate: () => {},
+    redoAnnotate: () => {},
+    undoRedact: () => {},
+    redoRedact: () => {},
+    deleteAnnotation: () => {},
+    deleteRedaction: () => {}
+  });
 
   // Edit Redact states
   const [redactTool, setRedactTool] = useState<RedactTool>("box");
@@ -1269,6 +1372,29 @@ export default function App() {
   detectedFacesRef.current = detectedFaces;
   const hoveredFaceIdRef = useRef<number | null>(null);
   hoveredFaceIdRef.current = hoveredFaceId;
+
+  // Depth Lens Blur states & caches
+  const [lensBlurAperture, setLensBlurAperture] = useState(DEFAULT_LENS_BLUR_PARAMS.aperturePct);
+  const [lensBlurFocusDepth, setLensBlurFocusDepth] = useState(DEFAULT_LENS_BLUR_PARAMS.focusDepthPct);
+  const [lensBlurFocusRange, setLensBlurFocusRange] = useState(DEFAULT_LENS_BLUR_PARAMS.focusRangePct);
+  const [lensBlurBokehBoost, setLensBlurBokehBoost] = useState(DEFAULT_LENS_BLUR_PARAMS.bokehBoostPct);
+  const [lensBlurShowDepthMap, setLensBlurShowDepthMap] = useState(false);
+  const [lensBlurFocusPoint, setLensBlurFocusPoint] = useState<{ x: number; y: number } | null>(null);
+  const [depthMapReady, setDepthMapReady] = useState(false);
+  const depthMapRef = useRef<{
+    depth: Float32Array;
+    width: number;
+    height: number;
+    imageVersion: number;
+  } | null>(null);
+  const lensBlurProxyRef = useRef<{
+    rgba: Uint8ClampedArray;
+    width: number;
+    height: number;
+    imageVersion: number;
+  } | null>(null);
+  const lensBlurRafRef = useRef<number | null>(null);
+  const lensBlurDraggingRef = useRef(false);
 
   // Cutout workspace states
   const [cutoutBackdrop, setCutoutBackdrop] = useState<CutoutBackdropMode>("transparent");
@@ -1385,6 +1511,16 @@ export default function App() {
 
   const [showResult, setShowResult] = useState(false);
   const [comparisonSource, setComparisonSource] = useState<ComparisonSource>(null);
+  const comparisonSourceRef = useRef<ComparisonSource>(null);
+  comparisonSourceRef.current = comparisonSource;
+  const [snapshots, setSnapshots] = useState<ProjectSnapshot[]>([]);
+  const snapshotsRef = useRef<ProjectSnapshot[]>([]);
+  snapshotsRef.current = snapshots;
+  const [snapshotsOpen, setSnapshotsOpen] = useState(false);
+  const [snapshotCompare, setSnapshotCompare] = useState<SnapshotCompareState | null>(null);
+  const snapshotBeforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const snapshotAfterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [discardedBranchTip, setDiscardedBranchTip] = useState<DiscardedBranchTip | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<{
     targetTab: WorkspaceTab;
     draft: ActiveWorkspaceDraft;
@@ -1405,14 +1541,17 @@ export default function App() {
   const [cropRect, setCropRect] = useState<Rect | null>(null);
   const [cropPreset, setCropPreset] = useState<CropAspectPreset | null>("free");
   const [cropRatioOverride, setCropRatioOverride] = useState<number | null>(null);
-  const [showCropGrid, setShowCropGrid] = useState(true);
+  const [cropOverlayGuide, setCropOverlayGuide] = useState<CropOverlayGuide>(() => loadCropOverlayGuide());
   const [cropCursor, setCropCursor] = useState<string>("crosshair");
   const [cropWInput, setCropWInput] = useState("");
   const [cropHInput, setCropHInput] = useState("");
   const showMaskRef = useRef(showMask);
   showMaskRef.current = showMask;
-  const showCropGridRef = useRef(showCropGrid);
-  showCropGridRef.current = showCropGrid;
+  const cropOverlayGuideRef = useRef<CropOverlayGuide>(cropOverlayGuide);
+  cropOverlayGuideRef.current = cropOverlayGuide;
+  const lastActiveCropGuideRef = useRef<ActiveCropOverlayGuide>(
+    cropOverlayGuide !== "none" ? cropOverlayGuide : DEFAULT_CROP_OVERLAY_GUIDE
+  );
   const toolRef = useRef<Tool>(tool);
   toolRef.current = tool;
   const cropRectRef = useRef<Rect | null>(null);
@@ -1445,6 +1584,9 @@ export default function App() {
   const applyCropRef = useRef<() => void>(() => {});
   const cancelCropRef = useRef<() => void>(() => {});
   const nudgeCropRef = useRef<(dx: number, dy: number) => void>(() => {});
+  const swapCropOrientationRef = useRef<() => void>(() => {});
+  const cycleCropGuideRef = useRef<(direction: 1 | -1) => void>(() => {});
+  const toggleCropGuideRef = useRef<() => void>(() => {});
   const handleBackToEditorRef = useRef<() => void>(() => {});
 
   const syncHistoryFlags = useCallback(() => {
@@ -1556,6 +1698,8 @@ export default function App() {
   }, [committedDims, upscaleScale]);
 
   const clearEditPreviewCanvas = useCallback(() => {
+    geometryPreviewEpochRef.current += 1;
+    pendingGeometryPreviewRef.current = null;
     const preview = previewCanvas.current;
     if (!preview) return;
     const ctx = preview.getContext("2d");
@@ -1591,9 +1735,25 @@ export default function App() {
     setFocusedFaceId(null);
     setHoveredFaceId(null);
     setShowGlobalFaceDefaults(false);
+    if (lensBlurRafRef.current !== null) {
+      cancelAnimationFrame(lensBlurRafRef.current);
+      lensBlurRafRef.current = null;
+    }
+    depthMapRef.current = null;
+    lensBlurProxyRef.current = null;
+    lensBlurDraggingRef.current = false;
+    setDepthMapReady(false);
+    setLensBlurFocusPoint(null);
+    setLensBlurShowDepthMap(false);
     requestControllerRef.current?.postNotification({ type: "clearSegmentEmbedding" });
     if (maskWorkerRef.current) {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
+    }
+    geometryWorkerSourceKeysRef.current = { preview: null, apply: null };
+    geometryPreviewEpochRef.current += 1;
+    pendingGeometryPreviewRef.current = null;
+    if (geometryWorkerRef.current) {
+      geometryWorkerRef.current.postMessage({ type: "clearSourceImage" });
     }
   }, []);
 
@@ -1681,13 +1841,14 @@ export default function App() {
         },
         editStates: persistedStates,
         editStateIdx: stateIdx,
+        ...(snapshotsRef.current.length > 0 ? { snapshots: snapshotsRef.current } : {}),
         result:
           resultBlob && resultCanvas && resultCanvasRef.current === resultCanvas
             ? {
                 blob: resultBlob,
                 width: resultCanvas.width,
                 height: resultCanvas.height,
-                showResult: showResultRef.current
+                showResult: showResultRef.current && comparisonSourceRef.current !== "snapshot"
               }
             : undefined,
         thumbnailBlob: activeEntry.thumbBlob,
@@ -1702,9 +1863,19 @@ export default function App() {
         setActiveProjectId(doc.id);
         setSaveStatus("saved");
         await refreshProjectLibrary();
-        if (res.trimmedHistoryCount > 0) {
+        if (res.trimmedHistoryCount > 0 || (res.trimmedSnapshotCount ?? 0) > 0) {
+          const parts: string[] = [];
+          if (res.trimmedHistoryCount > 0) {
+            parts.push(
+              `${res.trimmedHistoryCount} older edit state${res.trimmedHistoryCount > 1 ? "s" : ""}`
+            );
+          }
+          if ((res.trimmedSnapshotCount ?? 0) > 0) {
+            const sc = res.trimmedSnapshotCount ?? 0;
+            parts.push(`${sc} unpinned checkpoint${sc > 1 ? "s" : ""}`);
+          }
           setMessage(
-            `Saved locally (trimmed ${res.trimmedHistoryCount} older edit snapshot${res.trimmedHistoryCount > 1 ? "s" : ""} to stay within browser storage budget).`
+            `Saved locally (trimmed ${parts.join(" and ")} to stay within browser storage budget).`
           );
         }
       } else {
@@ -2117,6 +2288,7 @@ export default function App() {
       setAnnotateCanUndo(false);
       setAnnotateCanRedo(false);
       annotateDragRef.current = null;
+      annotateSliderDirtyRef.current = false;
       redactRegionsRef.current = [];
       setRedactRegions([]);
       redactSelectedIdRef.current = null;
@@ -2159,6 +2331,23 @@ export default function App() {
       snap.width = source.width;
       snap.height = source.height;
       snap.getContext("2d")!.drawImage(source, 0, 0);
+
+      const redoCount = docStatesRef.current.length - 1 - docStateIdxRef.current;
+      if (redoCount >= 2 && snapshotsRef.current.length < MAX_PROJECT_SNAPSHOTS) {
+        const redoTip = docStatesRef.current[docStatesRef.current.length - 1];
+        if (redoTip?.canvas && redoTip.canvas.width > 0 && redoTip.canvas.height > 0) {
+          const tipClone = document.createElement("canvas");
+          tipClone.width = redoTip.canvas.width;
+          tipClone.height = redoTip.canvas.height;
+          tipClone.getContext("2d")!.drawImage(redoTip.canvas, 0, 0);
+          setDiscardedBranchTip({
+            canvas: tipClone,
+            crop: redoTip.crop,
+            op: redoTip.op,
+            redoCount
+          });
+        }
+      }
 
       const next = docStatesRef.current.slice(0, docStateIdxRef.current + 1);
       next.push({ canvas: snap, crop, op });
@@ -2294,6 +2483,244 @@ export default function App() {
     !geometryShowBefore &&
     (hasGeometryDraft || dewarpEnabled || horizonMode);
 
+  const getGeometryWorker = useCallback((): Worker => {
+    if (!geometryWorkerRef.current) {
+      geometryWorkerRef.current = new Worker(
+        new URL("./worker/geometryWorker.ts", import.meta.url),
+        { type: "module" }
+      );
+    }
+    return geometryWorkerRef.current;
+  }, []);
+
+  const getGeometryPreviewScratch = useCallback((): WarpCanvasScratch => {
+    if (!geometryPreviewScratchRef.current) {
+      geometryPreviewScratchRef.current = {
+        canvas: document.createElement("canvas"),
+        imageData: null
+      };
+    }
+    return geometryPreviewScratchRef.current;
+  }, []);
+
+  const syncGeometryWorkerSource = useCallback(
+    (worker: Worker, slot: GeometrySourceSlot, canvas: HTMLCanvasElement, sourceKey: string) => {
+      if (geometryWorkerSourceKeysRef.current[slot] === sourceKey) return;
+      const imgData = canvas
+        .getContext("2d", { willReadFrequently: true })!
+        .getImageData(0, 0, canvas.width, canvas.height);
+      const buffer = imgData.data.buffer;
+      worker.postMessage(
+        {
+          type: "setSourceImage",
+          slot,
+          sourceKey,
+          imageRgba: buffer,
+          width: imgData.width,
+          height: imgData.height
+        },
+        [buffer]
+      );
+      geometryWorkerSourceKeysRef.current[slot] = sourceKey;
+    },
+    []
+  );
+
+  const runGeometryWorkerWarp = useCallback(
+    (
+      slot: GeometrySourceSlot,
+      sourceCanvas: HTMLCanvasElement,
+      sourceKey: string,
+      dstToSrc: Matrix3x3,
+      outWidth: number,
+      outHeight: number,
+      requestId: number,
+      recycleBuffer?: ArrayBuffer | null,
+      retried = false
+    ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> => {
+      return new Promise((resolve, reject) => {
+        const worker = getGeometryWorker();
+        syncGeometryWorkerSource(worker, slot, sourceCanvas, sourceKey);
+        const onMessage = (event: MessageEvent<GeometryWorkerResponse>) => {
+          const msg = event.data;
+          if (msg.requestId !== requestId) return;
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          if (msg.type === "warpResult") {
+            resolve({ rgba: msg.rgba, width: msg.width, height: msg.height });
+          } else if (msg.type === "error") {
+            if (msg.code === "SOURCE_MISMATCH" && !retried) {
+              geometryWorkerSourceKeysRef.current[slot] = null;
+              const retryId = ++geometryReqIdRef.current;
+              if (slot === "preview" && geometryPreviewActiveReqIdRef.current === requestId) {
+                geometryPreviewActiveReqIdRef.current = retryId;
+              }
+              runGeometryWorkerWarp(
+                slot,
+                sourceCanvas,
+                sourceKey,
+                dstToSrc,
+                outWidth,
+                outHeight,
+                retryId,
+                null,
+                true
+              ).then(resolve, reject);
+            } else {
+              reject(new Error(msg.message));
+            }
+          }
+        };
+        const onError = (err: ErrorEvent) => {
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          reject(new Error(err.message || "Geometry worker error"));
+        };
+        worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", onError);
+
+        const outW = Math.max(1, Math.round(outWidth));
+        const outH = Math.max(1, Math.round(outHeight));
+        const expectedBytes = outW * outH * 4;
+        const canRecycle = Boolean(recycleBuffer && recycleBuffer.byteLength === expectedBytes);
+        const payload = canRecycle
+          ? {
+              type: "warp" as const,
+              requestId,
+              slot,
+              sourceKey,
+              dstToSrc,
+              outWidth: outW,
+              outHeight: outH,
+              recycleBuffer: recycleBuffer!
+            }
+          : {
+              type: "warp" as const,
+              requestId,
+              slot,
+              sourceKey,
+              dstToSrc,
+              outWidth: outW,
+              outHeight: outH
+            };
+        if (canRecycle) {
+          worker.postMessage(payload, [recycleBuffer!]);
+        } else {
+          worker.postMessage(payload);
+        }
+      });
+    },
+    [getGeometryWorker, syncGeometryWorkerSource]
+  );
+
+  const drawGeometryResultToPreview = useCallback(
+    (finalPreview: HTMLCanvasElement, baseWidth: number, baseHeight: number, activeGeo: boolean) => {
+      const currentPreview = previewCanvas.current;
+      if (!currentPreview) return;
+      if (currentPreview.width !== baseWidth || currentPreview.height !== baseHeight) {
+        currentPreview.width = baseWidth;
+        currentPreview.height = baseHeight;
+      }
+      const pCtx = currentPreview.getContext("2d", { willReadFrequently: true })!;
+      pCtx.imageSmoothingEnabled = true;
+      pCtx.imageSmoothingQuality = "high";
+      pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
+
+      if (activeGeo) {
+        // Aspect-fit centered inside previewCanvas so non-uniform inscribed crops and expanded boxes never distort
+        const fitScale = Math.min(
+          currentPreview.width / Math.max(1, finalPreview.width),
+          currentPreview.height / Math.max(1, finalPreview.height)
+        );
+        const drawW = finalPreview.width * fitScale;
+        const drawH = finalPreview.height * fitScale;
+        const drawX = (currentPreview.width - drawW) / 2;
+        const drawY = (currentPreview.height - drawH) / 2;
+        pCtx.drawImage(
+          finalPreview,
+          0,
+          0,
+          finalPreview.width,
+          finalPreview.height,
+          drawX,
+          drawY,
+          drawW,
+          drawH
+        );
+      } else {
+        pCtx.drawImage(
+          finalPreview,
+          0,
+          0,
+          finalPreview.width,
+          finalPreview.height,
+          0,
+          0,
+          currentPreview.width,
+          currentPreview.height
+        );
+      }
+    },
+    []
+  );
+
+  const flushPendingGeometryPreview = useCallback(async () => {
+    if (geometryPreviewInFlightRef.current) return;
+    const job = pendingGeometryPreviewRef.current;
+    if (!job) return;
+    pendingGeometryPreviewRef.current = null;
+    if (job.epoch !== geometryPreviewEpochRef.current) return;
+
+    geometryPreviewInFlightRef.current = true;
+    const requestId = ++geometryReqIdRef.current;
+    geometryPreviewActiveReqIdRef.current = requestId;
+
+    const recycleBuf = geometryPreviewRecycleBufRef.current;
+    const expectedBytes =
+      Math.max(1, Math.round(job.outWidth)) * Math.max(1, Math.round(job.outHeight)) * 4;
+    const passedRecycle = recycleBuf && recycleBuf.byteLength === expectedBytes ? recycleBuf : null;
+    if (passedRecycle) {
+      geometryPreviewRecycleBufRef.current = null;
+    }
+
+    try {
+      const res = await runGeometryWorkerWarp(
+        "preview",
+        job.sourceCanvas,
+        job.sourceKey,
+        job.dstToSrc,
+        job.outWidth,
+        job.outHeight,
+        requestId,
+        passedRecycle
+      );
+      if (job.epoch !== geometryPreviewEpochRef.current) {
+        geometryPreviewRecycleBufRef.current = res.rgba;
+        return;
+      }
+      const scratch = getGeometryPreviewScratch();
+      if (scratch.canvas.width !== res.width || scratch.canvas.height !== res.height) {
+        scratch.canvas.width = res.width;
+        scratch.canvas.height = res.height;
+      }
+      const sCtx = scratch.canvas.getContext("2d", { willReadFrequently: true })!;
+      sCtx.putImageData(
+        new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+        0,
+        0
+      );
+      geometryPreviewRecycleBufRef.current = res.rgba;
+      drawGeometryResultToPreview(scratch.canvas, job.baseWidth, job.baseHeight, true);
+    } catch {
+      // Ignore stale or transient worker preview errors
+    } finally {
+      geometryPreviewInFlightRef.current = false;
+      if (pendingGeometryPreviewRef.current) {
+        void flushPendingGeometryPreview();
+      }
+    }
+  }, [drawGeometryResultToPreview, getGeometryPreviewScratch, runGeometryWorkerWarp]);
+
   // Live preview of ALL Edit adjustments and Geometry transforms on a dedicated non-destructive preview canvas layer
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) {
@@ -2345,6 +2772,7 @@ export default function App() {
       );
 
       let sourceForGeo: HTMLCanvasElement | null = null;
+      let geoSourceKey = `preview:${docVersion}:${width}x${height}`;
       if (activeAdj) {
         if (!previewCtxRef.current) {
           previewCtxRef.current = createPreviewAdjustmentContext();
@@ -2358,6 +2786,28 @@ export default function App() {
         const outBuf = previewCtxRef.current.outputBuffer;
         if (outBuf) {
           setHistogram(computeHistogram(outBuf));
+        }
+        const prevMeta = geometryAdjSourceMetaRef.current;
+        if (
+          !prevMeta ||
+          prevMeta.adj !== adj ||
+          prevMeta.hasEditMask !== hasEditMask ||
+          prevMeta.docVersion !== docVersion ||
+          prevMeta.width !== width ||
+          prevMeta.height !== height
+        ) {
+          const nextRev = (prevMeta?.rev ?? 0) + 1;
+          geometryAdjSourceMetaRef.current = {
+            adj,
+            hasEditMask,
+            docVersion,
+            width,
+            height,
+            rev: nextRev
+          };
+          geoSourceKey = `preview-adj:${docVersion}:${maskVersion}:${lutCacheVersion}:${nextRev}:${width}x${height}`;
+        } else {
+          geoSourceKey = `preview-adj:${docVersion}:${maskVersion}:${lutCacheVersion}:${prevMeta.rev}:${width}x${height}`;
         }
         sourceForGeo = preview;
       } else {
@@ -2389,7 +2839,6 @@ export default function App() {
 
       if (!sourceForGeo) return;
 
-      let finalPreview: HTMLCanvasElement = sourceForGeo;
       if (activeGeo) {
         const scaleX = sourceForGeo.width / Math.max(1, currentState.canvas.width);
         const scaleY = sourceForGeo.height / Math.max(1, currentState.canvas.height);
@@ -2407,57 +2856,54 @@ export default function App() {
           return;
         }
         setGeometryError(null);
-        finalPreview = warpPerspectiveCanvas(
-          sourceForGeo,
-          composed.dstToSrc,
-          composed.outWidth,
-          composed.outHeight
-        );
+
+        const isPureAffine = isAffineHomography(composed.srcToDst);
+        if (isPureAffine || typeof Worker === "undefined") {
+          // Cancel any stale projective worker preview before painting synchronously
+          geometryPreviewEpochRef.current += 1;
+          pendingGeometryPreviewRef.current = null;
+          const warpedPreview = warpPerspectiveCanvas(
+            sourceForGeo,
+            composed.dstToSrc,
+            composed.outWidth,
+            composed.outHeight,
+            {
+              srcToDst: composed.srcToDst,
+              scratch: getGeometryPreviewScratch()
+            }
+          );
+          drawGeometryResultToPreview(
+            warpedPreview,
+            currentState.canvas.width,
+            currentState.canvas.height,
+            true
+          );
+          return;
+        }
+
+        // Projective preview: coalesce in single-flight geometry worker
+        pendingGeometryPreviewRef.current = {
+          sourceCanvas: sourceForGeo,
+          sourceKey: geoSourceKey,
+          dstToSrc: composed.dstToSrc,
+          outWidth: composed.outWidth,
+          outHeight: composed.outHeight,
+          baseWidth: currentState.canvas.width,
+          baseHeight: currentState.canvas.height,
+          epoch: geometryPreviewEpochRef.current
+        };
+        void flushPendingGeometryPreview();
+        return;
       }
 
-      if (currentPreview.width !== currentState.canvas.width || currentPreview.height !== currentState.canvas.height) {
-        currentPreview.width = currentState.canvas.width;
-        currentPreview.height = currentState.canvas.height;
-      }
-      const pCtx = currentPreview.getContext("2d", { willReadFrequently: true })!;
-      pCtx.imageSmoothingEnabled = true;
-      pCtx.imageSmoothingQuality = "high";
-      pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
-
-      if (activeGeo) {
-        // Aspect-fit centered inside previewCanvas so non-uniform inscribed crops and expanded boxes never distort
-        const fitScale = Math.min(
-          currentPreview.width / Math.max(1, finalPreview.width),
-          currentPreview.height / Math.max(1, finalPreview.height)
-        );
-        const drawW = finalPreview.width * fitScale;
-        const drawH = finalPreview.height * fitScale;
-        const drawX = (currentPreview.width - drawW) / 2;
-        const drawY = (currentPreview.height - drawH) / 2;
-        pCtx.drawImage(
-          finalPreview,
-          0,
-          0,
-          finalPreview.width,
-          finalPreview.height,
-          drawX,
-          drawY,
-          drawW,
-          drawH
-        );
-      } else {
-        pCtx.drawImage(
-          finalPreview,
-          0,
-          0,
-          finalPreview.width,
-          finalPreview.height,
-          0,
-          0,
-          currentPreview.width,
-          currentPreview.height
-        );
-      }
+      geometryPreviewEpochRef.current += 1;
+      pendingGeometryPreviewRef.current = null;
+      drawGeometryResultToPreview(
+        sourceForGeo,
+        currentState.canvas.width,
+        currentState.canvas.height,
+        false
+      );
     });
 
     return () => {
@@ -2483,7 +2929,10 @@ export default function App() {
     maskVersion,
     lutCacheVersion,
     cancelPreviewFrame,
-    clearEditPreviewCanvas
+    clearEditPreviewCanvas,
+    drawGeometryResultToPreview,
+    flushPendingGeometryPreview,
+    getGeometryPreviewScratch
   ]);
 
   // Hydrate persistent IndexedDB 3D LUT library into synchronous memory cache on startup
@@ -2957,7 +3406,7 @@ export default function App() {
     } else {
       paintOverlay(null);
     }
-  }, [showMask, fileName, paintOverlay, cropMode, showCropGrid, zoom]);
+  }, [showMask, fileName, paintOverlay, cropMode, cropOverlayGuide, zoom]);
 
   useEffect(() => {
     let cancelled = false;
@@ -3022,11 +3471,30 @@ export default function App() {
       requestControllerRef.current?.dispose();
       requestControllerRef.current = null;
       maskWorkerRef.current?.terminate();
+      pendingGeometryPreviewRef.current = null;
+      geometryPreviewInFlightRef.current = false;
+      geometryPreviewEpochRef.current += 1;
+      geometryPreviewRecycleBufRef.current = null;
+      geometryPreviewScratchRef.current = null;
+      geometryWorkerSourceKeysRef.current = { preview: null, apply: null };
+      geometryWorkerRef.current?.terminate();
+      geometryWorkerRef.current = null;
       beforeCanvasRef.current = null;
       setResultCanvas(null);
       for (const item of batchItemsRef.current) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.outputThumbnailUrl) URL.revokeObjectURL(item.outputThumbnailUrl);
+      }
+      if (batchRemoveUndoTimerRef.current !== null) {
+        window.clearTimeout(batchRemoveUndoTimerRef.current);
+        batchRemoveUndoTimerRef.current = null;
+      }
+      if (batchRemoveUndoRef.current) {
+        for (const entry of batchRemoveUndoRef.current.entries) {
+          if (entry.item.thumbnailUrl) URL.revokeObjectURL(entry.item.thumbnailUrl);
+          if (entry.item.outputThumbnailUrl) URL.revokeObjectURL(entry.item.outputThumbnailUrl);
+        }
+        batchRemoveUndoRef.current = null;
       }
     };
   }, [disposeCutoutPreviewContext, disposePreviewContext]);
@@ -3180,6 +3648,27 @@ export default function App() {
           applyCropRef.current();
           return;
         }
+        const cropAction = resolveCropShortcut(e, singleKeyShortcutMode);
+        if (cropAction === "swap-orientation") {
+          e.preventDefault();
+          swapCropOrientationRef.current();
+          return;
+        }
+        if (cropAction === "cycle-guide-next") {
+          e.preventDefault();
+          cycleCropGuideRef.current(1);
+          return;
+        }
+        if (cropAction === "cycle-guide-prev") {
+          e.preventDefault();
+          cycleCropGuideRef.current(-1);
+          return;
+        }
+        if (cropAction === "toggle-guide") {
+          e.preventDefault();
+          toggleCropGuideRef.current();
+          return;
+        }
         const step = e.shiftKey ? 10 : 1;
         if (e.key === "ArrowLeft") {
           e.preventDefault();
@@ -3199,6 +3688,30 @@ export default function App() {
         if (e.key === "ArrowDown") {
           e.preventDefault();
           nudgeCropRef.current(0, step);
+          return;
+        }
+      }
+      if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isEditableTarget(activeEl) &&
+        !(busy || batchRunning) &&
+        !showExport &&
+        !showProjectsDrawer &&
+        !(showResult || showResultRef.current) &&
+        workspace === "edit" &&
+        Boolean(fileName)
+      ) {
+        if (activeEditSection === "annotate" && annotateSelectedIdRef.current) {
+          e.preventDefault();
+          annotateRedactActionsRef.current.deleteAnnotation();
+          return;
+        }
+        if (activeEditSection === "redact" && redactSelectedIdRef.current) {
+          e.preventDefault();
+          annotateRedactActionsRef.current.deleteRedaction();
           return;
         }
       }
@@ -3240,6 +3753,10 @@ export default function App() {
             return;
           }
         }
+        const isAnnotateStage = workspace === "edit" && activeEditSection === "annotate" && !resultOpen && Boolean(fileName);
+        const isRedactStage = workspace === "edit" && activeEditSection === "redact" && !resultOpen && Boolean(fileName);
+        const hasAnnotateDrafts = annotateItemsRef.current.length > 0;
+        const hasRedactDrafts = redactRegionsRef.current.length > 0;
         const action = resolveUndoRedoAction(direction, {
           workspace,
           tool,
@@ -3251,6 +3768,14 @@ export default function App() {
           cutoutActive,
           cutoutCommandIdx: cutoutCommandIdxRef.current,
           cutoutCommandCount: cutoutCommandsRef.current.length,
+          annotateActive: isAnnotateStage,
+          annotateHistoryIdx: annotateHistoryIdxRef.current,
+          annotateHistoryCount: annotateHistoryRef.current.length,
+          annotateHasDrafts: hasAnnotateDrafts,
+          redactActive: isRedactStage,
+          redactHistoryIdx: redactHistoryIdxRef.current,
+          redactHistoryCount: redactHistoryRef.current.length,
+          redactHasDrafts: hasRedactDrafts,
           docStateIdx: docStateIdxRef.current,
           docStateCount: docStatesRef.current.length,
           altKey: e.altKey
@@ -3261,8 +3786,24 @@ export default function App() {
           else if (action === "redo-mask") redo();
           else if (action === "undo-cutout") undoCutoutTouchup();
           else if (action === "redo-cutout") redoCutoutTouchup();
+          else if (action === "undo-annotate") annotateRedactActionsRef.current.undoAnnotate();
+          else if (action === "redo-annotate") annotateRedactActionsRef.current.redoAnnotate();
+          else if (action === "undo-redact") annotateRedactActionsRef.current.undoRedact();
+          else if (action === "redo-redact") annotateRedactActionsRef.current.redoRedact();
           else if (action === "undo-edit") undoEdit();
           else if (action === "redo-edit") redoEdit();
+        } else if (
+          workspace === "edit" &&
+          !e.altKey &&
+          direction === "undo" &&
+          !(busy || batchRunning) &&
+          !showExport &&
+          !resultOpen &&
+          (hasAnnotateDrafts || hasRedactDrafts) &&
+          docStateIdxRef.current > 0
+        ) {
+          e.preventDefault();
+          setMessage("No more stage steps to undo. Apply or cancel Annotate/Redact drafts before undoing document edits.");
         } else if (
           workspace === "restore" &&
           tool !== "clone" &&
@@ -3414,6 +3955,7 @@ export default function App() {
     cropMode,
     cropRect,
     workspace,
+    activeEditSection,
     cutoutActive,
     showResult,
     eyedropperTarget,
@@ -3719,6 +4261,13 @@ export default function App() {
       showResultRef.current = false;
       setShowResult(false);
       setComparisonSource(null);
+      setSnapshotCompare(null);
+      snapshotBeforeCanvasRef.current = null;
+      snapshotAfterCanvasRef.current = null;
+      snapshotsRef.current = [];
+      setSnapshots([]);
+      setSnapshotsOpen(false);
+      setDiscardedBranchTip(null);
       docStatesRef.current = [];
       docStateIdxRef.current = -1;
       pushDocumentState(docCanvas);
@@ -3875,6 +4424,13 @@ export default function App() {
     docStatesRef.current = restoredStates;
     docStateIdxRef.current = clampedStateIdx;
     deletedActiveProjectRef.current = false;
+    const restoredSnapshots = Array.isArray(session.snapshots) ? [...session.snapshots] : [];
+    snapshotsRef.current = restoredSnapshots;
+    setSnapshots(restoredSnapshots);
+    setSnapshotCompare(null);
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    setDiscardedBranchTip(null);
     docRef.current = {
       id: session.id,
       original: {
@@ -3957,10 +4513,17 @@ export default function App() {
     setMessage(successMessage);
   }
 
-  async function openSavedProject(id: string, bypassDraftGuard = false) {
+  async function openSavedProject(
+    id: string,
+    bypassDraftGuard = false,
+    targetSnapshotId?: string
+  ) {
     if (busy || projectBusyId || importingArchive) return;
     if (id === docRef.current?.id) {
       setShowProjectsDrawer(false);
+      if (targetSnapshotId) {
+        void handleRestoreSnapshot(targetSnapshotId);
+      }
       return;
     }
     if (!bypassDraftGuard && activeDrafts.length > 0) {
@@ -4000,6 +4563,9 @@ export default function App() {
         `Opened project ${session.document.original.fileName}.`
       );
       setShowProjectsDrawer(false);
+      if (targetSnapshotId) {
+        await handleRestoreSnapshot(targetSnapshotId);
+      }
     } catch (err) {
       setStatus("error");
       setMessage(
@@ -4029,6 +4595,12 @@ export default function App() {
     if (textActive) {
       setTextActive(false);
     }
+    if (annotateItemsRef.current.length > 0) {
+      resetAnnotateStage();
+    }
+    if (redactRegionsRef.current.length > 0) {
+      resetRedactStage();
+    }
     if (expandLeft + expandRight + expandTop + expandBottom > 0) {
       outpaintDragRef.current = null;
       setOutpaintDraftBorders(null);
@@ -4049,6 +4621,8 @@ export default function App() {
   }
 
   function commitActiveDrafts() {
+    const pendingAnnotations = [...annotateItemsRef.current];
+    const pendingRedactions = [...redactRegionsRef.current];
     if (cutoutActive) {
       useResultAsInput();
     }
@@ -4077,6 +4651,16 @@ export default function App() {
       applyText();
     } else if (textActive) {
       setTextActive(false);
+    }
+    if (pendingRedactions.some(r => r.active)) {
+      redactRegionsRef.current = pendingRedactions;
+      applyRedactions();
+    } else if (pendingRedactions.length > 0) {
+      resetRedactStage();
+    }
+    if (pendingAnnotations.length > 0) {
+      annotateItemsRef.current = pendingAnnotations;
+      applyAnnotations();
     }
     if (expandLeft + expandRight + expandTop + expandBottom > 0) {
       setExpandLeft(0);
@@ -4329,16 +4913,8 @@ export default function App() {
     if (showResult && resultCanvasRef.current) {
       return resultCanvasRef.current;
     }
-    if (hasEditPreview) {
-      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
-      if (base) {
-        return applyCanvasAdjustments(
-          base,
-          adj,
-          hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
-        );
-      }
-      return null;
+    if (hasLiveEditOutput) {
+      return buildLiveEditExportCanvas();
     }
     return imageCanvas.current;
   }
@@ -4430,7 +5006,7 @@ export default function App() {
     ch: number,
     r: Rect,
     renderedScale: number = getOverlayRenderedScale(),
-    showGrid: boolean = showCropGridRef.current
+    guide: CropOverlayGuide = cropOverlayGuideRef.current
   ) {
     const invScale = 1 / Math.max(0.01, renderedScale);
     ctx.save();
@@ -4438,22 +5014,15 @@ export default function App() {
     ctx.fillRect(0, 0, cw, ch);
     ctx.clearRect(r.x, r.y, r.w, r.h);
 
-    if (showGrid && r.w >= MIN_CROP_SIZE && r.h >= MIN_CROP_SIZE) {
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+    const guideSegments = getCropGuideSegments(r, guide);
+    if (guideSegments.length > 0) {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.32)";
       ctx.lineWidth = Math.max(0.75, invScale);
       ctx.beginPath();
-      const x1 = r.x + r.w / 3;
-      const x2 = r.x + (r.w * 2) / 3;
-      const y1 = r.y + r.h / 3;
-      const y2 = r.y + (r.h * 2) / 3;
-      ctx.moveTo(x1, r.y);
-      ctx.lineTo(x1, r.y + r.h);
-      ctx.moveTo(x2, r.y);
-      ctx.lineTo(x2, r.y + r.h);
-      ctx.moveTo(r.x, y1);
-      ctx.lineTo(r.x + r.w, y1);
-      ctx.moveTo(r.x, y2);
-      ctx.lineTo(r.x + r.w, y2);
+      for (const seg of guideSegments) {
+        ctx.moveTo(seg.x1, seg.y1);
+        ctx.lineTo(seg.x2, seg.y2);
+      }
       ctx.stroke();
     }
 
@@ -4578,6 +5147,115 @@ export default function App() {
     !showResult &&
     Boolean(fileName) &&
     detectedFaces.length > 0;
+
+  const isLensBlurOverlayActive =
+    workspace === "enhance" &&
+    enhanceMode === "lens_blur" &&
+    !showResult &&
+    Boolean(fileName) &&
+    depthMapReady;
+
+  const hasLensBlurPreview = isLensBlurOverlayActive;
+
+  useEffect(() => {
+    if (!hasLensBlurPreview) {
+      if (lensBlurRafRef.current !== null) {
+        cancelAnimationFrame(lensBlurRafRef.current);
+        lensBlurRafRef.current = null;
+      }
+      if (workspace === "enhance") {
+        clearEditPreviewCanvas();
+      }
+      return;
+    }
+
+    const cachedDepth = depthMapRef.current;
+    const committed = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    const previewEl = previewCanvas.current;
+    if (!cachedDepth || !committed || !previewEl) return;
+
+    if (lensBlurRafRef.current !== null) {
+      cancelAnimationFrame(lensBlurRafRef.current);
+    }
+
+    lensBlurRafRef.current = requestAnimationFrame(() => {
+      lensBlurRafRef.current = null;
+      const depthSnap = depthMapRef.current;
+      const baseCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+      const currentPreview = previewCanvas.current;
+      if (!depthSnap || !baseCanvas || !currentPreview) return;
+
+      const imgVer = sourceImageVersionRef.current;
+      let proxy = lensBlurProxyRef.current;
+      if (!proxy || proxy.imageVersion !== imgVer) {
+        const longest = Math.max(baseCanvas.width, baseCanvas.height);
+        const scale = longest > LENS_BLUR_PROXY_MAX_EDGE ? LENS_BLUR_PROXY_MAX_EDGE / longest : 1;
+        const pw = Math.max(1, Math.round(baseCanvas.width * scale));
+        const ph = Math.max(1, Math.round(baseCanvas.height * scale));
+        const tmp = document.createElement("canvas");
+        tmp.width = pw;
+        tmp.height = ph;
+        const tctx = tmp.getContext("2d", { willReadFrequently: true });
+        if (!tctx) return;
+        tctx.drawImage(baseCanvas, 0, 0, pw, ph);
+        proxy = {
+          rgba: tctx.getImageData(0, 0, pw, ph).data,
+          width: pw,
+          height: ph,
+          imageVersion: imgVer
+        };
+        lensBlurProxyRef.current = proxy;
+      }
+
+      const outRgba = lensBlurShowDepthMap
+        ? renderDepthMapPreview(
+            depthSnap.depth,
+            depthSnap.width,
+            depthSnap.height,
+            proxy.width,
+            proxy.height
+          )
+        : renderDepthLensBlur(
+            proxy.rgba,
+            proxy.width,
+            proxy.height,
+            depthSnap.depth,
+            depthSnap.width,
+            depthSnap.height,
+            {
+              aperturePct: lensBlurAperture,
+              focusDepthPct: lensBlurFocusDepth,
+              focusRangePct: lensBlurFocusRange,
+              bokehBoostPct: lensBlurBokehBoost
+            }
+          );
+
+      if (currentPreview.width !== proxy.width || currentPreview.height !== proxy.height) {
+        currentPreview.width = proxy.width;
+        currentPreview.height = proxy.height;
+      }
+      const pctx = currentPreview.getContext("2d");
+      if (!pctx) return;
+      pctx.putImageData(new ImageData(outRgba, proxy.width, proxy.height), 0, 0);
+    });
+
+    return () => {
+      if (lensBlurRafRef.current !== null) {
+        cancelAnimationFrame(lensBlurRafRef.current);
+        lensBlurRafRef.current = null;
+      }
+    };
+  }, [
+    hasLensBlurPreview,
+    workspace,
+    docVersion,
+    lensBlurAperture,
+    lensBlurFocusDepth,
+    lensBlurFocusRange,
+    lensBlurBokehBoost,
+    lensBlurShowDepthMap,
+    clearEditPreviewCanvas
+  ]);
 
   const maskExcludedFaceIds = useMemo(() => {
     const excluded = new Set<number>();
@@ -4708,6 +5386,96 @@ export default function App() {
     ctx.restore();
   }
 
+  function drawLensBlurOverlay(
+    ctx: CanvasRenderingContext2D,
+    cw: number,
+    ch: number,
+    focusPt: { x: number; y: number } | null,
+    focusDepthPct: number,
+    renderedScale: number = getOverlayRenderedScale()
+  ) {
+    if (!focusPt) return;
+    const invScale = 1 / Math.max(0.01, renderedScale);
+    const cx = Math.max(0, Math.min(cw, focusPt.x * cw));
+    const cy = Math.max(0, Math.min(ch, focusPt.y * ch));
+    const ringRadius = Math.max(12, 20 * invScale);
+    const innerRadius = Math.max(2, 3 * invScale);
+    const tickInner = ringRadius + Math.max(2, 3 * invScale);
+    const tickOuter = ringRadius + Math.max(6, 9 * invScale);
+    const lineW = Math.max(1.4, 2 * invScale);
+    const haloW = lineW + Math.max(1.5, 2.2 * invScale);
+
+    ctx.save();
+    // Subtle dark outer halo for contrast on bright photos
+    ctx.strokeStyle = "rgba(8, 14, 20, 0.78)";
+    ctx.lineWidth = haloW;
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+    ctx.moveTo(cx - tickOuter, cy);
+    ctx.lineTo(cx - tickInner, cy);
+    ctx.moveTo(cx + tickInner, cy);
+    ctx.lineTo(cx + tickOuter, cy);
+    ctx.moveTo(cx, cy - tickOuter);
+    ctx.lineTo(cx, cy - tickInner);
+    ctx.moveTo(cx, cy + tickInner);
+    ctx.lineTo(cx, cy + tickOuter);
+    ctx.stroke();
+
+    // Crisp mint-teal crosshair ring and ticks
+    ctx.strokeStyle = "#70dfb9";
+    ctx.lineWidth = lineW;
+    ctx.shadowColor = "rgba(112, 223, 185, 0.45)";
+    ctx.shadowBlur = 10 * invScale;
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+    ctx.moveTo(cx - tickOuter, cy);
+    ctx.lineTo(cx - tickInner, cy);
+    ctx.moveTo(cx + tickInner, cy);
+    ctx.lineTo(cx + tickOuter, cy);
+    ctx.moveTo(cx, cy - tickOuter);
+    ctx.lineTo(cx, cy - tickInner);
+    ctx.moveTo(cx, cy + tickInner);
+    ctx.lineTo(cx, cy + tickOuter);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Center focus dot
+    ctx.fillStyle = "#70dfb9";
+    ctx.beginPath();
+    ctx.arc(cx, cy, innerRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Floating label pill ("Focus · Near" / "Focus · Mid" / "Focus · Far")
+    const label = formatFocusDepthLabel(focusDepthPct);
+    const fontSize = Math.max(10, Math.round(11 * invScale));
+    ctx.font = `600 ${fontSize}px 'DM Sans', system-ui, sans-serif`;
+    ctx.textBaseline = "middle";
+    const textW = ctx.measureText(label).width;
+    const padX = Math.max(7, 9 * invScale);
+    const pillH = Math.max(18, 22 * invScale);
+    const pillW = textW + padX * 2;
+    const gap = Math.max(8, 10 * invScale);
+    const pillX = Math.max(4 * invScale, Math.min(cw - pillW - 4 * invScale, cx - pillW / 2));
+    const preferBelowY = cy + tickOuter + gap;
+    const pillY =
+      preferBelowY + pillH <= ch - 4 * invScale
+        ? preferBelowY
+        : Math.max(4 * invScale, cy - tickOuter - gap - pillH);
+    const r = pillH / 2;
+
+    ctx.fillStyle = "rgba(11, 17, 24, 0.88)";
+    ctx.strokeStyle = "rgba(112, 223, 185, 0.72)";
+    ctx.lineWidth = Math.max(1, 1.25 * invScale);
+    ctx.beginPath();
+    ctx.roundRect(pillX, pillY, pillW, pillH, r);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#dffaf0";
+    ctx.fillText(label, pillX + padX, pillY + pillH / 2 + 0.5 * invScale);
+    ctx.restore();
+  }
+
   useEffect(() => {
     if (isFacePickerOverlayActive) {
       paintOverlay(null, (ctx, cw, ch) => {
@@ -4721,11 +5489,18 @@ export default function App() {
           maskExcludedFaceIds
         );
       });
+    } else if (isLensBlurOverlayActive) {
+      paintOverlay(null, (ctx, cw, ch) => {
+        drawLensBlurOverlay(ctx, cw, ch, lensBlurFocusPoint, lensBlurFocusDepth);
+      });
     } else if (workspace === "enhance" && !showResult && fileName) {
       paintOverlay(null);
     }
   }, [
     isFacePickerOverlayActive,
+    isLensBlurOverlayActive,
+    lensBlurFocusPoint,
+    lensBlurFocusDepth,
     workspace,
     showResult,
     fileName,
@@ -5448,6 +6223,40 @@ export default function App() {
     setMessage(`Swapped crop orientation: ${next.w} × ${next.h} px.`);
   }
 
+  function handleSelectCropOverlayGuide(next: CropOverlayGuide, announce = false) {
+    cropOverlayGuideRef.current = next;
+    if (next !== "none") {
+      lastActiveCropGuideRef.current = next;
+    }
+    setCropOverlayGuide(next);
+    saveCropOverlayGuide(next);
+    const activeCrop = cropRectRef.current;
+    if (cropMode && activeCrop) {
+      renderCropOverlay(activeCrop);
+    }
+    if (announce) {
+      setMessage(
+        next === "none"
+          ? "Crop guide hidden."
+          : `Crop guide: ${getCropOverlayGuideLabel(next)}.`
+      );
+    }
+  }
+
+  function handleCycleCropOverlayGuide(direction: 1 | -1) {
+    const next = cycleCropOverlayGuide(cropOverlayGuideRef.current, direction);
+    handleSelectCropOverlayGuide(next, true);
+  }
+
+  function handleToggleCropOverlayGuide() {
+    const toggled = toggleCropOverlayGuideVisibility(
+      cropOverlayGuideRef.current,
+      lastActiveCropGuideRef.current
+    );
+    lastActiveCropGuideRef.current = toggled.lastActive;
+    handleSelectCropOverlayGuide(toggled.guide, true);
+  }
+
   function handleCropDimChange(axis: "w" | "h", raw: string) {
     if (axis === "w") setCropWInput(raw);
     else setCropHInput(raw);
@@ -5866,6 +6675,7 @@ export default function App() {
   }, []);
 
   const commitAnnotateStage = useCallback((nextItems: AnnotationItem[], nextSelectedId: string | null) => {
+    annotateSliderDirtyRef.current = false;
     const snapshot = nextItems.map(item => (item.points ? { ...item, points: [...item.points] } : { ...item }));
     const nextStack = annotateHistoryRef.current.slice(0, annotateHistoryIdxRef.current + 1);
     nextStack.push(snapshot);
@@ -5879,8 +6689,15 @@ export default function App() {
     syncAnnotateHistoryFlags();
   }, [syncAnnotateHistoryFlags]);
 
+  const commitPendingAnnotateSlider = useCallback(() => {
+    if (!annotateSliderDirtyRef.current) return;
+    annotateSliderDirtyRef.current = false;
+    commitAnnotateStage(annotateItemsRef.current, annotateSelectedIdRef.current);
+  }, [commitAnnotateStage]);
+
   const undoAnnotateStage = useCallback(() => {
     if (annotateHistoryIdxRef.current <= 0) return;
+    annotateSliderDirtyRef.current = false;
     annotateHistoryIdxRef.current -= 1;
     const snap = annotateHistoryRef.current[annotateHistoryIdxRef.current] ?? [];
     annotateItemsRef.current = snap;
@@ -5892,6 +6709,7 @@ export default function App() {
 
   const redoAnnotateStage = useCallback(() => {
     if (annotateHistoryIdxRef.current >= annotateHistoryRef.current.length - 1) return;
+    annotateSliderDirtyRef.current = false;
     annotateHistoryIdxRef.current += 1;
     const snap = annotateHistoryRef.current[annotateHistoryIdxRef.current] ?? [];
     annotateItemsRef.current = snap;
@@ -5903,6 +6721,7 @@ export default function App() {
 
   const resetAnnotateStage = useCallback(() => {
     annotateDragRef.current = null;
+    annotateSliderDirtyRef.current = false;
     annotateItemsRef.current = [];
     setAnnotateItems([]);
     annotateSelectedIdRef.current = null;
@@ -5980,6 +6799,15 @@ export default function App() {
     const next = redactRegionsRef.current.filter(r => r.id !== selId);
     commitRedactStage(next, null);
   }, [commitRedactStage]);
+
+  annotateRedactActionsRef.current = {
+    undoAnnotate: undoAnnotateStage,
+    redoAnnotate: redoAnnotateStage,
+    undoRedact: undoRedactStage,
+    redoRedact: redoRedactStage,
+    deleteAnnotation: deleteSelectedAnnotation,
+    deleteRedaction: deleteSelectedRedaction
+  };
 
   useEffect(() => {
     if (canAnnotate) {
@@ -6249,8 +7077,9 @@ export default function App() {
 
   const redrawComparisonCanvases = useCallback(() => {
     if (!showResult || compareRevision <= 0) return;
-    const beforeSrc = beforeCanvasRef.current;
-    const afterSrc = resultCanvasRef.current;
+    const isSnapshotCompare = comparisonSource === "snapshot";
+    const beforeSrc = isSnapshotCompare ? snapshotBeforeCanvasRef.current : beforeCanvasRef.current;
+    const afterSrc = isSnapshotCompare ? snapshotAfterCanvasRef.current : resultCanvasRef.current;
     if (!beforeSrc || !afterSrc) return;
     const stage = stageRef.current;
     const stageW = stage?.clientWidth ?? 0;
@@ -6270,7 +7099,7 @@ export default function App() {
         drawComparisonCanvas(afterSrc, sideAfterCanvasRef.current, halfW, stageH, dpr, activeZoom);
       }
     }
-  }, [showResult, compareRevision, compareLayout, holdingOriginal]);
+  }, [showResult, compareRevision, compareLayout, holdingOriginal, comparisonSource]);
 
   redrawComparisonCanvasesRef.current = redrawComparisonCanvases;
 
@@ -7236,6 +8065,27 @@ export default function App() {
         return;
       }
     }
+    if (isLensBlurOverlayActive && !spaceDown && !isHandPan && e.button === 0) {
+      e.stopPropagation();
+      const p = pointerPosition(e);
+      const cw = Math.max(1, maskCanvas.current.width);
+      const ch = Math.max(1, maskCanvas.current.height);
+      const normX = Math.max(0, Math.min(1, p.x / cw));
+      const normY = Math.max(0, Math.min(1, p.y / ch));
+      lensBlurDraggingRef.current = true;
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore capture errors on synthetic events
+      }
+      setLensBlurFocusPoint({ x: normX, y: normY });
+      const cached = depthMapRef.current;
+      if (cached) {
+        const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
+        setLensBlurFocusDepth(Math.round(sampled * 100));
+      }
+      return;
+    }
     if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout)) {
       return;
     }
@@ -7667,6 +8517,21 @@ export default function App() {
     };
     syncBrushCursor();
     if (panningRef.current) return;
+    if (lensBlurDraggingRef.current && isLensBlurOverlayActive && maskCanvas.current) {
+      e.stopPropagation();
+      const p = pointerPosition(e);
+      const cw = Math.max(1, maskCanvas.current.width);
+      const ch = Math.max(1, maskCanvas.current.height);
+      const normX = Math.max(0, Math.min(1, p.x / cw));
+      const normY = Math.max(0, Math.min(1, p.y / ch));
+      setLensBlurFocusPoint({ x: normX, y: normY });
+      const cached = depthMapRef.current;
+      if (cached) {
+        const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
+        setLensBlurFocusDepth(Math.round(sampled * 100));
+      }
+      return;
+    }
     if (!drawingRef.current || !maskCanvas.current) {
       if (canGeometry && !spaceDown && maskCanvas.current) {
         const p = pointerPosition(e);
@@ -8199,6 +9064,10 @@ export default function App() {
   }
 
   function endPointer(e: React.PointerEvent<HTMLCanvasElement>) {
+    if (lensBlurDraggingRef.current) {
+      lensBlurDraggingRef.current = false;
+      return;
+    }
     if (activeDrawingPointerIdRef.current === e.pointerId) {
       activeDrawingPointerIdRef.current = null;
     }
@@ -8619,6 +9488,9 @@ export default function App() {
   applyCropRef.current = applyCrop;
   cancelCropRef.current = cancelCrop;
   nudgeCropRef.current = nudgeCrop;
+  swapCropOrientationRef.current = handleSwapCropOrientation;
+  cycleCropGuideRef.current = handleCycleCropOverlayGuide;
+  toggleCropGuideRef.current = handleToggleCropOverlayGuide;
 
   function getActiveWorkspaceDraft(): ActiveWorkspaceDraft | null {
     const committed = docStatesRef.current[docStateIdxRef.current];
@@ -8632,8 +9504,8 @@ export default function App() {
     return inspectWorkspaceDraft({
       workspace,
       hasImage: Boolean(fileName),
-      showResult: showResult || showResultRef.current,
-      comparisonSource,
+      showResult: (showResult || showResultRef.current) && comparisonSource !== "snapshot",
+      comparisonSource: comparisonSource === "snapshot" ? null : comparisonSource,
       expandLeft,
       expandRight,
       expandTop,
@@ -8643,6 +9515,9 @@ export default function App() {
       hasCropSelection: cropRect !== null,
       hasGeometryDraft,
       textActive,
+      hasAnnotateDraft: annotateItems.length > 0,
+      hasRedactDraft: redactRegions.length > 0,
+      canApplyRedactDraft: redactRegions.some(r => r.active),
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
       canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy
     });
@@ -8681,6 +9556,10 @@ export default function App() {
       void applyGeometry();
     } else if (draft.kind === "text") {
       applyText();
+    } else if (draft.kind === "annotate") {
+      applyAnnotations();
+    } else if (draft.kind === "redact") {
+      applyRedactions();
     } else if (draft.kind === "segment") {
       applySegmentMask();
     }
@@ -8743,6 +9622,14 @@ export default function App() {
     }
     if (workspace === "restore" && nextTab !== "restore" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
       clearDustDraft(true);
+    }
+    if (!options?.skipDraftCleanup && workspace === "edit" && nextTab !== "edit") {
+      if (annotateItemsRef.current.length > 0) {
+        resetAnnotateStage();
+      }
+      if (redactRegionsRef.current.length > 0) {
+        resetRedactStage();
+      }
     }
 
     setTextActive(false);
@@ -9015,12 +9902,60 @@ export default function App() {
 
     cancelPreviewFrame();
     clearEditPreviewCanvas();
-    const warped = warpPerspectiveCanvas(
-      base,
-      composed.dstToSrc,
-      composed.outWidth,
-      composed.outHeight
-    );
+
+    const activeDocId = docIdRef.current;
+    const runCancelEpoch = cancelEpochRef.current;
+    let warped: HTMLCanvasElement;
+    let setBusyForWarp = false;
+
+    if (isAffineHomography(composed.srcToDst) || typeof Worker === "undefined") {
+      warped = warpPerspectiveCanvas(
+        base,
+        composed.dstToSrc,
+        composed.outWidth,
+        composed.outHeight,
+        { srcToDst: composed.srcToDst }
+      );
+    } else {
+      setBusyForWarp = true;
+      setBusy(true);
+      setStatus("loading");
+      setProgress(null);
+      setMessage("Applying geometry transform…");
+      try {
+        const applyKey = `apply:${sourceImageVersionRef.current}:${base.width}x${base.height}`;
+        const reqId = ++geometryReqIdRef.current;
+        const res = await runGeometryWorkerWarp(
+          "apply",
+          base,
+          applyKey,
+          composed.dstToSrc,
+          composed.outWidth,
+          composed.outHeight,
+          reqId
+        );
+        if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) {
+          setBusy(false);
+          setStatus("idle");
+          return false;
+        }
+        warped = document.createElement("canvas");
+        warped.width = res.width;
+        warped.height = res.height;
+        warped.getContext("2d", { willReadFrequently: true })!.putImageData(
+          new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+          0,
+          0
+        );
+      } catch (err) {
+        setBusy(false);
+        setStatus("idle");
+        setGeometryError(
+          err instanceof Error ? err.message : "Failed to apply geometry transform."
+        );
+        return false;
+      }
+    }
 
     const parts: string[] = [];
     if (Math.abs(straightenDeg) > 1e-6) {
@@ -9039,12 +9974,12 @@ export default function App() {
       if (hasTransparentPixels && bounds) {
         const clusters = extractRoiClusters(mask, bounds, Number(procRes));
         if (clusters.length > 0) {
-          const activeDocId = docIdRef.current;
-          const runCancelEpoch = cancelEpochRef.current;
           setInferenceError(null);
-          setBusy(true);
-          setStatus("loading");
-          setProgress(null);
+          if (!setBusyForWarp) {
+            setBusy(true);
+            setStatus("loading");
+            setProgress(null);
+          }
 
           const outCanvas = document.createElement("canvas");
           outCanvas.width = warped.width;
@@ -9147,6 +10082,10 @@ export default function App() {
       }
     }
 
+    if (setBusyForWarp) {
+      setBusy(false);
+      setStatus("idle");
+    }
     resetGeometryDraft(false);
     pushDocumentState(warped, {
       id: String(Date.now()),
@@ -9866,6 +10805,30 @@ export default function App() {
     });
   }
 
+  function runEstimateDepthTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[],
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (pct: number, label: string) => void;
+      onStatus?: (msg: string) => void;
+    }
+  ): Promise<{ depth: ArrayBuffer; width: number; height: number; engine: Engine }> {
+    return runInferenceTask(payload, transfer, options, {
+      downloadLabelPrefix: "Downloading depth model",
+      handleTileProgress: false,
+      extractResult: (msg) => {
+        if (msg.type !== "depthResult") return undefined;
+        return {
+          depth: msg.depth as ArrayBuffer,
+          width: Number(msg.width),
+          height: Number(msg.height),
+          engine: msg.engine as Engine
+        };
+      }
+    });
+  }
+
   function runCutoutTask(
     payload: Record<string, unknown>,
     transfer: Transferable[],
@@ -10401,6 +11364,86 @@ export default function App() {
     }
   }
 
+  function clearBatchRemoveUndo(revokeUrls: boolean) {
+    if (batchRemoveUndoTimerRef.current !== null) {
+      window.clearTimeout(batchRemoveUndoTimerRef.current);
+      batchRemoveUndoTimerRef.current = null;
+    }
+    const pending = batchRemoveUndoRef.current;
+    if (pending && revokeUrls) {
+      for (const entry of pending.entries) {
+        if (entry.item.thumbnailUrl) URL.revokeObjectURL(entry.item.thumbnailUrl);
+        if (entry.item.outputThumbnailUrl) URL.revokeObjectURL(entry.item.outputThumbnailUrl);
+      }
+    }
+    batchRemoveUndoRef.current = null;
+    setBatchRemoveUndo(null);
+  }
+
+  function toggleBatchItemIncluded(id: string) {
+    if (batchRunning) return;
+    setBatchItems(prev =>
+      prev.map(item =>
+        item.id === id ? { ...item, included: !isBatchItemIncluded(item) } : item
+      )
+    );
+  }
+
+  function setBatchItemsIncluded(ids: string[], included: boolean) {
+    if (batchRunning || ids.length === 0) return;
+    const idSet = new Set(ids);
+    setBatchItems(prev =>
+      prev.map(item => (idSet.has(item.id) ? { ...item, included } : item))
+    );
+  }
+
+  function removeSelectedBatchItems(ids: string[]) {
+    if (batchRunning || ids.length === 0) return;
+    const idSet = new Set(ids);
+    const current = batchItemsRef.current;
+    const removedEntries: BatchRemovedEntry[] = [];
+    const remaining: BatchQueueItem[] = [];
+    current.forEach((item, index) => {
+      if (idSet.has(item.id)) {
+        removedBatchIdsRef.current.add(item.id);
+        removedEntries.push({ item, index });
+      } else {
+        remaining.push(item);
+      }
+    });
+    if (removedEntries.length === 0) return;
+    clearBatchRemoveUndo(true);
+    setBatchItems(remaining);
+    const nextUndo = {
+      id: ++batchUndoIdRef.current,
+      entries: removedEntries
+    };
+    batchRemoveUndoRef.current = nextUndo;
+    setBatchRemoveUndo(nextUndo);
+    batchRemoveUndoTimerRef.current = window.setTimeout(() => {
+      clearBatchRemoveUndo(true);
+    }, 8000);
+  }
+
+  function undoRemoveBatchItems() {
+    if (batchRunning) return;
+    const pending = batchRemoveUndoRef.current;
+    if (!pending) return;
+    clearBatchRemoveUndo(false);
+    for (const entry of pending.entries) {
+      removedBatchIdsRef.current.delete(entry.item.id);
+    }
+    setBatchItems(prev => restoreRemovedBatchItems(prev, pending.entries));
+    setStatus("ready");
+    setMessage(
+      `Restored ${pending.entries.length} ${pending.entries.length === 1 ? "item" : "items"} to batch queue.`
+    );
+  }
+
+  function dismissBatchRemoveUndo() {
+    clearBatchRemoveUndo(true);
+  }
+
   function removeBatchItem(id: string) {
     removedBatchIdsRef.current.add(id);
     setBatchItems(prev => {
@@ -10415,6 +11458,7 @@ export default function App() {
     if (batchRunning) return;
     batchImportGenRef.current += 1;
     removedBatchIdsRef.current.clear();
+    clearBatchRemoveUndo(true);
     setBatchItems(prev => {
       for (const item of prev) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
@@ -10619,13 +11663,17 @@ export default function App() {
     const current = batchItemsRef.current;
     if (current.length === 0) return;
     const currentHash = computeRecipeHash(batchRecipe);
-    const pending = current.filter(
-      i => i.status !== "done" || isBatchItemOutdated(i, currentHash)
+    const { includedItems, pendingItems, shouldResetIncluded } = getBatchRunCandidates(
+      current,
+      currentHash
     );
-    if (pending.length > 0) {
-      void executeBatchRun(pending, current);
-    } else {
+    if (includedItems.length === 0) return;
+    if (pendingItems.length > 0) {
+      void executeBatchRun(pendingItems, current);
+    } else if (shouldResetIncluded) {
+      const includedIds = new Set(includedItems.map(i => i.id));
       const reset = current.map(i => {
+        if (!includedIds.has(i.id)) return i;
         if (i.outputThumbnailUrl) URL.revokeObjectURL(i.outputThumbnailUrl);
         return {
           ...i,
@@ -10638,8 +11686,9 @@ export default function App() {
           outputThumbnailUrl: undefined
         };
       });
+      const toRun = reset.filter(i => includedIds.has(i.id));
       setBatchItems(reset);
-      void executeBatchRun(reset, reset);
+      void executeBatchRun(toRun, reset);
     }
   }
 
@@ -10740,15 +11789,15 @@ export default function App() {
 
   async function downloadBatchZip() {
     const currentHash = computeRecipeHash(batchRecipe);
-    const hasOutdated = batchItemsRef.current.some(i => isBatchItemOutdated(i, currentHash));
-    if (hasOutdated) {
+    const { hasOutdatedIncluded, readyItems: ready } = getBatchZipExportPlan(
+      batchItemsRef.current,
+      currentHash
+    );
+    if (hasOutdatedIncluded) {
       setStatus("error");
-      setMessage("Recipe changed since the last run. Re-run outdated items before downloading ZIP.");
+      setMessage("Recipe changed since the last run. Re-run outdated selected items before downloading ZIP.");
       return;
     }
-    const ready = batchItemsRef.current.filter(
-      (i): i is BatchQueueItem & { outputBlob: Blob } => i.status === "done" && Boolean(i.outputBlob)
-    );
     if (ready.length === 0 || batchZipping) return;
     setBatchZipping(true);
     try {
@@ -11023,11 +12072,139 @@ export default function App() {
     );
   }
 
+  async function estimateDepth(overrides?: { engine?: Engine }) {
+    const source = getCommittedCanvas();
+    if (!source || !fileName || busy) return;
+
+    const activeEngine = overrides?.engine ?? engine;
+    const activeDocId = docIdRef.current;
+    const startImageVersion = sourceImageVersionRef.current;
+    setInferenceError(null);
+    setBusy(true);
+    setStatus("loading");
+    setProgress(null);
+    setMessage("Estimating scene depth locally (~26 MB)…");
+
+    const w = source.width;
+    const h = source.height;
+    const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
+    const ortPath = new URL("ort/", window.location.href).href;
+
+    await runSingleImageInference(
+      activeDocId,
+      {
+        operation: "enhance",
+        defaultEngine: activeEngine,
+        defaultModelKey: "depth",
+        handleAbort: true,
+        reportBannerError: true,
+        formatFailureMessage: detail => `Depth estimation failed: ${detail}`
+      },
+      async () => {
+        const res = await runEstimateDepthTask(
+          {
+            type: "estimateDepth",
+            ortPath,
+            engine: activeEngine,
+            width: w,
+            height: h,
+            imageRgba: imgBuf
+          },
+          [imgBuf]
+        );
+        if (docIdRef.current !== activeDocId || sourceImageVersionRef.current !== startImageVersion) {
+          return;
+        }
+
+        const depthArray = new Float32Array(res.depth);
+        depthMapRef.current = {
+          depth: depthArray,
+          width: res.width,
+          height: res.height,
+          imageVersion: startImageVersion
+        };
+        const fg = findForegroundFocusPoint(depthArray, res.width, res.height);
+        setLensBlurFocusPoint({ x: fg.x, y: fg.y });
+        setLensBlurFocusDepth(Math.round(fg.depth * 100));
+        setDepthMapReady(true);
+        setInferenceError(null);
+        setModelCacheRefreshToken(t => t + 1);
+        setStatus("ready");
+        setProgress(null);
+        setMessage("Depth map ready. Click anywhere on the canvas to shift focus, then apply Lens Blur.");
+      }
+    );
+  }
+
   async function enhance(overrides?: { engine?: Engine }) {
     const source = getCommittedCanvas();
     if (!source || !fileName || busy) return;
 
     const activeEngine = overrides?.engine ?? engine;
+
+    if (enhanceMode === "lens_blur") {
+      const cached = depthMapRef.current;
+      if (!cached || cached.imageVersion !== sourceImageVersionRef.current) {
+        await estimateDepth(overrides);
+        return;
+      }
+
+      const activeDocId = docIdRef.current;
+      setInferenceError(null);
+      setBusy(true);
+      setStatus("running");
+      setProgress(null);
+      setMessage("Applying full-resolution Lens Blur (Depth)…");
+
+      const w = source.width;
+      const h = source.height;
+      const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
+      const depthCopy = new Float32Array(cached.depth);
+
+      await runSingleImageInference(
+        activeDocId,
+        {
+          operation: "enhance",
+          defaultEngine: "wasm",
+          handleAbort: true,
+          reportBannerError: true,
+          formatFailureMessage: detail => `Lens Blur failed: ${detail}`
+        },
+        async () => {
+          const res = await runWorkerTask(
+            {
+              type: "lensBlur",
+              width: w,
+              height: h,
+              imageRgba: imgBuf,
+              depthMap: depthCopy.buffer,
+              depthWidth: cached.width,
+              depthHeight: cached.height,
+              aperturePct: lensBlurAperture,
+              focusDepthPct: lensBlurFocusDepth,
+              focusRangePct: lensBlurFocusRange,
+              bokehBoostPct: lensBlurBokehBoost
+            },
+            [imgBuf, depthCopy.buffer]
+          );
+          if (docIdRef.current !== activeDocId) return;
+
+          const outCanvas = document.createElement("canvas");
+          outCanvas.width = res.width;
+          outCanvas.height = res.height;
+          outCanvas
+            .getContext("2d")!
+            .putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+          showComparison(
+            source,
+            outCanvas,
+            "Lens Blur (Depth) complete. Compare or commit result.",
+            "enhance"
+          );
+        }
+      );
+      return;
+    }
 
     if (enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") {
       if (enhanceMaskOnly && !maskBoundsRef.current) {
@@ -11606,7 +12783,9 @@ export default function App() {
     setComparisonSource(null);
     const op: EditOperation = isCutoutResult
       ? { id: String(Date.now()), kind: "cutout", label: "Background cutout" }
-      : { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 };
+      : comparisonSource === "enhance" && enhanceMode === "lens_blur"
+        ? { id: String(Date.now()), kind: "enhance", label: "Lens Blur (Depth)", scale: 1 }
+        : { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 };
     pushDocumentState(res, op, undefined, undefined, { preserveViewport: true });
     setMessage(isCutoutResult ? "Cutout committed to document history." : "Result committed to document history.");
   }
@@ -11649,10 +12828,12 @@ export default function App() {
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
+        hasAnnotateDraft: annotateItems.length > 0,
+        hasRedactDraft: redactRegions.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive
       }),
-    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
+    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
   );
 
   const hasUnsavedChanges = useMemo(
@@ -11663,6 +12844,8 @@ export default function App() {
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
+        hasAnnotateDraft: annotateItems.length > 0,
+        hasRedactDraft: redactRegions.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive,
         busy,
@@ -11679,6 +12862,8 @@ export default function App() {
       hasGeometryDraft,
       textActive,
       textInput,
+      annotateItems,
+      redactRegions,
       expandLeft,
       expandRight,
       expandTop,
@@ -11694,57 +12879,52 @@ export default function App() {
 
   const hasPendingEditAdjustments = Boolean(fileName) && !isDefaultAdj(adj);
   const hasGeometryPreview = workspace === "edit" && !showResult && hasGeometryDraft && !geometryShowBefore;
-  const hasActiveRedactPreview = canRedact && redactRegions.some(r => r.active);
+  const hasActiveRedactRegions = redactRegions.some(r => r.active);
+  const hasActiveRedactPreview = canRedact && hasActiveRedactRegions;
   const hasEditPreview =
     (workspace === "edit" && !showResult && (hasPendingEditAdjustments || hasActiveRedactPreview) && !editShowBefore) ||
     hasGeometryPreview;
+  const hasLiveEditOutput =
+    hasEditPreview ||
+    (workspace === "edit" && !showResult && !editShowBefore && (hasActiveRedactRegions || annotateItems.length > 0));
 
-  const exportSource = useMemo(() => {
-    if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
-      return cutoutPreviewCanvasRef.current;
-    }
-    if (showResult && resultCanvasRef.current) {
-      return resultCanvasRef.current;
-    }
-    if (showExport && hasEditPreview) {
-      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
-      if (base) {
-        const adjusted =
-          hasPendingEditAdjustments && !editShowBefore
-            ? applyCanvasAdjustments(
-                base,
-                adj,
-                hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
-              )
-            : base;
-        if (hasGeometryPreview) {
-          const composed = composeGeometryHomography(adjusted.width, adjusted.height, {
-            straightenDeg,
-            verticalKeystone,
-            horizontalKeystone,
-            dewarpEnabled,
-            dewarpQuad,
-            edgeFill
-          });
-          if (composed.valid) {
-            return warpPerspectiveCanvas(
-              adjusted,
-              composed.dstToSrc,
-              composed.outWidth,
-              composed.outHeight
-            );
-          }
-        }
-        return adjusted;
+  const buildLiveEditExportCanvas = useCallback((): HTMLCanvasElement | null => {
+    const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!base) return null;
+    let output =
+      hasPendingEditAdjustments && !editShowBefore
+        ? applyCanvasAdjustments(
+            base,
+            adj,
+            hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
+          )
+        : base;
+    if (hasGeometryPreview) {
+      const composed = composeGeometryHomography(output.width, output.height, {
+        straightenDeg,
+        verticalKeystone,
+        horizontalKeystone,
+        dewarpEnabled,
+        dewarpQuad,
+        edgeFill
+      });
+      if (composed.valid) {
+        output = warpPerspectiveCanvas(
+          output,
+          composed.dstToSrc,
+          composed.outWidth,
+          composed.outHeight
+        );
       }
     }
-    return imageCanvas.current;
+    if (editShowBefore) return output;
+    return compositeAnnotateAndRedactOnCanvas(output, {
+      redactRegions,
+      redactStyle,
+      redactStrength,
+      annotateItems
+    });
   }, [
-    workspace,
-    cutoutActive,
-    showResult,
-    showExport,
-    hasEditPreview,
     hasPendingEditAdjustments,
     editShowBefore,
     hasGeometryPreview,
@@ -11757,8 +12937,32 @@ export default function App() {
     dewarpEnabled,
     dewarpQuad,
     edgeFill,
+    redactRegions,
+    redactStyle,
+    redactStrength,
+    annotateItems
+  ]);
+
+  const exportSource = useMemo(() => {
+    if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
+      return cutoutPreviewCanvasRef.current;
+    }
+    if (showResult && resultCanvasRef.current) {
+      return resultCanvasRef.current;
+    }
+    if (showExport && hasLiveEditOutput) {
+      return buildLiveEditExportCanvas();
+    }
+    return imageCanvas.current;
+  }, [
+    workspace,
+    cutoutActive,
+    showResult,
+    showExport,
+    hasLiveEditOutput,
     docVersion,
-    maskVersion
+    maskVersion,
+    buildLiveEditExportCanvas
   ]);
 
   const cutoutIsTransparent =
@@ -11772,6 +12976,7 @@ export default function App() {
 
   const anyBusy = busy || batchRunning || prefetchingModel;
   const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
+  const batchIncludedCount = batchItems.filter(isBatchItemIncluded).length;
 
   const saveStatusLabel =
     saveStatus === "saving"
@@ -11786,8 +12991,224 @@ export default function App() {
       ? "Local save off"
       : "Autosave ready";
 
+  const exitSnapshotCompare = useCallback(() => {
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    setSnapshotCompare(null);
+    setHoldingOriginal(false);
+    showResultRef.current = false;
+    setShowResult(false);
+    setComparisonSource(null);
+    const base = imageCanvas.current;
+    if (base && base.width > 0 && base.height > 0) {
+      setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
+    }
+  }, []);
+
+  const createSnapshotFromCanvas = useCallback(
+    async (
+      sourceCanvas: HTMLCanvasElement,
+      options: { name: string; pinned: boolean; note?: string; crop?: Rect; opLabel?: string }
+    ) => {
+      if (!docRef.current || snapshotsRef.current.length >= MAX_PROJECT_SNAPSHOTS) return;
+      const imageBlob = await canvasToBlob(sourceCanvas, "image/png");
+      const thumbnailBlob = await createThumbnailBlob(sourceCanvas, 96);
+      const nextSnap: ProjectSnapshot = {
+        id: generateSnapshotId(),
+        name: options.name.trim() || `Checkpoint ${snapshotsRef.current.length + 1}`,
+        createdAt: Date.now(),
+        pinned: options.pinned,
+        ...(options.note?.trim() ? { note: options.note.trim() } : {}),
+        width: sourceCanvas.width,
+        height: sourceCanvas.height,
+        ...(options.crop ? { crop: options.crop } : {}),
+        ...(options.opLabel ? { opLabel: options.opLabel } : {}),
+        imageBlob,
+        thumbnailBlob
+      };
+      const updated = [nextSnap, ...snapshotsRef.current];
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      scheduleAutosave(150);
+      setMessage(
+        `Saved ${nextSnap.pinned ? "pinned " : ""}checkpoint "${nextSnap.name}".`
+      );
+    },
+    [scheduleAutosave]
+  );
+
+  const handleCreateSnapshot = useCallback(
+    async (options: { name: string; pinned: boolean; note?: string }) => {
+      const currentEntry = docStatesRef.current[docStateIdxRef.current];
+      const sourceCanvas = currentEntry?.canvas ?? imageCanvas.current;
+      if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return;
+      await createSnapshotFromCanvas(sourceCanvas, {
+        ...options,
+        crop: currentEntry?.crop,
+        opLabel: currentEntry?.op?.label
+      });
+    },
+    [createSnapshotFromCanvas]
+  );
+
+  const handleSaveDiscardedBranch = useCallback(async () => {
+    const tip = discardedBranchTip;
+    if (!tip) return;
+    setDiscardedBranchTip(null);
+    const defaultName = tip.op?.label ? `Branch · ${tip.op.label}` : `Saved branch (${tip.redoCount} steps)`;
+    await createSnapshotFromCanvas(tip.canvas, {
+      name: defaultName,
+      pinned: true,
+      crop: tip.crop,
+      opLabel: tip.op?.label
+    });
+  }, [createSnapshotFromCanvas, discardedBranchTip]);
+
+  const handleRenameSnapshot = useCallback(
+    (id: string, name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const updated = snapshotsRef.current.map(s => (s.id === id ? { ...s, name: trimmed } : s));
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      setSnapshotCompare(prev => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          beforeLabel: prev.beforeSnapshotId === id ? trimmed : prev.beforeLabel,
+          afterLabel: prev.afterTarget === id ? trimmed : prev.afterLabel
+        };
+      });
+      scheduleAutosave(200);
+    },
+    [scheduleAutosave]
+  );
+
+  const handleTogglePinSnapshot = useCallback(
+    (id: string) => {
+      let nextPinned = false;
+      let snapName = "";
+      const updated = snapshotsRef.current.map(s => {
+        if (s.id !== id) return s;
+        nextPinned = !s.pinned;
+        snapName = s.name;
+        return { ...s, pinned: nextPinned };
+      });
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      scheduleAutosave(200);
+      if (snapName) {
+        setMessage(
+          nextPinned
+            ? `Pinned "${snapName}" (protected from storage trimming).`
+            : `Unpinned "${snapName}".`
+        );
+      }
+    },
+    [scheduleAutosave]
+  );
+
+  const handleDeleteSnapshot = useCallback(
+    (id: string) => {
+      const target = snapshotsRef.current.find(s => s.id === id);
+      const updated = snapshotsRef.current.filter(s => s.id !== id);
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      if (
+        snapshotCompare &&
+        (snapshotCompare.beforeSnapshotId === id || snapshotCompare.afterTarget === id)
+      ) {
+        exitSnapshotCompare();
+      }
+      scheduleAutosave(200);
+      if (target) {
+        setMessage(`Deleted checkpoint "${target.name}".`);
+      }
+    },
+    [exitSnapshotCompare, scheduleAutosave, snapshotCompare]
+  );
+
+  const startSnapshotCompare = useCallback(
+    async (beforeId: string, afterTarget: "current" | string = "current") => {
+      const beforeSnap = snapshotsRef.current.find(s => s.id === beforeId);
+      if (!beforeSnap) return;
+      try {
+        const beforeCanvas = await blobToCanvas(beforeSnap.imageBlob, MAX_SOURCE_PIXELS);
+        let afterCanvas: HTMLCanvasElement;
+        let afterLabel: string;
+
+        if (afterTarget === "current") {
+          const active = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+          if (!active || active.width <= 0 || active.height <= 0) return;
+          afterCanvas = document.createElement("canvas");
+          afterCanvas.width = active.width;
+          afterCanvas.height = active.height;
+          afterCanvas.getContext("2d")!.drawImage(active, 0, 0);
+          afterLabel = "Current canvas";
+        } else {
+          const afterSnap = snapshotsRef.current.find(s => s.id === afterTarget);
+          if (!afterSnap) return;
+          afterCanvas = await blobToCanvas(afterSnap.imageBlob, MAX_SOURCE_PIXELS);
+          afterLabel = afterSnap.name;
+        }
+
+        snapshotBeforeCanvasRef.current = beforeCanvas;
+        snapshotAfterCanvasRef.current = afterCanvas;
+        setSnapshotCompare({
+          beforeSnapshotId: beforeSnap.id,
+          beforeLabel: beforeSnap.name,
+          afterTarget,
+          afterLabel
+        });
+        setComparisonSource("snapshot");
+        setHoldingOriginal(false);
+        setSplit(50);
+        showResultRef.current = true;
+        setShowResult(true);
+        setCompareRevision(r => r + 1);
+        setDimensions(`${afterCanvas.width.toLocaleString()} × ${afterCanvas.height.toLocaleString()}`);
+      } catch (err) {
+        setStatus("error");
+        setMessage(
+          err instanceof Error ? err.message : "Could not decode checkpoint for comparison."
+        );
+      }
+    },
+    []
+  );
+
+  const handleRestoreSnapshot = useCallback(
+    async (id: string) => {
+      const snap = snapshotsRef.current.find(s => s.id === id);
+      if (!snap) return;
+      try {
+        const restoredCanvas = await blobToCanvas(snap.imageBlob, MAX_SOURCE_PIXELS);
+        if (comparisonSourceRef.current === "snapshot") {
+          exitSnapshotCompare();
+        }
+        setSnapshotsOpen(false);
+        pushDocumentState(
+          restoredCanvas,
+          { id: String(Date.now()), kind: "snapshot", label: `Restore: ${snap.name}`, snapshotId: snap.id },
+          snap.crop,
+          undefined,
+          { preserveViewport: true }
+        );
+        setMessage(`Restored checkpoint "${snap.name}" onto working canvas.`);
+      } catch (err) {
+        setStatus("error");
+        setMessage(
+          err instanceof Error ? err.message : "Could not restore checkpoint."
+        );
+      }
+    },
+    [exitSnapshotCompare, pushDocumentState]
+  );
+
   const comparisonLabel =
-    comparisonSource === "enhance"
+    comparisonSource === "snapshot" && snapshotCompare
+      ? `Comparing "${snapshotCompare.beforeLabel}" vs ${snapshotCompare.afterLabel}`
+      : comparisonSource === "enhance"
       ? "Enhance preview · Uncommitted"
       : comparisonSource === "expand"
       ? "Outpaint preview · Uncommitted"
@@ -11798,6 +13219,10 @@ export default function App() {
       : "Comparison preview · Uncommitted";
 
   const handleBackToEditor = () => {
+    if (comparisonSourceRef.current === "snapshot") {
+      exitSnapshotCompare();
+      return;
+    }
     showResultRef.current = false;
     setShowResult(false);
     const base = imageCanvas.current;
@@ -11831,6 +13256,14 @@ export default function App() {
     closeMetadataInspector(false);
     showResultRef.current = false;
     setShowResult(false);
+    setComparisonSource(null);
+    setSnapshotCompare(null);
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    snapshotsRef.current = [];
+    setSnapshots([]);
+    setSnapshotsOpen(false);
+    setDiscardedBranchTip(null);
     beforeCanvasRef.current = null;
     setResultCanvas(null);
     setCompareRevision(0);
@@ -12239,6 +13672,19 @@ export default function App() {
             <span><b>Alt + Click</b> Subtract Wand / Color Range · Sample Clone / Heal source</span>
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("O", singleKeyShortcutMode)}
+              </b>{" "}
+              Cycle crop guide
+            </span>
+            <span><b>{primaryMod}+O</b> Show / Hide crop guide</span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("X", singleKeyShortcutMode)}
+              </b>{" "}
+              Swap crop orientation
+            </span>
             <span><b>Esc</b> Exit comparison mode</span>
             <span>
               <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
@@ -12271,10 +13717,14 @@ export default function App() {
               <div className="file-meta">
                 <strong>
                   {batchItems.length > 0
-                    ? `${batchItems.length} ${batchItems.length === 1 ? "image" : "images"} queued · ${formatBytes(batchTotalBytes)}`
+                    ? `${batchItems.length} ${batchItems.length === 1 ? "image" : "images"} queued · ${batchIncludedCount} selected`
                     : "No images queued"}
                 </strong>
-                <span>PNG · JPG · WEBP · BMP</span>
+                <span>
+                  {batchItems.length > 0
+                    ? `PNG · JPG · WEBP · BMP · ${formatBytes(batchTotalBytes)}`
+                    : "PNG · JPG · WEBP · BMP"}
+                </span>
               </div>
             </div>
           ) : (
@@ -12430,6 +13880,38 @@ export default function App() {
                 >
                   ↷ Redo
                 </button>
+                <SnapshotsPopover
+                  snapshots={snapshots}
+                  totalUsedBytes={storageUsage.totalBytes}
+                  budgetBytes={storageUsage.budgetBytes}
+                  disabled={anyBusy}
+                  hasDocument={Boolean(fileName)}
+                  defaultCheckpointName={
+                    undoEditLabel ?? `Checkpoint ${snapshots.length + 1}`
+                  }
+                  activeCompareBeforeId={
+                    comparisonSource === "snapshot" ? snapshotCompare?.beforeSnapshotId ?? null : null
+                  }
+                  activeCompareAfterId={
+                    comparisonSource === "snapshot" &&
+                    snapshotCompare &&
+                    snapshotCompare.afterTarget !== "current"
+                      ? snapshotCompare.afterTarget
+                      : null
+                  }
+                  open={snapshotsOpen}
+                  onOpenChange={setSnapshotsOpen}
+                  onCreateSnapshot={handleCreateSnapshot}
+                  onRenameSnapshot={handleRenameSnapshot}
+                  onTogglePinSnapshot={handleTogglePinSnapshot}
+                  onCompareSnapshot={id => {
+                    void startSnapshotCompare(id, "current");
+                  }}
+                  onRestoreSnapshot={id => {
+                    void handleRestoreSnapshot(id);
+                  }}
+                  onDeleteSnapshot={handleDeleteSnapshot}
+                />
               </>
             )}
             <ModelCachePopover
@@ -12533,6 +14015,18 @@ export default function App() {
                           }}
                         >
                           ↷ Redo edit
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={!fileName}
+                          onClick={() => {
+                            setMobileToolbarMenuOpen(false);
+                            setSnapshotsOpen(true);
+                          }}
+                        >
+                          {snapshots.length > 0 ? `Snapshots (${snapshots.length})` : "Snapshots"}
                         </button>
                       </>
                     )}
@@ -12789,6 +14283,9 @@ export default function App() {
             progressPct={batchTelemetry?.progressPct ?? null}
             etaLabel={formatBatchEta(batchTelemetry?.etaMs ?? null)}
             onAddFiles={files => { void addBatchFiles(files); }}
+            onToggleItemIncluded={toggleBatchItemIncluded}
+            onSetItemsIncluded={setBatchItemsIncluded}
+            onRemoveSelected={removeSelectedBatchItems}
             onRemoveItem={removeBatchItem}
             onRetryItem={retryBatchItem}
             onRetryFailed={() => retryFailedBatchItems()}
@@ -12966,7 +14463,7 @@ export default function App() {
 
               <div
                 ref={stageRef}
-                className={`canvas-stage${fileName ? " has-image" : ""}${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || isHandPan || (!showResult && !canPaint && !canCrop && !canOutpaint)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
+                className={`canvas-stage${fileName ? " has-image" : ""}${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || isHandPan || (!showResult && !canPaint && !canCrop && !canOutpaint && !isLensBlurOverlayActive)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
                 onMouseDown={e => { if (e.button === 1 && fileName) e.preventDefault(); }}
                 onPointerDown={startStagePointer}
                 onPointerMove={moveStagePointer}
@@ -13015,7 +14512,7 @@ export default function App() {
                     ref={previewCanvas}
                     className="preview-canvas"
                     style={{
-                      display: hasEditPreview ? "block" : "none"
+                      display: hasEditPreview || hasLensBlurPreview ? "block" : "none"
                     }}
                   />
                   <canvas
@@ -13023,7 +14520,7 @@ export default function App() {
                     className={`overlay-canvas ${
                       (eyedropperTarget || (isRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
-                        : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout)
+                        : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout && !isLensBlurOverlayActive)
                           ? "panning"
                           : brushCursorEnabled
                             ? "brush-cursor-active"
@@ -13044,28 +14541,31 @@ export default function App() {
                               canRedact ||
                               isRetouchTool ||
                               isFacePickerOverlayActive ||
+                              isLensBlurOverlayActive ||
                               (workspace === "restore" &&
                                 tool === "object" &&
                                 (segmentPoints.length > 0 || Boolean(segmentPreviewPatch)))
                             ? 1
                             : 0,
                       cursor:
-                        isFacePickerOverlayActive && !spaceDown && !isHandPan && hoveredFaceId !== null
-                          ? "pointer"
-                          : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout)
-                            ? undefined
-                            : canCrop
-                              ? cropCursor
-                              : canAnnotate
-                                ? annotateCursor
-                                : canRedact
-                                  ? redactCursor
-                                  : canTransformCutout
-                                    ? cutoutTransformCursor
-                                    : canGeometry
-                                      ? geometryCursor
-                                      : canEditMask && (editMaskTool === "linear" || editMaskTool === "radial")
-                                        ? editMaskCursor
+                        isLensBlurOverlayActive && !spaceDown && !isHandPan
+                          ? "crosshair"
+                          : isFacePickerOverlayActive && !spaceDown && !isHandPan && hoveredFaceId !== null
+                            ? "pointer"
+                            : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout)
+                              ? undefined
+                              : canCrop
+                                ? cropCursor
+                                : canAnnotate
+                                  ? annotateCursor
+                                  : canRedact
+                                    ? redactCursor
+                                    : canTransformCutout
+                                      ? cutoutTransformCursor
+                                      : canGeometry
+                                        ? geometryCursor
+                                        : canEditMask && (editMaskTool === "linear" || editMaskTool === "radial")
+                                          ? editMaskCursor
                                         : canOutpaint
                                           ? "default"
                                           : undefined
@@ -13277,15 +14777,41 @@ export default function App() {
                           <div className="compare-handle">⇄</div>
                         </div>
                       )}
-                      <span className="compare-tag left">{holdingOriginal ? "ORIGINAL" : "BEFORE"}</span>
-                      {!holdingOriginal && <span className="compare-tag right">AFTER</span>}
+                      <span className="compare-tag left">
+                        {holdingOriginal
+                          ? "ORIGINAL"
+                          : comparisonSource === "snapshot" && snapshotCompare
+                          ? `BEFORE · ${snapshotCompare.beforeLabel}`
+                          : "BEFORE"}
+                      </span>
+                      {!holdingOriginal && (
+                        <span className="compare-tag right">
+                          {comparisonSource === "snapshot" && snapshotCompare
+                            ? `AFTER · ${snapshotCompare.afterLabel}`
+                            : "AFTER"}
+                        </span>
+                      )}
                     </div>
                   )}
                   {showResult && compareRevision > 0 && compareLayout === "side" && (
                     <>
                       <div className="side-by-side" style={{ display: holdingOriginal ? "none" : undefined }}>
-                        <div><canvas ref={sideBeforeCanvasRef} className="result-image" role="img" aria-label="Before" /><span>BEFORE</span></div>
-                        <div><canvas ref={sideAfterCanvasRef} className="result-image" role="img" aria-label="After" /><span>AFTER</span></div>
+                        <div>
+                          <canvas ref={sideBeforeCanvasRef} className="result-image" role="img" aria-label="Before" />
+                          <span>
+                            {comparisonSource === "snapshot" && snapshotCompare
+                              ? `BEFORE · ${snapshotCompare.beforeLabel}`
+                              : "BEFORE"}
+                          </span>
+                        </div>
+                        <div>
+                          <canvas ref={sideAfterCanvasRef} className="result-image" role="img" aria-label="After" />
+                          <span>
+                            {comparisonSource === "snapshot" && snapshotCompare
+                              ? `AFTER · ${snapshotCompare.afterLabel}`
+                              : "AFTER"}
+                          </span>
+                        </div>
                       </div>
                       {holdingOriginal && (
                         <div className="compare-box holding-original">
@@ -13431,7 +14957,77 @@ export default function App() {
                 )}
               </div>
 
-              {showResult && (
+              {showResult && comparisonSource === "snapshot" && snapshotCompare && (
+                <div
+                  className="snapshot-compare-pill"
+                  role="region"
+                  aria-label="Version comparison controls"
+                >
+                  <div className="snapshot-compare-seg">
+                    <button
+                      type="button"
+                      className={compareLayout === "slider" ? "active" : ""}
+                      onClick={() => setCompareLayout("slider")}
+                    >
+                      Split
+                    </button>
+                    <button
+                      type="button"
+                      className={compareLayout === "side" ? "active" : ""}
+                      onClick={() => setCompareLayout("side")}
+                    >
+                      Side by side
+                    </button>
+                  </div>
+                  {snapshots.length >= 2 && (
+                    <>
+                      <span className="snapshot-compare-sep" aria-hidden="true" />
+                      <label className="snapshot-compare-target">
+                        <span className="sr-only">Compare right side against</span>
+                        <select
+                          aria-label="Compare against"
+                          value={snapshotCompare.afterTarget}
+                          onChange={e => {
+                            const nextTarget = e.target.value;
+                            void startSnapshotCompare(
+                              snapshotCompare.beforeSnapshotId,
+                              nextTarget === "current" ? "current" : nextTarget
+                            );
+                          }}
+                        >
+                          <option value="current">vs Current canvas</option>
+                          {snapshots
+                            .filter(s => s.id !== snapshotCompare.beforeSnapshotId)
+                            .map(s => (
+                              <option key={s.id} value={s.id}>
+                                vs {s.name}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
+                  <span className="snapshot-compare-sep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="snapshot-compare-restore-btn"
+                    onClick={() => void handleRestoreSnapshot(snapshotCompare.beforeSnapshotId)}
+                    disabled={busy}
+                  >
+                    Restore checkpoint
+                  </button>
+                  <span className="snapshot-compare-sep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="primary small-btn snapshot-compare-done-btn"
+                    onClick={exitSnapshotCompare}
+                  >
+                    Done comparing
+                  </button>
+                </div>
+              )}
+
+              {showResult && comparisonSource !== "snapshot" && (
                 <div className="compare-action-bar" role="region" aria-label="Comparison actions">
                   <span className="compare-action-status">{comparisonLabel}</span>
                   <div className="compare-action-buttons">
@@ -13456,7 +15052,16 @@ export default function App() {
                       ? "Scroll to zoom toward cursor · Space + drag to pan · Esc to exit comparison"
                       : canPaintCutout
                         ? "Touch-up ready · [ / ] brush size · Ctrl+Z undo stroke · Space + drag to pan"
-                        : "Scroll to zoom toward cursor · Space + drag to pan"}
+                        : workspace === "edit" && cropMode
+                          ? (() => {
+                              const guideKey = formatCharacterShortcutHint("O", singleKeyShortcutMode);
+                              const swapKey = formatCharacterShortcutHint("X", singleKeyShortcutMode);
+                              if (guideKey && swapKey) {
+                                return `Scroll to zoom · Space + drag to pan · ${guideKey} cycle guide · ${swapKey} swap orientation`;
+                              }
+                              return `Scroll to zoom toward cursor · Space + drag to pan · ${primaryMod}+O toggle guide`;
+                            })()
+                          : "Scroll to zoom toward cursor · Space + drag to pan"}
                 </span>
                 <span className="canvas-foot-status">
                   {showResult
@@ -14109,24 +15714,58 @@ export default function App() {
                             ))}
                           </div>
                           <div className="crop-options-row">
-                            <button
-                              type="button"
-                              className="subtle small-btn"
-                              onClick={handleSwapCropOrientation}
-                              disabled={!cropRect || busy || showResult}
-                              title="Swap crop width and height"
-                            >
-                              ⇄ Swap
-                            </button>
-                            <label className="check-pill">
-                              <input
-                                type="checkbox"
-                                checked={showCropGrid}
-                                onChange={e => setShowCropGrid(e.target.checked)}
-                                disabled={busy}
-                              />
-                              Rule of thirds
-                            </label>
+                            {(() => {
+                              const swapHint = formatCharacterShortcutHint("X", singleKeyShortcutMode);
+                              const guideHint = formatCharacterShortcutHint("O", singleKeyShortcutMode);
+                              return (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="subtle small-btn crop-swap-btn"
+                                    onClick={handleSwapCropOrientation}
+                                    disabled={!cropRect || busy || showResult}
+                                    title={swapHint ? `Swap crop width and height (${swapHint})` : "Swap crop width and height"}
+                                  >
+                                    <span>⇄ Swap</span>
+                                    {swapHint && (
+                                      <kbd className="kbd-hint" aria-hidden="true">
+                                        {swapHint}
+                                      </kbd>
+                                    )}
+                                  </button>
+                                  <label
+                                    className={`crop-guide-control${busy ? " disabled" : ""}`}
+                                    title={
+                                      guideHint
+                                        ? `Crop overlay guide (${guideHint} to cycle, ${primaryMod}+O to show/hide)`
+                                        : `Crop overlay guide (${primaryMod}+O to show/hide)`
+                                    }
+                                  >
+                                    <span className="crop-guide-label">Guide</span>
+                                    <select
+                                      className="crop-guide-select"
+                                      aria-label="Crop overlay guide"
+                                      value={cropOverlayGuide}
+                                      onChange={e =>
+                                        handleSelectCropOverlayGuide(e.target.value as CropOverlayGuide)
+                                      }
+                                      disabled={busy}
+                                    >
+                                      {CROP_OVERLAY_GUIDES.map(option => (
+                                        <option key={option.id} value={option.id}>
+                                          {option.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {guideHint && (
+                                      <kbd className="kbd-hint" aria-hidden="true">
+                                        {guideHint}
+                                      </kbd>
+                                    )}
+                                  </label>
+                                </>
+                              );
+                            })()}
                           </div>
                           <div className="crop-dims-row">
                             <label className="crop-dim-field">
@@ -15250,7 +16889,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.annotate = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -15382,9 +17021,15 @@ export default function App() {
                               const next = annotateItemsRef.current.map(i =>
                                 i.id === annotateSelectedIdRef.current ? { ...i, strokeWidth: w } : i
                               );
-                              commitAnnotateStage(next, annotateSelectedIdRef.current);
+                              annotateItemsRef.current = next;
+                              setAnnotateItems(next);
+                              annotateSliderDirtyRef.current = true;
                             }
                           }}
+                          onPointerUp={commitPendingAnnotateSlider}
+                          onPointerCancel={commitPendingAnnotateSlider}
+                          onKeyUp={commitPendingAnnotateSlider}
+                          onBlur={commitPendingAnnotateSlider}
                         />
                       </label>
 
@@ -15402,9 +17047,15 @@ export default function App() {
                               const next = annotateItemsRef.current.map(i =>
                                 i.id === annotateSelectedIdRef.current ? { ...i, opacity: op } : i
                               );
-                              commitAnnotateStage(next, annotateSelectedIdRef.current);
+                              annotateItemsRef.current = next;
+                              setAnnotateItems(next);
+                              annotateSliderDirtyRef.current = true;
                             }
                           }}
+                          onPointerUp={commitPendingAnnotateSlider}
+                          onPointerCancel={commitPendingAnnotateSlider}
+                          onKeyUp={commitPendingAnnotateSlider}
+                          onBlur={commitPendingAnnotateSlider}
                         />
                       </label>
 
@@ -15412,7 +17063,6 @@ export default function App() {
                         <button type="button" className="subtle small-btn" onClick={undoAnnotateStage} disabled={!annotateCanUndo || busy}>Undo</button>
                         <button type="button" className="subtle small-btn" onClick={redoAnnotateStage} disabled={!annotateCanRedo || busy}>Redo</button>
                         <button type="button" className="subtle small-btn" onClick={deleteSelectedAnnotation} disabled={!annotateSelectedId || busy}>Delete</button>
-                        <button type="button" className="subtle small-btn" onClick={resetAnnotateStage} disabled={annotateItems.length === 0 || busy}>Reset</button>
                       </div>
 
                       <div className="edit-split-actions">
@@ -15423,7 +17073,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.redact = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -15524,7 +17174,6 @@ export default function App() {
                           <button type="button" className="subtle small-btn" onClick={undoRedactStage} disabled={!redactCanUndo || busy}>Undo</button>
                           <button type="button" className="subtle small-btn" onClick={redoRedactStage} disabled={!redactCanRedo || busy}>Redo</button>
                           <button type="button" className="subtle small-btn" onClick={deleteSelectedRedaction} disabled={!redactSelectedId || busy}>Delete</button>
-                          <button type="button" className="subtle small-btn" onClick={resetRedactStage} disabled={busy}>Clear</button>
                         </div>
                       )}
 
@@ -15710,6 +17359,17 @@ export default function App() {
                         Re-detect
                       </button>
                     )}
+                    {enhanceMode === "lens_blur" && depthMapReady && (
+                      <button
+                        type="button"
+                        className="subtle small-btn face-detect-trigger"
+                        onClick={() => void estimateDepth()}
+                        disabled={!fileName || busy}
+                        title="Re-run local depth estimation on the committed image"
+                      >
+                        Re-estimate
+                      </button>
+                    )}
                   </div>
                   <select className="full-select" aria-label="Enhancement Mode" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
                     {ENHANCE_MODE_ORDER.map(mode => (
@@ -15816,6 +17476,76 @@ export default function App() {
                         </>
                       ) : (
                         <small className="hint-text">Load an image to preview output dimensions.</small>
+                      )}
+                    </div>
+                  )}
+                  {enhanceMode === "lens_blur" && (
+                    <div className="insp-sub">
+                      {!depthMapReady ? (
+                        <small className="hint-text">
+                          Estimate scene depth locally (~26 MB) to unlock click-to-focus lens blur and bokeh controls.
+                        </small>
+                      ) : (
+                        <>
+                          <label className="slider-field">
+                            <span>Aperture Blur <b>{lensBlurAperture}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Aperture Blur"
+                              min={0}
+                              max={100}
+                              value={lensBlurAperture}
+                              disabled={busy}
+                              onChange={e => setLensBlurAperture(Number(e.target.value))}
+                            />
+                          </label>
+                          <label className="slider-field">
+                            <span>Focus Depth <b>{lensBlurFocusDepth}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Focus Depth"
+                              min={0}
+                              max={100}
+                              value={lensBlurFocusDepth}
+                              disabled={busy}
+                              onChange={e => setLensBlurFocusDepth(Number(e.target.value))}
+                            />
+                          </label>
+                          <label className="slider-field">
+                            <span>Focus Range <b>{lensBlurFocusRange}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Focus Range"
+                              min={0}
+                              max={100}
+                              value={lensBlurFocusRange}
+                              disabled={busy}
+                              onChange={e => setLensBlurFocusRange(Number(e.target.value))}
+                            />
+                          </label>
+                          <label className="slider-field">
+                            <span>Bokeh Boost <b>{lensBlurBokehBoost}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Bokeh Boost"
+                              min={0}
+                              max={100}
+                              value={lensBlurBokehBoost}
+                              disabled={busy}
+                              onChange={e => setLensBlurBokehBoost(Number(e.target.value))}
+                            />
+                          </label>
+                          <label className={`check-pill ${!fileName || busy ? "disabled" : ""}`}>
+                            <input
+                              type="checkbox"
+                              checked={lensBlurShowDepthMap}
+                              disabled={!fileName || busy}
+                              onChange={e => setLensBlurShowDepthMap(e.target.checked)}
+                            />
+                            Show Depth Map
+                          </label>
+                          <small className="hint-text">Click anywhere on the canvas to rack focus</small>
+                        </>
                       )}
                     </div>
                   )}
@@ -16071,6 +17801,28 @@ export default function App() {
                 <div className="insp-actions">
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                  ) : enhanceMode === "lens_blur" && !depthMapReady ? (
+                    <>
+                      {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
+                      <button
+                        className={`${showResult ? "subtle" : "primary"} full-btn`}
+                        onClick={() => void estimateDepth()}
+                        disabled={!fileName}
+                      >
+                        Estimate Depth
+                      </button>
+                    </>
+                  ) : enhanceMode === "lens_blur" ? (
+                    <>
+                      {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
+                      <button
+                        className={`${showResult ? "subtle" : "primary"} full-btn`}
+                        onClick={() => void enhance()}
+                        disabled={!fileName}
+                      >
+                        {showResult ? "Re-apply Lens Blur" : "Apply Lens Blur"}
+                      </button>
+                    </>
                   ) : enhanceMode === "face_restore" && !faceDetectCompleted ? (
                     <>
                       {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
@@ -17274,12 +19026,51 @@ export default function App() {
         onDismissDeleteUndo={handleDismissDeleteUndo}
         onClose={closeProjectsDrawer}
         onOpenProject={id => { void openSavedProject(id); }}
+        onOpenProjectSnapshot={(projectId, snapshotId) => {
+          void openSavedProject(projectId, false, snapshotId);
+        }}
         onExportProject={id => { void exportProjectArchiveById(id); }}
         onDeleteProject={id => { void deleteSavedProject(id); }}
         onImportClick={() => kromaFileRef.current?.click()}
       />
-      {((!showStatusLine && statusToast) || (deletedProjectUndo && !showProjectsDrawer)) && (
+      {((!showStatusLine && statusToast) ||
+        (deletedProjectUndo && !showProjectsDrawer) ||
+        Boolean(discardedBranchTip) ||
+        (batchRemoveUndo && workspace === "batch")) && (
         <div className="toast-stack">
+          {discardedBranchTip && (
+            <div
+              className="branch-save-banner"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <div className="undo-toast-body">
+                <div className="undo-toast-msg">
+                  <span className="undo-toast-name">
+                    Replaced {discardedBranchTip.redoCount} redo steps
+                    {discardedBranchTip.op?.label ? ` (“${discardedBranchTip.op.label}”)` : ""}. Save previous branch tip?
+                  </span>
+                </div>
+                <div className="undo-toast-actions">
+                  <button
+                    type="button"
+                    className="undo-toast-btn"
+                    onClick={() => void handleSaveDiscardedBranch()}
+                  >
+                    Save branch
+                  </button>
+                  <button
+                    type="button"
+                    className="undo-toast-dismiss-btn"
+                    onClick={() => setDiscardedBranchTip(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
           {!showStatusLine && statusToast && (
             <StatusToast
               id={statusToast.id}
@@ -17288,6 +19079,42 @@ export default function App() {
               timingMode={statusToastTimingMode}
               onDismiss={() => setStatusToast(null)}
             />
+          )}
+          {batchRemoveUndo && workspace === "batch" && (
+            <div
+              className="undo-toast batch-undo-toast"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <div className="undo-toast-body">
+                <div className="undo-toast-msg">
+                  <span className="batch-undo-icon" aria-hidden="true">i</span>
+                  <span className="undo-toast-name">
+                    Removed {batchRemoveUndo.entries.length}{" "}
+                    {batchRemoveUndo.entries.length === 1 ? "item" : "items"}
+                  </span>
+                </div>
+                <div className="undo-toast-actions">
+                  <button
+                    type="button"
+                    className="undo-toast-btn"
+                    onClick={undoRemoveBatchItems}
+                    disabled={batchRunning}
+                  >
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    className="status-toast-close"
+                    aria-label="Dismiss notification"
+                    onClick={dismissBatchRemoveUndo}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
           {deletedProjectUndo && !showProjectsDrawer && (
             <div

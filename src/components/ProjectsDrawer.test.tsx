@@ -140,4 +140,54 @@ describe("ProjectsDrawer", () => {
     );
     expect(source).not.toMatch(/setTimeout\s*\([^)]*setConfirmingDeleteId/);
   });
+
+  it("renders checkpoint count toggle on project cards that have saved snapshots", () => {
+    const projectWithSnapshots: SessionSummary = {
+      ...SAMPLE_PROJECT,
+      snapshotCount: 2,
+      pinnedSnapshotCount: 1,
+      snapshots: [
+        {
+          id: "snap-1",
+          name: "Clean sign removal",
+          createdAt: Date.now() - 120_000,
+          pinned: true,
+          width: 1024,
+          height: 768,
+          estimatedBytes: 40_000
+        },
+        {
+          id: "snap-2",
+          name: "Warm grade",
+          createdAt: Date.now() - 60_000,
+          pinned: false,
+          width: 1024,
+          height: 768,
+          estimatedBytes: 42_000
+        }
+      ]
+    };
+
+    const html = renderToStaticMarkup(
+      <ProjectsDrawer
+        open={true}
+        projects={[projectWithSnapshots]}
+        activeProjectId={null}
+        totalBytes={202_000}
+        budgetBytes={50 * 1024 * 1024}
+        busyProjectId={null}
+        importing={false}
+        disabled={false}
+        onClose={() => {}}
+        onOpenProject={() => {}}
+        onOpenProjectSnapshot={() => {}}
+        onExportProject={() => {}}
+        onDeleteProject={() => {}}
+        onImportClick={() => {}}
+      />
+    );
+
+    expect(html).toContain("project-snapshots-toggle");
+    expect(html).toContain("2 checkpoints");
+  });
 });
