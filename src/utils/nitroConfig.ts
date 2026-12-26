@@ -1,7 +1,7 @@
 import modelManifest from "../models/manifest.json";
 
 export const NITRO_HF_REPO = "ajmalpy575/nitro-e-512-webgpu-onnx";
-export const NITRO_HF_COMMIT = "bfd1afac1d388f36dbeecb8d4d9c1e6a2a8c1d30";
+export const NITRO_HF_COMMIT = "c79c7e7604675fa740b752898f886f9ba70c68a5";
 
 export const NITRO_RESOLUTION = 512;
 export const NITRO_LATENT_SHAPE = [1, 32, 16, 16] as const;
@@ -41,8 +41,8 @@ export const NITRO_ASSETS = {
     localFile: modelManifest.nitroVae.localFile,
     url: modelManifest.nitroVae.url,
     sha256: modelManifest.nitroVae.sha256,
-    maxBytes: 160_398_443,
-    label: "DC-AE Decoder INT8 (~160 MB)"
+    maxBytes: 319_120_424,
+    label: "DC-AE Decoder MP16 (~319 MB)"
   },
   lutBin: {
     localFile: "nitro_e_lut_svd256_i8.bin",
@@ -77,6 +77,6 @@ export const NITRO_TOTAL_BYTES =
 export const NITRO_EXAMPLE_PROMPTS = [
   "a futuristic greenhouse inside a misty pine forest, photorealistic",
   "a watercolor lighthouse beside a calm waterfall at sunset",
-  "two green apples and one orange on a marble kitchen counter",
+  "a ceramic teacup beside fresh lavender in a sunlit meadow, minimalist",
   "a happy corgi sitting on fresh snow under an aurora sky, cinematic"
 ] as const;

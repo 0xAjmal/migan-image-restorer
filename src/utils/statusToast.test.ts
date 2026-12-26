@@ -1,8 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyStatusToastTone,
+  DEFAULT_STATUS_TOAST_DURATION_MS,
+  DEFAULT_STATUS_TOAST_TIMING_MODE,
+  EXTENDED_STATUS_TOAST_DURATION_MS,
+  getStatusToastTimingModeAnnouncement,
   INITIAL_STATUS_MESSAGE,
-  shouldShowStatusToast
+  loadStatusToastTimingMode,
+  resolveStatusToastDurationMs,
+  sanitizeStatusToastTimingMode,
+  saveStatusToastTimingMode,
+  shouldShowStatusToast,
+  STATUS_TOAST_TIMING_MODE_STORAGE_KEY,
+  type StatusToastStorageLike
 } from "./statusToast";
 
 describe("shouldShowStatusToast", () => {
@@ -80,5 +90,77 @@ describe("classifyStatusToastTone", () => {
     expect(classifyStatusToastTone("Undid mask step.")).toBe("info");
     expect(classifyStatusToastTone("Mask cleared.")).toBe("info");
     expect(classifyStatusToastTone("Eyedropper cancelled.")).toBe("info");
+  });
+});
+
+function createMemoryStorage(initial: Record<string, string> = {}): StatusToastStorageLike & {
+  data: Map<string, string>;
+} {
+  const data = new Map<string, string>(Object.entries(initial));
+  return {
+    data,
+    getItem(key: string): string | null {
+      return data.has(key) ? data.get(key)! : null;
+    },
+    setItem(key: string, value: string): void {
+      data.set(key, value);
+    }
+  };
+}
+
+describe("statusToast timing preference", () => {
+  it("defaults to off (Stay open) and resolves null, 50000ms (10x), and 5000ms durations", () => {
+    expect(DEFAULT_STATUS_TOAST_TIMING_MODE).toBe("off");
+    expect(EXTENDED_STATUS_TOAST_DURATION_MS).toBe(DEFAULT_STATUS_TOAST_DURATION_MS * 10);
+    expect(resolveStatusToastDurationMs("off")).toBeNull();
+    expect(resolveStatusToastDurationMs("extended")).toBe(50000);
+    expect(resolveStatusToastDurationMs("auto")).toBe(5000);
+  });
+
+  it("sanitizes unknown values back to the off default", () => {
+    expect(sanitizeStatusToastTimingMode("off")).toBe("off");
+    expect(sanitizeStatusToastTimingMode("extended")).toBe("extended");
+    expect(sanitizeStatusToastTimingMode("auto")).toBe("auto");
+    expect(sanitizeStatusToastTimingMode("fast")).toBe("off");
+    expect(sanitizeStatusToastTimingMode(null)).toBe("off");
+    expect(sanitizeStatusToastTimingMode(undefined)).toBe("off");
+    expect(sanitizeStatusToastTimingMode(5000)).toBe("off");
+  });
+
+  it("persists and loads notification timing preferences safely with storage fallbacks", () => {
+    const store = createMemoryStorage();
+    expect(loadStatusToastTimingMode(store)).toBe("off");
+
+    saveStatusToastTimingMode("extended", store);
+    expect(store.data.get(STATUS_TOAST_TIMING_MODE_STORAGE_KEY)).toBe("extended");
+    expect(loadStatusToastTimingMode(store)).toBe("extended");
+
+    saveStatusToastTimingMode("auto", store);
+    expect(loadStatusToastTimingMode(store)).toBe("auto");
+
+    const invalidStore = createMemoryStorage({
+      [STATUS_TOAST_TIMING_MODE_STORAGE_KEY]: "invalid-value"
+    });
+    expect(loadStatusToastTimingMode(invalidStore)).toBe("off");
+
+    expect(loadStatusToastTimingMode(null)).toBe("off");
+    expect(() => saveStatusToastTimingMode("extended", null)).not.toThrow();
+
+    const throwingStorage: StatusToastStorageLike = {
+      getItem() {
+        throw new Error("SecurityError");
+      },
+      setItem() {
+        throw new Error("QuotaExceededError");
+      }
+    };
+    expect(loadStatusToastTimingMode(throwingStorage)).toBe("off");
+    expect(() => saveStatusToastTimingMode("auto", throwingStorage)).not.toThrow();
+  });
+
+  it("provides clear polite live-region announcements for each timing mode", () => {
+    expect(getStatusToastTimingModeAnnouncement("off")).toContain("stay open");
+    expect(getStatusToastTimingModeAnnouncement("extended")).toContain("50 seconds");
+    expect(getStatusToastTimingModeAnnouncement("auto")).toContain("5 seconds");
   });
 });

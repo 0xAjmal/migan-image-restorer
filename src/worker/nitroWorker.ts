@@ -239,7 +239,7 @@ async function ensureSessions(
     effectiveEngine = ditEngine;
   }
 
-  if (!vaeSession || vaeEngine !== "wasm") {
+  if (!vaeSession || vaeEngine !== effectiveEngine) {
     if (vaeSession) {
       await vaeSession.release().catch(() => undefined);
       vaeSession = null;
@@ -249,12 +249,10 @@ async function ensureSessions(
     postProgress(
       requestId,
       "loading",
-      "Loading DC-AE Decoder (WASM fast INT8)...",
+      `Loading DC-AE MP16 Decoder (${effectiveEngine.toUpperCase()})...`,
       null
     );
-    // Run INT8 DC-AE decoder on WASM: ORT WebGPU lacks fast native ConvInteger/
-    // DynamicQuantizeLinear kernels and stalls with repeated GPU<->CPU fallbacks.
-    const created = await createSessionWithFallback(vaeBuf, "wasm", "DC-AE Decoder");
+    const created = await createSessionWithFallback(vaeBuf, effectiveEngine, "DC-AE MP16 Decoder");
     vaeSession = created.session;
     vaeEngine = created.actualEngine;
   }
@@ -293,6 +291,7 @@ async function handleGenerate(
     NITRO_HIDDEN_DIM
   ]);
 
+  const ditStartedAt = performance.now();
   const totalSteps = NITRO_SCHEDULER.steps;
   try {
     for (let step = 0; step < totalSteps; step++) {
@@ -320,7 +319,7 @@ async function handleGenerate(
           encoder_hidden_states: embedTensor
         });
         outTensor = outputs[ditSession!.outputNames[0]];
-        const velocity = outTensor.data as Float32Array;
+        const velocity = (await outTensor.getData()) as Float32Array;
         applyFlowMatchEulerStep(latents, velocity, sigma, sigmaNext);
       } finally {
         latentTensor.dispose();
@@ -331,26 +330,70 @@ async function handleGenerate(
   } finally {
     embedTensor.dispose();
   }
+  const ditMs = Math.round(performance.now() - ditStartedAt);
 
   if (isCancelled(requestId)) return;
+  let decodeEngine = vaeEngine ?? activeEngine;
   postProgress(
     requestId,
     "decoding",
-    "Decoding 512×512 image (WASM)...",
+    `Decoding 512×512 image (${decodeEngine.toUpperCase()})...`,
     92
   );
 
+  const isDegenerateImage = (data: Float32Array): boolean => {
+    let min = Infinity;
+    let max = -Infinity;
+    const step = Math.max(1, Math.floor(data.length / 4096));
+    for (let i = 0; i < data.length; i += step) {
+      const v = data[i];
+      if (!Number.isFinite(v)) return true;
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    return max - min < 0.02;
+  };
+
+  const decodeStartedAt = performance.now();
   const decodeInput = new ort.Tensor("float32", latents, [b, c, h, w]);
   let decodedTensor: ort.Tensor | undefined;
   let rgba: Uint8ClampedArray;
   try {
     const outputs = await vaeSession!.run({ latents: decodeInput });
     decodedTensor = outputs[vaeSession!.outputNames[0]];
-    rgba = chwToRgba(decodedTensor.data as Float32Array, NITRO_RESOLUTION, NITRO_RESOLUTION);
+    let rawImage = (await decodedTensor.getData()) as Float32Array;
+
+    // Guard against WebGPU FP16 driver bugs (e.g., all-zero or NaN shader output):
+    // automatically retry the decode pass on WASM.
+    if (decodeEngine === "webgpu" && isDegenerateImage(rawImage)) {
+      postProgress(
+        requestId,
+        "decoding",
+        "WebGPU decode returned flat/NaN output — retrying on WASM...",
+        94
+      );
+      decodedTensor.dispose();
+      decodedTensor = undefined;
+      await vaeSession?.release().catch(() => undefined);
+      vaeSession = null;
+      vaeEngine = null;
+      const vaeBuf = await fetchAndCacheAsset(NITRO_ASSETS.vae, requestId);
+      const created = await createSessionWithFallback(vaeBuf, "wasm", "DC-AE MP16 Decoder");
+      vaeSession = created.session;
+      vaeEngine = created.actualEngine;
+      decodeEngine = created.actualEngine;
+
+      const retryOut = await vaeSession.run({ latents: decodeInput });
+      decodedTensor = retryOut[vaeSession.outputNames[0]];
+      rawImage = (await decodedTensor.getData()) as Float32Array;
+    }
+
+    rgba = chwToRgba(rawImage, NITRO_RESOLUTION, NITRO_RESOLUTION);
   } finally {
     decodeInput.dispose();
     decodedTensor?.dispose();
   }
+  const decodeMs = Math.round(performance.now() - decodeStartedAt);
 
   if (isCancelled(requestId)) return;
   const elapsedMs = Math.round(performance.now() - startedAt);
@@ -362,6 +405,9 @@ async function handleGenerate(
       height: NITRO_RESOLUTION,
       rgba,
       engineUsed: activeEngine,
+      vaeEngineUsed: decodeEngine,
+      ditMs,
+      decodeMs,
       elapsedMs,
       matchedTokens: encoded.matchedTokens,
       matchedWholeWords: encoded.matchedWholeWords,
