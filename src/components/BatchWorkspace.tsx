@@ -128,6 +128,8 @@ function summarizeAdjustments(adj: AdjustmentValues): string {
   if (adj.whites !== 0) parts.push(`Whites ${adj.whites > 0 ? `+${adj.whites}` : adj.whites}`);
   if (adj.blacks !== 0) parts.push(`Blacks ${adj.blacks > 0 ? `+${adj.blacks}` : adj.blacks}`);
   if (adj.vibrance !== 0) parts.push(`Vibrance ${adj.vibrance > 0 ? `+${adj.vibrance}` : adj.vibrance}`);
+  if (adj.clarity !== 0) parts.push(`Clarity ${adj.clarity > 0 ? `+${adj.clarity}` : adj.clarity}`);
+  if (adj.dehaze !== 0) parts.push(`Dehaze ${adj.dehaze > 0 ? `+${adj.dehaze}` : adj.dehaze}`);
   if (adj.brightness !== 0) parts.push(`Brightness ${adj.brightness > 0 ? `+${adj.brightness}` : adj.brightness}`);
   if (adj.contrast !== 0) parts.push(`Contrast ${adj.contrast > 0 ? `+${adj.contrast}` : adj.contrast}`);
   if (adj.saturation !== 0) parts.push(`Saturation ${adj.saturation > 0 ? `+${adj.saturation}` : adj.saturation}`);
@@ -1901,6 +1903,17 @@ export function BatchWorkspace({
                   <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("vibrance")}>
                     Vibrance <b>{recipe.color.adjustments.vibrance}</b>
                     <input type="range" min={-100} max={100} value={recipe.color.adjustments.vibrance} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ vibrance: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("vibrance"); }} />
+                  </label>
+                </div>
+                <div className="tone-group-label">Presence</div>
+                <div className="adj-sliders">
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("clarity")}>
+                    Clarity <b>{recipe.color.adjustments.clarity}</b>
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.clarity} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ clarity: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("clarity"); }} />
+                  </label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("dehaze")}>
+                    Dehaze <b>{recipe.color.adjustments.dehaze}</b>
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.dehaze} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ dehaze: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("dehaze"); }} />
                   </label>
                 </div>
                 <div className="adj-sliders">

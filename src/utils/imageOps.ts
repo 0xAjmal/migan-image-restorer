@@ -192,12 +192,17 @@ export function isDefaultLut(lut?: LutReference): boolean {
   return !lut || !lut.id || lut.intensity <= 0;
 }
 
+export const DEFAULT_CLARITY_RADIUS = 16;
+export const DEFAULT_DEHAZE_RADIUS = 12;
+
 export interface AdjustmentValues {
   shadows: number; // -100..100
   highlights: number; // -100..100
   whites: number; // -100..100
   blacks: number; // -100..100
   vibrance: number; // -100..100
+  clarity: number; // -100..100
+  dehaze: number; // -100..100
   brightness: number; // -100..100
   contrast: number; // -100..100
   saturation: number; // -100..100
@@ -208,6 +213,8 @@ export interface AdjustmentValues {
   vignette: number; // 0..100
   blur: number; // 0..20
   pixelate: number; // 1..40
+  clarityRadius?: number; // optional proxy-scaled spatial radius (px)
+  dehazeRadius?: number; // optional proxy-scaled spatial radius (px)
   levels?: LevelsAdjustment;
   curves?: CurvesAdjustment;
   hsl?: HslAdjustment;
@@ -220,6 +227,8 @@ export const DEFAULT_ADJUSTMENTS: AdjustmentValues = {
   whites: 0,
   blacks: 0,
   vibrance: 0,
+  clarity: 0,
+  dehaze: 0,
   brightness: 0,
   contrast: 0,
   saturation: 0,
@@ -238,6 +247,8 @@ export type NumericAdjustmentKey =
   | "whites"
   | "blacks"
   | "vibrance"
+  | "clarity"
+  | "dehaze"
   | "brightness"
   | "contrast"
   | "saturation"
@@ -254,6 +265,8 @@ export const NUMERIC_ADJUSTMENT_KEYS: readonly NumericAdjustmentKey[] = [
   "whites",
   "blacks",
   "vibrance",
+  "clarity",
+  "dehaze",
   "brightness",
   "contrast",
   "saturation",
@@ -276,6 +289,8 @@ export function countModifiedAdjustments(a: AdjustmentValues): number {
   if (a.whites !== 0) count += 1;
   if (a.blacks !== 0) count += 1;
   if (a.vibrance !== 0) count += 1;
+  if (a.clarity !== 0) count += 1;
+  if (a.dehaze !== 0) count += 1;
   if (a.brightness !== 0) count += 1;
   if (a.contrast !== 0) count += 1;
   if (a.saturation !== 0) count += 1;
@@ -297,6 +312,8 @@ export function isDefaultAdjustments(a: AdjustmentValues): boolean {
     a.whites === 0 &&
     a.blacks === 0 &&
     a.vibrance === 0 &&
+    a.clarity === 0 &&
+    a.dehaze === 0 &&
     a.brightness === 0 &&
     a.contrast === 0 &&
     a.saturation === 0 &&
@@ -640,11 +657,18 @@ export function computePreviewProxyDimensions(
 export function scaleAdjustmentsForProxy(adj: AdjustmentValues, scale: number): AdjustmentValues {
   const safeScale = Number.isFinite(scale) && scale > 0 ? Math.min(1, scale) : 1;
   if (safeScale >= 1) return adj;
-  return {
+  const scaled: AdjustmentValues = {
     ...adj,
     blur: adj.blur > 0 ? adj.blur * safeScale : 0,
     pixelate: adj.pixelate > 1 ? Math.max(1, adj.pixelate * safeScale) : 1
   };
+  if (adj.clarity !== 0 || adj.clarityRadius !== undefined) {
+    scaled.clarityRadius = Math.max(1, (adj.clarityRadius ?? DEFAULT_CLARITY_RADIUS) * safeScale);
+  }
+  if (adj.dehaze !== 0 || adj.dehazeRadius !== undefined) {
+    scaled.dehazeRadius = Math.max(1, (adj.dehazeRadius ?? DEFAULT_DEHAZE_RADIUS) * safeScale);
+  }
+  return scaled;
 }
 
 // Reusable 256-entry tonal recovery lookup table to avoid per-tick allocations
@@ -916,6 +940,309 @@ function populateTonalDeltaLut(
   }
 }
 
+interface ClaritySpatialMap {
+  luma: Float32Array;
+  blurredLuma: Float32Array;
+}
+
+interface DehazeSpatialMap {
+  darkSmooth: Float32Array;
+  atmR: number;
+  atmG: number;
+  atmB: number;
+}
+
+interface SpatialMapsInput {
+  clarity?: ClaritySpatialMap | null;
+  dehaze?: DehazeSpatialMap | null;
+}
+
+function boxBlurPassFloat32(
+  src: Float32Array,
+  dst: Float32Array,
+  tmp: Float32Array,
+  w: number,
+  h: number,
+  radius: number
+): void {
+  const r = Math.max(1, Math.round(radius));
+  const invWin = 1 / (2 * r + 1);
+
+  // Horizontal pass: src -> tmp
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    let sum = src[rowOff] * (r + 1);
+    for (let k = 1; k <= r; k++) {
+      sum += src[rowOff + (k < w ? k : w - 1)];
+    }
+    for (let x = 0; x < w; x++) {
+      tmp[rowOff + x] = sum * invWin;
+      const removeX = x - r < 0 ? 0 : x - r;
+      const addX = x + r + 1 >= w ? w - 1 : x + r + 1;
+      sum += src[rowOff + addX] - src[rowOff + removeX];
+    }
+  }
+
+  // Vertical pass: tmp -> dst
+  for (let x = 0; x < w; x++) {
+    let sum = tmp[x] * (r + 1);
+    for (let k = 1; k <= r; k++) {
+      const sy = k < h ? k : h - 1;
+      sum += tmp[sy * w + x];
+    }
+    for (let y = 0; y < h; y++) {
+      dst[y * w + x] = sum * invWin;
+      const removeY = y - r < 0 ? 0 : y - r;
+      const addY = y + r + 1 >= h ? h - 1 : y + r + 1;
+      sum += tmp[addY * w + x] - tmp[removeY * w + x];
+    }
+  }
+}
+
+function separableLowPassFloat32(
+  src: Float32Array,
+  dst: Float32Array,
+  tmp: Float32Array,
+  w: number,
+  h: number,
+  radius: number
+): void {
+  // Two-pass box blur approximates a smooth Gaussian low-pass filter in O(w * h)
+  const passRadius = Math.max(1, Math.round(radius * 0.7));
+  boxBlurPassFloat32(src, dst, tmp, w, h, passRadius);
+  boxBlurPassFloat32(dst, dst, tmp, w, h, passRadius);
+}
+
+function minFilterFloat32(
+  src: Float32Array,
+  dst: Float32Array,
+  tmp: Float32Array,
+  w: number,
+  h: number,
+  radius: number
+): void {
+  const r = Math.max(1, Math.round(radius));
+  const maxDim = Math.max(w, h) + 2 * r + 2;
+  const idxDeque = new Int32Array(maxDim);
+  const valDeque = new Float32Array(maxDim);
+
+  // Horizontal sliding minimum: src -> tmp
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    let head = 0;
+    let tail = 0;
+    const end = w - 1 + r;
+    for (let j = -r; j <= end; j++) {
+      const cx = j < 0 ? 0 : j >= w ? w - 1 : j;
+      const val = src[rowOff + cx];
+      while (tail > head && valDeque[tail - 1] >= val) {
+        tail--;
+      }
+      idxDeque[tail] = j;
+      valDeque[tail] = val;
+      tail++;
+      const outX = j - r;
+      if (outX >= 0) {
+        while (idxDeque[head] < outX - r) {
+          head++;
+        }
+        tmp[rowOff + outX] = valDeque[head];
+      }
+    }
+  }
+
+  // Vertical sliding minimum: tmp -> dst
+  for (let x = 0; x < w; x++) {
+    let head = 0;
+    let tail = 0;
+    const end = h - 1 + r;
+    for (let j = -r; j <= end; j++) {
+      const cy = j < 0 ? 0 : j >= h ? h - 1 : j;
+      const val = tmp[cy * w + x];
+      while (tail > head && valDeque[tail - 1] >= val) {
+        tail--;
+      }
+      idxDeque[tail] = j;
+      valDeque[tail] = val;
+      tail++;
+      const outY = j - r;
+      if (outY >= 0) {
+        while (idxDeque[head] < outY - r) {
+          head++;
+        }
+        dst[outY * w + x] = valDeque[head];
+      }
+    }
+  }
+}
+
+function computeClaritySpatialMap(
+  srcRgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  radius: number,
+  block: number,
+  reuseLuma?: Float32Array | null,
+  reuseBlur?: Float32Array | null,
+  reuseTmp?: Float32Array | null
+): ClaritySpatialMap {
+  const n = w * h;
+  const luma = reuseLuma && reuseLuma.length === n ? reuseLuma : new Float32Array(n);
+  const blurredLuma = reuseBlur && reuseBlur.length === n ? reuseBlur : new Float32Array(n);
+  const tmp = reuseTmp && reuseTmp.length === n ? reuseTmp : new Float32Array(n);
+
+  if (block > 1) {
+    const halfBlock = Math.floor(block / 2);
+    for (let y = 0; y < h; y++) {
+      const sy = Math.min(h - 1, Math.floor(y / block) * block + halfBlock);
+      const rowOff = y * w;
+      for (let x = 0; x < w; x++) {
+        const sx = Math.min(w - 1, Math.floor(x / block) * block + halfBlock);
+        const sIdx = (sy * w + sx) * 4;
+        luma[rowOff + x] = 0.299 * srcRgba[sIdx] + 0.587 * srcRgba[sIdx + 1] + 0.114 * srcRgba[sIdx + 2];
+      }
+    }
+  } else {
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      luma[i] = 0.299 * srcRgba[p] + 0.587 * srcRgba[p + 1] + 0.114 * srcRgba[p + 2];
+    }
+  }
+
+  separableLowPassFloat32(luma, blurredLuma, tmp, w, h, radius);
+  return { luma, blurredLuma };
+}
+
+function computeDehazeSpatialMap(
+  srcRgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  radius: number,
+  block: number,
+  reuseDarkSmooth?: Float32Array | null,
+  reuseWorkA?: Float32Array | null,
+  reuseWorkB?: Float32Array | null
+): DehazeSpatialMap {
+  const n = w * h;
+  const minRgb = reuseWorkA && reuseWorkA.length === n ? reuseWorkA : new Float32Array(n);
+  const darkRaw = reuseWorkB && reuseWorkB.length === n ? reuseWorkB : new Float32Array(n);
+  const darkSmooth = reuseDarkSmooth && reuseDarkSmooth.length === n ? reuseDarkSmooth : new Float32Array(n);
+
+  // Step 1: per-pixel min(R, G, B) normalized to [0, 1]
+  if (block > 1) {
+    const halfBlock = Math.floor(block / 2);
+    for (let y = 0; y < h; y++) {
+      const sy = Math.min(h - 1, Math.floor(y / block) * block + halfBlock);
+      const rowOff = y * w;
+      for (let x = 0; x < w; x++) {
+        const sx = Math.min(w - 1, Math.floor(x / block) * block + halfBlock);
+        const sIdx = (sy * w + sx) * 4;
+        const r = srcRgba[sIdx];
+        const g = srcRgba[sIdx + 1];
+        const b = srcRgba[sIdx + 2];
+        minRgb[rowOff + x] = (r < g ? (r < b ? r : b) : g < b ? g : b) / 255;
+      }
+    }
+  } else {
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      const r = srcRgba[p];
+      const g = srcRgba[p + 1];
+      const b = srcRgba[p + 2];
+      minRgb[i] = (r < g ? (r < b ? r : b) : g < b ? g : b) / 255;
+    }
+  }
+
+  // Step 2: dark channel via separable sliding-window minimum
+  const patchRadius = Math.max(1, Math.round(radius * 0.5));
+  minFilterFloat32(minRgb, darkRaw, darkSmooth, w, h, patchRadius);
+
+  // Step 3: O(N) histogram-based atmospheric light estimation from top 0.1% dark-channel pixels
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < n; i++) {
+    const bin = Math.min(255, Math.max(0, (darkRaw[i] * 255 + 0.5) | 0));
+    hist[bin]++;
+  }
+  const targetTopCount = Math.max(1, Math.ceil(n * 0.001));
+  let accum = 0;
+  let threshBin = 255;
+  for (let b = 255; b >= 0; b--) {
+    accum += hist[b];
+    if (accum >= targetTopCount) {
+      threshBin = b;
+      break;
+    }
+  }
+  const threshVal = threshBin / 255 - 1e-4;
+
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let topCount = 0;
+  if (block > 1) {
+    const halfBlock = Math.floor(block / 2);
+    for (let y = 0; y < h; y++) {
+      const sy = Math.min(h - 1, Math.floor(y / block) * block + halfBlock);
+      const rowOff = y * w;
+      for (let x = 0; x < w; x++) {
+        if (darkRaw[rowOff + x] >= threshVal) {
+          const sx = Math.min(w - 1, Math.floor(x / block) * block + halfBlock);
+          const sIdx = (sy * w + sx) * 4;
+          sumR += srcRgba[sIdx];
+          sumG += srcRgba[sIdx + 1];
+          sumB += srcRgba[sIdx + 2];
+          topCount++;
+        }
+      }
+    }
+  } else {
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      if (darkRaw[i] >= threshVal) {
+        sumR += srcRgba[p];
+        sumG += srcRgba[p + 1];
+        sumB += srcRgba[p + 2];
+        topCount++;
+      }
+    }
+  }
+
+  const atmR = topCount > 0 ? Math.max(1, sumR / topCount) : 255;
+  const atmG = topCount > 0 ? Math.max(1, sumG / topCount) : 255;
+  const atmB = topCount > 0 ? Math.max(1, sumB / topCount) : 255;
+
+  // Step 4: normalized dark channel min_c(I_c / A_c) -> sliding min -> separable low-pass smoothing
+  const invAtmR = 1 / atmR;
+  const invAtmG = 1 / atmG;
+  const invAtmB = 1 / atmB;
+  if (block > 1) {
+    const halfBlock = Math.floor(block / 2);
+    for (let y = 0; y < h; y++) {
+      const sy = Math.min(h - 1, Math.floor(y / block) * block + halfBlock);
+      const rowOff = y * w;
+      for (let x = 0; x < w; x++) {
+        const sx = Math.min(w - 1, Math.floor(x / block) * block + halfBlock);
+        const sIdx = (sy * w + sx) * 4;
+        const nr = srcRgba[sIdx] * invAtmR;
+        const ng = srcRgba[sIdx + 1] * invAtmG;
+        const nb = srcRgba[sIdx + 2] * invAtmB;
+        const mn = nr < ng ? (nr < nb ? nr : nb) : ng < nb ? ng : nb;
+        minRgb[rowOff + x] = mn > 1 ? 1 : mn;
+      }
+    }
+  } else {
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      const nr = srcRgba[p] * invAtmR;
+      const ng = srcRgba[p + 1] * invAtmG;
+      const nb = srcRgba[p + 2] * invAtmB;
+      const mn = nr < ng ? (nr < nb ? nr : nb) : ng < nb ? ng : nb;
+      minRgb[i] = mn > 1 ? 1 : mn;
+    }
+  }
+
+  minFilterFloat32(minRgb, darkRaw, darkSmooth, w, h, patchRadius);
+  separableLowPassFloat32(darkRaw, darkSmooth, minRgb, w, h, radius);
+
+  return { darkSmooth, atmR, atmG, atmB };
+}
+
 function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
   srcRgba: Uint8ClampedArray,
   out: T,
@@ -923,7 +1250,8 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
   h: number,
   adj: AdjustmentValues,
   maskRgba?: Uint8ClampedArray,
-  unadjustedRgba?: Uint8ClampedArray
+  unadjustedRgba?: Uint8ClampedArray,
+  spatialMaps?: SpatialMapsInput
 ): T {
   const origRgba = unadjustedRgba ?? srcRgba;
   const bright = (adj.brightness / 100) * 255;
@@ -931,10 +1259,17 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
   const contrastFactor = adj.contrast === 0 ? 1 : (259 * (adj.contrast * 2.55 + 255)) / (255 * (259 - adj.contrast * 2.55));
   const satFactor = 1 + adj.saturation / 100;
   const vibNorm = adj.vibrance / 100;
+  const clarityNorm = adj.clarity / 100;
+  const dehazeNorm = adj.dehaze / 100;
   const tempShift = adj.temperature * 0.7;
   const tintShift = adj.tint * 0.6;
   const vigStrength = adj.vignette / 100;
   const block = Math.max(1, Math.round(adj.pixelate));
+  const clarityMap = clarityNorm !== 0 ? (spatialMaps?.clarity ?? null) : null;
+  const dehazeMap = dehazeNorm !== 0 ? (spatialMaps?.dehaze ?? null) : null;
+  const clarityScale = clarityNorm > 0 ? clarityNorm * 1.25 : clarityNorm * 0.85;
+  const dehazeOmega = dehazeNorm > 0 ? dehazeNorm * 0.85 : 0;
+  const dehazeVeil = dehazeNorm < 0 ? -dehazeNorm * 0.65 : 0;
   const hasTonalRecovery =
     adj.shadows !== 0 || adj.highlights !== 0 || adj.whites !== 0 || adj.blacks !== 0;
   if (hasTonalRecovery) {
@@ -966,9 +1301,11 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
 
   for (let y = 0; y < h; y++) {
     const sy = block > 1 ? Math.min(h - 1, Math.floor(y / block) * block + Math.floor(block / 2)) : y;
+    const rowOff = y * w;
     for (let x = 0; x < w; x++) {
       const sx = block > 1 ? Math.min(w - 1, Math.floor(x / block) * block + Math.floor(block / 2)) : x;
-      const idx = (y * w + x) * 4;
+      const pIdx = rowOff + x;
+      const idx = pIdx * 4;
       const sIdx = (sy * w + sx) * 4;
       const maskAlpha = maskRgba ? 1 - maskRgba[idx] / 255 : 1;
 
@@ -980,9 +1317,30 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
         continue;
       }
 
-      let r = srcRgba[sIdx] * expGain + bright + tempShift;
-      let g = srcRgba[sIdx + 1] * expGain + bright - tintShift;
-      let b = srcRgba[sIdx + 2] * expGain + bright - tempShift;
+      let sr = srcRgba[sIdx];
+      let sg = srcRgba[sIdx + 1];
+      let sb = srcRgba[sIdx + 2];
+
+      if (dehazeMap) {
+        const dSmooth = dehazeMap.darkSmooth[pIdx];
+        if (dehazeOmega > 0) {
+          const t = Math.max(0.2, 1 - dehazeOmega * dSmooth);
+          const invT = 1 / t;
+          sr = (sr - dehazeMap.atmR) * invT + dehazeMap.atmR;
+          sg = (sg - dehazeMap.atmG) * invT + dehazeMap.atmG;
+          sb = (sb - dehazeMap.atmB) * invT + dehazeMap.atmB;
+        } else if (dehazeVeil > 0) {
+          const alpha = dehazeVeil * (0.35 + 0.65 * dSmooth);
+          const invAlpha = 1 - alpha;
+          sr = sr * invAlpha + dehazeMap.atmR * alpha;
+          sg = sg * invAlpha + dehazeMap.atmG * alpha;
+          sb = sb * invAlpha + dehazeMap.atmB * alpha;
+        }
+      }
+
+      let r = sr * expGain + bright + tempShift;
+      let g = sg * expGain + bright - tintShift;
+      let b = sb * expGain + bright - tempShift;
 
       if (hasTonalRecovery) {
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -996,6 +1354,18 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
       r = contrastFactor * (r - 128) + 128;
       g = contrastFactor * (g - 128) + 128;
       b = contrastFactor * (b - 128) + 128;
+
+      if (clarityMap) {
+        const lVal = clarityMap.luma[pIdx];
+        const hp = lVal - clarityMap.blurredLuma[pIdx];
+        const ln = lVal <= 0 ? 0 : lVal >= 255 ? 1 : lVal / 255;
+        const bell = 4 * ln * (1 - ln);
+        const midWeight = bell * (0.25 + 0.75 * bell);
+        const deltaL = clarityScale * midWeight * hp;
+        r += deltaL;
+        g += deltaL;
+        b += deltaL;
+      }
 
       if (hasLut) {
         const ri = r <= 0 ? 0 : r >= 255 ? 255 : (r + 0.5) | 0;
@@ -1129,7 +1499,32 @@ export function applyPixelAdjustments(
   unadjustedRgba?: Uint8ClampedArray
 ): Uint8ClampedArray<ArrayBuffer> {
   const out = new Uint8ClampedArray(srcRgba.length);
-  return applyPixelAdjustmentsInto(srcRgba, out, w, h, adj, maskRgba, unadjustedRgba);
+  let spatialMaps: SpatialMapsInput | undefined;
+  if (adj.clarity !== 0 || adj.dehaze !== 0) {
+    const block = Math.max(1, Math.round(adj.pixelate));
+    const clarity =
+      adj.clarity !== 0
+        ? computeClaritySpatialMap(
+            srcRgba,
+            w,
+            h,
+            Math.max(1, Math.round(adj.clarityRadius ?? DEFAULT_CLARITY_RADIUS)),
+            block
+          )
+        : null;
+    const dehaze =
+      adj.dehaze !== 0
+        ? computeDehazeSpatialMap(
+            srcRgba,
+            w,
+            h,
+            Math.max(1, Math.round(adj.dehazeRadius ?? DEFAULT_DEHAZE_RADIUS)),
+            block
+          )
+        : null;
+    spatialMaps = { clarity, dehaze };
+  }
+  return applyPixelAdjustmentsInto(srcRgba, out, w, h, adj, maskRgba, unadjustedRgba, spatialMaps);
 }
 
 export function createPreviewAdjustmentContext(
@@ -1158,6 +1553,27 @@ export function createPreviewAdjustmentContext(
   let maskRgba: Uint8ClampedArray | null = null;
   let maskValid = false;
   let lastMaskCanvas: HTMLCanvasElement | null = null;
+
+  // Cached spatial maps for Clarity and Dehaze per source image
+  let cachedClarityMap: ClaritySpatialMap | null = null;
+  let cachedClaritySrc: Uint8ClampedArray | null = null;
+  let cachedClarityRadius = 0;
+  let cachedClarityBlock = 0;
+  let cachedDehazeMap: DehazeSpatialMap | null = null;
+  let cachedDehazeSrc: Uint8ClampedArray | null = null;
+  let cachedDehazeRadius = 0;
+  let cachedDehazeBlock = 0;
+  let spatialScratchA: Float32Array | null = null;
+  let spatialScratchB: Float32Array | null = null;
+
+  function invalidateSpatialMaps() {
+    cachedClaritySrc = null;
+    cachedClarityRadius = 0;
+    cachedClarityBlock = 0;
+    cachedDehazeSrc = null;
+    cachedDehazeRadius = 0;
+    cachedDehazeBlock = 0;
+  }
 
   function ensureBuffers(nextW: number, nextH: number) {
     if (
@@ -1204,6 +1620,11 @@ export function createPreviewAdjustmentContext(
     maskRgba = null;
     maskValid = false;
     lastMaskCanvas = null;
+    cachedClarityMap = null;
+    cachedDehazeMap = null;
+    spatialScratchA = null;
+    spatialScratchB = null;
+    invalidateSpatialMaps();
   }
 
   function syncSource(src: HTMLCanvasElement, targetWidth: number, targetHeight: number) {
@@ -1228,6 +1649,7 @@ export function createPreviewAdjustmentContext(
     baseSrcData = proxyCtx!.getImageData(0, 0, nextW, nextH);
     blurredSrcData = null;
     cachedBlur = 0;
+    invalidateSpatialMaps();
   }
 
   function ensureMask(maskCanvas: HTMLCanvasElement): Uint8ClampedArray {
@@ -1283,7 +1705,60 @@ export function createPreviewAdjustmentContext(
     }
 
     const activeMask = maskCanvas ? ensureMask(maskCanvas) : undefined;
-    applyPixelAdjustmentsInto(srcRgba, outputImageData.data, width, height, scaledAdj, activeMask, baseSrcData.data);
+    let spatialMaps: SpatialMapsInput | undefined;
+    if (scaledAdj.clarity !== 0 || scaledAdj.dehaze !== 0) {
+      const n = width * height;
+      const block = Math.max(1, Math.round(scaledAdj.pixelate));
+      let clarity: ClaritySpatialMap | null = null;
+      let dehaze: DehazeSpatialMap | null = null;
+
+      if (scaledAdj.clarity !== 0) {
+        const radius = Math.max(1, Math.round(scaledAdj.clarityRadius ?? DEFAULT_CLARITY_RADIUS));
+        if (!cachedClarityMap || cachedClaritySrc !== srcRgba || cachedClarityRadius !== radius || cachedClarityBlock !== block) {
+          if (!spatialScratchA || spatialScratchA.length !== n) spatialScratchA = new Float32Array(n);
+          cachedClarityMap = computeClaritySpatialMap(
+            srcRgba,
+            width,
+            height,
+            radius,
+            block,
+            cachedClarityMap?.luma,
+            cachedClarityMap?.blurredLuma,
+            spatialScratchA
+          );
+          cachedClaritySrc = srcRgba;
+          cachedClarityRadius = radius;
+          cachedClarityBlock = block;
+        }
+        clarity = cachedClarityMap;
+      }
+
+      if (scaledAdj.dehaze !== 0) {
+        const radius = Math.max(1, Math.round(scaledAdj.dehazeRadius ?? DEFAULT_DEHAZE_RADIUS));
+        if (!cachedDehazeMap || cachedDehazeSrc !== srcRgba || cachedDehazeRadius !== radius || cachedDehazeBlock !== block) {
+          if (!spatialScratchA || spatialScratchA.length !== n) spatialScratchA = new Float32Array(n);
+          if (!spatialScratchB || spatialScratchB.length !== n) spatialScratchB = new Float32Array(n);
+          cachedDehazeMap = computeDehazeSpatialMap(
+            srcRgba,
+            width,
+            height,
+            radius,
+            block,
+            cachedDehazeMap?.darkSmooth,
+            spatialScratchA,
+            spatialScratchB
+          );
+          cachedDehazeSrc = srcRgba;
+          cachedDehazeRadius = radius;
+          cachedDehazeBlock = block;
+        }
+        dehaze = cachedDehazeMap;
+      }
+
+      spatialMaps = { clarity, dehaze };
+    }
+
+    applyPixelAdjustmentsInto(srcRgba, outputImageData.data, width, height, scaledAdj, activeMask, baseSrcData.data, spatialMaps);
     outputCtx.putImageData(outputImageData, 0, 0);
     return outputCanvas;
   }
@@ -1314,6 +1789,11 @@ export function createPreviewAdjustmentContext(
     maskRgba = null;
     maskValid = false;
     lastMaskCanvas = null;
+    cachedClarityMap = null;
+    cachedDehazeMap = null;
+    spatialScratchA = null;
+    spatialScratchB = null;
+    invalidateSpatialMaps();
     lastSource = null;
     width = 0;
     height = 0;
