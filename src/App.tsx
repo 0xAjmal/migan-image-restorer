@@ -11,6 +11,8 @@ import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
 import { MetadataInspector } from "./components/MetadataInspector";
 import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
+import { resolveReturnFocusTarget } from "./utils/focusTrap";
+import { usePopoverDismiss } from "./utils/usePopoverDismiss";
 import {
   APP_BRAND_NAME,
   APP_BRAND_UPPERCASE,
@@ -60,6 +62,8 @@ import {
   renderRedactionOverlay,
   resizeAnnotation,
   resizeRedaction,
+  scaleRedactionRegionsForProxy,
+  scaleRedactStrengthForProxy,
   type AnnotationHandle,
   type AnnotationItem,
   type AnnotationTool,
@@ -94,7 +98,7 @@ import {
   computeRecipeHash,
   decodeFileToCanvas,
   formatBatchEta,
-  inspectFileForQueue,
+  inspectFilesForQueue,
   isBatchItemOutdated,
   type BatchItemUpdate,
   type BatchQueueItem,
@@ -291,12 +295,17 @@ import {
   getAllPresets,
   importColorPresetsBundle,
   loadCustomPresets,
+  MAX_PRESET_BUNDLE_BYTES,
   renameCustomPreset,
   sanitizeAdjustments,
   saveCustomPresets,
   type ColorPreset
 } from "./utils/colorPresets";
-import { exportAdjustmentsToCubeLut, parseCubeLut } from "./utils/lut3d";
+import {
+  exportAdjustmentsToCubeLut,
+  MAX_CUBE_LUT_FILE_BYTES,
+  parseCubeLut
+} from "./utils/lut3d";
 import {
   deleteLut3D,
   hydrateLutCache,
@@ -389,6 +398,7 @@ import {
   resolveInferenceError,
   type ResolveInferenceErrorOptions
 } from "./utils/inferenceError";
+import { sendMaskWorkerRequest, sendMaskWorkerSourceRequest } from "./worker/maskWorkerClient";
 import { isAbortError, WorkerRequestController } from "./worker/requestController";
 import {
   computePinchTransform,
@@ -705,6 +715,8 @@ export default function App() {
   const toleranceRafRef = useRef<number | null>(null);
   const docIdRef = useRef<number>(0);
   const batchIdRef = useRef<number>(0);
+  const batchImportGenRef = useRef<number>(0);
+  const removedBatchIdsRef = useRef<Set<string>>(new Set());
   const batchAbortRef = useRef<AbortController | null>(null);
   const batchItemsRef = useRef<BatchQueueItem[]>([]);
 
@@ -914,6 +926,23 @@ export default function App() {
   const [sourceMetadata, setSourceMetadata] = useState<ExtractedMetadata | null>(null);
   const [metadataPolicy, setMetadataPolicy] = useState<MetadataPolicy>(DEFAULT_METADATA_POLICY);
   const [showMetadataInspector, setShowMetadataInspector] = useState(false);
+  const metadataAnchorRef = useRef<HTMLDivElement>(null);
+  const metadataTriggerRef = useRef<HTMLButtonElement>(null);
+  const closeMetadataInspector = useCallback((restoreFocus = false) => {
+    setShowMetadataInspector(false);
+    if (restoreFocus) {
+      resolveReturnFocusTarget(metadataTriggerRef.current)?.focus();
+    }
+  }, []);
+  const dismissMetadataInspector = useCallback(() => {
+    closeMetadataInspector(false);
+  }, [closeMetadataInspector]);
+  usePopoverDismiss({
+    open: showMetadataInspector,
+    containerRef: metadataAnchorRef,
+    triggerRef: metadataTriggerRef,
+    onDismiss: dismissMetadataInspector
+  });
   const [tool, setTool] = useState<Tool>(initialRouteCmd?.tool ?? "brush");
   const [retouchSettings, setRetouchSettings] = useState<Record<RetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
   const [retouchSource, setRetouchSource] = useState<Point | null>(null);
@@ -982,7 +1011,17 @@ export default function App() {
     width: number;
     height: number;
   } | null>(null);
+  const redactProxySourceRef = useRef<{
+    docVersion: number;
+    width: number;
+    height: number;
+    sourceRgba: Uint8ClampedArray;
+    outputCanvas: HTMLCanvasElement;
+    outputCtx: CanvasRenderingContext2D;
+  } | null>(null);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
+  const adjRef = useRef<AdjustmentValues>(adj);
+  adjRef.current = adj;
   const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl" | "lut">(initialRouteCmd?.colorTab ?? "basic");
   const resetAdjSlider = useCallback((key: NumericAdjustmentKey) => {
     const defaultVal = getDefaultAdjustmentValue(key);
@@ -1350,6 +1389,7 @@ export default function App() {
       previewCtxRef.current.dispose();
       previewCtxRef.current = null;
     }
+    redactProxySourceRef.current = null;
   }, [cancelPreviewFrame]);
 
   const disposeCutoutPreviewContext = useCallback(() => {
@@ -2084,6 +2124,7 @@ export default function App() {
       disposePreviewContext();
       clearEditPreviewCanvas();
       geometryProxySourceRef.current = null;
+      redactProxySourceRef.current = null;
     };
   }, [workspace, showResult, fileName, docVersion, disposePreviewContext, clearEditPreviewCanvas]);
 
@@ -3357,7 +3398,7 @@ export default function App() {
       const projectId = generateProjectId();
       deletedActiveProjectRef.current = false;
       setSourceMetadata(null);
-      setShowMetadataInspector(false);
+      closeMetadataInspector(false);
       docRef.current = {
         id: projectId,
         original: {
@@ -3551,7 +3592,7 @@ export default function App() {
       mask: { commands: [...session.document.mask.commands] }
     };
     setSourceMetadata(session.document.original.metadata ?? null);
-    setShowMetadataInspector(false);
+    closeMetadataInspector(false);
     setActiveProjectId(session.id);
 
     loadWorkingCanvas(activeState.canvas, activeState.crop);
@@ -3907,7 +3948,7 @@ export default function App() {
       // fall back to generating a fresh thumbnail from the active canvas if missing or undecodable.
       if (session.thumbnailBlob) {
         try {
-          const thumbCanvas = await blobToCanvas(session.thumbnailBlob);
+          const thumbCanvas = await blobToCanvas(session.thumbnailBlob, MAX_SOURCE_PIXELS);
           session.thumbnailBlob = await createThumbnailBlob(thumbCanvas, 96);
         } catch {
           session.thumbnailBlob = undefined;
@@ -5103,25 +5144,78 @@ export default function App() {
     const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
     if (!pCanvas || !base || base.width <= 0 || base.height <= 0) return;
     if (activeRegions.length === 0) {
-      if (isDefaultAdj(adj)) {
+      if (isDefaultAdj(adjRef.current)) {
         const pctx = pCanvas.getContext("2d");
         pctx?.clearRect(0, 0, pCanvas.width, pCanvas.height);
       }
       return;
     }
     const raf = requestAnimationFrame(() => {
-      const bctx = base.getContext("2d", { willReadFrequently: true });
-      if (!bctx) return;
-      const srcData = bctx.getImageData(0, 0, base.width, base.height);
-      const redacted = applyRedactionsToRgba(srcData.data, base.width, base.height, activeRegions, redactStyle, redactStrength);
+      const stage = stageRef.current;
+      const { width: proxyW, height: proxyH } = computePreviewProxyDimensions(
+        base.width,
+        base.height,
+        stage?.clientWidth,
+        stage?.clientHeight,
+        window.devicePixelRatio || 1
+      );
+
+      let cached = redactProxySourceRef.current;
+      if (
+        !cached ||
+        cached.docVersion !== docVersion ||
+        cached.width !== proxyW ||
+        cached.height !== proxyH
+      ) {
+        const proxyCanvas = document.createElement("canvas");
+        proxyCanvas.width = proxyW;
+        proxyCanvas.height = proxyH;
+        const proxyCtx = proxyCanvas.getContext("2d", { willReadFrequently: true });
+        if (!proxyCtx) return;
+        proxyCtx.imageSmoothingEnabled = true;
+        proxyCtx.imageSmoothingQuality = "high";
+        proxyCtx.drawImage(base, 0, 0, proxyW, proxyH);
+        const sourceRgba = proxyCtx.getImageData(0, 0, proxyW, proxyH).data;
+        cached = {
+          docVersion,
+          width: proxyW,
+          height: proxyH,
+          sourceRgba,
+          outputCanvas: proxyCanvas,
+          outputCtx: proxyCtx
+        };
+        redactProxySourceRef.current = cached;
+      }
+
+      const scaleX = proxyW / base.width;
+      const scaleY = proxyH / base.height;
+      const proxyScale = Math.min(scaleX, scaleY);
+      const scaledRegions = scaleRedactionRegionsForProxy(activeRegions, scaleX, scaleY, proxyW, proxyH);
+      const scaledStrength = scaleRedactStrengthForProxy(redactStyle, redactStrength, proxyScale);
+
+      const redacted = applyRedactionsToRgba(
+        cached.sourceRgba,
+        proxyW,
+        proxyH,
+        scaledRegions,
+        redactStyle,
+        scaledStrength
+      );
+      cached.outputCtx.putImageData(new ImageData(redacted, proxyW, proxyH), 0, 0);
+
       if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
         pCanvas.width = base.width;
         pCanvas.height = base.height;
       }
-      pCanvas.getContext("2d")!.putImageData(new ImageData(redacted, base.width, base.height), 0, 0);
+      const pctx = pCanvas.getContext("2d");
+      if (!pctx) return;
+      pctx.imageSmoothingEnabled = true;
+      pctx.imageSmoothingQuality = "high";
+      pctx.clearRect(0, 0, pCanvas.width, pCanvas.height);
+      pctx.drawImage(cached.outputCanvas, 0, 0, proxyW, proxyH, 0, 0, pCanvas.width, pCanvas.height);
     });
     return () => cancelAnimationFrame(raf);
-  }, [canRedact, redactRegions, redactStyle, redactStrength, docVersion, adj]);
+  }, [canRedact, redactRegions, redactStyle, redactStrength, docVersion]);
 
   cancelAccidentalStrokeRef.current = () => {
     drawingRef.current = false;
@@ -5400,8 +5494,7 @@ export default function App() {
     seedY: number,
     tol: number,
     isContiguous: boolean,
-    requestId: number,
-    retried = false
+    requestId: number
   ): Promise<MaskPatch | null> {
     const pixelCount = base.width * base.height;
     if (pixelCount <= SELECTION_WORKER_PIXELS || typeof Worker === "undefined") {
@@ -5414,45 +5507,23 @@ export default function App() {
       return Promise.resolve(patch);
     }
 
-    return new Promise((resolve, reject) => {
-      const worker = getMaskWorker();
-      const imageVersion = sourceImageVersionRef.current;
-      syncWorkerSourceImage(worker, base, imageVersion);
-      const onMessage = (event: MessageEvent) => {
-        const msg = event.data;
-        if (msg.requestId !== requestId) return;
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
-        if (msg.type === "patchResult") {
-          resolve(msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null);
-        } else if (msg.type === "error") {
-          if (msg.code === "IMAGE_VERSION_MISMATCH") {
-            workerImageVersionRef.current = -1;
-            if (!retried && sourceImageVersionRef.current === imageVersion) {
-              computeSelectionPatch(base, seedX, seedY, tol, isContiguous, requestId, true).then(resolve, reject);
-              return;
-            }
-          }
-          reject(new Error(msg.message));
-        }
-      };
-      const onError = (err: ErrorEvent) => {
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
+    const worker = getMaskWorker();
+    return sendMaskWorkerSourceRequest({
+      worker,
+      getCurrentImageVersion: () => sourceImageVersionRef.current,
+      syncSourceImage: (_worker, imageVersion) => syncWorkerSourceImage(worker, base, imageVersion),
+      onResetWorkerImageVersion: () => {
         workerImageVersionRef.current = -1;
-        reject(new Error(err.message || "Mask worker failed."));
-      };
-      worker.addEventListener("message", onMessage);
-      worker.addEventListener("error", onError);
-      worker.postMessage({
+      },
+      buildRequest: imageVersion => ({
         type: isContiguous ? "floodFill" : "colorRange",
         requestId,
         imageVersion,
         seedX,
         seedY,
         tolerance: tol
-      });
-    });
+      })
+    }).then(msg => (msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null));
   }
 
   async function runSelectionAtPoint(
@@ -5640,8 +5711,7 @@ export default function App() {
   function computeDefectDetection(
     base: HTMLCanvasElement,
     options: DefectDetectionOptions,
-    requestId: number,
-    retried = false
+    requestId: number
   ): Promise<DefectDetectionResult> {
     const pixelCount = base.width * base.height;
     if (pixelCount <= SELECTION_WORKER_PIXELS || typeof Worker === "undefined") {
@@ -5651,40 +5721,15 @@ export default function App() {
       return Promise.resolve(detectDustAndScratches(data, width, height, options));
     }
 
-    return new Promise((resolve, reject) => {
-      const worker = getMaskWorker();
-      const imageVersion = sourceImageVersionRef.current;
-      syncWorkerSourceImage(worker, base, imageVersion);
-      const onMessage = (event: MessageEvent) => {
-        const msg = event.data;
-        if (msg.requestId !== requestId) return;
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
-        if (msg.type === "patchResult") {
-          resolve({
-            patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
-            regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
-          });
-        } else if (msg.type === "error") {
-          if (msg.code === "IMAGE_VERSION_MISMATCH") {
-            workerImageVersionRef.current = -1;
-            if (!retried && sourceImageVersionRef.current === imageVersion) {
-              computeDefectDetection(base, options, requestId, true).then(resolve, reject);
-              return;
-            }
-          }
-          reject(new Error(msg.message));
-        }
-      };
-      const onError = (err: ErrorEvent) => {
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
+    const worker = getMaskWorker();
+    return sendMaskWorkerSourceRequest({
+      worker,
+      getCurrentImageVersion: () => sourceImageVersionRef.current,
+      syncSourceImage: (_worker, imageVersion) => syncWorkerSourceImage(worker, base, imageVersion),
+      onResetWorkerImageVersion: () => {
         workerImageVersionRef.current = -1;
-        reject(new Error(err.message || "Mask worker failed."));
-      };
-      worker.addEventListener("message", onMessage);
-      worker.addEventListener("error", onError);
-      worker.postMessage({
+      },
+      buildRequest: imageVersion => ({
         type: "detectDefects",
         requestId,
         imageVersion,
@@ -5693,8 +5738,11 @@ export default function App() {
         maxSize: options.maxSize,
         scratchBoost: options.scratchBoost,
         scopeRect: options.scopeRect ?? null
-      });
-    });
+      })
+    }).then(msg => ({
+      patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
+      regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
+    }));
   }
 
   function ensureDustPreMaskSnapshot(): boolean {
@@ -5906,38 +5954,23 @@ export default function App() {
     } else {
       const roiImg = mctx.getImageData(dirtyRect.x, dirtyRect.y, dirtyRect.w, dirtyRect.h);
       const roiBuf = roiImg.data.buffer;
-      const res = await new Promise<{ rgba: ArrayBuffer; dirtyRect: Rect; nextBounds: Rect | null }>((resolve, reject) => {
-        const worker = getMaskWorker();
-        const onMessage = (event: MessageEvent) => {
-          const msg = event.data;
-          if (msg.requestId !== requestId) return;
-          worker.removeEventListener("message", onMessage);
-          worker.removeEventListener("error", onError);
-          if (msg.type === "morphResult") {
-            resolve({ rgba: msg.rgba, dirtyRect: msg.dirtyRect, nextBounds: msg.nextBounds });
-          } else if (msg.type === "error") {
-            reject(new Error(msg.message));
+      const res = await sendMaskWorkerRequest(
+        getMaskWorker(),
+        {
+          type: "morph",
+          requestId,
+          roiRgba: roiBuf,
+          dirtyRect,
+          op,
+          radius: r
+        },
+        {
+          transfer: [roiBuf],
+          onWorkerError: () => {
+            workerImageVersionRef.current = -1;
           }
-        };
-        const onError = (err: ErrorEvent) => {
-          worker.removeEventListener("message", onMessage);
-          worker.removeEventListener("error", onError);
-          reject(new Error(err.message || "Mask worker failed."));
-        };
-        worker.addEventListener("message", onMessage);
-        worker.addEventListener("error", onError);
-        worker.postMessage(
-          {
-            type: "morph",
-            requestId,
-            roiRgba: roiBuf,
-            dirtyRect,
-            op,
-            radius: r
-          },
-          [roiBuf]
-        );
-      });
+        }
+      );
       if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current) return;
       mctx.putImageData(
         new ImageData(new Uint8ClampedArray(res.rgba), res.dirtyRect.w, res.dirtyRect.h),
@@ -6162,6 +6195,11 @@ export default function App() {
   ) {
     setLutError(null);
     try {
+      if (file.size > MAX_CUBE_LUT_FILE_BYTES) {
+        throw new Error(
+          `The .cube file is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_CUBE_LUT_FILE_BYTES / (1024 * 1024)} MB.`
+        );
+      }
       const text = await file.text();
       const parsed = parseCubeLut(text, file.name);
       const stored = await importCubeLutToStorage(parsed, { id: options?.targetId });
@@ -6270,6 +6308,11 @@ export default function App() {
   async function handleImportColorPresetBundle(file: File) {
     setPresetTransferError(null);
     try {
+      if (file.size > MAX_PRESET_BUNDLE_BYTES) {
+        throw new Error(
+          `Color preset bundle is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_PRESET_BUNDLE_BYTES / (1024 * 1024)} MB.`
+        );
+      }
       const text = await file.text();
       const result = await importColorPresetsBundle(text, customPresets);
       setCustomPresets(result.presets);
@@ -8062,44 +8105,6 @@ export default function App() {
     setMessage(`Permanently redacted ${count} ${count === 1 ? "region" : "regions"} (${modeLabel}).`);
   }
 
-  function runDetectFacesTask(
-    payload: Record<string, unknown>,
-    transfer: Transferable[]
-  ): Promise<{ faces: DetectedFace[]; engine: Engine }> {
-    return getRequestController().run<{ faces: DetectedFace[]; engine: Engine }>(
-      payload,
-      transfer,
-      {
-        onMessage: (msg) => {
-          if (msg.type === "progress") {
-            const loaded = Number(msg.loaded) || 0;
-            const total = Number(msg.total) || 0;
-            const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "YuNet face detector";
-            if (total > 0) {
-              const pct = Math.min(100, Math.round((loaded / total) * 100));
-              const mbTotal = (total / 1048576).toFixed(1);
-              setProgress(pct);
-              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
-            } else {
-              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
-            }
-          } else if (msg.type === "status") {
-            setProgress(null);
-            setStatus("running");
-            if (typeof msg.message === "string") setMessage(msg.message);
-          } else if (msg.type === "facesDetected") {
-            return {
-              faces: (msg.faces as DetectedFace[]) ?? [],
-              engine: msg.engine as Engine
-            };
-          }
-          return undefined;
-        }
-      }
-    );
-  }
-
   async function handleDetectFaces() {
     const base = getCommittedCanvas();
     if (!base || busy) return;
@@ -8114,62 +8119,53 @@ export default function App() {
     setInferenceError(null);
     setMessage("Detecting faces locally with YuNet…");
 
-    try {
-      const bctx = base.getContext("2d", { willReadFrequently: true })!;
-      const imgData = bctx.getImageData(0, 0, base.width, base.height);
-      const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
-      const res = await runDetectFacesTask(
-        {
-          type: "detectFaces",
-          ortPath,
-          engine: activeEngine,
-          width: base.width,
-          height: base.height,
-          imageRgba: rgbaCopy
-        },
-        [rgbaCopy]
-      );
-      if (cancelEpochRef.current !== runEpoch || activeDocId !== docIdRef.current) return;
-
-      const manualRegions = redactRegionsRef.current.filter(r => r.source !== "face");
-      const faceRegions = res.faces.map((face, idx) =>
-        faceToRedactionRegion(face, idx, base.width, base.height)
-      );
-      const merged = [...manualRegions, ...faceRegions];
-      commitRedactStage(merged, faceRegions[0]?.id ?? null);
-      const count = faceRegions.length;
-      const summary =
-        count === 0 ? "No faces detected" : count === 1 ? "1 face found" : `${count} faces found`;
-      setRedactFacesSummary(summary);
-      setModelCacheRefreshToken(t => t + 1);
-      setStatus("ready");
-      setMessage(
-        count === 0
-          ? "No faces detected. Draw manual Box, Ellipse, or Brush regions to redact."
-          : `${summary}. Click any checkmark badge to include or exclude a face, then click Apply.`
-      );
-    } catch (err) {
-      if (isAbortError(err) || cancelEpochRef.current !== runEpoch) {
-        setStatus("ready");
-        setMessage("Face detection cancelled.");
-        return;
-      }
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
-      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
-      setStatus("error");
-      setMessage(rawMessage);
-      setInferenceError({
-        code: errCode,
+    await runSingleImageInference(
+      activeDocId,
+      {
         operation: "enhance",
-        modelKey: "faceDetect",
-        engine: errEngine,
-        rawMessage
-      });
-    } finally {
-      setBusy(false);
-      setProgress(null);
-    }
+        defaultEngine: activeEngine,
+        defaultModelKey: "faceDetect",
+        handleAbort: true,
+        reportBannerError: true,
+        formatFailureMessage: detail => detail
+      },
+      async () => {
+        const bctx = base.getContext("2d", { willReadFrequently: true })!;
+        const imgData = bctx.getImageData(0, 0, base.width, base.height);
+        const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
+        const res = await runFaceDetectTask(
+          {
+            type: "faceDetect",
+            ortPath,
+            engine: activeEngine,
+            width: base.width,
+            height: base.height,
+            imageRgba: rgbaCopy
+          },
+          [rgbaCopy]
+        );
+        if (cancelEpochRef.current !== runEpoch || activeDocId !== docIdRef.current) return;
+
+        const manualRegions = redactRegionsRef.current.filter(r => r.source !== "face");
+        const faceRegions = res.faces.map((face, idx) =>
+          faceToRedactionRegion(face, idx, base.width, base.height)
+        );
+        const merged = [...manualRegions, ...faceRegions];
+        commitRedactStage(merged, faceRegions[0]?.id ?? null);
+        const count = faceRegions.length;
+        const summary =
+          count === 0 ? "No faces detected" : count === 1 ? "1 face found" : `${count} faces found`;
+        setRedactFacesSummary(summary);
+        setModelCacheRefreshToken(t => t + 1);
+        setStatus("ready");
+        setProgress(null);
+        setMessage(
+          count === 0
+            ? "No faces detected. Draw manual Box, Ellipse, or Brush regions to redact."
+            : `${summary}. Click any checkmark badge to include or exclude a face, then click Apply.`
+        );
+      }
+    );
   }
 
   // Expand / Outpaint workspace (automatic transparent-border preview from committed state)
@@ -9041,47 +9037,49 @@ export default function App() {
       return;
     }
 
-    const newItems: BatchQueueItem[] = [];
-    for (const file of incoming) {
-      const id = `batch-${++batchIdRef.current}`;
-      try {
-        const meta = await inspectFileForQueue(file);
-        newItems.push({
-          id,
-          file,
-          name: file.name,
-          fileSize: file.size,
-          width: meta.width,
-          height: meta.height,
-          thumbnailUrl: meta.thumbnailUrl,
-          status: "queued",
-          progress: 0,
-          stageLabel: "Queued"
-        });
-      } catch (err) {
-        newItems.push({
-          id,
-          file,
-          name: file.name,
-          fileSize: file.size,
-          width: 0,
-          height: 0,
-          thumbnailUrl: "",
-          status: "error",
-          progress: 0,
-          stageLabel: "Failed",
-          error: err instanceof Error ? err.message : `Could not decode "${file.name}".`
+    const importGen = batchImportGenRef.current;
+    const entries = incoming.map(file => ({
+      id: `batch-${++batchIdRef.current}`,
+      file
+    }));
+
+    await inspectFilesForQueue(entries, {
+      isCancelled: () => batchImportGenRef.current !== importGen,
+      onBatchReady: readyBatch => {
+        if (batchImportGenRef.current !== importGen) {
+          for (const item of readyBatch) {
+            if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+          }
+          return;
+        }
+        const activeBatch: BatchQueueItem[] = [];
+        for (const item of readyBatch) {
+          if (removedBatchIdsRef.current.has(item.id)) {
+            if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+          } else {
+            activeBatch.push(item);
+          }
+        }
+        if (activeBatch.length === 0) return;
+        setBatchItems(prev => {
+          const existingIds = new Set(prev.map(item => item.id));
+          const uniqueItems = activeBatch.filter(item => !existingIds.has(item.id));
+          if (uniqueItems.length === 0) return prev;
+          return [...prev, ...uniqueItems];
         });
       }
+    });
+
+    if (batchImportGenRef.current !== importGen) {
+      return;
     }
 
-    setBatchItems(prev => [...prev, ...newItems]);
     setStatus("ready");
     const skippedNote =
       skippedCount > 0
         ? ` (skipped ${skippedCount} unsupported ${skippedCount === 1 ? "file" : "files"})`
         : "";
-    setMessage(`Added ${newItems.length} ${newItems.length === 1 ? "image" : "images"} to batch queue${skippedNote}.`);
+    setMessage(`Added ${entries.length} ${entries.length === 1 ? "image" : "images"} to batch queue${skippedNote}.`);
   }
 
   function handleDroppedFiles(fileList: FileList | readonly File[] | null | undefined) {
@@ -9168,28 +9166,40 @@ export default function App() {
   }
 
   async function handleImportBatchRecipeBundle(file: File) {
-    const text = await file.text();
-    const result = await importBatchRecipeBundle(text);
-    const nextLibrary = await listLut3Ds();
-    setLutLibrary(nextLibrary);
-    setLutCacheVersion(v => v + 1);
-    const { preset, userPresets } = upsertUserBatchPreset(result.name, result.recipe);
-    setUserBatchPresets(userPresets);
-    setActiveBatchPresetId(preset.id);
-    setBatchRecipe(preset.recipe);
-    activeBatchRecipePersisterRef.current?.saveNow(preset.recipe);
-    const missingNote =
-      result.missingLutIds.length > 0
-        ? " (referenced 3D LUT missing — re-attach in Color & Tone card)"
-        : "";
-    setMessage(
-      `Imported batch recipe "${preset.name}"${
-        result.importedLutCount > 0 ? ` and ${result.importedLutCount} 3D LUT` : ""
-      }.${missingNote}`
-    );
+    try {
+      if (file.size > MAX_PRESET_BUNDLE_BYTES) {
+        throw new Error(
+          `Batch recipe bundle is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_PRESET_BUNDLE_BYTES / (1024 * 1024)} MB.`
+        );
+      }
+      const text = await file.text();
+      const result = await importBatchRecipeBundle(text);
+      const nextLibrary = await listLut3Ds();
+      setLutLibrary(nextLibrary);
+      setLutCacheVersion(v => v + 1);
+      const { preset, userPresets } = upsertUserBatchPreset(result.name, result.recipe);
+      setUserBatchPresets(userPresets);
+      setActiveBatchPresetId(preset.id);
+      setBatchRecipe(preset.recipe);
+      activeBatchRecipePersisterRef.current?.saveNow(preset.recipe);
+      const missingNote =
+        result.missingLutIds.length > 0
+          ? " (referenced 3D LUT missing — re-attach in Color & Tone card)"
+          : "";
+      setMessage(
+        `Imported batch recipe "${preset.name}"${
+          result.importedLutCount > 0 ? ` and ${result.importedLutCount} 3D LUT` : ""
+        }.${missingNote}`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to import batch recipe bundle.";
+      setMessage(msg);
+      throw err;
+    }
   }
 
   function removeBatchItem(id: string) {
+    removedBatchIdsRef.current.add(id);
     setBatchItems(prev => {
       const target = prev.find(item => item.id === id);
       if (target?.thumbnailUrl) URL.revokeObjectURL(target.thumbnailUrl);
@@ -9200,6 +9210,8 @@ export default function App() {
 
   function clearBatchQueue() {
     if (batchRunning) return;
+    batchImportGenRef.current += 1;
+    removedBatchIdsRef.current.clear();
     setBatchItems(prev => {
       for (const item of prev) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
@@ -10531,7 +10543,7 @@ export default function App() {
     setDimensions("");
     setImgInfo("");
     setSourceMetadata(null);
-    setShowMetadataInspector(false);
+    closeMetadataInspector(false);
     showResultRef.current = false;
     setShowResult(false);
     beforeCanvasRef.current = null;
@@ -11002,11 +11014,13 @@ export default function App() {
                 <div className="file-meta-sub">
                   <span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span>
                   {fileName && (
-                    <div className="metadata-popover-anchor">
+                    <div className="metadata-popover-anchor" ref={metadataAnchorRef}>
                       <button
+                        ref={metadataTriggerRef}
                         type="button"
                         className={`metadata-trigger-btn${showMetadataInspector ? " active" : ""}`}
                         aria-expanded={showMetadataInspector}
+                        aria-controls="metadata-inspector-popover"
                         aria-label="Inspect image metadata"
                         onClick={() => setShowMetadataInspector(v => !v)}
                       >
@@ -11016,12 +11030,18 @@ export default function App() {
                         Metadata
                       </button>
                       {showMetadataInspector && (
-                        <div className="metadata-popover" role="region" aria-label="Image metadata inspector">
+                        <div
+                          id="metadata-inspector-popover"
+                          className="metadata-popover"
+                          role="region"
+                          aria-label="Image metadata inspector"
+                        >
                           <MetadataInspector
                             metadata={sourceMetadata}
                             policy={metadataPolicy}
                             collapsible={false}
-                            onClose={() => setShowMetadataInspector(false)}
+                            autoFocusClose
+                            onClose={() => closeMetadataInspector(true)}
                           />
                         </div>
                       )}

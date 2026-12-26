@@ -88,7 +88,7 @@ describe("formatApproxCacheSize and getRemainingDownloadBytes", () => {
     });
   });
 
-  it("uses plain-language names and descriptions for all 10 catalog entries while preserving cache key", () => {
+  it("uses plain-language names and descriptions for all 12 catalog entries while preserving cache key", () => {
     expect(MODEL_CACHE_NAME).toBe("migan-model-v2");
     const forbiddenAcronyms = /\b(ORMBG|RealPLKSR|YuNet|SlimSAM|ClearReality|CodeFormer|SPAN)\b/;
     for (const entry of MODEL_CATALOG_LIST) {
@@ -107,7 +107,7 @@ describe("modelCache Cache Storage helpers", () => {
     vi.restoreAllMocks();
   });
 
-  it("exposes all seven manifest models in MODEL_CATALOG_LIST", () => {
+  it("exposes all manifest models in MODEL_CATALOG_LIST", () => {
     const expectedKeys = [
       "migan",
       "span2x",
