@@ -740,6 +740,8 @@ export function exportAdjustmentsToCubeLut(
   // Strip spatial effects so the baked 3D LUT is purely color/tonal
   const colorOnlyAdj: AdjustmentValues = {
     ...adj,
+    clarity: 0,
+    dehaze: 0,
     blur: 0,
     pixelate: 1,
     vignette: 0

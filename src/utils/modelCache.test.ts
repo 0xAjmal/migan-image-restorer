@@ -119,6 +119,7 @@ describe("modelCache Cache Storage helpers", () => {
       "samEncoder",
       "samDecoder",
       "colorize",
+      "depth",
       "nitroDit",
       "nitroVae"
     ];
@@ -152,6 +153,7 @@ describe("modelCache Cache Storage helpers", () => {
       "samEncoder",
       "samDecoder",
       "colorize",
+      "depth",
       "nitroDit",
       "nitroVae"
     ]);
@@ -212,7 +214,7 @@ describe("modelCache Cache Storage helpers", () => {
 
     const initial = await inspectModelCache();
     expect(initial.supported).toBe(true);
-    expect(initial.entries).toHaveLength(12);
+    expect(initial.entries).toHaveLength(13);
     expect(initial.totalCachedBytes).toBe(
       1024 * 1024 + 512 * 1024 + 256 * 1024 + 64 * 1024 + 2 * 1024 * 1024
     );

@@ -45,16 +45,20 @@ describe("workspaceGuards", () => {
         hasEditAdjustments: true,
         hasCropDraft: true,
         hasTextDraft: true,
+        hasAnnotateDraft: true,
+        hasRedactDraft: true,
         hasOutpaintDraft: true,
         hasCutoutDraft: true
       });
-      expect(drafts).toEqual(["edit", "crop", "text", "outpaint", "cutout"]);
-      expect(formatDraftList(drafts)).toBe("Edit, Crop, Text, Outpaint, and Cutout");
+      expect(drafts).toEqual(["edit", "crop", "text", "annotate", "redact", "outpaint", "cutout"]);
+      expect(formatDraftList(drafts)).toBe("Edit, Crop, Text, Annotate, Redact, Outpaint, and Cutout");
     });
 
     it("identifies whether drafts are synchronously committable", () => {
       expect(hasCommittableDrafts(["outpaint"])).toBe(false);
       expect(hasCommittableDrafts(["edit"])).toBe(true);
+      expect(hasCommittableDrafts(["annotate"])).toBe(true);
+      expect(hasCommittableDrafts(["redact"])).toBe(true);
       expect(hasCommittableDrafts(["outpaint", "crop"])).toBe(true);
     });
   });
@@ -92,6 +96,8 @@ describe("workspaceGuards", () => {
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasCropDraft: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasGeometryDraft: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasTextDraft: true })).toBe(true);
+      expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasAnnotateDraft: true })).toBe(true);
+      expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasRedactDraft: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasOutpaintDraft: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasCutoutDraft: true })).toBe(true);
     });

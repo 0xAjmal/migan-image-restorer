@@ -620,12 +620,229 @@ export const DEFAULT_CUTOUT_TRIM: CutoutTrimOptions = {
   padding: 24
 };
 
+export type CutoutCanvasPresetCategory = "marketplace" | "social" | "standard" | "custom";
+
+export interface CutoutCanvasPresetDefinition {
+  id: string;
+  label: string;
+  shortLabel: string;
+  stageLabel: string;
+  slug: string;
+  category: Exclude<CutoutCanvasPresetCategory, "custom">;
+  aspectLabel: string;
+  width?: number;
+  height?: number;
+  ratioW?: number;
+  ratioH?: number;
+}
+
+export const MIN_CUTOUT_CANVAS_EDGE = 1;
+export const MAX_CUTOUT_CANVAS_EDGE = 4096;
+export const DEFAULT_MAX_CUTOUT_CANVAS_PIXELS = 64_000_000;
+
+export const MARKETPLACE_CANVAS_PRESETS: ReadonlyArray<CutoutCanvasPresetDefinition> = [
+  {
+    id: "amazon-square",
+    label: "Amazon Square (2000 × 2000)",
+    shortLabel: "Amazon",
+    stageLabel: "Amazon Square",
+    slug: "amazon-square",
+    category: "marketplace",
+    aspectLabel: "1:1",
+    width: 2000,
+    height: 2000
+  },
+  {
+    id: "shopify-square",
+    label: "Shopify Square (2048 × 2048)",
+    shortLabel: "Shopify",
+    stageLabel: "Shopify Square",
+    slug: "shopify-square",
+    category: "marketplace",
+    aspectLabel: "1:1",
+    width: 2048,
+    height: 2048
+  },
+  {
+    id: "ebay-square",
+    label: "eBay Square (1600 × 1600)",
+    shortLabel: "eBay",
+    stageLabel: "eBay Square",
+    slug: "ebay-square",
+    category: "marketplace",
+    aspectLabel: "1:1",
+    width: 1600,
+    height: 1600
+  },
+  {
+    id: "depop-square",
+    label: "Depop Square (1080 × 1080)",
+    shortLabel: "Depop",
+    stageLabel: "Depop Square",
+    slug: "depop-square",
+    category: "marketplace",
+    aspectLabel: "1:1",
+    width: 1080,
+    height: 1080
+  }
+];
+
+export const SOCIAL_CANVAS_PRESETS: ReadonlyArray<CutoutCanvasPresetDefinition> = [
+  {
+    id: "ig-post",
+    label: "Instagram Square (1080 × 1080)",
+    shortLabel: "Instagram Square",
+    stageLabel: "Instagram Square",
+    slug: "instagram-post",
+    category: "social",
+    aspectLabel: "1:1",
+    width: 1080,
+    height: 1080
+  },
+  {
+    id: "ig-portrait",
+    label: "Instagram Portrait (1080 × 1350)",
+    shortLabel: "Instagram Portrait",
+    stageLabel: "Instagram Portrait",
+    slug: "instagram-portrait",
+    category: "social",
+    aspectLabel: "4:5",
+    width: 1080,
+    height: 1350
+  },
+  {
+    id: "ig-story",
+    label: "Instagram Story (1080 × 1920)",
+    shortLabel: "Instagram Story",
+    stageLabel: "Instagram Story",
+    slug: "instagram-story",
+    category: "social",
+    aspectLabel: "9:16",
+    width: 1080,
+    height: 1920
+  }
+];
+
+export const STANDARD_CANVAS_PRESETS: ReadonlyArray<CutoutCanvasPresetDefinition> = [
+  {
+    id: "ratio-1-1",
+    label: "Square (1:1)",
+    shortLabel: "1:1 Square",
+    stageLabel: "1:1 Square",
+    slug: "square-1-1",
+    category: "standard",
+    aspectLabel: "1:1",
+    ratioW: 1,
+    ratioH: 1
+  },
+  {
+    id: "ratio-4-5",
+    label: "Portrait (4:5)",
+    shortLabel: "4:5 Portrait",
+    stageLabel: "4:5 Portrait",
+    slug: "portrait-4-5",
+    category: "standard",
+    aspectLabel: "4:5",
+    ratioW: 4,
+    ratioH: 5
+  },
+  {
+    id: "ratio-16-9",
+    label: "Landscape (16:9)",
+    shortLabel: "16:9 Landscape",
+    stageLabel: "16:9 Landscape",
+    slug: "landscape-16-9",
+    category: "standard",
+    aspectLabel: "16:9",
+    ratioW: 16,
+    ratioH: 9
+  }
+];
+
+export const CUTOUT_CANVAS_PRESETS: ReadonlyArray<CutoutCanvasPresetDefinition> = [
+  ...MARKETPLACE_CANVAS_PRESETS,
+  ...SOCIAL_CANVAS_PRESETS,
+  ...STANDARD_CANVAS_PRESETS
+];
+
+/**
+ * Clamps requested output canvas dimensions to safe browser canvas bounds
+ * ([MIN_CUTOUT_CANVAS_EDGE..MAX_CUTOUT_CANVAS_EDGE] per side and within `maxPixels`).
+ */
+export function clampCutoutCanvasDimensions(
+  width: number,
+  height: number,
+  maxPixels = DEFAULT_MAX_CUTOUT_CANVAS_PIXELS
+): { width: number; height: number; clamped: boolean } {
+  const rawW = Number.isFinite(width) ? Math.round(width) : MIN_CUTOUT_CANVAS_EDGE;
+  const rawH = Number.isFinite(height) ? Math.round(height) : MIN_CUTOUT_CANVAS_EDGE;
+  let w = Math.max(MIN_CUTOUT_CANVAS_EDGE, Math.min(MAX_CUTOUT_CANVAS_EDGE, rawW));
+  let h = Math.max(MIN_CUTOUT_CANVAS_EDGE, Math.min(MAX_CUTOUT_CANVAS_EDGE, rawH));
+  let clamped = w !== rawW || h !== rawH;
+  const safeMaxPixels = Math.max(1, Math.floor(maxPixels));
+  if (w * h > safeMaxPixels) {
+    const scale = Math.sqrt(safeMaxPixels / (w * h));
+    w = Math.max(MIN_CUTOUT_CANVAS_EDGE, Math.min(MAX_CUTOUT_CANVAS_EDGE, Math.floor(w * scale)));
+    h = Math.max(MIN_CUTOUT_CANVAS_EDGE, Math.min(MAX_CUTOUT_CANVAS_EDGE, Math.floor(h * scale)));
+    while (w * h > safeMaxPixels && (w > 1 || h > 1)) {
+      if (w >= h && w > 1) w -= 1;
+      else if (h > 1) h -= 1;
+    }
+    clamped = true;
+  }
+  return { width: w, height: h, clamped };
+}
+
+/**
+ * Resolves concrete pixel dimensions for a Standard aspect ratio preset based on source size.
+ */
+export function resolveStandardRatioDimensions(
+  ratioW: number,
+  ratioH: number,
+  srcW: number,
+  srcH: number,
+  maxPixels = DEFAULT_MAX_CUTOUT_CANVAS_PIXELS
+): { width: number; height: number } {
+  const baseEdge = Math.max(1, Math.round(Math.max(srcW, srcH)));
+  const rW = Math.max(1, ratioW);
+  const rH = Math.max(1, ratioH);
+  let targetW: number;
+  let targetH: number;
+  if (rW >= rH) {
+    targetW = baseEdge;
+    targetH = Math.max(1, Math.round((baseEdge * rH) / rW));
+  } else {
+    targetH = baseEdge;
+    targetW = Math.max(1, Math.round((baseEdge * rW) / rH));
+  }
+  const clamped = clampCutoutCanvasDimensions(targetW, targetH, maxPixels);
+  return { width: clamped.width, height: clamped.height };
+}
+
 export interface CutoutCompositeOptions {
   backdrop: CutoutBackdropOptions;
   shadow?: CutoutDropShadowOptions;
   transform?: CutoutTransformOptions;
   outline?: CutoutOutlineOptions;
   trim?: CutoutTrimOptions;
+  outputWidth?: number;
+  outputHeight?: number;
+}
+
+export function resolveCutoutOutputDimensions(
+  srcW: number,
+  srcH: number,
+  options?: Pick<CutoutCompositeOptions, "outputWidth" | "outputHeight">
+): { outW: number; outH: number; isCustomCanvas: boolean } {
+  const hasOutW = typeof options?.outputWidth === "number" && Number.isFinite(options.outputWidth) && options.outputWidth > 0;
+  const hasOutH = typeof options?.outputHeight === "number" && Number.isFinite(options.outputHeight) && options.outputHeight > 0;
+  const outW = hasOutW ? Math.max(1, Math.round(options!.outputWidth!)) : srcW;
+  const outH = hasOutH ? Math.max(1, Math.round(options!.outputHeight!)) : srcH;
+  return {
+    outW,
+    outH,
+    isCustomCanvas: outW !== srcW || outH !== srcH
+  };
 }
 
 function sanitizeTransformScale(scale: number): number {
@@ -656,32 +873,38 @@ export function mapPointToCutoutCanvas(
   pt: { x: number; y: number },
   w: number,
   h: number,
-  transform?: CutoutTransformOptions
+  transform?: CutoutTransformOptions,
+  outW: number = w,
+  outH: number = h
 ): { x: number; y: number } {
-  if (isIdentityCutoutTransform(transform) || !transform) {
+  const isCustomCanvas = outW !== w || outH !== h;
+  if (!isCustomCanvas && (isIdentityCutoutTransform(transform) || !transform)) {
     return { x: pt.x, y: pt.y };
   }
-  const cx = w / 2;
-  const cy = h / 2;
-  const scale = sanitizeTransformScale(transform.scale);
-  const rad = ((Number.isFinite(transform.rotationDeg) ? transform.rotationDeg : 0) * Math.PI) / 180;
+  const srcCx = w / 2;
+  const srcCy = h / 2;
+  const outCx = outW / 2;
+  const outCy = outH / 2;
+  const t = transform ?? DEFAULT_CUTOUT_TRANSFORM;
+  const scale = sanitizeTransformScale(t.scale);
+  const rad = ((Number.isFinite(t.rotationDeg) ? t.rotationDeg : 0) * Math.PI) / 180;
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
-  const ox = Number.isFinite(transform.offsetX) ? transform.offsetX : 0;
-  const oy = Number.isFinite(transform.offsetY) ? transform.offsetY : 0;
+  const ox = Number.isFinite(t.offsetX) ? t.offsetX : 0;
+  const oy = Number.isFinite(t.offsetY) ? t.offsetY : 0;
 
-  let px = pt.x - cx;
-  let py = pt.y - cy;
-  if (transform.flipH) px = -px;
-  if (transform.flipV) py = -py;
+  let px = pt.x - srcCx;
+  let py = pt.y - srcCy;
+  if (t.flipH) px = -px;
+  if (t.flipV) py = -py;
   px *= scale;
   py *= scale;
 
   const rx = px * cos - py * sin;
   const ry = px * sin + py * cos;
   return {
-    x: rx + cx + ox,
-    y: ry + cy + oy
+    x: rx + outCx + ox,
+    y: ry + outCy + oy
   };
 }
 
@@ -692,29 +915,35 @@ export function mapPointToCutoutSource(
   pt: { x: number; y: number },
   w: number,
   h: number,
-  transform?: CutoutTransformOptions
+  transform?: CutoutTransformOptions,
+  outW: number = w,
+  outH: number = h
 ): { x: number; y: number } {
-  if (isIdentityCutoutTransform(transform) || !transform) {
+  const isCustomCanvas = outW !== w || outH !== h;
+  if (!isCustomCanvas && (isIdentityCutoutTransform(transform) || !transform)) {
     return { x: pt.x, y: pt.y };
   }
-  const cx = w / 2;
-  const cy = h / 2;
-  const scale = sanitizeTransformScale(transform.scale);
-  const rad = ((Number.isFinite(transform.rotationDeg) ? transform.rotationDeg : 0) * Math.PI) / 180;
+  const srcCx = w / 2;
+  const srcCy = h / 2;
+  const outCx = outW / 2;
+  const outCy = outH / 2;
+  const t = transform ?? DEFAULT_CUTOUT_TRANSFORM;
+  const scale = sanitizeTransformScale(t.scale);
+  const rad = ((Number.isFinite(t.rotationDeg) ? t.rotationDeg : 0) * Math.PI) / 180;
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
-  const ox = Number.isFinite(transform.offsetX) ? transform.offsetX : 0;
-  const oy = Number.isFinite(transform.offsetY) ? transform.offsetY : 0;
+  const ox = Number.isFinite(t.offsetX) ? t.offsetX : 0;
+  const oy = Number.isFinite(t.offsetY) ? t.offsetY : 0;
 
-  const tx = pt.x - cx - ox;
-  const ty = pt.y - cy - oy;
+  const tx = pt.x - outCx - ox;
+  const ty = pt.y - outCy - oy;
   let ux = (tx * cos + ty * sin) / scale;
   let uy = (-tx * sin + ty * cos) / scale;
-  if (transform.flipH) ux = -ux;
-  if (transform.flipV) uy = -uy;
+  if (t.flipH) ux = -ux;
+  if (t.flipV) uy = -uy;
   return {
-    x: ux + cx,
-    y: uy + cy
+    x: ux + srcCx,
+    y: uy + srcCy
   };
 }
 
@@ -765,17 +994,19 @@ export function computeTransformedSubjectCorners(
   bounds: CutoutBounds,
   w: number,
   h: number,
-  transform?: CutoutTransformOptions
+  transform?: CutoutTransformOptions,
+  outW: number = w,
+  outH: number = h
 ): Array<{ x: number; y: number }> {
   const x0 = bounds.x;
   const y0 = bounds.y;
   const x1 = bounds.x + bounds.width;
   const y1 = bounds.y + bounds.height;
   return [
-    mapPointToCutoutCanvas({ x: x0, y: y0 }, w, h, transform),
-    mapPointToCutoutCanvas({ x: x1, y: y0 }, w, h, transform),
-    mapPointToCutoutCanvas({ x: x1, y: y1 }, w, h, transform),
-    mapPointToCutoutCanvas({ x: x0, y: y1 }, w, h, transform)
+    mapPointToCutoutCanvas({ x: x0, y: y0 }, w, h, transform, outW, outH),
+    mapPointToCutoutCanvas({ x: x1, y: y0 }, w, h, transform, outW, outH),
+    mapPointToCutoutCanvas({ x: x1, y: y1 }, w, h, transform, outW, outH),
+    mapPointToCutoutCanvas({ x: x0, y: y1 }, w, h, transform, outW, outH)
   ];
 }
 
@@ -787,7 +1018,9 @@ export function computeCenterTransform(
   bounds: CutoutBounds | null,
   w: number,
   h: number,
-  current: CutoutTransformOptions
+  current: CutoutTransformOptions,
+  outW: number = w,
+  outH: number = h
 ): CutoutTransformOptions {
   if (!bounds) {
     return { ...current, offsetX: 0, offsetY: 0 };
@@ -797,11 +1030,11 @@ export function computeCenterTransform(
     y: bounds.y + bounds.height / 2
   };
   const zeroOffset: CutoutTransformOptions = { ...current, offsetX: 0, offsetY: 0 };
-  const mapped = mapPointToCutoutCanvas(subjectCenter, w, h, zeroOffset);
+  const mapped = mapPointToCutoutCanvas(subjectCenter, w, h, zeroOffset, outW, outH);
   return {
     ...current,
-    offsetX: Math.round(w / 2 - mapped.x),
-    offsetY: Math.round(h / 2 - mapped.y)
+    offsetX: Math.round(outW / 2 - mapped.x),
+    offsetY: Math.round(outH / 2 - mapped.y)
   };
 }
 
@@ -813,9 +1046,11 @@ export function computeFitTransform(
   w: number,
   h: number,
   current: CutoutTransformOptions,
-  fillRatio = 0.88
+  fillRatio = 0.88,
+  outW: number = w,
+  outH: number = h
 ): CutoutTransformOptions {
-  if (!bounds || bounds.width <= 0 || bounds.height <= 0 || w <= 0 || h <= 0) {
+  if (!bounds || bounds.width <= 0 || bounds.height <= 0 || w <= 0 || h <= 0 || outW <= 0 || outH <= 0) {
     return { ...DEFAULT_CUTOUT_TRANSFORM };
   }
   const rad = ((Number.isFinite(current.rotationDeg) ? current.rotationDeg : 0) * Math.PI) / 180;
@@ -823,15 +1058,23 @@ export function computeFitTransform(
   const absSin = Math.abs(Math.sin(rad));
   const rotW = bounds.width * absCos + bounds.height * absSin;
   const rotH = bounds.width * absSin + bounds.height * absCos;
+  const maxFitScale = outW !== w || outH !== h ? 4 : 2.5;
   const targetScale = Math.max(
     0.1,
-    Math.min(2.5, Math.min((w * fillRatio) / Math.max(1, rotW), (h * fillRatio) / Math.max(1, rotH)))
+    Math.min(maxFitScale, Math.min((outW * fillRatio) / Math.max(1, rotW), (outH * fillRatio) / Math.max(1, rotH)))
   );
   const roundedScale = Math.round(targetScale * 100) / 100;
-  return computeCenterTransform(bounds, w, h, {
-    ...current,
-    scale: roundedScale
-  });
+  return computeCenterTransform(
+    bounds,
+    w,
+    h,
+    {
+      ...current,
+      scale: roundedScale
+    },
+    outW,
+    outH
+  );
 }
 
 /**
@@ -845,10 +1088,14 @@ export function transformSubjectInto(
   outMatte: Uint8ClampedArray,
   w: number,
   h: number,
-  transform: CutoutTransformOptions
+  transform: CutoutTransformOptions,
+  outW: number = w,
+  outH: number = h
 ): void {
-  const cx = w / 2;
-  const cy = h / 2;
+  const srcCx = w / 2;
+  const srcCy = h / 2;
+  const outCx = outW / 2;
+  const outCy = outH / 2;
   const scale = sanitizeTransformScale(transform.scale);
   const invScale = 1 / scale;
   const rad = ((Number.isFinite(transform.rotationDeg) ? transform.rotationDeg : 0) * Math.PI) / 180;
@@ -867,13 +1114,13 @@ export function transformSubjectInto(
   const maxX = w - 1;
   const maxY = h - 1;
 
-  for (let y = 0; y < h; y++) {
-    const ty = y + 0.5 - cy - oy;
-    const row = y * w;
-    let sx = (0.5 - cx - ox) * dxx + ty * dxy + cx - 0.5;
-    let sy = (0.5 - cx - ox) * dyx + ty * dyy + cy - 0.5;
+  for (let y = 0; y < outH; y++) {
+    const ty = y + 0.5 - outCy - oy;
+    const row = y * outW;
+    let sx = (0.5 - outCx - ox) * dxx + ty * dxy + srcCx - 0.5;
+    let sy = (0.5 - outCx - ox) * dyx + ty * dyy + srcCy - 0.5;
 
-    for (let x = 0; x < w; x++) {
+    for (let x = 0; x < outW; x++) {
       const p = row + x;
       const dstIdx = p * 4;
 
@@ -945,6 +1192,76 @@ export function transformSubjectInto(
       sy += dyx;
     }
   }
+}
+
+/**
+ * Cover-fits `srcRgba` (srcW × srcH) into a new RGBA buffer of size (outW × outH)
+ * using bilinear interpolation so backdrops fill the full target canvas without bars.
+ */
+function coverResizeRgba(
+  srcRgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  outW: number,
+  outH: number
+): Uint8ClampedArray {
+  if (srcW === outW && srcH === outH) {
+    return srcRgba;
+  }
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  const coverScale = Math.max(outW / Math.max(1, srcW), outH / Math.max(1, srcH));
+  const invScale = 1 / coverScale;
+  const srcCx = srcW / 2;
+  const srcCy = srcH / 2;
+  const outCx = outW / 2;
+  const outCy = outH / 2;
+  const maxX = Math.max(0, srcW - 1);
+  const maxY = Math.max(0, srcH - 1);
+
+  for (let y = 0; y < outH; y++) {
+    const syRaw = (y + 0.5 - outCy) * invScale + srcCy - 0.5;
+    const sy = syRaw < 0 ? 0 : syRaw > maxY ? maxY : syRaw;
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(maxY, y0 + 1);
+    const fy = sy - y0;
+    const wy0 = 1 - fy;
+    const row0 = y0 * srcW;
+    const row1 = y1 * srcW;
+    const dstRow = y * outW;
+
+    for (let x = 0; x < outW; x++) {
+      const sxRaw = (x + 0.5 - outCx) * invScale + srcCx - 0.5;
+      const sx = sxRaw < 0 ? 0 : sxRaw > maxX ? maxX : sxRaw;
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(maxX, x0 + 1);
+      const fx = sx - x0;
+      const wx0 = 1 - fx;
+
+      const w00 = wx0 * wy0;
+      const w10 = fx * wy0;
+      const w01 = wx0 * fy;
+      const w11 = fx * fy;
+
+      const i00 = (row0 + x0) * 4;
+      const i10 = (row0 + x1) * 4;
+      const i01 = (row1 + x0) * 4;
+      const i11 = (row1 + x1) * 4;
+      const dIdx = (dstRow + x) * 4;
+
+      out[dIdx] = Math.round(srcRgba[i00] * w00 + srcRgba[i10] * w10 + srcRgba[i01] * w01 + srcRgba[i11] * w11);
+      out[dIdx + 1] = Math.round(
+        srcRgba[i00 + 1] * w00 + srcRgba[i10 + 1] * w10 + srcRgba[i01 + 1] * w01 + srcRgba[i11 + 1] * w11
+      );
+      out[dIdx + 2] = Math.round(
+        srcRgba[i00 + 2] * w00 + srcRgba[i10 + 2] * w10 + srcRgba[i01 + 2] * w01 + srcRgba[i11 + 2] * w11
+      );
+      out[dIdx + 3] = Math.round(
+        srcRgba[i00 + 3] * w00 + srcRgba[i10 + 3] * w10 + srcRgba[i01 + 3] * w01 + srcRgba[i11 + 3] * w11
+      );
+    }
+  }
+
+  return out;
 }
 
 export interface OutlineScratch {
@@ -1022,6 +1339,111 @@ function edt1d(
 }
 
 /**
+ * Computes the exact O(w*h) 2D squared Euclidean distance field from foreground pixels in `matte`
+ * into `outDistSq` (0 on foreground pixels, squared pixel distance elsewhere, or `EDT_INF` everywhere
+ * if `matte` is completely empty). Returns `true` when at least one foreground pixel exists.
+ * Zero per-frame allocations when `scratch` buffers (`edtTmp`, `edtV`, `edtZ`) are supplied.
+ */
+export function computeMatteDistanceFieldInto(
+  matte: Uint8ClampedArray,
+  outDistSq: Float32Array,
+  w: number,
+  h: number,
+  scratch?: OutlineScratch
+): boolean {
+  const total = w * h;
+  if (total <= 0) {
+    return false;
+  }
+
+  let anyForeground = false;
+  for (let i = 0; i < total; i++) {
+    if (matte[i] >= 128) {
+      outDistSq[i] = 0;
+      anyForeground = true;
+    } else {
+      outDistSq[i] = EDT_INF;
+    }
+  }
+
+  if (!anyForeground) {
+    // Fallback for soft mattes whose maximum alpha is < 128
+    for (let i = 0; i < total; i++) {
+      if (matte[i] > 0) {
+        outDistSq[i] = 0;
+        anyForeground = true;
+      }
+    }
+    if (!anyForeground) {
+      return false;
+    }
+  }
+
+  const maxDim = Math.max(w, h);
+  const tmp =
+    scratch?.edtTmp && scratch.edtTmp.length >= total ? scratch.edtTmp : new Float32Array(total);
+  const v = scratch?.edtV && scratch.edtV.length >= maxDim ? scratch.edtV : new Int32Array(maxDim);
+  const z =
+    scratch?.edtZ && scratch.edtZ.length >= maxDim + 1 ? scratch.edtZ : new Float32Array(maxDim + 1);
+
+  // Pass 1: columns
+  for (let x = 0; x < w; x++) {
+    edt1d(outDistSq, x, w, tmp, x, w, h, v, z);
+  }
+
+  // Pass 2: rows
+  for (let y = 0; y < h; y++) {
+    const rowOffset = y * w;
+    edt1d(tmp, rowOffset, 1, outDistSq, rowOffset, 1, w, v, z);
+  }
+
+  return true;
+}
+
+/**
+ * Thresholds a precomputed 2D squared-distance field (`distSqGrid`) into an anti-aliased
+ * circular dilation alpha mask [0..255] of radius `widthPx`, overwriting every pixel in `outAlpha`.
+ */
+export function thresholdOutlineDistanceFieldInto(
+  distSqGrid: Float32Array,
+  matte: Uint8ClampedArray,
+  outAlpha: Uint8ClampedArray,
+  w: number,
+  h: number,
+  widthPx: number
+): Uint8ClampedArray {
+  const total = w * h;
+  if (total <= 0) {
+    return outAlpha;
+  }
+  if (widthPx <= 0) {
+    outAlpha.fill(0, 0, total);
+    return outAlpha;
+  }
+
+  const outerLimit = widthPx + 0.5;
+  const outerLimitSq = outerLimit * outerLimit;
+  const innerSolid = Math.max(0, widthPx - 0.5);
+  const innerSolidSq = innerSolid * innerSolid;
+
+  for (let i = 0; i < total; i++) {
+    const distSq = distSqGrid[i];
+    if (distSq <= innerSolidSq) {
+      outAlpha[i] = 255;
+    } else if (distSq < outerLimitSq) {
+      const dist = Math.sqrt(distSq);
+      const cov = Math.max(0, Math.min(1, outerLimit - dist));
+      const dilated = Math.round(cov * 255);
+      outAlpha[i] = Math.max(dilated, matte[i]);
+    } else {
+      outAlpha[i] = matte[i];
+    }
+  }
+
+  return outAlpha;
+}
+
+/**
  * Generates a smooth, anti-aliased circular dilation alpha mask [0..255] around `matte`
  * using an exact O(w*h) 2D Euclidean Distance Transform. Zero per-frame allocations when
  * `scratch` buffers are supplied.
@@ -1035,72 +1457,19 @@ export function createOutlineAlphaInto(
   scratch?: OutlineScratch
 ): Uint8ClampedArray {
   const total = w * h;
-  outAlpha.fill(0, 0, total);
   if (widthPx <= 0 || total <= 0) {
+    if (total > 0) outAlpha.fill(0, 0, total);
     return outAlpha;
   }
 
-  const maxDim = Math.max(w, h);
   const grid =
     scratch?.edtGrid && scratch.edtGrid.length >= total ? scratch.edtGrid : new Float32Array(total);
-  const tmp =
-    scratch?.edtTmp && scratch.edtTmp.length >= total ? scratch.edtTmp : new Float32Array(total);
-  const v = scratch?.edtV && scratch.edtV.length >= maxDim ? scratch.edtV : new Int32Array(maxDim);
-  const z =
-    scratch?.edtZ && scratch.edtZ.length >= maxDim + 1 ? scratch.edtZ : new Float32Array(maxDim + 1);
-
-  let anyForeground = false;
-  for (let i = 0; i < total; i++) {
-    if (matte[i] >= 128) {
-      grid[i] = 0;
-      anyForeground = true;
-    } else {
-      grid[i] = EDT_INF;
-    }
+  if (!computeMatteDistanceFieldInto(matte, grid, w, h, scratch)) {
+    outAlpha.fill(0, 0, total);
+    return outAlpha;
   }
 
-  if (!anyForeground) {
-    // Fallback for soft mattes whose maximum alpha is < 128
-    for (let i = 0; i < total; i++) {
-      if (matte[i] > 0) {
-        grid[i] = 0;
-        anyForeground = true;
-      }
-    }
-    if (!anyForeground) return outAlpha;
-  }
-
-  // Pass 1: columns
-  for (let x = 0; x < w; x++) {
-    edt1d(grid, x, w, tmp, x, w, h, v, z);
-  }
-
-  // Pass 2: rows
-  for (let y = 0; y < h; y++) {
-    const rowOffset = y * w;
-    edt1d(tmp, rowOffset, 1, grid, rowOffset, 1, w, v, z);
-  }
-
-  const outerLimit = widthPx + 0.5;
-  const outerLimitSq = outerLimit * outerLimit;
-  const innerSolid = Math.max(0, widthPx - 0.5);
-  const innerSolidSq = innerSolid * innerSolid;
-
-  for (let i = 0; i < total; i++) {
-    const distSq = grid[i];
-    if (distSq <= innerSolidSq) {
-      outAlpha[i] = 255;
-    } else if (distSq < outerLimitSq) {
-      const dist = Math.sqrt(distSq);
-      const cov = Math.max(0, Math.min(1, outerLimit - dist));
-      const dilated = Math.round(cov * 255);
-      outAlpha[i] = Math.max(dilated, matte[i]);
-    } else if (matte[i] > 0) {
-      outAlpha[i] = matte[i];
-    }
-  }
-
-  return outAlpha;
+  return thresholdOutlineDistanceFieldInto(grid, matte, outAlpha, w, h, widthPx);
 }
 
 /**
@@ -1547,6 +1916,8 @@ export function createCutoutPreviewContext(
   let width = 0;
   let height = 0;
   let scale = 1;
+  let outWidth = 0;
+  let outHeight = 0;
   let lastSourceCanvas: HTMLCanvasElement | null = null;
   let lastRawAlpha: Uint8ClampedArray | null = null;
 
@@ -1558,6 +1929,8 @@ export function createCutoutPreviewContext(
   let touchupProxyCtx: CanvasRenderingContext2D | null = null;
   let bgProxyCanvas: HTMLCanvasElement | null = null;
   let bgProxyCtx: CanvasRenderingContext2D | null = null;
+  let blurSrcCanvas: HTMLCanvasElement | null = null;
+  let blurSrcCtx: CanvasRenderingContext2D | null = null;
 
   let baseSrcData: ImageData | null = null;
   let proxyRawAlpha: Uint8ClampedArray | null = null;
@@ -1568,6 +1941,8 @@ export function createCutoutPreviewContext(
   let decontamRgba: Uint8ClampedArray | null = null;
   let decontamTmp: Int32Array | null = null;
   let shadowAlpha: Uint8ClampedArray | null = null;
+  let outBlurTmp: Uint8ClampedArray | null = null;
+  let outBlurDst: Uint8ClampedArray | null = null;
   let transformedRgba: Uint8ClampedArray | null = null;
   let transformedMatte: Uint8ClampedArray | null = null;
   let outlineAlpha: Uint8ClampedArray | null = null;
@@ -1598,28 +1973,37 @@ export function createCutoutPreviewContext(
   let blurredSourceRgba: Uint8ClampedArray | null = null;
   let blurRgbaTmp: Uint8ClampedArray | null = null;
   let lastBlurPassRadius = -1;
+  let lastBlurOutW = 0;
+  let lastBlurOutH = 0;
 
   let bgRgba: Uint8ClampedArray | null = null;
   let lastBgCanvas: HTMLCanvasElement | null = null;
   let lastBgCanvasW = 0;
   let lastBgCanvasH = 0;
+  let lastBgOutW = 0;
+  let lastBgOutH = 0;
 
-  function ensureBuffers(nextW: number, nextH: number) {
+  let edtGridValid = false;
+  let outlineAlphaValid = false;
+  let lastOutlineWidth = Number.NaN;
+  let lastTransformActive = false;
+  let lastTransformOffsetX = 0;
+  let lastTransformOffsetY = 0;
+  let lastTransformScale = 1;
+  let lastTransformRotationDeg = 0;
+  let lastTransformFlipH = false;
+  let lastTransformFlipV = false;
+
+  function ensureOutputBuffers(nextOutW: number, nextOutH: number) {
     if (
-      width === nextW &&
-      height === nextH &&
-      proxyCanvas &&
-      proxyCtx &&
+      outWidth === nextOutW &&
+      outHeight === nextOutH &&
       outputCanvas &&
       outputCtx &&
       outputImageData &&
-      matte &&
-      blurTmp &&
-      blurDst &&
       shadowAlpha &&
-      morphDeque &&
-      decontamRgba &&
-      decontamTmp &&
+      outBlurTmp &&
+      outBlurDst &&
       transformedRgba &&
       transformedMatte &&
       outlineAlpha &&
@@ -1632,29 +2016,20 @@ export function createCutoutPreviewContext(
       return;
     }
 
-    width = nextW;
-    height = nextH;
-    const total = nextW * nextH;
-    const maxDim = Math.max(nextW, nextH);
-
-    if (!proxyCanvas) proxyCanvas = makeCanvas();
-    proxyCanvas.width = nextW;
-    proxyCanvas.height = nextH;
-    proxyCtx = proxyCanvas.getContext("2d", { willReadFrequently: true })!;
+    outWidth = nextOutW;
+    outHeight = nextOutH;
+    const total = nextOutW * nextOutH;
+    const maxDim = Math.max(nextOutW, nextOutH);
 
     if (!outputCanvas) outputCanvas = makeCanvas();
-    outputCanvas.width = nextW;
-    outputCanvas.height = nextH;
+    outputCanvas.width = nextOutW;
+    outputCanvas.height = nextOutH;
     outputCtx = outputCanvas.getContext("2d")!;
-    outputImageData = outputCtx.createImageData(nextW, nextH);
+    outputImageData = outputCtx.createImageData(nextOutW, nextOutH);
 
-    matte = new Uint8ClampedArray(total);
-    blurTmp = new Uint8ClampedArray(total);
-    blurDst = new Uint8ClampedArray(total);
-    morphDeque = new Int32Array(Math.max(nextW, nextH));
-    decontamRgba = new Uint8ClampedArray(total * 4);
-    decontamTmp = new Int32Array(total * 4);
     shadowAlpha = new Uint8ClampedArray(total);
+    outBlurTmp = new Uint8ClampedArray(total);
+    outBlurDst = new Uint8ClampedArray(total);
     transformedRgba = new Uint8ClampedArray(total * 4);
     transformedMatte = new Uint8ClampedArray(total);
     outlineAlpha = new Uint8ClampedArray(total);
@@ -1663,6 +2038,64 @@ export function createCutoutPreviewContext(
     edtTmp = new Float32Array(total);
     edtV = new Int32Array(maxDim);
     edtZ = new Float32Array(maxDim + 1);
+
+    if (bgProxyCanvas) {
+      bgProxyCanvas.width = nextOutW;
+      bgProxyCanvas.height = nextOutH;
+      bgProxyCtx = bgProxyCanvas.getContext("2d", { willReadFrequently: true })!;
+    }
+    if (blurSrcCanvas) {
+      blurSrcCanvas.width = nextOutW;
+      blurSrcCanvas.height = nextOutH;
+      blurSrcCtx = blurSrcCanvas.getContext("2d", { willReadFrequently: true })!;
+    }
+
+    blurredSourceRgba = null;
+    blurRgbaTmp = null;
+    lastBlurPassRadius = -1;
+    lastBlurOutW = 0;
+    lastBlurOutH = 0;
+
+    bgRgba = null;
+    lastBgCanvas = null;
+    lastBgCanvasW = 0;
+    lastBgCanvasH = 0;
+    lastBgOutW = 0;
+    lastBgOutH = 0;
+  }
+
+  function ensureBuffers(nextW: number, nextH: number) {
+    if (
+      width === nextW &&
+      height === nextH &&
+      proxyCanvas &&
+      proxyCtx &&
+      matte &&
+      blurTmp &&
+      blurDst &&
+      morphDeque &&
+      decontamRgba &&
+      decontamTmp
+    ) {
+      ensureOutputBuffers(nextW, nextH);
+      return;
+    }
+
+    width = nextW;
+    height = nextH;
+    const total = nextW * nextH;
+
+    if (!proxyCanvas) proxyCanvas = makeCanvas();
+    proxyCanvas.width = nextW;
+    proxyCanvas.height = nextH;
+    proxyCtx = proxyCanvas.getContext("2d", { willReadFrequently: true })!;
+
+    matte = new Uint8ClampedArray(total);
+    blurTmp = new Uint8ClampedArray(total);
+    blurDst = new Uint8ClampedArray(total);
+    morphDeque = new Int32Array(Math.max(nextW, nextH));
+    decontamRgba = new Uint8ClampedArray(total * 4);
+    decontamTmp = new Int32Array(total * 4);
     cachedSourceMatteBounds = null;
     sourceMatteBoundsValid = false;
 
@@ -1672,26 +2105,20 @@ export function createCutoutPreviewContext(
       touchupProxyCtx = touchupProxyCanvas.getContext("2d", { willReadFrequently: true })!;
     }
 
-    if (bgProxyCanvas) {
-      bgProxyCanvas.width = nextW;
-      bgProxyCanvas.height = nextH;
-      bgProxyCtx = bgProxyCanvas.getContext("2d", { willReadFrequently: true })!;
-    }
-
     touchupRgba = null;
     touchupValid = false;
     lastTouchupCanvas = null;
 
     matteValid = false;
     decontamValid = false;
+    edtGridValid = false;
+    outlineAlphaValid = false;
+    lastOutlineWidth = Number.NaN;
     blurredSourceRgba = null;
     blurRgbaTmp = null;
     lastBlurPassRadius = -1;
 
-    bgRgba = null;
-    lastBgCanvas = null;
-    lastBgCanvasW = 0;
-    lastBgCanvasH = 0;
+    ensureOutputBuffers(nextW, nextH);
   }
 
   function syncSource(
@@ -1734,6 +2161,9 @@ export function createCutoutPreviewContext(
 
     matteValid = false;
     decontamValid = false;
+    edtGridValid = false;
+    outlineAlphaValid = false;
+    lastOutlineWidth = Number.NaN;
     lastBlurPassRadius = -1;
   }
 
@@ -1774,32 +2204,75 @@ export function createCutoutPreviewContext(
     return touchupRgba;
   }
 
-  function ensureBlurredSource(scaledRadius: number): Uint8ClampedArray {
+  function ensureBlurredSource(scaledRadius: number, targetW: number, targetH: number): Uint8ClampedArray {
+    const isSameAsSource = targetW === width && targetH === height;
     if (!Number.isFinite(scaledRadius) || scaledRadius <= 0) {
-      return baseSrcData!.data;
+      if (isSameAsSource) return baseSrcData!.data;
+      return coverResizeRgba(baseSrcData!.data, width, height, targetW, targetH);
     }
     const passRadius = Math.max(1, Math.round(scaledRadius * 0.65));
-    if (blurredSourceRgba && lastBlurPassRadius === passRadius) {
+    if (
+      blurredSourceRgba &&
+      lastBlurPassRadius === passRadius &&
+      lastBlurOutW === targetW &&
+      lastBlurOutH === targetH
+    ) {
       return blurredSourceRgba;
     }
-    const byteLen = width * height * 4;
+    const byteLen = targetW * targetH * 4;
     if (!blurredSourceRgba || blurredSourceRgba.length !== byteLen) {
       blurredSourceRgba = new Uint8ClampedArray(byteLen);
     }
     if (!blurRgbaTmp || blurRgbaTmp.length !== byteLen) {
       blurRgbaTmp = new Uint8ClampedArray(byteLen);
     }
-    blurRgbaInto(baseSrcData!.data, blurredSourceRgba, width, height, scaledRadius, blurRgbaTmp);
+    let srcPixels: Uint8ClampedArray = baseSrcData!.data;
+    if (!isSameAsSource) {
+      if (lastSourceCanvas) {
+        if (!blurSrcCanvas) blurSrcCanvas = makeCanvas();
+        if (blurSrcCanvas.width !== targetW || blurSrcCanvas.height !== targetH) {
+          blurSrcCanvas.width = targetW;
+          blurSrcCanvas.height = targetH;
+        }
+        if (!blurSrcCtx) {
+          blurSrcCtx = blurSrcCanvas.getContext("2d", { willReadFrequently: true })!;
+        }
+        const coverScale = Math.max(
+          targetW / Math.max(1, lastSourceCanvas.width),
+          targetH / Math.max(1, lastSourceCanvas.height)
+        );
+        const drawW = lastSourceCanvas.width * coverScale;
+        const drawH = lastSourceCanvas.height * coverScale;
+        const dx = (targetW - drawW) / 2;
+        const dy = (targetH - drawH) / 2;
+        blurSrcCtx.clearRect(0, 0, targetW, targetH);
+        blurSrcCtx.imageSmoothingEnabled = true;
+        blurSrcCtx.imageSmoothingQuality = "high";
+        blurSrcCtx.drawImage(lastSourceCanvas, dx, dy, drawW, drawH);
+        srcPixels = blurSrcCtx.getImageData(0, 0, targetW, targetH).data;
+      } else {
+        srcPixels = coverResizeRgba(baseSrcData!.data, width, height, targetW, targetH);
+      }
+    }
+    blurRgbaInto(srcPixels, blurredSourceRgba, targetW, targetH, scaledRadius, blurRgbaTmp);
     lastBlurPassRadius = passRadius;
+    lastBlurOutW = targetW;
+    lastBlurOutH = targetH;
     return blurredSourceRgba;
   }
 
-  function ensureBackgroundImage(bgCanvas: HTMLCanvasElement): Uint8ClampedArray {
+  function ensureBackgroundImage(
+    bgCanvas: HTMLCanvasElement,
+    targetW: number,
+    targetH: number
+  ): Uint8ClampedArray {
     if (
       bgRgba &&
       lastBgCanvas === bgCanvas &&
       lastBgCanvasW === bgCanvas.width &&
-      lastBgCanvasH === bgCanvas.height
+      lastBgCanvasH === bgCanvas.height &&
+      lastBgOutW === targetW &&
+      lastBgOutH === targetH
     ) {
       return bgRgba;
     }
@@ -1807,29 +2280,31 @@ export function createCutoutPreviewContext(
     if (!bgProxyCanvas) {
       bgProxyCanvas = makeCanvas();
     }
-    if (bgProxyCanvas.width !== width || bgProxyCanvas.height !== height) {
-      bgProxyCanvas.width = width;
-      bgProxyCanvas.height = height;
+    if (bgProxyCanvas.width !== targetW || bgProxyCanvas.height !== targetH) {
+      bgProxyCanvas.width = targetW;
+      bgProxyCanvas.height = targetH;
     }
     if (!bgProxyCtx) {
       bgProxyCtx = bgProxyCanvas.getContext("2d", { willReadFrequently: true })!;
     }
 
-    const bgScale = Math.max(width / Math.max(1, bgCanvas.width), height / Math.max(1, bgCanvas.height));
+    const bgScale = Math.max(targetW / Math.max(1, bgCanvas.width), targetH / Math.max(1, bgCanvas.height));
     const drawW = bgCanvas.width * bgScale;
     const drawH = bgCanvas.height * bgScale;
-    const dx = (width - drawW) / 2;
-    const dy = (height - drawH) / 2;
+    const dx = (targetW - drawW) / 2;
+    const dy = (targetH - drawH) / 2;
 
-    bgProxyCtx.clearRect(0, 0, width, height);
+    bgProxyCtx.clearRect(0, 0, targetW, targetH);
     bgProxyCtx.imageSmoothingEnabled = true;
     bgProxyCtx.imageSmoothingQuality = "high";
     bgProxyCtx.drawImage(bgCanvas, dx, dy, drawW, drawH);
 
-    bgRgba = bgProxyCtx.getImageData(0, 0, width, height).data;
+    bgRgba = bgProxyCtx.getImageData(0, 0, targetW, targetH).data;
     lastBgCanvas = bgCanvas;
     lastBgCanvasW = bgCanvas.width;
     lastBgCanvasH = bgCanvas.height;
+    lastBgOutW = targetW;
+    lastBgOutH = targetH;
     return bgRgba;
   }
 
@@ -1838,6 +2313,9 @@ export function createCutoutPreviewContext(
     touchupVersion += 1;
     matteValid = false;
     decontamValid = false;
+    edtGridValid = false;
+    outlineAlphaValid = false;
+    lastOutlineWidth = Number.NaN;
   }
 
   function render(
@@ -1897,6 +2375,9 @@ export function createCutoutPreviewContext(
       matteValid = true;
       sourceMatteBoundsValid = false;
       decontamValid = false;
+      edtGridValid = false;
+      outlineAlphaValid = false;
+      lastOutlineWidth = Number.NaN;
       lastFeatherPx = featherPx;
       lastThresholdPct = thresholdPct;
       lastShiftEdgePx = shiftEdgePx;
@@ -1927,21 +2408,43 @@ export function createCutoutPreviewContext(
       lastDecontaminatePct = 0;
     }
 
+    const srcFullW = lastSourceCanvas?.width ?? width;
+    const srcFullH = lastSourceCanvas?.height ?? height;
+    const { outW: fullOutW, outH: fullOutH, isCustomCanvas } = resolveCutoutOutputDimensions(
+      srcFullW,
+      srcFullH,
+      compositeOptions
+    );
+
+    const srcScale = Number.isFinite(scale) && scale > 0 ? Math.min(1, scale) : 1;
+    let targetOutW = width;
+    let targetOutH = height;
+    let outScale = srcScale;
+
+    if (isCustomCanvas) {
+      const maxProxyEdge = Math.max(width, height, 1024);
+      const maxFullEdge = Math.max(fullOutW, fullOutH, 1);
+      outScale = Math.min(1, maxProxyEdge / maxFullEdge);
+      targetOutW = Math.max(1, Math.round(fullOutW * outScale));
+      targetOutH = Math.max(1, Math.round(fullOutH * outScale));
+    }
+
+    ensureOutputBuffers(targetOutW, targetOutH);
+
     if (!compositeOptions) {
-      applyAlphaMatteToRgbaInto(fgRgba, matte, outputImageData.data, width * height);
+      applyAlphaMatteToRgbaInto(fgRgba, matte, outputImageData!.data, width * height);
     } else {
-      const safeScale = Number.isFinite(scale) && scale > 0 ? Math.min(1, scale) : 1;
       const backdrop = compositeOptions.backdrop;
       let resolvedBgRgba: Uint8ClampedArray | undefined = backdrop.backgroundRgba;
       let scaledBlurRadius = backdrop.blurRadius;
 
       if (backdrop.mode === "blur") {
         const rawBlur = backdrop.blurRadius ?? 14;
-        scaledBlurRadius = scaleFeatherForProxy(rawBlur, safeScale);
-        resolvedBgRgba = ensureBlurredSource(scaledBlurRadius);
+        scaledBlurRadius = scaleFeatherForProxy(rawBlur, outScale);
+        resolvedBgRgba = ensureBlurredSource(scaledBlurRadius, targetOutW, targetOutH);
       } else if (backdrop.mode === "image") {
         if (backgroundCanvas) {
-          resolvedBgRgba = ensureBackgroundImage(backgroundCanvas);
+          resolvedBgRgba = ensureBackgroundImage(backgroundCanvas, targetOutW, targetOutH);
         }
       }
 
@@ -1950,39 +2453,77 @@ export function createCutoutPreviewContext(
         ? {
             enabled: rawShadow.enabled,
             opacity: rawShadow.opacity,
-            blur: scaleFeatherForProxy(rawShadow.blur, safeScale),
-            offsetX: rawShadow.offsetX * safeScale,
-            offsetY: rawShadow.offsetY * safeScale,
+            blur: scaleFeatherForProxy(rawShadow.blur, outScale),
+            offsetX: rawShadow.offsetX * outScale,
+            offsetY: rawShadow.offsetY * outScale,
             color: rawShadow.color
           }
         : undefined;
 
       const rawTransform = compositeOptions.transform;
-      const scaledTransform: CutoutTransformOptions | undefined = rawTransform
-        ? {
-            offsetX: rawTransform.offsetX * safeScale,
-            offsetY: rawTransform.offsetY * safeScale,
-            scale: rawTransform.scale,
-            rotationDeg: rawTransform.rotationDeg,
-            flipH: rawTransform.flipH,
-            flipV: rawTransform.flipV
-          }
-        : undefined;
+      const scaleRatio = srcScale > 0 ? outScale / srcScale : 1;
+      const scaledTransform: CutoutTransformOptions | undefined =
+        rawTransform || isCustomCanvas
+          ? {
+              offsetX: (rawTransform?.offsetX ?? 0) * outScale,
+              offsetY: (rawTransform?.offsetY ?? 0) * outScale,
+              scale: (rawTransform?.scale ?? 1) * scaleRatio,
+              rotationDeg: rawTransform?.rotationDeg ?? 0,
+              flipH: rawTransform?.flipH ?? false,
+              flipV: rawTransform?.flipV ?? false
+            }
+          : undefined;
 
       const rawOutline = compositeOptions.outline;
       const scaledOutline: CutoutOutlineOptions | undefined = rawOutline
         ? {
             enabled: rawOutline.enabled,
-            width: rawOutline.enabled && rawOutline.width > 0 ? Math.max(0.5, rawOutline.width * safeScale) : 0,
+            width: rawOutline.enabled && rawOutline.width > 0 ? Math.max(0.5, rawOutline.width * outScale) : 0,
             color: rawOutline.color,
             opacity: rawOutline.opacity
           }
         : undefined;
 
+      const transformActive = !isIdentityCutoutTransform(scaledTransform);
+      const tOffsetX = transformActive && scaledTransform ? scaledTransform.offsetX : 0;
+      const tOffsetY = transformActive && scaledTransform ? scaledTransform.offsetY : 0;
+      const tScale = transformActive && scaledTransform ? scaledTransform.scale : 1;
+      const tRotationDeg = transformActive && scaledTransform ? scaledTransform.rotationDeg : 0;
+      const tFlipH = transformActive && scaledTransform ? Boolean(scaledTransform.flipH) : false;
+      const tFlipV = transformActive && scaledTransform ? Boolean(scaledTransform.flipV) : false;
+
+      if (
+        lastTransformActive !== transformActive ||
+        lastTransformOffsetX !== tOffsetX ||
+        lastTransformOffsetY !== tOffsetY ||
+        lastTransformScale !== tScale ||
+        lastTransformRotationDeg !== tRotationDeg ||
+        lastTransformFlipH !== tFlipH ||
+        lastTransformFlipV !== tFlipV
+      ) {
+        edtGridValid = false;
+        outlineAlphaValid = false;
+        lastOutlineWidth = Number.NaN;
+        lastTransformActive = transformActive;
+        lastTransformOffsetX = tOffsetX;
+        lastTransformOffsetY = tOffsetY;
+        lastTransformScale = tScale;
+        lastTransformRotationDeg = tRotationDeg;
+        lastTransformFlipH = tFlipH;
+        lastTransformFlipV = tFlipV;
+      }
+
+      const outlineActive = Boolean(
+        scaledOutline && scaledOutline.enabled && scaledOutline.width > 0 && scaledOutline.opacity > 0
+      );
+      if (outlineActive && scaledOutline && lastOutlineWidth !== scaledOutline.width) {
+        outlineAlphaValid = false;
+      }
+
       compositeCutoutRgbaInto(
         fgRgba,
         matte,
-        outputImageData.data,
+        outputImageData!.data,
         width,
         height,
         {
@@ -1993,12 +2534,14 @@ export function createCutoutPreviewContext(
           },
           shadow: scaledShadow,
           transform: scaledTransform,
-          outline: scaledOutline
+          outline: scaledOutline,
+          outputWidth: targetOutW,
+          outputHeight: targetOutH
         },
         {
-          shadowAlpha,
-          blurTmp,
-          blurDst,
+          shadowAlpha: shadowAlpha!,
+          blurTmp: outBlurTmp!,
+          blurDst: outBlurDst!,
           transformedRgba: transformedRgba!,
           transformedMatte: transformedMatte!,
           outlineAlpha: outlineAlpha!,
@@ -2006,12 +2549,20 @@ export function createCutoutPreviewContext(
           edtGrid: edtGrid!,
           edtTmp: edtTmp!,
           edtV: edtV!,
-          edtZ: edtZ!
+          edtZ: edtZ!,
+          edtGridValid,
+          outlineAlphaValid
         }
       );
+
+      if (outlineActive && scaledOutline) {
+        edtGridValid = true;
+        outlineAlphaValid = true;
+        lastOutlineWidth = scaledOutline.width;
+      }
     }
 
-    outputCtx.putImageData(outputImageData, 0, 0);
+    outputCtx!.putImageData(outputImageData!, 0, 0);
     return outputCanvas;
   }
 
@@ -2046,6 +2597,7 @@ export function createCutoutPreviewContext(
     releaseCanvas(outputCanvas);
     releaseCanvas(touchupProxyCanvas);
     releaseCanvas(bgProxyCanvas);
+    releaseCanvas(blurSrcCanvas);
     proxyCanvas = null;
     proxyCtx = null;
     outputCanvas = null;
@@ -2054,11 +2606,15 @@ export function createCutoutPreviewContext(
     touchupProxyCtx = null;
     bgProxyCanvas = null;
     bgProxyCtx = null;
+    blurSrcCanvas = null;
+    blurSrcCtx = null;
     baseSrcData = null;
     proxyRawAlpha = null;
     matte = null;
     blurTmp = null;
     blurDst = null;
+    outBlurTmp = null;
+    outBlurDst = null;
     morphDeque = null;
     decontamRgba = null;
     decontamTmp = null;
@@ -2086,13 +2642,29 @@ export function createCutoutPreviewContext(
     lastMatteTouchupVersion = -1;
     decontamValid = false;
     lastDecontaminatePct = Number.NaN;
+    edtGridValid = false;
+    outlineAlphaValid = false;
+    lastOutlineWidth = Number.NaN;
+    lastTransformActive = false;
+    lastTransformOffsetX = 0;
+    lastTransformOffsetY = 0;
+    lastTransformScale = 1;
+    lastTransformRotationDeg = 0;
+    lastTransformFlipH = false;
+    lastTransformFlipV = false;
     blurredSourceRgba = null;
     blurRgbaTmp = null;
     lastBlurPassRadius = -1;
+    lastBlurOutW = 0;
+    lastBlurOutH = 0;
     bgRgba = null;
     lastBgCanvas = null;
     lastBgCanvasW = 0;
     lastBgCanvasH = 0;
+    lastBgOutW = 0;
+    lastBgOutH = 0;
+    outWidth = 0;
+    outHeight = 0;
     lastSourceCanvas = null;
     lastRawAlpha = null;
     width = 0;
@@ -2202,6 +2774,8 @@ export interface CompositeCutoutScratch extends OutlineScratch {
   transformedMatte?: Uint8ClampedArray;
   outlineAlpha?: Uint8ClampedArray;
   silhouetteMatte?: Uint8ClampedArray;
+  edtGridValid?: boolean;
+  outlineAlphaValid?: boolean;
 }
 
 /**
@@ -2219,30 +2793,31 @@ export function compositeCutoutRgbaInto<T extends Uint8ClampedArray>(
   scratch?: CompositeCutoutScratch
 ): T {
   const { backdrop, shadow, transform, outline } = options;
+  const { outW, outH, isCustomCanvas } = resolveCutoutOutputDimensions(w, h, options);
   const shadowActive = Boolean(shadow && shadow.enabled && shadow.opacity > 0);
   const transformActive = !isIdentityCutoutTransform(transform);
   const outlineActive = Boolean(
     outline && outline.enabled && outline.width > 0 && outline.opacity > 0
   );
-  const total = w * h;
+  const outTotal = outW * outH;
 
-  if (backdrop.mode === "transparent" && !shadowActive && !transformActive && !outlineActive) {
-    return applyAlphaMatteToRgbaInto(srcRgba, matte, out, total);
+  if (!isCustomCanvas && backdrop.mode === "transparent" && !shadowActive && !transformActive && !outlineActive) {
+    return applyAlphaMatteToRgbaInto(srcRgba, matte, out, outTotal);
   }
 
   let activeRgba = srcRgba;
   let activeMatte = matte;
 
-  if (transformActive && transform) {
+  if (isCustomCanvas || (transformActive && transform)) {
     const tRgba =
-      scratch?.transformedRgba && scratch.transformedRgba.length >= total * 4
+      scratch?.transformedRgba && scratch.transformedRgba.length >= outTotal * 4
         ? scratch.transformedRgba
-        : new Uint8ClampedArray(total * 4);
+        : new Uint8ClampedArray(outTotal * 4);
     const tMatte =
-      scratch?.transformedMatte && scratch.transformedMatte.length >= total
+      scratch?.transformedMatte && scratch.transformedMatte.length >= outTotal
         ? scratch.transformedMatte
-        : new Uint8ClampedArray(total);
-    transformSubjectInto(srcRgba, matte, tRgba, tMatte, w, h, transform);
+        : new Uint8ClampedArray(outTotal);
+    transformSubjectInto(srcRgba, matte, tRgba, tMatte, w, h, transform ?? DEFAULT_CUTOUT_TRANSFORM, outW, outH);
     activeRgba = tRgba;
     activeMatte = tMatte;
   }
@@ -2254,11 +2829,24 @@ export function compositeCutoutRgbaInto<T extends Uint8ClampedArray>(
   let outB = 255;
 
   if (outlineActive && outline) {
-    const oBuf =
-      scratch?.outlineAlpha && scratch.outlineAlpha.length >= total
-        ? scratch.outlineAlpha
-        : new Uint8ClampedArray(total);
-    outlineAlphaBuf = createOutlineAlphaInto(activeMatte, oBuf, w, h, outline.width, scratch);
+    const hasScratchOutline = Boolean(scratch?.outlineAlpha && scratch.outlineAlpha.length >= outTotal);
+    const oBuf = hasScratchOutline ? scratch!.outlineAlpha! : new Uint8ClampedArray(outTotal);
+    if (!isCustomCanvas && scratch?.outlineAlphaValid && hasScratchOutline) {
+      outlineAlphaBuf = oBuf;
+    } else {
+      const hasScratchGrid = Boolean(scratch?.edtGrid && scratch.edtGrid.length >= outTotal);
+      const grid = hasScratchGrid ? scratch!.edtGrid! : new Float32Array(outTotal);
+      let hasForeground = true;
+      if (isCustomCanvas || !scratch?.edtGridValid || !hasScratchGrid) {
+        hasForeground = computeMatteDistanceFieldInto(activeMatte, grid, outW, outH, scratch);
+      }
+      if (!hasForeground) {
+        oBuf.fill(0, 0, outTotal);
+        outlineAlphaBuf = oBuf;
+      } else {
+        outlineAlphaBuf = thresholdOutlineDistanceFieldInto(grid, activeMatte, oBuf, outW, outH, outline.width);
+      }
+    }
     outlineOpacityScale = Math.max(0, Math.min(100, outline.opacity)) / 100;
     [outR, outG, outB] = parseHexColor(outline.color ?? "#ffffff", [255, 255, 255]);
   }
@@ -2296,24 +2884,26 @@ export function compositeCutoutRgbaInto<T extends Uint8ClampedArray>(
     gradDb = eb - sb;
     gradIsRadial = (backdrop.gradientType ?? "linear") === "radial";
     if (gradIsRadial) {
-      gradCx = (w - 1) / 2;
-      gradCy = (h - 1) / 2;
+      gradCx = (outW - 1) / 2;
+      gradCy = (outH - 1) / 2;
       gradMaxDist = Math.max(1e-6, Math.hypot(gradCx, gradCy));
     } else {
       const rad = ((backdrop.gradientAngle ?? 135) * Math.PI) / 180;
       gradDirX = Math.sin(rad);
       gradDirY = -Math.cos(rad);
       gradHalfExtent = Math.max(1e-6, 0.5 * (Math.abs(gradDirX) + Math.abs(gradDirY)));
-      gradInvW = w > 1 ? 1 / (w - 1) : 0;
-      gradInvH = h > 1 ? 1 / (h - 1) : 0;
+      gradInvW = outW > 1 ? 1 / (outW - 1) : 0;
+      gradInvH = outH > 1 ? 1 / (outH - 1) : 0;
     }
   } else if (backdrop.mode === "blur") {
-    backdropRgba =
-      backdrop.backgroundRgba && backdrop.backgroundRgba.length >= total * 4
-        ? backdrop.backgroundRgba
-        : blurRgba(srcRgba, w, h, backdrop.blurRadius ?? 14);
+    if (backdrop.backgroundRgba && backdrop.backgroundRgba.length >= outTotal * 4) {
+      backdropRgba = backdrop.backgroundRgba;
+    } else {
+      const fittedSrc = isCustomCanvas ? coverResizeRgba(srcRgba, w, h, outW, outH) : srcRgba;
+      backdropRgba = blurRgba(fittedSrc, outW, outH, backdrop.blurRadius ?? 14);
+    }
   } else if (backdrop.mode === "image") {
-    if (backdrop.backgroundRgba && backdrop.backgroundRgba.length >= total * 4) {
+    if (backdrop.backgroundRgba && backdrop.backgroundRgba.length >= outTotal * 4) {
       backdropRgba = backdrop.backgroundRgba;
     }
   }
@@ -2321,31 +2911,31 @@ export function compositeCutoutRgbaInto<T extends Uint8ClampedArray>(
   let shadowAlpha: Uint8ClampedArray | null = null;
   if (shadowActive && shadow) {
     const shadowBuf =
-      scratch?.shadowAlpha && scratch.shadowAlpha.length >= total
+      scratch?.shadowAlpha && scratch.shadowAlpha.length >= outTotal
         ? scratch.shadowAlpha
-        : new Uint8ClampedArray(total);
+        : new Uint8ClampedArray(outTotal);
     let shadowSource = activeMatte;
     if (outlineAlphaBuf) {
       const silBuf =
-        scratch?.silhouetteMatte && scratch.silhouetteMatte.length >= total
+        scratch?.silhouetteMatte && scratch.silhouetteMatte.length >= outTotal
           ? scratch.silhouetteMatte
-          : new Uint8ClampedArray(total);
-      for (let i = 0; i < total; i++) {
+          : new Uint8ClampedArray(outTotal);
+      for (let i = 0; i < outTotal; i++) {
         const oa = Math.round(outlineAlphaBuf[i] * outlineOpacityScale);
         silBuf[i] = activeMatte[i] >= oa ? activeMatte[i] : oa;
       }
       shadowSource = silBuf;
     }
-    shadowAlpha = createDropShadowAlphaInto(shadowSource, shadowBuf, w, h, shadow, scratch);
+    shadowAlpha = createDropShadowAlphaInto(shadowSource, shadowBuf, outW, outH, shadow, scratch);
   }
   const [shR, shG, shB] = shadowActive && shadow ? parseHexColor(shadow.color ?? "#000000", [0, 0, 0]) : [0, 0, 0];
 
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
+  for (let y = 0; y < outH; y++) {
+    const row = y * outW;
     const gradDy = y - gradCy;
-    const gradNy = h > 1 ? y * gradInvH - 0.5 : 0;
+    const gradNy = outH > 1 ? y * gradInvH - 0.5 : 0;
 
-    for (let x = 0; x < w; x++) {
+    for (let x = 0; x < outW; x++) {
       const p = row + x;
       const idx = p * 4;
 
@@ -2365,7 +2955,7 @@ export function compositeCutoutRgbaInto<T extends Uint8ClampedArray>(
         if (gradIsRadial) {
           t = Math.min(1, Math.hypot(x - gradCx, gradDy) / gradMaxDist);
         } else {
-          const nx = w > 1 ? x * gradInvW - 0.5 : 0;
+          const nx = outW > 1 ? x * gradInvW - 0.5 : 0;
           const proj = nx * gradDirX + gradNy * gradDirY;
           t = Math.max(0, Math.min(1, (proj + gradHalfExtent) / (2 * gradHalfExtent)));
         }
@@ -2444,29 +3034,31 @@ export function compositeCutoutRgbaInto<T extends Uint8ClampedArray>(
 /**
  * Composites source RGBA and refined alpha matte over the configured backdrop, optional transform,
  * optional sticker outline, and optional drop shadow.
- * When backdrop mode is "transparent", shadow/outline are inactive, and transform is identity,
- * returns the exact output of applyAlphaMatteToRgba.
+ * When backdrop mode is "transparent", shadow/outline are inactive, transform is identity,
+ * and output dimensions match source dimensions, returns the exact output of applyAlphaMatteToRgba.
  */
 export function compositeCutoutRgba(
   srcRgba: Uint8ClampedArray,
   matte: Uint8ClampedArray,
   w: number,
   h: number,
-  options: CutoutCompositeOptions
+  options: CutoutCompositeOptions,
+  scratch?: CompositeCutoutScratch
 ): Uint8ClampedArray {
   const { backdrop, shadow, transform, outline } = options;
+  const { outW, outH, isCustomCanvas } = resolveCutoutOutputDimensions(w, h, options);
   const shadowActive = Boolean(shadow && shadow.enabled && shadow.opacity > 0);
   const transformActive = !isIdentityCutoutTransform(transform);
   const outlineActive = Boolean(
     outline && outline.enabled && outline.width > 0 && outline.opacity > 0
   );
 
-  if (backdrop.mode === "transparent" && !shadowActive && !transformActive && !outlineActive) {
+  if (!isCustomCanvas && backdrop.mode === "transparent" && !shadowActive && !transformActive && !outlineActive) {
     return applyAlphaMatteToRgba(srcRgba, matte);
   }
 
-  const out = new Uint8ClampedArray(w * h * 4);
-  return compositeCutoutRgbaInto(srcRgba, matte, out, w, h, options);
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  return compositeCutoutRgbaInto(srcRgba, matte, out, w, h, options, scratch);
 }
 
 /**
@@ -2478,9 +3070,11 @@ export function compositeCutoutResult(
   matte: Uint8ClampedArray,
   w: number,
   h: number,
-  options: CutoutCompositeOptions
+  options: CutoutCompositeOptions,
+  scratch?: CompositeCutoutScratch
 ): { rgba: Uint8ClampedArray; width: number; height: number; trimRect: CutoutBounds } {
-  const total = w * h;
+  const { outW, outH, isCustomCanvas } = resolveCutoutOutputDimensions(w, h, options);
+  const outTotal = outW * outH;
   const transformActive = !isIdentityCutoutTransform(options.transform);
   const outlineActive = Boolean(
     options.outline && options.outline.enabled && options.outline.width > 0 && options.outline.opacity > 0
@@ -2488,16 +3082,30 @@ export function compositeCutoutResult(
   const trimActive = Boolean(options.trim && options.trim.enabled);
 
   if (!trimActive) {
-    const rgba = compositeCutoutRgba(srcRgba, matte, w, h, options);
-    return { rgba, width: w, height: h, trimRect: { x: 0, y: 0, width: w, height: h } };
+    const rgba = compositeCutoutRgba(srcRgba, matte, w, h, options, scratch);
+    return { rgba, width: outW, height: outH, trimRect: { x: 0, y: 0, width: outW, height: outH } };
   }
 
-  const transformedMatte = transformActive ? new Uint8ClampedArray(total) : undefined;
-  const transformedRgba = transformActive ? new Uint8ClampedArray(total * 4) : undefined;
-  const outlineAlpha = outlineActive ? new Uint8ClampedArray(total) : undefined;
-  const fullOut = new Uint8ClampedArray(total * 4);
+  const needsResampledSubject = isCustomCanvas || transformActive;
+  const transformedMatte = needsResampledSubject
+    ? scratch?.transformedMatte && scratch.transformedMatte.length >= outTotal
+      ? scratch.transformedMatte
+      : new Uint8ClampedArray(outTotal)
+    : undefined;
+  const transformedRgba = needsResampledSubject
+    ? scratch?.transformedRgba && scratch.transformedRgba.length >= outTotal * 4
+      ? scratch.transformedRgba
+      : new Uint8ClampedArray(outTotal * 4)
+    : undefined;
+  const outlineAlpha = outlineActive
+    ? scratch?.outlineAlpha && scratch.outlineAlpha.length >= outTotal
+      ? scratch.outlineAlpha
+      : new Uint8ClampedArray(outTotal)
+    : undefined;
+  const fullOut = new Uint8ClampedArray(outTotal * 4);
 
   compositeCutoutRgbaInto(srcRgba, matte, fullOut, w, h, options, {
+    ...scratch,
     transformedRgba,
     transformedMatte,
     outlineAlpha
@@ -2507,13 +3115,13 @@ export function compositeCutoutResult(
   const clampToCanvas = options.backdrop.mode !== "transparent";
   const trimRect = computeTrimRect(
     activeMatte,
-    w,
-    h,
+    outW,
+    outH,
     options.trim?.padding ?? 0,
     clampToCanvas,
     outlineAlpha
   );
-  const cropped = cropOrPadRgba(fullOut, w, h, trimRect);
+  const cropped = cropOrPadRgba(fullOut, outW, outH, trimRect);
   return {
     rgba: cropped.rgba,
     width: cropped.width,

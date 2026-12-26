@@ -28,6 +28,7 @@ import {
   getEnhanceModeLabel
 } from "./utils/uiCopy";
 import { StatusToast } from "./components/StatusToast";
+import { SnapshotsPopover } from "./components/SnapshotsPopover";
 import {
   classifyStatusToastTone,
   getStatusToastTimingModeAnnouncement,
@@ -43,6 +44,7 @@ import { WorkerInferenceError, type InferenceErrorState } from "./types/inferenc
 import {
   MAX_EDIT_STATES,
   MAX_MASK_COMMANDS,
+  MAX_PROJECT_SNAPSHOTS,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -52,6 +54,7 @@ import {
   type PersistedEditState,
   type PersistedSession,
   type Point,
+  type ProjectSnapshot,
   type SelectionMode,
   type SessionSaveStatus,
   type SessionSummary,
@@ -59,7 +62,9 @@ import {
 } from "./types/document";
 import {
   applyRedactionsToRgba,
+  compositeAnnotateAndRedactOnCanvas,
   computeBrushBounds,
+  constrainSquarePoint,
   faceToRedactionRegion,
   hitTestAnnotation,
   hitTestRedaction,
@@ -73,6 +78,7 @@ import {
   resizeRedaction,
   scaleRedactionRegionsForProxy,
   scaleRedactStrengthForProxy,
+  snapAnglePoint,
   type AnnotationHandle,
   type AnnotationItem,
   type AnnotationTool,
@@ -109,11 +115,19 @@ import {
   formatBatchEta,
   inspectFilesForQueue,
   isBatchItemOutdated,
+  resolveBatchOutputNames,
   type BatchItemUpdate,
   type BatchQueueItem,
   type BatchRecipe,
   type BatchRunSummary
 } from "./utils/batchRunner";
+import {
+  getBatchRunCandidates,
+  getBatchZipExportPlan,
+  isBatchItemIncluded,
+  restoreRemovedBatchItems,
+  type BatchRemovedEntry
+} from "./utils/batchSelection";
 import { drawComparisonCanvas } from "./utils/comparisonCanvas";
 import {
   computeBrushCursorDiameter,
@@ -154,24 +168,43 @@ import {
   HEAL_BOUNDARY_RING_PX,
   type HealBlendMode
 } from "./utils/healing";
+import {
+  DEFAULT_LENS_BLUR_PARAMS,
+  findForegroundFocusPoint,
+  formatFocusDepthLabel,
+  LENS_BLUR_PROXY_MAX_EDGE,
+  renderDepthLensBlur,
+  renderDepthMapPreview,
+  sampleDepthAt
+} from "./utils/lensBlur";
 import { createCanvasTileReader, RetouchTileCache } from "./utils/retouchTileCache";
 import {
+  CROP_OVERLAY_GUIDES,
   CROP_PRESETS,
+  DEFAULT_CROP_OVERLAY_GUIDE,
   MIN_CROP_SIZE,
   createCropRectFromDrag,
   createInitialCropRect,
   cursorForCropTarget,
+  cycleCropOverlayGuide,
   findMatchingPreset,
+  getCropGuideSegments,
   getCropHandlePositions,
+  getCropOverlayGuideLabel,
   hitTestCrop,
+  loadCropOverlayGuide,
   moveCropRect,
   nudgeCropRect,
   resizeCropRect,
   resolvePresetRatio,
+  saveCropOverlayGuide,
   swapCropOrientation,
+  toggleCropOverlayGuideVisibility,
   updateCropDimension,
+  type ActiveCropOverlayGuide,
   type CropAspectPreset,
-  type CropHandle
+  type CropHandle,
+  type CropOverlayGuide
 } from "./utils/cropGeometry";
 import {
   computeUpscalePlan,
@@ -182,21 +215,33 @@ import {
 } from "./utils/upscaleSizing";
 import {
   blurRgba,
+  clampCutoutCanvasDimensions,
   compositeCutoutResult,
   computeCenterTransform,
   computeFitTransform,
   computeTransformedSubjectCorners,
   createCutoutPreviewContext,
+  CUTOUT_CANVAS_PRESETS,
   DEFAULT_CUTOUT_OUTLINE,
   DEFAULT_CUTOUT_TRANSFORM,
   DEFAULT_CUTOUT_TRIM,
   decontaminateForegroundRgba,
+  isIdentityCutoutTransform,
   mapPointToCutoutCanvas,
   mapPointToCutoutSource,
+  MARKETPLACE_CANVAS_PRESETS,
   matteToMaskCanvasRgba,
+  MAX_CUTOUT_CANVAS_EDGE,
+  MIN_CUTOUT_CANVAS_EDGE,
   refineAlphaMatte,
+  resolveStandardRatioDimensions,
+  SOCIAL_CANVAS_PRESETS,
+  STANDARD_CANVAS_PRESETS,
+  type CompositeCutoutScratch,
   type CutoutBackdropMode,
   type CutoutBounds,
+  type CutoutCanvasPresetCategory,
+  type CutoutCanvasPresetDefinition,
   type CutoutCompositeOptions,
   type CutoutGradientType,
   type CutoutOutlineOptions,
@@ -283,6 +328,7 @@ import {
   computeHorizonAngleDeg,
   createDefaultDewarpQuad,
   hitTestPerspectiveHandle,
+  isAffineHomography,
   isDewarpQuadModified,
   parseStraightenDraft,
   PERSPECTIVE_CORNER_KEYS,
@@ -290,9 +336,15 @@ import {
   validateQuad,
   warpPerspectiveCanvas,
   type EdgeFillMode,
+  type Matrix3x3,
   type PerspectiveCornerKey,
-  type Quad
+  type Quad,
+  type WarpCanvasScratch
 } from "./utils/perspective";
+import type {
+  GeometrySourceSlot,
+  GeometryWorkerResponse
+} from "./worker/geometryWorker";
 import {
   buildUrlForState,
   getSeoMetaForState,
@@ -339,12 +391,14 @@ import {
   isExportShortcut,
   isInteractiveSpaceTarget,
   loadSingleKeyShortcutMode,
+  resolveBeforeAfterShortcut,
   resolveBrushShortcut,
   resolveHelpShortcut,
   resolveToolShortcut,
   resolveUndoRedoAction,
   resolveZoomShortcut,
   saveSingleKeyShortcutMode,
+  resolveCropShortcut,
   TOOL_SHORTCUT_KEYS,
   type EditorTool,
   type SingleKeyShortcutMode,
@@ -360,8 +414,22 @@ import {
 } from "./utils/modelCache";
 import type { SegmentPromptPoint } from "./utils/segmentMask";
 import {
+  drawLinearGradientOverlay,
+  drawRadialGradientOverlay,
+  hitTestLinearGradientHandle,
+  hitTestRadialGradientHandle,
+  type EditMaskTool,
+  type LinearGradientSpec,
+  type LinearHandleTarget,
+  type RadialGradientSpec,
+  type RadialHandleTarget
+} from "./utils/editMaskGeometry";
+import {
+  applyFeatherToCanvas,
+  applyLinearGradientToCanvas,
   applyMaskPatchToCanvas,
   applyMorphToCanvas,
+  applyRadialGradientToCanvas,
   computeColorRangeMask,
   computeFloodFillMask,
   computeMorphDirtyRect,
@@ -385,6 +453,7 @@ import {
   DEFAULT_STORAGE_BUDGET_BYTES,
   deleteSessionById,
   generateProjectId,
+  generateSnapshotId,
   ImagePixelLimitError,
   listSessionSummaries,
   loadSessionById,
@@ -399,7 +468,7 @@ import {
   ProjectArchiveError,
   serializeProjectArchive
 } from "./utils/projectArchive";
-import { createZipBlob } from "./utils/zipPackager";
+import { createZipBlob, extractLeafFilename } from "./utils/zipPackager";
 import {
   computeActualPixelsZoom,
   shouldPreserveViewportOnLoad,
@@ -419,7 +488,7 @@ import {
   type PinchStartState
 } from "./utils/touchGestures";
 type Engine = "webgpu" | "wasm";
-type EnhanceMode = "sharpen" | "sharpen_grain" | "denoise" | "face_restore" | "colorize" | "span2x" | "span4x";
+type EnhanceMode = "sharpen" | "sharpen_grain" | "lens_blur" | "denoise" | "face_restore" | "colorize" | "span2x" | "span4x";
 type CutoutBrushMode = "keep" | "remove";
 type CutoutMaskTarget = "edit" | "restore" | "enhance";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
@@ -439,7 +508,19 @@ const DEFAULT_RETOUCH_SETTINGS: Record<RetouchTool, RetouchToolSettings> = {
 type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "frame" | "annotate" | "redact";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
-type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
+type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | "snapshot" | null;
+interface SnapshotCompareState {
+  beforeSnapshotId: string;
+  beforeLabel: string;
+  afterTarget: "current" | string;
+  afterLabel: string;
+}
+interface DiscardedBranchTip {
+  canvas: HTMLCanvasElement;
+  crop?: Rect;
+  op?: EditOperation;
+  redoCount: number;
+}
 type EyedropperTarget =
   | "wb"
   | "textColor"
@@ -695,6 +776,25 @@ export default function App() {
   const previewCanvas = useRef<HTMLCanvasElement>(null);
   const maskCanvas = useRef<HTMLCanvasElement>(null);
   const overlayCanvas = useRef<HTMLCanvasElement>(null);
+  const editMaskBaseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editMaskCheckpointRef = useRef<HTMLCanvasElement | null>(null);
+  const editMaskBoundsRef = useRef<Rect | null>(null);
+  const editMaskCommandsRef = useRef<MaskCommand[]>([]);
+  const editMaskCommandIdxRef = useRef<number>(0);
+  const editMaskStrokePtsRef = useRef<Point[]>([]);
+  const editMaskLastPtRef = useRef<Point | null>(null);
+  const editMaskRafRef = useRef<number | null>(null);
+  const editLinearGradientRef = useRef<LinearGradientSpec | null>(null);
+  const editRadialGradientRef = useRef<RadialGradientSpec | null>(null);
+  const editMaskFeatherRef = useRef<number>(0);
+  const editMaskFeatherCommittedRef = useRef<number>(0);
+  const editMaskShowOverlayRef = useRef<boolean>(true);
+  const editMaskDragRef = useRef<
+    | { kind: "linear"; target: LinearHandleTarget | "create"; startPt: Point; origGrad: LinearGradientSpec | null }
+    | { kind: "radial"; target: RadialHandleTarget | "create"; startPt: Point; origGrad: RadialGradientSpec | null }
+    | null
+  >(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const brushCursorRef = useRef<HTMLDivElement>(null);
   const brushCursorHoverRef = useRef<{ active: boolean; clientX: number; clientY: number; pointerType: string }>({
@@ -731,6 +831,9 @@ export default function App() {
   const removedBatchIdsRef = useRef<Set<string>>(new Set());
   const batchAbortRef = useRef<AbortController | null>(null);
   const batchItemsRef = useRef<BatchQueueItem[]>([]);
+  const batchRemoveUndoRef = useRef<{ id: number; entries: BatchRemovedEntry[] } | null>(null);
+  const batchRemoveUndoTimerRef = useRef<number | null>(null);
+  const batchUndoIdRef = useRef<number>(0);
 
   const docRef = useRef<ImageDocument | null>(null);
   const docStatesRef = useRef<
@@ -777,7 +880,9 @@ export default function App() {
   const cutoutFullResDirtyRef = useRef<boolean>(false);
   const cutoutBgSourceRef = useRef<HTMLCanvasElement | null>(null);
   const cutoutBgScaledRef = useRef<{ source: HTMLCanvasElement; w: number; h: number; rgba: Uint8ClampedArray } | null>(null);
-  const cutoutBlurCacheRef = useRef<{ source: Uint8ClampedArray; radius: number; rgba: Uint8ClampedArray } | null>(null);
+  const cutoutBlurCacheRef = useRef<{ source: Uint8ClampedArray; radius: number; w: number; h: number; rgba: Uint8ClampedArray } | null>(null);
+  const cutoutFullResScratchRef = useRef<{ w: number; h: number; scratch: CompositeCutoutScratch } | null>(null);
+  const cutoutTransformManualRef = useRef<boolean>(false);
   const cutoutLastPtRef = useRef<Point | null>(null);
   const cutoutRafRef = useRef<number | null>(null);
   const cutoutCommandsRef = useRef<CutoutTouchupCommand[]>([]);
@@ -850,6 +955,8 @@ export default function App() {
   const [workspace, setWorkspace] = useState<WorkspaceTab>(initialRouteCmd?.workspace ?? "restore");
   const [stageDragOver, setStageDragOver] = useState(false);
   const [loadingSampleId, setLoadingSampleId] = useState<string | null>(null);
+  const [loadingUrl, setLoadingUrl] = useState(false);
+  const [urlError, setUrlError] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [docVersion, setDocVersion] = useState(0);
   const [maskVersion, setMaskVersion] = useState(0);
@@ -907,6 +1014,10 @@ export default function App() {
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchZipping, setBatchZipping] = useState(false);
   const [addingToBatch, setAddingToBatch] = useState(false);
+  const [batchRemoveUndo, setBatchRemoveUndo] = useState<{
+    id: number;
+    entries: BatchRemovedEntry[];
+  } | null>(null);
   const [batchTelemetry, setBatchTelemetry] = useState<{
     progressPct: number;
     etaMs: number | null;
@@ -1032,6 +1143,35 @@ export default function App() {
     width: number;
     height: number;
   } | null>(null);
+  const geometryWorkerRef = useRef<Worker | null>(null);
+  const geometryReqIdRef = useRef<number>(0);
+  const geometryWorkerSourceKeysRef = useRef<Record<GeometrySourceSlot, string | null>>({
+    preview: null,
+    apply: null
+  });
+  const geometryPreviewScratchRef = useRef<WarpCanvasScratch | null>(null);
+  const geometryPreviewRecycleBufRef = useRef<ArrayBuffer | null>(null);
+  const geometryPreviewEpochRef = useRef<number>(0);
+  const geometryPreviewInFlightRef = useRef<boolean>(false);
+  const geometryPreviewActiveReqIdRef = useRef<number>(0);
+  const geometryAdjSourceMetaRef = useRef<{
+    adj: AdjustmentValues;
+    hasEditMask: boolean;
+    docVersion: number;
+    width: number;
+    height: number;
+    rev: number;
+  } | null>(null);
+  const pendingGeometryPreviewRef = useRef<{
+    sourceCanvas: HTMLCanvasElement;
+    sourceKey: string;
+    dstToSrc: Matrix3x3;
+    outWidth: number;
+    outHeight: number;
+    baseWidth: number;
+    baseHeight: number;
+    epoch: number;
+  } | null>(null);
   const redactProxySourceRef = useRef<{
     docVersion: number;
     width: number;
@@ -1057,7 +1197,17 @@ export default function App() {
   const lutFileInputRef = useRef<HTMLInputElement | null>(null);
   const lutReattachInputRef = useRef<HTMLInputElement | null>(null);
   const presetBundleInputRef = useRef<HTMLInputElement | null>(null);
-  const [adjMaskOnly, setAdjMaskOnly] = useState(false);
+  const [editMaskTool, setEditMaskTool] = useState<EditMaskTool | null>(null);
+  const [editMaskBrushSize, setEditMaskBrushSize] = useState(48);
+  const [editMaskFeather, setEditMaskFeather] = useState(0);
+  const [editMaskShowOverlay, setEditMaskShowOverlay] = useState(true);
+  const [hasEditMask, setHasEditMask] = useState(false);
+  const [editMaskVersion, setEditMaskVersion] = useState(0);
+  const [editMaskCanUndo, setEditMaskCanUndo] = useState(false);
+  const [editMaskCanRedo, setEditMaskCanRedo] = useState(false);
+  const [editLinearGradient, setEditLinearGradient] = useState<LinearGradientSpec | null>(null);
+  const [editRadialGradient, setEditRadialGradient] = useState<RadialGradientSpec | null>(null);
+  const [editMaskCursor, setEditMaskCursor] = useState<string>("crosshair");
   const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
   const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
@@ -1127,6 +1277,22 @@ export default function App() {
     | { mode: "resize"; id: string; handle: AnnotationHandle; origItem: AnnotationItem }
     | null
   >(null);
+  const annotateSliderDirtyRef = useRef(false);
+  const annotateRedactActionsRef = useRef<{
+    undoAnnotate: () => void;
+    redoAnnotate: () => void;
+    undoRedact: () => void;
+    redoRedact: () => void;
+    deleteAnnotation: () => void;
+    deleteRedaction: () => void;
+  }>({
+    undoAnnotate: () => {},
+    redoAnnotate: () => {},
+    undoRedact: () => {},
+    redoRedact: () => {},
+    deleteAnnotation: () => {},
+    deleteRedaction: () => {}
+  });
 
   // Edit Redact states
   const [redactTool, setRedactTool] = useState<RedactTool>("box");
@@ -1207,6 +1373,29 @@ export default function App() {
   const hoveredFaceIdRef = useRef<number | null>(null);
   hoveredFaceIdRef.current = hoveredFaceId;
 
+  // Depth Lens Blur states & caches
+  const [lensBlurAperture, setLensBlurAperture] = useState(DEFAULT_LENS_BLUR_PARAMS.aperturePct);
+  const [lensBlurFocusDepth, setLensBlurFocusDepth] = useState(DEFAULT_LENS_BLUR_PARAMS.focusDepthPct);
+  const [lensBlurFocusRange, setLensBlurFocusRange] = useState(DEFAULT_LENS_BLUR_PARAMS.focusRangePct);
+  const [lensBlurBokehBoost, setLensBlurBokehBoost] = useState(DEFAULT_LENS_BLUR_PARAMS.bokehBoostPct);
+  const [lensBlurShowDepthMap, setLensBlurShowDepthMap] = useState(false);
+  const [lensBlurFocusPoint, setLensBlurFocusPoint] = useState<{ x: number; y: number } | null>(null);
+  const [depthMapReady, setDepthMapReady] = useState(false);
+  const depthMapRef = useRef<{
+    depth: Float32Array;
+    width: number;
+    height: number;
+    imageVersion: number;
+  } | null>(null);
+  const lensBlurProxyRef = useRef<{
+    rgba: Uint8ClampedArray;
+    width: number;
+    height: number;
+    imageVersion: number;
+  } | null>(null);
+  const lensBlurRafRef = useRef<number | null>(null);
+  const lensBlurDraggingRef = useRef(false);
+
   // Cutout workspace states
   const [cutoutBackdrop, setCutoutBackdrop] = useState<CutoutBackdropMode>("transparent");
   const [cutoutSolidColor, setCutoutSolidColor] = useState("#ffffff");
@@ -1230,6 +1419,12 @@ export default function App() {
   const [cutoutBrushMode, setCutoutBrushMode] = useState<CutoutBrushMode>("keep");
   const [cutoutBrushSize, setCutoutBrushSize] = useState(24);
   const [cutoutInteractionMode, setCutoutInteractionMode] = useState<"transform" | "brush">("transform");
+  const [cutoutCanvasCategory, setCutoutCanvasCategory] = useState<CutoutCanvasPresetCategory>("marketplace");
+  const [cutoutCanvasPresetId, setCutoutCanvasPresetId] = useState<string>("original");
+  const [cutoutCanvasWidth, setCutoutCanvasWidth] = useState<number>(0);
+  const [cutoutCanvasHeight, setCutoutCanvasHeight] = useState<number>(0);
+  const [cutoutCanvasWidthDraft, setCutoutCanvasWidthDraft] = useState<string>("");
+  const [cutoutCanvasHeightDraft, setCutoutCanvasHeightDraft] = useState<string>("");
   const [cutoutTransform, setCutoutTransform] = useState<CutoutTransformOptions>(() => ({ ...DEFAULT_CUTOUT_TRANSFORM }));
   const [cutoutOutline, setCutoutOutline] = useState<CutoutOutlineOptions>(() => ({ ...DEFAULT_CUTOUT_OUTLINE }));
   const [cutoutTrim, setCutoutTrim] = useState<CutoutTrimOptions>(() => ({ ...DEFAULT_CUTOUT_TRIM }));
@@ -1281,7 +1476,9 @@ export default function App() {
     },
     transform: cutoutTransform,
     outline: cutoutOutline,
-    trim: cutoutTrim
+    trim: cutoutTrim,
+    outputWidth: cutoutCanvasPresetId !== "original" && cutoutCanvasWidth > 0 ? cutoutCanvasWidth : undefined,
+    outputHeight: cutoutCanvasPresetId !== "original" && cutoutCanvasHeight > 0 ? cutoutCanvasHeight : undefined
   };
 
   const [webGpuSupported, setWebGpuSupported] = useState(false);
@@ -1314,6 +1511,16 @@ export default function App() {
 
   const [showResult, setShowResult] = useState(false);
   const [comparisonSource, setComparisonSource] = useState<ComparisonSource>(null);
+  const comparisonSourceRef = useRef<ComparisonSource>(null);
+  comparisonSourceRef.current = comparisonSource;
+  const [snapshots, setSnapshots] = useState<ProjectSnapshot[]>([]);
+  const snapshotsRef = useRef<ProjectSnapshot[]>([]);
+  snapshotsRef.current = snapshots;
+  const [snapshotsOpen, setSnapshotsOpen] = useState(false);
+  const [snapshotCompare, setSnapshotCompare] = useState<SnapshotCompareState | null>(null);
+  const snapshotBeforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const snapshotAfterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [discardedBranchTip, setDiscardedBranchTip] = useState<DiscardedBranchTip | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<{
     targetTab: WorkspaceTab;
     draft: ActiveWorkspaceDraft;
@@ -1334,14 +1541,17 @@ export default function App() {
   const [cropRect, setCropRect] = useState<Rect | null>(null);
   const [cropPreset, setCropPreset] = useState<CropAspectPreset | null>("free");
   const [cropRatioOverride, setCropRatioOverride] = useState<number | null>(null);
-  const [showCropGrid, setShowCropGrid] = useState(true);
+  const [cropOverlayGuide, setCropOverlayGuide] = useState<CropOverlayGuide>(() => loadCropOverlayGuide());
   const [cropCursor, setCropCursor] = useState<string>("crosshair");
   const [cropWInput, setCropWInput] = useState("");
   const [cropHInput, setCropHInput] = useState("");
   const showMaskRef = useRef(showMask);
   showMaskRef.current = showMask;
-  const showCropGridRef = useRef(showCropGrid);
-  showCropGridRef.current = showCropGrid;
+  const cropOverlayGuideRef = useRef<CropOverlayGuide>(cropOverlayGuide);
+  cropOverlayGuideRef.current = cropOverlayGuide;
+  const lastActiveCropGuideRef = useRef<ActiveCropOverlayGuide>(
+    cropOverlayGuide !== "none" ? cropOverlayGuide : DEFAULT_CROP_OVERLAY_GUIDE
+  );
   const toolRef = useRef<Tool>(tool);
   toolRef.current = tool;
   const cropRectRef = useRef<Rect | null>(null);
@@ -1369,10 +1579,14 @@ export default function App() {
   const activeDrawingPointerIdRef = useRef<number | null>(null);
   const cancelAccidentalStrokeRef = useRef<() => void>(() => {});
   const openImageRef = useRef<(file?: File) => void>(() => {});
+  const openImageUrlRef = useRef<(rawUrl: string) => Promise<void>>(async () => {});
   const copyActiveImageRef = useRef<(sourceLabel?: string) => Promise<void>>(async () => {});
   const applyCropRef = useRef<() => void>(() => {});
   const cancelCropRef = useRef<() => void>(() => {});
   const nudgeCropRef = useRef<(dx: number, dy: number) => void>(() => {});
+  const swapCropOrientationRef = useRef<() => void>(() => {});
+  const cycleCropGuideRef = useRef<(direction: 1 | -1) => void>(() => {});
+  const toggleCropGuideRef = useRef<() => void>(() => {});
   const handleBackToEditorRef = useRef<() => void>(() => {});
 
   const syncHistoryFlags = useCallback(() => {
@@ -1422,6 +1636,7 @@ export default function App() {
       cutoutPreviewCtxRef.current.dispose();
       cutoutPreviewCtxRef.current = null;
     }
+    cutoutFullResScratchRef.current = null;
   }, []);
 
   const invalidateMaskProxy = useCallback(() => {
@@ -1483,6 +1698,8 @@ export default function App() {
   }, [committedDims, upscaleScale]);
 
   const clearEditPreviewCanvas = useCallback(() => {
+    geometryPreviewEpochRef.current += 1;
+    pendingGeometryPreviewRef.current = null;
     const preview = previewCanvas.current;
     if (!preview) return;
     const ctx = preview.getContext("2d");
@@ -1518,9 +1735,25 @@ export default function App() {
     setFocusedFaceId(null);
     setHoveredFaceId(null);
     setShowGlobalFaceDefaults(false);
+    if (lensBlurRafRef.current !== null) {
+      cancelAnimationFrame(lensBlurRafRef.current);
+      lensBlurRafRef.current = null;
+    }
+    depthMapRef.current = null;
+    lensBlurProxyRef.current = null;
+    lensBlurDraggingRef.current = false;
+    setDepthMapReady(false);
+    setLensBlurFocusPoint(null);
+    setLensBlurShowDepthMap(false);
     requestControllerRef.current?.postNotification({ type: "clearSegmentEmbedding" });
     if (maskWorkerRef.current) {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
+    }
+    geometryWorkerSourceKeysRef.current = { preview: null, apply: null };
+    geometryPreviewEpochRef.current += 1;
+    pendingGeometryPreviewRef.current = null;
+    if (geometryWorkerRef.current) {
+      geometryWorkerRef.current.postMessage({ type: "clearSourceImage" });
     }
   }, []);
 
@@ -1608,13 +1841,14 @@ export default function App() {
         },
         editStates: persistedStates,
         editStateIdx: stateIdx,
+        ...(snapshotsRef.current.length > 0 ? { snapshots: snapshotsRef.current } : {}),
         result:
           resultBlob && resultCanvas && resultCanvasRef.current === resultCanvas
             ? {
                 blob: resultBlob,
                 width: resultCanvas.width,
                 height: resultCanvas.height,
-                showResult: showResultRef.current
+                showResult: showResultRef.current && comparisonSourceRef.current !== "snapshot"
               }
             : undefined,
         thumbnailBlob: activeEntry.thumbBlob,
@@ -1629,9 +1863,19 @@ export default function App() {
         setActiveProjectId(doc.id);
         setSaveStatus("saved");
         await refreshProjectLibrary();
-        if (res.trimmedHistoryCount > 0) {
+        if (res.trimmedHistoryCount > 0 || (res.trimmedSnapshotCount ?? 0) > 0) {
+          const parts: string[] = [];
+          if (res.trimmedHistoryCount > 0) {
+            parts.push(
+              `${res.trimmedHistoryCount} older edit state${res.trimmedHistoryCount > 1 ? "s" : ""}`
+            );
+          }
+          if ((res.trimmedSnapshotCount ?? 0) > 0) {
+            const sc = res.trimmedSnapshotCount ?? 0;
+            parts.push(`${sc} unpinned checkpoint${sc > 1 ? "s" : ""}`);
+          }
           setMessage(
-            `Saved locally (trimmed ${res.trimmedHistoryCount} older edit snapshot${res.trimmedHistoryCount > 1 ? "s" : ""} to stay within browser storage budget).`
+            `Saved locally (trimmed ${parts.join(" and ")} to stay within browser storage budget).`
           );
         }
       } else {
@@ -1683,7 +1927,6 @@ export default function App() {
     const active = Boolean(next);
     setHasMask(active);
     if (!active) {
-      setAdjMaskOnly(false);
       setEnhanceMaskOnly(false);
     }
   }, []);
@@ -1981,6 +2224,29 @@ export default function App() {
       }
       cancelPreviewFrame();
       invalidateMaskProxy();
+      // Reset dedicated Edit local mask to match working canvas dimensions (isolated from Restore mask)
+      if (editMaskRafRef.current !== null) {
+        cancelAnimationFrame(editMaskRafRef.current);
+        editMaskRafRef.current = null;
+      }
+      editMaskBaseCanvasRef.current = null;
+      editMaskCanvasRef.current = null;
+      editMaskCheckpointRef.current = null;
+      editMaskBoundsRef.current = null;
+      editMaskCommandsRef.current = [];
+      editMaskCommandIdxRef.current = 0;
+      editLinearGradientRef.current = null;
+      editRadialGradientRef.current = null;
+      editMaskFeatherRef.current = 0;
+      editMaskFeatherCommittedRef.current = 0;
+      editMaskDragRef.current = null;
+      setEditLinearGradient(null);
+      setEditRadialGradient(null);
+      setEditMaskFeather(0);
+      setHasEditMask(false);
+      setEditMaskCanUndo(false);
+      setEditMaskCanRedo(false);
+      setEditMaskVersion(v => v + 1);
       setDocVersion(v => v + 1);
       disposeCutoutPreviewContext();
       cutoutSourceCanvasRef.current = null;
@@ -1991,6 +2257,7 @@ export default function App() {
       cutoutHasTouchupRef.current = false;
       cutoutFullResDirtyRef.current = false;
       cutoutBlurCacheRef.current = null;
+      cutoutFullResScratchRef.current = null;
       resetCutoutHistory();
       setCutoutActive(false);
       setCutoutHasTouchup(false);
@@ -2021,6 +2288,7 @@ export default function App() {
       setAnnotateCanUndo(false);
       setAnnotateCanRedo(false);
       annotateDragRef.current = null;
+      annotateSliderDirtyRef.current = false;
       redactRegionsRef.current = [];
       setRedactRegions([]);
       redactSelectedIdRef.current = null;
@@ -2063,6 +2331,23 @@ export default function App() {
       snap.width = source.width;
       snap.height = source.height;
       snap.getContext("2d")!.drawImage(source, 0, 0);
+
+      const redoCount = docStatesRef.current.length - 1 - docStateIdxRef.current;
+      if (redoCount >= 2 && snapshotsRef.current.length < MAX_PROJECT_SNAPSHOTS) {
+        const redoTip = docStatesRef.current[docStatesRef.current.length - 1];
+        if (redoTip?.canvas && redoTip.canvas.width > 0 && redoTip.canvas.height > 0) {
+          const tipClone = document.createElement("canvas");
+          tipClone.width = redoTip.canvas.width;
+          tipClone.height = redoTip.canvas.height;
+          tipClone.getContext("2d")!.drawImage(redoTip.canvas, 0, 0);
+          setDiscardedBranchTip({
+            canvas: tipClone,
+            crop: redoTip.crop,
+            op: redoTip.op,
+            redoCount
+          });
+        }
+      }
 
       const next = docStatesRef.current.slice(0, docStateIdxRef.current + 1);
       next.push({ canvas: snap, crop, op });
@@ -2198,6 +2483,244 @@ export default function App() {
     !geometryShowBefore &&
     (hasGeometryDraft || dewarpEnabled || horizonMode);
 
+  const getGeometryWorker = useCallback((): Worker => {
+    if (!geometryWorkerRef.current) {
+      geometryWorkerRef.current = new Worker(
+        new URL("./worker/geometryWorker.ts", import.meta.url),
+        { type: "module" }
+      );
+    }
+    return geometryWorkerRef.current;
+  }, []);
+
+  const getGeometryPreviewScratch = useCallback((): WarpCanvasScratch => {
+    if (!geometryPreviewScratchRef.current) {
+      geometryPreviewScratchRef.current = {
+        canvas: document.createElement("canvas"),
+        imageData: null
+      };
+    }
+    return geometryPreviewScratchRef.current;
+  }, []);
+
+  const syncGeometryWorkerSource = useCallback(
+    (worker: Worker, slot: GeometrySourceSlot, canvas: HTMLCanvasElement, sourceKey: string) => {
+      if (geometryWorkerSourceKeysRef.current[slot] === sourceKey) return;
+      const imgData = canvas
+        .getContext("2d", { willReadFrequently: true })!
+        .getImageData(0, 0, canvas.width, canvas.height);
+      const buffer = imgData.data.buffer;
+      worker.postMessage(
+        {
+          type: "setSourceImage",
+          slot,
+          sourceKey,
+          imageRgba: buffer,
+          width: imgData.width,
+          height: imgData.height
+        },
+        [buffer]
+      );
+      geometryWorkerSourceKeysRef.current[slot] = sourceKey;
+    },
+    []
+  );
+
+  const runGeometryWorkerWarp = useCallback(
+    (
+      slot: GeometrySourceSlot,
+      sourceCanvas: HTMLCanvasElement,
+      sourceKey: string,
+      dstToSrc: Matrix3x3,
+      outWidth: number,
+      outHeight: number,
+      requestId: number,
+      recycleBuffer?: ArrayBuffer | null,
+      retried = false
+    ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> => {
+      return new Promise((resolve, reject) => {
+        const worker = getGeometryWorker();
+        syncGeometryWorkerSource(worker, slot, sourceCanvas, sourceKey);
+        const onMessage = (event: MessageEvent<GeometryWorkerResponse>) => {
+          const msg = event.data;
+          if (msg.requestId !== requestId) return;
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          if (msg.type === "warpResult") {
+            resolve({ rgba: msg.rgba, width: msg.width, height: msg.height });
+          } else if (msg.type === "error") {
+            if (msg.code === "SOURCE_MISMATCH" && !retried) {
+              geometryWorkerSourceKeysRef.current[slot] = null;
+              const retryId = ++geometryReqIdRef.current;
+              if (slot === "preview" && geometryPreviewActiveReqIdRef.current === requestId) {
+                geometryPreviewActiveReqIdRef.current = retryId;
+              }
+              runGeometryWorkerWarp(
+                slot,
+                sourceCanvas,
+                sourceKey,
+                dstToSrc,
+                outWidth,
+                outHeight,
+                retryId,
+                null,
+                true
+              ).then(resolve, reject);
+            } else {
+              reject(new Error(msg.message));
+            }
+          }
+        };
+        const onError = (err: ErrorEvent) => {
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          reject(new Error(err.message || "Geometry worker error"));
+        };
+        worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", onError);
+
+        const outW = Math.max(1, Math.round(outWidth));
+        const outH = Math.max(1, Math.round(outHeight));
+        const expectedBytes = outW * outH * 4;
+        const canRecycle = Boolean(recycleBuffer && recycleBuffer.byteLength === expectedBytes);
+        const payload = canRecycle
+          ? {
+              type: "warp" as const,
+              requestId,
+              slot,
+              sourceKey,
+              dstToSrc,
+              outWidth: outW,
+              outHeight: outH,
+              recycleBuffer: recycleBuffer!
+            }
+          : {
+              type: "warp" as const,
+              requestId,
+              slot,
+              sourceKey,
+              dstToSrc,
+              outWidth: outW,
+              outHeight: outH
+            };
+        if (canRecycle) {
+          worker.postMessage(payload, [recycleBuffer!]);
+        } else {
+          worker.postMessage(payload);
+        }
+      });
+    },
+    [getGeometryWorker, syncGeometryWorkerSource]
+  );
+
+  const drawGeometryResultToPreview = useCallback(
+    (finalPreview: HTMLCanvasElement, baseWidth: number, baseHeight: number, activeGeo: boolean) => {
+      const currentPreview = previewCanvas.current;
+      if (!currentPreview) return;
+      if (currentPreview.width !== baseWidth || currentPreview.height !== baseHeight) {
+        currentPreview.width = baseWidth;
+        currentPreview.height = baseHeight;
+      }
+      const pCtx = currentPreview.getContext("2d", { willReadFrequently: true })!;
+      pCtx.imageSmoothingEnabled = true;
+      pCtx.imageSmoothingQuality = "high";
+      pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
+
+      if (activeGeo) {
+        // Aspect-fit centered inside previewCanvas so non-uniform inscribed crops and expanded boxes never distort
+        const fitScale = Math.min(
+          currentPreview.width / Math.max(1, finalPreview.width),
+          currentPreview.height / Math.max(1, finalPreview.height)
+        );
+        const drawW = finalPreview.width * fitScale;
+        const drawH = finalPreview.height * fitScale;
+        const drawX = (currentPreview.width - drawW) / 2;
+        const drawY = (currentPreview.height - drawH) / 2;
+        pCtx.drawImage(
+          finalPreview,
+          0,
+          0,
+          finalPreview.width,
+          finalPreview.height,
+          drawX,
+          drawY,
+          drawW,
+          drawH
+        );
+      } else {
+        pCtx.drawImage(
+          finalPreview,
+          0,
+          0,
+          finalPreview.width,
+          finalPreview.height,
+          0,
+          0,
+          currentPreview.width,
+          currentPreview.height
+        );
+      }
+    },
+    []
+  );
+
+  const flushPendingGeometryPreview = useCallback(async () => {
+    if (geometryPreviewInFlightRef.current) return;
+    const job = pendingGeometryPreviewRef.current;
+    if (!job) return;
+    pendingGeometryPreviewRef.current = null;
+    if (job.epoch !== geometryPreviewEpochRef.current) return;
+
+    geometryPreviewInFlightRef.current = true;
+    const requestId = ++geometryReqIdRef.current;
+    geometryPreviewActiveReqIdRef.current = requestId;
+
+    const recycleBuf = geometryPreviewRecycleBufRef.current;
+    const expectedBytes =
+      Math.max(1, Math.round(job.outWidth)) * Math.max(1, Math.round(job.outHeight)) * 4;
+    const passedRecycle = recycleBuf && recycleBuf.byteLength === expectedBytes ? recycleBuf : null;
+    if (passedRecycle) {
+      geometryPreviewRecycleBufRef.current = null;
+    }
+
+    try {
+      const res = await runGeometryWorkerWarp(
+        "preview",
+        job.sourceCanvas,
+        job.sourceKey,
+        job.dstToSrc,
+        job.outWidth,
+        job.outHeight,
+        requestId,
+        passedRecycle
+      );
+      if (job.epoch !== geometryPreviewEpochRef.current) {
+        geometryPreviewRecycleBufRef.current = res.rgba;
+        return;
+      }
+      const scratch = getGeometryPreviewScratch();
+      if (scratch.canvas.width !== res.width || scratch.canvas.height !== res.height) {
+        scratch.canvas.width = res.width;
+        scratch.canvas.height = res.height;
+      }
+      const sCtx = scratch.canvas.getContext("2d", { willReadFrequently: true })!;
+      sCtx.putImageData(
+        new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+        0,
+        0
+      );
+      geometryPreviewRecycleBufRef.current = res.rgba;
+      drawGeometryResultToPreview(scratch.canvas, job.baseWidth, job.baseHeight, true);
+    } catch {
+      // Ignore stale or transient worker preview errors
+    } finally {
+      geometryPreviewInFlightRef.current = false;
+      if (pendingGeometryPreviewRef.current) {
+        void flushPendingGeometryPreview();
+      }
+    }
+  }, [drawGeometryResultToPreview, getGeometryPreviewScratch, runGeometryWorkerWarp]);
+
   // Live preview of ALL Edit adjustments and Geometry transforms on a dedicated non-destructive preview canvas layer
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) {
@@ -2249,6 +2772,7 @@ export default function App() {
       );
 
       let sourceForGeo: HTMLCanvasElement | null = null;
+      let geoSourceKey = `preview:${docVersion}:${width}x${height}`;
       if (activeAdj) {
         if (!previewCtxRef.current) {
           previewCtxRef.current = createPreviewAdjustmentContext();
@@ -2256,12 +2780,34 @@ export default function App() {
         previewCtxRef.current.syncSource(currentState.canvas, width, height);
         const preview = previewCtxRef.current.render(
           adj,
-          adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
+          hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
         );
         if (!preview) return;
         const outBuf = previewCtxRef.current.outputBuffer;
         if (outBuf) {
           setHistogram(computeHistogram(outBuf));
+        }
+        const prevMeta = geometryAdjSourceMetaRef.current;
+        if (
+          !prevMeta ||
+          prevMeta.adj !== adj ||
+          prevMeta.hasEditMask !== hasEditMask ||
+          prevMeta.docVersion !== docVersion ||
+          prevMeta.width !== width ||
+          prevMeta.height !== height
+        ) {
+          const nextRev = (prevMeta?.rev ?? 0) + 1;
+          geometryAdjSourceMetaRef.current = {
+            adj,
+            hasEditMask,
+            docVersion,
+            width,
+            height,
+            rev: nextRev
+          };
+          geoSourceKey = `preview-adj:${docVersion}:${maskVersion}:${lutCacheVersion}:${nextRev}:${width}x${height}`;
+        } else {
+          geoSourceKey = `preview-adj:${docVersion}:${maskVersion}:${lutCacheVersion}:${prevMeta.rev}:${width}x${height}`;
         }
         sourceForGeo = preview;
       } else {
@@ -2293,7 +2839,6 @@ export default function App() {
 
       if (!sourceForGeo) return;
 
-      let finalPreview: HTMLCanvasElement = sourceForGeo;
       if (activeGeo) {
         const scaleX = sourceForGeo.width / Math.max(1, currentState.canvas.width);
         const scaleY = sourceForGeo.height / Math.max(1, currentState.canvas.height);
@@ -2311,57 +2856,54 @@ export default function App() {
           return;
         }
         setGeometryError(null);
-        finalPreview = warpPerspectiveCanvas(
-          sourceForGeo,
-          composed.dstToSrc,
-          composed.outWidth,
-          composed.outHeight
-        );
+
+        const isPureAffine = isAffineHomography(composed.srcToDst);
+        if (isPureAffine || typeof Worker === "undefined") {
+          // Cancel any stale projective worker preview before painting synchronously
+          geometryPreviewEpochRef.current += 1;
+          pendingGeometryPreviewRef.current = null;
+          const warpedPreview = warpPerspectiveCanvas(
+            sourceForGeo,
+            composed.dstToSrc,
+            composed.outWidth,
+            composed.outHeight,
+            {
+              srcToDst: composed.srcToDst,
+              scratch: getGeometryPreviewScratch()
+            }
+          );
+          drawGeometryResultToPreview(
+            warpedPreview,
+            currentState.canvas.width,
+            currentState.canvas.height,
+            true
+          );
+          return;
+        }
+
+        // Projective preview: coalesce in single-flight geometry worker
+        pendingGeometryPreviewRef.current = {
+          sourceCanvas: sourceForGeo,
+          sourceKey: geoSourceKey,
+          dstToSrc: composed.dstToSrc,
+          outWidth: composed.outWidth,
+          outHeight: composed.outHeight,
+          baseWidth: currentState.canvas.width,
+          baseHeight: currentState.canvas.height,
+          epoch: geometryPreviewEpochRef.current
+        };
+        void flushPendingGeometryPreview();
+        return;
       }
 
-      if (currentPreview.width !== currentState.canvas.width || currentPreview.height !== currentState.canvas.height) {
-        currentPreview.width = currentState.canvas.width;
-        currentPreview.height = currentState.canvas.height;
-      }
-      const pCtx = currentPreview.getContext("2d", { willReadFrequently: true })!;
-      pCtx.imageSmoothingEnabled = true;
-      pCtx.imageSmoothingQuality = "high";
-      pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
-
-      if (activeGeo) {
-        // Aspect-fit centered inside previewCanvas so non-uniform inscribed crops and expanded boxes never distort
-        const fitScale = Math.min(
-          currentPreview.width / Math.max(1, finalPreview.width),
-          currentPreview.height / Math.max(1, finalPreview.height)
-        );
-        const drawW = finalPreview.width * fitScale;
-        const drawH = finalPreview.height * fitScale;
-        const drawX = (currentPreview.width - drawW) / 2;
-        const drawY = (currentPreview.height - drawH) / 2;
-        pCtx.drawImage(
-          finalPreview,
-          0,
-          0,
-          finalPreview.width,
-          finalPreview.height,
-          drawX,
-          drawY,
-          drawW,
-          drawH
-        );
-      } else {
-        pCtx.drawImage(
-          finalPreview,
-          0,
-          0,
-          finalPreview.width,
-          finalPreview.height,
-          0,
-          0,
-          currentPreview.width,
-          currentPreview.height
-        );
-      }
+      geometryPreviewEpochRef.current += 1;
+      pendingGeometryPreviewRef.current = null;
+      drawGeometryResultToPreview(
+        sourceForGeo,
+        currentState.canvas.width,
+        currentState.canvas.height,
+        false
+      );
     });
 
     return () => {
@@ -2369,7 +2911,8 @@ export default function App() {
     };
   }, [
     adj,
-    adjMaskOnly,
+    hasEditMask,
+    editMaskVersion,
     editShowBefore,
     hasGeometryDraft,
     geometryShowBefore,
@@ -2386,7 +2929,10 @@ export default function App() {
     maskVersion,
     lutCacheVersion,
     cancelPreviewFrame,
-    clearEditPreviewCanvas
+    clearEditPreviewCanvas,
+    drawGeometryResultToPreview,
+    flushPendingGeometryPreview,
+    getGeometryPreviewScratch
   ]);
 
   // Hydrate persistent IndexedDB 3D LUT library into synchronous memory cache on startup
@@ -2413,10 +2959,17 @@ export default function App() {
       cutoutHasTouchupRef.current = false;
       cutoutFullResDirtyRef.current = false;
       cutoutBlurCacheRef.current = null;
+      cutoutFullResScratchRef.current = null;
       cutoutLastPtRef.current = null;
       cutoutTransformDragRef.current = null;
       cutoutSnapGuidesRef.current = { x: false, y: false };
+      cutoutTransformManualRef.current = false;
       resetCutoutHistory();
+      setCutoutCanvasPresetId("original");
+      setCutoutCanvasWidth(0);
+      setCutoutCanvasHeight(0);
+      setCutoutCanvasWidthDraft("");
+      setCutoutCanvasHeightDraft("");
       setCutoutTransform({ ...DEFAULT_CUTOUT_TRANSFORM });
       setCutoutActive(false);
       setCutoutHasTouchup(false);
@@ -2435,6 +2988,10 @@ export default function App() {
           const ctx = base.getContext("2d", { willReadFrequently: true })!;
           ctx.clearRect(0, 0, base.width, base.height);
           ctx.drawImage(state.canvas, 0, 0);
+          if (overlayCanvas.current) {
+            overlayCanvas.current.width = state.canvas.width;
+            overlayCanvas.current.height = state.canvas.height;
+          }
           invalidateSourceImageCache();
         }
         if (!preserveResult) {
@@ -2479,6 +3036,21 @@ export default function App() {
         decontaminateVal
       );
       if (!preview) return;
+
+      const currentOpts = cutoutOptionsRef.current;
+      const targetW =
+        currentOpts.outputWidth && currentOpts.outputWidth > 0 ? Math.round(currentOpts.outputWidth) : srcCanvas.width;
+      const targetH =
+        currentOpts.outputHeight && currentOpts.outputHeight > 0 ? Math.round(currentOpts.outputHeight) : srcCanvas.height;
+
+      if (base.width !== targetW || base.height !== targetH) {
+        base.width = targetW;
+        base.height = targetH;
+      }
+      if (overlayCanvas.current && (overlayCanvas.current.width !== targetW || overlayCanvas.current.height !== targetH)) {
+        overlayCanvas.current.width = targetW;
+        overlayCanvas.current.height = targetH;
+      }
 
       const baseCtx = base.getContext("2d", { willReadFrequently: true })!;
       baseCtx.imageSmoothingEnabled = true;
@@ -2600,58 +3172,135 @@ export default function App() {
 
       const refinedMatte = refineAlphaMatte(rawAlpha, w, h, thresholdVal, featherVal, touchupRgba, shiftEdgeVal);
       const currentOptions = cutoutOptionsRef.current;
+      const outW =
+        currentOptions.outputWidth && currentOptions.outputWidth > 0
+          ? Math.round(currentOptions.outputWidth)
+          : w;
+      const outH =
+        currentOptions.outputHeight && currentOptions.outputHeight > 0
+          ? Math.round(currentOptions.outputHeight)
+          : h;
       let backgroundRgba: Uint8ClampedArray | undefined;
 
       if (currentOptions.backdrop.mode === "blur") {
         const blurRadius = currentOptions.backdrop.blurRadius ?? 14;
         const cached = cutoutBlurCacheRef.current;
-        if (cached && cached.source === srcRgba && cached.radius === blurRadius) {
+        if (cached && cached.source === srcRgba && cached.radius === blurRadius && cached.w === outW && cached.h === outH) {
           backgroundRgba = cached.rgba;
         } else {
-          backgroundRgba = blurRgba(srcRgba, w, h, blurRadius);
-          cutoutBlurCacheRef.current = { source: srcRgba, radius: blurRadius, rgba: backgroundRgba };
+          let blurInput = srcRgba;
+          if (outW !== w || outH !== h) {
+            const fitted = document.createElement("canvas");
+            fitted.width = outW;
+            fitted.height = outH;
+            const fctx = fitted.getContext("2d", { willReadFrequently: true })!;
+            const coverScale = Math.max(outW / Math.max(1, w), outH / Math.max(1, h));
+            const drawW = w * coverScale;
+            const drawH = h * coverScale;
+            const dx = (outW - drawW) / 2;
+            const dy = (outH - drawH) / 2;
+            fctx.imageSmoothingEnabled = true;
+            fctx.imageSmoothingQuality = "high";
+            fctx.drawImage(srcCanvas, dx, dy, drawW, drawH);
+            blurInput = new Uint8ClampedArray(fctx.getImageData(0, 0, outW, outH).data);
+          }
+          backgroundRgba = blurRgba(blurInput, outW, outH, blurRadius);
+          cutoutBlurCacheRef.current = { source: srcRgba, radius: blurRadius, w: outW, h: outH, rgba: backgroundRgba };
         }
       } else if (currentOptions.backdrop.mode === "image" && cutoutBgSourceRef.current) {
         const bgSrc = cutoutBgSourceRef.current;
         const cached = cutoutBgScaledRef.current;
-        if (cached && cached.source === bgSrc && cached.w === w && cached.h === h) {
+        if (cached && cached.source === bgSrc && cached.w === outW && cached.h === outH) {
           backgroundRgba = cached.rgba;
         } else {
           const scaled = document.createElement("canvas");
-          scaled.width = w;
-          scaled.height = h;
+          scaled.width = outW;
+          scaled.height = outH;
           const sctx = scaled.getContext("2d", { willReadFrequently: true })!;
           // Cover-fit uploaded background image to working canvas dimensions
-          const scale = Math.max(w / Math.max(1, bgSrc.width), h / Math.max(1, bgSrc.height));
+          const scale = Math.max(outW / Math.max(1, bgSrc.width), outH / Math.max(1, bgSrc.height));
           const drawW = bgSrc.width * scale;
           const drawH = bgSrc.height * scale;
-          const dx = (w - drawW) / 2;
-          const dy = (h - drawH) / 2;
+          const dx = (outW - drawW) / 2;
+          const dy = (outH - drawH) / 2;
           sctx.imageSmoothingEnabled = true;
           sctx.imageSmoothingQuality = "high";
           sctx.drawImage(bgSrc, dx, dy, drawW, drawH);
-          backgroundRgba = new Uint8ClampedArray(sctx.getImageData(0, 0, w, h).data);
-          cutoutBgScaledRef.current = { source: bgSrc, w, h, rgba: backgroundRgba };
+          backgroundRgba = new Uint8ClampedArray(sctx.getImageData(0, 0, outW, outH).data);
+          cutoutBgScaledRef.current = { source: bgSrc, w: outW, h: outH, rgba: backgroundRgba };
         }
       }
 
       const fgRgba =
         decontaminateVal > 0 ? decontaminateForegroundRgba(srcRgba, refinedMatte, w, h, decontaminateVal) : srcRgba;
-      const composited = compositeCutoutResult(fgRgba, refinedMatte, w, h, {
-        backdrop: { ...currentOptions.backdrop, backgroundRgba },
-        shadow: currentOptions.shadow,
-        transform: currentOptions.transform,
-        outline: currentOptions.outline,
-        trim: currentOptions.trim
-      });
-      const outW = composited.width;
-      const outH = composited.height;
-      const imgData = new ImageData(new Uint8ClampedArray(composited.rgba), outW, outH);
+      const scratchW = currentOptions.outputWidth ?? w;
+      const scratchH = currentOptions.outputHeight ?? h;
+      let fullResEntry = cutoutFullResScratchRef.current;
+      if (!fullResEntry || fullResEntry.w !== scratchW || fullResEntry.h !== scratchH) {
+        fullResEntry = { w: scratchW, h: scratchH, scratch: {} };
+        cutoutFullResScratchRef.current = fullResEntry;
+      }
+      const fullResScratch = fullResEntry.scratch;
+      const total = scratchW * scratchH;
+      const maxDim = Math.max(scratchW, scratchH);
+      const outlineActive = Boolean(
+        currentOptions.outline &&
+        currentOptions.outline.enabled &&
+        currentOptions.outline.width > 0 &&
+        currentOptions.outline.opacity > 0
+      );
+      const shadowActive = Boolean(
+        currentOptions.shadow &&
+        currentOptions.shadow.enabled &&
+        currentOptions.shadow.opacity > 0
+      );
+      const transformActive = !isIdentityCutoutTransform(currentOptions.transform);
+      const isCustomOut = scratchW !== w || scratchH !== h;
 
-      if (!cutoutPreviewCanvasRef.current || cutoutPreviewCanvasRef.current.width !== outW || cutoutPreviewCanvasRef.current.height !== outH) {
+      if (outlineActive) {
+        if (!fullResScratch.edtGrid) fullResScratch.edtGrid = new Float32Array(total);
+        if (!fullResScratch.edtTmp) fullResScratch.edtTmp = new Float32Array(total);
+        if (!fullResScratch.edtV) fullResScratch.edtV = new Int32Array(maxDim);
+        if (!fullResScratch.edtZ) fullResScratch.edtZ = new Float32Array(maxDim + 1);
+        if (!fullResScratch.outlineAlpha) fullResScratch.outlineAlpha = new Uint8ClampedArray(total);
+      }
+      if (shadowActive) {
+        if (!fullResScratch.shadowAlpha) fullResScratch.shadowAlpha = new Uint8ClampedArray(total);
+        if (!fullResScratch.blurTmp) fullResScratch.blurTmp = new Uint8ClampedArray(total);
+        if (!fullResScratch.blurDst) fullResScratch.blurDst = new Uint8ClampedArray(total);
+        if (outlineActive && !fullResScratch.silhouetteMatte) {
+          fullResScratch.silhouetteMatte = new Uint8ClampedArray(total);
+        }
+      }
+      if (transformActive || isCustomOut) {
+        if (!fullResScratch.transformedRgba) fullResScratch.transformedRgba = new Uint8ClampedArray(total * 4);
+        if (!fullResScratch.transformedMatte) fullResScratch.transformedMatte = new Uint8ClampedArray(total);
+      }
+
+      const composited = compositeCutoutResult(
+        fgRgba,
+        refinedMatte,
+        w,
+        h,
+        {
+          backdrop: { ...currentOptions.backdrop, backgroundRgba },
+          shadow: currentOptions.shadow,
+          transform: currentOptions.transform,
+          outline: currentOptions.outline,
+          trim: currentOptions.trim,
+          outputWidth: currentOptions.outputWidth,
+          outputHeight: currentOptions.outputHeight
+        },
+        fullResScratch
+      );
+      const finalW = composited.width;
+      const finalH = composited.height;
+      const imgData = new ImageData(new Uint8ClampedArray(composited.rgba), finalW, finalH);
+
+      if (!cutoutPreviewCanvasRef.current || cutoutPreviewCanvasRef.current.width !== finalW || cutoutPreviewCanvasRef.current.height !== finalH) {
         const preview = document.createElement("canvas");
-        preview.width = outW;
-        preview.height = outH;
+        preview.width = finalW;
+        preview.height = finalH;
         cutoutPreviewCanvasRef.current = preview;
       }
       cutoutPreviewCanvasRef.current.getContext("2d", { willReadFrequently: true })!.putImageData(imgData, 0, 0);
@@ -2706,6 +3355,9 @@ export default function App() {
     cutoutTransform,
     cutoutOutline,
     cutoutTrim,
+    cutoutCanvasPresetId,
+    cutoutCanvasWidth,
+    cutoutCanvasHeight,
     workspace,
     cutoutActive,
     showResult,
@@ -2756,7 +3408,7 @@ export default function App() {
     } else {
       paintOverlay(null);
     }
-  }, [showMask, fileName, paintOverlay, cropMode, showCropGrid, zoom]);
+  }, [showMask, fileName, paintOverlay, cropMode, cropOverlayGuide, zoom]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2821,11 +3473,30 @@ export default function App() {
       requestControllerRef.current?.dispose();
       requestControllerRef.current = null;
       maskWorkerRef.current?.terminate();
+      pendingGeometryPreviewRef.current = null;
+      geometryPreviewInFlightRef.current = false;
+      geometryPreviewEpochRef.current += 1;
+      geometryPreviewRecycleBufRef.current = null;
+      geometryPreviewScratchRef.current = null;
+      geometryWorkerSourceKeysRef.current = { preview: null, apply: null };
+      geometryWorkerRef.current?.terminate();
+      geometryWorkerRef.current = null;
       beforeCanvasRef.current = null;
       setResultCanvas(null);
       for (const item of batchItemsRef.current) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.outputThumbnailUrl) URL.revokeObjectURL(item.outputThumbnailUrl);
+      }
+      if (batchRemoveUndoTimerRef.current !== null) {
+        window.clearTimeout(batchRemoveUndoTimerRef.current);
+        batchRemoveUndoTimerRef.current = null;
+      }
+      if (batchRemoveUndoRef.current) {
+        for (const entry of batchRemoveUndoRef.current.entries) {
+          if (entry.item.thumbnailUrl) URL.revokeObjectURL(entry.item.thumbnailUrl);
+          if (entry.item.outputThumbnailUrl) URL.revokeObjectURL(entry.item.outputThumbnailUrl);
+        }
+        batchRemoveUndoRef.current = null;
       }
     };
   }, [disposeCutoutPreviewContext, disposePreviewContext]);
@@ -2979,6 +3650,27 @@ export default function App() {
           applyCropRef.current();
           return;
         }
+        const cropAction = resolveCropShortcut(e, singleKeyShortcutMode);
+        if (cropAction === "swap-orientation") {
+          e.preventDefault();
+          swapCropOrientationRef.current();
+          return;
+        }
+        if (cropAction === "cycle-guide-next") {
+          e.preventDefault();
+          cycleCropGuideRef.current(1);
+          return;
+        }
+        if (cropAction === "cycle-guide-prev") {
+          e.preventDefault();
+          cycleCropGuideRef.current(-1);
+          return;
+        }
+        if (cropAction === "toggle-guide") {
+          e.preventDefault();
+          toggleCropGuideRef.current();
+          return;
+        }
         const step = e.shiftKey ? 10 : 1;
         if (e.key === "ArrowLeft") {
           e.preventDefault();
@@ -3001,6 +3693,30 @@ export default function App() {
           return;
         }
       }
+      if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isEditableTarget(activeEl) &&
+        !(busy || batchRunning) &&
+        !showExport &&
+        !showProjectsDrawer &&
+        !(showResult || showResultRef.current) &&
+        workspace === "edit" &&
+        Boolean(fileName)
+      ) {
+        if (activeEditSection === "annotate" && annotateSelectedIdRef.current) {
+          e.preventDefault();
+          annotateRedactActionsRef.current.deleteAnnotation();
+          return;
+        }
+        if (activeEditSection === "redact" && redactSelectedIdRef.current) {
+          e.preventDefault();
+          annotateRedactActionsRef.current.deleteRedaction();
+          return;
+        }
+      }
       if (e.code === "Space" && Boolean(fileName) && !showExport && !showProjectsDrawer && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
         if (!e.repeat) {
@@ -3019,6 +3735,30 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && (undoRedoKey === "z" || (undoRedoKey === "y" && !e.shiftKey))) {
         const direction: UndoRedoDirection = undoRedoKey === "y" || e.shiftKey ? "redo" : "undo";
         const resultOpen = showResult || showResultRef.current;
+        if (
+          workspace === "edit" &&
+          activeEditSection === "color" &&
+          editMaskTool !== null &&
+          !e.altKey &&
+          !(busy || batchRunning) &&
+          !showExport &&
+          !resultOpen
+        ) {
+          if (direction === "undo" && editMaskCommandIdxRef.current > 0) {
+            e.preventDefault();
+            undoEditMaskRef.current();
+            return;
+          }
+          if (direction === "redo" && editMaskCommandIdxRef.current < editMaskCommandsRef.current.length) {
+            e.preventDefault();
+            redoEditMaskRef.current();
+            return;
+          }
+        }
+        const isAnnotateStage = workspace === "edit" && activeEditSection === "annotate" && !resultOpen && Boolean(fileName);
+        const isRedactStage = workspace === "edit" && activeEditSection === "redact" && !resultOpen && Boolean(fileName);
+        const hasAnnotateDrafts = annotateItemsRef.current.length > 0;
+        const hasRedactDrafts = redactRegionsRef.current.length > 0;
         const action = resolveUndoRedoAction(direction, {
           workspace,
           tool,
@@ -3030,6 +3770,14 @@ export default function App() {
           cutoutActive,
           cutoutCommandIdx: cutoutCommandIdxRef.current,
           cutoutCommandCount: cutoutCommandsRef.current.length,
+          annotateActive: isAnnotateStage,
+          annotateHistoryIdx: annotateHistoryIdxRef.current,
+          annotateHistoryCount: annotateHistoryRef.current.length,
+          annotateHasDrafts: hasAnnotateDrafts,
+          redactActive: isRedactStage,
+          redactHistoryIdx: redactHistoryIdxRef.current,
+          redactHistoryCount: redactHistoryRef.current.length,
+          redactHasDrafts: hasRedactDrafts,
           docStateIdx: docStateIdxRef.current,
           docStateCount: docStatesRef.current.length,
           altKey: e.altKey
@@ -3040,8 +3788,24 @@ export default function App() {
           else if (action === "redo-mask") redo();
           else if (action === "undo-cutout") undoCutoutTouchup();
           else if (action === "redo-cutout") redoCutoutTouchup();
+          else if (action === "undo-annotate") annotateRedactActionsRef.current.undoAnnotate();
+          else if (action === "redo-annotate") annotateRedactActionsRef.current.redoAnnotate();
+          else if (action === "undo-redact") annotateRedactActionsRef.current.undoRedact();
+          else if (action === "redo-redact") annotateRedactActionsRef.current.redoRedact();
           else if (action === "undo-edit") undoEdit();
           else if (action === "redo-edit") redoEdit();
+        } else if (
+          workspace === "edit" &&
+          !e.altKey &&
+          direction === "undo" &&
+          !(busy || batchRunning) &&
+          !showExport &&
+          !resultOpen &&
+          (hasAnnotateDrafts || hasRedactDrafts) &&
+          docStateIdxRef.current > 0
+        ) {
+          e.preventDefault();
+          setMessage("No more stage steps to undo. Apply or cancel Annotate/Redact drafts before undoing document edits.");
         } else if (
           workspace === "restore" &&
           tool !== "clone" &&
@@ -3068,6 +3832,21 @@ export default function App() {
         setEyedropperTarget(null);
         setPresetEditorMode(null);
       } else if (!showExport && !showProjectsDrawer && workspace !== "batch" && !textActive) {
+        if (
+          Boolean(fileName) &&
+          !busy &&
+          ((workspace === "edit" && !showResult) || showResult) &&
+          resolveBeforeAfterShortcut(e, singleKeyShortcutMode)
+        ) {
+          e.preventDefault();
+          if (e.repeat) return;
+          if (showResult) {
+            setHoldingOriginal(v => !v);
+          } else {
+            setEditShowBefore(v => !v);
+          }
+          return;
+        }
         if (workspace === "restore" && Boolean(fileName) && !busy && !showResult) {
           const nextTool = resolveToolShortcut(e, singleKeyShortcutMode);
           if (nextTool) {
@@ -3178,6 +3957,7 @@ export default function App() {
     cropMode,
     cropRect,
     workspace,
+    activeEditSection,
     cutoutActive,
     showResult,
     eyedropperTarget,
@@ -3218,24 +3998,7 @@ export default function App() {
       const imageUrl = extractImageUrlFromClipboardEvent(e);
       if (imageUrl) {
         e.preventDefault();
-        const startDocId = docIdRef.current;
-        setStatus("loading");
-        setMessage("Fetching pasted image URL…");
-        void fetchImageFromUrl(imageUrl)
-          .then(fetchedFile => {
-            if (docIdRef.current !== startDocId) return;
-            openImageRef.current(fetchedFile);
-          })
-          .catch(error => {
-            if (docIdRef.current !== startDocId) return;
-            setStatus("error");
-            setMessage(
-              getClipboardErrorMessage(
-                error,
-                "Could not load image from URL. Copy or save the image directly instead."
-              )
-            );
-          });
+        void openImageUrlRef.current(imageUrl);
         return;
       }
       if (
@@ -3386,6 +4149,7 @@ export default function App() {
 
   function openImage(file?: File, bypassDraftGuard = false) {
     if (!file) return;
+    setUrlError(null);
     setPendingOversizedImage(null);
     if (isKromaArchiveFile(file)) {
       void importKromaArchive(file);
@@ -3499,6 +4263,13 @@ export default function App() {
       showResultRef.current = false;
       setShowResult(false);
       setComparisonSource(null);
+      setSnapshotCompare(null);
+      snapshotBeforeCanvasRef.current = null;
+      snapshotAfterCanvasRef.current = null;
+      snapshotsRef.current = [];
+      setSnapshots([]);
+      setSnapshotsOpen(false);
+      setDiscardedBranchTip(null);
       docStatesRef.current = [];
       docStateIdxRef.current = -1;
       pushDocumentState(docCanvas);
@@ -3575,9 +4346,36 @@ export default function App() {
     }
   }
 
-  async function handleOpenSample(sample: SampleImage) {
-    if (busy || loadingSampleId) return;
+  async function handleOpenImageUrl(rawUrl: string) {
+    const trimmed = rawUrl.trim();
+    if (!trimmed || busy || loadingSampleId || loadingUrl) return;
     const startDocId = docIdRef.current;
+    setLoadingUrl(true);
+    setUrlError(null);
+    setStatus("loading");
+    setMessage("Fetching image from URL…");
+    try {
+      const fetchedFile = await fetchImageFromUrl(trimmed);
+      if (docIdRef.current !== startDocId) return;
+      openImageRef.current(fetchedFile);
+    } catch (error) {
+      if (docIdRef.current !== startDocId) return;
+      const errorMessage = getClipboardErrorMessage(
+        error,
+        "Could not load image from URL. Copy or save the image directly instead."
+      );
+      setStatus("error");
+      setMessage(errorMessage);
+      setUrlError(errorMessage);
+    } finally {
+      setLoadingUrl(false);
+    }
+  }
+
+  async function handleOpenSample(sample: SampleImage) {
+    if (busy || loadingSampleId || loadingUrl) return;
+    const startDocId = docIdRef.current;
+    setUrlError(null);
     setLoadingSampleId(sample.id);
     setStatus("loading");
     setMessage(`Loading sample "${sample.label}"…`);
@@ -3628,6 +4426,13 @@ export default function App() {
     docStatesRef.current = restoredStates;
     docStateIdxRef.current = clampedStateIdx;
     deletedActiveProjectRef.current = false;
+    const restoredSnapshots = Array.isArray(session.snapshots) ? [...session.snapshots] : [];
+    snapshotsRef.current = restoredSnapshots;
+    setSnapshots(restoredSnapshots);
+    setSnapshotCompare(null);
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    setDiscardedBranchTip(null);
     docRef.current = {
       id: session.id,
       original: {
@@ -3710,10 +4515,17 @@ export default function App() {
     setMessage(successMessage);
   }
 
-  async function openSavedProject(id: string, bypassDraftGuard = false) {
+  async function openSavedProject(
+    id: string,
+    bypassDraftGuard = false,
+    targetSnapshotId?: string
+  ) {
     if (busy || projectBusyId || importingArchive) return;
     if (id === docRef.current?.id) {
       setShowProjectsDrawer(false);
+      if (targetSnapshotId) {
+        void handleRestoreSnapshot(targetSnapshotId);
+      }
       return;
     }
     if (!bypassDraftGuard && activeDrafts.length > 0) {
@@ -3753,6 +4565,9 @@ export default function App() {
         `Opened project ${session.document.original.fileName}.`
       );
       setShowProjectsDrawer(false);
+      if (targetSnapshotId) {
+        await handleRestoreSnapshot(targetSnapshotId);
+      }
     } catch (err) {
       setStatus("error");
       setMessage(
@@ -3782,6 +4597,12 @@ export default function App() {
     if (textActive) {
       setTextActive(false);
     }
+    if (annotateItemsRef.current.length > 0) {
+      resetAnnotateStage();
+    }
+    if (redactRegionsRef.current.length > 0) {
+      resetRedactStage();
+    }
     if (expandLeft + expandRight + expandTop + expandBottom > 0) {
       outpaintDragRef.current = null;
       setOutpaintDraftBorders(null);
@@ -3802,6 +4623,8 @@ export default function App() {
   }
 
   function commitActiveDrafts() {
+    const pendingAnnotations = [...annotateItemsRef.current];
+    const pendingRedactions = [...redactRegionsRef.current];
     if (cutoutActive) {
       useResultAsInput();
     }
@@ -3810,7 +4633,7 @@ export default function App() {
       if (state) {
         cancelPreviewFrame();
         clearEditPreviewCanvas();
-        const mask = adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null;
+        const mask = hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null;
         const out = applyCanvasAdjustments(state.canvas, adj, mask);
         pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
         setAdj(DEFAULT_ADJUSTMENTS);
@@ -3830,6 +4653,16 @@ export default function App() {
       applyText();
     } else if (textActive) {
       setTextActive(false);
+    }
+    if (pendingRedactions.some(r => r.active)) {
+      redactRegionsRef.current = pendingRedactions;
+      applyRedactions();
+    } else if (pendingRedactions.length > 0) {
+      resetRedactStage();
+    }
+    if (pendingAnnotations.length > 0) {
+      annotateItemsRef.current = pendingAnnotations;
+      applyAnnotations();
     }
     if (expandLeft + expandRight + expandTop + expandBottom > 0) {
       setExpandLeft(0);
@@ -4082,16 +4915,8 @@ export default function App() {
     if (showResult && resultCanvasRef.current) {
       return resultCanvasRef.current;
     }
-    if (hasEditPreview) {
-      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
-      if (base) {
-        return applyCanvasAdjustments(
-          base,
-          adj,
-          adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
-        );
-      }
-      return null;
+    if (hasLiveEditOutput) {
+      return buildLiveEditExportCanvas();
     }
     return imageCanvas.current;
   }
@@ -4142,6 +4967,7 @@ export default function App() {
   }
 
   openImageRef.current = openImage;
+  openImageUrlRef.current = handleOpenImageUrl;
   copyActiveImageRef.current = copyActiveImage;
 
   function pointerPosition(e: React.PointerEvent<HTMLCanvasElement>): Point {
@@ -4182,7 +5008,7 @@ export default function App() {
     ch: number,
     r: Rect,
     renderedScale: number = getOverlayRenderedScale(),
-    showGrid: boolean = showCropGridRef.current
+    guide: CropOverlayGuide = cropOverlayGuideRef.current
   ) {
     const invScale = 1 / Math.max(0.01, renderedScale);
     ctx.save();
@@ -4190,22 +5016,15 @@ export default function App() {
     ctx.fillRect(0, 0, cw, ch);
     ctx.clearRect(r.x, r.y, r.w, r.h);
 
-    if (showGrid && r.w >= MIN_CROP_SIZE && r.h >= MIN_CROP_SIZE) {
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+    const guideSegments = getCropGuideSegments(r, guide);
+    if (guideSegments.length > 0) {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.32)";
       ctx.lineWidth = Math.max(0.75, invScale);
       ctx.beginPath();
-      const x1 = r.x + r.w / 3;
-      const x2 = r.x + (r.w * 2) / 3;
-      const y1 = r.y + r.h / 3;
-      const y2 = r.y + (r.h * 2) / 3;
-      ctx.moveTo(x1, r.y);
-      ctx.lineTo(x1, r.y + r.h);
-      ctx.moveTo(x2, r.y);
-      ctx.lineTo(x2, r.y + r.h);
-      ctx.moveTo(r.x, y1);
-      ctx.lineTo(r.x + r.w, y1);
-      ctx.moveTo(r.x, y2);
-      ctx.lineTo(r.x + r.w, y2);
+      for (const seg of guideSegments) {
+        ctx.moveTo(seg.x1, seg.y1);
+        ctx.lineTo(seg.x2, seg.y2);
+      }
       ctx.stroke();
     }
 
@@ -4330,6 +5149,115 @@ export default function App() {
     !showResult &&
     Boolean(fileName) &&
     detectedFaces.length > 0;
+
+  const isLensBlurOverlayActive =
+    workspace === "enhance" &&
+    enhanceMode === "lens_blur" &&
+    !showResult &&
+    Boolean(fileName) &&
+    depthMapReady;
+
+  const hasLensBlurPreview = isLensBlurOverlayActive;
+
+  useEffect(() => {
+    if (!hasLensBlurPreview) {
+      if (lensBlurRafRef.current !== null) {
+        cancelAnimationFrame(lensBlurRafRef.current);
+        lensBlurRafRef.current = null;
+      }
+      if (workspace === "enhance") {
+        clearEditPreviewCanvas();
+      }
+      return;
+    }
+
+    const cachedDepth = depthMapRef.current;
+    const committed = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    const previewEl = previewCanvas.current;
+    if (!cachedDepth || !committed || !previewEl) return;
+
+    if (lensBlurRafRef.current !== null) {
+      cancelAnimationFrame(lensBlurRafRef.current);
+    }
+
+    lensBlurRafRef.current = requestAnimationFrame(() => {
+      lensBlurRafRef.current = null;
+      const depthSnap = depthMapRef.current;
+      const baseCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+      const currentPreview = previewCanvas.current;
+      if (!depthSnap || !baseCanvas || !currentPreview) return;
+
+      const imgVer = sourceImageVersionRef.current;
+      let proxy = lensBlurProxyRef.current;
+      if (!proxy || proxy.imageVersion !== imgVer) {
+        const longest = Math.max(baseCanvas.width, baseCanvas.height);
+        const scale = longest > LENS_BLUR_PROXY_MAX_EDGE ? LENS_BLUR_PROXY_MAX_EDGE / longest : 1;
+        const pw = Math.max(1, Math.round(baseCanvas.width * scale));
+        const ph = Math.max(1, Math.round(baseCanvas.height * scale));
+        const tmp = document.createElement("canvas");
+        tmp.width = pw;
+        tmp.height = ph;
+        const tctx = tmp.getContext("2d", { willReadFrequently: true });
+        if (!tctx) return;
+        tctx.drawImage(baseCanvas, 0, 0, pw, ph);
+        proxy = {
+          rgba: tctx.getImageData(0, 0, pw, ph).data,
+          width: pw,
+          height: ph,
+          imageVersion: imgVer
+        };
+        lensBlurProxyRef.current = proxy;
+      }
+
+      const outRgba = lensBlurShowDepthMap
+        ? renderDepthMapPreview(
+            depthSnap.depth,
+            depthSnap.width,
+            depthSnap.height,
+            proxy.width,
+            proxy.height
+          )
+        : renderDepthLensBlur(
+            proxy.rgba,
+            proxy.width,
+            proxy.height,
+            depthSnap.depth,
+            depthSnap.width,
+            depthSnap.height,
+            {
+              aperturePct: lensBlurAperture,
+              focusDepthPct: lensBlurFocusDepth,
+              focusRangePct: lensBlurFocusRange,
+              bokehBoostPct: lensBlurBokehBoost
+            }
+          );
+
+      if (currentPreview.width !== proxy.width || currentPreview.height !== proxy.height) {
+        currentPreview.width = proxy.width;
+        currentPreview.height = proxy.height;
+      }
+      const pctx = currentPreview.getContext("2d");
+      if (!pctx) return;
+      pctx.putImageData(new ImageData(outRgba, proxy.width, proxy.height), 0, 0);
+    });
+
+    return () => {
+      if (lensBlurRafRef.current !== null) {
+        cancelAnimationFrame(lensBlurRafRef.current);
+        lensBlurRafRef.current = null;
+      }
+    };
+  }, [
+    hasLensBlurPreview,
+    workspace,
+    docVersion,
+    lensBlurAperture,
+    lensBlurFocusDepth,
+    lensBlurFocusRange,
+    lensBlurBokehBoost,
+    lensBlurShowDepthMap,
+    clearEditPreviewCanvas
+  ]);
 
   const maskExcludedFaceIds = useMemo(() => {
     const excluded = new Set<number>();
@@ -4460,6 +5388,96 @@ export default function App() {
     ctx.restore();
   }
 
+  function drawLensBlurOverlay(
+    ctx: CanvasRenderingContext2D,
+    cw: number,
+    ch: number,
+    focusPt: { x: number; y: number } | null,
+    focusDepthPct: number,
+    renderedScale: number = getOverlayRenderedScale()
+  ) {
+    if (!focusPt) return;
+    const invScale = 1 / Math.max(0.01, renderedScale);
+    const cx = Math.max(0, Math.min(cw, focusPt.x * cw));
+    const cy = Math.max(0, Math.min(ch, focusPt.y * ch));
+    const ringRadius = Math.max(12, 20 * invScale);
+    const innerRadius = Math.max(2, 3 * invScale);
+    const tickInner = ringRadius + Math.max(2, 3 * invScale);
+    const tickOuter = ringRadius + Math.max(6, 9 * invScale);
+    const lineW = Math.max(1.4, 2 * invScale);
+    const haloW = lineW + Math.max(1.5, 2.2 * invScale);
+
+    ctx.save();
+    // Subtle dark outer halo for contrast on bright photos
+    ctx.strokeStyle = "rgba(8, 14, 20, 0.78)";
+    ctx.lineWidth = haloW;
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+    ctx.moveTo(cx - tickOuter, cy);
+    ctx.lineTo(cx - tickInner, cy);
+    ctx.moveTo(cx + tickInner, cy);
+    ctx.lineTo(cx + tickOuter, cy);
+    ctx.moveTo(cx, cy - tickOuter);
+    ctx.lineTo(cx, cy - tickInner);
+    ctx.moveTo(cx, cy + tickInner);
+    ctx.lineTo(cx, cy + tickOuter);
+    ctx.stroke();
+
+    // Crisp mint-teal crosshair ring and ticks
+    ctx.strokeStyle = "#70dfb9";
+    ctx.lineWidth = lineW;
+    ctx.shadowColor = "rgba(112, 223, 185, 0.45)";
+    ctx.shadowBlur = 10 * invScale;
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+    ctx.moveTo(cx - tickOuter, cy);
+    ctx.lineTo(cx - tickInner, cy);
+    ctx.moveTo(cx + tickInner, cy);
+    ctx.lineTo(cx + tickOuter, cy);
+    ctx.moveTo(cx, cy - tickOuter);
+    ctx.lineTo(cx, cy - tickInner);
+    ctx.moveTo(cx, cy + tickInner);
+    ctx.lineTo(cx, cy + tickOuter);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Center focus dot
+    ctx.fillStyle = "#70dfb9";
+    ctx.beginPath();
+    ctx.arc(cx, cy, innerRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Floating label pill ("Focus · Near" / "Focus · Mid" / "Focus · Far")
+    const label = formatFocusDepthLabel(focusDepthPct);
+    const fontSize = Math.max(10, Math.round(11 * invScale));
+    ctx.font = `600 ${fontSize}px 'DM Sans', system-ui, sans-serif`;
+    ctx.textBaseline = "middle";
+    const textW = ctx.measureText(label).width;
+    const padX = Math.max(7, 9 * invScale);
+    const pillH = Math.max(18, 22 * invScale);
+    const pillW = textW + padX * 2;
+    const gap = Math.max(8, 10 * invScale);
+    const pillX = Math.max(4 * invScale, Math.min(cw - pillW - 4 * invScale, cx - pillW / 2));
+    const preferBelowY = cy + tickOuter + gap;
+    const pillY =
+      preferBelowY + pillH <= ch - 4 * invScale
+        ? preferBelowY
+        : Math.max(4 * invScale, cy - tickOuter - gap - pillH);
+    const r = pillH / 2;
+
+    ctx.fillStyle = "rgba(11, 17, 24, 0.88)";
+    ctx.strokeStyle = "rgba(112, 223, 185, 0.72)";
+    ctx.lineWidth = Math.max(1, 1.25 * invScale);
+    ctx.beginPath();
+    ctx.roundRect(pillX, pillY, pillW, pillH, r);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#dffaf0";
+    ctx.fillText(label, pillX + padX, pillY + pillH / 2 + 0.5 * invScale);
+    ctx.restore();
+  }
+
   useEffect(() => {
     if (isFacePickerOverlayActive) {
       paintOverlay(null, (ctx, cw, ch) => {
@@ -4473,11 +5491,18 @@ export default function App() {
           maskExcludedFaceIds
         );
       });
+    } else if (isLensBlurOverlayActive) {
+      paintOverlay(null, (ctx, cw, ch) => {
+        drawLensBlurOverlay(ctx, cw, ch, lensBlurFocusPoint, lensBlurFocusDepth);
+      });
     } else if (workspace === "enhance" && !showResult && fileName) {
       paintOverlay(null);
     }
   }, [
     isFacePickerOverlayActive,
+    isLensBlurOverlayActive,
+    lensBlurFocusPoint,
+    lensBlurFocusDepth,
     workspace,
     showResult,
     fileName,
@@ -4701,6 +5726,394 @@ export default function App() {
     ctx.restore();
   }
 
+  const undoEditMaskRef = useRef<() => void>(() => {});
+  const redoEditMaskRef = useRef<() => void>(() => {});
+
+  const ensureEditMaskCanvases = useCallback((w: number, h: number) => {
+    if (w <= 0 || h <= 0) return null;
+    if (!editMaskBaseCanvasRef.current) {
+      editMaskBaseCanvasRef.current = document.createElement("canvas");
+    }
+    if (!editMaskCanvasRef.current) {
+      editMaskCanvasRef.current = document.createElement("canvas");
+    }
+    const base = editMaskBaseCanvasRef.current;
+    const out = editMaskCanvasRef.current;
+    if (base.width !== w || base.height !== h) {
+      base.width = w;
+      base.height = h;
+      const bctx = base.getContext("2d", { willReadFrequently: true })!;
+      bctx.fillStyle = "white";
+      bctx.fillRect(0, 0, w, h);
+    }
+    if (out.width !== w || out.height !== h) {
+      out.width = w;
+      out.height = h;
+      const octx = out.getContext("2d", { willReadFrequently: true })!;
+      octx.fillStyle = "white";
+      octx.fillRect(0, 0, w, h);
+    }
+    return { base, out };
+  }, []);
+
+  const syncEditMaskHistoryFlags = useCallback(() => {
+    setEditMaskCanUndo(editMaskCommandIdxRef.current > 0);
+    setEditMaskCanRedo(editMaskCommandIdxRef.current < editMaskCommandsRef.current.length);
+  }, []);
+
+  const paintEditMaskOverlay = useCallback(() => {
+    const overlay = overlayCanvas.current;
+    if (!overlay) return;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+    const w = overlay.width;
+    const h = overlay.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const outMask = editMaskCanvasRef.current;
+    if (
+      editMaskShowOverlayRef.current &&
+      !editShowBefore &&
+      outMask &&
+      outMask.width === w &&
+      outMask.height === h &&
+      editMaskBoundsRef.current
+    ) {
+      const mctx = outMask.getContext("2d", { willReadFrequently: true });
+      if (mctx) {
+        const src = mctx.getImageData(0, 0, w, h);
+        const img = ctx.createImageData(w, h);
+        for (let i = 0; i < src.data.length; i += 4) {
+          const strength = 255 - src.data[i];
+          if (strength > 1) {
+            img.data[i] = 255;
+            img.data[i + 1] = 65;
+            img.data[i + 2] = 75;
+            img.data[i + 3] = Math.round((strength / 255) * 125);
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+      }
+    }
+
+    const renderedScale = getOverlayRenderedScale();
+    if (editLinearGradientRef.current) {
+      drawLinearGradientOverlay(ctx, editLinearGradientRef.current, w, h, renderedScale);
+    } else if (editRadialGradientRef.current) {
+      drawRadialGradientOverlay(ctx, editRadialGradientRef.current, renderedScale);
+    }
+  }, [editShowBefore]);
+
+  const syncEditMaskOutput = useCallback(
+    (featherRadius: number, baseBounds?: Rect | null) => {
+      const img = imageCanvas.current;
+      if (!img || img.width <= 0 || img.height <= 0) return;
+      const canvases = ensureEditMaskCanvases(img.width, img.height);
+      if (!canvases) return;
+      const { base, out } = canvases;
+      const octx = out.getContext("2d", { willReadFrequently: true })!;
+      octx.drawImage(base, 0, 0);
+
+      let nextBounds: Rect | null;
+      if (featherRadius > 0) {
+        const res = applyFeatherToCanvas(octx, out.width, out.height, featherRadius, baseBounds);
+        nextBounds = res.nextBounds ?? scanMaskBoundsFromCanvas(octx, out.width, out.height);
+      } else {
+        nextBounds =
+          baseBounds !== undefined
+            ? baseBounds
+            : scanMaskBoundsFromCanvas(octx, out.width, out.height);
+      }
+
+      editMaskBoundsRef.current = nextBounds;
+      setHasEditMask(Boolean(nextBounds));
+      invalidateMaskProxy();
+      setEditMaskVersion(v => v + 1);
+      paintEditMaskOverlay();
+    },
+    [ensureEditMaskCanvases, invalidateMaskProxy, paintEditMaskOverlay]
+  );
+
+  const pushEditMaskCommand = useCallback(
+    (cmd: MaskCommand) => {
+      const next = editMaskCommandsRef.current.slice(0, editMaskCommandIdxRef.current);
+      next.push(cmd);
+      const base = editMaskBaseCanvasRef.current;
+      if (next.length > MAX_COMMANDS && base) {
+        const overflow = next.shift()!;
+        const w = base.width;
+        const h = base.height;
+        if (!editMaskCheckpointRef.current || editMaskCheckpointRef.current.width !== w || editMaskCheckpointRef.current.height !== h) {
+          const cp = document.createElement("canvas");
+          cp.width = w;
+          cp.height = h;
+          const cpCtx = cp.getContext("2d", { willReadFrequently: true })!;
+          cpCtx.fillStyle = "white";
+          cpCtx.fillRect(0, 0, w, h);
+          editMaskCheckpointRef.current = cp;
+        }
+        if (overflow.kind !== "feather") {
+          const cpCtx = editMaskCheckpointRef.current.getContext("2d", { willReadFrequently: true })!;
+          drawCommand(cpCtx, overflow, w, h);
+        }
+      }
+      editMaskCommandsRef.current = next;
+      editMaskCommandIdxRef.current = next.length;
+      syncEditMaskHistoryFlags();
+    },
+    [syncEditMaskHistoryFlags]
+  );
+
+  const replayEditMask = useCallback(
+    (count: number) => {
+      const img = imageCanvas.current;
+      if (!img || img.width <= 0 || img.height <= 0) return;
+      const canvases = ensureEditMaskCanvases(img.width, img.height);
+      if (!canvases) return;
+      const { base } = canvases;
+      const bctx = base.getContext("2d", { willReadFrequently: true })!;
+      const cappedCount = Math.max(0, Math.min(count, MAX_COMMANDS, editMaskCommandsRef.current.length));
+      const cmds = editMaskCommandsRef.current.slice(0, cappedCount);
+
+      const nonFeatherCmds: MaskCommand[] = [];
+      let targetFeather = 0;
+      let lastLinear = null as LinearGradientSpec | null;
+      let lastRadial = null as RadialGradientSpec | null;
+
+      for (const cmd of cmds) {
+        if (cmd.kind === "feather") {
+          targetFeather = cmd.radius;
+        } else {
+          nonFeatherCmds.push(cmd);
+          if (cmd.kind === "linearGradient") {
+            lastLinear = { start: cmd.start, end: cmd.end, inverted: Boolean(cmd.inverted) };
+            lastRadial = null;
+          } else if (cmd.kind === "radialGradient") {
+            lastRadial = {
+              center: cmd.center,
+              radius: cmd.radius,
+              feather: cmd.feather,
+              inverted: Boolean(cmd.inverted)
+            };
+            lastLinear = null;
+            targetFeather = cmd.feather;
+          } else if (cmd.kind === "clear") {
+            lastLinear = null;
+            lastRadial = null;
+            targetFeather = 0;
+          } else if (cmd.kind === "invert") {
+            const curLin: LinearGradientSpec | null = lastLinear;
+            const curRad: RadialGradientSpec | null = lastRadial;
+            if (curLin) lastLinear = { ...curLin, inverted: !curLin.inverted };
+            if (curRad) lastRadial = { ...curRad, inverted: !curRad.inverted };
+          }
+        }
+      }
+
+      const baseBounds = replayMaskCommands(bctx, base.width, base.height, nonFeatherCmds, {
+        checkpointMask: editMaskCheckpointRef.current,
+        checkpointBounds: editMaskCheckpointRef.current ? undefined : null
+      });
+
+      editLinearGradientRef.current = lastLinear;
+      editRadialGradientRef.current = lastRadial;
+      setEditLinearGradient(lastLinear);
+      setEditRadialGradient(lastRadial);
+      editMaskFeatherRef.current = targetFeather;
+      editMaskFeatherCommittedRef.current = targetFeather;
+      setEditMaskFeather(targetFeather);
+      // Radial gradient already encodes its own feather span; feather slider applies on top for non-radial masks
+      const postFeather = lastRadial ? 0 : targetFeather;
+      syncEditMaskOutput(postFeather, baseBounds);
+      syncEditMaskHistoryFlags();
+    },
+    [ensureEditMaskCanvases, syncEditMaskHistoryFlags, syncEditMaskOutput]
+  );
+
+  const undoEditMask = useCallback(() => {
+    if (editMaskCommandIdxRef.current <= 0) return;
+    editMaskCommandIdxRef.current -= 1;
+    replayEditMask(editMaskCommandIdxRef.current);
+  }, [replayEditMask]);
+
+  const redoEditMask = useCallback(() => {
+    if (editMaskCommandIdxRef.current >= editMaskCommandsRef.current.length) return;
+    editMaskCommandIdxRef.current += 1;
+    replayEditMask(editMaskCommandIdxRef.current);
+  }, [replayEditMask]);
+
+  undoEditMaskRef.current = undoEditMask;
+  redoEditMaskRef.current = redoEditMask;
+
+  const clearEditMask = useCallback(() => {
+    const img = imageCanvas.current;
+    if (!img || img.width <= 0 || img.height <= 0) return;
+    const canvases = ensureEditMaskCanvases(img.width, img.height);
+    if (!canvases) return;
+    const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+    bctx.fillStyle = "white";
+    bctx.fillRect(0, 0, canvases.base.width, canvases.base.height);
+    editLinearGradientRef.current = null;
+    editRadialGradientRef.current = null;
+    setEditLinearGradient(null);
+    setEditRadialGradient(null);
+    editMaskFeatherRef.current = 0;
+    editMaskFeatherCommittedRef.current = 0;
+    setEditMaskFeather(0);
+    pushEditMaskCommand({ kind: "clear" });
+    syncEditMaskOutput(0, null);
+    setMessage("Local Edit mask cleared.");
+  }, [ensureEditMaskCanvases, pushEditMaskCommand, syncEditMaskOutput]);
+
+  const invertEditMask = useCallback(() => {
+    const img = imageCanvas.current;
+    if (!img || img.width <= 0 || img.height <= 0) return;
+    const canvases = ensureEditMaskCanvases(img.width, img.height);
+    if (!canvases) return;
+    const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+    drawCommand(bctx, { kind: "invert" }, canvases.base.width, canvases.base.height);
+    if (editLinearGradientRef.current) {
+      const next = { ...editLinearGradientRef.current, inverted: !editLinearGradientRef.current.inverted };
+      editLinearGradientRef.current = next;
+      setEditLinearGradient(next);
+    }
+    if (editRadialGradientRef.current) {
+      const next = { ...editRadialGradientRef.current, inverted: !editRadialGradientRef.current.inverted };
+      editRadialGradientRef.current = next;
+      setEditRadialGradient(next);
+    }
+    pushEditMaskCommand({ kind: "invert" });
+    const postFeather = editRadialGradientRef.current ? 0 : editMaskFeatherRef.current;
+    syncEditMaskOutput(postFeather);
+    setMessage("Local Edit mask inverted.");
+  }, [ensureEditMaskCanvases, pushEditMaskCommand, syncEditMaskOutput]);
+
+  const copyRestoreMaskToEdit = useCallback(() => {
+    const restoreMask = maskCanvas.current;
+    const img = imageCanvas.current;
+    if (!restoreMask || !img || !maskBoundsRef.current) return;
+    const canvases = ensureEditMaskCanvases(img.width, img.height);
+    if (!canvases) return;
+    // Duplicate Restore mask into an isolated offscreen canvas so Edit never mutates Restore
+    const cp = document.createElement("canvas");
+    cp.width = img.width;
+    cp.height = img.height;
+    cp.getContext("2d", { willReadFrequently: true })!.drawImage(restoreMask, 0, 0, img.width, img.height);
+    editMaskCheckpointRef.current = cp;
+    editMaskCommandsRef.current = [];
+    editMaskCommandIdxRef.current = 0;
+    editLinearGradientRef.current = null;
+    editRadialGradientRef.current = null;
+    setEditLinearGradient(null);
+    setEditRadialGradient(null);
+    const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+    bctx.drawImage(cp, 0, 0);
+    syncEditMaskOutput(editMaskFeatherRef.current);
+    syncEditMaskHistoryFlags();
+    setMessage("Copied Restore mask into Edit. Local mask edits stay isolated from Restore.");
+  }, [ensureEditMaskCanvases, syncEditMaskHistoryFlags, syncEditMaskOutput]);
+
+  const handleEditMaskFeatherChange = useCallback(
+    (nextRadius: number) => {
+      const clamped = Math.max(0, Math.min(100, Math.round(nextRadius)));
+      editMaskFeatherRef.current = clamped;
+      setEditMaskFeather(clamped);
+
+      if (editMaskRafRef.current !== null) {
+        cancelAnimationFrame(editMaskRafRef.current);
+      }
+      editMaskRafRef.current = requestAnimationFrame(() => {
+        editMaskRafRef.current = null;
+        const img = imageCanvas.current;
+        if (!img || img.width <= 0 || img.height <= 0) return;
+
+        if (editRadialGradientRef.current) {
+          const nextRad: RadialGradientSpec = { ...editRadialGradientRef.current, feather: clamped };
+          editRadialGradientRef.current = nextRad;
+          setEditRadialGradient(nextRad);
+          const canvases = ensureEditMaskCanvases(img.width, img.height);
+          if (!canvases) return;
+          const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+          const res = applyRadialGradientToCanvas(
+            bctx,
+            canvases.base.width,
+            canvases.base.height,
+            nextRad.center,
+            nextRad.radius,
+            nextRad.feather,
+            Boolean(nextRad.inverted)
+          );
+          syncEditMaskOutput(0, res.nextBounds);
+          return;
+        }
+
+        if (editLinearGradientRef.current) {
+          const lg = editLinearGradientRef.current;
+          const canvases = ensureEditMaskCanvases(img.width, img.height);
+          if (!canvases) return;
+          const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+          const res = applyLinearGradientToCanvas(
+            bctx,
+            canvases.base.width,
+            canvases.base.height,
+            lg.start,
+            lg.end,
+            clamped,
+            Boolean(lg.inverted)
+          );
+          syncEditMaskOutput(0, res.nextBounds);
+          return;
+        }
+
+        if (editMaskBoundsRef.current) {
+          syncEditMaskOutput(clamped);
+        }
+      });
+    },
+    [ensureEditMaskCanvases, syncEditMaskOutput]
+  );
+
+  const commitEditMaskFeather = useCallback(() => {
+    const val = editMaskFeatherRef.current;
+    if (val === editMaskFeatherCommittedRef.current) return;
+    editMaskFeatherCommittedRef.current = val;
+    if (editRadialGradientRef.current) {
+      const rg = editRadialGradientRef.current;
+      pushEditMaskCommand({
+        kind: "radialGradient",
+        center: rg.center,
+        radius: rg.radius,
+        feather: val,
+        inverted: Boolean(rg.inverted)
+      });
+    } else if (editLinearGradientRef.current) {
+      const lg = editLinearGradientRef.current;
+      pushEditMaskCommand({
+        kind: "linearGradient",
+        start: lg.start,
+        end: lg.end,
+        feather: val,
+        inverted: Boolean(lg.inverted)
+      });
+    } else if (editMaskBoundsRef.current) {
+      pushEditMaskCommand({ kind: "feather", radius: val });
+    }
+  }, [pushEditMaskCommand]);
+
+  const showEditMaskOverlay =
+    workspace === "edit" &&
+    activeEditSection === "color" &&
+    !showResult &&
+    !cropMode &&
+    !showGeometryOverlay &&
+    ((editMaskShowOverlay && hasEditMask && !editShowBefore) ||
+      Boolean(editLinearGradient) ||
+      Boolean(editRadialGradient));
+
+  useEffect(() => {
+    editMaskShowOverlayRef.current = editMaskShowOverlay;
+  }, [editMaskShowOverlay]);
+
   useEffect(() => {
     if (
       workspace !== "edit" ||
@@ -4719,14 +6132,25 @@ export default function App() {
     ctx.clearRect(0, 0, overlay.width, overlay.height);
     if (showGeometryOverlay) {
       drawGeometryOverlay(ctx, overlay.width, overlay.height);
+    } else if (showEditMaskOverlay) {
+      paintEditMaskOverlay();
     }
   }, [
     workspace,
+    activeEditSection,
     showResult,
     fileName,
     cropMode,
     activeEditSection,
     showGeometryOverlay,
+    showEditMaskOverlay,
+    editMaskShowOverlay,
+    hasEditMask,
+    editMaskVersion,
+    editLinearGradient,
+    editRadialGradient,
+    editShowBefore,
+    paintEditMaskOverlay,
     hasGeometryDraft,
     dewarpEnabled,
     dewarpQuad,
@@ -4801,6 +6225,40 @@ export default function App() {
     setMessage(`Swapped crop orientation: ${next.w} × ${next.h} px.`);
   }
 
+  function handleSelectCropOverlayGuide(next: CropOverlayGuide, announce = false) {
+    cropOverlayGuideRef.current = next;
+    if (next !== "none") {
+      lastActiveCropGuideRef.current = next;
+    }
+    setCropOverlayGuide(next);
+    saveCropOverlayGuide(next);
+    const activeCrop = cropRectRef.current;
+    if (cropMode && activeCrop) {
+      renderCropOverlay(activeCrop);
+    }
+    if (announce) {
+      setMessage(
+        next === "none"
+          ? "Crop guide hidden."
+          : `Crop guide: ${getCropOverlayGuideLabel(next)}.`
+      );
+    }
+  }
+
+  function handleCycleCropOverlayGuide(direction: 1 | -1) {
+    const next = cycleCropOverlayGuide(cropOverlayGuideRef.current, direction);
+    handleSelectCropOverlayGuide(next, true);
+  }
+
+  function handleToggleCropOverlayGuide() {
+    const toggled = toggleCropOverlayGuideVisibility(
+      cropOverlayGuideRef.current,
+      lastActiveCropGuideRef.current
+    );
+    lastActiveCropGuideRef.current = toggled.lastActive;
+    handleSelectCropOverlayGuide(toggled.guide, true);
+  }
+
   function handleCropDimChange(axis: "w" | "h", raw: string) {
     if (axis === "w") setCropWInput(raw);
     else setCropHInput(raw);
@@ -4846,7 +6304,16 @@ export default function App() {
     workspace === "cutout" && cutoutActive && !showResult && cutoutInteractionMode === "transform";
   const canPaintCutout =
     workspace === "cutout" && cutoutActive && !showResult && cutoutInteractionMode === "brush";
-  const canPaint = workspace === "restore" || canPaintCutout;
+  const canEditMask =
+    workspace === "edit" &&
+    activeEditSection === "color" &&
+    editMaskTool !== null &&
+    !cropMode &&
+    !showResult &&
+    Boolean(fileName) &&
+    !dewarpEnabled &&
+    !horizonMode;
+  const canPaint = workspace === "restore" || canPaintCutout || canEditMask;
   const canCrop = workspace === "edit" && cropMode && !showResult;
   const canOutpaint = workspace === "expand" && Boolean(fileName) && !showResult;
   const canAnnotate = workspace === "edit" && activeEditSection === "annotate" && !showResult && Boolean(fileName);
@@ -4864,18 +6331,142 @@ export default function App() {
     (workspace === "restore" && !showResult && tool === "hand") ||
     (workspace === "edit" && cropMode && !showResult && cropPanMode);
 
-  const getCutoutSubjectBounds = useCallback((): CutoutBounds => {
+  const getCutoutSourceDimensions = useCallback((): { w: number; h: number } => {
     const srcCanvas = cutoutSourceCanvasRef.current;
-    const w = srcCanvas?.width ?? imageCanvas.current?.width ?? 1;
-    const h = srcCanvas?.height ?? imageCanvas.current?.height ?? 1;
-    return cutoutPreviewCtxRef.current?.getSourceMatteBounds() ?? { x: 0, y: 0, width: w, height: h };
+    return {
+      w: srcCanvas?.width ?? imageCanvas.current?.width ?? 1,
+      h: srcCanvas?.height ?? imageCanvas.current?.height ?? 1
+    };
   }, []);
 
+  const getActiveCutoutCanvasDimensions = useCallback((): { w: number; h: number } => {
+    const src = getCutoutSourceDimensions();
+    const opts = cutoutOptionsRef.current;
+    const outW = opts.outputWidth && opts.outputWidth > 0 ? Math.round(opts.outputWidth) : src.w;
+    const outH = opts.outputHeight && opts.outputHeight > 0 ? Math.round(opts.outputHeight) : src.h;
+    return { w: outW, h: outH };
+  }, [getCutoutSourceDimensions]);
+
+  const getCutoutSubjectBounds = useCallback((): CutoutBounds => {
+    const { w, h } = getCutoutSourceDimensions();
+    return cutoutPreviewCtxRef.current?.getSourceMatteBounds() ?? { x: 0, y: 0, width: w, height: h };
+  }, [getCutoutSourceDimensions]);
+
+  const applyCutoutCanvasSize = useCallback(
+    (
+      nextPresetId: string,
+      nextW: number,
+      nextH: number,
+      opts?: { category?: CutoutCanvasPresetCategory; statusNote?: string }
+    ) => {
+      const { w: srcW, h: srcH } = getCutoutSourceDimensions();
+      const bounds = getCutoutSubjectBounds();
+      if (opts?.category) {
+        setCutoutCanvasCategory(opts.category);
+      }
+
+      if (nextPresetId === "original") {
+        setCutoutCanvasPresetId("original");
+        setCutoutCanvasWidth(srcW);
+        setCutoutCanvasHeight(srcH);
+        setCutoutCanvasWidthDraft(String(srcW));
+        setCutoutCanvasHeightDraft(String(srcH));
+        if (!cutoutTransformManualRef.current) {
+          setCutoutTransform({ ...DEFAULT_CUTOUT_TRANSFORM });
+        } else {
+          setCutoutTransform(prev => computeCenterTransform(bounds, srcW, srcH, prev, srcW, srcH));
+        }
+        if (opts?.statusNote) setMessage(opts.statusNote);
+        return;
+      }
+
+      const clamped = clampCutoutCanvasDimensions(nextW, nextH, MAX_SOURCE_PIXELS);
+      const wasOriginal = cutoutCanvasPresetId === "original";
+      let trimResetNote = "";
+      if (cutoutTrimRef.current.enabled) {
+        setCutoutTrim(prev => (prev.enabled ? { ...prev, enabled: false } : prev));
+        trimResetNote = " Trim to Subject disabled for fixed canvas size.";
+      }
+
+      setCutoutCanvasPresetId(nextPresetId);
+      setCutoutCanvasWidth(clamped.width);
+      setCutoutCanvasHeight(clamped.height);
+      setCutoutCanvasWidthDraft(String(clamped.width));
+      setCutoutCanvasHeightDraft(String(clamped.height));
+
+      if (wasOriginal || !cutoutTransformManualRef.current) {
+        cutoutTransformManualRef.current = false;
+        setCutoutTransform(
+          computeFitTransform(bounds, srcW, srcH, DEFAULT_CUTOUT_TRANSFORM, 0.88, clamped.width, clamped.height)
+        );
+      } else {
+        setCutoutTransform(prev =>
+          computeCenterTransform(bounds, srcW, srcH, prev, clamped.width, clamped.height)
+        );
+      }
+
+      if (clamped.clamped) {
+        setMessage(
+          `Canvas size clamped to ${clamped.width.toLocaleString()} × ${clamped.height.toLocaleString()} px (max ${MAX_CUTOUT_CANVAS_EDGE}px per side).${trimResetNote}`
+        );
+      } else if (opts?.statusNote || trimResetNote) {
+        setMessage(`${opts?.statusNote ?? ""}${trimResetNote}`.trim());
+      }
+    },
+    [cutoutCanvasPresetId, getCutoutSourceDimensions, getCutoutSubjectBounds, setMessage]
+  );
+
+  const handleSelectCutoutCanvasPreset = useCallback(
+    (preset: CutoutCanvasPresetDefinition) => {
+      const { w: srcW, h: srcH } = getCutoutSourceDimensions();
+      if (preset.width && preset.height) {
+        applyCutoutCanvasSize(preset.id, preset.width, preset.height, { category: preset.category });
+      } else if (preset.ratioW && preset.ratioH) {
+        const resolved = resolveStandardRatioDimensions(
+          preset.ratioW,
+          preset.ratioH,
+          srcW,
+          srcH,
+          MAX_SOURCE_PIXELS
+        );
+        applyCutoutCanvasSize(preset.id, resolved.width, resolved.height, { category: preset.category });
+      }
+    },
+    [applyCutoutCanvasSize, getCutoutSourceDimensions]
+  );
+
+  const commitCustomCutoutCanvasDimensions = useCallback(
+    (rawW: string, rawH: string) => {
+      const active = getActiveCutoutCanvasDimensions();
+      const parsedW = Number(rawW);
+      const parsedH = Number(rawH);
+      const nextW = Number.isFinite(parsedW) && parsedW > 0 ? parsedW : active.w;
+      const nextH = Number.isFinite(parsedH) && parsedH > 0 ? parsedH : active.h;
+      applyCutoutCanvasSize("custom", nextW, nextH, { category: "custom" });
+    },
+    [applyCutoutCanvasSize, getActiveCutoutCanvasDimensions]
+  );
+
+  const handleSwapCutoutCanvasOrientation = useCallback(() => {
+    const active = getActiveCutoutCanvasDimensions();
+    applyCutoutCanvasSize("custom", active.h, active.w, { category: "custom" });
+  }, [applyCutoutCanvasSize, getActiveCutoutCanvasDimensions]);
+
+  const handleToggleCutoutTrim = useCallback(() => {
+    const nextEnabled = !cutoutTrimRef.current.enabled;
+    setCutoutTrim(prev => ({ ...prev, enabled: nextEnabled }));
+    if (nextEnabled && cutoutCanvasPresetId !== "original") {
+      applyCutoutCanvasSize("original", 0, 0, {
+        statusNote: "Canvas Size reset to Original while Trim to Subject is enabled."
+      });
+    }
+  }, [applyCutoutCanvasSize, cutoutCanvasPresetId]);
+
   const computeCutoutOverlayMetrics = useCallback(
-    (w: number, h: number, renderedScale: number) => {
+    (srcW: number, srcH: number, outW: number, outH: number, renderedScale: number) => {
       const bounds = getCutoutSubjectBounds();
       const t = cutoutTransformRef.current;
-      const corners = computeTransformedSubjectCorners(bounds, w, h, t);
+      const corners = computeTransformedSubjectCorners(bounds, srcW, srcH, t, outW, outH);
       const [tl, tr, br, bl] = corners;
       const center: Point = { x: (tl.x + br.x) / 2, y: (tl.y + br.y) / 2 };
       const topMid: Point = { x: (tl.x + tr.x) / 2, y: (tl.y + tr.y) / 2 };
@@ -4893,8 +6484,8 @@ export default function App() {
   );
 
   const hitTestCutoutTransform = useCallback(
-    (p: Point, w: number, h: number, renderedScale: number) => {
-      const { tl, tr, br, bl, rotHandle } = computeCutoutOverlayMetrics(w, h, renderedScale);
+    (p: Point, srcW: number, srcH: number, outW: number, outH: number, renderedScale: number) => {
+      const { tl, tr, br, bl, rotHandle } = computeCutoutOverlayMetrics(srcW, srcH, outW, outH, renderedScale);
       const hitR = 13 / Math.max(0.05, renderedScale);
       const hitRSq = hitR * hitR;
       const distSq = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2;
@@ -4916,6 +6507,7 @@ export default function App() {
     if (!ctx) return;
     const w = overlay.width;
     const h = overlay.height;
+    const { w: srcW, h: srcH } = getCutoutSourceDimensions();
     ctx.clearRect(0, 0, w, h);
 
     const showTransformHandles = cutoutInteractionMode === "transform";
@@ -4924,7 +6516,7 @@ export default function App() {
 
     const renderedScale = Math.max(0.05, getOverlayRenderedScale());
     const invScale = 1 / renderedScale;
-    const { corners, topMid, rotHandle } = computeCutoutOverlayMetrics(w, h, renderedScale);
+    const { corners, topMid, rotHandle } = computeCutoutOverlayMetrics(srcW, srcH, w, h, renderedScale);
 
     ctx.save();
 
@@ -5033,7 +6625,7 @@ export default function App() {
     }
 
     ctx.restore();
-  }, [computeCutoutOverlayMetrics, cutoutActive, cutoutInteractionMode, showResult, workspace]);
+  }, [computeCutoutOverlayMetrics, cutoutActive, cutoutInteractionMode, getCutoutSourceDimensions, showResult, workspace]);
 
   useEffect(() => {
     if (workspace === "cutout" && cutoutActive && !showResult) {
@@ -5047,6 +6639,9 @@ export default function App() {
     cutoutTransform,
     cutoutOutline,
     cutoutTrim,
+    cutoutCanvasPresetId,
+    cutoutCanvasWidth,
+    cutoutCanvasHeight,
     cutoutFeather,
     cutoutThreshold,
     cutoutHasTouchup,
@@ -5082,6 +6677,7 @@ export default function App() {
   }, []);
 
   const commitAnnotateStage = useCallback((nextItems: AnnotationItem[], nextSelectedId: string | null) => {
+    annotateSliderDirtyRef.current = false;
     const snapshot = nextItems.map(item => (item.points ? { ...item, points: [...item.points] } : { ...item }));
     const nextStack = annotateHistoryRef.current.slice(0, annotateHistoryIdxRef.current + 1);
     nextStack.push(snapshot);
@@ -5095,8 +6691,15 @@ export default function App() {
     syncAnnotateHistoryFlags();
   }, [syncAnnotateHistoryFlags]);
 
+  const commitPendingAnnotateSlider = useCallback(() => {
+    if (!annotateSliderDirtyRef.current) return;
+    annotateSliderDirtyRef.current = false;
+    commitAnnotateStage(annotateItemsRef.current, annotateSelectedIdRef.current);
+  }, [commitAnnotateStage]);
+
   const undoAnnotateStage = useCallback(() => {
     if (annotateHistoryIdxRef.current <= 0) return;
+    annotateSliderDirtyRef.current = false;
     annotateHistoryIdxRef.current -= 1;
     const snap = annotateHistoryRef.current[annotateHistoryIdxRef.current] ?? [];
     annotateItemsRef.current = snap;
@@ -5108,6 +6711,7 @@ export default function App() {
 
   const redoAnnotateStage = useCallback(() => {
     if (annotateHistoryIdxRef.current >= annotateHistoryRef.current.length - 1) return;
+    annotateSliderDirtyRef.current = false;
     annotateHistoryIdxRef.current += 1;
     const snap = annotateHistoryRef.current[annotateHistoryIdxRef.current] ?? [];
     annotateItemsRef.current = snap;
@@ -5119,6 +6723,7 @@ export default function App() {
 
   const resetAnnotateStage = useCallback(() => {
     annotateDragRef.current = null;
+    annotateSliderDirtyRef.current = false;
     annotateItemsRef.current = [];
     setAnnotateItems([]);
     annotateSelectedIdRef.current = null;
@@ -5196,6 +6801,15 @@ export default function App() {
     const next = redactRegionsRef.current.filter(r => r.id !== selId);
     commitRedactStage(next, null);
   }, [commitRedactStage]);
+
+  annotateRedactActionsRef.current = {
+    undoAnnotate: undoAnnotateStage,
+    redoAnnotate: redoAnnotateStage,
+    undoRedact: undoRedactStage,
+    redoRedact: redoRedactStage,
+    deleteAnnotation: deleteSelectedAnnotation,
+    deleteRedaction: deleteSelectedRedaction
+  };
 
   useEffect(() => {
     if (canAnnotate) {
@@ -5390,6 +7004,7 @@ export default function App() {
     workspace,
     tool,
     cutoutActive: cutoutActive && cutoutInteractionMode === "brush",
+    editMaskTool: canEditMask ? editMaskTool : null,
     hasImage: Boolean(fileName),
     busy,
     showResult,
@@ -5418,6 +7033,7 @@ export default function App() {
       workspace,
       tool,
       cutoutActive: cutoutActive && cutoutInteractionMode === "brush",
+      editMaskTool: canEditMask ? editMaskTool : null,
       hasImage: Boolean(fileName),
       busy,
       showResult,
@@ -5432,7 +7048,12 @@ export default function App() {
       return;
     }
 
-    const activeBrushSize = workspace === "cutout" ? cutoutBrushSize : brush;
+    const activeBrushSize =
+      workspace === "cutout"
+        ? cutoutBrushSize
+        : canEditMask
+          ? editMaskBrushSize
+          : brush;
     const canvasRect = canvas.getBoundingClientRect();
     const diameter = computeBrushCursorDiameter(activeBrushSize, canvas.width, canvasRect.width);
     if (diameter <= 0) {
@@ -5448,7 +7069,7 @@ export default function App() {
     ring.style.height = `${diameter}px`;
     ring.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
     ring.style.display = "block";
-  }, [activeBrushSize, altDown, brush, busy, cutoutActive, cutoutBrushSize, cutoutInteractionMode, fileName, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
+  }, [activeBrushSize, altDown, brush, busy, canEditMask, cutoutActive, cutoutBrushSize, cutoutInteractionMode, editMaskBrushSize, editMaskTool, fileName, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
 
   syncBrushCursorRef.current = syncBrushCursor;
 
@@ -5458,8 +7079,9 @@ export default function App() {
 
   const redrawComparisonCanvases = useCallback(() => {
     if (!showResult || compareRevision <= 0) return;
-    const beforeSrc = beforeCanvasRef.current;
-    const afterSrc = resultCanvasRef.current;
+    const isSnapshotCompare = comparisonSource === "snapshot";
+    const beforeSrc = isSnapshotCompare ? snapshotBeforeCanvasRef.current : beforeCanvasRef.current;
+    const afterSrc = isSnapshotCompare ? snapshotAfterCanvasRef.current : resultCanvasRef.current;
     if (!beforeSrc || !afterSrc) return;
     const stage = stageRef.current;
     const stageW = stage?.clientWidth ?? 0;
@@ -5479,7 +7101,7 @@ export default function App() {
         drawComparisonCanvas(afterSrc, sideAfterCanvasRef.current, halfW, stageH, dpr, activeZoom);
       }
     }
-  }, [showResult, compareRevision, compareLayout, holdingOriginal]);
+  }, [showResult, compareRevision, compareLayout, holdingOriginal, comparisonSource]);
 
   redrawComparisonCanvasesRef.current = redrawComparisonCanvases;
 
@@ -6445,13 +8067,34 @@ export default function App() {
         return;
       }
     }
+    if (isLensBlurOverlayActive && !spaceDown && !isHandPan && e.button === 0) {
+      e.stopPropagation();
+      const p = pointerPosition(e);
+      const cw = Math.max(1, maskCanvas.current.width);
+      const ch = Math.max(1, maskCanvas.current.height);
+      const normX = Math.max(0, Math.min(1, p.x / cw));
+      const normY = Math.max(0, Math.min(1, p.y / ch));
+      lensBlurDraggingRef.current = true;
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore capture errors on synthetic events
+      }
+      setLensBlurFocusPoint({ x: normX, y: normY });
+      const cached = depthMapRef.current;
+      if (cached) {
+        const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
+        setLensBlurFocusDepth(Math.round(sampled * 100));
+      }
+      return;
+    }
     if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout)) {
       return;
     }
 
     const p = pointerPosition(e);
 
-    if (!canPaintCutout && canPaint && tool === "object") {
+    if (!canPaintCutout && !canEditMask && canPaint && tool === "object") {
       if (e.button !== 0 && e.button !== 2) return;
       e.preventDefault();
       e.stopPropagation();
@@ -6480,17 +8123,17 @@ export default function App() {
       return;
     }
 
-    if (!canPaintCutout && canPaint && tool === "dustScratch") {
+    if (!canPaintCutout && !canEditMask && canPaint && tool === "dustScratch") {
       return;
     }
 
-    if (!canPaintCutout && canPaint && (tool === "wand" || tool === "colorRange")) {
+    if (!canPaintCutout && !canEditMask && canPaint && (tool === "wand" || tool === "colorRange")) {
       const effectiveMode: SelectionMode = e.altKey ? "subtract" : selectionMode;
       void runSelectionAtPoint(p, tool, effectiveMode, tolerance, contiguous);
       return;
     }
 
-    if (!canPaintCutout && canPaint && (tool === "clone" || tool === "heal")) {
+    if (!canPaintCutout && !canEditMask && canPaint && (tool === "clone" || tool === "heal")) {
       if (e.altKey || pickingRetouchSource) {
         const clampedPt: Point = {
           x: Math.max(0, Math.min(maskCanvas.current.width - 1, Math.round(p.x))),
@@ -6594,17 +8237,19 @@ export default function App() {
     e.currentTarget.setPointerCapture(e.pointerId);
 
     if (canTransformCutout) {
-      const cw = maskCanvas.current.width;
-      const ch = maskCanvas.current.height;
+      const { w: srcW, h: srcH } = getCutoutSourceDimensions();
+      const cw = overlayCanvas.current?.width ?? getActiveCutoutCanvasDimensions().w;
+      const ch = overlayCanvas.current?.height ?? getActiveCutoutCanvasDimensions().h;
       const renderedScale = getOverlayRenderedScale();
-      const target = hitTestCutoutTransform(p, cw, ch, renderedScale);
+      const target = hitTestCutoutTransform(p, srcW, srcH, cw, ch, renderedScale);
       const bounds = getCutoutSubjectBounds();
       const subjectCenter: Point = {
         x: bounds.x + bounds.width / 2,
         y: bounds.y + bounds.height / 2
       };
       const startTransform = { ...cutoutTransformRef.current };
-      const startVisualCenter = mapPointToCutoutCanvas(subjectCenter, cw, ch, startTransform);
+      const startVisualCenter = mapPointToCutoutCanvas(subjectCenter, srcW, srcH, startTransform, cw, ch);
+      cutoutTransformManualRef.current = true;
       cutoutTransformDragRef.current = {
         kind: target,
         startPt: p,
@@ -6618,13 +8263,99 @@ export default function App() {
     }
 
     if (canPaintCutout) {
-      const cw = maskCanvas.current.width;
-      const ch = maskCanvas.current.height;
-      const srcPt = mapPointToCutoutSource(p, cw, ch, cutoutTransformRef.current);
+      const { w: srcW, h: srcH } = getCutoutSourceDimensions();
+      const cw = overlayCanvas.current?.width ?? getActiveCutoutCanvasDimensions().w;
+      const ch = overlayCanvas.current?.height ?? getActiveCutoutCanvasDimensions().h;
+      const srcPt = mapPointToCutoutSource(p, srcW, srcH, cutoutTransformRef.current, cw, ch);
       const effectiveBrush = Math.max(1, cutoutBrushSize / Math.max(0.05, cutoutTransformRef.current.scale));
       cutoutLastPtRef.current = srcPt;
       cutoutActiveStrokeRef.current = [srcPt];
       drawCutoutTouchupStroke([srcPt], effectiveBrush);
+      return;
+    }
+
+    if (canEditMask && editMaskTool) {
+      const img = imageCanvas.current;
+      if (!img) return;
+      const canvases = ensureEditMaskCanvases(img.width, img.height);
+      if (!canvases) return;
+      const cw = canvases.base.width;
+      const ch = canvases.base.height;
+      const renderedScale = getOverlayRenderedScale();
+
+      if (editMaskTool === "linear") {
+        const hit = hitTestLinearGradientHandle(p, editLinearGradientRef.current, renderedScale);
+        if (hit && editLinearGradientRef.current) {
+          editMaskDragRef.current = {
+            kind: "linear",
+            target: hit,
+            startPt: p,
+            origGrad: {
+              start: { ...editLinearGradientRef.current.start },
+              end: { ...editLinearGradientRef.current.end },
+              inverted: Boolean(editLinearGradientRef.current.inverted)
+            }
+          };
+          setEditMaskCursor("grabbing");
+        } else {
+          const initial: LinearGradientSpec = { start: p, end: p, inverted: false };
+          editLinearGradientRef.current = initial;
+          editRadialGradientRef.current = null;
+          setEditLinearGradient(initial);
+          setEditRadialGradient(null);
+          editMaskDragRef.current = { kind: "linear", target: "create", startPt: p, origGrad: initial };
+          setEditMaskCursor("crosshair");
+        }
+        return;
+      }
+
+      if (editMaskTool === "radial") {
+        const hit = hitTestRadialGradientHandle(p, editRadialGradientRef.current, renderedScale);
+        if (hit && editRadialGradientRef.current) {
+          editMaskDragRef.current = {
+            kind: "radial",
+            target: hit,
+            startPt: p,
+            origGrad: {
+              center: { ...editRadialGradientRef.current.center },
+              radius: editRadialGradientRef.current.radius,
+              feather: editRadialGradientRef.current.feather,
+              inverted: Boolean(editRadialGradientRef.current.inverted)
+            }
+          };
+          setEditMaskCursor("grabbing");
+        } else {
+          const initial: RadialGradientSpec = {
+            center: p,
+            radius: 4,
+            feather: editMaskFeatherRef.current,
+            inverted: false
+          };
+          editRadialGradientRef.current = initial;
+          editLinearGradientRef.current = null;
+          setEditRadialGradient(initial);
+          setEditLinearGradient(null);
+          editMaskDragRef.current = { kind: "radial", target: "create", startPt: p, origGrad: initial };
+          setEditMaskCursor("crosshair");
+        }
+        return;
+      }
+
+      // Brush or Eraser on dedicated Edit mask canvas
+      editLinearGradientRef.current = null;
+      editRadialGradientRef.current = null;
+      setEditLinearGradient(null);
+      setEditRadialGradient(null);
+      editMaskLastPtRef.current = p;
+      editMaskStrokePtsRef.current = [p];
+      const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+      const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
+      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, editMaskTool === "eraser", brushHardness, 100);
+      const r = Math.ceil(editMaskBrushSize / 2) + 2;
+      const dirty: Rect = { x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 };
+      const nextBaseBounds =
+        editMaskTool === "brush" ? mergeBounds(editMaskBoundsRef.current, dirty) : undefined;
+      syncEditMaskOutput(editMaskFeatherRef.current, nextBaseBounds);
       return;
     }
 
@@ -6788,6 +8519,21 @@ export default function App() {
     };
     syncBrushCursor();
     if (panningRef.current) return;
+    if (lensBlurDraggingRef.current && isLensBlurOverlayActive && maskCanvas.current) {
+      e.stopPropagation();
+      const p = pointerPosition(e);
+      const cw = Math.max(1, maskCanvas.current.width);
+      const ch = Math.max(1, maskCanvas.current.height);
+      const normX = Math.max(0, Math.min(1, p.x / cw));
+      const normY = Math.max(0, Math.min(1, p.y / ch));
+      setLensBlurFocusPoint({ x: normX, y: normY });
+      const cached = depthMapRef.current;
+      if (cached) {
+        const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
+        setLensBlurFocusDepth(Math.round(sampled * 100));
+      }
+      return;
+    }
     if (!drawingRef.current || !maskCanvas.current) {
       if (canGeometry && !spaceDown && maskCanvas.current) {
         const p = pointerPosition(e);
@@ -6798,12 +8544,15 @@ export default function App() {
           const nextCursor = hit ? "grab" : "default";
           setGeometryCursor(prev => (prev === nextCursor ? prev : nextCursor));
         }
-      } else if (canTransformCutout && !spaceDown && maskCanvas.current) {
+      } else if (canTransformCutout && !spaceDown && overlayCanvas.current) {
         const p = pointerPosition(e);
+        const { w: srcW, h: srcH } = getCutoutSourceDimensions();
         const target = hitTestCutoutTransform(
           p,
-          maskCanvas.current.width,
-          maskCanvas.current.height,
+          srcW,
+          srcH,
+          overlayCanvas.current.width,
+          overlayCanvas.current.height,
           getOverlayRenderedScale()
         );
         const nextCursor =
@@ -6830,12 +8579,27 @@ export default function App() {
         const hit = hitTestRedaction(p, redactRegionsRef.current, getOverlayRenderedScale(), redactSelectedIdRef.current);
         const nextCursor = !hit ? "crosshair" : hit.handle === "toggle" ? "pointer" : hit.handle === "move" ? "grab" : "nwse-resize";
         setRedactCursor(prev => (prev === nextCursor ? prev : nextCursor));
-      } else if (!canPaintCutout && canPaint && (tool === "clone" || tool === "heal") && retouchSourceRef.current && maskCanvas.current) {
+      } else if (canEditMask && !spaceDown && maskCanvas.current) {
+        const p = pointerPosition(e);
+        const renderedScale = getOverlayRenderedScale();
+        if (editMaskTool === "linear") {
+          const hit = hitTestLinearGradientHandle(p, editLinearGradientRef.current, renderedScale);
+          const nextCursor = hit ? "grab" : "crosshair";
+          setEditMaskCursor(prev => (prev === nextCursor ? prev : nextCursor));
+        } else if (editMaskTool === "radial") {
+          const hit = hitTestRadialGradientHandle(p, editRadialGradientRef.current, renderedScale);
+          const nextCursor = hit ? "grab" : "crosshair";
+          setEditMaskCursor(prev => (prev === nextCursor ? prev : nextCursor));
+        } else {
+          setEditMaskCursor(prev => (prev === "crosshair" ? prev : "crosshair"));
+        }
+      } else if (!canPaintCutout && !canEditMask && canPaint && (tool === "clone" || tool === "heal") && retouchSourceRef.current && maskCanvas.current) {
         const p = pointerPosition(e);
         retouchHoverPtRef.current = p;
         renderRetouchOverlay(p);
       } else if (
         !canPaintCutout &&
+        !canEditMask &&
         canPaint &&
         tool === "object" &&
         !spaceDown &&
@@ -6861,7 +8625,7 @@ export default function App() {
     }
     const p = pointerPosition(e);
 
-    if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+    if (!canPaintCutout && !canEditMask && (tool === "clone" || tool === "heal")) {
       const active = retouchActiveRef.current;
       const base = imageCanvas.current;
       if (!active || !base) return;
@@ -6901,18 +8665,26 @@ export default function App() {
     if (canTransformCutout) {
       const drag = cutoutTransformDragRef.current;
       if (!drag) return;
-      const cw = maskCanvas.current.width;
-      const ch = maskCanvas.current.height;
+      const { w: srcW, h: srcH } = getCutoutSourceDimensions();
+      const cw = overlayCanvas.current?.width ?? getActiveCutoutCanvasDimensions().w;
+      const ch = overlayCanvas.current?.height ?? getActiveCutoutCanvasDimensions().h;
       const renderedScale = Math.max(0.05, getOverlayRenderedScale());
 
       if (drag.kind === "move") {
         let nextOx = Math.round(drag.startTransform.offsetX + (p.x - drag.startPt.x));
         let nextOy = Math.round(drag.startTransform.offsetY + (p.y - drag.startPt.y));
-        const mapped = mapPointToCutoutCanvas(drag.subjectCenter, cw, ch, {
-          ...drag.startTransform,
-          offsetX: nextOx,
-          offsetY: nextOy
-        });
+        const mapped = mapPointToCutoutCanvas(
+          drag.subjectCenter,
+          srcW,
+          srcH,
+          {
+            ...drag.startTransform,
+            offsetX: nextOx,
+            offsetY: nextOy
+          },
+          cw,
+          ch
+        );
         const snapThreshold = 7 / renderedScale;
         let snapX = false;
         let snapY = false;
@@ -6953,7 +8725,7 @@ export default function App() {
           offsetX: 0,
           offsetY: 0
         };
-        const mapped = mapPointToCutoutCanvas(drag.subjectCenter, cw, ch, candidate);
+        const mapped = mapPointToCutoutCanvas(drag.subjectCenter, srcW, srcH, candidate, cw, ch);
         const nextOx = Math.round(drag.startVisualCenter.x - mapped.x);
         const nextOy = Math.round(drag.startVisualCenter.y - mapped.y);
         cutoutSnapGuidesRef.current = { x: false, y: false };
@@ -6961,14 +8733,14 @@ export default function App() {
       } else {
         const startDist = Math.max(8, Math.hypot(drag.startPt.x - drag.startVisualCenter.x, drag.startPt.y - drag.startVisualCenter.y));
         const currDist = Math.max(4, Math.hypot(p.x - drag.startVisualCenter.x, p.y - drag.startVisualCenter.y));
-        const nextScale = Math.round(Math.max(0.2, Math.min(2.5, drag.startTransform.scale * (currDist / startDist))) * 100) / 100;
+        const nextScale = Math.round(Math.max(0.2, Math.min(4, drag.startTransform.scale * (currDist / startDist))) * 100) / 100;
         const candidate: CutoutTransformOptions = {
           ...drag.startTransform,
           scale: nextScale,
           offsetX: 0,
           offsetY: 0
         };
-        const mapped = mapPointToCutoutCanvas(drag.subjectCenter, cw, ch, candidate);
+        const mapped = mapPointToCutoutCanvas(drag.subjectCenter, srcW, srcH, candidate, cw, ch);
         const nextOx = Math.round(drag.startVisualCenter.x - mapped.x);
         const nextOy = Math.round(drag.startVisualCenter.y - mapped.y);
         cutoutSnapGuidesRef.current = { x: false, y: false };
@@ -6978,9 +8750,10 @@ export default function App() {
     }
 
     if (canPaintCutout) {
-      const cw = maskCanvas.current.width;
-      const ch = maskCanvas.current.height;
-      const srcPt = mapPointToCutoutSource(p, cw, ch, cutoutTransformRef.current);
+      const { w: srcW, h: srcH } = getCutoutSourceDimensions();
+      const cw = overlayCanvas.current?.width ?? getActiveCutoutCanvasDimensions().w;
+      const ch = overlayCanvas.current?.height ?? getActiveCutoutCanvasDimensions().h;
+      const srcPt = mapPointToCutoutSource(p, srcW, srcH, cutoutTransformRef.current, cw, ch);
       const prev = cutoutLastPtRef.current || srcPt;
       const dx = srcPt.x - prev.x;
       const dy = srcPt.y - prev.y;
@@ -6989,6 +8762,133 @@ export default function App() {
       cutoutLastPtRef.current = srcPt;
       cutoutActiveStrokeRef.current.push(srcPt);
       drawCutoutTouchupStroke([prev, srcPt], effectiveBrush);
+      return;
+    }
+
+    if (canEditMask && editMaskTool) {
+      const img = imageCanvas.current;
+      if (!img) return;
+      const canvases = ensureEditMaskCanvases(img.width, img.height);
+      if (!canvases) return;
+      const cw = canvases.base.width;
+      const ch = canvases.base.height;
+
+      if (editMaskTool === "linear") {
+        const drag = editMaskDragRef.current;
+        if (!drag || drag.kind !== "linear" || !drag.origGrad) return;
+        let nextGrad: LinearGradientSpec;
+        if (drag.target === "create" || drag.target === "end") {
+          nextGrad = { ...drag.origGrad, end: p };
+        } else if (drag.target === "start") {
+          nextGrad = { ...drag.origGrad, start: p };
+        } else {
+          const dx = p.x - drag.startPt.x;
+          const dy = p.y - drag.startPt.y;
+          nextGrad = {
+            ...drag.origGrad,
+            start: { x: drag.origGrad.start.x + dx, y: drag.origGrad.start.y + dy },
+            end: { x: drag.origGrad.end.x + dx, y: drag.origGrad.end.y + dy }
+          };
+        }
+        editLinearGradientRef.current = nextGrad;
+        setEditLinearGradient(nextGrad);
+        if (editMaskRafRef.current === null) {
+          editMaskRafRef.current = requestAnimationFrame(() => {
+            editMaskRafRef.current = null;
+            const cur = editLinearGradientRef.current;
+            const c = editMaskBaseCanvasRef.current;
+            if (!cur || !c) return;
+            const bctx = c.getContext("2d", { willReadFrequently: true })!;
+            const res = applyLinearGradientToCanvas(
+              bctx,
+              cw,
+              ch,
+              cur.start,
+              cur.end,
+              editMaskFeatherRef.current,
+              Boolean(cur.inverted)
+            );
+            syncEditMaskOutput(0, res.nextBounds);
+          });
+        }
+        return;
+      }
+
+      if (editMaskTool === "radial") {
+        const drag = editMaskDragRef.current;
+        if (!drag || drag.kind !== "radial" || !drag.origGrad) return;
+        let nextGrad: RadialGradientSpec;
+        if (drag.target === "create" || drag.target === "radius") {
+          const r = Math.max(4, Math.hypot(p.x - drag.origGrad.center.x, p.y - drag.origGrad.center.y));
+          nextGrad = { ...drag.origGrad, radius: r };
+        } else if (drag.target === "center") {
+          const dx = p.x - drag.startPt.x;
+          const dy = p.y - drag.startPt.y;
+          nextGrad = {
+            ...drag.origGrad,
+            center: { x: drag.origGrad.center.x + dx, y: drag.origGrad.center.y + dy }
+          };
+        } else {
+          // Dragging outer feather ring updates radial feather span & slider in sync
+          const dist = Math.hypot(p.x - drag.origGrad.center.x, p.y - drag.origGrad.center.y);
+          const nextFeather = Math.max(0, Math.min(100, Math.round(dist - drag.origGrad.radius)));
+          editMaskFeatherRef.current = nextFeather;
+          setEditMaskFeather(nextFeather);
+          nextGrad = { ...drag.origGrad, feather: nextFeather };
+        }
+        editRadialGradientRef.current = nextGrad;
+        setEditRadialGradient(nextGrad);
+        if (editMaskRafRef.current === null) {
+          editMaskRafRef.current = requestAnimationFrame(() => {
+            editMaskRafRef.current = null;
+            const cur = editRadialGradientRef.current;
+            const c = editMaskBaseCanvasRef.current;
+            if (!cur || !c) return;
+            const bctx = c.getContext("2d", { willReadFrequently: true })!;
+            const res = applyRadialGradientToCanvas(
+              bctx,
+              cw,
+              ch,
+              cur.center,
+              cur.radius,
+              cur.feather,
+              Boolean(cur.inverted)
+            );
+            syncEditMaskOutput(0, res.nextBounds);
+          });
+        }
+        return;
+      }
+
+      // Brush or Eraser stroke
+      const prev = editMaskLastPtRef.current || p;
+      const dx = p.x - prev.x;
+      const dy = p.y - prev.y;
+      if (dx * dx + dy * dy < 4) return;
+      editMaskLastPtRef.current = p;
+      editMaskStrokePtsRef.current.push(p);
+      const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+      const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
+      drawStrokePath(bctx, [prev, p], editMaskBrushSize, editMaskTool === "eraser", brushHardness, 100);
+      const pad = Math.ceil(editMaskBrushSize / 2) + 2;
+      const dirty: Rect = {
+        x: Math.min(prev.x, p.x) - pad,
+        y: Math.min(prev.y, p.y) - pad,
+        w: Math.abs(p.x - prev.x) + pad * 2,
+        h: Math.abs(p.y - prev.y) + pad * 2
+      };
+      if (editMaskTool === "brush") {
+        editMaskBoundsRef.current = mergeBounds(editMaskBoundsRef.current, dirty);
+      }
+      if (editMaskRafRef.current === null) {
+        editMaskRafRef.current = requestAnimationFrame(() => {
+          editMaskRafRef.current = null;
+          syncEditMaskOutput(
+            editMaskFeatherRef.current,
+            editMaskTool === "brush" ? editMaskBoundsRef.current : undefined
+          );
+        });
+      }
       return;
     }
 
@@ -7045,6 +8945,7 @@ export default function App() {
       const cw = maskCanvas.current.width;
       const ch = maskCanvas.current.height;
       if (!drag) return;
+      const constrain = e.shiftKey;
       if (drag.mode === "create") {
         if (drag.item.kind === "highlighter") {
           const pts = drag.item.points ?? [drag.startPoint];
@@ -7053,6 +8954,12 @@ export default function App() {
             pts.push(p);
           }
           drag.item = { ...drag.item, x2: p.x, y2: p.y, points: pts };
+        } else if (drag.item.kind === "arrow" || drag.item.kind === "line") {
+          const nextPt = constrain ? snapAnglePoint(drag.startPoint, p, cw, ch) : p;
+          drag.item = { ...drag.item, x2: nextPt.x, y2: nextPt.y };
+        } else if (drag.item.kind === "rect" || drag.item.kind === "ellipse") {
+          const nextPt = constrain ? constrainSquarePoint(drag.startPoint, p, cw, ch) : p;
+          drag.item = { ...drag.item, x2: nextPt.x, y2: nextPt.y };
         } else {
           drag.item = { ...drag.item, x2: p.x, y2: p.y };
         }
@@ -7063,7 +8970,7 @@ export default function App() {
         annotateItemsRef.current = next;
         renderAnnotateOverlay(next, drag.id);
       } else if (drag.mode === "resize") {
-        const resized = resizeAnnotation(drag.origItem, drag.handle, p, cw, ch);
+        const resized = resizeAnnotation(drag.origItem, drag.handle, p, cw, ch, constrain);
         const next = annotateItemsRef.current.map(i => (i.id === drag.id ? resized : i));
         annotateItemsRef.current = next;
         renderAnnotateOverlay(next, drag.id);
@@ -7076,6 +8983,7 @@ export default function App() {
       const cw = maskCanvas.current.width;
       const ch = maskCanvas.current.height;
       if (!drag) return;
+      const constrain = e.shiftKey;
       if (drag.mode === "create") {
         if (drag.region.kind === "brush") {
           const pts = drag.region.points ?? [drag.startPoint];
@@ -7089,7 +8997,7 @@ export default function App() {
             rect: computeBrushBounds(pts, drag.region.brushSize ?? redactBrushSize, cw, ch)
           };
         } else {
-          drag.region = { ...drag.region, rect: normalizeBox(drag.startPoint, p, cw, ch) };
+          drag.region = { ...drag.region, rect: normalizeBox(drag.startPoint, p, cw, ch, constrain) };
         }
         renderRedactOverlayCanvas([...redactRegionsRef.current, drag.region], drag.region.id);
       } else if (drag.mode === "move") {
@@ -7098,7 +9006,7 @@ export default function App() {
         redactRegionsRef.current = next;
         renderRedactOverlayCanvas(next, drag.id);
       } else if (drag.mode === "resize") {
-        const resized = resizeRedaction(drag.origRegion, drag.handle, p, cw, ch);
+        const resized = resizeRedaction(drag.origRegion, drag.handle, p, cw, ch, constrain);
         const next = redactRegionsRef.current.map(r => (r.id === drag.id ? resized : r));
         redactRegionsRef.current = next;
         renderRedactOverlayCanvas(next, drag.id);
@@ -7158,6 +9066,10 @@ export default function App() {
   }
 
   function endPointer(e: React.PointerEvent<HTMLCanvasElement>) {
+    if (lensBlurDraggingRef.current) {
+      lensBlurDraggingRef.current = false;
+      return;
+    }
     if (activeDrawingPointerIdRef.current === e.pointerId) {
       activeDrawingPointerIdRef.current = null;
     }
@@ -7189,6 +9101,90 @@ export default function App() {
         cutoutRafRef.current = null;
       }
       renderCutoutPreview(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
+      return;
+    }
+
+    if (canEditMask && editMaskTool) {
+      if (editMaskRafRef.current !== null) {
+        cancelAnimationFrame(editMaskRafRef.current);
+        editMaskRafRef.current = null;
+      }
+      const img = imageCanvas.current;
+      const canvases = img ? ensureEditMaskCanvases(img.width, img.height) : null;
+      if (editMaskTool === "linear") {
+        const drag = editMaskDragRef.current;
+        editMaskDragRef.current = null;
+        const cur = editLinearGradientRef.current;
+        if (drag && cur && canvases) {
+          const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+          const res = applyLinearGradientToCanvas(
+            bctx,
+            canvases.base.width,
+            canvases.base.height,
+            cur.start,
+            cur.end,
+            editMaskFeatherRef.current,
+            Boolean(cur.inverted)
+          );
+          pushEditMaskCommand({
+            kind: "linearGradient",
+            start: cur.start,
+            end: cur.end,
+            feather: editMaskFeatherRef.current,
+            inverted: Boolean(cur.inverted)
+          });
+          editMaskFeatherCommittedRef.current = editMaskFeatherRef.current;
+          syncEditMaskOutput(0, res.nextBounds);
+        }
+        setEditMaskCursor("crosshair");
+        return;
+      }
+
+      if (editMaskTool === "radial") {
+        const drag = editMaskDragRef.current;
+        editMaskDragRef.current = null;
+        const cur = editRadialGradientRef.current;
+        if (drag && cur && canvases) {
+          const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+          const res = applyRadialGradientToCanvas(
+            bctx,
+            canvases.base.width,
+            canvases.base.height,
+            cur.center,
+            cur.radius,
+            cur.feather,
+            Boolean(cur.inverted)
+          );
+          pushEditMaskCommand({
+            kind: "radialGradient",
+            center: cur.center,
+            radius: cur.radius,
+            feather: cur.feather,
+            inverted: Boolean(cur.inverted)
+          });
+          editMaskFeatherCommittedRef.current = cur.feather;
+          syncEditMaskOutput(0, res.nextBounds);
+        }
+        setEditMaskCursor("crosshair");
+        return;
+      }
+
+      // Brush or Eraser stroke commit
+      editMaskLastPtRef.current = null;
+      const pts = editMaskStrokePtsRef.current;
+      editMaskStrokePtsRef.current = [];
+      if (pts.length > 0) {
+        const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
+        pushEditMaskCommand({
+          kind: "stroke",
+          eraser: editMaskTool === "eraser",
+          brush: editMaskBrushSize,
+          hardness: brushHardness,
+          opacity: 100,
+          points: pts
+        });
+        syncEditMaskOutput(editMaskFeatherRef.current);
+      }
       return;
     }
 
@@ -7494,6 +9490,9 @@ export default function App() {
   applyCropRef.current = applyCrop;
   cancelCropRef.current = cancelCrop;
   nudgeCropRef.current = nudgeCrop;
+  swapCropOrientationRef.current = handleSwapCropOrientation;
+  cycleCropGuideRef.current = handleCycleCropOverlayGuide;
+  toggleCropGuideRef.current = handleToggleCropOverlayGuide;
 
   function getActiveWorkspaceDraft(): ActiveWorkspaceDraft | null {
     const committed = docStatesRef.current[docStateIdxRef.current];
@@ -7507,8 +9506,8 @@ export default function App() {
     return inspectWorkspaceDraft({
       workspace,
       hasImage: Boolean(fileName),
-      showResult: showResult || showResultRef.current,
-      comparisonSource,
+      showResult: (showResult || showResultRef.current) && comparisonSource !== "snapshot",
+      comparisonSource: comparisonSource === "snapshot" ? null : comparisonSource,
       expandLeft,
       expandRight,
       expandTop,
@@ -7518,6 +9517,9 @@ export default function App() {
       hasCropSelection: cropRect !== null,
       hasGeometryDraft,
       textActive,
+      hasAnnotateDraft: annotateItems.length > 0,
+      hasRedactDraft: redactRegions.length > 0,
+      canApplyRedactDraft: redactRegions.some(r => r.active),
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
       canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy
     });
@@ -7556,6 +9558,10 @@ export default function App() {
       void applyGeometry();
     } else if (draft.kind === "text") {
       applyText();
+    } else if (draft.kind === "annotate") {
+      applyAnnotations();
+    } else if (draft.kind === "redact") {
+      applyRedactions();
     } else if (draft.kind === "segment") {
       applySegmentMask();
     }
@@ -7618,6 +9624,14 @@ export default function App() {
     }
     if (workspace === "restore" && nextTab !== "restore" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
       clearDustDraft(true);
+    }
+    if (!options?.skipDraftCleanup && workspace === "edit" && nextTab !== "edit") {
+      if (annotateItemsRef.current.length > 0) {
+        resetAnnotateStage();
+      }
+      if (redactRegionsRef.current.length > 0) {
+        resetRedactStage();
+      }
     }
 
     setTextActive(false);
@@ -7890,12 +9904,60 @@ export default function App() {
 
     cancelPreviewFrame();
     clearEditPreviewCanvas();
-    const warped = warpPerspectiveCanvas(
-      base,
-      composed.dstToSrc,
-      composed.outWidth,
-      composed.outHeight
-    );
+
+    const activeDocId = docIdRef.current;
+    const runCancelEpoch = cancelEpochRef.current;
+    let warped: HTMLCanvasElement;
+    let setBusyForWarp = false;
+
+    if (isAffineHomography(composed.srcToDst) || typeof Worker === "undefined") {
+      warped = warpPerspectiveCanvas(
+        base,
+        composed.dstToSrc,
+        composed.outWidth,
+        composed.outHeight,
+        { srcToDst: composed.srcToDst }
+      );
+    } else {
+      setBusyForWarp = true;
+      setBusy(true);
+      setStatus("loading");
+      setProgress(null);
+      setMessage("Applying geometry transform…");
+      try {
+        const applyKey = `apply:${sourceImageVersionRef.current}:${base.width}x${base.height}`;
+        const reqId = ++geometryReqIdRef.current;
+        const res = await runGeometryWorkerWarp(
+          "apply",
+          base,
+          applyKey,
+          composed.dstToSrc,
+          composed.outWidth,
+          composed.outHeight,
+          reqId
+        );
+        if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) {
+          setBusy(false);
+          setStatus("idle");
+          return false;
+        }
+        warped = document.createElement("canvas");
+        warped.width = res.width;
+        warped.height = res.height;
+        warped.getContext("2d", { willReadFrequently: true })!.putImageData(
+          new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+          0,
+          0
+        );
+      } catch (err) {
+        setBusy(false);
+        setStatus("idle");
+        setGeometryError(
+          err instanceof Error ? err.message : "Failed to apply geometry transform."
+        );
+        return false;
+      }
+    }
 
     const parts: string[] = [];
     if (Math.abs(straightenDeg) > 1e-6) {
@@ -7914,12 +9976,12 @@ export default function App() {
       if (hasTransparentPixels && bounds) {
         const clusters = extractRoiClusters(mask, bounds, Number(procRes));
         if (clusters.length > 0) {
-          const activeDocId = docIdRef.current;
-          const runCancelEpoch = cancelEpochRef.current;
           setInferenceError(null);
-          setBusy(true);
-          setStatus("loading");
-          setProgress(null);
+          if (!setBusyForWarp) {
+            setBusy(true);
+            setStatus("loading");
+            setProgress(null);
+          }
 
           const outCanvas = document.createElement("canvas");
           outCanvas.width = warped.width;
@@ -8022,6 +10084,10 @@ export default function App() {
       }
     }
 
+    if (setBusyForWarp) {
+      setBusy(false);
+      setStatus("idle");
+    }
     resetGeometryDraft(false);
     pushDocumentState(warped, {
       id: String(Date.now()),
@@ -8066,18 +10132,16 @@ export default function App() {
   function applyAdjustments(): boolean {
     const state = docStatesRef.current[docStateIdxRef.current];
     if (!state) return false;
-    if (adjMaskOnly && !maskBoundsRef.current) {
-      setStatus("error");
-      setMessage("Paint a mask in Restore before applying mask-only adjustments.");
-      return false;
-    }
     cancelPreviewFrame();
     clearEditPreviewCanvas();
-    const out = applyCanvasAdjustments(state.canvas, adj, adjMaskOnly ? maskCanvas.current : null);
+    const activeEditMask =
+      hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null;
+    const out = applyCanvasAdjustments(state.canvas, adj, activeEditMask);
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
     setAdj(DEFAULT_ADJUSTMENTS);
     setEditShowBefore(false);
     setEyedropperTarget(null);
+    setEditMaskTool(null);
     setMessage("Adjustments applied to working image.");
     return true;
   }
@@ -8743,6 +10807,30 @@ export default function App() {
     });
   }
 
+  function runEstimateDepthTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[],
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (pct: number, label: string) => void;
+      onStatus?: (msg: string) => void;
+    }
+  ): Promise<{ depth: ArrayBuffer; width: number; height: number; engine: Engine }> {
+    return runInferenceTask(payload, transfer, options, {
+      downloadLabelPrefix: "Downloading depth model",
+      handleTileProgress: false,
+      extractResult: (msg) => {
+        if (msg.type !== "depthResult") return undefined;
+        return {
+          depth: msg.depth as ArrayBuffer,
+          width: Number(msg.width),
+          height: Number(msg.height),
+          engine: msg.engine as Engine
+        };
+      }
+    });
+  }
+
   function runCutoutTask(
     payload: Record<string, unknown>,
     transfer: Transferable[],
@@ -9278,6 +11366,86 @@ export default function App() {
     }
   }
 
+  function clearBatchRemoveUndo(revokeUrls: boolean) {
+    if (batchRemoveUndoTimerRef.current !== null) {
+      window.clearTimeout(batchRemoveUndoTimerRef.current);
+      batchRemoveUndoTimerRef.current = null;
+    }
+    const pending = batchRemoveUndoRef.current;
+    if (pending && revokeUrls) {
+      for (const entry of pending.entries) {
+        if (entry.item.thumbnailUrl) URL.revokeObjectURL(entry.item.thumbnailUrl);
+        if (entry.item.outputThumbnailUrl) URL.revokeObjectURL(entry.item.outputThumbnailUrl);
+      }
+    }
+    batchRemoveUndoRef.current = null;
+    setBatchRemoveUndo(null);
+  }
+
+  function toggleBatchItemIncluded(id: string) {
+    if (batchRunning) return;
+    setBatchItems(prev =>
+      prev.map(item =>
+        item.id === id ? { ...item, included: !isBatchItemIncluded(item) } : item
+      )
+    );
+  }
+
+  function setBatchItemsIncluded(ids: string[], included: boolean) {
+    if (batchRunning || ids.length === 0) return;
+    const idSet = new Set(ids);
+    setBatchItems(prev =>
+      prev.map(item => (idSet.has(item.id) ? { ...item, included } : item))
+    );
+  }
+
+  function removeSelectedBatchItems(ids: string[]) {
+    if (batchRunning || ids.length === 0) return;
+    const idSet = new Set(ids);
+    const current = batchItemsRef.current;
+    const removedEntries: BatchRemovedEntry[] = [];
+    const remaining: BatchQueueItem[] = [];
+    current.forEach((item, index) => {
+      if (idSet.has(item.id)) {
+        removedBatchIdsRef.current.add(item.id);
+        removedEntries.push({ item, index });
+      } else {
+        remaining.push(item);
+      }
+    });
+    if (removedEntries.length === 0) return;
+    clearBatchRemoveUndo(true);
+    setBatchItems(remaining);
+    const nextUndo = {
+      id: ++batchUndoIdRef.current,
+      entries: removedEntries
+    };
+    batchRemoveUndoRef.current = nextUndo;
+    setBatchRemoveUndo(nextUndo);
+    batchRemoveUndoTimerRef.current = window.setTimeout(() => {
+      clearBatchRemoveUndo(true);
+    }, 8000);
+  }
+
+  function undoRemoveBatchItems() {
+    if (batchRunning) return;
+    const pending = batchRemoveUndoRef.current;
+    if (!pending) return;
+    clearBatchRemoveUndo(false);
+    for (const entry of pending.entries) {
+      removedBatchIdsRef.current.delete(entry.item.id);
+    }
+    setBatchItems(prev => restoreRemovedBatchItems(prev, pending.entries));
+    setStatus("ready");
+    setMessage(
+      `Restored ${pending.entries.length} ${pending.entries.length === 1 ? "item" : "items"} to batch queue.`
+    );
+  }
+
+  function dismissBatchRemoveUndo() {
+    clearBatchRemoveUndo(true);
+  }
+
   function removeBatchItem(id: string) {
     removedBatchIdsRef.current.add(id);
     setBatchItems(prev => {
@@ -9292,6 +11460,7 @@ export default function App() {
     if (batchRunning) return;
     batchImportGenRef.current += 1;
     removedBatchIdsRef.current.clear();
+    clearBatchRemoveUndo(true);
     setBatchItems(prev => {
       for (const item of prev) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
@@ -9450,12 +11619,14 @@ export default function App() {
     });
 
     try {
+      const activePresetName = allBatchPresets.find(p => p.id === activeBatchPresetId)?.name;
       const summary = await runner.run(
         itemsToRun,
         batchRecipe,
         handleBatchItemUpdate,
         controller.signal,
-        fullQueueSnapshot
+        fullQueueSnapshot,
+        { presetName: activePresetName }
       );
       if (summary.lastInferenceError) {
         const last = summary.lastInferenceError;
@@ -9494,13 +11665,17 @@ export default function App() {
     const current = batchItemsRef.current;
     if (current.length === 0) return;
     const currentHash = computeRecipeHash(batchRecipe);
-    const pending = current.filter(
-      i => i.status !== "done" || isBatchItemOutdated(i, currentHash)
+    const { includedItems, pendingItems, shouldResetIncluded } = getBatchRunCandidates(
+      current,
+      currentHash
     );
-    if (pending.length > 0) {
-      void executeBatchRun(pending, current);
-    } else {
+    if (includedItems.length === 0) return;
+    if (pendingItems.length > 0) {
+      void executeBatchRun(pendingItems, current);
+    } else if (shouldResetIncluded) {
+      const includedIds = new Set(includedItems.map(i => i.id));
       const reset = current.map(i => {
+        if (!includedIds.has(i.id)) return i;
         if (i.outputThumbnailUrl) URL.revokeObjectURL(i.outputThumbnailUrl);
         return {
           ...i,
@@ -9513,8 +11688,9 @@ export default function App() {
           outputThumbnailUrl: undefined
         };
       });
+      const toRun = reset.filter(i => includedIds.has(i.id));
       setBatchItems(reset);
-      void executeBatchRun(reset, reset);
+      void executeBatchRun(toRun, reset);
     }
   }
 
@@ -9593,33 +11769,50 @@ export default function App() {
   function downloadSingleBatchItem(id: string) {
     const target = batchItemsRef.current.find(i => i.id === id);
     if (!target || !target.outputBlob) return;
+    const activePresetName = allBatchPresets.find(p => p.id === activeBatchPresetId)?.name;
+    const resolvedMap = resolveBatchOutputNames(
+      batchItemsRef.current,
+      [target],
+      batchRecipe,
+      { presetName: activePresetName }
+    );
+    const leafName = extractLeafFilename(
+      resolvedMap.get(target.id) || target.outputName || target.name
+    );
     const url = URL.createObjectURL(target.outputBlob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = target.outputName || target.name;
+    a.download = leafName;
     a.click();
     URL.revokeObjectURL(url);
     setStatus("ready");
-    setMessage(`Downloaded ${target.outputName || target.name} (${formatBytes(target.outputBlob.size)}).`);
+    setMessage(`Downloaded ${leafName} (${formatBytes(target.outputBlob.size)}).`);
   }
 
   async function downloadBatchZip() {
     const currentHash = computeRecipeHash(batchRecipe);
-    const hasOutdated = batchItemsRef.current.some(i => isBatchItemOutdated(i, currentHash));
-    if (hasOutdated) {
+    const { hasOutdatedIncluded, readyItems: ready } = getBatchZipExportPlan(
+      batchItemsRef.current,
+      currentHash
+    );
+    if (hasOutdatedIncluded) {
       setStatus("error");
-      setMessage("Recipe changed since the last run. Re-run outdated items before downloading ZIP.");
+      setMessage("Recipe changed since the last run. Re-run outdated selected items before downloading ZIP.");
       return;
     }
-    const ready = batchItemsRef.current.filter(
-      (i): i is BatchQueueItem & { outputBlob: Blob } => i.status === "done" && Boolean(i.outputBlob)
-    );
     if (ready.length === 0 || batchZipping) return;
     setBatchZipping(true);
     try {
+      const activePresetName = allBatchPresets.find(p => p.id === activeBatchPresetId)?.name;
+      const resolvedNames = resolveBatchOutputNames(
+        batchItemsRef.current,
+        ready,
+        batchRecipe,
+        { presetName: activePresetName }
+      );
       const zipBlob = await createZipBlob(
         ready.map(item => ({
-          name: item.outputName || item.name,
+          name: resolvedNames.get(item.id) || item.outputName || item.name,
           blob: item.outputBlob
         }))
       );
@@ -9881,11 +12074,139 @@ export default function App() {
     );
   }
 
+  async function estimateDepth(overrides?: { engine?: Engine }) {
+    const source = getCommittedCanvas();
+    if (!source || !fileName || busy) return;
+
+    const activeEngine = overrides?.engine ?? engine;
+    const activeDocId = docIdRef.current;
+    const startImageVersion = sourceImageVersionRef.current;
+    setInferenceError(null);
+    setBusy(true);
+    setStatus("loading");
+    setProgress(null);
+    setMessage("Estimating scene depth locally (~26 MB)…");
+
+    const w = source.width;
+    const h = source.height;
+    const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
+    const ortPath = new URL("ort/", window.location.href).href;
+
+    await runSingleImageInference(
+      activeDocId,
+      {
+        operation: "enhance",
+        defaultEngine: activeEngine,
+        defaultModelKey: "depth",
+        handleAbort: true,
+        reportBannerError: true,
+        formatFailureMessage: detail => `Depth estimation failed: ${detail}`
+      },
+      async () => {
+        const res = await runEstimateDepthTask(
+          {
+            type: "estimateDepth",
+            ortPath,
+            engine: activeEngine,
+            width: w,
+            height: h,
+            imageRgba: imgBuf
+          },
+          [imgBuf]
+        );
+        if (docIdRef.current !== activeDocId || sourceImageVersionRef.current !== startImageVersion) {
+          return;
+        }
+
+        const depthArray = new Float32Array(res.depth);
+        depthMapRef.current = {
+          depth: depthArray,
+          width: res.width,
+          height: res.height,
+          imageVersion: startImageVersion
+        };
+        const fg = findForegroundFocusPoint(depthArray, res.width, res.height);
+        setLensBlurFocusPoint({ x: fg.x, y: fg.y });
+        setLensBlurFocusDepth(Math.round(fg.depth * 100));
+        setDepthMapReady(true);
+        setInferenceError(null);
+        setModelCacheRefreshToken(t => t + 1);
+        setStatus("ready");
+        setProgress(null);
+        setMessage("Depth map ready. Click anywhere on the canvas to shift focus, then apply Lens Blur.");
+      }
+    );
+  }
+
   async function enhance(overrides?: { engine?: Engine }) {
     const source = getCommittedCanvas();
     if (!source || !fileName || busy) return;
 
     const activeEngine = overrides?.engine ?? engine;
+
+    if (enhanceMode === "lens_blur") {
+      const cached = depthMapRef.current;
+      if (!cached || cached.imageVersion !== sourceImageVersionRef.current) {
+        await estimateDepth(overrides);
+        return;
+      }
+
+      const activeDocId = docIdRef.current;
+      setInferenceError(null);
+      setBusy(true);
+      setStatus("running");
+      setProgress(null);
+      setMessage("Applying full-resolution Lens Blur (Depth)…");
+
+      const w = source.width;
+      const h = source.height;
+      const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
+      const depthCopy = new Float32Array(cached.depth);
+
+      await runSingleImageInference(
+        activeDocId,
+        {
+          operation: "enhance",
+          defaultEngine: "wasm",
+          handleAbort: true,
+          reportBannerError: true,
+          formatFailureMessage: detail => `Lens Blur failed: ${detail}`
+        },
+        async () => {
+          const res = await runWorkerTask(
+            {
+              type: "lensBlur",
+              width: w,
+              height: h,
+              imageRgba: imgBuf,
+              depthMap: depthCopy.buffer,
+              depthWidth: cached.width,
+              depthHeight: cached.height,
+              aperturePct: lensBlurAperture,
+              focusDepthPct: lensBlurFocusDepth,
+              focusRangePct: lensBlurFocusRange,
+              bokehBoostPct: lensBlurBokehBoost
+            },
+            [imgBuf, depthCopy.buffer]
+          );
+          if (docIdRef.current !== activeDocId) return;
+
+          const outCanvas = document.createElement("canvas");
+          outCanvas.width = res.width;
+          outCanvas.height = res.height;
+          outCanvas
+            .getContext("2d")!
+            .putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+          showComparison(
+            source,
+            outCanvas,
+            "Lens Blur (Depth) complete. Compare or commit result.",
+            "enhance"
+          );
+        }
+      );
+      return;
+    }
 
     if (enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") {
       if (enhanceMaskOnly && !maskBoundsRef.current) {
@@ -10213,8 +12534,14 @@ export default function App() {
         cutoutPreviewCtxRef.current?.invalidateTouchup();
         cutoutTransformDragRef.current = null;
         cutoutSnapGuidesRef.current = { x: false, y: false };
+        cutoutTransformManualRef.current = false;
         resetCutoutHistory();
 
+        setCutoutCanvasPresetId("original");
+        setCutoutCanvasWidth(w);
+        setCutoutCanvasHeight(h);
+        setCutoutCanvasWidthDraft(String(w));
+        setCutoutCanvasHeightDraft(String(h));
         setCutoutTransform({ ...DEFAULT_CUTOUT_TRANSFORM });
         setCutoutHasTouchup(false);
         setShowResult(false);
@@ -10421,7 +12748,10 @@ export default function App() {
 
     const target = cutoutMaskTarget;
     if (maskBoundsRef.current) {
-      if (target === "edit") setAdjMaskOnly(true);
+      if (target === "edit") {
+        copyRestoreMaskToEdit();
+        setActiveEditSection("color");
+      }
       if (target === "enhance") setEnhanceMaskOnly(true);
     }
 
@@ -10455,7 +12785,9 @@ export default function App() {
     setComparisonSource(null);
     const op: EditOperation = isCutoutResult
       ? { id: String(Date.now()), kind: "cutout", label: "Background cutout" }
-      : { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 };
+      : comparisonSource === "enhance" && enhanceMode === "lens_blur"
+        ? { id: String(Date.now()), kind: "enhance", label: "Lens Blur (Depth)", scale: 1 }
+        : { id: String(Date.now()), kind: "restore", label: "Applied AI result", regions: 1 };
     pushDocumentState(res, op, undefined, undefined, { preserveViewport: true });
     setMessage(isCutoutResult ? "Cutout committed to document history." : "Result committed to document history.");
   }
@@ -10498,10 +12830,12 @@ export default function App() {
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
+        hasAnnotateDraft: annotateItems.length > 0,
+        hasRedactDraft: redactRegions.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive
       }),
-    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
+    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
   );
 
   const hasUnsavedChanges = useMemo(
@@ -10512,6 +12846,8 @@ export default function App() {
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
+        hasAnnotateDraft: annotateItems.length > 0,
+        hasRedactDraft: redactRegions.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive,
         busy,
@@ -10528,6 +12864,8 @@ export default function App() {
       hasGeometryDraft,
       textActive,
       textInput,
+      annotateItems,
+      redactRegions,
       expandLeft,
       expandRight,
       expandTop,
@@ -10543,10 +12881,69 @@ export default function App() {
 
   const hasPendingEditAdjustments = Boolean(fileName) && !isDefaultAdj(adj);
   const hasGeometryPreview = workspace === "edit" && !showResult && hasGeometryDraft && !geometryShowBefore;
-  const hasActiveRedactPreview = canRedact && redactRegions.some(r => r.active);
+  const hasActiveRedactRegions = redactRegions.some(r => r.active);
+  const hasActiveRedactPreview = canRedact && hasActiveRedactRegions;
   const hasEditPreview =
     (workspace === "edit" && !showResult && (hasPendingEditAdjustments || hasActiveRedactPreview) && !editShowBefore) ||
     hasGeometryPreview;
+  const hasLiveEditOutput =
+    hasEditPreview ||
+    (workspace === "edit" && !showResult && !editShowBefore && (hasActiveRedactRegions || annotateItems.length > 0));
+
+  const buildLiveEditExportCanvas = useCallback((): HTMLCanvasElement | null => {
+    const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!base) return null;
+    let output =
+      hasPendingEditAdjustments && !editShowBefore
+        ? applyCanvasAdjustments(
+            base,
+            adj,
+            hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
+          )
+        : base;
+    if (hasGeometryPreview) {
+      const composed = composeGeometryHomography(output.width, output.height, {
+        straightenDeg,
+        verticalKeystone,
+        horizontalKeystone,
+        dewarpEnabled,
+        dewarpQuad,
+        edgeFill
+      });
+      if (composed.valid) {
+        output = warpPerspectiveCanvas(
+          output,
+          composed.dstToSrc,
+          composed.outWidth,
+          composed.outHeight
+        );
+      }
+    }
+    if (editShowBefore) return output;
+    return compositeAnnotateAndRedactOnCanvas(output, {
+      redactRegions,
+      redactStyle,
+      redactStrength,
+      annotateItems
+    });
+  }, [
+    hasPendingEditAdjustments,
+    editShowBefore,
+    hasGeometryPreview,
+    adj,
+    hasEditMask,
+    editMaskVersion,
+    straightenDeg,
+    verticalKeystone,
+    horizontalKeystone,
+    dewarpEnabled,
+    dewarpQuad,
+    edgeFill,
+    redactRegions,
+    redactStyle,
+    redactStrength,
+    annotateItems
+  ]);
 
   const exportSource = useMemo(() => {
     if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
@@ -10555,37 +12952,8 @@ export default function App() {
     if (showResult && resultCanvasRef.current) {
       return resultCanvasRef.current;
     }
-    if (showExport && hasEditPreview) {
-      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
-      if (base) {
-        const adjusted =
-          hasPendingEditAdjustments && !editShowBefore
-            ? applyCanvasAdjustments(
-                base,
-                adj,
-                adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
-              )
-            : base;
-        if (hasGeometryPreview) {
-          const composed = composeGeometryHomography(adjusted.width, adjusted.height, {
-            straightenDeg,
-            verticalKeystone,
-            horizontalKeystone,
-            dewarpEnabled,
-            dewarpQuad,
-            edgeFill
-          });
-          if (composed.valid) {
-            return warpPerspectiveCanvas(
-              adjusted,
-              composed.dstToSrc,
-              composed.outWidth,
-              composed.outHeight
-            );
-          }
-        }
-        return adjusted;
-      }
+    if (showExport && hasLiveEditOutput) {
+      return buildLiveEditExportCanvas();
     }
     return imageCanvas.current;
   }, [
@@ -10593,20 +12961,10 @@ export default function App() {
     cutoutActive,
     showResult,
     showExport,
-    hasEditPreview,
-    hasPendingEditAdjustments,
-    editShowBefore,
-    hasGeometryPreview,
-    adj,
-    adjMaskOnly,
-    straightenDeg,
-    verticalKeystone,
-    horizontalKeystone,
-    dewarpEnabled,
-    dewarpQuad,
-    edgeFill,
+    hasLiveEditOutput,
     docVersion,
-    maskVersion
+    maskVersion,
+    buildLiveEditExportCanvas
   ]);
 
   const cutoutIsTransparent =
@@ -10620,6 +12978,7 @@ export default function App() {
 
   const anyBusy = busy || batchRunning || prefetchingModel;
   const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
+  const batchIncludedCount = batchItems.filter(isBatchItemIncluded).length;
 
   const saveStatusLabel =
     saveStatus === "saving"
@@ -10634,8 +12993,224 @@ export default function App() {
       ? "Local save off"
       : "Autosave ready";
 
+  const exitSnapshotCompare = useCallback(() => {
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    setSnapshotCompare(null);
+    setHoldingOriginal(false);
+    showResultRef.current = false;
+    setShowResult(false);
+    setComparisonSource(null);
+    const base = imageCanvas.current;
+    if (base && base.width > 0 && base.height > 0) {
+      setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
+    }
+  }, []);
+
+  const createSnapshotFromCanvas = useCallback(
+    async (
+      sourceCanvas: HTMLCanvasElement,
+      options: { name: string; pinned: boolean; note?: string; crop?: Rect; opLabel?: string }
+    ) => {
+      if (!docRef.current || snapshotsRef.current.length >= MAX_PROJECT_SNAPSHOTS) return;
+      const imageBlob = await canvasToBlob(sourceCanvas, "image/png");
+      const thumbnailBlob = await createThumbnailBlob(sourceCanvas, 96);
+      const nextSnap: ProjectSnapshot = {
+        id: generateSnapshotId(),
+        name: options.name.trim() || `Checkpoint ${snapshotsRef.current.length + 1}`,
+        createdAt: Date.now(),
+        pinned: options.pinned,
+        ...(options.note?.trim() ? { note: options.note.trim() } : {}),
+        width: sourceCanvas.width,
+        height: sourceCanvas.height,
+        ...(options.crop ? { crop: options.crop } : {}),
+        ...(options.opLabel ? { opLabel: options.opLabel } : {}),
+        imageBlob,
+        thumbnailBlob
+      };
+      const updated = [nextSnap, ...snapshotsRef.current];
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      scheduleAutosave(150);
+      setMessage(
+        `Saved ${nextSnap.pinned ? "pinned " : ""}checkpoint "${nextSnap.name}".`
+      );
+    },
+    [scheduleAutosave]
+  );
+
+  const handleCreateSnapshot = useCallback(
+    async (options: { name: string; pinned: boolean; note?: string }) => {
+      const currentEntry = docStatesRef.current[docStateIdxRef.current];
+      const sourceCanvas = currentEntry?.canvas ?? imageCanvas.current;
+      if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return;
+      await createSnapshotFromCanvas(sourceCanvas, {
+        ...options,
+        crop: currentEntry?.crop,
+        opLabel: currentEntry?.op?.label
+      });
+    },
+    [createSnapshotFromCanvas]
+  );
+
+  const handleSaveDiscardedBranch = useCallback(async () => {
+    const tip = discardedBranchTip;
+    if (!tip) return;
+    setDiscardedBranchTip(null);
+    const defaultName = tip.op?.label ? `Branch · ${tip.op.label}` : `Saved branch (${tip.redoCount} steps)`;
+    await createSnapshotFromCanvas(tip.canvas, {
+      name: defaultName,
+      pinned: true,
+      crop: tip.crop,
+      opLabel: tip.op?.label
+    });
+  }, [createSnapshotFromCanvas, discardedBranchTip]);
+
+  const handleRenameSnapshot = useCallback(
+    (id: string, name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const updated = snapshotsRef.current.map(s => (s.id === id ? { ...s, name: trimmed } : s));
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      setSnapshotCompare(prev => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          beforeLabel: prev.beforeSnapshotId === id ? trimmed : prev.beforeLabel,
+          afterLabel: prev.afterTarget === id ? trimmed : prev.afterLabel
+        };
+      });
+      scheduleAutosave(200);
+    },
+    [scheduleAutosave]
+  );
+
+  const handleTogglePinSnapshot = useCallback(
+    (id: string) => {
+      let nextPinned = false;
+      let snapName = "";
+      const updated = snapshotsRef.current.map(s => {
+        if (s.id !== id) return s;
+        nextPinned = !s.pinned;
+        snapName = s.name;
+        return { ...s, pinned: nextPinned };
+      });
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      scheduleAutosave(200);
+      if (snapName) {
+        setMessage(
+          nextPinned
+            ? `Pinned "${snapName}" (protected from storage trimming).`
+            : `Unpinned "${snapName}".`
+        );
+      }
+    },
+    [scheduleAutosave]
+  );
+
+  const handleDeleteSnapshot = useCallback(
+    (id: string) => {
+      const target = snapshotsRef.current.find(s => s.id === id);
+      const updated = snapshotsRef.current.filter(s => s.id !== id);
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      if (
+        snapshotCompare &&
+        (snapshotCompare.beforeSnapshotId === id || snapshotCompare.afterTarget === id)
+      ) {
+        exitSnapshotCompare();
+      }
+      scheduleAutosave(200);
+      if (target) {
+        setMessage(`Deleted checkpoint "${target.name}".`);
+      }
+    },
+    [exitSnapshotCompare, scheduleAutosave, snapshotCompare]
+  );
+
+  const startSnapshotCompare = useCallback(
+    async (beforeId: string, afterTarget: "current" | string = "current") => {
+      const beforeSnap = snapshotsRef.current.find(s => s.id === beforeId);
+      if (!beforeSnap) return;
+      try {
+        const beforeCanvas = await blobToCanvas(beforeSnap.imageBlob, MAX_SOURCE_PIXELS);
+        let afterCanvas: HTMLCanvasElement;
+        let afterLabel: string;
+
+        if (afterTarget === "current") {
+          const active = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+          if (!active || active.width <= 0 || active.height <= 0) return;
+          afterCanvas = document.createElement("canvas");
+          afterCanvas.width = active.width;
+          afterCanvas.height = active.height;
+          afterCanvas.getContext("2d")!.drawImage(active, 0, 0);
+          afterLabel = "Current canvas";
+        } else {
+          const afterSnap = snapshotsRef.current.find(s => s.id === afterTarget);
+          if (!afterSnap) return;
+          afterCanvas = await blobToCanvas(afterSnap.imageBlob, MAX_SOURCE_PIXELS);
+          afterLabel = afterSnap.name;
+        }
+
+        snapshotBeforeCanvasRef.current = beforeCanvas;
+        snapshotAfterCanvasRef.current = afterCanvas;
+        setSnapshotCompare({
+          beforeSnapshotId: beforeSnap.id,
+          beforeLabel: beforeSnap.name,
+          afterTarget,
+          afterLabel
+        });
+        setComparisonSource("snapshot");
+        setHoldingOriginal(false);
+        setSplit(50);
+        showResultRef.current = true;
+        setShowResult(true);
+        setCompareRevision(r => r + 1);
+        setDimensions(`${afterCanvas.width.toLocaleString()} × ${afterCanvas.height.toLocaleString()}`);
+      } catch (err) {
+        setStatus("error");
+        setMessage(
+          err instanceof Error ? err.message : "Could not decode checkpoint for comparison."
+        );
+      }
+    },
+    []
+  );
+
+  const handleRestoreSnapshot = useCallback(
+    async (id: string) => {
+      const snap = snapshotsRef.current.find(s => s.id === id);
+      if (!snap) return;
+      try {
+        const restoredCanvas = await blobToCanvas(snap.imageBlob, MAX_SOURCE_PIXELS);
+        if (comparisonSourceRef.current === "snapshot") {
+          exitSnapshotCompare();
+        }
+        setSnapshotsOpen(false);
+        pushDocumentState(
+          restoredCanvas,
+          { id: String(Date.now()), kind: "snapshot", label: `Restore: ${snap.name}`, snapshotId: snap.id },
+          snap.crop,
+          undefined,
+          { preserveViewport: true }
+        );
+        setMessage(`Restored checkpoint "${snap.name}" onto working canvas.`);
+      } catch (err) {
+        setStatus("error");
+        setMessage(
+          err instanceof Error ? err.message : "Could not restore checkpoint."
+        );
+      }
+    },
+    [exitSnapshotCompare, pushDocumentState]
+  );
+
   const comparisonLabel =
-    comparisonSource === "enhance"
+    comparisonSource === "snapshot" && snapshotCompare
+      ? `Comparing "${snapshotCompare.beforeLabel}" vs ${snapshotCompare.afterLabel}`
+      : comparisonSource === "enhance"
       ? "Enhance preview · Uncommitted"
       : comparisonSource === "expand"
       ? "Outpaint preview · Uncommitted"
@@ -10646,6 +13221,10 @@ export default function App() {
       : "Comparison preview · Uncommitted";
 
   const handleBackToEditor = () => {
+    if (comparisonSourceRef.current === "snapshot") {
+      exitSnapshotCompare();
+      return;
+    }
     showResultRef.current = false;
     setShowResult(false);
     const base = imageCanvas.current;
@@ -10679,6 +13258,14 @@ export default function App() {
     closeMetadataInspector(false);
     showResultRef.current = false;
     setShowResult(false);
+    setComparisonSource(null);
+    setSnapshotCompare(null);
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    snapshotsRef.current = [];
+    setSnapshots([]);
+    setSnapshotsOpen(false);
+    setDiscardedBranchTip(null);
     beforeCanvasRef.current = null;
     setResultCanvas(null);
     setCompareRevision(0);
@@ -11069,6 +13656,12 @@ export default function App() {
               </b>{" "}
               Actual / Fit
             </span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("\\", singleKeyShortcutMode)}
+              </b>{" "}
+              Before / After (Edit / Compare)
+            </span>
             <span><b>Space + Drag</b> Pan canvas</span>
             <span><b>Scroll</b> Zoom toward cursor</span>
           </div>
@@ -11081,6 +13674,19 @@ export default function App() {
             <span><b>Alt + Click</b> Subtract Wand / Color Range · Sample Clone / Heal source</span>
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("O", singleKeyShortcutMode)}
+              </b>{" "}
+              Cycle crop guide
+            </span>
+            <span><b>{primaryMod}+O</b> Show / Hide crop guide</span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("X", singleKeyShortcutMode)}
+              </b>{" "}
+              Swap crop orientation
+            </span>
             <span><b>Esc</b> Exit comparison mode</span>
             <span>
               <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
@@ -11113,10 +13719,14 @@ export default function App() {
               <div className="file-meta">
                 <strong>
                   {batchItems.length > 0
-                    ? `${batchItems.length} ${batchItems.length === 1 ? "image" : "images"} queued · ${formatBytes(batchTotalBytes)}`
+                    ? `${batchItems.length} ${batchItems.length === 1 ? "image" : "images"} queued · ${batchIncludedCount} selected`
                     : "No images queued"}
                 </strong>
-                <span>PNG · JPG · WEBP · BMP</span>
+                <span>
+                  {batchItems.length > 0
+                    ? `PNG · JPG · WEBP · BMP · ${formatBytes(batchTotalBytes)}`
+                    : "PNG · JPG · WEBP · BMP"}
+                </span>
               </div>
             </div>
           ) : (
@@ -11272,6 +13882,38 @@ export default function App() {
                 >
                   ↷ Redo
                 </button>
+                <SnapshotsPopover
+                  snapshots={snapshots}
+                  totalUsedBytes={storageUsage.totalBytes}
+                  budgetBytes={storageUsage.budgetBytes}
+                  disabled={anyBusy}
+                  hasDocument={Boolean(fileName)}
+                  defaultCheckpointName={
+                    undoEditLabel ?? `Checkpoint ${snapshots.length + 1}`
+                  }
+                  activeCompareBeforeId={
+                    comparisonSource === "snapshot" ? snapshotCompare?.beforeSnapshotId ?? null : null
+                  }
+                  activeCompareAfterId={
+                    comparisonSource === "snapshot" &&
+                    snapshotCompare &&
+                    snapshotCompare.afterTarget !== "current"
+                      ? snapshotCompare.afterTarget
+                      : null
+                  }
+                  open={snapshotsOpen}
+                  onOpenChange={setSnapshotsOpen}
+                  onCreateSnapshot={handleCreateSnapshot}
+                  onRenameSnapshot={handleRenameSnapshot}
+                  onTogglePinSnapshot={handleTogglePinSnapshot}
+                  onCompareSnapshot={id => {
+                    void startSnapshotCompare(id, "current");
+                  }}
+                  onRestoreSnapshot={id => {
+                    void handleRestoreSnapshot(id);
+                  }}
+                  onDeleteSnapshot={handleDeleteSnapshot}
+                />
               </>
             )}
             <ModelCachePopover
@@ -11375,6 +14017,18 @@ export default function App() {
                           }}
                         >
                           ↷ Redo edit
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={!fileName}
+                          onClick={() => {
+                            setMobileToolbarMenuOpen(false);
+                            setSnapshotsOpen(true);
+                          }}
+                        >
+                          {snapshots.length > 0 ? `Snapshots (${snapshots.length})` : "Snapshots"}
                         </button>
                       </>
                     )}
@@ -11631,6 +14285,9 @@ export default function App() {
             progressPct={batchTelemetry?.progressPct ?? null}
             etaLabel={formatBatchEta(batchTelemetry?.etaMs ?? null)}
             onAddFiles={files => { void addBatchFiles(files); }}
+            onToggleItemIncluded={toggleBatchItemIncluded}
+            onSetItemsIncluded={setBatchItemsIncluded}
+            onRemoveSelected={removeSelectedBatchItems}
             onRemoveItem={removeBatchItem}
             onRetryItem={retryBatchItem}
             onRetryFailed={() => retryFailedBatchItems()}
@@ -11686,73 +14343,95 @@ export default function App() {
                     : `${getWorkspaceTabLabel(workspace).toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool === "dustScratch" ? "DUST & SCRATCHES" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
-                  {workspace === "edit" && fileName && !showResult && (
-                    <button
-                      type="button"
-                      className={`subtle small-btn header-toggle-btn ${editShowBefore ? "active" : ""}`}
-                      aria-pressed={editShowBefore}
-                      onClick={() => setEditShowBefore(v => !v)}
-                      disabled={busy}
-                      title="Toggle between original committed image and live preview"
-                    >
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
-                      </svg>
-                      Before / After
-                    </button>
-                  )}
+                  {workspace === "edit" && fileName && !showResult && (() => {
+                    const beforeAfterHint = formatCharacterShortcutHint("\\", singleKeyShortcutMode);
+                    return (
+                      <button
+                        type="button"
+                        className={`subtle small-btn header-toggle-btn ${editShowBefore ? "active" : ""}`}
+                        aria-pressed={editShowBefore}
+                        onClick={() => setEditShowBefore(v => !v)}
+                        disabled={busy}
+                        title={
+                          beforeAfterHint
+                            ? `Toggle between original committed image and live preview (${beforeAfterHint})`
+                            : "Toggle between original committed image and live preview"
+                        }
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
+                        </svg>
+                        Before / After
+                        {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
+                      </button>
+                    );
+                  })()}
                   {workspace === "cutout" && cutoutActive && !showResult && (
                     <button className="subtle small-btn" onClick={compareCutout} disabled={busy}>Compare</button>
                   )}
-                  {showResult && (
-                    <div className="zoom-pill">
-                      <button
-                        type="button"
-                        className={compareLayout === "slider" && !holdingOriginal ? "active-mini" : ""}
-                        onMouseDown={e => e.preventDefault()}
-                        onClick={() => setCompareLayout("slider")}
-                      >
-                        Slider
-                      </button>
-                      <button
-                        type="button"
-                        className={compareLayout === "side" && !holdingOriginal ? "active-mini" : ""}
-                        onMouseDown={e => e.preventDefault()}
-                        onClick={() => setCompareLayout("side")}
-                      >
-                        Side-by-side
-                      </button>
-                      <button
-                        type="button"
-                        className={`hold-original-btn ${holdingOriginal ? "active-mini" : ""}`}
-                        aria-pressed={holdingOriginal}
-                        title="Hold to view original image (Space or Enter when focused)"
-                        onMouseDown={e => e.preventDefault()}
-                        onPointerDown={e => {
-                          if (e.button !== 0) return;
-                          e.currentTarget.setPointerCapture(e.pointerId);
-                          setHoldingOriginal(true);
-                        }}
-                        onPointerUp={() => setHoldingOriginal(false)}
-                        onPointerCancel={() => setHoldingOriginal(false)}
-                        onLostPointerCapture={() => setHoldingOriginal(false)}
-                        onKeyDown={e => {
-                          if ((e.key === " " || e.key === "Enter") && !e.repeat) {
-                            e.preventDefault();
-                            setHoldingOriginal(true);
-                          }
-                        }}
-                        onKeyUp={e => {
-                          if (e.key === " " || e.key === "Enter") {
+                  {showResult && (() => {
+                    const beforeAfterHint = formatCharacterShortcutHint("\\", singleKeyShortcutMode);
+                    return (
+                      <div className="zoom-pill">
+                        <button
+                          type="button"
+                          className={compareLayout === "slider" && !holdingOriginal ? "active-mini" : ""}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => {
                             setHoldingOriginal(false);
+                            setCompareLayout("slider");
+                          }}
+                        >
+                          Slider
+                        </button>
+                        <button
+                          type="button"
+                          className={compareLayout === "side" && !holdingOriginal ? "active-mini" : ""}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => {
+                            setHoldingOriginal(false);
+                            setCompareLayout("side");
+                          }}
+                        >
+                          Side-by-side
+                        </button>
+                        <button
+                          type="button"
+                          className={`hold-original-btn ${holdingOriginal ? "active-mini" : ""}`}
+                          aria-pressed={holdingOriginal}
+                          title={
+                            beforeAfterHint
+                              ? `Hold to view original image (Space or Enter when focused, or press ${beforeAfterHint} to toggle)`
+                              : "Hold to view original image (Space or Enter when focused)"
                           }
-                        }}
-                        onBlur={() => setHoldingOriginal(false)}
-                      >
-                        Hold Original
-                      </button>
-                    </div>
-                  )}
+                          onMouseDown={e => e.preventDefault()}
+                          onPointerDown={e => {
+                            if (e.button !== 0) return;
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            setHoldingOriginal(true);
+                          }}
+                          onPointerUp={() => setHoldingOriginal(false)}
+                          onPointerCancel={() => setHoldingOriginal(false)}
+                          onLostPointerCapture={() => setHoldingOriginal(false)}
+                          onKeyDown={e => {
+                            if ((e.key === " " || e.key === "Enter") && !e.repeat) {
+                              e.preventDefault();
+                              setHoldingOriginal(true);
+                            }
+                          }}
+                          onKeyUp={e => {
+                            if (e.key === " " || e.key === "Enter") {
+                              setHoldingOriginal(false);
+                            }
+                          }}
+                          onBlur={() => setHoldingOriginal(false)}
+                        >
+                          Hold Original
+                          {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
+                        </button>
+                      </div>
+                    );
+                  })()}
                   {fileName && (() => {
                     const zoomOutHint = formatCharacterShortcutHint("-", singleKeyShortcutMode);
                     const zoomInHint = formatCharacterShortcutHint("+", singleKeyShortcutMode);
@@ -11776,7 +14455,9 @@ export default function App() {
                     <span>
                       {canOutpaint && outpaintDraftBorders && docStatesRef.current[docStateIdxRef.current]
                         ? `${(docStatesRef.current[docStateIdxRef.current].canvas.width + outpaintDraftBorders.left + outpaintDraftBorders.right).toLocaleString()} × ${(docStatesRef.current[docStateIdxRef.current].canvas.height + outpaintDraftBorders.top + outpaintDraftBorders.bottom).toLocaleString()}`
-                        : dimensions}
+                        : workspace === "cutout" && cutoutActive && !showResult
+                          ? `${getActiveCutoutCanvasDimensions().w.toLocaleString()} × ${getActiveCutoutCanvasDimensions().h.toLocaleString()}`
+                          : dimensions}
                     </span>
                   )}
                 </div>
@@ -11784,7 +14465,7 @@ export default function App() {
 
               <div
                 ref={stageRef}
-                className={`canvas-stage${fileName ? " has-image" : ""}${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || isHandPan || (!showResult && !canPaint && !canCrop && !canOutpaint)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
+                className={`canvas-stage${fileName ? " has-image" : ""}${stageDragOver ? " drag-over" : ""}${fileName && (spaceDown || isHandPan || (!showResult && !canPaint && !canCrop && !canOutpaint && !isLensBlurOverlayActive)) ? " panning" : ""}${isPanning ? " is-panning" : ""}`}
                 onMouseDown={e => { if (e.button === 1 && fileName) e.preventDefault(); }}
                 onPointerDown={startStagePointer}
                 onPointerMove={moveStagePointer}
@@ -11833,7 +14514,7 @@ export default function App() {
                     ref={previewCanvas}
                     className="preview-canvas"
                     style={{
-                      display: hasEditPreview ? "block" : "none"
+                      display: hasEditPreview || hasLensBlurPreview ? "block" : "none"
                     }}
                   />
                   <canvas
@@ -11841,7 +14522,7 @@ export default function App() {
                     className={`overlay-canvas ${
                       (eyedropperTarget || (isRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
-                        : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout)
+                        : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout && !isLensBlurOverlayActive)
                           ? "panning"
                           : brushCursorEnabled
                             ? "brush-cursor-active"
@@ -11857,33 +14538,39 @@ export default function App() {
                           : showMask ||
                               Boolean(cropRect) ||
                               showGeometryOverlay ||
+                              showEditMaskOverlay ||
                               canAnnotate ||
                               canRedact ||
                               isRetouchTool ||
                               isFacePickerOverlayActive ||
+                              isLensBlurOverlayActive ||
                               (workspace === "restore" &&
                                 tool === "object" &&
                                 (segmentPoints.length > 0 || Boolean(segmentPreviewPatch)))
                             ? 1
                             : 0,
                       cursor:
-                        isFacePickerOverlayActive && !spaceDown && !isHandPan && hoveredFaceId !== null
-                          ? "pointer"
-                          : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout)
-                            ? undefined
-                            : canCrop
-                              ? cropCursor
-                              : canAnnotate
-                                ? annotateCursor
-                                : canRedact
-                                  ? redactCursor
-                                  : canTransformCutout
-                                    ? cutoutTransformCursor
-                                    : canGeometry
-                                      ? geometryCursor
-                                      : canOutpaint
-                                        ? "default"
-                                        : undefined
+                        isLensBlurOverlayActive && !spaceDown && !isHandPan
+                          ? "crosshair"
+                          : isFacePickerOverlayActive && !spaceDown && !isHandPan && hoveredFaceId !== null
+                            ? "pointer"
+                            : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout)
+                              ? undefined
+                              : canCrop
+                                ? cropCursor
+                                : canAnnotate
+                                  ? annotateCursor
+                                  : canRedact
+                                    ? redactCursor
+                                    : canTransformCutout
+                                      ? cutoutTransformCursor
+                                      : canGeometry
+                                        ? geometryCursor
+                                        : canEditMask && (editMaskTool === "linear" || editMaskTool === "radial")
+                                          ? editMaskCursor
+                                        : canOutpaint
+                                          ? "default"
+                                          : undefined
                     }}
                     onContextMenu={e => {
                       if (workspace === "restore" && !showResult && tool === "object") {
@@ -12092,15 +14779,41 @@ export default function App() {
                           <div className="compare-handle">⇄</div>
                         </div>
                       )}
-                      <span className="compare-tag left">{holdingOriginal ? "ORIGINAL" : "BEFORE"}</span>
-                      {!holdingOriginal && <span className="compare-tag right">AFTER</span>}
+                      <span className="compare-tag left">
+                        {holdingOriginal
+                          ? "ORIGINAL"
+                          : comparisonSource === "snapshot" && snapshotCompare
+                          ? `BEFORE · ${snapshotCompare.beforeLabel}`
+                          : "BEFORE"}
+                      </span>
+                      {!holdingOriginal && (
+                        <span className="compare-tag right">
+                          {comparisonSource === "snapshot" && snapshotCompare
+                            ? `AFTER · ${snapshotCompare.afterLabel}`
+                            : "AFTER"}
+                        </span>
+                      )}
                     </div>
                   )}
                   {showResult && compareRevision > 0 && compareLayout === "side" && (
                     <>
                       <div className="side-by-side" style={{ display: holdingOriginal ? "none" : undefined }}>
-                        <div><canvas ref={sideBeforeCanvasRef} className="result-image" role="img" aria-label="Before" /><span>BEFORE</span></div>
-                        <div><canvas ref={sideAfterCanvasRef} className="result-image" role="img" aria-label="After" /><span>AFTER</span></div>
+                        <div>
+                          <canvas ref={sideBeforeCanvasRef} className="result-image" role="img" aria-label="Before" />
+                          <span>
+                            {comparisonSource === "snapshot" && snapshotCompare
+                              ? `BEFORE · ${snapshotCompare.beforeLabel}`
+                              : "BEFORE"}
+                          </span>
+                        </div>
+                        <div>
+                          <canvas ref={sideAfterCanvasRef} className="result-image" role="img" aria-label="After" />
+                          <span>
+                            {comparisonSource === "snapshot" && snapshotCompare
+                              ? `AFTER · ${snapshotCompare.afterLabel}`
+                              : "AFTER"}
+                          </span>
+                        </div>
                       </div>
                       {holdingOriginal && (
                         <div className="compare-box holding-original">
@@ -12232,17 +14945,91 @@ export default function App() {
                   <EmptyCanvasDropzone
                     samples={SAMPLE_IMAGES}
                     dragOver={stageDragOver}
-                    disabled={busy || Boolean(loadingSampleId)}
+                    disabled={busy || Boolean(loadingSampleId) || loadingUrl}
                     loadingSampleId={loadingSampleId}
+                    loadingUrl={loadingUrl}
+                    urlError={urlError}
                     onBrowse={() => {
-                      if (!busy && !loadingSampleId) fileRef.current?.click();
+                      if (!busy && !loadingSampleId && !loadingUrl) fileRef.current?.click();
                     }}
                     onSelectSample={handleOpenSample}
+                    onOpenUrl={handleOpenImageUrl}
+                    onClearUrlError={() => setUrlError(null)}
                   />
                 )}
               </div>
 
-              {showResult && (
+              {showResult && comparisonSource === "snapshot" && snapshotCompare && (
+                <div
+                  className="snapshot-compare-pill"
+                  role="region"
+                  aria-label="Version comparison controls"
+                >
+                  <div className="snapshot-compare-seg">
+                    <button
+                      type="button"
+                      className={compareLayout === "slider" ? "active" : ""}
+                      onClick={() => setCompareLayout("slider")}
+                    >
+                      Split
+                    </button>
+                    <button
+                      type="button"
+                      className={compareLayout === "side" ? "active" : ""}
+                      onClick={() => setCompareLayout("side")}
+                    >
+                      Side by side
+                    </button>
+                  </div>
+                  {snapshots.length >= 2 && (
+                    <>
+                      <span className="snapshot-compare-sep" aria-hidden="true" />
+                      <label className="snapshot-compare-target">
+                        <span className="sr-only">Compare right side against</span>
+                        <select
+                          aria-label="Compare against"
+                          value={snapshotCompare.afterTarget}
+                          onChange={e => {
+                            const nextTarget = e.target.value;
+                            void startSnapshotCompare(
+                              snapshotCompare.beforeSnapshotId,
+                              nextTarget === "current" ? "current" : nextTarget
+                            );
+                          }}
+                        >
+                          <option value="current">vs Current canvas</option>
+                          {snapshots
+                            .filter(s => s.id !== snapshotCompare.beforeSnapshotId)
+                            .map(s => (
+                              <option key={s.id} value={s.id}>
+                                vs {s.name}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
+                  <span className="snapshot-compare-sep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="snapshot-compare-restore-btn"
+                    onClick={() => void handleRestoreSnapshot(snapshotCompare.beforeSnapshotId)}
+                    disabled={busy}
+                  >
+                    Restore checkpoint
+                  </button>
+                  <span className="snapshot-compare-sep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="primary small-btn snapshot-compare-done-btn"
+                    onClick={exitSnapshotCompare}
+                  >
+                    Done comparing
+                  </button>
+                </div>
+              )}
+
+              {showResult && comparisonSource !== "snapshot" && (
                 <div className="compare-action-bar" role="region" aria-label="Comparison actions">
                   <span className="compare-action-status">{comparisonLabel}</span>
                   <div className="compare-action-buttons">
@@ -12267,16 +15054,32 @@ export default function App() {
                       ? "Scroll to zoom toward cursor · Space + drag to pan · Esc to exit comparison"
                       : canPaintCutout
                         ? "Touch-up ready · [ / ] brush size · Ctrl+Z undo stroke · Space + drag to pan"
-                        : "Scroll to zoom toward cursor · Space + drag to pan"}
+                        : workspace === "edit" && cropMode
+                          ? (() => {
+                              const guideKey = formatCharacterShortcutHint("O", singleKeyShortcutMode);
+                              const swapKey = formatCharacterShortcutHint("X", singleKeyShortcutMode);
+                              if (guideKey && swapKey) {
+                                return `Scroll to zoom · Space + drag to pan · ${guideKey} cycle guide · ${swapKey} swap orientation`;
+                              }
+                              return `Scroll to zoom toward cursor · Space + drag to pan · ${primaryMod}+O toggle guide`;
+                            })()
+                          : "Scroll to zoom toward cursor · Space + drag to pan"}
                 </span>
                 <span className="canvas-foot-status">
                   {showResult
                     ? compareLayout === "slider"
                       ? "Drag divider to compare · Viewport preserved on commit"
                       : "Space + drag to pan both views · Viewport preserved on commit"
-                    : fileName && saveStatusLabel
-                      ? `${saveStatusLabel} · Working dimensions preserved`
-                      : "Working dimensions preserved"}
+                    : workspace === "cutout" && cutoutActive && cutoutCanvasPresetId !== "original"
+                      ? (() => {
+                          const activeDims = getActiveCutoutCanvasDimensions();
+                          const activePreset = CUTOUT_CANVAS_PRESETS.find(p => p.id === cutoutCanvasPresetId);
+                          const label = activePreset ? activePreset.stageLabel : "Custom Canvas";
+                          return `${label} · ${activeDims.w} × ${activeDims.h}`;
+                        })()
+                      : fileName && saveStatusLabel
+                        ? `${saveStatusLabel} · Working dimensions preserved`
+                        : "Working dimensions preserved"}
                 </span>
               </div>
             </div>
@@ -12913,24 +15716,58 @@ export default function App() {
                             ))}
                           </div>
                           <div className="crop-options-row">
-                            <button
-                              type="button"
-                              className="subtle small-btn"
-                              onClick={handleSwapCropOrientation}
-                              disabled={!cropRect || busy || showResult}
-                              title="Swap crop width and height"
-                            >
-                              ⇄ Swap
-                            </button>
-                            <label className="check-pill">
-                              <input
-                                type="checkbox"
-                                checked={showCropGrid}
-                                onChange={e => setShowCropGrid(e.target.checked)}
-                                disabled={busy}
-                              />
-                              Rule of thirds
-                            </label>
+                            {(() => {
+                              const swapHint = formatCharacterShortcutHint("X", singleKeyShortcutMode);
+                              const guideHint = formatCharacterShortcutHint("O", singleKeyShortcutMode);
+                              return (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="subtle small-btn crop-swap-btn"
+                                    onClick={handleSwapCropOrientation}
+                                    disabled={!cropRect || busy || showResult}
+                                    title={swapHint ? `Swap crop width and height (${swapHint})` : "Swap crop width and height"}
+                                  >
+                                    <span>⇄ Swap</span>
+                                    {swapHint && (
+                                      <kbd className="kbd-hint" aria-hidden="true">
+                                        {swapHint}
+                                      </kbd>
+                                    )}
+                                  </button>
+                                  <label
+                                    className={`crop-guide-control${busy ? " disabled" : ""}`}
+                                    title={
+                                      guideHint
+                                        ? `Crop overlay guide (${guideHint} to cycle, ${primaryMod}+O to show/hide)`
+                                        : `Crop overlay guide (${primaryMod}+O to show/hide)`
+                                    }
+                                  >
+                                    <span className="crop-guide-label">Guide</span>
+                                    <select
+                                      className="crop-guide-select"
+                                      aria-label="Crop overlay guide"
+                                      value={cropOverlayGuide}
+                                      onChange={e =>
+                                        handleSelectCropOverlayGuide(e.target.value as CropOverlayGuide)
+                                      }
+                                      disabled={busy}
+                                    >
+                                      {CROP_OVERLAY_GUIDES.map(option => (
+                                        <option key={option.id} value={option.id}>
+                                          {option.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {guideHint && (
+                                      <kbd className="kbd-hint" aria-hidden="true">
+                                        {guideHint}
+                                      </kbd>
+                                    )}
+                                  </label>
+                                </>
+                              );
+                            })()}
                           </div>
                           <div className="crop-dims-row">
                             <label className="crop-dim-field">
@@ -13534,31 +16371,144 @@ export default function App() {
 
                       {colorTab === "basic" && (
                         <>
-                          <div className="row-inputs check-grid-2">
+                          <div className="row-inputs">
                             <label className="check-pill"><input type="checkbox" checked={adj.grayscale} onChange={e => setAdj(a => ({ ...a, grayscale: e.target.checked }))} />Grayscale</label>
-                            <label className={`check-pill ${!hasMask ? "disabled" : ""}`}>
-                              <input type="checkbox" checked={adjMaskOnly} disabled={!hasMask} onChange={e => setAdjMaskOnly(e.target.checked)} />
-                              Mask only
+                          </div>
+
+                          <div className="local-mask-card" aria-label="Local Mask controls">
+                            <div className="local-mask-header">
+                              <span className="tone-group-label">Local Mask</span>
+                              <div className="local-mask-header-actions">
+                                <button
+                                  type="button"
+                                  className={`local-mask-btn ${editMaskShowOverlay ? "active" : ""}`}
+                                  aria-pressed={editMaskShowOverlay}
+                                  disabled={!fileName || busy || showResult}
+                                  onClick={() => {
+                                    setEditMaskShowOverlay(prev => {
+                                      const next = !prev;
+                                      editMaskShowOverlayRef.current = next;
+                                      return next;
+                                    });
+                                  }}
+                                >
+                                  Overlay
+                                </button>
+                                <button
+                                  type="button"
+                                  className="local-mask-btn"
+                                  disabled={!fileName || busy || (!hasEditMask && !editLinearGradient && !editRadialGradient)}
+                                  onClick={clearEditMask}
+                                >
+                                  Clear
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="seg-toggle seg-toggle-4" role="group" aria-label="Local mask tool">
+                              {(
+                                [
+                                  { id: "brush", label: "Brush" },
+                                  { id: "eraser", label: "Eraser" },
+                                  { id: "linear", label: "Linear" },
+                                  { id: "radial", label: "Radial" }
+                                ] as const
+                              ).map(item => (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  className={editMaskTool === item.id ? "active" : ""}
+                                  aria-pressed={editMaskTool === item.id}
+                                  disabled={!fileName || busy || showResult}
+                                  onClick={() => {
+                                    if (cropMode) cancelCrop();
+                                    setEditMaskTool(prev => (prev === item.id ? null : item.id));
+                                  }}
+                                >
+                                  {item.label}
+                                </button>
+                              ))}
+                            </div>
+
+                            {(editMaskTool === "brush" || editMaskTool === "eraser") && (
+                              <label className="slider-field">
+                                <span>
+                                  Brush Size <b>{editMaskBrushSize} px</b>
+                                </span>
+                                <input
+                                  type="range"
+                                  min={4}
+                                  max={200}
+                                  value={editMaskBrushSize}
+                                  disabled={!fileName || busy}
+                                  onChange={e => setEditMaskBrushSize(Number(e.target.value))}
+                                />
+                              </label>
+                            )}
+
+                            <label className="slider-field">
+                              <span>
+                                Feather <b className={editMaskFeather > 0 ? "changed" : ""}>{editMaskFeather} px</b>
+                              </span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={100}
+                                value={editMaskFeather}
+                                disabled={!fileName || busy}
+                                onChange={e => handleEditMaskFeatherChange(Number(e.target.value))}
+                                onPointerUp={commitEditMaskFeather}
+                                onKeyUp={commitEditMaskFeather}
+                                onBlur={commitEditMaskFeather}
+                              />
                             </label>
-                            {hasMask && (
+
+                            <div className="local-mask-actions">
                               <button
                                 type="button"
-                                className="subtle small-btn"
-                                onClick={() => setShowMask(v => !v)}
-                                disabled={!fileName || showResult}
+                                className="local-mask-btn"
+                                disabled={!fileName || busy || !hasEditMask}
+                                onClick={invertEditMask}
                               >
-                                {showMask ? "Hide mask" : "Show mask"}
+                                Invert
                               </button>
-                            )}
-                          </div>
-                          {!hasMask && (
-                            <div className="mask-hint-row">
-                              <span className="hint-text">No mask</span>
-                              <button type="button" className="link-btn" onClick={goToPaintMask} disabled={busy}>
-                                Paint in Restore →
+                              <button
+                                type="button"
+                                className="local-mask-btn"
+                                disabled={!fileName || busy || !hasMask}
+                                title={hasMask ? "Copy Restore mask into Edit (changes stay isolated)" : "No Restore mask to copy"}
+                                onClick={copyRestoreMaskToEdit}
+                              >
+                                Copy Restore
+                              </button>
+                              <button
+                                type="button"
+                                className="local-mask-icon-btn"
+                                title="Undo local mask edit"
+                                aria-label="Undo local mask edit"
+                                disabled={!fileName || busy || !editMaskCanUndo}
+                                onClick={undoEditMask}
+                              >
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                  <path d="M9 14 4 9l5-5" />
+                                  <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+                                </svg>
+                              </button>
+                              <button
+                                type="button"
+                                className="local-mask-icon-btn"
+                                title="Redo local mask edit"
+                                aria-label="Redo local mask edit"
+                                disabled={!fileName || busy || !editMaskCanRedo}
+                                onClick={redoEditMask}
+                              >
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                  <path d="m15 14 5-5-5-5" />
+                                  <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+                                </svg>
                               </button>
                             </div>
-                          )}
+                          </div>
 
                           <div className="tone-group">
                             <div className="tone-group-label">Tone Recovery</div>
@@ -13582,6 +16532,25 @@ export default function App() {
                               <label className="slider-field">
                                 <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("vibrance")}>Vibrance <b className={adj.vibrance !== 0 ? "changed" : ""}>{formatSignedValue(adj.vibrance)}</b></span>
                                 <input type="range" min={-100} max={100} value={adj.vibrance} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, vibrance: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("vibrance")} />
+                              </label>
+                            </div>
+                          </div>
+
+                          <div className={`tone-group tone-group-presence ${adj.clarity !== 0 || adj.dehaze !== 0 ? "is-active" : ""}`}>
+                            <div className="tone-group-head">
+                              <div className="tone-group-label">Presence</div>
+                              {(adj.clarity !== 0 || adj.dehaze !== 0) && (
+                                <span className="tone-group-badge">Active</span>
+                              )}
+                            </div>
+                            <div className="adj-sliders-col">
+                              <label className="slider-field">
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("clarity")}>Clarity <b className={adj.clarity !== 0 ? "changed" : ""}>{formatSignedValue(adj.clarity)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.clarity} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, clarity: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("clarity")} />
+                              </label>
+                              <label className="slider-field">
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("dehaze")}>Dehaze <b className={adj.dehaze !== 0 ? "changed" : ""}>{formatSignedValue(adj.dehaze)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.dehaze} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, dehaze: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("dehaze")} />
                               </label>
                             </div>
                           </div>
@@ -13922,7 +16891,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.annotate = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -13956,6 +16925,9 @@ export default function App() {
                           </button>
                         ))}
                       </div>
+                      <p className="hint-text" style={{ margin: 0 }}>
+                        Hold Shift while dragging to snap lines/arrows to 15° or lock boxes/ellipses to 1:1.
+                      </p>
 
                       <div className="row-inputs" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "nowrap", gap: 6 }}>
                         <span className="row-inputs" style={{ gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
@@ -14051,9 +17023,15 @@ export default function App() {
                               const next = annotateItemsRef.current.map(i =>
                                 i.id === annotateSelectedIdRef.current ? { ...i, strokeWidth: w } : i
                               );
-                              commitAnnotateStage(next, annotateSelectedIdRef.current);
+                              annotateItemsRef.current = next;
+                              setAnnotateItems(next);
+                              annotateSliderDirtyRef.current = true;
                             }
                           }}
+                          onPointerUp={commitPendingAnnotateSlider}
+                          onPointerCancel={commitPendingAnnotateSlider}
+                          onKeyUp={commitPendingAnnotateSlider}
+                          onBlur={commitPendingAnnotateSlider}
                         />
                       </label>
 
@@ -14071,9 +17049,15 @@ export default function App() {
                               const next = annotateItemsRef.current.map(i =>
                                 i.id === annotateSelectedIdRef.current ? { ...i, opacity: op } : i
                               );
-                              commitAnnotateStage(next, annotateSelectedIdRef.current);
+                              annotateItemsRef.current = next;
+                              setAnnotateItems(next);
+                              annotateSliderDirtyRef.current = true;
                             }
                           }}
+                          onPointerUp={commitPendingAnnotateSlider}
+                          onPointerCancel={commitPendingAnnotateSlider}
+                          onKeyUp={commitPendingAnnotateSlider}
+                          onBlur={commitPendingAnnotateSlider}
                         />
                       </label>
 
@@ -14081,7 +17065,6 @@ export default function App() {
                         <button type="button" className="subtle small-btn" onClick={undoAnnotateStage} disabled={!annotateCanUndo || busy}>Undo</button>
                         <button type="button" className="subtle small-btn" onClick={redoAnnotateStage} disabled={!annotateCanRedo || busy}>Redo</button>
                         <button type="button" className="subtle small-btn" onClick={deleteSelectedAnnotation} disabled={!annotateSelectedId || busy}>Delete</button>
-                        <button type="button" className="subtle small-btn" onClick={resetAnnotateStage} disabled={annotateItems.length === 0 || busy}>Reset</button>
                       </div>
 
                       <div className="edit-split-actions">
@@ -14092,7 +17075,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.redact = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -14137,6 +17120,9 @@ export default function App() {
                           </button>
                         ))}
                       </div>
+                      <p className="hint-text" style={{ margin: 0 }}>
+                        Hold Shift while dragging to lock Box or Ellipse regions to 1:1.
+                      </p>
 
                       {redactTool === "brush" && (
                         <label className="slider-field">
@@ -14190,7 +17176,6 @@ export default function App() {
                           <button type="button" className="subtle small-btn" onClick={undoRedactStage} disabled={!redactCanUndo || busy}>Undo</button>
                           <button type="button" className="subtle small-btn" onClick={redoRedactStage} disabled={!redactCanRedo || busy}>Redo</button>
                           <button type="button" className="subtle small-btn" onClick={deleteSelectedRedaction} disabled={!redactSelectedId || busy}>Delete</button>
-                          <button type="button" className="subtle small-btn" onClick={resetRedactStage} disabled={busy}>Clear</button>
                         </div>
                       )}
 
@@ -14376,6 +17361,17 @@ export default function App() {
                         Re-detect
                       </button>
                     )}
+                    {enhanceMode === "lens_blur" && depthMapReady && (
+                      <button
+                        type="button"
+                        className="subtle small-btn face-detect-trigger"
+                        onClick={() => void estimateDepth()}
+                        disabled={!fileName || busy}
+                        title="Re-run local depth estimation on the committed image"
+                      >
+                        Re-estimate
+                      </button>
+                    )}
                   </div>
                   <select className="full-select" aria-label="Enhancement Mode" value={enhanceMode} onChange={e => setEnhanceMode(e.target.value as EnhanceMode)} disabled={busy}>
                     {ENHANCE_MODE_ORDER.map(mode => (
@@ -14482,6 +17478,76 @@ export default function App() {
                         </>
                       ) : (
                         <small className="hint-text">Load an image to preview output dimensions.</small>
+                      )}
+                    </div>
+                  )}
+                  {enhanceMode === "lens_blur" && (
+                    <div className="insp-sub">
+                      {!depthMapReady ? (
+                        <small className="hint-text">
+                          Estimate scene depth locally (~26 MB) to unlock click-to-focus lens blur and bokeh controls.
+                        </small>
+                      ) : (
+                        <>
+                          <label className="slider-field">
+                            <span>Aperture Blur <b>{lensBlurAperture}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Aperture Blur"
+                              min={0}
+                              max={100}
+                              value={lensBlurAperture}
+                              disabled={busy}
+                              onChange={e => setLensBlurAperture(Number(e.target.value))}
+                            />
+                          </label>
+                          <label className="slider-field">
+                            <span>Focus Depth <b>{lensBlurFocusDepth}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Focus Depth"
+                              min={0}
+                              max={100}
+                              value={lensBlurFocusDepth}
+                              disabled={busy}
+                              onChange={e => setLensBlurFocusDepth(Number(e.target.value))}
+                            />
+                          </label>
+                          <label className="slider-field">
+                            <span>Focus Range <b>{lensBlurFocusRange}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Focus Range"
+                              min={0}
+                              max={100}
+                              value={lensBlurFocusRange}
+                              disabled={busy}
+                              onChange={e => setLensBlurFocusRange(Number(e.target.value))}
+                            />
+                          </label>
+                          <label className="slider-field">
+                            <span>Bokeh Boost <b>{lensBlurBokehBoost}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Bokeh Boost"
+                              min={0}
+                              max={100}
+                              value={lensBlurBokehBoost}
+                              disabled={busy}
+                              onChange={e => setLensBlurBokehBoost(Number(e.target.value))}
+                            />
+                          </label>
+                          <label className={`check-pill ${!fileName || busy ? "disabled" : ""}`}>
+                            <input
+                              type="checkbox"
+                              checked={lensBlurShowDepthMap}
+                              disabled={!fileName || busy}
+                              onChange={e => setLensBlurShowDepthMap(e.target.checked)}
+                            />
+                            Show Depth Map
+                          </label>
+                          <small className="hint-text">Click anywhere on the canvas to rack focus</small>
+                        </>
                       )}
                     </div>
                   )}
@@ -14737,6 +17803,28 @@ export default function App() {
                 <div className="insp-actions">
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
+                  ) : enhanceMode === "lens_blur" && !depthMapReady ? (
+                    <>
+                      {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
+                      <button
+                        className={`${showResult ? "subtle" : "primary"} full-btn`}
+                        onClick={() => void estimateDepth()}
+                        disabled={!fileName}
+                      >
+                        Estimate Depth
+                      </button>
+                    </>
+                  ) : enhanceMode === "lens_blur" ? (
+                    <>
+                      {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
+                      <button
+                        className={`${showResult ? "subtle" : "primary"} full-btn`}
+                        onClick={() => void enhance()}
+                        disabled={!fileName}
+                      >
+                        {showResult ? "Re-apply Lens Blur" : "Apply Lens Blur"}
+                      </button>
+                    </>
                   ) : enhanceMode === "face_restore" && !faceDetectCompleted ? (
                     <>
                       {showResult && <span className="insp-rerun-hint">Computes from committed image</span>}
@@ -14826,6 +17914,202 @@ export default function App() {
                   >
                     Touch-up Brush
                   </button>
+                </div>
+                <div
+                  className="insp-section"
+                  aria-disabled={cutoutControlsDisabled || undefined}
+                >
+                  <div className="insp-title">Canvas Size</div>
+                  <div
+                    className="cutout-canvas-tabs"
+                    role="tablist"
+                    aria-label="Canvas size preset category"
+                  >
+                    {(
+                      [
+                        { id: "marketplace", label: "Marketplace" },
+                        { id: "social", label: "Social" },
+                        { id: "standard", label: "Standard" },
+                        { id: "custom", label: "Custom" }
+                      ] as const
+                    ).map(tab => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={cutoutCanvasCategory === tab.id}
+                        className={`cutout-canvas-tab ${cutoutCanvasCategory === tab.id ? "active" : ""}`}
+                        onClick={() => setCutoutCanvasCategory(tab.id)}
+                        disabled={cutoutControlsDisabled}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                  {(() => {
+                    const srcDims = getCutoutSourceDimensions();
+                    const activeDims = getActiveCutoutCanvasDimensions();
+                    const categoryPresets =
+                      cutoutCanvasCategory === "marketplace"
+                        ? MARKETPLACE_CANVAS_PRESETS
+                        : cutoutCanvasCategory === "social"
+                          ? SOCIAL_CANVAS_PRESETS
+                          : cutoutCanvasCategory === "standard"
+                            ? STANDARD_CANVAS_PRESETS
+                            : [];
+                    return (
+                      <>
+                        {cutoutCanvasCategory !== "custom" && (
+                          <div className="cutout-canvas-grid" role="group" aria-label="Canvas size presets">
+                            <button
+                              type="button"
+                              className={`cutout-canvas-preset ${cutoutActive && cutoutCanvasPresetId === "original" ? "active" : ""}`}
+                              aria-pressed={cutoutActive && cutoutCanvasPresetId === "original"}
+                              onClick={() => applyCutoutCanvasSize("original", srcDims.w, srcDims.h)}
+                              disabled={cutoutControlsDisabled}
+                            >
+                              <span>Original</span>
+                              <span className="cutout-canvas-preset-dims">
+                                {srcDims.w}×{srcDims.h}
+                              </span>
+                            </button>
+                            {categoryPresets.map(preset => {
+                              const resolvedDims =
+                                preset.width && preset.height
+                                  ? { width: preset.width, height: preset.height }
+                                  : resolveStandardRatioDimensions(
+                                      preset.ratioW ?? 1,
+                                      preset.ratioH ?? 1,
+                                      srcDims.w,
+                                      srcDims.h,
+                                      MAX_SOURCE_PIXELS
+                                    );
+                              const isActive = cutoutActive && cutoutCanvasPresetId === preset.id;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  className={`cutout-canvas-preset ${isActive ? "active" : ""}`}
+                                  aria-pressed={isActive}
+                                  onClick={() => handleSelectCutoutCanvasPreset(preset)}
+                                  disabled={cutoutControlsDisabled}
+                                >
+                                  <span>{preset.shortLabel}</span>
+                                  <span className="cutout-canvas-preset-dims">
+                                    {resolvedDims.width}×{resolvedDims.height}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              className={`cutout-canvas-preset muted-preset ${cutoutActive && cutoutCanvasPresetId === "custom" ? "active" : ""}`}
+                              aria-pressed={cutoutActive && cutoutCanvasPresetId === "custom"}
+                              onClick={() => {
+                                setCutoutCanvasCategory("custom");
+                                applyCutoutCanvasSize("custom", activeDims.w, activeDims.h, { category: "custom" });
+                              }}
+                              disabled={cutoutControlsDisabled}
+                            >
+                              <span>Custom…</span>
+                            </button>
+                          </div>
+                        )}
+                        {cutoutCanvasCategory === "custom" && (
+                          <div className="cutout-canvas-grid" role="group" aria-label="Custom canvas quick reset">
+                            <button
+                              type="button"
+                              className={`cutout-canvas-preset ${cutoutActive && cutoutCanvasPresetId === "original" ? "active" : ""}`}
+                              aria-pressed={cutoutActive && cutoutCanvasPresetId === "original"}
+                              onClick={() => applyCutoutCanvasSize("original", srcDims.w, srcDims.h)}
+                              disabled={cutoutControlsDisabled}
+                            >
+                              <span>Original</span>
+                              <span className="cutout-canvas-preset-dims">
+                                {srcDims.w}×{srcDims.h}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className={`cutout-canvas-preset ${cutoutActive && cutoutCanvasPresetId === "custom" ? "active" : ""}`}
+                              aria-pressed={cutoutActive && cutoutCanvasPresetId === "custom"}
+                              onClick={() => applyCutoutCanvasSize("custom", activeDims.w, activeDims.h, { category: "custom" })}
+                              disabled={cutoutControlsDisabled}
+                            >
+                              <span>Custom</span>
+                              <span className="cutout-canvas-preset-dims">
+                                {activeDims.w}×{activeDims.h}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                        <div className="cutout-canvas-dims-row">
+                          <label className="cutout-canvas-dim-field">
+                            <span>Width</span>
+                            <input
+                              type="number"
+                              aria-label="Canvas width in pixels"
+                              min={MIN_CUTOUT_CANVAS_EDGE}
+                              max={MAX_CUTOUT_CANVAS_EDGE}
+                              value={cutoutCanvasWidthDraft || String(activeDims.w)}
+                              onChange={e => setCutoutCanvasWidthDraft(e.target.value)}
+                              onBlur={() =>
+                                commitCustomCutoutCanvasDimensions(
+                                  cutoutCanvasWidthDraft,
+                                  cutoutCanvasHeightDraft || String(activeDims.h)
+                                )
+                              }
+                              onKeyDown={e => {
+                                if (e.key === "Enter") {
+                                  commitCustomCutoutCanvasDimensions(
+                                    cutoutCanvasWidthDraft,
+                                    cutoutCanvasHeightDraft || String(activeDims.h)
+                                  );
+                                }
+                              }}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            className="cutout-canvas-swap-btn"
+                            aria-label="Swap canvas width and height"
+                            title="Swap width and height"
+                            onClick={handleSwapCutoutCanvasOrientation}
+                            disabled={cutoutControlsDisabled}
+                          >
+                            ⇄
+                          </button>
+                          <label className="cutout-canvas-dim-field">
+                            <span>Height</span>
+                            <input
+                              type="number"
+                              aria-label="Canvas height in pixels"
+                              min={MIN_CUTOUT_CANVAS_EDGE}
+                              max={MAX_CUTOUT_CANVAS_EDGE}
+                              value={cutoutCanvasHeightDraft || String(activeDims.h)}
+                              onChange={e => setCutoutCanvasHeightDraft(e.target.value)}
+                              onBlur={() =>
+                                commitCustomCutoutCanvasDimensions(
+                                  cutoutCanvasWidthDraft || String(activeDims.w),
+                                  cutoutCanvasHeightDraft
+                                )
+                              }
+                              onKeyDown={e => {
+                                if (e.key === "Enter") {
+                                  commitCustomCutoutCanvasDimensions(
+                                    cutoutCanvasWidthDraft || String(activeDims.w),
+                                    cutoutCanvasHeightDraft
+                                  );
+                                }
+                              }}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
                 <div
                   className="insp-section"
@@ -15022,10 +18306,11 @@ export default function App() {
                       type="button"
                       className="tool-btn"
                       onClick={() => {
-                        const w = cutoutSourceCanvasRef.current?.width ?? imageCanvas.current?.width ?? 1;
-                        const h = cutoutSourceCanvasRef.current?.height ?? imageCanvas.current?.height ?? 1;
+                        const { w: srcW, h: srcH } = getCutoutSourceDimensions();
+                        const { w: outW, h: outH } = getActiveCutoutCanvasDimensions();
                         const bounds = getCutoutSubjectBounds();
-                        setCutoutTransform(prev => computeCenterTransform(bounds, w, h, prev));
+                        cutoutTransformManualRef.current = true;
+                        setCutoutTransform(prev => computeCenterTransform(bounds, srcW, srcH, prev, outW, outH));
                       }}
                       disabled={cutoutControlsDisabled}
                       title="Center subject on canvas"
@@ -15036,10 +18321,11 @@ export default function App() {
                       type="button"
                       className="tool-btn"
                       onClick={() => {
-                        const w = cutoutSourceCanvasRef.current?.width ?? imageCanvas.current?.width ?? 1;
-                        const h = cutoutSourceCanvasRef.current?.height ?? imageCanvas.current?.height ?? 1;
+                        const { w: srcW, h: srcH } = getCutoutSourceDimensions();
+                        const { w: outW, h: outH } = getActiveCutoutCanvasDimensions();
                         const bounds = getCutoutSubjectBounds();
-                        setCutoutTransform(prev => computeFitTransform(bounds, w, h, prev));
+                        cutoutTransformManualRef.current = false;
+                        setCutoutTransform(prev => computeFitTransform(bounds, srcW, srcH, prev, 0.88, outW, outH));
                       }}
                       disabled={cutoutControlsDisabled}
                       title="Scale and center subject to fit canvas"
@@ -15049,7 +18335,10 @@ export default function App() {
                     <button
                       type="button"
                       className={`tool-btn ${cutoutActive && cutoutTransform.flipH ? "active" : ""}`}
-                      onClick={() => setCutoutTransform(prev => ({ ...prev, flipH: !prev.flipH }))}
+                      onClick={() => {
+                        cutoutTransformManualRef.current = true;
+                        setCutoutTransform(prev => ({ ...prev, flipH: !prev.flipH }));
+                      }}
                       disabled={cutoutControlsDisabled}
                       title="Flip subject horizontally"
                     >
@@ -15058,7 +18347,10 @@ export default function App() {
                     <button
                       type="button"
                       className={`tool-btn ${cutoutActive && cutoutTransform.flipV ? "active" : ""}`}
-                      onClick={() => setCutoutTransform(prev => ({ ...prev, flipV: !prev.flipV }))}
+                      onClick={() => {
+                        cutoutTransformManualRef.current = true;
+                        setCutoutTransform(prev => ({ ...prev, flipV: !prev.flipV }));
+                      }}
                       disabled={cutoutControlsDisabled}
                       title="Flip subject vertically"
                     >
@@ -15067,7 +18359,10 @@ export default function App() {
                     <button
                       type="button"
                       className="tool-btn"
-                      onClick={() => setCutoutTransform({ ...DEFAULT_CUTOUT_TRANSFORM })}
+                      onClick={() => {
+                        cutoutTransformManualRef.current = false;
+                        setCutoutTransform({ ...DEFAULT_CUTOUT_TRANSFORM });
+                      }}
                       disabled={cutoutControlsDisabled}
                       title="Reset subject transform"
                     >
@@ -15081,11 +18376,12 @@ export default function App() {
                         type="range"
                         aria-label="Subject scale"
                         min={20}
-                        max={250}
+                        max={400}
                         value={Math.round(cutoutTransform.scale * 100)}
-                        onChange={e =>
-                          setCutoutTransform(prev => ({ ...prev, scale: Number(e.target.value) / 100 }))
-                        }
+                        onChange={e => {
+                          cutoutTransformManualRef.current = true;
+                          setCutoutTransform(prev => ({ ...prev, scale: Number(e.target.value) / 100 }));
+                        }}
                         disabled={cutoutControlsDisabled}
                       />
                     </label>
@@ -15097,15 +18393,17 @@ export default function App() {
                         min={-180}
                         max={180}
                         value={Math.round(cutoutTransform.rotationDeg)}
-                        onChange={e =>
-                          setCutoutTransform(prev => ({ ...prev, rotationDeg: Number(e.target.value) }))
-                        }
+                        onChange={e => {
+                          cutoutTransformManualRef.current = true;
+                          setCutoutTransform(prev => ({ ...prev, rotationDeg: Number(e.target.value) }));
+                        }}
                         disabled={cutoutControlsDisabled}
                       />
                     </label>
                     {(() => {
-                      const maxOffX = Math.max(200, Math.round(cutoutSourceCanvasRef.current?.width ?? 500));
-                      const maxOffY = Math.max(200, Math.round(cutoutSourceCanvasRef.current?.height ?? 500));
+                      const activeDims = getActiveCutoutCanvasDimensions();
+                      const maxOffX = Math.max(200, Math.round(activeDims.w));
+                      const maxOffY = Math.max(200, Math.round(activeDims.h));
                       const ox = Math.round(cutoutTransform.offsetX);
                       const oy = Math.round(cutoutTransform.offsetY);
                       return (
@@ -15118,9 +18416,10 @@ export default function App() {
                               min={-maxOffX}
                               max={maxOffX}
                               value={Math.max(-maxOffX, Math.min(maxOffX, ox))}
-                              onChange={e =>
-                                setCutoutTransform(prev => ({ ...prev, offsetX: Number(e.target.value) }))
-                              }
+                              onChange={e => {
+                                cutoutTransformManualRef.current = true;
+                                setCutoutTransform(prev => ({ ...prev, offsetX: Number(e.target.value) }));
+                              }}
                               disabled={cutoutControlsDisabled}
                             />
                           </label>
@@ -15132,9 +18431,10 @@ export default function App() {
                               min={-maxOffY}
                               max={maxOffY}
                               value={Math.max(-maxOffY, Math.min(maxOffY, oy))}
-                              onChange={e =>
-                                setCutoutTransform(prev => ({ ...prev, offsetY: Number(e.target.value) }))
-                              }
+                              onChange={e => {
+                                cutoutTransformManualRef.current = true;
+                                setCutoutTransform(prev => ({ ...prev, offsetY: Number(e.target.value) }));
+                              }}
                               disabled={cutoutControlsDisabled}
                             />
                           </label>
@@ -15241,7 +18541,7 @@ export default function App() {
                       aria-checked={cutoutTrim.enabled}
                       aria-label="Toggle Trim to Subject"
                       className={`batch-switch ${cutoutTrim.enabled ? "on" : ""}`}
-                      onClick={() => setCutoutTrim(prev => ({ ...prev, enabled: !prev.enabled }))}
+                      onClick={handleToggleCutoutTrim}
                       disabled={cutoutControlsDisabled}
                     >
                       <span className="batch-switch-knob" />
@@ -15728,12 +19028,51 @@ export default function App() {
         onDismissDeleteUndo={handleDismissDeleteUndo}
         onClose={closeProjectsDrawer}
         onOpenProject={id => { void openSavedProject(id); }}
+        onOpenProjectSnapshot={(projectId, snapshotId) => {
+          void openSavedProject(projectId, false, snapshotId);
+        }}
         onExportProject={id => { void exportProjectArchiveById(id); }}
         onDeleteProject={id => { void deleteSavedProject(id); }}
         onImportClick={() => kromaFileRef.current?.click()}
       />
-      {((!showStatusLine && statusToast) || (deletedProjectUndo && !showProjectsDrawer)) && (
+      {((!showStatusLine && statusToast) ||
+        (deletedProjectUndo && !showProjectsDrawer) ||
+        Boolean(discardedBranchTip) ||
+        (batchRemoveUndo && workspace === "batch")) && (
         <div className="toast-stack">
+          {discardedBranchTip && (
+            <div
+              className="branch-save-banner"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <div className="undo-toast-body">
+                <div className="undo-toast-msg">
+                  <span className="undo-toast-name">
+                    Replaced {discardedBranchTip.redoCount} redo steps
+                    {discardedBranchTip.op?.label ? ` (“${discardedBranchTip.op.label}”)` : ""}. Save previous branch tip?
+                  </span>
+                </div>
+                <div className="undo-toast-actions">
+                  <button
+                    type="button"
+                    className="undo-toast-btn"
+                    onClick={() => void handleSaveDiscardedBranch()}
+                  >
+                    Save branch
+                  </button>
+                  <button
+                    type="button"
+                    className="undo-toast-dismiss-btn"
+                    onClick={() => setDiscardedBranchTip(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
           {!showStatusLine && statusToast && (
             <StatusToast
               id={statusToast.id}
@@ -15742,6 +19081,42 @@ export default function App() {
               timingMode={statusToastTimingMode}
               onDismiss={() => setStatusToast(null)}
             />
+          )}
+          {batchRemoveUndo && workspace === "batch" && (
+            <div
+              className="undo-toast batch-undo-toast"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <div className="undo-toast-body">
+                <div className="undo-toast-msg">
+                  <span className="batch-undo-icon" aria-hidden="true">i</span>
+                  <span className="undo-toast-name">
+                    Removed {batchRemoveUndo.entries.length}{" "}
+                    {batchRemoveUndo.entries.length === 1 ? "item" : "items"}
+                  </span>
+                </div>
+                <div className="undo-toast-actions">
+                  <button
+                    type="button"
+                    className="undo-toast-btn"
+                    onClick={undoRemoveBatchItems}
+                    disabled={batchRunning}
+                  >
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    className="status-toast-close"
+                    aria-label="Dismiss notification"
+                    onClick={dismissBatchRemoveUndo}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
           {deletedProjectUndo && !showProjectsDrawer && (
             <div

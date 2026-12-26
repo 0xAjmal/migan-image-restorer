@@ -3,12 +3,14 @@ import { SrOnly } from "./SrOnly";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
   BATCH_MAX_ENHANCEMENT_STEPS,
+  computeCumulativeUpscaleFactor,
   computeRecipeHash,
   createBatchEnhanceStep,
   isBatchItemOutdated,
   isDefaultAdjustments,
   normalizeHexColor,
   prepareWatermarkLogoDataUrl,
+  resolveEffectiveNamingTemplate,
   type BatchBgMode,
   type BatchEnhanceMode,
   type BatchEnhanceStep,
@@ -19,6 +21,16 @@ import {
   type BatchWatermarkLayout,
   type BatchWatermarkPosition
 } from "../utils/batchRunner";
+import {
+  buildTemplatedOutputPath,
+  MAX_NAMING_TEMPLATE_LENGTH
+} from "../utils/zipPackager";
+import {
+  computeBatchFilterCounts,
+  isBatchItemIncluded,
+  matchesBatchStatusFilter,
+  type BatchStatusFilter
+} from "../utils/batchSelection";
 import {
   encodeCanvas,
   extensionForFormat,
@@ -100,6 +112,9 @@ interface BatchWorkspaceProps {
   progressPct: number | null;
   etaLabel: string | null;
   onAddFiles: (files: FileList | File[]) => void;
+  onToggleItemIncluded?: (id: string) => void;
+  onSetItemsIncluded?: (ids: string[], included: boolean) => void;
+  onRemoveSelected?: (ids: string[]) => void;
   onRemoveItem: (id: string) => void;
   onRetryItem: (id: string) => void;
   onRetryFailed: () => void;
@@ -118,6 +133,7 @@ interface BatchWorkspaceProps {
   onCancelBatch: () => void;
   onDownloadZip: () => void;
   onOpenFilePicker: () => void;
+  initialShowExportControls?: boolean;
 }
 
 function summarizeAdjustments(adj: AdjustmentValues): string {
@@ -128,6 +144,8 @@ function summarizeAdjustments(adj: AdjustmentValues): string {
   if (adj.whites !== 0) parts.push(`Whites ${adj.whites > 0 ? `+${adj.whites}` : adj.whites}`);
   if (adj.blacks !== 0) parts.push(`Blacks ${adj.blacks > 0 ? `+${adj.blacks}` : adj.blacks}`);
   if (adj.vibrance !== 0) parts.push(`Vibrance ${adj.vibrance > 0 ? `+${adj.vibrance}` : adj.vibrance}`);
+  if (adj.clarity !== 0) parts.push(`Clarity ${adj.clarity > 0 ? `+${adj.clarity}` : adj.clarity}`);
+  if (adj.dehaze !== 0) parts.push(`Dehaze ${adj.dehaze > 0 ? `+${adj.dehaze}` : adj.dehaze}`);
   if (adj.brightness !== 0) parts.push(`Brightness ${adj.brightness > 0 ? `+${adj.brightness}` : adj.brightness}`);
   if (adj.contrast !== 0) parts.push(`Contrast ${adj.contrast > 0 ? `+${adj.contrast}` : adj.contrast}`);
   if (adj.saturation !== 0) parts.push(`Saturation ${adj.saturation > 0 ? `+${adj.saturation}` : adj.saturation}`);
@@ -159,6 +177,15 @@ function bgModeLabel(bgMode: BatchBgMode): string {
 }
 
 
+const NAMING_TOKEN_CHIPS: readonly { label: string; token: string }[] = [
+  { label: "+ Name", token: "{name}" },
+  { label: "+ Seq", token: "{seq}" },
+  { label: "+ Date", token: "{date}" },
+  { label: "+ Preset", token: "{preset}" },
+  { label: "+ W×H", token: "{w}x{h}" },
+  { label: "+ Format", token: "{format}" }
+];
+
 const ENHANCE_ADD_ORDER: BatchEnhanceMode[] = [
   "colorize",
   "denoise",
@@ -183,6 +210,9 @@ export function BatchWorkspace({
   progressPct,
   etaLabel,
   onAddFiles,
+  onToggleItemIncluded = () => {},
+  onSetItemsIncluded = () => {},
+  onRemoveSelected = () => {},
   onRemoveItem,
   onRetryItem,
   onRetryFailed,
@@ -200,13 +230,15 @@ export function BatchWorkspace({
   onRunBatch,
   onCancelBatch,
   onDownloadZip,
-  onOpenFilePicker
+  onOpenFilePicker,
+  initialShowExportControls = false
 }: BatchWorkspaceProps) {
   const [dragOver, setDragOver] = useState(false);
   const [showColorSliders, setShowColorSliders] = useState(false);
   const [showTransformControls, setShowTransformControls] = useState(false);
   const [showWatermarkControls, setShowWatermarkControls] = useState(false);
-  const [showExportControls, setShowExportControls] = useState(false);
+  const [showExportControls, setShowExportControls] = useState(initialShowExportControls);
+  const namingTemplateInputRef = useRef<HTMLInputElement | null>(null);
   const [expandedStepId, setExpandedStepId] = useState<string | null>(
     recipe.enhancement.steps[0]?.id ?? null
   );
@@ -218,6 +250,8 @@ export function BatchWorkspace({
   const [recipeBundleError, setRecipeBundleError] = useState<string | null>(null);
   const [batchLutError, setBatchLutError] = useState<string | null>(null);
   const [confirmingClear, setConfirmingClear] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<BatchStatusFilter>("all");
+  const masterCheckboxRef = useRef<HTMLInputElement | null>(null);
   const clearQueueBtnRef = useRef<HTMLButtonElement | null>(null);
   const cancelClearBtnRef = useRef<HTMLButtonElement | null>(null);
   const restoreClearFocusRef = useRef(false);
@@ -250,6 +284,71 @@ export function BatchWorkspace({
 
   const targetSizeSupported = isTargetSizeSupported(recipe.export.format);
   const transparencySupported = isTransparencySupported(recipe.export.format);
+  const activePresetName = useMemo(
+    () => presets.find(p => p.id === activePresetId)?.name,
+    [presets, activePresetId]
+  );
+  const liveZipPreviewPath = useMemo(() => {
+    const firstItem = items[0];
+    const scale = computeCumulativeUpscaleFactor(recipe);
+    let previewWidth = 1080;
+    let previewHeight = 1080;
+    if (firstItem) {
+      if (firstItem.outputWidth && firstItem.outputHeight) {
+        previewWidth = firstItem.outputWidth;
+        previewHeight = firstItem.outputHeight;
+      } else if (recipe.transform.enabled && recipe.transform.resizeEnabled) {
+        previewWidth = recipe.transform.width;
+        previewHeight = recipe.transform.height;
+      } else if (firstItem.width > 0 && firstItem.height > 0) {
+        previewWidth = Math.round(firstItem.width * scale);
+        previewHeight = Math.round(firstItem.height * scale);
+      }
+    } else if (recipe.transform.enabled && recipe.transform.resizeEnabled) {
+      previewWidth = recipe.transform.width;
+      previewHeight = recipe.transform.height;
+    }
+    return buildTemplatedOutputPath({
+      originalName: firstItem?.name ?? "product-shot.jpg",
+      template: resolveEffectiveNamingTemplate(recipe.export),
+      format: recipe.export.format,
+      queueIndex: 0,
+      sequenceStart: recipe.export.sequenceStart,
+      sequencePad: recipe.export.sequencePad,
+      presetName: activePresetName,
+      width: previewWidth,
+      height: previewHeight
+    });
+  }, [items, recipe, activePresetName]);
+
+  function insertNamingToken(token: string) {
+    if (running) return;
+    const current = resolveEffectiveNamingTemplate(recipe.export);
+    const input = namingTemplateInputRef.current;
+    let next = current;
+    let nextCaret = current.length + token.length;
+    if (
+      input &&
+      typeof input.selectionStart === "number" &&
+      typeof input.selectionEnd === "number"
+    ) {
+      const start = input.selectionStart;
+      const end = input.selectionEnd;
+      next = `${current.slice(0, start)}${token}${current.slice(end)}`;
+      nextCaret = Math.min(MAX_NAMING_TEMPLATE_LENGTH, start + token.length);
+    } else {
+      next = `${current}${token}`;
+      nextCaret = Math.min(MAX_NAMING_TEMPLATE_LENGTH, next.length);
+    }
+    const clamped = next.slice(0, MAX_NAMING_TEMPLATE_LENGTH);
+    updateRecipe("export", { namingTemplate: clamped });
+    if (input) {
+      requestAnimationFrame(() => {
+        input.focus();
+        input.setSelectionRange(nextCaret, nextCaret);
+      });
+    }
+  }
 
   const cancelClearConfirmation = useCallback(() => {
     restoreClearFocusRef.current = true;
@@ -454,14 +553,43 @@ export function BatchWorkspace({
       window.removeEventListener("pointercancel", onPointerUp);
     };
   }, []);
-  const completedCount = items.filter(i => i.status === "done" && i.outputBlob).length;
+  const filterCounts = useMemo(() => computeBatchFilterCounts(items), [items]);
+  const visibleItems = useMemo(
+    () => items.filter(item => matchesBatchStatusFilter(item, statusFilter)),
+    [items, statusFilter]
+  );
+  const visibleIncludedCount = visibleItems.filter(isBatchItemIncluded).length;
+  const allVisibleIncluded = visibleItems.length > 0 && visibleIncludedCount === visibleItems.length;
+  const someVisibleIncluded =
+    visibleIncludedCount > 0 && visibleIncludedCount < visibleItems.length;
+  const visibleSelectedIds = visibleItems.filter(isBatchItemIncluded).map(item => item.id);
+
+  useEffect(() => {
+    if (masterCheckboxRef.current) {
+      masterCheckboxRef.current.indeterminate = someVisibleIncluded;
+    }
+  }, [someVisibleIncluded]);
+
+  const includedItems = items.filter(isBatchItemIncluded);
+  const includedCount = includedItems.length;
+  const completedCount = filterCounts.done;
   const outdatedCount = items.filter(i => isBatchItemOutdated(i, currentRecipeHash)).length;
-  const failedCount = items.filter(i => i.status === "error").length;
-  const pendingCount = items.filter(
+  const includedCompletedCount = includedItems.filter(
+    i => i.status === "done" && Boolean(i.outputBlob)
+  ).length;
+  const includedOutdatedCount = includedItems.filter(i =>
+    isBatchItemOutdated(i, currentRecipeHash)
+  ).length;
+  const failedCount = filterCounts.failed;
+  const includedPendingCount = includedItems.filter(
     i => i.status !== "done" || isBatchItemOutdated(i, currentRecipeHash)
   ).length;
-  const runCount = pendingCount > 0 ? pendingCount : items.length;
-  const allReadyForZip = items.length > 0 && completedCount === items.length && outdatedCount === 0 && !running;
+  const runCount = includedPendingCount > 0 ? includedPendingCount : includedCount;
+  const allReadyForZip =
+    includedCount > 0 &&
+    includedCompletedCount === includedCount &&
+    includedOutdatedCount === 0 &&
+    !running;
   const actionsDisabled = running || busy;
 
   const builtInPresets = presets.filter(p => p.builtIn);
@@ -665,12 +793,73 @@ export function BatchWorkspace({
           </div>
         </div>
 
-        {outdatedCount > 0 && (
+        {items.length > 0 && (
+          <div className="batch-filter-bar" data-purpose="queue-filter-bar">
+            <div className="batch-filter-bar-left">
+              <label className="batch-select-all">
+                <input
+                  ref={masterCheckboxRef}
+                  type="checkbox"
+                  className={`batch-checkbox${someVisibleIncluded ? " indeterminate" : ""}`}
+                  checked={allVisibleIncluded}
+                  disabled={running || visibleItems.length === 0}
+                  onChange={() => {
+                    if (running || visibleItems.length === 0) return;
+                    onSetItemsIncluded(
+                      visibleItems.map(item => item.id),
+                      !allVisibleIncluded
+                    );
+                  }}
+                />
+                <span>
+                  {includedCount} of {items.length} selected
+                </span>
+              </label>
+
+              <div
+                className="batch-filter-pills"
+                role="group"
+                aria-label="Filter queue by status"
+              >
+                {(
+                  [
+                    { key: "all", label: "All", count: filterCounts.all },
+                    { key: "queued", label: "Queued", count: filterCounts.queued },
+                    { key: "done", label: "Done", count: filterCounts.done },
+                    { key: "failed", label: "Failed", count: filterCounts.failed },
+                    { key: "skipped", label: "Skipped", count: filterCounts.skipped }
+                  ] as const
+                ).map(pill => (
+                  <button
+                    key={pill.key}
+                    type="button"
+                    className={`batch-filter-pill${statusFilter === pill.key ? " active" : ""}`}
+                    aria-pressed={statusFilter === pill.key}
+                    onClick={() => setStatusFilter(pill.key)}
+                  >
+                    {pill.label} {pill.count}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="batch-text-btn batch-remove-selected-btn"
+              onClick={() => onRemoveSelected(visibleSelectedIds)}
+              disabled={running || visibleSelectedIds.length === 0}
+            >
+              Remove selected
+            </button>
+          </div>
+        )}
+
+        {includedOutdatedCount > 0 && (
           <div className="batch-notice-bar" role="status">
             <span className="batch-notice-dot" aria-hidden="true" />
             <span>
-              Recipe changed. {outdatedCount} completed{" "}
-              {outdatedCount === 1 ? "image is" : "images are"} outdated. Re-run batch to export a consistent ZIP.
+              Recipe changed. {includedOutdatedCount} selected completed{" "}
+              {includedOutdatedCount === 1 ? "image is" : "images are"} outdated. Re-run selected items to export a consistent ZIP.
             </span>
           </div>
         )}
@@ -690,8 +879,20 @@ export function BatchWorkspace({
               <strong>Drop multiple images here</strong>
               <span>or click + Add images above · PNG, JPG, WEBP, BMP</span>
             </div>
+          ) : visibleItems.length === 0 ? (
+            <div className="batch-filter-empty" role="status">
+              <span>No {statusFilter} items in the queue.</span>
+              <button
+                type="button"
+                className="subtle batch-filter-reset-btn"
+                onClick={() => setStatusFilter("all")}
+              >
+                Show all items
+              </button>
+            </div>
           ) : (
-            items.map(item => {
+            visibleItems.map(item => {
+              const isIncluded = isBatchItemIncluded(item);
               const isProcessing = item.status === "processing";
               const isDone = item.status === "done" && Boolean(item.outputBlob);
               const isOutdated = isBatchItemOutdated(item, currentRecipeHash);
@@ -704,9 +905,17 @@ export function BatchWorkspace({
               return (
                 <div
                   key={item.id}
-                  className={`batch-row ${isProcessing ? "active" : ""} ${isError ? "error" : ""}`}
+                  className={`batch-row ${isProcessing ? "active" : ""} ${isError ? "error" : ""} ${!isIncluded ? "skipped" : ""}`}
                 >
                   <div className="batch-row-left">
+                    <input
+                      type="checkbox"
+                      className="batch-checkbox batch-row-checkbox"
+                      checked={isIncluded}
+                      disabled={running}
+                      aria-label={`Include ${item.name}`}
+                      onChange={() => onToggleItemIncluded(item.id)}
+                    />
                     {displayThumb ? (
                       <button
                         type="button"
@@ -751,7 +960,9 @@ export function BatchWorkspace({
                   <div className="batch-row-right">
                     {isDone && (
                       <>
-                        {isOutdated ? (
+                        {!isIncluded ? (
+                          <span className="batch-status-pill skipped">Skipped</span>
+                        ) : isOutdated ? (
                           <span className="batch-status outdated">Outdated</span>
                         ) : (
                           <span className="batch-status-pill done">Done</span>
@@ -797,7 +1008,11 @@ export function BatchWorkspace({
 
                     {isQueued && (
                       <>
-                        <span className="batch-status queued">Queued</span>
+                        {!isIncluded ? (
+                          <span className="batch-status-pill skipped">Skipped</span>
+                        ) : (
+                          <span className="batch-status queued">Queued</span>
+                        )}
                         <button
                           type="button"
                           className="subtle batch-preview-btn queued-preview"
@@ -813,7 +1028,11 @@ export function BatchWorkspace({
                     )}
 
                     {isCancelled && (
-                      <span className="batch-status cancelled">Cancelled</span>
+                      !isIncluded ? (
+                        <span className="batch-status-pill skipped">Skipped</span>
+                      ) : (
+                        <span className="batch-status cancelled">Cancelled</span>
+                      )
                     )}
 
                     {isError && (
@@ -1903,6 +2122,17 @@ export function BatchWorkspace({
                     <input type="range" min={-100} max={100} value={recipe.color.adjustments.vibrance} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ vibrance: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("vibrance"); }} />
                   </label>
                 </div>
+                <div className="tone-group-label">Presence</div>
+                <div className="adj-sliders">
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("clarity")}>
+                    Clarity <b>{recipe.color.adjustments.clarity}</b>
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.clarity} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ clarity: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("clarity"); }} />
+                  </label>
+                  <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("dehaze")}>
+                    Dehaze <b>{recipe.color.adjustments.dehaze}</b>
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.dehaze} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ dehaze: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("dehaze"); }} />
+                  </label>
+                </div>
                 <div className="adj-sliders">
                   <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("brightness")}>
                     Brightness <b>{recipe.color.adjustments.brightness}</b>
@@ -2433,9 +2663,14 @@ export function BatchWorkspace({
                     : "Source"}
                 </b>
               </div>
-              <div className="batch-kv">
-                <span>Suffix</span>
-                <b className="accent">{recipe.export.suffix || "(none)"}</b>
+              <div className="batch-kv batch-kv-output">
+                <span>Output</span>
+                <b
+                  className="accent batch-kv-truncate"
+                  title={resolveEffectiveNamingTemplate(recipe.export) || "{name}"}
+                >
+                  {resolveEffectiveNamingTemplate(recipe.export) || "{name}"}
+                </b>
               </div>
               <div className="batch-kv">
                 <span>Metadata</span>
@@ -2583,17 +2818,92 @@ export function BatchWorkspace({
                   </span>
                 </label>
 
-                <label className="field">
-                  Filename suffix
-                  <input
-                    type="text"
-                    aria-label="Filename suffix"
-                    value={recipe.export.suffix}
-                    disabled={running}
-                    placeholder="-restored"
-                    onChange={e => updateRecipe("export", { suffix: e.target.value })}
-                  />
-                </label>
+                <div className="batch-naming-builder">
+                  <label className="field">
+                    Naming template
+                    <input
+                      ref={namingTemplateInputRef}
+                      type="text"
+                      className="batch-naming-input"
+                      aria-label="Naming template"
+                      maxLength={MAX_NAMING_TEMPLATE_LENGTH}
+                      value={resolveEffectiveNamingTemplate(recipe.export)}
+                      disabled={running}
+                      placeholder="{name}-restored"
+                      onChange={e =>
+                        updateRecipe("export", {
+                          namingTemplate: e.target.value.slice(0, MAX_NAMING_TEMPLATE_LENGTH)
+                        })
+                      }
+                    />
+                  </label>
+
+                  <div className="batch-token-chips" role="group" aria-label="Insert naming tokens">
+                    {NAMING_TOKEN_CHIPS.map(chip => (
+                      <button
+                        key={chip.token}
+                        type="button"
+                        className="batch-token-chip"
+                        disabled={running}
+                        onClick={() => insertNamingToken(chip.token)}
+                      >
+                        {chip.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="field-hint">
+                    Use <code>/</code> to create ZIP subfolders
+                  </span>
+
+                  <div className="batch-seq-grid">
+                    <label className="field">
+                      Start at
+                      <input
+                        type="number"
+                        aria-label="Sequence start"
+                        min={0}
+                        max={999999}
+                        step={1}
+                        value={recipe.export.sequenceStart}
+                        disabled={running}
+                        onChange={e => {
+                          const parsed = Number.parseInt(e.target.value, 10);
+                          const nextStart = Number.isFinite(parsed)
+                            ? Math.max(0, Math.min(999999, parsed))
+                            : 0;
+                          updateRecipe("export", { sequenceStart: nextStart });
+                        }}
+                      />
+                    </label>
+                    <label className="field">
+                      Padding
+                      <select
+                        aria-label="Sequence padding"
+                        value={recipe.export.sequencePad}
+                        disabled={running}
+                        onChange={e => {
+                          const parsed = Number.parseInt(e.target.value, 10);
+                          const nextPad = Number.isFinite(parsed)
+                            ? Math.max(1, Math.min(6, parsed))
+                            : 3;
+                          updateRecipe("export", { sequencePad: nextPad });
+                        }}
+                      >
+                        <option value={1}>1 (1 digit)</option>
+                        <option value={2}>01 (2 digits)</option>
+                        <option value={3}>001 (3 digits)</option>
+                        <option value={4}>0001 (4 digits)</option>
+                        <option value={5}>00001 (5 digits)</option>
+                        <option value={6}>000001 (6 digits)</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="batch-zip-preview" aria-live="polite">
+                    <span className="batch-zip-preview-label">Live ZIP path preview</span>
+                    <code className="batch-zip-preview-path">{liveZipPreviewPath}</code>
+                  </div>
+                </div>
               </div>
             )}
           </div>
@@ -2610,24 +2920,26 @@ export function BatchWorkspace({
               type="button"
               className={`${allReadyForZip ? "subtle" : "primary"} full-btn`}
               onClick={onRunBatch}
-              disabled={items.length === 0}
+              disabled={includedCount === 0}
             >
-              {pendingCount === 0 && items.length > 0
-                ? `Re-run batch (${items.length})`
-                : `Run batch (${runCount})`}
+              {includedCount === 0
+                ? "Run selected (0)"
+                : includedPendingCount === 0
+                ? `Re-run selected (${includedCount})`
+                : `Run selected (${runCount})`}
             </button>
           )}
           <button
             type="button"
             className={`${allReadyForZip ? "primary" : "subtle"} full-btn`}
             onClick={onDownloadZip}
-            disabled={completedCount === 0 || outdatedCount > 0 || zipping || running}
+            disabled={includedCompletedCount === 0 || includedOutdatedCount > 0 || zipping || running}
           >
             {zipping
               ? "Building ZIP…"
-              : outdatedCount > 0
+              : includedOutdatedCount > 0
               ? "Download ZIP (re-run outdated first)"
-              : `Download ZIP (${completedCount} ready)`}
+              : `Download ZIP (${includedCompletedCount} selected)`}
           </button>
         </div>
       </aside>

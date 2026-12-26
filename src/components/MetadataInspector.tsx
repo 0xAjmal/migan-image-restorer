@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import type { ExportFormat } from "../utils/exportImage";
 import type { ExtractedMetadata, MetadataPolicy } from "../utils/imageMetadata";
 
 interface MetadataInspectorProps {
   metadata: ExtractedMetadata | null;
   policy?: MetadataPolicy;
+  dpi?: number;
+  format?: ExportFormat;
   collapsible?: boolean;
   defaultOpen?: boolean;
   autoFocusClose?: boolean;
@@ -11,9 +14,25 @@ interface MetadataInspectorProps {
   className?: string;
 }
 
+function formatPrintResolutionValue(
+  dpi: number,
+  format: ExportFormat | undefined,
+  policy: MetadataPolicy | undefined,
+  hasExif: boolean
+): string {
+  if (format === "image/jpeg") return `${dpi} DPI (JFIF)`;
+  if (format === "image/png") return `${dpi} DPI (pHYs)`;
+  if (format === "image/webp") {
+    return policy !== "strip_all" && hasExif ? `${dpi} DPI (EXIF)` : `${dpi} DPI (no native header)`;
+  }
+  return `${dpi} DPI`;
+}
+
 export function MetadataInspector({
   metadata,
   policy,
+  dpi,
+  format,
   collapsible = true,
   defaultOpen = true,
   autoFocusClose = false,
@@ -122,6 +141,14 @@ export function MetadataInspector({
               {locationText}
             </span>
           </div>
+          {dpi !== undefined && (
+            <div className="metadata-inspector-row">
+              <span className="metadata-inspector-label">Print Resolution</span>
+              <span className="metadata-inspector-value metadata-accent">
+                {formatPrintResolutionValue(dpi, format, policy, Boolean(summary?.hasExif))}
+              </span>
+            </div>
+          )}
 
           {!hasAnyTags && (
             <div className="metadata-inspector-note">

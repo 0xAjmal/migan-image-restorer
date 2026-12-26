@@ -12,6 +12,7 @@ export interface GenerateHistoryItem {
   variationTotal: VariationCount;
   prompt: string;
   seed: number;
+  steps?: number;
   width: number;
   height: number;
   engineUsed: InferenceEngine;

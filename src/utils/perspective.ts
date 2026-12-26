@@ -630,8 +630,33 @@ export function composeGeometryHomography(
 }
 
 /**
+ * Returns true when a 3x3 homography has zero projective terms (`|h6| <= EPS && |h7| <= EPS`)
+ * and a non-zero homogeneous scale (`|h8| > EPS`), meaning it is a pure 2D affine transform.
+ */
+export function isAffineHomography(matrix: Matrix3x3): boolean {
+  return (
+    Math.abs(matrix[8]) > EPS &&
+    Math.abs(matrix[6]) <= EPS &&
+    Math.abs(matrix[7]) <= EPS
+  );
+}
+
+export interface WarpCanvasScratch {
+  canvas: HTMLCanvasElement;
+  imageData: ImageData | null;
+}
+
+export interface WarpPerspectiveCanvasOptions {
+  /** Optional forward homography (`srcToDst`) to avoid inverting `dstToSrc` for affine detection. */
+  srcToDst?: Matrix3x3;
+  /** Optional reusable scratch canvas and ImageData buffer to avoid per-frame allocations. */
+  scratch?: WarpCanvasScratch;
+}
+
+/**
  * Resamples an RGBA buffer using inverse projective homography (`dstToSrc`) with
  * bilinear interpolation. Out-of-bounds pixels are written as transparent `(0,0,0,0)`.
+ * Accepts an optional reusable `outBuffer` of length `outW * outH * 4`.
  */
 export function warpPerspectiveRgba(
   srcRgba: Uint8ClampedArray,
@@ -639,31 +664,41 @@ export function warpPerspectiveRgba(
   srcH: number,
   dstToSrc: Matrix3x3,
   outW: number,
-  outH: number
+  outH: number,
+  outBuffer?: Uint8ClampedArray
 ): Uint8ClampedArray {
-  const dst = new Uint8ClampedArray(outW * outH * 4);
+  const requiredLen = outW * outH * 4;
+  const reused = Boolean(outBuffer && outBuffer.length === requiredLen);
+  const dst = reused ? outBuffer! : new Uint8ClampedArray(requiredLen);
   const [h0, h1, h2, h3, h4, h5, h6, h7, h8] = dstToSrc;
   const maxX = srcW - 1;
   const maxY = srcH - 1;
+  const maxXBound = maxX + 0.5;
+  const maxYBound = maxY + 0.5;
 
-  for (let dy = 0; dy < outH; dy++) {
-    const py = dy + 0.5;
-    let numX = h0 * 0.5 + h1 * py + h2;
-    let numY = h3 * 0.5 + h4 * py + h5;
-    let den = h6 * 0.5 + h7 * py + h8;
-    const rowOffset = dy * outW * 4;
+  if (Math.abs(h8) > EPS && Math.abs(h6) <= EPS && Math.abs(h7) <= EPS) {
+    // Pure affine specialization: constant denominator h8, zero per-pixel divisions
+    const invH8 = 1 / h8;
+    const a0 = h0 * invH8;
+    const a1 = h1 * invH8;
+    const a2 = h2 * invH8;
+    const a3 = h3 * invH8;
+    const a4 = h4 * invH8;
+    const a5 = h5 * invH8;
 
-    for (let dx = 0; dx < outW; dx++) {
-      if (Math.abs(den) > EPS) {
-        const sx = numX / den - 0.5;
-        const sy = numY / den - 0.5;
+    for (let dy = 0; dy < outH; dy++) {
+      const py = dy + 0.5;
+      let sx = a0 * 0.5 + a1 * py + a2 - 0.5;
+      let sy = a3 * 0.5 + a4 * py + a5 - 0.5;
+      let outIdx = dy * outW * 4;
 
-        if (sx >= -0.5 && sx <= maxX + 0.5 && sy >= -0.5 && sy <= maxY + 0.5) {
+      for (let dx = 0; dx < outW; dx++) {
+        if (sx >= -0.5 && sx <= maxXBound && sy >= -0.5 && sy <= maxYBound) {
           const cx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
           const cy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
 
-          const x0 = Math.floor(cx);
-          const y0 = Math.floor(cy);
+          const x0 = cx | 0;
+          const y0 = cy | 0;
           const x1 = x0 < maxX ? x0 + 1 : maxX;
           const y1 = y0 < maxY ? y0 + 1 : maxY;
 
@@ -677,30 +712,101 @@ export function warpPerspectiveRgba(
           const w01 = invFx * fy;
           const w11 = fx * fy;
 
-          const i00 = (y0 * srcW + x0) * 4;
-          const i10 = (y0 * srcW + x1) * 4;
-          const i01 = (y1 * srcW + x0) * 4;
-          const i11 = (y1 * srcW + x1) * 4;
+          const row0 = y0 * srcW;
+          const row1 = y1 * srcW;
+          const i00 = (row0 + x0) << 2;
+          const i10 = (row0 + x1) << 2;
+          const i01 = (row1 + x0) << 2;
+          const i11 = (row1 + x1) << 2;
 
-          const outIdx = rowOffset + dx * 4;
-          dst[outIdx] = Math.round(
-            srcRgba[i00] * w00 + srcRgba[i10] * w10 + srcRgba[i01] * w01 + srcRgba[i11] * w11
-          );
-          dst[outIdx + 1] = Math.round(
-            srcRgba[i00 + 1] * w00 + srcRgba[i10 + 1] * w10 + srcRgba[i01 + 1] * w01 + srcRgba[i11 + 1] * w11
-          );
-          dst[outIdx + 2] = Math.round(
-            srcRgba[i00 + 2] * w00 + srcRgba[i10 + 2] * w10 + srcRgba[i01 + 2] * w01 + srcRgba[i11 + 2] * w11
-          );
-          dst[outIdx + 3] = Math.round(
-            srcRgba[i00 + 3] * w00 + srcRgba[i10 + 3] * w10 + srcRgba[i01 + 3] * w01 + srcRgba[i11 + 3] * w11
-          );
+          dst[outIdx] =
+            (srcRgba[i00] * w00 + srcRgba[i10] * w10 + srcRgba[i01] * w01 + srcRgba[i11] * w11 + 0.5) | 0;
+          dst[outIdx + 1] =
+            (srcRgba[i00 + 1] * w00 + srcRgba[i10 + 1] * w10 + srcRgba[i01 + 1] * w01 + srcRgba[i11 + 1] * w11 + 0.5) | 0;
+          dst[outIdx + 2] =
+            (srcRgba[i00 + 2] * w00 + srcRgba[i10 + 2] * w10 + srcRgba[i01 + 2] * w01 + srcRgba[i11 + 2] * w11 + 0.5) | 0;
+          dst[outIdx + 3] =
+            (srcRgba[i00 + 3] * w00 + srcRgba[i10 + 3] * w10 + srcRgba[i01 + 3] * w01 + srcRgba[i11 + 3] * w11 + 0.5) | 0;
+        } else if (reused) {
+          dst[outIdx] = 0;
+          dst[outIdx + 1] = 0;
+          dst[outIdx + 2] = 0;
+          dst[outIdx + 3] = 0;
         }
+
+        sx += a0;
+        sy += a3;
+        outIdx += 4;
+      }
+    }
+
+    return dst;
+  }
+
+  for (let dy = 0; dy < outH; dy++) {
+    const py = dy + 0.5;
+    let numX = h0 * 0.5 + h1 * py + h2;
+    let numY = h3 * 0.5 + h4 * py + h5;
+    let den = h6 * 0.5 + h7 * py + h8;
+    let outIdx = dy * outW * 4;
+
+    for (let dx = 0; dx < outW; dx++) {
+      if (den > EPS || den < -EPS) {
+        const invDen = 1 / den;
+        const sx = numX * invDen - 0.5;
+        const sy = numY * invDen - 0.5;
+
+        if (sx >= -0.5 && sx <= maxXBound && sy >= -0.5 && sy <= maxYBound) {
+          const cx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
+          const cy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
+
+          const x0 = cx | 0;
+          const y0 = cy | 0;
+          const x1 = x0 < maxX ? x0 + 1 : maxX;
+          const y1 = y0 < maxY ? y0 + 1 : maxY;
+
+          const fx = cx - x0;
+          const fy = cy - y0;
+          const invFx = 1 - fx;
+          const invFy = 1 - fy;
+
+          const w00 = invFx * invFy;
+          const w10 = fx * invFy;
+          const w01 = invFx * fy;
+          const w11 = fx * fy;
+
+          const row0 = y0 * srcW;
+          const row1 = y1 * srcW;
+          const i00 = (row0 + x0) << 2;
+          const i10 = (row0 + x1) << 2;
+          const i01 = (row1 + x0) << 2;
+          const i11 = (row1 + x1) << 2;
+
+          dst[outIdx] =
+            (srcRgba[i00] * w00 + srcRgba[i10] * w10 + srcRgba[i01] * w01 + srcRgba[i11] * w11 + 0.5) | 0;
+          dst[outIdx + 1] =
+            (srcRgba[i00 + 1] * w00 + srcRgba[i10 + 1] * w10 + srcRgba[i01 + 1] * w01 + srcRgba[i11 + 1] * w11 + 0.5) | 0;
+          dst[outIdx + 2] =
+            (srcRgba[i00 + 2] * w00 + srcRgba[i10 + 2] * w10 + srcRgba[i01 + 2] * w01 + srcRgba[i11 + 2] * w11 + 0.5) | 0;
+          dst[outIdx + 3] =
+            (srcRgba[i00 + 3] * w00 + srcRgba[i10 + 3] * w10 + srcRgba[i01 + 3] * w01 + srcRgba[i11 + 3] * w11 + 0.5) | 0;
+        } else if (reused) {
+          dst[outIdx] = 0;
+          dst[outIdx + 1] = 0;
+          dst[outIdx + 2] = 0;
+          dst[outIdx + 3] = 0;
+        }
+      } else if (reused) {
+        dst[outIdx] = 0;
+        dst[outIdx + 1] = 0;
+        dst[outIdx + 2] = 0;
+        dst[outIdx + 3] = 0;
       }
 
       numX += h0;
       numY += h3;
       den += h6;
+      outIdx += 4;
     }
   }
 
@@ -708,32 +814,107 @@ export function warpPerspectiveRgba(
 }
 
 /**
- * Warps an HTMLCanvasElement using inverse bilinear interpolation via `dstToSrc`.
+ * Warps an HTMLCanvasElement. Uses a native Canvas 2D `setTransform` + `drawImage`
+ * fast path for pure affine homographies, falling back to `warpPerspectiveRgba`
+ * for projective transforms. Optionally reuses a scratch canvas and ImageData buffer.
  */
 export function warpPerspectiveCanvas(
   src: HTMLCanvasElement,
   dstToSrc: Matrix3x3,
   outWidth: number,
-  outHeight: number
+  outHeight: number,
+  options?: WarpPerspectiveCanvasOptions
 ): HTMLCanvasElement {
   const outW = Math.max(1, Math.round(outWidth));
   const outH = Math.max(1, Math.round(outHeight));
+
+  const scratch = options?.scratch;
+  let out: HTMLCanvasElement;
+  if (scratch?.canvas) {
+    out = scratch.canvas;
+    if (out.width !== outW || out.height !== outH) {
+      out.width = outW;
+      out.height = outH;
+    }
+  } else {
+    out = document.createElement("canvas");
+    out.width = outW;
+    out.height = outH;
+  }
+
+  const outCtx = out.getContext("2d", { willReadFrequently: true })!;
+
+  const affineSrcToDst =
+    options?.srcToDst !== undefined
+      ? isAffineHomography(options.srcToDst)
+        ? options.srcToDst
+        : null
+      : isAffineHomography(dstToSrc)
+        ? invertMatrix3x3(dstToSrc)
+        : null;
+
+  if (
+    affineSrcToDst &&
+    isAffineHomography(affineSrcToDst) &&
+    typeof outCtx.setTransform === "function" &&
+    typeof outCtx.drawImage === "function"
+  ) {
+    const invH8 = 1 / affineSrcToDst[8];
+    outCtx.setTransform(1, 0, 0, 1, 0, 0);
+    outCtx.clearRect(0, 0, outW, outH);
+    outCtx.imageSmoothingEnabled = true;
+    outCtx.imageSmoothingQuality = "high";
+    outCtx.setTransform(
+      affineSrcToDst[0] * invH8,
+      affineSrcToDst[3] * invH8,
+      affineSrcToDst[1] * invH8,
+      affineSrcToDst[4] * invH8,
+      affineSrcToDst[2] * invH8,
+      affineSrcToDst[5] * invH8
+    );
+    outCtx.drawImage(src, 0, 0);
+    outCtx.setTransform(1, 0, 0, 1, 0, 0);
+    return out;
+  }
+
   const srcCtx = src.getContext("2d", { willReadFrequently: true })!;
   const srcData = srcCtx.getImageData(0, 0, src.width, src.height);
-  const warpedRgba = warpPerspectiveRgba(
-    srcData.data,
-    src.width,
-    src.height,
-    dstToSrc,
-    outW,
-    outH
-  );
 
-  const out = document.createElement("canvas");
-  out.width = outW;
-  out.height = outH;
-  const outCtx = out.getContext("2d", { willReadFrequently: true })!;
-  outCtx.putImageData(new ImageData(warpedRgba, outW, outH), 0, 0);
+  let outImageData: ImageData;
+  if (scratch) {
+    if (
+      !scratch.imageData ||
+      scratch.imageData.width !== outW ||
+      scratch.imageData.height !== outH
+    ) {
+      scratch.imageData =
+        typeof outCtx.createImageData === "function"
+          ? outCtx.createImageData(outW, outH)
+          : new ImageData(outW, outH);
+    }
+    outImageData = scratch.imageData;
+    warpPerspectiveRgba(
+      srcData.data,
+      src.width,
+      src.height,
+      dstToSrc,
+      outW,
+      outH,
+      outImageData.data
+    );
+  } else {
+    const warpedRgba = warpPerspectiveRgba(
+      srcData.data,
+      src.width,
+      src.height,
+      dstToSrc,
+      outW,
+      outH
+    );
+    outImageData = new ImageData(warpedRgba, outW, outH);
+  }
+
+  outCtx.putImageData(outImageData, 0, 0);
   return out;
 }
 

@@ -89,6 +89,7 @@ interface ProjectsDrawerProps {
   disabled: boolean;
   onClose: () => void;
   onOpenProject: (id: string) => void;
+  onOpenProjectSnapshot?: (projectId: string, snapshotId: string) => void;
   onExportProject: (id: string) => void;
   onDeleteProject: (id: string) => void;
   onImportClick: () => void;
@@ -109,6 +110,7 @@ export function ProjectsDrawer({
   disabled,
   onClose,
   onOpenProject,
+  onOpenProjectSnapshot,
   onExportProject,
   onDeleteProject,
   onImportClick,
@@ -119,6 +121,7 @@ export function ProjectsDrawer({
 }: ProjectsDrawerProps) {
   const [now, setNow] = useState<number>(() => Date.now());
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
+  const [expandedProjectIds, setExpandedProjectIds] = useState<Set<string>>(() => new Set());
   const drawerRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const confirmCancelBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -349,6 +352,9 @@ export function ProjectsDrawer({
                   ? "1 mask stroke"
                   : `${project.maskActionCount} mask strokes`;
               const savedLabel = formatRelativeTime(project.savedAt, now);
+              const snapshotList = project.snapshots ?? [];
+              const snapshotCount = project.snapshotCount ?? snapshotList.length;
+              const isExpanded = expandedProjectIds.has(project.id);
 
               return (
                 <article
@@ -372,8 +378,72 @@ export function ProjectsDrawer({
                         {project.width.toLocaleString()} × {project.height.toLocaleString()} ·{" "}
                         {strokeLabel} · Saved {savedLabel}
                       </p>
+                      {snapshotCount > 0 && (
+                        <button
+                          type="button"
+                          className="project-snapshots-toggle"
+                          aria-expanded={isExpanded}
+                          onClick={() => {
+                            setExpandedProjectIds(prev => {
+                              const next = new Set(prev);
+                              if (next.has(project.id)) {
+                                next.delete(project.id);
+                              } else {
+                                next.add(project.id);
+                              }
+                              return next;
+                            });
+                          }}
+                        >
+                          <span aria-hidden="true">{isExpanded ? "▾" : "▸"}</span>
+                          <span>
+                            {snapshotCount === 1
+                              ? "1 checkpoint"
+                              : `${snapshotCount} checkpoints`}
+                          </span>
+                        </button>
+                      )}
                     </div>
                   </div>
+                  {isExpanded && snapshotList.length > 0 && (
+                    <div className="project-card-snapshots" role="list" aria-label={`Checkpoints for ${project.fileName}`}>
+                      {snapshotList.map(snap => (
+                        <div key={snap.id} className="project-snapshot-item" role="listitem">
+                          <ProjectThumbnail
+                            blob={snap.thumbnailBlob}
+                            fileName={snap.name}
+                            size="strip"
+                          />
+                          <div className="project-snapshot-meta">
+                            <span className="project-snapshot-name" title={snap.name}>
+                              {snap.name}
+                            </span>
+                            <span className="project-snapshot-sub">
+                              {formatRelativeTime(snap.createdAt, now)}
+                              {snap.pinned && (
+                                <span className="snapshot-pinned-badge">Pinned</span>
+                              )}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="subtle small-btn project-snapshot-open-btn"
+                            disabled={disabled || isBusy}
+                            aria-label={`Open checkpoint ${snap.name} from ${project.fileName}`}
+                            onClick={() => {
+                              if (onOpenProjectSnapshot) {
+                                onOpenProjectSnapshot(project.id, snap.id);
+                              } else {
+                                onOpenProject(project.id);
+                              }
+                            }}
+                          >
+                            Open
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {isConfirming ? (
                     <div className="project-card-confirm">
                       {isActive && (

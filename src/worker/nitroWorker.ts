@@ -14,6 +14,7 @@ import {
 import {
   encodePromptFromLut,
   extractTokenizerVocab,
+  findUnmatchedPromptWords,
   parseNel1Lut,
   type NitroLutData,
   type NitroLutVocab
@@ -42,6 +43,7 @@ type NitroRequest =
       engine: InferenceEngine;
       variations?: VariationCount;
     }
+  | { type: "validatePrompt"; requestId: number; prompt: string }
   | { type: "cancel"; requestId: number }
   | { type: "clearSessions" };
 
@@ -184,6 +186,33 @@ async function fetchAndCacheAsset(
   }
 
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+async function loadCachedVocabsOnly(): Promise<boolean> {
+  if (cachedVocab && cachedTokVocab) return true;
+  if (typeof caches === "undefined") return Boolean(cachedVocab);
+
+  const decoder = new TextDecoder("utf-8");
+  try {
+    const cache = await caches.open(MODEL_CACHE_NAME);
+    if (!cachedVocab) {
+      const vocabHit = await cache.match(NITRO_ASSETS.lutVocab.url);
+      if (vocabHit) {
+        const buf = await vocabHit.arrayBuffer();
+        cachedVocab = JSON.parse(decoder.decode(buf)) as NitroLutVocab;
+      }
+    }
+    if (!cachedTokVocab) {
+      const tokHit = await cache.match(NITRO_ASSETS.tokenizer.url);
+      if (tokHit) {
+        const buf = await tokHit.arrayBuffer();
+        cachedTokVocab = extractTokenizerVocab(JSON.parse(decoder.decode(buf)));
+      }
+    }
+  } catch {
+    // CacheStorage unavailable; skip pre-run OOV check silently
+  }
+  return Boolean(cachedVocab);
 }
 
 async function ensureLutAssets(requestId: number): Promise<void> {
@@ -521,6 +550,44 @@ self.onmessage = async (event: MessageEvent<NitroRequest>) => {
     ditEngine = null;
     vaeSession = null;
     vaeEngine = null;
+    return;
+  }
+
+  if (msg.type === "validatePrompt") {
+    try {
+      const hasVocab = await loadCachedVocabsOnly();
+      if (!hasVocab || !cachedVocab) {
+        self.postMessage({
+          type: "promptValidation",
+          requestId: msg.requestId,
+          available: false,
+          unmatchedWords: [],
+          tokenCount: 0
+        });
+        return;
+      }
+      const validation = findUnmatchedPromptWords(
+        msg.prompt,
+        cachedVocab,
+        cachedTokVocab ?? undefined,
+        NITRO_SEQ_LEN
+      );
+      self.postMessage({
+        type: "promptValidation",
+        requestId: msg.requestId,
+        available: true,
+        unmatchedWords: validation.unmatchedWords,
+        tokenCount: validation.tokenCount
+      });
+    } catch {
+      self.postMessage({
+        type: "promptValidation",
+        requestId: msg.requestId,
+        available: false,
+        unmatchedWords: [],
+        tokenCount: 0
+      });
+    }
     return;
   }
 

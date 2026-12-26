@@ -12,6 +12,7 @@ const REQUIRED_MODELS = [
   "samEncoder",
   "samDecoder",
   "colorize",
+  "depth",
   "nitroDit",
   "nitroVae"
 ] as const;
