@@ -1,4 +1,6 @@
 import { MAX_DIMENSION, MIN_DIMENSION, clampDimension } from "./exportValidation";
+import { classifyImageFile } from "./fileImport";
+import { decodeImageFile, getBatchDefaultImportOptions } from "./imageDecoder";
 
 export type ComparisonLayout = "side-by-side" | "stacked" | "split";
 export type ComparisonAlignMode = "contain" | "cover";
@@ -394,6 +396,16 @@ export async function decodeBlobToCanvas(
 ): Promise<HTMLCanvasElement> {
   if (signal?.aborted) {
     throw createAbortError();
+  }
+
+  const fileName = blob instanceof File ? blob.name : "";
+  const kind = classifyImageFile({ name: fileName, type: blob.type });
+  if (kind && kind !== "native") {
+    const decoded = await decodeImageFile(blob, {
+      ...getBatchDefaultImportOptions(kind),
+      signal
+    });
+    return decoded.canvas;
   }
 
   if (typeof createImageBitmap === "function") {

@@ -628,6 +628,46 @@ describe("imageMetadata pipeline", () => {
     expect(estimateMetadataOverheadBytes(meta, "image/avif", "preserve_all")).toBe(0);
   });
 
+  it("extracts EXIF, camera, lens, and ICC metadata from standalone TIFF and TIFF-based RAW files", async () => {
+    const rawTiff = buildSyntheticExifTiff({
+      le: true,
+      make: "Sony",
+      model: "ILCE-7RM5",
+      dateTaken: "2025:06:12 14:30:00",
+      focalLength: [50, 1],
+      fNumber: [18, 10],
+      artist: "Ansel",
+      copyright: "Studio",
+      includeGps: true
+    });
+
+    const extractedTiff = await extractImageMetadata(rawTiff, "image/tiff");
+    expect(extractedTiff).not.toBeNull();
+    expect(extractedTiff!.sourceFormat).toBe("image/tiff");
+    expect(extractedTiff!.summary.hasExif).toBe(true);
+    expect(extractedTiff!.summary.camera).toContain("Sony ILCE-7RM5");
+    expect(extractedTiff!.summary.camera).toContain("50mm");
+    expect(extractedTiff!.summary.camera).toContain("f/1.8");
+    expect(extractedTiff!.summary.hasGps).toBe(true);
+    expect(extractedTiff!.summary.attribution).toContain("Ansel");
+
+    // TIFF-based RAW (e.g. Sony ARW / Adobe DNG / Canon CR2 / Nikon NEF)
+    const extractedRaw = await extractImageMetadata(rawTiff, "image/x-sony-arw");
+    expect(extractedRaw).not.toBeNull();
+    expect(extractedRaw!.sourceFormat).toBe("image/x-sony-arw");
+    expect(extractedRaw!.summary.camera).toContain("Sony ILCE-7RM5");
+    expect(extractedRaw!.exif).toBeDefined();
+
+    // Extracted EXIF survives JPEG export injection with GPS stripped
+    const minimalJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+    const jpegBlob = new Blob([minimalJpeg], { type: "image/jpeg" });
+    const injected = await injectImageMetadata(jpegBlob, "image/jpeg", extractedRaw!, "strip_gps");
+    expect(injected.injected).toBe(true);
+    const reExtracted = await extractImageMetadata(injected.blob, "image/jpeg");
+    expect(reExtracted?.summary.camera).toContain("Sony ILCE-7RM5");
+    expect(reExtracted?.summary.hasGps).toBe(false);
+  });
+
   it("patches existing JPEG APP0 JFIF density to 300 DPI even when source metadata is absent or policy is strip_all", async () => {
     const jpeg = buildMinimalJpeg();
     const res = await injectImageMetadata(

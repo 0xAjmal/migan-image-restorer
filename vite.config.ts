@@ -101,6 +101,6 @@ export default defineConfig({
   },
   worker: { format: "es" },
   optimizeDeps: {
-    exclude: ["onnxruntime-web", "@jsquash/avif"]
+    exclude: ["onnxruntime-web", "libraw-wasm", "@jsquash/avif"]
   }
 });

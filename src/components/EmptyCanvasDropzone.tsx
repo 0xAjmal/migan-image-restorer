@@ -97,7 +97,7 @@ export function EmptyCanvasDropzone({
           </div>
           <strong>Drop an image or .kroma project here, or click to browse</strong>
           <span>
-            Paste image or URL with <kbd className="dropzone-kbd">{pasteShortcut}</kbd> · PNG, JPG, WEBP, BMP, .kroma · Drop multiple images for Batch
+            Paste image or URL with <kbd className="dropzone-kbd">{pasteShortcut}</kbd> · PNG, JPG, WEBP, BMP, RAW, TIFF, SVG, .kroma · Drop multiple images for Batch
           </span>
         </div>
 

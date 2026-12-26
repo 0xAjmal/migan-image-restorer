@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
 import { CollageWorkspace, type CollageWorkspaceItem } from "./components/CollageWorkspace";
 import { GenerateWorkspace } from "./components/GenerateWorkspace";
@@ -19,6 +19,8 @@ import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer
 import { SrOnly } from "./components/SrOnly";
 import { resolveReturnFocusTarget } from "./utils/focusTrap";
 import { usePopoverDismiss } from "./utils/usePopoverDismiss";
+
+const ImportOptionsModal = lazy(() => import("./components/ImportOptionsModal"));
 import {
   APP_BRAND_NAME,
   APP_BRAND_UPPERCASE,
@@ -301,14 +303,21 @@ import {
 } from "./utils/workspaceGuards";
 import { computeAspectLockedDimensions, parseDimensionDraft } from "./utils/exportValidation";
 import {
+  classifyImageFile,
   computeFitDimensions,
   getUnsupportedFormatGuidance,
   isSupportedImageFile,
   resolveImageFormatLabel,
   resolveImageMimeType,
   routeDroppedFiles,
-  SUPPORTED_RASTER_IMAGE_ACCEPT
+  SUPPORTED_RASTER_IMAGE_ACCEPT,
+  type ImageImportKind
 } from "./utils/fileImport";
+import {
+  decodeImageFile,
+  OversizedImageError,
+  type ImageImportOptions
+} from "./utils/imageDecoder";
 import { getPrimaryModifierLabel } from "./utils/platform";
 import {
   applyCanvasAdjustments,
@@ -1005,7 +1014,13 @@ export default function App() {
     height: number;
     targetWidth: number;
     targetHeight: number;
+    importOptions?: ImageImportOptions;
   } | null>(null);
+  const [pendingImportModal, setPendingImportModal] = useState<{
+    file: File;
+    kind: Exclude<ImageImportKind, "native">;
+  } | null>(null);
+  const importDecodeAbortRef = useRef<AbortController | null>(null);
   const [resizingOversized, setResizingOversized] = useState(false);
   const [projectSummaries, setProjectSummaries] = useState<SessionSummary[]>([]);
   const [storageUsage, setStorageUsage] = useState<{ totalBytes: number; budgetBytes: number }>({
@@ -4222,7 +4237,12 @@ export default function App() {
     };
   }, [fileName]);
 
-  function openImage(file?: File, bypassDraftGuard = false, targetTab?: WorkspaceTab): boolean {
+  function openImage(
+    file?: File,
+    bypassDraftGuard = false,
+    targetTab?: WorkspaceTab,
+    importOptions?: ImageImportOptions
+  ): boolean {
     if (!file) return false;
     setUrlError(null);
     setPendingOversizedImage(null);
@@ -4230,7 +4250,8 @@ export default function App() {
       void importKromaArchive(file);
       return false;
     }
-    if (!isSupportedImageFile(file)) {
+    const importKind = classifyImageFile(file);
+    if (!importKind) {
       setStatus("error");
       setMessage(
         getUnsupportedFormatGuidance(file) ??
@@ -4246,118 +4267,154 @@ export default function App() {
       return false;
     }
     setPendingOpenGuard(null);
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = async () => {
-      URL.revokeObjectURL(url);
-      if (img.naturalWidth * img.naturalHeight > MAX_SOURCE_PIXELS) {
-        const fitted = computeFitDimensions(img.naturalWidth, img.naturalHeight, MAX_SOURCE_PIXELS);
-        setPendingOversizedImage({
-          file,
-          width: img.naturalWidth,
-          height: img.naturalHeight,
-          targetWidth: fitted.width,
-          targetHeight: fitted.height
-        });
+
+    // Open format-adaptive Import Options modal for single-image RAW, TIFF, and SVG imports
+    if (importKind !== "native" && !importOptions) {
+      setPendingImportModal({ file, kind: importKind });
+      return false;
+    }
+
+    setPendingImportModal(null);
+    importDecodeAbortRef.current?.abort();
+    const abortController = new AbortController();
+    importDecodeAbortRef.current = abortController;
+
+    if (importKind !== "native") {
+      setStatus("loading");
+      setMessage(`Decoding ${file.name} locally…`);
+    }
+
+    void decodeImageFile(file, {
+      ...importOptions,
+      maxPixels: MAX_SOURCE_PIXELS,
+      signal: abortController.signal
+    })
+      .then(async decoded => {
+        if (abortController.signal.aborted) {
+          decoded.canvas.width = 0;
+          decoded.canvas.height = 0;
+          return;
+        }
+
+        // Flush pending autosave for the currently open project before replacing the canvas
+        await flushActiveSession();
+        if (abortController.signal.aborted) {
+          decoded.canvas.width = 0;
+          decoded.canvas.height = 0;
+          return;
+        }
+
+        docIdRef.current += 1;
+        setInferenceError(null);
+        cancelEpochRef.current += 1;
+        requestControllerRef.current?.cancel("Opened a new image.");
+        disposePreviewContext();
+        disposeCutoutPreviewContext();
+        beforeCanvasRef.current = null;
+        setResultCanvas(null);
+        setCompareRevision(0);
+
+        const docCanvas = decoded.canvas;
+
+        const projectId = generateProjectId();
+        deletedActiveProjectRef.current = false;
+        setSourceMetadata(null);
+        closeMetadataInspector(false);
+        docRef.current = {
+          id: projectId,
+          original: {
+            fileName: file.name,
+            blob: file,
+            width: docCanvas.width,
+            height: docCanvas.height,
+            format: resolvedMime
+          },
+          working: { width: docCanvas.width, height: docCanvas.height },
+          operations: [],
+          mask: { commands: [] }
+        };
+        setActiveProjectId(projectId);
+
+        const loadDocId = docIdRef.current;
+        void extractImageMetadata(file, resolvedMime)
+          .then(extracted => {
+            if (docIdRef.current !== loadDocId) return;
+            const compacted = extracted ? compactMetadataForPersistence(extracted) : null;
+            if (docRef.current && docRef.current.id === projectId) {
+              docRef.current.original.metadata = compacted ?? undefined;
+            }
+            setSourceMetadata(compacted);
+            if (compacted) {
+              scheduleAutosave();
+            }
+          })
+          .catch(() => {
+            if (docIdRef.current !== loadDocId) return;
+            setSourceMetadata(null);
+          });
+
+        const sizeStr =
+          file.size >= 1048576
+            ? `${(file.size / 1048576).toFixed(2)} MB`
+            : `${Math.round(file.size / 1024)} KB`;
+        const infoStr = `${formatLabel} · ${sizeStr} · ${docCanvas.width}×${docCanvas.height}`;
+        imgInfoRef.current = infoStr;
+        setImgInfo(infoStr);
+        setExpandLeft(0);
+        setExpandRight(0);
+        setExpandTop(0);
+        setExpandBottom(0);
+        setTextActive(false);
+        setUpscaleCustomEnabled(false);
+        setUpscaleCustomWidthDraft("");
+        setAdj(DEFAULT_ADJUSTMENTS);
+        setStraightenDeg(0);
+        setStraightenDraft("0");
+        showResultRef.current = false;
+        setShowResult(false);
+        setComparisonSource(null);
+        setSnapshotCompare(null);
+        snapshotBeforeCanvasRef.current = null;
+        snapshotAfterCanvasRef.current = null;
+        snapshotsRef.current = [];
+        setSnapshots([]);
+        setSnapshotsOpen(false);
+        setDiscardedBranchTip(null);
+        docStatesRef.current = [];
+        docStateIdxRef.current = -1;
+        pushDocumentState(docCanvas);
+        setFileName(file.name);
+        setStatus("ready");
+        setMessage("Image loaded. Use Restore, Edit, Outpaint, Enhance, or Cutout tabs above.");
+      })
+      .catch(err => {
+        if (abortController.signal.aborted || isAbortError(err)) return;
+        if (err instanceof OversizedImageError) {
+          const fitted = computeFitDimensions(
+            err.sourceWidth,
+            err.sourceHeight,
+            MAX_SOURCE_PIXELS
+          );
+          setPendingOversizedImage({
+            file,
+            width: err.sourceWidth,
+            height: err.sourceHeight,
+            targetWidth: fitted.width,
+            targetHeight: fitted.height,
+            importOptions
+          });
+          setStatus("error");
+          setMessage(
+            `Image (${err.sourceWidth.toLocaleString()} × ${err.sourceHeight.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser memory limit. Click Resize and Open to downscale to ${fitted.width.toLocaleString()} × ${fitted.height.toLocaleString()}.`
+          );
+          return;
+        }
         setStatus("error");
         setMessage(
-          `Image (${img.naturalWidth.toLocaleString()} × ${img.naturalHeight.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser memory limit. Click Resize and Open to downscale to ${fitted.width.toLocaleString()} × ${fitted.height.toLocaleString()}.`
+          getUnsupportedFormatGuidance(file) ??
+            (err instanceof Error && err.message ? err.message : "Could not decode this image.")
         );
-        return;
-      }
-
-      // Flush pending autosave for the currently open project before replacing the canvas
-      await flushActiveSession();
-
-      docIdRef.current += 1;
-      setInferenceError(null);
-      cancelEpochRef.current += 1;
-      requestControllerRef.current?.cancel("Opened a new image.");
-      disposePreviewContext();
-      disposeCutoutPreviewContext();
-      beforeCanvasRef.current = null;
-      setResultCanvas(null);
-      setCompareRevision(0);
-
-      const docCanvas = document.createElement("canvas");
-      docCanvas.width = img.naturalWidth;
-      docCanvas.height = img.naturalHeight;
-      docCanvas.getContext("2d")!.drawImage(img, 0, 0);
-
-      const projectId = generateProjectId();
-      deletedActiveProjectRef.current = false;
-      setSourceMetadata(null);
-      closeMetadataInspector(false);
-      docRef.current = {
-        id: projectId,
-        original: {
-          fileName: file.name,
-          blob: file,
-          width: img.naturalWidth,
-          height: img.naturalHeight,
-          format: resolvedMime
-        },
-        working: { width: img.naturalWidth, height: img.naturalHeight },
-        operations: [],
-        mask: { commands: [] }
-      };
-      setActiveProjectId(projectId);
-
-      const loadDocId = docIdRef.current;
-      void extractImageMetadata(file, resolvedMime)
-        .then(extracted => {
-          if (docIdRef.current !== loadDocId) return;
-          const compacted = extracted ? compactMetadataForPersistence(extracted) : null;
-          if (docRef.current && docRef.current.id === projectId) {
-            docRef.current.original.metadata = compacted ?? undefined;
-          }
-          setSourceMetadata(compacted);
-          if (compacted) {
-            scheduleAutosave();
-          }
-        })
-        .catch(() => {
-          if (docIdRef.current !== loadDocId) return;
-          setSourceMetadata(null);
-        });
-
-      const sizeStr = file.size >= 1048576 ? `${(file.size / 1048576).toFixed(2)} MB` : `${Math.round(file.size / 1024)} KB`;
-      const infoStr = `${formatLabel} · ${sizeStr} · ${img.naturalWidth}×${img.naturalHeight}`;
-      imgInfoRef.current = infoStr;
-      setImgInfo(infoStr);
-      setExpandLeft(0);
-      setExpandRight(0);
-      setExpandTop(0);
-      setExpandBottom(0);
-      setTextActive(false);
-      setUpscaleCustomEnabled(false);
-      setUpscaleCustomWidthDraft("");
-      setAdj(DEFAULT_ADJUSTMENTS);
-      setStraightenDeg(0);
-      setStraightenDraft("0");
-      showResultRef.current = false;
-      setShowResult(false);
-      setComparisonSource(null);
-      setSnapshotCompare(null);
-      snapshotBeforeCanvasRef.current = null;
-      snapshotAfterCanvasRef.current = null;
-      snapshotsRef.current = [];
-      setSnapshots([]);
-      setSnapshotsOpen(false);
-      setDiscardedBranchTip(null);
-      docStatesRef.current = [];
-      docStateIdxRef.current = -1;
-      pushDocumentState(docCanvas);
-      setFileName(file.name);
-      setStatus("ready");
-      setMessage("Image loaded. Use Restore, Edit, Outpaint, Enhance, or Cutout tabs above.");
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      setStatus("error");
-      setMessage(getUnsupportedFormatGuidance(file) ?? "Could not decode this image.");
-    };
-    img.src = url;
+      });
     return true;
   }
 
@@ -4371,28 +4428,32 @@ export default function App() {
       `Resizing ${pending.file.name} to ${pending.targetWidth.toLocaleString()} × ${pending.targetHeight.toLocaleString()}…`
     );
 
-    const url = URL.createObjectURL(pending.file);
     try {
-      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error("Could not decode image for resizing."));
-        el.src = url;
+      const decoded = await decodeImageFile(pending.file, {
+        ...pending.importOptions,
+        maxDim: Math.max(pending.targetWidth, pending.targetHeight)
       });
-      URL.revokeObjectURL(url);
 
-      if (docIdRef.current !== startDocId) return;
+      if (docIdRef.current !== startDocId) {
+        decoded.canvas.width = 0;
+        decoded.canvas.height = 0;
+        return;
+      }
 
       const offscreen = document.createElement("canvas");
       offscreen.width = pending.targetWidth;
       offscreen.height = pending.targetHeight;
       const ctx = offscreen.getContext("2d");
       if (!ctx) {
+        decoded.canvas.width = 0;
+        decoded.canvas.height = 0;
         throw new Error("Could not allocate an offscreen canvas to resize this image.");
       }
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(img, 0, 0, pending.targetWidth, pending.targetHeight);
+      ctx.drawImage(decoded.canvas, 0, 0, pending.targetWidth, pending.targetHeight);
+      decoded.canvas.width = 0;
+      decoded.canvas.height = 0;
 
       const sourceMime = resolveImageMimeType(pending.file);
       const outputMime =
@@ -4400,6 +4461,8 @@ export default function App() {
       const blob = await new Promise<Blob | null>(resolve => {
         offscreen.toBlob(resolve, outputMime, outputMime === "image/png" ? undefined : 0.95);
       });
+      offscreen.width = 0;
+      offscreen.height = 0;
       if (!blob) {
         throw new Error("Could not encode resized image.");
       }
@@ -4412,7 +4475,6 @@ export default function App() {
       setPendingOversizedImage(null);
       openImage(resizedFile, true);
     } catch {
-      URL.revokeObjectURL(url);
       if (docIdRef.current === startDocId) {
         setStatus("error");
         setMessage("Could not resize this image in the browser. Try resizing it externally before opening.");
@@ -11781,7 +11843,7 @@ export default function App() {
     const skippedCount = rawFiles.length - incoming.length + extraSkippedCount;
     if (incoming.length === 0) {
       setStatus("error");
-      setMessage("Please choose supported image files (PNG, JPG, WebP, or BMP).");
+      setMessage("Please choose supported image files (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG).");
       return;
     }
 
@@ -14304,7 +14366,7 @@ export default function App() {
                 ref={batchFileRef}
                 type="file"
                 multiple
-                accept="image/png,image/jpeg,image/webp,image/bmp"
+                accept={SUPPORTED_RASTER_IMAGE_ACCEPT}
                 hidden
                 onChange={e => {
                   if (e.target.files && e.target.files.length > 0) {
@@ -14321,8 +14383,8 @@ export default function App() {
                 </strong>
                 <span>
                   {batchItems.length > 0
-                    ? `PNG · JPG · WEBP · BMP · ${formatBytes(batchTotalBytes)}`
-                    : "PNG · JPG · WEBP · BMP"}
+                    ? `PNG · JPG · WEBP · BMP · RAW · TIFF · SVG · ${formatBytes(batchTotalBytes)}`
+                    : "PNG · JPG · WEBP · BMP · RAW · TIFF · SVG"}
                 </span>
               </div>
             </div>
@@ -14419,7 +14481,7 @@ export default function App() {
               <input
                 ref={fileRef}
                 type="file"
-                accept="image/png,image/jpeg,image/webp,image/bmp,.kroma"
+                accept={`${SUPPORTED_RASTER_IMAGE_ACCEPT},.kroma`}
                 hidden
                 onChange={e => {
                   openImage(e.target.files?.[0]);
@@ -14439,7 +14501,7 @@ export default function App() {
               <div className="file-meta">
                 <strong title={fileName || undefined}>{fileName || "No image selected"}</strong>
                 <div className="file-meta-sub">
-                  <span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span>
+                  <span>{imgInfo || "PNG · JPG · WEBP · BMP · RAW · TIFF · SVG · .KROMA"}</span>
                   {fileName && (
                     <div className="metadata-popover-anchor" ref={metadataAnchorRef}>
                       <button
@@ -20097,6 +20159,21 @@ export default function App() {
           onDiscardAndSwitch={handleDiscardAndSwitch}
           onApplyAndSwitch={handleApplyAndSwitch}
         />
+      )}
+
+      {pendingImportModal && (
+        <Suspense fallback={null}>
+          <ImportOptionsModal
+            file={pendingImportModal.file}
+            kind={pendingImportModal.kind}
+            onCancel={() => setPendingImportModal(null)}
+            onConfirm={options => {
+              const targetFile = pendingImportModal.file;
+              setPendingImportModal(null);
+              openImage(targetFile, true, undefined, options);
+            }}
+          />
+        </Suspense>
       )}
     </main>
   );

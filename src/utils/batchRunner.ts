@@ -12,7 +12,8 @@ import {
 } from "./cutout";
 import type { AvifEncodingSpeed } from "./avifEncoder";
 import { encodeCanvasWithTargetSize, type ExportFormat } from "./exportImage";
-import { isSupportedImageFile, normalizeImageMimeType } from "./fileImport";
+import { classifyImageFile, isSupportedImageFile, normalizeImageMimeType } from "./fileImport";
+import { decodeImageFile, getBatchDefaultImportOptions } from "./imageDecoder";
 import {
   DEFAULT_METADATA_POLICY,
   extractImageMetadata,
@@ -552,43 +553,21 @@ export function resolveEffectiveBg(
   return "transparent";
 }
 
-export function decodeFileToCanvas(file: File): Promise<HTMLCanvasElement> {
+export async function decodeFileToCanvas(
+  file: File,
+  signal?: AbortSignal
+): Promise<HTMLCanvasElement> {
   if (!isSupportedImageFile(file)) {
-    return Promise.reject(new Error(`Unsupported image file "${file.name}".`));
+    throw new Error(`Unsupported image file "${file.name}".`);
   }
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      URL.revokeObjectURL(url);
-      const w = img.naturalWidth;
-      const h = img.naturalHeight;
-      if (w * h > BATCH_MAX_SOURCE_PIXELS) {
-        reject(
-          new Error(
-            `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${((w * h) / 1e6).toFixed(1)} MP) exceeds the ${(BATCH_MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser memory limit.`
-          )
-        );
-        return;
-      }
-      const canvas = document.createElement("canvas");
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) {
-        releaseCanvas(canvas);
-        reject(new Error("Could not initialize 2D canvas context."));
-        return;
-      }
-      ctx.drawImage(img, 0, 0);
-      resolve(canvas);
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error(`Could not decode image "${file.name}".`));
-    };
-    img.src = url;
+  const kind = classifyImageFile(file) ?? "native";
+  const defaults = getBatchDefaultImportOptions(kind);
+  const decoded = await decodeImageFile(file, {
+    ...defaults,
+    maxPixels: BATCH_MAX_SOURCE_PIXELS,
+    signal
   });
+  return decoded.canvas;
 }
 
 function drawThumbnailCanvas(
@@ -644,10 +623,26 @@ function revokeObjectUrlSafely(url: string | undefined): void {
  */
 export async function inspectFileForQueue(
   file: File,
-  maxDim = 96
+  maxDim = 96,
+  signal?: AbortSignal
 ): Promise<{ width: number; height: number; thumbnailUrl: string }> {
   if (!isSupportedImageFile(file)) {
     throw new Error(`Unsupported image file "${file.name}".`);
+  }
+  const kind = classifyImageFile(file) ?? "native";
+  if (kind !== "native") {
+    const defaults = getBatchDefaultImportOptions(kind);
+    const decoded = await decodeImageFile(file, {
+      ...defaults,
+      raw: kind === "raw" ? { ...defaults.raw, halfSize: true } : defaults.raw,
+      maxDim,
+      signal
+    });
+    return await encodeCanvasThumbnail(
+      decoded.canvas,
+      decoded.sourceWidth,
+      decoded.sourceHeight
+    );
   }
 
   if (typeof createImageBitmap === "function") {
