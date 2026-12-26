@@ -1110,7 +1110,7 @@ export default function App() {
   const geometryPreviewActiveReqIdRef = useRef<number>(0);
   const geometryAdjSourceMetaRef = useRef<{
     adj: AdjustmentValues;
-    adjMaskOnly: boolean;
+    hasEditMask: boolean;
     docVersion: number;
     width: number;
     height: number;
@@ -2681,7 +2681,7 @@ export default function App() {
         if (
           !prevMeta ||
           prevMeta.adj !== adj ||
-          prevMeta.adjMaskOnly !== adjMaskOnly ||
+          prevMeta.hasEditMask !== hasEditMask ||
           prevMeta.docVersion !== docVersion ||
           prevMeta.width !== width ||
           prevMeta.height !== height
@@ -2689,7 +2689,7 @@ export default function App() {
           const nextRev = (prevMeta?.rev ?? 0) + 1;
           geometryAdjSourceMetaRef.current = {
             adj,
-            adjMaskOnly,
+            hasEditMask,
             docVersion,
             width,
             height,
