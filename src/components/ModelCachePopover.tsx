@@ -10,6 +10,8 @@ import {
 } from "../utils/modelCache";
 import { isAbortError } from "../worker/requestController";
 import { RUNTIME_COPY } from "../utils/uiCopy";
+import { resolveReturnFocusTarget } from "../utils/focusTrap";
+import { usePopoverDismiss } from "../utils/usePopoverDismiss";
 
 export interface ModelDownloadProgress {
   loaded: number;
@@ -233,32 +235,26 @@ export function ModelCachePopover({
     }
   }, [open, confirmingClear, inspection]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
-        setConfirmingClear(null);
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        if (resolvePopoverEscapeAction(confirmingClear) === "cancel-confirm") {
-          setConfirmingClear(null);
-          return;
-        }
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, confirmingClear]);
+  const dismissPopover = useCallback(() => {
+    setConfirmingClear(null);
+    setOpen(false);
+  }, []);
+
+  const handleBeforeEscape = useCallback(() => {
+    if (resolvePopoverEscapeAction(confirmingClear) === "cancel-confirm") {
+      setConfirmingClear(null);
+      return true;
+    }
+    return false;
+  }, [confirmingClear]);
+
+  usePopoverDismiss({
+    open,
+    containerRef: wrapRef,
+    triggerRef,
+    onDismiss: dismissPopover,
+    onBeforeEscape: handleBeforeEscape
+  });
 
   useLayoutEffect(() => {
     if (!open || typeof window === "undefined") {
@@ -480,9 +476,8 @@ export function ModelCachePopover({
               type="button"
               className="models-popover-close"
               onClick={() => {
-                setConfirmingClear(null);
-                setOpen(false);
-                triggerRef.current?.focus();
+                dismissPopover();
+                resolveReturnFocusTarget(triggerRef.current)?.focus();
               }}
               aria-label="Close engine and models popover"
               title="Close"

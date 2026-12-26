@@ -11,6 +11,8 @@ import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
 import { MetadataInspector } from "./components/MetadataInspector";
 import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
+import { resolveReturnFocusTarget } from "./utils/focusTrap";
+import { usePopoverDismiss } from "./utils/usePopoverDismiss";
 import {
   APP_BRAND_NAME,
   APP_BRAND_UPPERCASE,
@@ -914,6 +916,23 @@ export default function App() {
   const [sourceMetadata, setSourceMetadata] = useState<ExtractedMetadata | null>(null);
   const [metadataPolicy, setMetadataPolicy] = useState<MetadataPolicy>(DEFAULT_METADATA_POLICY);
   const [showMetadataInspector, setShowMetadataInspector] = useState(false);
+  const metadataAnchorRef = useRef<HTMLDivElement>(null);
+  const metadataTriggerRef = useRef<HTMLButtonElement>(null);
+  const closeMetadataInspector = useCallback((restoreFocus = false) => {
+    setShowMetadataInspector(false);
+    if (restoreFocus) {
+      resolveReturnFocusTarget(metadataTriggerRef.current)?.focus();
+    }
+  }, []);
+  const dismissMetadataInspector = useCallback(() => {
+    closeMetadataInspector(false);
+  }, [closeMetadataInspector]);
+  usePopoverDismiss({
+    open: showMetadataInspector,
+    containerRef: metadataAnchorRef,
+    triggerRef: metadataTriggerRef,
+    onDismiss: dismissMetadataInspector
+  });
   const [tool, setTool] = useState<Tool>(initialRouteCmd?.tool ?? "brush");
   const [retouchSettings, setRetouchSettings] = useState<Record<RetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
   const [retouchSource, setRetouchSource] = useState<Point | null>(null);
@@ -3357,7 +3376,7 @@ export default function App() {
       const projectId = generateProjectId();
       deletedActiveProjectRef.current = false;
       setSourceMetadata(null);
-      setShowMetadataInspector(false);
+      closeMetadataInspector(false);
       docRef.current = {
         id: projectId,
         original: {
@@ -3551,7 +3570,7 @@ export default function App() {
       mask: { commands: [...session.document.mask.commands] }
     };
     setSourceMetadata(session.document.original.metadata ?? null);
-    setShowMetadataInspector(false);
+    closeMetadataInspector(false);
     setActiveProjectId(session.id);
 
     loadWorkingCanvas(activeState.canvas, activeState.crop);
@@ -10531,7 +10550,7 @@ export default function App() {
     setDimensions("");
     setImgInfo("");
     setSourceMetadata(null);
-    setShowMetadataInspector(false);
+    closeMetadataInspector(false);
     showResultRef.current = false;
     setShowResult(false);
     beforeCanvasRef.current = null;
@@ -11002,11 +11021,13 @@ export default function App() {
                 <div className="file-meta-sub">
                   <span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span>
                   {fileName && (
-                    <div className="metadata-popover-anchor">
+                    <div className="metadata-popover-anchor" ref={metadataAnchorRef}>
                       <button
+                        ref={metadataTriggerRef}
                         type="button"
                         className={`metadata-trigger-btn${showMetadataInspector ? " active" : ""}`}
                         aria-expanded={showMetadataInspector}
+                        aria-controls="metadata-inspector-popover"
                         aria-label="Inspect image metadata"
                         onClick={() => setShowMetadataInspector(v => !v)}
                       >
@@ -11016,12 +11037,18 @@ export default function App() {
                         Metadata
                       </button>
                       {showMetadataInspector && (
-                        <div className="metadata-popover" role="region" aria-label="Image metadata inspector">
+                        <div
+                          id="metadata-inspector-popover"
+                          className="metadata-popover"
+                          role="region"
+                          aria-label="Image metadata inspector"
+                        >
                           <MetadataInspector
                             metadata={sourceMetadata}
                             policy={metadataPolicy}
                             collapsible={false}
-                            onClose={() => setShowMetadataInspector(false)}
+                            autoFocusClose
+                            onClose={() => closeMetadataInspector(true)}
                           />
                         </div>
                       )}
