@@ -1,7 +1,15 @@
 import type { EditOperation, SessionSaveStatus } from "../types/document";
 import type { Rect } from "./maskRoi";
 
-export type ActiveDraftKind = "edit" | "crop" | "geometry" | "text" | "outpaint" | "cutout";
+export type ActiveDraftKind =
+  | "edit"
+  | "crop"
+  | "geometry"
+  | "text"
+  | "annotate"
+  | "redact"
+  | "outpaint"
+  | "cutout";
 
 export interface DraftStateInput {
   hasDocument: boolean;
@@ -9,6 +17,8 @@ export interface DraftStateInput {
   hasCropDraft: boolean;
   hasGeometryDraft?: boolean;
   hasTextDraft: boolean;
+  hasAnnotateDraft?: boolean;
+  hasRedactDraft?: boolean;
   hasOutpaintDraft: boolean;
   hasCutoutDraft: boolean;
 }
@@ -31,6 +41,8 @@ const DRAFT_LABELS: Record<ActiveDraftKind, string> = {
   crop: "Crop",
   geometry: "Rotate & Perspective",
   text: "Text",
+  annotate: "Annotate",
+  redact: "Redact",
   outpaint: "Outpaint",
   cutout: "Cutout"
 };
@@ -42,6 +54,8 @@ export function getActiveDraftKinds(input: DraftStateInput): ActiveDraftKind[] {
   if (input.hasCropDraft) drafts.push("crop");
   if (input.hasGeometryDraft) drafts.push("geometry");
   if (input.hasTextDraft) drafts.push("text");
+  if (input.hasAnnotateDraft) drafts.push("annotate");
+  if (input.hasRedactDraft) drafts.push("redact");
   if (input.hasOutpaintDraft) drafts.push("outpaint");
   if (input.hasCutoutDraft) drafts.push("cutout");
   return drafts;

@@ -76,6 +76,7 @@ function makeQueueItem(id: string, name: string, width = 800, height = 600): Bat
     width,
     height,
     thumbnailUrl: "",
+    included: true,
     status: "queued",
     progress: 0,
     stageLabel: "Queued"
@@ -2206,6 +2207,7 @@ describe("batch metadataPolicy hashing and per-item extraction", () => {
       width: 64,
       height: 64,
       thumbnailUrl: "",
+      included: true,
       status: "queued",
       progress: 0,
       stageLabel: "Queued"
@@ -2643,7 +2645,8 @@ describe("Dynamic naming template & ZIP subfolder support", () => {
       status: "done",
       progress: 100,
       stageLabel: "Done",
-      appliedRecipeHash: baseHash
+      appliedRecipeHash: baseHash,
+      included: true
     };
     expect(isBatchItemOutdated(doneItem, computeRecipeHash(updated))).toBe(false);
   });
@@ -2696,7 +2699,8 @@ describe("Dynamic naming template & ZIP subfolder support", () => {
         thumbnailUrl: "blob:1",
         status: "queued",
         progress: 0,
-        stageLabel: "Queued"
+        stageLabel: "Queued",
+        included: true
       },
       {
         id: "i2",
@@ -2708,7 +2712,8 @@ describe("Dynamic naming template & ZIP subfolder support", () => {
         thumbnailUrl: "blob:2",
         status: "queued",
         progress: 0,
-        stageLabel: "Queued"
+        stageLabel: "Queued",
+        included: true
       },
       {
         id: "i3",
@@ -2720,7 +2725,8 @@ describe("Dynamic naming template & ZIP subfolder support", () => {
         thumbnailUrl: "blob:3",
         status: "queued",
         progress: 0,
-        stageLabel: "Queued"
+        stageLabel: "Queued",
+        included: true
       }
     ];
 
