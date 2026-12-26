@@ -459,6 +459,8 @@ export function findMatchingPresetId(
 
 export const COLOR_PRESET_BUNDLE_KIND = "kroma-color-preset-bundle" as const;
 export const COLOR_PRESET_BUNDLE_VERSION = 1 as const;
+export const MAX_PRESET_BUNDLE_BYTES = 32 * 1024 * 1024;
+export const MAX_EMBEDDED_LUTS_PER_BUNDLE = 24;
 
 export interface ColorPresetBundle {
   kind: typeof COLOR_PRESET_BUNDLE_KIND;
@@ -502,6 +504,11 @@ export async function ingestEmbeddedLutPayloads(
   options?: LutStorageOptions
 ): Promise<number> {
   if (!Array.isArray(rawLuts)) return 0;
+  if (rawLuts.length > MAX_EMBEDDED_LUTS_PER_BUNDLE) {
+    throw new Error(
+      `Bundle contains too many embedded 3D LUTs (${rawLuts.length}). Maximum supported per bundle is ${MAX_EMBEDDED_LUTS_PER_BUNDLE}.`
+    );
+  }
   let ingested = 0;
   for (const entry of rawLuts) {
     if (!entry || typeof entry !== "object") continue;
@@ -587,6 +594,11 @@ export async function importColorPresetsBundle(
 }> {
   let parsed: unknown = rawInput;
   if (typeof rawInput === "string") {
+    if (rawInput.length > MAX_PRESET_BUNDLE_BYTES) {
+      throw new Error(
+        `Color preset bundle is too large (${(rawInput.length / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_PRESET_BUNDLE_BYTES / (1024 * 1024)} MB.`
+      );
+    }
     try {
       parsed = JSON.parse(rawInput);
     } catch {

@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 import {
   applyPixelAdjustments,
   countModifiedAdjustments,
@@ -11,6 +11,8 @@ import {
   decodeLutDataBase64,
   encodeLutDataBase64,
   exportAdjustmentsToCubeLut,
+  MAX_CUBE_LUT_FILE_BYTES,
+  MAX_LUT_3D_ROWS,
   parseCubeLut,
   sampleLut3DTetrahedral,
   serializeCubeLut,
@@ -116,6 +118,23 @@ describe("parseCubeLut", () => {
       domainMax: [0, 1, 1]
     });
     expect(() => parseCubeLut(text)).toThrow(/DOMAIN_MAX must be greater than DOMAIN_MIN/i);
+  });
+
+  it("rejects oversized .cube text before splitting lines", () => {
+    const oversized = "0".repeat(MAX_CUBE_LUT_FILE_BYTES + 1);
+    expect(() => parseCubeLut(oversized, "huge.cube")).toThrow(/too large.*16 MB/i);
+  });
+
+  it("fails fast on more than 65^3 RGB rows before LUT_3D_SIZE is declared", () => {
+    const unbounded = "0 0 0\n".repeat(MAX_LUT_3D_ROWS + 375);
+    expect(() => parseCubeLut(unbounded, "unbounded.cube")).toThrow(/row limit exceeded/i);
+  });
+
+  it("fails fast on excess RGB rows when LUT_3D_SIZE is already known", () => {
+    const text = `LUT_3D_SIZE 17\n${"0 0 0\n".repeat(17 * 17 * 17 + 5)}`;
+    expect(() => parseCubeLut(text, "extra-rows.cube")).toThrow(
+      /Row count mismatch: expected 4913 RGB entries for 17×17×17 LUT, found more/i
+    );
   });
 });
 
@@ -261,5 +280,25 @@ describe("exportAdjustmentsToCubeLut & base64 encoding", () => {
     expect(computeLutContentHash(17, [0, 0, 0], [1, 1, 1], decoded)).toBe(
       computeLutContentHash(17, [0, 0, 0], [1, 1, 1], data)
     );
+
+    // Also accepts valid base64 wrapped with optional newlines
+    const wrapped = encoded.replace(/(.{76})/g, "$1\n");
+    const decodedWrapped = decodeLutDataBase64(wrapped, data.length);
+    expect(decodedWrapped.length).toBe(data.length);
+  });
+
+  it("rejects oversized or mismatched base64 strings before calling atob()", () => {
+    const atobSpy = vi.spyOn(globalThis, "atob");
+    try {
+      expect(() => decodeLutDataBase64("A".repeat(200_000), 17 * 17 * 17 * 3)).toThrow(
+        /Invalid embedded LUT payload size/i
+      );
+      expect(() => decodeLutDataBase64("AAAA", 17 * 17 * 17 * 3)).toThrow(
+        /Invalid embedded LUT payload size/i
+      );
+      expect(atobSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      atobSpy.mockRestore();
+    }
   });
 });
