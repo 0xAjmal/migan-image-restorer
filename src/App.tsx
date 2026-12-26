@@ -135,11 +135,11 @@ import {
   compositeMaskedRegion
 } from "./utils/compositing";
 import {
-  detectDustAndScratches,
   type DefectDetectionOptions,
   type DefectDetectionResult,
   type DefectPolarity
 } from "./utils/defectDetection";
+import { executeDefectDetection } from "./worker/defectDetectionClient";
 import {
   DEFAULT_METADATA_POLICY,
   compactMetadataForPersistence,
@@ -5781,36 +5781,17 @@ export default function App() {
     options: DefectDetectionOptions,
     requestId: number
   ): Promise<DefectDetectionResult> {
-    const pixelCount = base.width * base.height;
-    if (pixelCount <= SELECTION_WORKER_PIXELS || typeof Worker === "undefined") {
-      const { width, height, data } = base
-        .getContext("2d", { willReadFrequently: true })!
-        .getImageData(0, 0, base.width, base.height);
-      return Promise.resolve(detectDustAndScratches(data, width, height, options));
-    }
-
-    const worker = getMaskWorker();
-    return sendMaskWorkerSourceRequest({
-      worker,
-      getCurrentImageVersion: () => sourceImageVersionRef.current,
-      syncSourceImage: (_worker, imageVersion) => syncWorkerSourceImage(worker, base, imageVersion),
-      onResetWorkerImageVersion: () => {
+    return executeDefectDetection({
+      base,
+      options,
+      requestId,
+      getMaskWorker,
+      syncWorkerSourceImage,
+      getSourceImageVersion: () => sourceImageVersionRef.current,
+      resetWorkerImageVersion: () => {
         workerImageVersionRef.current = -1;
-      },
-      buildRequest: imageVersion => ({
-        type: "detectDefects",
-        requestId,
-        imageVersion,
-        polarity: options.polarity,
-        sensitivity: options.sensitivity,
-        maxSize: options.maxSize,
-        scratchBoost: options.scratchBoost,
-        scopeRect: options.scopeRect ?? null
-      })
-    }).then(msg => ({
-      patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
-      regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
-    }));
+      }
+    });
   }
 
   function ensureDustPreMaskSnapshot(): boolean {
