@@ -9,8 +9,13 @@ import { HistogramView } from "./components/HistogramView";
 import { HslPanel } from "./components/HslPanel";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
 import { MetadataInspector } from "./components/MetadataInspector";
-import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
+import {
+  ModelCachePopover,
+  type ModelDownloadOptions,
+  type ModelDownloadProgress
+} from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
+import { SrOnly } from "./components/SrOnly";
 import { resolveReturnFocusTarget } from "./utils/focusTrap";
 import { usePopoverDismiss } from "./utils/usePopoverDismiss";
 import {
@@ -133,11 +138,11 @@ import {
   compositeMaskedRegion
 } from "./utils/compositing";
 import {
-  detectDustAndScratches,
   type DefectDetectionOptions,
   type DefectDetectionResult,
   type DefectPolarity
 } from "./utils/defectDetection";
+import { executeDefectDetection } from "./worker/defectDetectionClient";
 import {
   DEFAULT_METADATA_POLICY,
   compactMetadataForPersistence,
@@ -5855,36 +5860,17 @@ export default function App() {
     options: DefectDetectionOptions,
     requestId: number
   ): Promise<DefectDetectionResult> {
-    const pixelCount = base.width * base.height;
-    if (pixelCount <= SELECTION_WORKER_PIXELS || typeof Worker === "undefined") {
-      const { width, height, data } = base
-        .getContext("2d", { willReadFrequently: true })!
-        .getImageData(0, 0, base.width, base.height);
-      return Promise.resolve(detectDustAndScratches(data, width, height, options));
-    }
-
-    const worker = getMaskWorker();
-    return sendMaskWorkerSourceRequest({
-      worker,
-      getCurrentImageVersion: () => sourceImageVersionRef.current,
-      syncSourceImage: (_worker, imageVersion) => syncWorkerSourceImage(worker, base, imageVersion),
-      onResetWorkerImageVersion: () => {
+    return executeDefectDetection({
+      base,
+      options,
+      requestId,
+      getMaskWorker,
+      syncWorkerSourceImage,
+      getSourceImageVersion: () => sourceImageVersionRef.current,
+      resetWorkerImageVersion: () => {
         workerImageVersionRef.current = -1;
-      },
-      buildRequest: imageVersion => ({
-        type: "detectDefects",
-        requestId,
-        imageVersion,
-        polarity: options.polarity,
-        sensitivity: options.sensitivity,
-        maxSize: options.maxSize,
-        scratchBoost: options.scratchBoost,
-        scopeRect: options.scopeRect ?? null
-      })
-    }).then(msg => ({
-      patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
-      regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
-    }));
+      }
+    });
   }
 
   function ensureDustPreMaskSnapshot(): boolean {
@@ -8272,12 +8258,12 @@ export default function App() {
     setMessage(`Permanently redacted ${count} ${count === 1 ? "region" : "regions"} (${modeLabel}).`);
   }
 
-  async function handleDetectFaces() {
+  async function handleDetectFaces(overrides?: { engine?: Engine }) {
     const base = getCommittedCanvas();
     if (!base || busy) return;
     const runEpoch = cancelEpochRef.current;
     const activeDocId = docIdRef.current;
-    const activeEngine = engine;
+    const activeEngine = overrides?.engine ?? engine;
     const ortPath = new URL("ort/", window.location.href).href;
 
     setBusy(true);
@@ -8289,7 +8275,7 @@ export default function App() {
     await runSingleImageInference(
       activeDocId,
       {
-        operation: "enhance",
+        operation: "face_detect",
         defaultEngine: activeEngine,
         defaultModelKey: "faceDetect",
         handleAbort: true,
@@ -8712,8 +8698,9 @@ export default function App() {
 
   async function downloadModel(
     modelKey: ModelKey,
-    onProgress?: (info: ModelDownloadProgress) => void
-  ): Promise<void> {
+    onProgress?: (info: ModelDownloadProgress) => void,
+    options?: ModelDownloadOptions
+  ): Promise<number | null> {
     const ortPath = new URL("ort/", window.location.href).href;
     const modelName = MODEL_CATALOG[modelKey]?.displayName ?? MODEL_CATALOG[modelKey]?.name ?? modelKey;
     setPrefetchingModel(true);
@@ -8721,7 +8708,7 @@ export default function App() {
     setProgress(null);
     setMessage(formatModelDownloadStatus(modelName, 0, 0).message);
     try {
-      await getRequestController().run<boolean>(
+      const sizeBytes = await getRequestController().run<number | null>(
         { type: "prefetchModel", ortPath, modelKey },
         [],
         {
@@ -8745,15 +8732,20 @@ export default function App() {
               return undefined;
             }
             if (msg.type === "modelPrefetched") {
-              return true;
+              return typeof msg.sizeBytes === "number" && Number.isFinite(msg.sizeBytes) && msg.sizeBytes >= 0
+                ? msg.sizeBytes
+                : null;
             }
             return undefined;
           }
         }
       );
-      setModelCacheRefreshToken(t => t + 1);
+      if (!options?.suppressCacheRefresh) {
+        setModelCacheRefreshToken(t => t + 1);
+      }
       setStatus("ready");
       setMessage(`Cached ${modelName} for offline use.`);
+      return sizeBytes;
     } catch (err) {
       if (isAbortError(err)) {
         setStatus("ready");
@@ -9916,7 +9908,7 @@ export default function App() {
     await runSingleImageInference(
       activeDocId,
       {
-        operation: "enhance",
+        operation: "face_detect",
         defaultEngine: activeEngine,
         defaultModelKey: "faceDetect",
         handleAbort: true,
@@ -10326,6 +10318,12 @@ export default function App() {
     }
     if (inferenceError.operation === "restore") {
       void restore(overrides);
+    } else if (inferenceError.operation === "face_detect") {
+      if (workspace === "edit") {
+        void handleDetectFaces({ engine: overrides?.engine });
+      } else if (workspace === "enhance") {
+        void detectFaces({ engine: overrides?.engine });
+      }
     } else if (inferenceError.operation === "enhance") {
       void enhance({ engine: overrides?.engine });
     } else if (inferenceError.operation === "cutout") {
@@ -10355,6 +10353,12 @@ export default function App() {
     }
     if (failedError.operation === "restore") {
       void restore();
+    } else if (failedError.operation === "face_detect") {
+      if (workspace === "edit") {
+        void handleDetectFaces();
+      } else if (workspace === "enhance") {
+        void detectFaces();
+      }
     } else if (failedError.operation === "enhance") {
       void enhance();
     } else if (failedError.operation === "cutout") {
@@ -11175,11 +11179,14 @@ export default function App() {
           type="button"
           className="brand brand-home-btn"
           onClick={goHome}
-          aria-label="Go to homepage and recent projects"
           title="Go to homepage"
         >
           <img src="./logo.svg" alt="" className="brand-logo" aria-hidden="true" />
-          <div><strong>{APP_BRAND_UPPERCASE}</strong><span>LOCAL IMAGE EDITOR · ON-DEVICE AI</span></div>
+          <div>
+            <strong>{APP_BRAND_UPPERCASE}</strong>
+            <SrOnly>, go to homepage and recent projects</SrOnly>
+            <span aria-hidden="true">LOCAL IMAGE EDITOR · ON-DEVICE AI</span>
+          </div>
         </button>
         <nav className="nav-tabs" aria-label="Workspace modes">
           {(["restore", "edit", "expand", "enhance", "cutout", "generate", "batch"] as WorkspaceTab[]).map(tab => {
@@ -14805,7 +14812,7 @@ export default function App() {
                 <div className="insp-section">
                   <div className="face-picker-mode-head">
                     <div className="insp-title">Enhancement Mode</div>
-                    {enhanceMode === "face_restore" && (
+                    {enhanceMode === "face_restore" && faceDetectCompleted && (
                       <button
                         type="button"
                         className="subtle small-btn face-detect-trigger"
@@ -14813,7 +14820,7 @@ export default function App() {
                         disabled={!fileName || busy}
                         title="Run fast local YuNet face detection (~0.2 MB) without loading CodeFormer"
                       >
-                        {faceDetectCompleted ? "Re-detect" : "Detect faces"}
+                        Re-detect
                       </button>
                     )}
                   </div>
@@ -15027,7 +15034,10 @@ export default function App() {
                             </div>
                           )}
 
-                          {focusedFaceItem ? (
+                          {focusedFaceItem ? (() => {
+                            const isFocusedFaceSkipped =
+                              maskExcludedFaceIds.has(focusedFaceItem.id) || !focusedFaceItem.selected;
+                            return (
                             <>
                               <div className="face-override-card">
                                 <div className="face-override-head">
@@ -15040,6 +15050,7 @@ export default function App() {
                                     onClick={resetFocusedFaceToGlobal}
                                     disabled={
                                       busy ||
+                                      isFocusedFaceSkipped ||
                                       (focusedFaceItem.fidelityOverride === null &&
                                         focusedFaceItem.blendOverride === null)
                                     }
@@ -15070,7 +15081,7 @@ export default function App() {
                                     onChange={e =>
                                       updateFocusedFaceOverride("fidelityOverride", Number(e.target.value))
                                     }
-                                    disabled={busy}
+                                    disabled={busy || isFocusedFaceSkipped}
                                   />
                                 </label>
                                 <label className="slider-field">
@@ -15087,7 +15098,7 @@ export default function App() {
                                     onChange={e =>
                                       updateFocusedFaceOverride("blendOverride", Number(e.target.value))
                                     }
-                                    disabled={busy}
+                                    disabled={busy || isFocusedFaceSkipped}
                                   />
                                 </label>
                               </div>
@@ -15132,7 +15143,8 @@ export default function App() {
                                 )}
                               </div>
                             </>
-                          ) : (
+                            );
+                          })() : (
                             <>
                               <label className="slider-field"><span>Fidelity <b>{faceRestoreFidelity}%</b></span><input type="range" min={0} max={100} value={faceRestoreFidelity} onChange={e => setFaceRestoreFidelity(Number(e.target.value))} /></label>
                               <label className="slider-field"><span>Blend <b>{faceRestoreBlend}%</b></span><input type="range" min={0} max={100} value={faceRestoreBlend} onChange={e => setFaceRestoreBlend(Number(e.target.value))} /></label>
@@ -15162,14 +15174,6 @@ export default function App() {
                           <button type="button" className="link-btn" onClick={goToPaintMask} disabled={busy}>
                             Paint in Restore →
                           </button>
-                        </div>
-                      )}
-                      {enhanceMode === "colorize" && (
-                        <div className="enhance-compat-card">
-                          <div className="enhance-compat-title">Batch Pipeline Compatibility</div>
-                          <p className="enhance-compat-body">
-                            AI Colorize (1x) → AI Face Restore (1x) → 2× AI Upscale (SPAN)
-                          </p>
                         </div>
                       )}
                     </div>
