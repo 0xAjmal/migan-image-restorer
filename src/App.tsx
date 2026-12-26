@@ -291,12 +291,17 @@ import {
   getAllPresets,
   importColorPresetsBundle,
   loadCustomPresets,
+  MAX_PRESET_BUNDLE_BYTES,
   renameCustomPreset,
   sanitizeAdjustments,
   saveCustomPresets,
   type ColorPreset
 } from "./utils/colorPresets";
-import { exportAdjustmentsToCubeLut, parseCubeLut } from "./utils/lut3d";
+import {
+  exportAdjustmentsToCubeLut,
+  MAX_CUBE_LUT_FILE_BYTES,
+  parseCubeLut
+} from "./utils/lut3d";
 import {
   deleteLut3D,
   hydrateLutCache,
@@ -6162,6 +6167,11 @@ export default function App() {
   ) {
     setLutError(null);
     try {
+      if (file.size > MAX_CUBE_LUT_FILE_BYTES) {
+        throw new Error(
+          `The .cube file is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_CUBE_LUT_FILE_BYTES / (1024 * 1024)} MB.`
+        );
+      }
       const text = await file.text();
       const parsed = parseCubeLut(text, file.name);
       const stored = await importCubeLutToStorage(parsed, { id: options?.targetId });
@@ -6270,6 +6280,11 @@ export default function App() {
   async function handleImportColorPresetBundle(file: File) {
     setPresetTransferError(null);
     try {
+      if (file.size > MAX_PRESET_BUNDLE_BYTES) {
+        throw new Error(
+          `Color preset bundle is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_PRESET_BUNDLE_BYTES / (1024 * 1024)} MB.`
+        );
+      }
       const text = await file.text();
       const result = await importColorPresetsBundle(text, customPresets);
       setCustomPresets(result.presets);
@@ -9168,25 +9183,36 @@ export default function App() {
   }
 
   async function handleImportBatchRecipeBundle(file: File) {
-    const text = await file.text();
-    const result = await importBatchRecipeBundle(text);
-    const nextLibrary = await listLut3Ds();
-    setLutLibrary(nextLibrary);
-    setLutCacheVersion(v => v + 1);
-    const { preset, userPresets } = upsertUserBatchPreset(result.name, result.recipe);
-    setUserBatchPresets(userPresets);
-    setActiveBatchPresetId(preset.id);
-    setBatchRecipe(preset.recipe);
-    activeBatchRecipePersisterRef.current?.saveNow(preset.recipe);
-    const missingNote =
-      result.missingLutIds.length > 0
-        ? " (referenced 3D LUT missing — re-attach in Color & Tone card)"
-        : "";
-    setMessage(
-      `Imported batch recipe "${preset.name}"${
-        result.importedLutCount > 0 ? ` and ${result.importedLutCount} 3D LUT` : ""
-      }.${missingNote}`
-    );
+    try {
+      if (file.size > MAX_PRESET_BUNDLE_BYTES) {
+        throw new Error(
+          `Batch recipe bundle is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_PRESET_BUNDLE_BYTES / (1024 * 1024)} MB.`
+        );
+      }
+      const text = await file.text();
+      const result = await importBatchRecipeBundle(text);
+      const nextLibrary = await listLut3Ds();
+      setLutLibrary(nextLibrary);
+      setLutCacheVersion(v => v + 1);
+      const { preset, userPresets } = upsertUserBatchPreset(result.name, result.recipe);
+      setUserBatchPresets(userPresets);
+      setActiveBatchPresetId(preset.id);
+      setBatchRecipe(preset.recipe);
+      activeBatchRecipePersisterRef.current?.saveNow(preset.recipe);
+      const missingNote =
+        result.missingLutIds.length > 0
+          ? " (referenced 3D LUT missing — re-attach in Color & Tone card)"
+          : "";
+      setMessage(
+        `Imported batch recipe "${preset.name}"${
+          result.importedLutCount > 0 ? ` and ${result.importedLutCount} 3D LUT` : ""
+        }.${missingNote}`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to import batch recipe bundle.";
+      setMessage(msg);
+      throw err;
+    }
   }
 
   function removeBatchItem(id: string) {
