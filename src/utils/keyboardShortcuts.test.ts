@@ -17,6 +17,7 @@ import {
   isInteractiveSpaceTarget,
   loadSingleKeyShortcutMode,
   matchesCharacterShortcutMode,
+  resolveBeforeAfterShortcut,
   resolveBrushShortcut,
   resolveHelpShortcut,
   resolveToolShortcut,
@@ -271,6 +272,38 @@ describe("resolveZoomShortcut", () => {
     expect(resolveZoomShortcut({ key: "0", ctrlKey: true })).toBeNull();
     expect(resolveZoomShortcut({ key: "1", metaKey: true })).toBeNull();
     expect(resolveZoomShortcut({ key: "2" })).toBeNull();
+  });
+});
+
+describe("resolveBeforeAfterShortcut", () => {
+  it("matches unmodified backslash in default single mode and rejects modifiers or unrelated keys", () => {
+    expect(resolveBeforeAfterShortcut({ key: "\\" })).toBe(true);
+    expect(resolveBeforeAfterShortcut({ key: "\\" }, "single")).toBe(true);
+    expect(resolveBeforeAfterShortcut({ key: "\\", ctrlKey: true })).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", metaKey: true })).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", altKey: true })).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "|", shiftKey: true })).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "/" })).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "b" })).toBe(false);
+  });
+
+  it("requires Alt+Shift in alt-shift mode and supports shifted pipe and Backslash code fallback", () => {
+    expect(resolveBeforeAfterShortcut({ key: "\\", code: "Backslash" }, "alt-shift")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "|", code: "Backslash", shiftKey: true }, "alt-shift")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", code: "Backslash", altKey: true }, "alt-shift")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", code: "Backslash", altKey: true, shiftKey: true, ctrlKey: true }, "alt-shift")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", code: "Backslash", altKey: true, shiftKey: true, metaKey: true }, "alt-shift")).toBe(false);
+
+    expect(resolveBeforeAfterShortcut({ key: "\\", altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(resolveBeforeAfterShortcut({ key: "|", altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(resolveBeforeAfterShortcut({ key: "»", code: "Backslash", altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(resolveBeforeAfterShortcut({ key: "a", code: "KeyA", altKey: true, shiftKey: true }, "alt-shift")).toBe(false);
+  });
+
+  it("blocks backslash shortcut in off mode", () => {
+    expect(resolveBeforeAfterShortcut({ key: "\\" }, "off")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", code: "Backslash", altKey: true, shiftKey: true }, "off")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "|", code: "Backslash", altKey: true, shiftKey: true }, "off")).toBe(false);
   });
 });
 

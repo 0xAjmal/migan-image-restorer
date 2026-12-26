@@ -99,6 +99,69 @@ function pointsMatch(a: CurvePoint[], b: CurvePoint[]): boolean {
 const MAX_CURVE_POINTS = 16;
 const MIN_INSERT_GAP = 4;
 
+export interface CurveCoordinateBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+export function getCurvePointBounds(
+  points: readonly CurvePoint[],
+  idx: number
+): CurveCoordinateBounds {
+  if (points.length < 2) {
+    return { minX: 0, maxX: 255, minY: 0, maxY: 255 };
+  }
+  const safeIdx = Math.max(0, Math.min(points.length - 1, Math.trunc(idx)));
+  if (safeIdx === 0) {
+    return {
+      minX: 0,
+      maxX: Math.max(0, Math.min(255, points[1].x - 2)),
+      minY: 0,
+      maxY: 255
+    };
+  }
+  if (safeIdx === points.length - 1) {
+    return {
+      minX: Math.max(0, Math.min(255, points[points.length - 2].x + 2)),
+      maxX: 255,
+      minY: 0,
+      maxY: 255
+    };
+  }
+  const minX = Math.max(0, Math.min(255, points[safeIdx - 1].x + 2));
+  const maxX = Math.max(minX, Math.min(255, points[safeIdx + 1].x - 2));
+  return { minX, maxX, minY: 0, maxY: 255 };
+}
+
+export function parseCurveCoordinateInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed || !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function clampCurveCoordinate(value: number, min: number, max: number): number {
+  const low = Math.min(min, max);
+  const high = Math.max(min, max);
+  return Math.max(low, Math.min(high, Math.round(value)));
+}
+
+export function resolveCurveCoordinateCommit(
+  raw: string,
+  min: number,
+  max: number,
+  fallback: number
+): { value: number; changed: boolean } {
+  const parsed = parseCurveCoordinateInput(raw);
+  if (parsed === null) {
+    return { value: fallback, changed: false };
+  }
+  const clamped = clampCurveCoordinate(parsed, min, max);
+  return { value: clamped, changed: clamped !== fallback };
+}
+
 export function findCurveInsertPoint(
   points: CurvePoint[],
   selectedIdx: number
@@ -152,12 +215,23 @@ export function CurvesEditor({
 
   const safeSelectedIdx = Math.max(0, Math.min(points.length - 1, selectedIdx));
   const selectedPoint = points[safeSelectedIdx] ?? { x: 128, y: 128 };
+  const selectedBounds = useMemo(
+    () => getCurvePointBounds(points, safeSelectedIdx),
+    [points, safeSelectedIdx]
+  );
+  const [inputDraft, setInputDraft] = useState<string>(() => String(selectedPoint.x));
+  const [outputDraft, setOutputDraft] = useState<string>(() => String(selectedPoint.y));
   const nextInsertPoint = useMemo(
     () => findCurveInsertPoint(points, safeSelectedIdx),
     [points, safeSelectedIdx]
   );
 
   knotRefs.current.length = points.length;
+
+  useEffect(() => {
+    setInputDraft(String(selectedPoint.x));
+    setOutputDraft(String(selectedPoint.y));
+  }, [safeSelectedIdx, activeChannel, selectedPoint.x, selectedPoint.y]);
 
   useEffect(() => {
     pendingFocusIdxRef.current = null;
@@ -221,21 +295,80 @@ export function CurvesEditor({
   };
 
   const updateKnot = (idx: number, nextX: number, nextY: number) => {
-    const clampedY = Math.max(0, Math.min(255, Math.round(nextY)));
-    let clampedX = Math.max(0, Math.min(255, Math.round(nextX)));
-    if (idx === 0) {
-      const maxX = Math.max(0, points[1].x - 2);
-      clampedX = Math.min(maxX, clampedX);
-    } else if (idx === points.length - 1) {
-      const minX = Math.min(255, points[points.length - 2].x + 2);
-      clampedX = Math.max(minX, clampedX);
-    } else {
-      const minX = points[idx - 1].x + 2;
-      const maxX = points[idx + 1].x - 2;
-      clampedX = Math.max(minX, Math.min(maxX, clampedX));
-    }
+    const bounds = getCurvePointBounds(points, idx);
+    const clampedX = clampCurveCoordinate(nextX, bounds.minX, bounds.maxX);
+    const clampedY = clampCurveCoordinate(nextY, bounds.minY, bounds.maxY);
     const next = points.map((p, i) => (i === idx ? { x: clampedX, y: clampedY } : p));
     commitPoints(next);
+  };
+
+  const handleCoordinateChange = (axis: "x" | "y", raw: string) => {
+    if (axis === "x") {
+      setInputDraft(raw);
+      const parsed = parseCurveCoordinateInput(raw);
+      if (
+        parsed !== null &&
+        Number.isInteger(parsed) &&
+        parsed >= selectedBounds.minX &&
+        parsed <= selectedBounds.maxX &&
+        parsed !== selectedPoint.x
+      ) {
+        updateKnot(safeSelectedIdx, parsed, selectedPoint.y);
+      }
+    } else {
+      setOutputDraft(raw);
+      const parsed = parseCurveCoordinateInput(raw);
+      if (
+        parsed !== null &&
+        Number.isInteger(parsed) &&
+        parsed >= selectedBounds.minY &&
+        parsed <= selectedBounds.maxY &&
+        parsed !== selectedPoint.y
+      ) {
+        updateKnot(safeSelectedIdx, selectedPoint.x, parsed);
+      }
+    }
+  };
+
+  const commitCoordinateDraft = (axis: "x" | "y") => {
+    if (axis === "x") {
+      const { value, changed } = resolveCurveCoordinateCommit(
+        inputDraft,
+        selectedBounds.minX,
+        selectedBounds.maxX,
+        selectedPoint.x
+      );
+      setInputDraft(String(value));
+      if (changed) {
+        updateKnot(safeSelectedIdx, value, selectedPoint.y);
+      }
+    } else {
+      const { value, changed } = resolveCurveCoordinateCommit(
+        outputDraft,
+        selectedBounds.minY,
+        selectedBounds.maxY,
+        selectedPoint.y
+      );
+      setOutputDraft(String(value));
+      if (changed) {
+        updateKnot(safeSelectedIdx, selectedPoint.x, value);
+      }
+    }
+  };
+
+  const handleCoordinateKeyDown = (axis: "x" | "y", e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commitCoordinateDraft(axis);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (axis === "x") {
+        setInputDraft(String(selectedPoint.x));
+      } else {
+        setOutputDraft(String(selectedPoint.y));
+      }
+    }
   };
 
   const removeKnot = (idx: number) => {
@@ -495,12 +628,36 @@ export function CurvesEditor({
       </div>
 
       <div className="curves-readouts">
-        <span>
-          Input <strong>{selectedPoint.x}</strong>
-        </span>
-        <span>
-          Output <strong>{selectedPoint.y}</strong>
-        </span>
+        <label className="curves-num-field">
+          <span>Input</span>
+          <input
+            type="number"
+            inputMode="numeric"
+            step={1}
+            min={selectedBounds.minX}
+            max={selectedBounds.maxX}
+            value={inputDraft}
+            aria-label="Selected curve point input"
+            onChange={e => handleCoordinateChange("x", e.target.value)}
+            onBlur={() => commitCoordinateDraft("x")}
+            onKeyDown={e => handleCoordinateKeyDown("x", e)}
+          />
+        </label>
+        <label className="curves-num-field">
+          <span>Output</span>
+          <input
+            type="number"
+            inputMode="numeric"
+            step={1}
+            min={selectedBounds.minY}
+            max={selectedBounds.maxY}
+            value={outputDraft}
+            aria-label="Selected curve point output"
+            onChange={e => handleCoordinateChange("y", e.target.value)}
+            onBlur={() => commitCoordinateDraft("y")}
+            onKeyDown={e => handleCoordinateKeyDown("y", e)}
+          />
+        </label>
       </div>
     </div>
   );
