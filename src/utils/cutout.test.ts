@@ -6,12 +6,14 @@ import {
   blurRgbaInto,
   boxBlurAlphaInto,
   boxBlurRgbaPassInto,
+  clampCutoutCanvasDimensions,
   compositeCutoutResult,
   compositeCutoutRgba,
   compositeCutoutRgbaInto,
   computeCenterTransform,
   computeFitTransform,
   computeMatteBounds,
+  computeTransformedSubjectCorners,
   computeTrimRect,
   createCutoutPreviewContext,
   createDropShadowAlpha,
@@ -25,7 +27,10 @@ import {
   isIdentityCutoutTransform,
   mapPointToCutoutCanvas,
   mapPointToCutoutSource,
+  MARKETPLACE_CANVAS_PRESETS,
   matteToMaskCanvasRgba,
+  MAX_CUTOUT_CANVAS_EDGE,
+  MIN_CUTOUT_CANVAS_EDGE,
   morphShiftAlphaInto,
   parseHexColor,
   refineAlphaMatte,
@@ -33,6 +38,7 @@ import {
   resizeAlphaFloat32ToUint8,
   resizeAlphaUint8,
   resizeRgbaToRgbNchwFloat32,
+  resolveStandardRatioDimensions,
   sampleUpscaledAlpha,
   scaleFeatherForProxy,
   scaleShiftEdgeForProxy
@@ -1516,3 +1522,260 @@ describe("createCutoutPreviewContext", () => {
     expect(ctx.outputCanvas).toBeNull();
   });
 });
+
+describe("Cutout canvas presets and output canvas sizing", () => {
+  it("clamps custom canvas dimensions to [1..4096] per side and within maxPixels", () => {
+    expect(clampCutoutCanvasDimensions(2000, 2000)).toEqual({ width: 2000, height: 2000, clamped: false });
+    expect(clampCutoutCanvasDimensions(0, -50)).toEqual({
+      width: MIN_CUTOUT_CANVAS_EDGE,
+      height: MIN_CUTOUT_CANVAS_EDGE,
+      clamped: true
+    });
+    expect(clampCutoutCanvasDimensions(9000, 5000)).toEqual({
+      width: MAX_CUTOUT_CANVAS_EDGE,
+      height: MAX_CUTOUT_CANVAS_EDGE,
+      clamped: true
+    });
+    const budgetClamped = clampCutoutCanvasDimensions(4000, 4000, 1_000_000);
+    expect(budgetClamped.clamped).toBe(true);
+    expect(budgetClamped.width * budgetClamped.height).toBeLessThanOrEqual(1_000_000);
+    expect(budgetClamped.width).toBeGreaterThanOrEqual(MIN_CUTOUT_CANVAS_EDGE);
+    expect(budgetClamped.height).toBeGreaterThanOrEqual(MIN_CUTOUT_CANVAS_EDGE);
+  });
+
+  it("resolves standard aspect ratio presets from source dimensions", () => {
+    expect(resolveStandardRatioDimensions(1, 1, 800, 600)).toEqual({ width: 800, height: 800 });
+    expect(resolveStandardRatioDimensions(4, 5, 800, 600)).toEqual({ width: 640, height: 800 });
+    expect(resolveStandardRatioDimensions(16, 9, 800, 600)).toEqual({ width: 800, height: 450 });
+  });
+
+  it("maps coordinates round-trip between source matte and non-square target canvas", () => {
+    const srcW = 800;
+    const srcH = 600;
+    const outW = 1080;
+    const outH = 1350;
+    const transform = {
+      offsetX: 45,
+      offsetY: -30,
+      scale: 1.35,
+      rotationDeg: 27,
+      flipH: true,
+      flipV: false
+    };
+
+    const pts = [
+      { x: 0, y: 0 },
+      { x: 400, y: 300 },
+      { x: 185, y: 412 },
+      { x: 799, y: 599 }
+    ];
+
+    for (const pt of pts) {
+      const onCanvas = mapPointToCutoutCanvas(pt, srcW, srcH, transform, outW, outH);
+      const backToSrc = mapPointToCutoutSource(onCanvas, srcW, srcH, transform, outW, outH);
+      expect(backToSrc.x).toBeCloseTo(pt.x, 5);
+      expect(backToSrc.y).toBeCloseTo(pt.y, 5);
+    }
+
+    // Identity transform still centers source inside target output canvas
+    const centerOnCanvas = mapPointToCutoutCanvas({ x: 400, y: 300 }, srcW, srcH, DEFAULT_CUTOUT_TRANSFORM, outW, outH);
+    expect(centerOnCanvas.x).toBeCloseTo(outW / 2, 5);
+    expect(centerOnCanvas.y).toBeCloseTo(outH / 2, 5);
+  });
+
+  it("centers and fits subject bounds relative to target output canvas dimensions", () => {
+    const srcW = 100;
+    const srcH = 60;
+    const outW = 200;
+    const outH = 240;
+    const bounds = { x: 10, y: 10, width: 30, height: 20 };
+
+    const centered = computeCenterTransform(bounds, srcW, srcH, DEFAULT_CUTOUT_TRANSFORM, outW, outH);
+    const centeredSubjectMid = mapPointToCutoutCanvas(
+      { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
+      srcW,
+      srcH,
+      centered,
+      outW,
+      outH
+    );
+    expect(Math.abs(centeredSubjectMid.x - outW / 2)).toBeLessThanOrEqual(1);
+    expect(Math.abs(centeredSubjectMid.y - outH / 2)).toBeLessThanOrEqual(1);
+
+    const fitted = computeFitTransform(bounds, srcW, srcH, DEFAULT_CUTOUT_TRANSFORM, 0.8, outW, outH);
+    // Target width = 200 * 0.8 = 160 -> 160 / 30 = 5.33 (clamped to 4.0)
+    expect(fitted.scale).toBe(4);
+    const corners = computeTransformedSubjectCorners(bounds, srcW, srcH, fitted, outW, outH);
+    const midX = (corners[0].x + corners[2].x) / 2;
+    const midY = (corners[0].y + corners[2].y) / 2;
+    expect(Math.abs(midX - outW / 2)).toBeLessThanOrEqual(1);
+    expect(Math.abs(midY - outH / 2)).toBeLessThanOrEqual(1);
+  });
+
+  it("preserves exact Original-mode fast-path parity when output dimensions match source or are omitted", () => {
+    const w = 12;
+    const h = 8;
+    const srcRgba = new Uint8ClampedArray(w * h * 4);
+    const matte = new Uint8ClampedArray(w * h);
+    for (let i = 0; i < w * h; i++) {
+      srcRgba[i * 4] = (i * 19) % 256;
+      srcRgba[i * 4 + 1] = (i * 37) % 256;
+      srcRgba[i * 4 + 2] = (i * 53) % 256;
+      srcRgba[i * 4 + 3] = 255;
+      matte[i] = i % 3 === 0 ? 255 : i % 3 === 1 ? 128 : 0;
+    }
+
+    const baseline = applyAlphaMatteToRgba(srcRgba, matte);
+    const omitted = compositeCutoutRgba(srcRgba, matte, w, h, { backdrop: { mode: "transparent" } });
+    const explicitSame = compositeCutoutRgba(srcRgba, matte, w, h, {
+      backdrop: { mode: "transparent" },
+      outputWidth: w,
+      outputHeight: h
+    });
+
+    expect(Array.from(omitted)).toEqual(Array.from(baseline));
+    expect(Array.from(explicitSame)).toEqual(Array.from(baseline));
+  });
+
+  it("composites non-square output canvases natively with solid, gradient, blur backdrops, outline, and drop shadow", () => {
+    const srcW = 16;
+    const srcH = 12;
+    const outW = 32;
+    const outH = 24;
+    const srcRgba = new Uint8ClampedArray(srcW * srcH * 4);
+    const matte = new Uint8ClampedArray(srcW * srcH);
+
+    // Paint distinct background (blue) and centered subject (red 6x6 box)
+    for (let y = 0; y < srcH; y++) {
+      for (let x = 0; x < srcW; x++) {
+        const p = y * srcW + x;
+        const isSubject = x >= 5 && x < 11 && y >= 3 && y < 9;
+        srcRgba[p * 4] = isSubject ? 220 : 30;
+        srcRgba[p * 4 + 1] = isSubject ? 40 : 80;
+        srcRgba[p * 4 + 2] = isSubject ? 40 : 200;
+        srcRgba[p * 4 + 3] = 255;
+        matte[p] = isSubject ? 255 : 0;
+      }
+    }
+
+    // 1. Solid white backdrop + drop shadow + sticker outline on 32x24 canvas
+    const solidResult = compositeCutoutResult(srcRgba, matte, srcW, srcH, {
+      backdrop: { mode: "solid", solidColor: "#ffffff" },
+      shadow: { enabled: true, opacity: 50, blur: 2, offsetX: 3, offsetY: 3, color: "#000000" },
+      outline: { enabled: true, width: 2, color: "#00ff00", opacity: 100 },
+      outputWidth: outW,
+      outputHeight: outH
+    });
+    expect(solidResult.width).toBe(outW);
+    expect(solidResult.height).toBe(outH);
+    expect(solidResult.rgba.length).toBe(outW * outH * 4);
+
+    // Outer corner fills pure white without letterboxing
+    expect([solidResult.rgba[0], solidResult.rgba[1], solidResult.rgba[2], solidResult.rgba[3]]).toEqual([
+      255, 255, 255, 255
+    ]);
+    // Bottom-right corner also pure white
+    const brIdx = ((outH - 1) * outW + (outW - 1)) * 4;
+    expect([solidResult.rgba[brIdx], solidResult.rgba[brIdx + 1], solidResult.rgba[brIdx + 2], solidResult.rgba[brIdx + 3]]).toEqual([
+      255, 255, 255, 255
+    ]);
+    // Center pixel is the red subject
+    const centerIdx = (Math.floor(outH / 2) * outW + Math.floor(outW / 2)) * 4;
+    expect(solidResult.rgba[centerIdx]).toBeGreaterThan(200);
+    expect(solidResult.rgba[centerIdx + 1]).toBeLessThan(60);
+
+    // Verify green sticker outline pixel exists around subject edge (x=12, y=12 is 1px left of subject [13..18])
+    const outlineIdx = (12 * outW + 12) * 4;
+    expect(solidResult.rgba[outlineIdx + 1]).toBeGreaterThan(200);
+    expect(solidResult.rgba[outlineIdx]).toBeLessThan(50);
+
+    // 2. Blur backdrop covers full 32x24 canvas with opaque pixels (no outer bars)
+    const blurOut = compositeCutoutRgba(srcRgba, matte, srcW, srcH, {
+      backdrop: { mode: "blur", blurRadius: 3 },
+      outputWidth: outW,
+      outputHeight: outH
+    });
+    expect(blurOut.length).toBe(outW * outH * 4);
+    expect(blurOut[3]).toBe(255);
+    expect(blurOut[brIdx + 3]).toBe(255);
+    expect(blurOut[2]).toBeGreaterThan(100); // blurred blue background at corner
+
+    // 3. Gradient backdrop spans full 32x24 canvas
+    const gradOut = compositeCutoutRgba(srcRgba, matte, srcW, srcH, {
+      backdrop: {
+        mode: "gradient",
+        gradientType: "linear",
+        gradientStart: "#102030",
+        gradientEnd: "#e0d0c0",
+        gradientAngle: 90
+      },
+      outputWidth: outW,
+      outputHeight: outH
+    });
+    expect(gradOut[0]).toBeLessThan(40);
+    expect(gradOut[brIdx]).toBeGreaterThan(200);
+  });
+
+  it("renders createCutoutPreviewContext natively at target canvas dimensions while preserving touch-up matte", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0
+    };
+    const ctx = createCutoutPreviewContext({ createCanvas: createMockCanvasFactory(metrics) });
+
+    const srcW = 20;
+    const srcH = 12;
+    const srcPixels = new Uint8ClampedArray(srcW * srcH * 4);
+    const rawAlpha = new Uint8ClampedArray(srcW * srcH);
+    for (let y = 0; y < srcH; y++) {
+      for (let x = 0; x < srcW; x++) {
+        const p = y * srcW + x;
+        srcPixels[p * 4] = 200;
+        srcPixels[p * 4 + 1] = 60;
+        srcPixels[p * 4 + 2] = 60;
+        srcPixels[p * 4 + 3] = 255;
+        rawAlpha[p] = x >= 6 && x < 14 && y >= 3 && y < 9 ? 255 : 0;
+      }
+    }
+
+    const srcCanvas = createPixelCanvas(srcW, srcH, srcPixels);
+    ctx.syncSource(srcCanvas, rawAlpha, srcW, srcH);
+
+    // Render into a 24x24 square marketplace-style canvas with white backdrop
+    const outCanvas = ctx.render(0, 50, null, {
+      backdrop: { mode: "solid", solidColor: "#ffffff" },
+      outputWidth: 24,
+      outputHeight: 24
+    });
+
+    expect(outCanvas).not.toBeNull();
+    expect(outCanvas!.width).toBe(24);
+    expect(outCanvas!.height).toBe(24);
+    expect(ctx.outputBuffer!.length).toBe(24 * 24 * 4);
+    // Corner pixel is solid white
+    expect(Array.from(ctx.outputBuffer!.slice(0, 4))).toEqual([255, 255, 255, 255]);
+    // Center pixel is subject red
+    const centerIdx = (12 * 24 + 12) * 4;
+    expect(ctx.outputBuffer![centerIdx]).toBeGreaterThan(180);
+    expect(ctx.outputBuffer![centerIdx + 1]).toBeLessThan(80);
+
+    // Switching back to Original dimensions restores source dimensions cleanly
+    const origCanvas = ctx.render(0, 50, null, {
+      backdrop: { mode: "transparent" }
+    });
+    expect(origCanvas!.width).toBe(srcW);
+    expect(origCanvas!.height).toBe(srcH);
+
+    expect(MARKETPLACE_CANVAS_PRESETS.map(p => p.id)).toEqual([
+      "amazon-square",
+      "shopify-square",
+      "ebay-square",
+      "depop-square"
+    ]);
+    ctx.dispose();
+  });
+});
+

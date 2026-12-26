@@ -225,6 +225,15 @@ describe("exportPack helpers", () => {
     expect(igPost.width).toBe(1080);
     expect(igPost.height).toBe(1080);
     expect(igPost.slug).toBe("instagram-post");
+
+    const amazon = EXPORT_PRESETS.find(p => p.id === "amazon-square");
+    const shopify = EXPORT_PRESETS.find(p => p.id === "shopify-square");
+    const ebay = EXPORT_PRESETS.find(p => p.id === "ebay-square");
+    const depop = EXPORT_PRESETS.find(p => p.id === "depop-square");
+    expect(amazon).toMatchObject({ w: 2000, h: 2000, aspectLabel: "1:1" });
+    expect(shopify).toMatchObject({ w: 2048, h: 2048, aspectLabel: "1:1" });
+    expect(ebay).toMatchObject({ w: 1600, h: 1600, aspectLabel: "1:1" });
+    expect(depop).toMatchObject({ w: 1080, h: 1080, aspectLabel: "1:1" });
   });
 
   it("builds deterministic variant filenames with base name, slug, dimensions, and extension", () => {

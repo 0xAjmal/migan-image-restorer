@@ -1,3 +1,4 @@
+import { MARKETPLACE_CANVAS_PRESETS } from "./cutout";
 import { encodeCanvas, formatBytes, type ExportFormat } from "./exportImage";
 import { prepareExportBlob, type PrepareExportDeps, type PrepareExportResult } from "./exportOps";
 import { clampDimension } from "./exportValidation";
@@ -19,6 +20,18 @@ export interface ExportPresetDefinition {
   w?: number;
   h?: number;
 }
+
+export const MARKETPLACE_EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = MARKETPLACE_CANVAS_PRESETS.map(
+  preset => ({
+    id: preset.id,
+    label: preset.label,
+    shortLabel: preset.stageLabel,
+    slug: preset.slug,
+    aspectLabel: preset.aspectLabel,
+    w: preset.width,
+    h: preset.height
+  })
+);
 
 export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
   {
@@ -90,8 +103,11 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
     aspectLabel: "16:9",
     w: 3840,
     h: 2160
-  }
+  },
+  ...MARKETPLACE_EXPORT_PRESETS
 ];
+
+export const MARKETPLACE_PACK_PRESET_IDS: ReadonlyArray<string> = MARKETPLACE_EXPORT_PRESETS.map(p => p.id);
 
 export const SOCIAL_PACK_PRESET_IDS: ReadonlyArray<string> = [
   "ig-post",
