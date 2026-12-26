@@ -107,7 +107,7 @@ describe("modelCache Cache Storage helpers", () => {
     vi.restoreAllMocks();
   });
 
-  it("exposes all twelve manifest models in MODEL_CATALOG_LIST", () => {
+  it("exposes all manifest models in MODEL_CATALOG_LIST", () => {
     const expectedKeys = [
       "migan",
       "span2x",
