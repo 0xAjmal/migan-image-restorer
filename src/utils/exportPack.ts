@@ -1,6 +1,7 @@
 import { encodeCanvas, formatBytes, type ExportFormat } from "./exportImage";
 import { prepareExportBlob, type PrepareExportDeps, type PrepareExportResult } from "./exportOps";
 import { clampDimension } from "./exportValidation";
+import type { ExtractedMetadata, MetadataPolicy } from "./imageMetadata";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
 import {
   buildDeterministicOutputName,
@@ -140,6 +141,8 @@ export interface ExportImagePackOptions {
   format: ExportFormat;
   quality: number;
   targetKb?: number;
+  metadata?: ExtractedMetadata | null;
+  metadataPolicy?: MetadataPolicy;
   signal?: AbortSignal;
   onProgress?: (progress: ExportPackProgress) => void;
 }
@@ -248,48 +251,83 @@ export function summarizePackTargetNotes(
   let exceededCount = 0;
   let pngUnsupportedCount = 0;
   let otherCount = 0;
+  const metadataNoticeCounts = new Map<string, number>();
 
   for (const entry of entries) {
     const note = entry.note.trim();
     if (!note) continue;
+
+    let matched = false;
     if (note.startsWith("Fitted to ")) {
       fittedCount += 1;
+      matched = true;
     } else if (note.includes("still exceeds")) {
       exceededCount += 1;
+      matched = true;
     } else if (note.includes("lossless PNG cannot target file size")) {
       pngUnsupportedCount += 1;
-    } else {
+      matched = true;
+    }
+
+    const metadataMatch = note.match(/Source (?:EXIF )?metadata[^.]*could not be re-injected[^.]*\.?/i);
+    if (metadataMatch) {
+      const normalized = metadataMatch[0].trim().replace(/\.+$/, "");
+      metadataNoticeCounts.set(normalized, (metadataNoticeCounts.get(normalized) ?? 0) + 1);
+      matched = true;
+    }
+
+    if (!matched) {
       otherCount += 1;
     }
   }
 
-  if (fittedCount === 0 && exceededCount === 0 && pngUnsupportedCount === 0 && otherCount === 0) {
+  if (
+    fittedCount === 0 &&
+    exceededCount === 0 &&
+    pngUnsupportedCount === 0 &&
+    metadataNoticeCounts.size === 0 &&
+    otherCount === 0
+  ) {
     return "";
   }
 
   const targetLabel = targetKb > 0 ? `${targetKb} KB` : "target size";
-  const parts: string[] = [];
+  const targetParts: string[] = [];
 
   if (pngUnsupportedCount > 0) {
-    parts.push(
+    targetParts.push(
       `Lossless PNG cannot target ${targetLabel} (${pngUnsupportedCount} of ${total} exceeded limit)`
     );
   }
   if (fittedCount > 0) {
-    parts.push(
+    targetParts.push(
       `${fittedCount} of ${total} ${fittedCount === 1 ? "variant" : "variants"} fitted to ${targetLabel}`
     );
   }
   if (exceededCount > 0) {
-    parts.push(
+    targetParts.push(
       `${exceededCount} of ${total} ${exceededCount === 1 ? "variant" : "variants"} still exceeded ${targetLabel}`
     );
   }
-  if (otherCount > 0 && parts.length === 0) {
-    parts.push(`${otherCount} of ${total} variants reported export adjustments`);
+
+  const sentences: string[] = [];
+  if (targetParts.length > 0) {
+    sentences.push(`${targetParts.join("; ")}.`);
   }
 
-  return `${parts.join("; ")}.`;
+  for (const [notice, count] of metadataNoticeCounts) {
+    if (count === total) {
+      sentences.push(`${notice}.`);
+    } else {
+      sentences.push(`${notice} (${count} of ${total} ${count === 1 ? "variant" : "variants"}).`);
+    }
+  }
+
+  if (otherCount > 0 && sentences.length === 0) {
+    sentences.push(`${otherCount} of ${total} variants reported export adjustments.`);
+  }
+
+  return sentences.join(" ");
 }
 
 /**
@@ -310,6 +348,8 @@ export async function exportImagePack(
     format,
     quality,
     targetKb = 0,
+    metadata,
+    metadataPolicy,
     signal,
     onProgress
   } = options;
@@ -374,6 +414,8 @@ export async function exportImagePack(
           format,
           quality,
           targetKb,
+          metadata,
+          metadataPolicy,
           signal
         },
         {
