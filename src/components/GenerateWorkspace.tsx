@@ -8,6 +8,8 @@ import {
   NITRO_EXAMPLE_PROMPTS,
   NITRO_HF_REPO,
   NITRO_RESOLUTION,
+  NITRO_STEP_OPTIONS,
+  NITRO_STYLE_PRESETS,
   NITRO_TOTAL_BYTES
 } from "../utils/nitroConfig";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
@@ -128,7 +130,10 @@ const COPY_CONFIRM_MS = 2500;
 
 export function GenerateWorkspace({ defaultEngine, onHandoffToWorkspace }: GenerateWorkspaceProps) {
   const [prompt, setPrompt] = useState<string>(NITRO_EXAMPLE_PROMPTS[0]);
+  const [stylePreset, setStylePreset] = useState<string>("none");
+  const [steps, setSteps] = useState<number>(4);
   const [seed, setSeed] = useState<number>(42);
+  const [seedLocked, setSeedLocked] = useState<boolean>(false);
   const [engine, setEngine] = useState<InferenceEngine>(defaultEngine);
   const [running, setRunning] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -257,6 +262,12 @@ export function GenerateWorkspace({ defaultEngine, onHandoffToWorkspace }: Gener
       return;
     }
     clearCopyFeedback();
+    const preset = NITRO_STYLE_PRESETS.find(p => p.id === stylePreset);
+    const effectivePrompt =
+      preset && preset.suffix && !trimmed.toLowerCase().includes(preset.id)
+        ? `${trimmed}${preset.suffix}`
+        : trimmed;
+    const effectiveSeed = seedLocked ? seed : Number.isFinite(seed) ? Math.floor(seed) : 42;
     setErrorMsg(null);
     setRunning(true);
     setProgressPct(null);
@@ -266,8 +277,9 @@ export function GenerateWorkspace({ defaultEngine, onHandoffToWorkspace }: Gener
     ensureWorker().postMessage({
       type: "generate",
       requestId,
-      prompt: trimmed,
-      seed: Number.isFinite(seed) ? Math.floor(seed) : 42,
+      prompt: effectivePrompt,
+      seed: effectiveSeed,
+      steps,
       engine
     });
   };
@@ -491,6 +503,20 @@ export function GenerateWorkspace({ defaultEngine, onHandoffToWorkspace }: Gener
                 </button>
               ))}
             </div>
+            <div className="insp-title">STYLE PRESET</div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "5px" }}>
+              {NITRO_STYLE_PRESETS.map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={stylePreset === p.id ? "primary small-btn" : "subtle small-btn"}
+                  disabled={running}
+                  onClick={() => setStylePreset(p.id)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="insp-section">
@@ -507,25 +533,53 @@ export function GenerateWorkspace({ defaultEngine, onHandoffToWorkspace }: Gener
               </select>
             </label>
             <label className="slider-field">
+              <span>Sampling Steps ({steps})</span>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "6px" }}>
+                {NITRO_STEP_OPTIONS.map(opt => (
+                  <button
+                    key={opt}
+                    type="button"
+                    className={steps === opt ? "primary small-btn" : "subtle small-btn"}
+                    disabled={running}
+                    onClick={() => setSteps(opt)}
+                  >
+                    {opt} steps
+                  </button>
+                ))}
+              </div>
+            </label>
+            <label className="slider-field">
               <span>Seed</span>
               <div style={{ display: "flex", gap: "6px" }}>
                 <input
                   type="number"
                   value={seed}
                   onChange={e => setSeed(Number(e.target.value))}
-                  disabled={running}
+                  disabled={running || seedLocked}
                   style={{ flex: 1, minWidth: 0 }}
                 />
                 <button
                   type="button"
-                  className="subtle small-btn"
+                  className={seedLocked ? "primary small-btn" : "subtle small-btn"}
                   disabled={running}
+                  onClick={() => setSeedLocked(v => !v)}
+                  title="Lock seed for reproducible edits"
+                >
+                  {seedLocked ? "Locked" : "Lock"}
+                </button>
+                <button
+                  type="button"
+                  className="subtle small-btn"
+                  disabled={running || seedLocked}
                   onClick={handleRandomSeed}
                 >
                   Random
                 </button>
               </div>
             </label>
+            <div style={{ fontSize: "11px", color: "var(--text-muted)", lineHeight: 1.4 }}>
+              Nitro-E is CFG-distilled (guidance_scale = 0), so negative prompts have no effect.
+            </div>
           </div>
 
           <div className="insp-section">

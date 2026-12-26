@@ -1,7 +1,7 @@
 import modelManifest from "../models/manifest.json";
 
 export const NITRO_HF_REPO = "ajmalpy575/nitro-e-512-webgpu-onnx";
-export const NITRO_HF_COMMIT = "c1bb13fd5a549dcf3f2f4e044beff727fb13dadf";
+export const NITRO_HF_COMMIT = "5da8018b5f4c22e293233167b015279e63bb3ea3";
 
 export const NITRO_RESOLUTION = 512;
 export const NITRO_LATENT_SHAPE = [1, 32, 16, 16] as const;
@@ -45,18 +45,18 @@ export const NITRO_ASSETS = {
     label: "DC-AE Decoder MP16 (~319 MB)"
   },
   lutBin: {
-    localFile: "nitro_e_lut_50k_svd256_i8.bin",
-    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_50k_svd256_i8.bin`,
-    sha256: "e0ae61b3e20496b435338439f35bf516886b0c84f4e5abd3a73a7b75182015d1",
-    maxBytes: 14_019_768,
-    label: "Nitro-E Text LUT 50K (~14.0 MB)"
+    localFile: "nitro_e_lut_boptw_svd512_i8.bin",
+    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_boptw_svd512_i8.bin`,
+    sha256: "27c44fd24ef75fef7c0e541a0469e7144d54ac3f71ae316574592c7e54222d44",
+    maxBytes: 10_479_464,
+    label: "Nitro-E BoPTW LUT SVD-512 (~10.5 MB)"
   },
   lutVocab: {
-    localFile: "nitro_e_lut_50k_vocab.json",
-    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_50k_vocab.json`,
-    sha256: "462755cfd924e77b9df6b0e17fe82c4fe12fe7da6166913d1990d2a9ca7e6e3d",
-    maxBytes: 683_398,
-    label: "Nitro-E LUT Vocab 50K (~683 KB)"
+    localFile: "nitro_e_lut_boptw_vocab.json",
+    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_boptw_vocab.json`,
+    sha256: "00e19318aef206d8c0567a47b9c0924cc044e7ca9e6b0b443c42f9ed2c08907c",
+    maxBytes: 207_967,
+    label: "Nitro-E BoPTW Vocab (~208 KB)"
   },
   tokenizer: {
     localFile: "llama32_tokenizer.json",
@@ -74,9 +74,36 @@ export const NITRO_TOTAL_BYTES =
   NITRO_ASSETS.lutVocab.maxBytes +
   NITRO_ASSETS.tokenizer.maxBytes;
 
+export const NITRO_STYLE_PRESETS = [
+  { id: "none", label: "None", suffix: "" },
+  { id: "photorealistic", label: "Photo", suffix: ", photorealistic" },
+  { id: "cinematic", label: "Cinematic", suffix: ", cinematic" },
+  { id: "watercolor", label: "Watercolor", suffix: ", watercolor" },
+  { id: "minimalist", label: "Minimalist", suffix: ", minimalist" }
+] as const;
+
+export const NITRO_STEP_OPTIONS = [4, 6, 8] as const;
+
+export function buildFlowMatchSchedule(steps: number): {
+  timesteps: number[];
+  sigmas: number[];
+} {
+  const n = Math.max(2, Math.min(16, Math.round(steps)));
+  const timesteps: number[] = [];
+  const sigmas: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const frac = 1.0 - i / n;
+    const t = Math.max(1.0, Math.round(frac * 1000.0));
+    timesteps.push(t);
+    sigmas.push(t / 1000.0);
+  }
+  sigmas.push(0.0);
+  return { timesteps, sigmas };
+}
+
 export const NITRO_EXAMPLE_PROMPTS = [
   "a red ceramic vase with sunflowers on a wooden table, soft morning sunlight",
-  "a futuristic greenhouse inside a misty pine forest, photorealistic",
+  "a happy corgi sitting on fresh snow under an aurora sky, cinematic",
   "a ceramic teacup beside fresh lavender in a sunlit meadow, minimalist",
-  "two green apples and one orange on a marble kitchen counter"
+  "a futuristic greenhouse inside a misty pine forest, photorealistic"
 ] as const;
