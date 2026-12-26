@@ -1557,7 +1557,10 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .check-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .check-grid-2 .check-pill { justify-content: flex-start; }
 .tone-group { display: flex; flex-direction: column; gap: 7px; padding-top: 8px; border-top: 1px solid var(--border-decorative-subtle); }
+.tone-group-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .tone-group-label { font: 700 9px 'DM Mono', monospace; letter-spacing: 1px; text-transform: uppercase; color: var(--text-muted); }
+.tone-group-presence.is-active .tone-group-label { color: var(--accent-primary); }
+.tone-group-badge { font: 700 9px 'DM Mono', monospace; letter-spacing: 0.6px; text-transform: uppercase; color: var(--accent-primary); background: var(--accent-primary-soft); border: 1px solid var(--border-accent-mid); border-radius: 4px; padding: 1px 5px; line-height: 1.3; }
 .adj-sliders-col { display: flex; flex-direction: column; gap: 7px; }
 .adj-sliders-col .slider-field { gap: 3px; font-size: 11px; }
 .adj-sliders-col .slider-field b { color: var(--text-muted); font-variant-numeric: tabular-nums; }

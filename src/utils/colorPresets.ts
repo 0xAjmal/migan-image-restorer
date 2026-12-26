@@ -247,6 +247,8 @@ export function sanitizeAdjustments(raw: unknown): AdjustmentValues {
     whites: clampNum(obj.whites, DEFAULT_ADJUSTMENTS.whites, -100, 100),
     blacks: clampNum(obj.blacks, DEFAULT_ADJUSTMENTS.blacks, -100, 100),
     vibrance: clampNum(obj.vibrance, DEFAULT_ADJUSTMENTS.vibrance, -100, 100),
+    clarity: clampNum(obj.clarity, DEFAULT_ADJUSTMENTS.clarity, -100, 100),
+    dehaze: clampNum(obj.dehaze, DEFAULT_ADJUSTMENTS.dehaze, -100, 100),
     brightness: clampNum(obj.brightness, DEFAULT_ADJUSTMENTS.brightness, -100, 100),
     contrast: clampNum(obj.contrast, DEFAULT_ADJUSTMENTS.contrast, -100, 100),
     saturation: clampNum(obj.saturation, DEFAULT_ADJUSTMENTS.saturation, -100, 100),
@@ -432,6 +434,8 @@ export function adjustmentsEqual(a: AdjustmentValues, b: AdjustmentValues): bool
     a.whites === b.whites &&
     a.blacks === b.blacks &&
     a.vibrance === b.vibrance &&
+    a.clarity === b.clarity &&
+    a.dehaze === b.dehaze &&
     a.brightness === b.brightness &&
     a.contrast === b.contrast &&
     a.saturation === b.saturation &&

@@ -1044,13 +1044,260 @@ describe("Unified CPU LUT pipeline: Levels, Curves, HSL, Auto Tone & Presets", (
     }
   });
 
-  it("returns default values for all 14 numeric color slider keys", () => {
-    expect(NUMERIC_ADJUSTMENT_KEYS).toHaveLength(14);
+  it("returns default values for all 16 numeric color slider keys", () => {
+    expect(NUMERIC_ADJUSTMENT_KEYS).toHaveLength(16);
+    expect(NUMERIC_ADJUSTMENT_KEYS).toContain("clarity");
+    expect(NUMERIC_ADJUSTMENT_KEYS).toContain("dehaze");
     for (const key of NUMERIC_ADJUSTMENT_KEYS) {
       const expected = key === "pixelate" ? 1 : 0;
       expect(getDefaultAdjustmentValue(key)).toBe(expected);
       expect(getDefaultAdjustmentValue(key)).toBe(DEFAULT_ADJUSTMENTS[key]);
     }
+  });
+});
+
+describe("Presence: Clarity and Dehaze spatial operators", () => {
+  it("tracks clarity and dehaze in isDefaultAdjustments and countModifiedAdjustments", () => {
+    expect(isDefaultAdjustments(DEFAULT_ADJUSTMENTS)).toBe(true);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, clarity: 25 })).toBe(false);
+    expect(isDefaultAdjustments({ ...DEFAULT_ADJUSTMENTS, dehaze: -15 })).toBe(false);
+    expect(countModifiedAdjustments({ ...DEFAULT_ADJUSTMENTS, clarity: 34, dehaze: 42 })).toBe(2);
+  });
+
+  it("preserves exact byte-identical output when clarity === 0 and dehaze === 0", () => {
+    const w = 16;
+    const h = 16;
+    const src = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      src[i * 4] = (i * 17) & 255;
+      src[i * 4 + 1] = (i * 31 + 40) & 255;
+      src[i * 4 + 2] = (i * 47 + 90) & 255;
+      src[i * 4 + 3] = 255;
+    }
+    const out = applyPixelAdjustments(src, w, h, { ...DEFAULT_ADJUSTMENTS, clarity: 0, dehaze: 0 });
+    expect(Array.from(out)).toEqual(Array.from(src));
+  });
+
+  it("increases midtone local contrast for positive clarity, softens for negative clarity, and leaves flat regions unchanged", () => {
+    const w = 24;
+    const h = 8;
+    // Left half: flat gray (128), Right half: midtone vertical stripes (100 vs 156)
+    const src = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const val = x < 8 ? 128 : (x % 2 === 0 ? 100 : 156);
+        src[idx] = val;
+        src[idx + 1] = val;
+        src[idx + 2] = val;
+        src[idx + 3] = 255;
+      }
+    }
+
+    const posOut = applyPixelAdjustments(src, w, h, {
+      ...DEFAULT_ADJUSTMENTS,
+      clarity: 60,
+      clarityRadius: 4
+    });
+    const negOut = applyPixelAdjustments(src, w, h, {
+      ...DEFAULT_ADJUSTMENTS,
+      clarity: -60,
+      clarityRadius: 4
+    });
+
+    // Deep inside flat region (x = 0, y = 4) remains completely unchanged
+    const flatIdx = (4 * w + 0) * 4;
+    expect(posOut[flatIdx]).toBe(128);
+    expect(negOut[flatIdx]).toBe(128);
+
+    // Inside striped midtone region (x = 16 dark=100, x = 17 light=156, y = 4)
+    const darkIdx = (4 * w + 16) * 4;
+    const lightIdx = (4 * w + 17) * 4;
+    const origDiff = src[lightIdx] - src[darkIdx];
+    const posDiff = posOut[lightIdx] - posOut[darkIdx];
+    const negDiff = negOut[lightIdx] - negOut[darkIdx];
+
+    expect(posDiff).toBeGreaterThan(origDiff);
+    expect(negDiff).toBeLessThan(origDiff);
+    expect(negDiff).toBeGreaterThan(0); // softens without inverting edge polarity
+  });
+
+  it("resists haloing in deep shadows and bright highlights compared to midtones", () => {
+    const w = 16;
+    const h = 4;
+    const makeStriped = (lo: number, hi: number) => {
+      const buf = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const idx = (y * w + x) * 4;
+          const v = x % 2 === 0 ? lo : hi;
+          buf[idx] = v;
+          buf[idx + 1] = v;
+          buf[idx + 2] = v;
+          buf[idx + 3] = 255;
+        }
+      }
+      return buf;
+    };
+
+    const midSrc = makeStriped(118, 138);
+    const shadowSrc = makeStriped(6, 26);
+    const highSrc = makeStriped(229, 249);
+    const adj = { ...DEFAULT_ADJUSTMENTS, clarity: 80, clarityRadius: 4 };
+
+    const midOut = applyPixelAdjustments(midSrc, w, h, adj);
+    const shadowOut = applyPixelAdjustments(shadowSrc, w, h, adj);
+    const highOut = applyPixelAdjustments(highSrc, w, h, adj);
+
+    const idx = (2 * w + 9) * 4; // bright stripe pixel
+    const midDelta = Math.abs(midOut[idx] - midSrc[idx]);
+    const shadowDelta = Math.abs(shadowOut[idx] - shadowSrc[idx]);
+    const highDelta = Math.abs(highOut[idx] - highSrc[idx]);
+
+    expect(midDelta).toBeGreaterThan(shadowDelta);
+    expect(midDelta).toBeGreaterThan(highDelta);
+  });
+
+  it("darkens atmospheric veil and boosts contrast for positive dehaze, and lifts shadows toward atmospheric light for negative dehaze", () => {
+    const w = 16;
+    const h = 8;
+    // Low-contrast hazy image: left half hazy foreground (115, 125, 135), right half hazy sky (210, 215, 220)
+    const src = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        if (x < 8) {
+          src[idx] = 115;
+          src[idx + 1] = 125;
+          src[idx + 2] = 135;
+        } else {
+          src[idx] = 210;
+          src[idx + 1] = 215;
+          src[idx + 2] = 220;
+        }
+        src[idx + 3] = 255;
+      }
+    }
+
+    const posOut = applyPixelAdjustments(src, w, h, { ...DEFAULT_ADJUSTMENTS, dehaze: 60, dehazeRadius: 4 });
+    const negOut = applyPixelAdjustments(src, w, h, { ...DEFAULT_ADJUSTMENTS, dehaze: -60, dehazeRadius: 4 });
+
+    const fgIdx = (4 * w + 2) * 4;
+    const skyIdx = (4 * w + 13) * 4;
+
+    // Positive dehaze darkens the milky veil on the foreground and increases contrast against sky
+    expect(posOut[fgIdx]).toBeLessThan(src[fgIdx]);
+    expect(posOut[skyIdx] - posOut[fgIdx]).toBeGreaterThan(src[skyIdx] - src[fgIdx]);
+
+    // Negative dehaze lifts foreground shadows toward atmospheric light
+    expect(negOut[fgIdx]).toBeGreaterThan(src[fgIdx]);
+    expect(negOut[skyIdx] - negOut[fgIdx]).toBeLessThan(src[skyIdx] - src[fgIdx]);
+  });
+
+  it("restricts both Clarity and Dehaze strictly to masked pixels when maskRgba is supplied", () => {
+    const w = 16;
+    const h = 4;
+    const src = new Uint8ClampedArray(w * h * 4);
+    const mask = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const v = x < 8 ? (x % 2 === 0 ? 100 : 156) : 210;
+        src[idx] = v;
+        src[idx + 1] = v;
+        src[idx + 2] = v;
+        src[idx + 3] = 255;
+        // Mask: only x < 4 is selected (0 = selected, 255 = untouched)
+        const m = x < 4 ? 0 : 255;
+        mask[idx] = m;
+        mask[idx + 1] = m;
+        mask[idx + 2] = m;
+        mask[idx + 3] = 255;
+      }
+    }
+
+    const out = applyPixelAdjustments(
+      src,
+      w,
+      h,
+      { ...DEFAULT_ADJUSTMENTS, clarity: 65, dehaze: 55, clarityRadius: 3, dehazeRadius: 3 },
+      mask
+    );
+
+    // Masked pixels (x < 4) are modified
+    const maskedIdx = (2 * w + 1) * 4;
+    expect(out[maskedIdx]).not.toBe(src[maskedIdx]);
+
+    // Unmasked pixels (x >= 4) remain byte-identical to source
+    for (let y = 0; y < h; y++) {
+      for (let x = 4; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        expect(out[idx]).toBe(src[idx]);
+        expect(out[idx + 1]).toBe(src[idx + 1]);
+        expect(out[idx + 2]).toBe(src[idx + 2]);
+        expect(out[idx + 3]).toBe(src[idx + 3]);
+      }
+    }
+  });
+
+  it("scales Clarity and Dehaze spatial radii proportionally in scaleAdjustmentsForProxy while preserving strength", () => {
+    const input = { ...DEFAULT_ADJUSTMENTS, clarity: 34, dehaze: 42 };
+    const scaled = scaleAdjustmentsForProxy(input, 0.5);
+    expect(scaled.clarity).toBe(34);
+    expect(scaled.dehaze).toBe(42);
+    expect(scaled.clarityRadius).toBeCloseTo(8, 6);
+    expect(scaled.dehazeRadius).toBeCloseTo(6, 6);
+
+    // Clamps scaled radii to at least 1 on tiny proxy scales
+    const tiny = scaleAdjustmentsForProxy(input, 0.01);
+    expect(tiny.clarityRadius).toBe(1);
+    expect(tiny.dehazeRadius).toBe(1);
+  });
+
+  it("caches Clarity and Dehaze spatial maps in createPreviewAdjustmentContext and matches applyPixelAdjustments", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0,
+      lastFilter: "none"
+    };
+    const ctx = createPreviewAdjustmentContext({ createCanvas: createMockCanvasFactory(metrics) });
+
+    const w = 16;
+    const h = 8;
+    const srcPixels = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const v = x < 8 ? (x % 2 === 0 ? 105 : 150) : 215;
+        srcPixels[idx] = v;
+        srcPixels[idx + 1] = v;
+        srcPixels[idx + 2] = Math.min(255, v + 10);
+        srcPixels[idx + 3] = 255;
+      }
+    }
+    const srcCanvas = createPixelCanvas(w, h, srcPixels);
+    ctx.syncSource(srcCanvas, w, h);
+
+    const adj1 = { ...DEFAULT_ADJUSTMENTS, clarity: 34, dehaze: 42 };
+    ctx.render(adj1);
+    const expected1 = applyPixelAdjustments(srcPixels, w, h, adj1);
+    expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expected1));
+
+    const getImageDataAfterFirst = metrics.getImageDataCalls;
+    const canvasesAfterFirst = metrics.canvasesCreated;
+
+    // Dragging Clarity & Dehaze sliders reuses cached spatial maps with zero extra canvas/getImageData calls
+    const adj2 = { ...DEFAULT_ADJUSTMENTS, clarity: 60, dehaze: -25 };
+    ctx.render(adj2);
+    const expected2 = applyPixelAdjustments(srcPixels, w, h, adj2);
+    expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expected2));
+    expect(metrics.getImageDataCalls).toBe(getImageDataAfterFirst);
+    expect(metrics.canvasesCreated).toBe(canvasesAfterFirst);
+
+    ctx.dispose();
   });
 });
 

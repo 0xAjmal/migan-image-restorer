@@ -13586,6 +13586,25 @@ export default function App() {
                             </div>
                           </div>
 
+                          <div className={`tone-group tone-group-presence ${adj.clarity !== 0 || adj.dehaze !== 0 ? "is-active" : ""}`}>
+                            <div className="tone-group-head">
+                              <div className="tone-group-label">Presence</div>
+                              {(adj.clarity !== 0 || adj.dehaze !== 0) && (
+                                <span className="tone-group-badge">Active</span>
+                              )}
+                            </div>
+                            <div className="adj-sliders-col">
+                              <label className="slider-field">
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("clarity")}>Clarity <b className={adj.clarity !== 0 ? "changed" : ""}>{formatSignedValue(adj.clarity)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.clarity} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, clarity: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("clarity")} />
+                              </label>
+                              <label className="slider-field">
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("dehaze")}>Dehaze <b className={adj.dehaze !== 0 ? "changed" : ""}>{formatSignedValue(adj.dehaze)}</b></span>
+                                <input type="range" min={-100} max={100} value={adj.dehaze} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, dehaze: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("dehaze")} />
+                              </label>
+                            </div>
+                          </div>
+
                           <div className="tone-group">
                             <div className="adj-sliders-col">
                               <label className="slider-field">
