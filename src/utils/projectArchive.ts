@@ -32,6 +32,8 @@ export const KROMA_ARCHIVE_EXTENSION = ".kroma";
 export const KROMA_MANIFEST_NAME = "manifest.json";
 export const KROMA_ARCHIVE_FORMAT = "kroma-project";
 export const MAX_ARCHIVE_EDIT_STATES = MAX_EDIT_STATES;
+export const MAX_ARCHIVE_MANIFEST_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const MAX_ARCHIVE_MASK_PATCH_BYTES = 8 * 1024 * 1024; // 8 MiB
 const MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER = 4;
 export const MAX_ARCHIVE_TOTAL_PIXELS = MAX_SOURCE_PIXELS * MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER;
 const IMAGE_HEADER_SNIFF_BYTES = 65_536;
@@ -125,6 +127,27 @@ function uint8ToBase64(bytes: Uint8Array): string {
 }
 
 export const BASE64_CHAR_CHUNK_SIZE = 512 * 1024; // Must be a multiple of 4
+
+function maxBase64RawLength(maxDecodedBytes: number): number {
+  const safeBytes = Math.max(0, maxDecodedBytes);
+  const base64Chars = Math.ceil(safeBytes / 3) * 4;
+  // Allow modest formatting whitespace (e.g. MIME line wraps) without scanning huge strings
+  return base64Chars + Math.ceil(base64Chars / 32) + 16;
+}
+
+function estimateBase64DecodedBytes(b64: string): number | null {
+  const normalized = /[\t\n\f\r ]/.test(b64) ? b64.replace(/[\t\n\f\r ]+/g, "") : b64;
+  const len = normalized.length;
+  if (len === 0) {
+    return 0;
+  }
+  if (len % 4 === 1) {
+    return null;
+  }
+  const padding =
+    len % 4 === 0 ? (normalized.endsWith("==") ? 2 : normalized.endsWith("=") ? 1 : 0) : 0;
+  return Math.floor((len * 3) / 4) - padding;
+}
 
 async function base64ToUint8Async(b64: string, yieldState: YieldState): Promise<Uint8Array> {
   const normalized = /[\t\n\f\r ]/.test(b64) ? b64.replace(/[\t\n\f\r ]+/g, "") : b64;
@@ -261,6 +284,7 @@ async function deserializeMaskCommands(
   }
   const yieldState = createYieldState();
   const commands: MaskCommand[] = [];
+  let totalPatchBytes = 0;
   for (let idx = 0; idx < raw.length; idx++) {
     const item = raw[idx];
     if (!item || typeof item !== "object" || typeof (item as { kind?: unknown }).kind !== "string") {
@@ -338,11 +362,47 @@ async function deserializeMaskCommands(
         if (typeof cmd.dataBase64 !== "string") {
           throw new ProjectArchiveError(`Invalid .kroma archive: missing patch data at ${label}.`);
         }
+        const expectedBytes = Math.ceil(rect.w) * Math.ceil(rect.h);
+        const remainingPatchBytes = MAX_ARCHIVE_MASK_PATCH_BYTES - totalPatchBytes;
+        if (cmd.dataBase64.length > maxBase64RawLength(expectedBytes)) {
+          throw new ProjectArchiveError(
+            `Invalid .kroma archive: corrupted patch data exceeds rect bounds (${expectedBytes} bytes) at ${label}.`
+          );
+        }
+        if (cmd.dataBase64.length > maxBase64RawLength(remainingPatchBytes)) {
+          throw new ProjectArchiveError(
+            `Cannot import .kroma archive: total mask patch bytes exceed the ${(MAX_ARCHIVE_MASK_PATCH_BYTES / (1024 * 1024)).toFixed(0)} MB archive limit at ${label}.`
+          );
+        }
+        const estimatedBytes = estimateBase64DecodedBytes(cmd.dataBase64);
+        if (estimatedBytes !== null) {
+          if (estimatedBytes > expectedBytes) {
+            throw new ProjectArchiveError(
+              `Invalid .kroma archive: corrupted patch data (${estimatedBytes} bytes) exceeds rect bounds (${expectedBytes} bytes) at ${label}.`
+            );
+          }
+          if (totalPatchBytes + estimatedBytes > MAX_ARCHIVE_MASK_PATCH_BYTES) {
+            throw new ProjectArchiveError(
+              `Cannot import .kroma archive: total mask patch bytes exceed the ${(MAX_ARCHIVE_MASK_PATCH_BYTES / (1024 * 1024)).toFixed(0)} MB archive limit at ${label}.`
+            );
+          }
+        }
         let data: Uint8Array;
         try {
           data = await base64ToUint8Async(cmd.dataBase64, yieldState);
         } catch {
           throw new ProjectArchiveError(`Invalid .kroma archive: corrupted patch data at ${label}.`);
+        }
+        if (data.byteLength > expectedBytes) {
+          throw new ProjectArchiveError(
+            `Invalid .kroma archive: corrupted patch data (${data.byteLength} bytes) exceeds rect bounds (${expectedBytes} bytes) at ${label}.`
+          );
+        }
+        totalPatchBytes += data.byteLength;
+        if (totalPatchBytes > MAX_ARCHIVE_MASK_PATCH_BYTES) {
+          throw new ProjectArchiveError(
+            `Cannot import .kroma archive: total mask patch bytes exceed the ${(MAX_ARCHIVE_MASK_PATCH_BYTES / (1024 * 1024)).toFixed(0)} MB archive limit at ${label}.`
+          );
         }
         commands.push({
           kind: "patch",
@@ -735,6 +795,11 @@ export async function deserializeProjectArchive(
   const manifestBlob = entries.get(KROMA_MANIFEST_NAME);
   if (!manifestBlob) {
     throw new ProjectArchiveError("Invalid .kroma project file: missing manifest.json.");
+  }
+  if (manifestBlob.size > MAX_ARCHIVE_MANIFEST_BYTES) {
+    throw new ProjectArchiveError(
+      `Cannot import .kroma archive: manifest.json (${(manifestBlob.size / (1024 * 1024)).toFixed(1)} MB) exceeds the ${(MAX_ARCHIVE_MANIFEST_BYTES / (1024 * 1024)).toFixed(0)} MB manifest size limit.`
+    );
   }
 
   let rawManifest: unknown;
