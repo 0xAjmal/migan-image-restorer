@@ -1,7 +1,7 @@
 import modelManifest from "../models/manifest.json";
 
 export const NITRO_HF_REPO = "ajmalpy575/nitro-e-512-webgpu-onnx";
-export const NITRO_HF_COMMIT = "c79c7e7604675fa740b752898f886f9ba70c68a5";
+export const NITRO_HF_COMMIT = "c1bb13fd5a549dcf3f2f4e044beff727fb13dadf";
 
 export const NITRO_RESOLUTION = 512;
 export const NITRO_LATENT_SHAPE = [1, 32, 16, 16] as const;
@@ -45,18 +45,18 @@ export const NITRO_ASSETS = {
     label: "DC-AE Decoder MP16 (~319 MB)"
   },
   lutBin: {
-    localFile: "nitro_e_lut_svd256_i8.bin",
-    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_svd256_i8.bin`,
-    sha256: "2ffbec2a9a00a3b8a449614d858fda9cc5bf50d25a1f6e6df370d2bd100ddf43",
-    maxBytes: 4_160_814,
-    label: "Nitro-E Text LUT SVD-256 (~4.2 MB)"
+    localFile: "nitro_e_lut_50k_svd256_i8.bin",
+    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_50k_svd256_i8.bin`,
+    sha256: "e0ae61b3e20496b435338439f35bf516886b0c84f4e5abd3a73a7b75182015d1",
+    maxBytes: 14_019_768,
+    label: "Nitro-E Text LUT 50K (~14.0 MB)"
   },
   lutVocab: {
-    localFile: "nitro_e_lut_vocab.json",
-    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_vocab.json`,
-    sha256: "d28a4142ad50d8f82bb8221d5a0b7f8bd5bae32f6810da2b732854d94559c8dc",
-    maxBytes: 172_340,
-    label: "Nitro-E LUT Vocab (~172 KB)"
+    localFile: "nitro_e_lut_50k_vocab.json",
+    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_50k_vocab.json`,
+    sha256: "462755cfd924e77b9df6b0e17fe82c4fe12fe7da6166913d1990d2a9ca7e6e3d",
+    maxBytes: 683_398,
+    label: "Nitro-E LUT Vocab 50K (~683 KB)"
   },
   tokenizer: {
     localFile: "llama32_tokenizer.json",
@@ -75,8 +75,8 @@ export const NITRO_TOTAL_BYTES =
   NITRO_ASSETS.tokenizer.maxBytes;
 
 export const NITRO_EXAMPLE_PROMPTS = [
+  "a red ceramic vase with sunflowers on a wooden table, soft morning sunlight",
   "a futuristic greenhouse inside a misty pine forest, photorealistic",
-  "a watercolor lighthouse beside a calm waterfall at sunset",
   "a ceramic teacup beside fresh lavender in a sunlit meadow, minimalist",
-  "a happy corgi sitting on fresh snow under an aurora sky, cinematic"
+  "two green apples and one orange on a marble kitchen counter"
 ] as const;
