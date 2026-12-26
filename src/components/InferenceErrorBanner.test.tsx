@@ -76,17 +76,18 @@ describe("InferenceErrorBanner plain-language recovery copy", () => {
     expect(html).not.toContain("Failed to fetch");
   });
 
-  it("renders Face detection operation label for face_detect inference errors", () => {
+  it("labels face_detect errors as Face detection instead of Enhance", () => {
     const html = renderBanner({
       code: "inference_error",
       operation: "face_detect",
       modelKey: "faceDetect",
-      engine: "wasm",
-      rawMessage: "YuNet runtime error"
+      engine: "webgpu",
+      rawMessage: "YuNet runtime failure"
     });
 
     expect(html).toContain("Face detection could not complete");
     expect(html).toContain("Something went wrong while running face detection.");
+    expect(html).toContain("Switch to CPU mode &amp; Retry");
     expect(html).not.toContain("Enhance could not complete");
   });
 });

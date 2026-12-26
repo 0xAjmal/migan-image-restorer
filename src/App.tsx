@@ -62,6 +62,7 @@ import {
 } from "./types/document";
 import {
   applyRedactionsToRgba,
+  compositeAnnotateAndRedactOnCanvas,
   computeBrushBounds,
   constrainSquarePoint,
   faceToRedactionRegion,
@@ -1265,6 +1266,22 @@ export default function App() {
     | { mode: "resize"; id: string; handle: AnnotationHandle; origItem: AnnotationItem }
     | null
   >(null);
+  const annotateSliderDirtyRef = useRef(false);
+  const annotateRedactActionsRef = useRef<{
+    undoAnnotate: () => void;
+    redoAnnotate: () => void;
+    undoRedact: () => void;
+    redoRedact: () => void;
+    deleteAnnotation: () => void;
+    deleteRedaction: () => void;
+  }>({
+    undoAnnotate: () => {},
+    redoAnnotate: () => {},
+    undoRedact: () => {},
+    redoRedact: () => {},
+    deleteAnnotation: () => {},
+    deleteRedaction: () => {}
+  });
 
   // Edit Redact states
   const [redactTool, setRedactTool] = useState<RedactTool>("box");
@@ -2252,6 +2269,7 @@ export default function App() {
       setAnnotateCanUndo(false);
       setAnnotateCanRedo(false);
       annotateDragRef.current = null;
+      annotateSliderDirtyRef.current = false;
       redactRegionsRef.current = [];
       setRedactRegions([]);
       redactSelectedIdRef.current = null;
@@ -3600,6 +3618,30 @@ export default function App() {
           return;
         }
       }
+      if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isEditableTarget(activeEl) &&
+        !(busy || batchRunning) &&
+        !showExport &&
+        !showProjectsDrawer &&
+        !(showResult || showResultRef.current) &&
+        workspace === "edit" &&
+        Boolean(fileName)
+      ) {
+        if (activeEditSection === "annotate" && annotateSelectedIdRef.current) {
+          e.preventDefault();
+          annotateRedactActionsRef.current.deleteAnnotation();
+          return;
+        }
+        if (activeEditSection === "redact" && redactSelectedIdRef.current) {
+          e.preventDefault();
+          annotateRedactActionsRef.current.deleteRedaction();
+          return;
+        }
+      }
       if (e.code === "Space" && Boolean(fileName) && !showExport && !showProjectsDrawer && !isInteractiveSpaceTarget(activeEl)) {
         e.preventDefault();
         if (!e.repeat) {
@@ -3638,6 +3680,10 @@ export default function App() {
             return;
           }
         }
+        const isAnnotateStage = workspace === "edit" && activeEditSection === "annotate" && !resultOpen && Boolean(fileName);
+        const isRedactStage = workspace === "edit" && activeEditSection === "redact" && !resultOpen && Boolean(fileName);
+        const hasAnnotateDrafts = annotateItemsRef.current.length > 0;
+        const hasRedactDrafts = redactRegionsRef.current.length > 0;
         const action = resolveUndoRedoAction(direction, {
           workspace,
           tool,
@@ -3649,6 +3695,14 @@ export default function App() {
           cutoutActive,
           cutoutCommandIdx: cutoutCommandIdxRef.current,
           cutoutCommandCount: cutoutCommandsRef.current.length,
+          annotateActive: isAnnotateStage,
+          annotateHistoryIdx: annotateHistoryIdxRef.current,
+          annotateHistoryCount: annotateHistoryRef.current.length,
+          annotateHasDrafts: hasAnnotateDrafts,
+          redactActive: isRedactStage,
+          redactHistoryIdx: redactHistoryIdxRef.current,
+          redactHistoryCount: redactHistoryRef.current.length,
+          redactHasDrafts: hasRedactDrafts,
           docStateIdx: docStateIdxRef.current,
           docStateCount: docStatesRef.current.length,
           altKey: e.altKey
@@ -3659,8 +3713,24 @@ export default function App() {
           else if (action === "redo-mask") redo();
           else if (action === "undo-cutout") undoCutoutTouchup();
           else if (action === "redo-cutout") redoCutoutTouchup();
+          else if (action === "undo-annotate") annotateRedactActionsRef.current.undoAnnotate();
+          else if (action === "redo-annotate") annotateRedactActionsRef.current.redoAnnotate();
+          else if (action === "undo-redact") annotateRedactActionsRef.current.undoRedact();
+          else if (action === "redo-redact") annotateRedactActionsRef.current.redoRedact();
           else if (action === "undo-edit") undoEdit();
           else if (action === "redo-edit") redoEdit();
+        } else if (
+          workspace === "edit" &&
+          !e.altKey &&
+          direction === "undo" &&
+          !(busy || batchRunning) &&
+          !showExport &&
+          !resultOpen &&
+          (hasAnnotateDrafts || hasRedactDrafts) &&
+          docStateIdxRef.current > 0
+        ) {
+          e.preventDefault();
+          setMessage("No more stage steps to undo. Apply or cancel Annotate/Redact drafts before undoing document edits.");
         } else if (
           workspace === "restore" &&
           tool !== "clone" &&
@@ -3812,6 +3882,7 @@ export default function App() {
     cropMode,
     cropRect,
     workspace,
+    activeEditSection,
     cutoutActive,
     showResult,
     eyedropperTarget,
@@ -4451,6 +4522,12 @@ export default function App() {
     if (textActive) {
       setTextActive(false);
     }
+    if (annotateItemsRef.current.length > 0) {
+      resetAnnotateStage();
+    }
+    if (redactRegionsRef.current.length > 0) {
+      resetRedactStage();
+    }
     if (expandLeft + expandRight + expandTop + expandBottom > 0) {
       outpaintDragRef.current = null;
       setOutpaintDraftBorders(null);
@@ -4471,6 +4548,8 @@ export default function App() {
   }
 
   function commitActiveDrafts() {
+    const pendingAnnotations = [...annotateItemsRef.current];
+    const pendingRedactions = [...redactRegionsRef.current];
     if (cutoutActive) {
       useResultAsInput();
     }
@@ -4499,6 +4578,16 @@ export default function App() {
       applyText();
     } else if (textActive) {
       setTextActive(false);
+    }
+    if (pendingRedactions.some(r => r.active)) {
+      redactRegionsRef.current = pendingRedactions;
+      applyRedactions();
+    } else if (pendingRedactions.length > 0) {
+      resetRedactStage();
+    }
+    if (pendingAnnotations.length > 0) {
+      annotateItemsRef.current = pendingAnnotations;
+      applyAnnotations();
     }
     if (expandLeft + expandRight + expandTop + expandBottom > 0) {
       setExpandLeft(0);
@@ -4751,16 +4840,8 @@ export default function App() {
     if (showResult && resultCanvasRef.current) {
       return resultCanvasRef.current;
     }
-    if (hasEditPreview) {
-      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
-      if (base) {
-        return applyCanvasAdjustments(
-          base,
-          adj,
-          hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
-        );
-      }
-      return null;
+    if (hasLiveEditOutput) {
+      return buildLiveEditExportCanvas();
     }
     return imageCanvas.current;
   }
@@ -6393,6 +6474,7 @@ export default function App() {
   }, []);
 
   const commitAnnotateStage = useCallback((nextItems: AnnotationItem[], nextSelectedId: string | null) => {
+    annotateSliderDirtyRef.current = false;
     const snapshot = nextItems.map(item => (item.points ? { ...item, points: [...item.points] } : { ...item }));
     const nextStack = annotateHistoryRef.current.slice(0, annotateHistoryIdxRef.current + 1);
     nextStack.push(snapshot);
@@ -6406,8 +6488,15 @@ export default function App() {
     syncAnnotateHistoryFlags();
   }, [syncAnnotateHistoryFlags]);
 
+  const commitPendingAnnotateSlider = useCallback(() => {
+    if (!annotateSliderDirtyRef.current) return;
+    annotateSliderDirtyRef.current = false;
+    commitAnnotateStage(annotateItemsRef.current, annotateSelectedIdRef.current);
+  }, [commitAnnotateStage]);
+
   const undoAnnotateStage = useCallback(() => {
     if (annotateHistoryIdxRef.current <= 0) return;
+    annotateSliderDirtyRef.current = false;
     annotateHistoryIdxRef.current -= 1;
     const snap = annotateHistoryRef.current[annotateHistoryIdxRef.current] ?? [];
     annotateItemsRef.current = snap;
@@ -6419,6 +6508,7 @@ export default function App() {
 
   const redoAnnotateStage = useCallback(() => {
     if (annotateHistoryIdxRef.current >= annotateHistoryRef.current.length - 1) return;
+    annotateSliderDirtyRef.current = false;
     annotateHistoryIdxRef.current += 1;
     const snap = annotateHistoryRef.current[annotateHistoryIdxRef.current] ?? [];
     annotateItemsRef.current = snap;
@@ -6430,6 +6520,7 @@ export default function App() {
 
   const resetAnnotateStage = useCallback(() => {
     annotateDragRef.current = null;
+    annotateSliderDirtyRef.current = false;
     annotateItemsRef.current = [];
     setAnnotateItems([]);
     annotateSelectedIdRef.current = null;
@@ -6507,6 +6598,15 @@ export default function App() {
     const next = redactRegionsRef.current.filter(r => r.id !== selId);
     commitRedactStage(next, null);
   }, [commitRedactStage]);
+
+  annotateRedactActionsRef.current = {
+    undoAnnotate: undoAnnotateStage,
+    redoAnnotate: redoAnnotateStage,
+    undoRedact: undoRedactStage,
+    redoRedact: redoRedactStage,
+    deleteAnnotation: deleteSelectedAnnotation,
+    deleteRedaction: deleteSelectedRedaction
+  };
 
   useEffect(() => {
     if (canAnnotate) {
@@ -9199,6 +9299,9 @@ export default function App() {
       hasCropSelection: cropRect !== null,
       hasGeometryDraft,
       textActive,
+      hasAnnotateDraft: annotateItems.length > 0,
+      hasRedactDraft: redactRegions.length > 0,
+      canApplyRedactDraft: redactRegions.some(r => r.active),
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
       canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy
     });
@@ -9237,6 +9340,10 @@ export default function App() {
       void applyGeometry();
     } else if (draft.kind === "text") {
       applyText();
+    } else if (draft.kind === "annotate") {
+      applyAnnotations();
+    } else if (draft.kind === "redact") {
+      applyRedactions();
     } else if (draft.kind === "segment") {
       applySegmentMask();
     }
@@ -9299,6 +9406,14 @@ export default function App() {
     }
     if (workspace === "restore" && nextTab !== "restore" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
       clearDustDraft(true);
+    }
+    if (!options?.skipDraftCleanup && workspace === "edit" && nextTab !== "edit") {
+      if (annotateItemsRef.current.length > 0) {
+        resetAnnotateStage();
+      }
+      if (redactRegionsRef.current.length > 0) {
+        resetRedactStage();
+      }
     }
 
     setTextActive(false);
@@ -12491,10 +12606,12 @@ export default function App() {
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
+        hasAnnotateDraft: annotateItems.length > 0,
+        hasRedactDraft: redactRegions.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive
       }),
-    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
+    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
   );
 
   const hasUnsavedChanges = useMemo(
@@ -12505,6 +12622,8 @@ export default function App() {
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
+        hasAnnotateDraft: annotateItems.length > 0,
+        hasRedactDraft: redactRegions.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive,
         busy,
@@ -12521,6 +12640,8 @@ export default function App() {
       hasGeometryDraft,
       textActive,
       textInput,
+      annotateItems,
+      redactRegions,
       expandLeft,
       expandRight,
       expandTop,
@@ -12536,57 +12657,52 @@ export default function App() {
 
   const hasPendingEditAdjustments = Boolean(fileName) && !isDefaultAdj(adj);
   const hasGeometryPreview = workspace === "edit" && !showResult && hasGeometryDraft && !geometryShowBefore;
-  const hasActiveRedactPreview = canRedact && redactRegions.some(r => r.active);
+  const hasActiveRedactRegions = redactRegions.some(r => r.active);
+  const hasActiveRedactPreview = canRedact && hasActiveRedactRegions;
   const hasEditPreview =
     (workspace === "edit" && !showResult && (hasPendingEditAdjustments || hasActiveRedactPreview) && !editShowBefore) ||
     hasGeometryPreview;
+  const hasLiveEditOutput =
+    hasEditPreview ||
+    (workspace === "edit" && !showResult && !editShowBefore && (hasActiveRedactRegions || annotateItems.length > 0));
 
-  const exportSource = useMemo(() => {
-    if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
-      return cutoutPreviewCanvasRef.current;
-    }
-    if (showResult && resultCanvasRef.current) {
-      return resultCanvasRef.current;
-    }
-    if (showExport && hasEditPreview) {
-      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
-      if (base) {
-        const adjusted =
-          hasPendingEditAdjustments && !editShowBefore
-            ? applyCanvasAdjustments(
-                base,
-                adj,
-                hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
-              )
-            : base;
-        if (hasGeometryPreview) {
-          const composed = composeGeometryHomography(adjusted.width, adjusted.height, {
-            straightenDeg,
-            verticalKeystone,
-            horizontalKeystone,
-            dewarpEnabled,
-            dewarpQuad,
-            edgeFill
-          });
-          if (composed.valid) {
-            return warpPerspectiveCanvas(
-              adjusted,
-              composed.dstToSrc,
-              composed.outWidth,
-              composed.outHeight
-            );
-          }
-        }
-        return adjusted;
+  const buildLiveEditExportCanvas = useCallback((): HTMLCanvasElement | null => {
+    const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!base) return null;
+    let output =
+      hasPendingEditAdjustments && !editShowBefore
+        ? applyCanvasAdjustments(
+            base,
+            adj,
+            hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
+          )
+        : base;
+    if (hasGeometryPreview) {
+      const composed = composeGeometryHomography(output.width, output.height, {
+        straightenDeg,
+        verticalKeystone,
+        horizontalKeystone,
+        dewarpEnabled,
+        dewarpQuad,
+        edgeFill
+      });
+      if (composed.valid) {
+        output = warpPerspectiveCanvas(
+          output,
+          composed.dstToSrc,
+          composed.outWidth,
+          composed.outHeight
+        );
       }
     }
-    return imageCanvas.current;
+    if (editShowBefore) return output;
+    return compositeAnnotateAndRedactOnCanvas(output, {
+      redactRegions,
+      redactStyle,
+      redactStrength,
+      annotateItems
+    });
   }, [
-    workspace,
-    cutoutActive,
-    showResult,
-    showExport,
-    hasEditPreview,
     hasPendingEditAdjustments,
     editShowBefore,
     hasGeometryPreview,
@@ -12599,8 +12715,32 @@ export default function App() {
     dewarpEnabled,
     dewarpQuad,
     edgeFill,
+    redactRegions,
+    redactStyle,
+    redactStrength,
+    annotateItems
+  ]);
+
+  const exportSource = useMemo(() => {
+    if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
+      return cutoutPreviewCanvasRef.current;
+    }
+    if (showResult && resultCanvasRef.current) {
+      return resultCanvasRef.current;
+    }
+    if (showExport && hasLiveEditOutput) {
+      return buildLiveEditExportCanvas();
+    }
+    return imageCanvas.current;
+  }, [
+    workspace,
+    cutoutActive,
+    showResult,
+    showExport,
+    hasLiveEditOutput,
     docVersion,
-    maskVersion
+    maskVersion,
+    buildLiveEditExportCanvas
   ]);
 
   const cutoutIsTransparent =
@@ -16518,7 +16658,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.annotate = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -16650,9 +16790,15 @@ export default function App() {
                               const next = annotateItemsRef.current.map(i =>
                                 i.id === annotateSelectedIdRef.current ? { ...i, strokeWidth: w } : i
                               );
-                              commitAnnotateStage(next, annotateSelectedIdRef.current);
+                              annotateItemsRef.current = next;
+                              setAnnotateItems(next);
+                              annotateSliderDirtyRef.current = true;
                             }
                           }}
+                          onPointerUp={commitPendingAnnotateSlider}
+                          onPointerCancel={commitPendingAnnotateSlider}
+                          onKeyUp={commitPendingAnnotateSlider}
+                          onBlur={commitPendingAnnotateSlider}
                         />
                       </label>
 
@@ -16670,9 +16816,15 @@ export default function App() {
                               const next = annotateItemsRef.current.map(i =>
                                 i.id === annotateSelectedIdRef.current ? { ...i, opacity: op } : i
                               );
-                              commitAnnotateStage(next, annotateSelectedIdRef.current);
+                              annotateItemsRef.current = next;
+                              setAnnotateItems(next);
+                              annotateSliderDirtyRef.current = true;
                             }
                           }}
+                          onPointerUp={commitPendingAnnotateSlider}
+                          onPointerCancel={commitPendingAnnotateSlider}
+                          onKeyUp={commitPendingAnnotateSlider}
+                          onBlur={commitPendingAnnotateSlider}
                         />
                       </label>
 
@@ -16680,7 +16832,6 @@ export default function App() {
                         <button type="button" className="subtle small-btn" onClick={undoAnnotateStage} disabled={!annotateCanUndo || busy}>Undo</button>
                         <button type="button" className="subtle small-btn" onClick={redoAnnotateStage} disabled={!annotateCanRedo || busy}>Redo</button>
                         <button type="button" className="subtle small-btn" onClick={deleteSelectedAnnotation} disabled={!annotateSelectedId || busy}>Delete</button>
-                        <button type="button" className="subtle small-btn" onClick={resetAnnotateStage} disabled={annotateItems.length === 0 || busy}>Reset</button>
                       </div>
 
                       <div className="edit-split-actions">
@@ -16691,7 +16842,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="insp-section accordion-card">
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.redact = el; }}>
                   <button
                     type="button"
                     className="accordion-trigger"
@@ -16792,7 +16943,6 @@ export default function App() {
                           <button type="button" className="subtle small-btn" onClick={undoRedactStage} disabled={!redactCanUndo || busy}>Undo</button>
                           <button type="button" className="subtle small-btn" onClick={redoRedactStage} disabled={!redactCanRedo || busy}>Redo</button>
                           <button type="button" className="subtle small-btn" onClick={deleteSelectedRedaction} disabled={!redactSelectedId || busy}>Delete</button>
-                          <button type="button" className="subtle small-btn" onClick={resetRedactStage} disabled={busy}>Clear</button>
                         </div>
                       )}
 
