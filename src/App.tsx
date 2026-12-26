@@ -11,6 +11,8 @@ import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
 import { MetadataInspector } from "./components/MetadataInspector";
 import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
+import { resolveReturnFocusTarget } from "./utils/focusTrap";
+import { usePopoverDismiss } from "./utils/usePopoverDismiss";
 import {
   APP_BRAND_NAME,
   APP_BRAND_UPPERCASE,
@@ -23,8 +25,12 @@ import {
 import { StatusToast } from "./components/StatusToast";
 import {
   classifyStatusToastTone,
+  getStatusToastTimingModeAnnouncement,
   INITIAL_STATUS_MESSAGE,
+  loadStatusToastTimingMode,
+  saveStatusToastTimingMode,
   shouldShowStatusToast,
+  type StatusToastTimingMode,
   type StatusToastTone
 } from "./utils/statusToast";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
@@ -266,11 +272,14 @@ import {
 } from "./utils/outpaintGeometry";
 import {
   buildTransparentCornerMask,
+  clampStraightenDeg,
+  commitStraightenDraft,
   composeGeometryHomography,
   computeHorizonAngleDeg,
   createDefaultDewarpQuad,
   hitTestPerspectiveHandle,
   isDewarpQuadModified,
+  parseStraightenDraft,
   PERSPECTIVE_CORNER_KEYS,
   scaleQuad,
   validateQuad,
@@ -924,6 +933,23 @@ export default function App() {
   const [sourceMetadata, setSourceMetadata] = useState<ExtractedMetadata | null>(null);
   const [metadataPolicy, setMetadataPolicy] = useState<MetadataPolicy>(DEFAULT_METADATA_POLICY);
   const [showMetadataInspector, setShowMetadataInspector] = useState(false);
+  const metadataAnchorRef = useRef<HTMLDivElement>(null);
+  const metadataTriggerRef = useRef<HTMLButtonElement>(null);
+  const closeMetadataInspector = useCallback((restoreFocus = false) => {
+    setShowMetadataInspector(false);
+    if (restoreFocus) {
+      resolveReturnFocusTarget(metadataTriggerRef.current)?.focus();
+    }
+  }, []);
+  const dismissMetadataInspector = useCallback(() => {
+    closeMetadataInspector(false);
+  }, [closeMetadataInspector]);
+  usePopoverDismiss({
+    open: showMetadataInspector,
+    containerRef: metadataAnchorRef,
+    triggerRef: metadataTriggerRef,
+    onDismiss: dismissMetadataInspector
+  });
   const [tool, setTool] = useState<Tool>(initialRouteCmd?.tool ?? "brush");
   const [retouchSettings, setRetouchSettings] = useState<Record<RetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
   const [retouchSource, setRetouchSource] = useState<Point | null>(null);
@@ -955,6 +981,9 @@ export default function App() {
   const [singleKeyShortcutMode, setSingleKeyShortcutMode] = useState<SingleKeyShortcutMode>(() =>
     loadSingleKeyShortcutMode()
   );
+  const [statusToastTimingMode, setStatusToastTimingMode] = useState<StatusToastTimingMode>(() =>
+    loadStatusToastTimingMode()
+  );
   const [shortcutModeAnnouncement, setShortcutModeAnnouncement] = useState("");
   const [showAdvancedBrush, setShowAdvancedBrush] = useState(false);
   const [showMaskMore, setShowMaskMore] = useState(false);
@@ -970,6 +999,12 @@ export default function App() {
   const [resizeLock, setResizeLock] = useState(true);
   const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
   const [straightenDeg, setStraightenDeg] = useState(0);
+  const [straightenDraft, setStraightenDraft] = useState("0");
+  const [pendingCardinalTransform, setPendingCardinalTransform] = useState<
+    | { kind: "rotate"; deg: number; label: string }
+    | { kind: "flip"; h: boolean; v: boolean; label: string }
+    | null
+  >(null);
   const [verticalKeystone, setVerticalKeystone] = useState(0);
   const [horizontalKeystone, setHorizontalKeystone] = useState(0);
   const [edgeFill, setEdgeFill] = useState<EdgeFillMode>("auto-crop");
@@ -2111,6 +2146,8 @@ export default function App() {
 
   const resetGeometryDraft = useCallback((keepModes = false) => {
     setStraightenDeg(0);
+    setStraightenDraft("0");
+    setPendingCardinalTransform(null);
     setVerticalKeystone(0);
     setHorizontalKeystone(0);
     setHorizonLine(null);
@@ -2798,8 +2835,23 @@ export default function App() {
     if (workspace === "cutout" && cutoutActive) {
       materializeFullResCutout(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
     }
+    if (workspace === "edit" && !showResult && hasGeometryDraft && !geometryShowBefore && edgeFill === "ai-fill") {
+      setMessage("AI Fill corner inpainting requires clicking Apply in Rotate & Perspective first; direct export leaves exposed corners transparent.");
+    }
     setShowExport(true);
-  }, [workspace, cutoutActive, materializeFullResCutout, cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate]);
+  }, [
+    workspace,
+    cutoutActive,
+    materializeFullResCutout,
+    cutoutFeather,
+    cutoutThreshold,
+    cutoutShiftEdge,
+    cutoutDecontaminate,
+    showResult,
+    hasGeometryDraft,
+    geometryShowBefore,
+    edgeFill
+  ]);
 
   useEffect(() => {
     const resetSpacePan = () => {
@@ -2821,6 +2873,11 @@ export default function App() {
       const activeEl = document.activeElement;
       if (e.key === "Escape") {
         if (showExport || showProjectsDrawer) return;
+        if (pendingCardinalTransform) {
+          e.preventDefault();
+          setPendingCardinalTransform(null);
+          return;
+        }
         if (pendingWorkspaceTab) {
           e.preventDefault();
           setPendingWorkspaceTab(null);
@@ -2881,6 +2938,11 @@ export default function App() {
           setMessage("Object selection cancelled.");
           return;
         }
+        if (statusToast) {
+          e.preventDefault();
+          setStatusToast(null);
+          return;
+        }
         return;
       }
       if (isExportShortcut(e)) {
@@ -2896,7 +2958,7 @@ export default function App() {
             showProjectsDrawer,
             textActive,
             pendingSwitch: Boolean(pendingSwitch),
-            pendingWorkspaceTab: Boolean(pendingWorkspaceTab)
+            pendingWorkspaceTab: Boolean(pendingWorkspaceTab || pendingCardinalTransform)
           })
         ) {
           openExportModal();
@@ -3103,6 +3165,7 @@ export default function App() {
     textActive,
     showExport,
     pendingWorkspaceTab,
+    pendingCardinalTransform,
     pendingSwitch,
     showProjectsDrawer,
     showShortcuts,
@@ -3126,7 +3189,8 @@ export default function App() {
     dustMaxSize,
     dustScratchBoost,
     selectionMode,
-    openExportModal
+    openExportModal,
+    statusToast
   ]);
 
   useEffect(() => {
@@ -3379,7 +3443,7 @@ export default function App() {
       const projectId = generateProjectId();
       deletedActiveProjectRef.current = false;
       setSourceMetadata(null);
-      setShowMetadataInspector(false);
+      closeMetadataInspector(false);
       docRef.current = {
         id: projectId,
         original: {
@@ -3426,6 +3490,7 @@ export default function App() {
       setUpscaleCustomWidthDraft("");
       setAdj(DEFAULT_ADJUSTMENTS);
       setStraightenDeg(0);
+      setStraightenDraft("0");
       showResultRef.current = false;
       setShowResult(false);
       setComparisonSource(null);
@@ -3573,7 +3638,7 @@ export default function App() {
       mask: { commands: [...session.document.mask.commands] }
     };
     setSourceMetadata(session.document.original.metadata ?? null);
-    setShowMetadataInspector(false);
+    closeMetadataInspector(false);
     setActiveProjectId(session.id);
 
     loadWorkingCanvas(activeState.canvas, activeState.crop);
@@ -3605,6 +3670,7 @@ export default function App() {
     setWorkspace(session.workspace);
     setAdj(DEFAULT_ADJUSTMENTS);
     setStraightenDeg(0);
+    setStraightenDraft("0");
 
     setExpandLeft(0);
     setExpandRight(0);
@@ -4631,7 +4697,16 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (workspace !== "edit" || showResult || !fileName || cropMode) return;
+    if (
+      workspace !== "edit" ||
+      showResult ||
+      !fileName ||
+      cropMode ||
+      activeEditSection === "annotate" ||
+      activeEditSection === "redact"
+    ) {
+      return;
+    }
     const overlay = overlayCanvas.current;
     if (!overlay) return;
     const ctx = overlay.getContext("2d");
@@ -4645,6 +4720,7 @@ export default function App() {
     showResult,
     fileName,
     cropMode,
+    activeEditSection,
     showGeometryOverlay,
     hasGeometryDraft,
     dewarpEnabled,
@@ -4768,10 +4844,16 @@ export default function App() {
   const canPaint = workspace === "restore" || canPaintCutout;
   const canCrop = workspace === "edit" && cropMode && !showResult;
   const canOutpaint = workspace === "expand" && Boolean(fileName) && !showResult;
-  const canGeometry =
-    workspace === "edit" && !showResult && Boolean(fileName) && !cropMode && (dewarpEnabled || horizonMode);
   const canAnnotate = workspace === "edit" && activeEditSection === "annotate" && !showResult && Boolean(fileName);
   const canRedact = workspace === "edit" && activeEditSection === "redact" && !showResult && Boolean(fileName);
+  const canGeometry =
+    workspace === "edit" &&
+    !showResult &&
+    Boolean(fileName) &&
+    !cropMode &&
+    !canAnnotate &&
+    !canRedact &&
+    (dewarpEnabled || horizonMode);
   const canInteractiveEdit = canCrop || canAnnotate || canRedact;
   const isHandPan =
     (workspace === "restore" && !showResult && tool === "hand") ||
@@ -6932,6 +7014,7 @@ export default function App() {
         setHorizonLine({ start: drag.start, end: p });
         const nextDeg = computeHorizonAngleDeg(drag.start, p);
         setStraightenDeg(nextDeg);
+        setStraightenDraft(String(nextDeg));
       } else if (drag?.mode === "corner" && dewarpQuadRef.current) {
         const clampedPt: Point = {
           x: Math.max(0, Math.min(cw, p.x)),
@@ -7131,6 +7214,7 @@ export default function App() {
       if (drag?.mode === "horizon") {
         const finalDeg = computeHorizonAngleDeg(drag.start, p);
         setStraightenDeg(finalDeg);
+        setStraightenDraft(String(finalDeg));
         setHorizonLine(null);
         setHorizonMode(false);
         setMessage(`Horizon leveled to ${finalDeg > 0 ? "+" : ""}${finalDeg.toFixed(1)}°. Click Apply to commit.`);
@@ -7725,7 +7809,7 @@ export default function App() {
     setMessage(`Resized working image to ${resized.width} × ${resized.height} px.`);
   }
 
-  function applyRotate(deg: number) {
+  function executeRotate(deg: number) {
     const base = getCommittedCanvas();
     if (!base) return;
     resetGeometryDraft(false);
@@ -7734,13 +7818,36 @@ export default function App() {
     setMessage(`Rotated image by ${deg}°.`);
   }
 
-  function applyFlip(h: boolean, v: boolean) {
+  function executeFlip(h: boolean, v: boolean) {
     const base = getCommittedCanvas();
     if (!base) return;
     resetGeometryDraft(false);
     const flipped = flipCanvas(base, h, v);
     pushDocumentState(flipped, { id: String(Date.now()), kind: "crop", label: h ? "Flip horizontal" : "Flip vertical", crop: { x: 0, y: 0, w: flipped.width, h: flipped.height } });
     setMessage(`Flipped image ${h ? "horizontally" : "vertically"}.`);
+  }
+
+  function applyRotate(deg: number) {
+    if (!getCommittedCanvas() || busy) return;
+    if (hasGeometryDraft) {
+      setPendingCardinalTransform({ kind: "rotate", deg, label: `Rotate ${deg}°` });
+      return;
+    }
+    executeRotate(deg);
+  }
+
+  function applyFlip(h: boolean, v: boolean) {
+    if (!getCommittedCanvas() || busy) return;
+    if (hasGeometryDraft) {
+      setPendingCardinalTransform({
+        kind: "flip",
+        h,
+        v,
+        label: h ? "Flip horizontal" : "Flip vertical"
+      });
+      return;
+    }
+    executeFlip(h, v);
   }
 
   function toggleDewarpMode() {
@@ -10447,15 +10554,56 @@ export default function App() {
     if (showExport && hasEditPreview) {
       const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
       if (base) {
-        return applyCanvasAdjustments(
-          base,
-          adj,
-          adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
-        );
+        const adjusted =
+          hasPendingEditAdjustments && !editShowBefore
+            ? applyCanvasAdjustments(
+                base,
+                adj,
+                adjMaskOnly && maskBoundsRef.current ? maskCanvas.current : null
+              )
+            : base;
+        if (hasGeometryPreview) {
+          const composed = composeGeometryHomography(adjusted.width, adjusted.height, {
+            straightenDeg,
+            verticalKeystone,
+            horizontalKeystone,
+            dewarpEnabled,
+            dewarpQuad,
+            edgeFill
+          });
+          if (composed.valid) {
+            return warpPerspectiveCanvas(
+              adjusted,
+              composed.dstToSrc,
+              composed.outWidth,
+              composed.outHeight
+            );
+          }
+        }
+        return adjusted;
       }
     }
     return imageCanvas.current;
-  }, [workspace, cutoutActive, showResult, showExport, hasEditPreview, adj, adjMaskOnly, docVersion, maskVersion]);
+  }, [
+    workspace,
+    cutoutActive,
+    showResult,
+    showExport,
+    hasEditPreview,
+    hasPendingEditAdjustments,
+    editShowBefore,
+    hasGeometryPreview,
+    adj,
+    adjMaskOnly,
+    straightenDeg,
+    verticalKeystone,
+    horizontalKeystone,
+    dewarpEnabled,
+    dewarpQuad,
+    edgeFill,
+    docVersion,
+    maskVersion
+  ]);
 
   const cutoutIsTransparent =
     cutoutBackdrop === "transparent" ||
@@ -10524,7 +10672,7 @@ export default function App() {
     setDimensions("");
     setImgInfo("");
     setSourceMetadata(null);
-    setShowMetadataInspector(false);
+    closeMetadataInspector(false);
     showResultRef.current = false;
     setShowResult(false);
     beforeCanvasRef.current = null;
@@ -10630,6 +10778,10 @@ export default function App() {
         setCropMode(false);
         setCropRect(null);
         cropDragRef.current = null;
+        setDewarpEnabled(false);
+        setHorizonMode(false);
+        setHorizonLine(null);
+        geometryDragRef.current = null;
       }
       if (next !== "annotate" && next !== "redact" && !cropMode) {
         paintOverlay(null);
@@ -10810,40 +10962,78 @@ export default function App() {
                 Turn off or require Alt+Shift to prevent accidental single-key triggers.
               </span>
             </div>
-            <div className="shortcuts-mode-control">
-              <span className="shortcuts-mode-label" id="single-key-shortcuts-label">
-                Single-key shortcuts
-              </span>
-              <div
-                className="shortcuts-mode-group"
-                role="group"
-                aria-labelledby="single-key-shortcuts-label"
-              >
-                {(
-                  [
-                    { value: "single", label: "Single key" },
-                    { value: "alt-shift", label: "Alt+Shift" },
-                    { value: "off", label: "Off" }
-                  ] as const
-                ).map(opt => {
-                  const active = singleKeyShortcutMode === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      className={`shortcuts-mode-btn${active ? " active" : ""}`}
-                      aria-pressed={active}
-                      onClick={() => {
-                        if (opt.value === singleKeyShortcutMode) return;
-                        setSingleKeyShortcutMode(opt.value);
-                        saveSingleKeyShortcutMode(opt.value);
-                        setShortcutModeAnnouncement(getSingleKeyShortcutModeAnnouncement(opt.value));
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
+            <div className="shortcuts-bar-controls">
+              <div className="shortcuts-mode-control">
+                <span className="shortcuts-mode-label" id="single-key-shortcuts-label">
+                  Single-key shortcuts
+                </span>
+                <div
+                  className="shortcuts-mode-group"
+                  role="group"
+                  aria-labelledby="single-key-shortcuts-label"
+                >
+                  {(
+                    [
+                      { value: "single", label: "Single key" },
+                      { value: "alt-shift", label: "Alt+Shift" },
+                      { value: "off", label: "Off" }
+                    ] as const
+                  ).map(opt => {
+                    const active = singleKeyShortcutMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`shortcuts-mode-btn${active ? " active" : ""}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          if (opt.value === singleKeyShortcutMode) return;
+                          setSingleKeyShortcutMode(opt.value);
+                          saveSingleKeyShortcutMode(opt.value);
+                          setShortcutModeAnnouncement(getSingleKeyShortcutModeAnnouncement(opt.value));
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="shortcuts-mode-control">
+                <span className="shortcuts-mode-label" id="notification-timing-label">
+                  Notifications
+                </span>
+                <div
+                  className="shortcuts-mode-group"
+                  role="group"
+                  aria-labelledby="notification-timing-label"
+                >
+                  {(
+                    [
+                      { value: "off", label: "Stay open" },
+                      { value: "extended", label: "50s" },
+                      { value: "auto", label: "5s" }
+                    ] as const
+                  ).map(opt => {
+                    const active = statusToastTimingMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`shortcuts-mode-btn${active ? " active" : ""}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          if (opt.value === statusToastTimingMode) return;
+                          setStatusToastTimingMode(opt.value);
+                          saveStatusToastTimingMode(opt.value);
+                          setShortcutModeAnnouncement(getStatusToastTimingModeAnnouncement(opt.value));
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>
@@ -10995,11 +11185,13 @@ export default function App() {
                 <div className="file-meta-sub">
                   <span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span>
                   {fileName && (
-                    <div className="metadata-popover-anchor">
+                    <div className="metadata-popover-anchor" ref={metadataAnchorRef}>
                       <button
+                        ref={metadataTriggerRef}
                         type="button"
                         className={`metadata-trigger-btn${showMetadataInspector ? " active" : ""}`}
                         aria-expanded={showMetadataInspector}
+                        aria-controls="metadata-inspector-popover"
                         aria-label="Inspect image metadata"
                         onClick={() => setShowMetadataInspector(v => !v)}
                       >
@@ -11009,12 +11201,18 @@ export default function App() {
                         Metadata
                       </button>
                       {showMetadataInspector && (
-                        <div className="metadata-popover" role="region" aria-label="Image metadata inspector">
+                        <div
+                          id="metadata-inspector-popover"
+                          className="metadata-popover"
+                          role="region"
+                          aria-label="Image metadata inspector"
+                        >
                           <MetadataInspector
                             metadata={sourceMetadata}
                             policy={metadataPolicy}
                             collapsible={false}
-                            onClose={() => setShowMetadataInspector(false)}
+                            autoFocusClose
+                            onClose={() => closeMetadataInspector(true)}
                           />
                         </div>
                       )}
@@ -12888,19 +13086,38 @@ export default function App() {
                             <input
                               id="straighten-number"
                               aria-label="Straighten degrees"
-                              type="number"
+                              type="text"
+                              inputMode="decimal"
                               className="geo-num-input"
-                              min={-45}
-                              max={45}
-                              step={0.1}
-                              value={straightenDeg}
+                              style={{ width: 58 }}
+                              value={straightenDraft}
                               disabled={!fileName || busy}
                               onChange={e => {
-                                const parsed = parseFloat(e.target.value);
-                                if (Number.isFinite(parsed)) {
-                                  setStraightenDeg(Math.max(-45, Math.min(45, Math.round(parsed * 10) / 10)));
-                                } else {
-                                  setStraightenDeg(0);
+                                const raw = e.target.value;
+                                setStraightenDraft(raw);
+                                const parsed = parseStraightenDraft(raw);
+                                if (parsed !== null) {
+                                  setStraightenDeg(parsed);
+                                }
+                              }}
+                              onBlur={() => {
+                                const committed = commitStraightenDraft(straightenDraft, straightenDeg);
+                                setStraightenDeg(committed.value);
+                                setStraightenDraft(committed.draft);
+                              }}
+                              onKeyDown={e => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  const committed = commitStraightenDraft(straightenDraft, straightenDeg);
+                                  setStraightenDeg(committed.value);
+                                  setStraightenDraft(committed.draft);
+                                } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                                  e.preventDefault();
+                                  const step = e.shiftKey ? 1 : 0.1;
+                                  const delta = e.key === "ArrowUp" ? step : -step;
+                                  const next = clampStraightenDeg(straightenDeg + delta);
+                                  setStraightenDeg(next);
+                                  setStraightenDraft(String(next));
                                 }
                               }}
                             />
@@ -12915,7 +13132,11 @@ export default function App() {
                           step={0.1}
                           value={straightenDeg}
                           disabled={!fileName || busy}
-                          onChange={e => setStraightenDeg(parseFloat(e.target.value))}
+                          onChange={e => {
+                            const next = clampStraightenDeg(parseFloat(e.target.value));
+                            setStraightenDeg(next);
+                            setStraightenDraft(String(next));
+                          }}
                         />
                         <button
                           type="button"
@@ -12965,6 +13186,11 @@ export default function App() {
                             Transparent
                           </button>
                         </div>
+                        {edgeFill === "ai-fill" && hasGeometryDraft && (
+                          <div className="hint-text" role="status">
+                            AI Fill runs when you click Apply; direct Export leaves exposed corners transparent.
+                          </div>
+                        )}
                       </div>
 
                       <div className="geo-subgroup">
@@ -13028,11 +13254,24 @@ export default function App() {
                         <button
                           type="button"
                           className={`subtle small-btn geo-before-btn ${geometryShowBefore ? "active" : ""}`}
+                          aria-pressed={geometryShowBefore}
                           disabled={!fileName || busy || !hasGeometryDraft}
                           onPointerDown={() => setGeometryShowBefore(true)}
                           onPointerUp={() => setGeometryShowBefore(false)}
                           onPointerLeave={() => setGeometryShowBefore(false)}
                           onPointerCancel={() => setGeometryShowBefore(false)}
+                          onKeyDown={e => {
+                            if (e.key === " " || e.key === "Enter") {
+                              e.preventDefault();
+                              setGeometryShowBefore(true);
+                            }
+                          }}
+                          onKeyUp={e => {
+                            if (e.key === " " || e.key === "Enter") {
+                              e.preventDefault();
+                              setGeometryShowBefore(false);
+                            }
+                          }}
                           onBlur={() => setGeometryShowBefore(false)}
                         >
                           Before
@@ -15393,6 +15632,83 @@ export default function App() {
           </div>
         </div>
       )}
+      {pendingCardinalTransform && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setPendingCardinalTransform(null)}
+        >
+          <div
+            className="modal-card confirm-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="uncommitted-geometry-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <strong id="uncommitted-geometry-title">Uncommitted Rotate &amp; Perspective draft</strong>
+              <button
+                type="button"
+                className="subtle small-btn"
+                onClick={() => setPendingCardinalTransform(null)}
+                aria-label="Close dialog"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="confirm-modal-body">
+              <p>
+                You have uncommitted geometry changes. Apply them before running {pendingCardinalTransform.label}, or discard the draft?
+              </p>
+            </div>
+            <div className="modal-foot">
+              <div className="confirm-modal-actions">
+                <button
+                  type="button"
+                  className="subtle small-btn"
+                  onClick={() => setPendingCardinalTransform(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="subtle small-btn danger-link"
+                  onClick={() => {
+                    const pending = pendingCardinalTransform;
+                    setPendingCardinalTransform(null);
+                    if (pending.kind === "rotate") {
+                      executeRotate(pending.deg);
+                    } else {
+                      executeFlip(pending.h, pending.v);
+                    }
+                  }}
+                >
+                  {pendingCardinalTransform.kind === "rotate" ? "Discard & rotate" : "Discard & flip"}
+                </button>
+                <button
+                  type="button"
+                  className="primary small-btn"
+                  disabled={busy || Boolean(geometryError)}
+                  onClick={() => {
+                    const pending = pendingCardinalTransform;
+                    setPendingCardinalTransform(null);
+                    void (async () => {
+                      const applied = await applyGeometry();
+                      if (!applied) return;
+                      if (pending.kind === "rotate") {
+                        executeRotate(pending.deg);
+                      } else {
+                        executeFlip(pending.h, pending.v);
+                      }
+                    })();
+                  }}
+                >
+                  {pendingCardinalTransform.kind === "rotate" ? "Apply & rotate" : "Apply & flip"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       <ProjectsDrawer
         open={showProjectsDrawer}
         returnFocusRef={projectsToggleBtnRef}
@@ -15419,6 +15735,7 @@ export default function App() {
               id={statusToast.id}
               message={statusToast.message}
               tone={statusToast.tone}
+              timingMode={statusToastTimingMode}
               onDismiss={() => setStatusToast(null)}
             />
           )}
@@ -15471,20 +15788,41 @@ export default function App() {
       )}
 
       {showExport && exportSource && (
-        <ExportModal
-          sourceCanvas={exportSource}
-          originalBlob={docRef.current?.original.blob ?? null}
-          initialCompareActive={showResult}
-          initialCompareLayout={compareLayout}
-          initialSplitPct={split}
-          defaultName={fileName}
-          sourceHasTransparency={exportSourceHasTransparency}
-          metadata={sourceMetadata}
-          metadataPolicy={metadataPolicy}
-          onMetadataPolicyChange={setMetadataPolicy}
-          onClose={() => setShowExport(false)}
-          onSaveProjectArchive={exportCurrentProjectArchive}
-        />
+        <>
+          <ExportModal
+            sourceCanvas={exportSource}
+            originalBlob={docRef.current?.original.blob ?? null}
+            initialCompareActive={showResult}
+            initialCompareLayout={compareLayout}
+            initialSplitPct={split}
+            defaultName={fileName}
+            sourceHasTransparency={exportSourceHasTransparency}
+            metadata={sourceMetadata}
+            metadataPolicy={metadataPolicy}
+            onMetadataPolicyChange={setMetadataPolicy}
+            onClose={() => setShowExport(false)}
+            onSaveProjectArchive={exportCurrentProjectArchive}
+          />
+          {hasGeometryPreview && edgeFill === "ai-fill" && (
+            <div
+              className="status-toast status-toast--warning"
+              role="alert"
+              style={{
+                position: "fixed",
+                top: 16,
+                left: "50%",
+                transform: "translateX(-50%)",
+                zIndex: 60
+              }}
+            >
+              <div className="status-toast-body">
+                <span className="status-toast-msg">
+                  AI Fill corner inpainting requires clicking Apply in Rotate &amp; Perspective first; exposed corners remain transparent in this export.
+                </span>
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {pendingSwitch && (

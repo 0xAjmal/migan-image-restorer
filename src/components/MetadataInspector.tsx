@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ExportFormat } from "../utils/exportImage";
 import type { ExtractedMetadata, MetadataPolicy } from "../utils/imageMetadata";
 
@@ -9,6 +9,7 @@ interface MetadataInspectorProps {
   format?: ExportFormat;
   collapsible?: boolean;
   defaultOpen?: boolean;
+  autoFocusClose?: boolean;
   onClose?: () => void;
   className?: string;
 }
@@ -34,10 +35,18 @@ export function MetadataInspector({
   format,
   collapsible = true,
   defaultOpen = true,
+  autoFocusClose = false,
   onClose,
   className
 }: MetadataInspectorProps) {
   const [open, setOpen] = useState(defaultOpen);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!collapsible && autoFocusClose) {
+      closeBtnRef.current?.focus();
+    }
+  }, [collapsible, autoFocusClose]);
   const summary = metadata?.summary;
   const hasAnyTags = Boolean(
     summary &&
@@ -84,6 +93,7 @@ export function MetadataInspector({
           <span className="metadata-inspector-title">Metadata Inspector</span>
           {onClose && (
             <button
+              ref={closeBtnRef}
               type="button"
               className="subtle small-btn"
               onClick={onClose}
