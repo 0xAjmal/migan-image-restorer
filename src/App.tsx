@@ -9,7 +9,11 @@ import { HistogramView } from "./components/HistogramView";
 import { HslPanel } from "./components/HslPanel";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
 import { MetadataInspector } from "./components/MetadataInspector";
-import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
+import {
+  ModelCachePopover,
+  type ModelDownloadOptions,
+  type ModelDownloadProgress
+} from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
 import { resolveReturnFocusTarget } from "./utils/focusTrap";
 import { usePopoverDismiss } from "./utils/usePopoverDismiss";
@@ -8633,8 +8637,9 @@ export default function App() {
 
   async function downloadModel(
     modelKey: ModelKey,
-    onProgress?: (info: ModelDownloadProgress) => void
-  ): Promise<void> {
+    onProgress?: (info: ModelDownloadProgress) => void,
+    options?: ModelDownloadOptions
+  ): Promise<number | null> {
     const ortPath = new URL("ort/", window.location.href).href;
     const modelName = MODEL_CATALOG[modelKey]?.displayName ?? MODEL_CATALOG[modelKey]?.name ?? modelKey;
     setPrefetchingModel(true);
@@ -8642,7 +8647,7 @@ export default function App() {
     setProgress(null);
     setMessage(formatModelDownloadStatus(modelName, 0, 0).message);
     try {
-      await getRequestController().run<boolean>(
+      const sizeBytes = await getRequestController().run<number | null>(
         { type: "prefetchModel", ortPath, modelKey },
         [],
         {
@@ -8666,15 +8671,20 @@ export default function App() {
               return undefined;
             }
             if (msg.type === "modelPrefetched") {
-              return true;
+              return typeof msg.sizeBytes === "number" && Number.isFinite(msg.sizeBytes) && msg.sizeBytes >= 0
+                ? msg.sizeBytes
+                : null;
             }
             return undefined;
           }
         }
       );
-      setModelCacheRefreshToken(t => t + 1);
+      if (!options?.suppressCacheRefresh) {
+        setModelCacheRefreshToken(t => t + 1);
+      }
       setStatus("ready");
       setMessage(`Cached ${modelName} for offline use.`);
+      return sizeBytes;
     } catch (err) {
       if (isAbortError(err)) {
         setStatus("ready");
