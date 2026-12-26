@@ -74,14 +74,6 @@ export const NITRO_TOTAL_BYTES =
   NITRO_ASSETS.lutVocab.maxBytes +
   NITRO_ASSETS.tokenizer.maxBytes;
 
-export const NITRO_STYLE_PRESETS = [
-  { id: "none", label: "None", suffix: "" },
-  { id: "photorealistic", label: "Photo", suffix: ", photorealistic" },
-  { id: "cinematic", label: "Cinematic", suffix: ", cinematic" },
-  { id: "watercolor", label: "Watercolor", suffix: ", watercolor" },
-  { id: "minimalist", label: "Minimalist", suffix: ", minimalist" }
-] as const;
-
 export const NITRO_STEP_OPTIONS = [4, 6, 8] as const;
 
 export function buildFlowMatchSchedule(steps: number): {
@@ -101,9 +93,76 @@ export function buildFlowMatchSchedule(steps: number): {
   return { timesteps, sigmas };
 }
 
-export const NITRO_EXAMPLE_PROMPTS = [
-  "a red ceramic vase with sunflowers on a wooden table, soft morning sunlight",
-  "a happy corgi sitting on fresh snow under an aurora sky, cinematic",
-  "a ceramic teacup beside fresh lavender in a sunlit meadow, minimalist",
-  "a futuristic greenhouse inside a misty pine forest, photorealistic"
+export interface NitroPromptPreset {
+  id: string;
+  label: string;
+  prompt: string;
+}
+
+export interface NitroStylePreset {
+  id: string;
+  label: string;
+  suffix: string;
+}
+
+export const NITRO_PROMPT_PRESETS: readonly NitroPromptPreset[] = [
+  {
+    id: "pine-greenhouse",
+    label: "Pine Greenhouse",
+    prompt: "a futuristic greenhouse inside a misty pine forest, photorealistic"
+  },
+  {
+    id: "sunset-lighthouse",
+    label: "Sunset Lighthouse",
+    prompt: "a coastal lighthouse on rocky cliffs at golden sunset, dramatic sky"
+  },
+  {
+    id: "lavender-teacup",
+    label: "Lavender Teacup",
+    prompt: "a ceramic teacup beside fresh lavender in a sunlit meadow, minimalist"
+  },
+  {
+    id: "aurora-corgi",
+    label: "Aurora Corgi",
+    prompt: "a fluffy corgi sitting on snowy hills under glowing green northern lights"
+  }
 ] as const;
+
+export const NITRO_EXAMPLE_PROMPTS: readonly string[] = NITRO_PROMPT_PRESETS.map(
+  preset => preset.prompt
+);
+
+export const NITRO_STYLE_PRESETS: readonly NitroStylePreset[] = [
+  { id: "photorealistic", label: "Photorealistic", suffix: "photorealistic" },
+  { id: "watercolor", label: "Watercolor", suffix: "watercolor" },
+  { id: "minimalist", label: "Minimalist", suffix: "minimalist" },
+  { id: "cinematic", label: "Cinematic", suffix: "cinematic" }
+] as const;
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function hasStyleInPrompt(prompt: string, suffix: string): boolean {
+  const escaped = escapeRegex(suffix.trim());
+  if (!escaped) return false;
+  return new RegExp(`(^|[,\\s])${escaped}($|[,\\s])`, "i").test(prompt);
+}
+
+export function toggleStyleInPrompt(prompt: string, suffix: string): string {
+  const cleanSuffix = suffix.trim();
+  if (!cleanSuffix) return prompt;
+  if (hasStyleInPrompt(prompt, cleanSuffix)) {
+    const escaped = escapeRegex(cleanSuffix);
+    const removed = prompt
+      .replace(new RegExp(`(?:\\s*,\\s*|\\s+)${escaped}(?=$|\\s*,|\\s)`, "gi"), "")
+      .replace(new RegExp(`^${escaped}(?:\\s*,\\s*|\\s+)?`, "gi"), "")
+      .replace(/\s*,\s*,+\s*/g, ", ")
+      .replace(/^\s*,\s*|\s*,\s*$/g, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+    return removed;
+  }
+  const trimmed = prompt.trim().replace(/,+\s*$/, "").trim();
+  return trimmed ? `${trimmed}, ${cleanSuffix}` : cleanSuffix;
+}
