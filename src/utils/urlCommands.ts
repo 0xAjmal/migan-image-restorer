@@ -283,7 +283,7 @@ export function getSeoMetaForState(state: {
   }
   if (state.workspace === "generate") {
     return {
-      title: `Text-to-Image Generator (Nitro-E) — ${APP_BRAND_NAME}`,
+      title: `Text-to-Image Generator (MiniT2I & Nitro-E) — ${APP_BRAND_NAME}`,
       description: "Generate 512×512 images from text prompts privately in your browser with local WebGPU and WASM."
     };
   }

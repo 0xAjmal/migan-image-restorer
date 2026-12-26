@@ -63,7 +63,10 @@ describe("GenerateWorkspace", () => {
     expect(html).not.toContain('data-testid="generate-history-strip"');
     expect(html).not.toContain('aria-label="Canvas view mode"');
 
-    expect(html).toContain("10 / 128 tokens");
+    expect(html).toContain("10 / 256 tokens");
+    expect(html).toContain('aria-label="Generation model"');
+    expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB)");
+    expect(html).toContain("Nitro-E 512px (Backup · ~605 MB)");
     expect(html).toContain("Pine Greenhouse");
     expect(html).toContain("Sunset Lighthouse");
     expect(html).toContain("Lavender Teacup");
@@ -140,13 +143,23 @@ describe("GenerateWorkspace", () => {
       resolve(__dirname, "../worker/nitroWorker.ts"),
       "utf8"
     );
-    const encodeIdx = workerSrc.indexOf("encodePromptFromLut(");
-    const loopIdx = workerSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
-    const embedIdx = workerSrc.indexOf("const embedTensor = new ort.Tensor(");
+    const handleGenSrc = workerSrc.slice(workerSrc.indexOf("async function handleGenerate("));
+    const encodeIdx = handleGenSrc.indexOf("encodePromptFromLut(");
+    const loopIdx = handleGenSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
+    const embedIdx = handleGenSrc.indexOf("const embedTensor = new ort.Tensor(");
 
     expect(encodeIdx).toBeGreaterThan(-1);
     expect(embedIdx).toBeGreaterThan(encodeIdx);
     expect(loopIdx).toBeGreaterThan(embedIdx);
+
+    const miniSrc = workerSrc.slice(
+      workerSrc.indexOf("async function handleMiniT2iGenerate("),
+      workerSrc.indexOf("async function ensureSessions(")
+    );
+    const miniEncodeIdx = miniSrc.indexOf("minit2iTokenizer!.encodePadded(");
+    const miniLoopIdx = miniSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
+    expect(miniEncodeIdx).toBeGreaterThan(-1);
+    expect(miniLoopIdx).toBeGreaterThan(miniEncodeIdx);
   });
 
   it("preserves NITRO_EXAMPLE_PROMPTS as a string array matching NITRO_PROMPT_PRESETS", () => {

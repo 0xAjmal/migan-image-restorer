@@ -31,6 +31,15 @@ import {
   sanitizeVariationCount,
   type VariationCount
 } from "../utils/generateHistory";
+import {
+  DEFAULT_GENERATE_MODEL,
+  MINIT2I_ASSETS,
+  MINIT2I_PROMPT_LENGTH,
+  MINIT2I_RESOLUTION,
+  generateMiniT2iNoise,
+  type GenerateModelId
+} from "../utils/minit2iConfig";
+import { T5Tokenizer, type T5VocabEntry } from "../utils/t5Tokenizer";
 import { verifyIntegrity } from "../utils/sha256";
 
 type NitroRequest =
@@ -41,9 +50,10 @@ type NitroRequest =
       seed: number;
       steps?: number;
       engine: InferenceEngine;
+      model?: GenerateModelId;
       variations?: VariationCount;
     }
-  | { type: "validatePrompt"; requestId: number; prompt: string }
+  | { type: "validatePrompt"; requestId: number; prompt: string; model?: GenerateModelId }
   | { type: "cancel"; requestId: number }
   | { type: "clearSessions" };
 
@@ -83,6 +93,10 @@ let ditSession: ort.InferenceSession | null = null;
 let ditEngine: InferenceEngine | null = null;
 let vaeSession: ort.InferenceSession | null = null;
 let vaeEngine: InferenceEngine | null = null;
+let minit2iSession: ort.InferenceSession | null = null;
+let minit2iEngine: InferenceEngine | null = null;
+let minit2iTokenizer: T5Tokenizer | null = null;
+let minit2iWebGpuFailed = false;
 
 function isCancelled(requestId: number): boolean {
   return cancelledRequestIds.has(requestId) || latestGenerateRequestId !== requestId;
@@ -367,10 +381,182 @@ async function createSessionWithFallback(
 
 let ditWebGpuFailed = false;
 
+async function releaseNitroSessions(): Promise<void> {
+  await ditSession?.release().catch(() => undefined);
+  await vaeSession?.release().catch(() => undefined);
+  ditSession = null;
+  ditEngine = null;
+  vaeSession = null;
+  vaeEngine = null;
+}
+
+async function releaseMiniT2iSession(): Promise<void> {
+  await minit2iSession?.release().catch(() => undefined);
+  minit2iSession = null;
+  minit2iEngine = null;
+}
+
+async function ensureMiniT2iSession(
+  requestId: number,
+  preferredEngine: InferenceEngine
+): Promise<InferenceEngine> {
+  if (!minit2iTokenizer) {
+    const vocabBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.vocab, requestId);
+    const vocab = JSON.parse(new TextDecoder("utf-8").decode(vocabBuf)) as T5VocabEntry[];
+    minit2iTokenizer = new T5Tokenizer(vocab);
+  }
+
+  const targetEngine: InferenceEngine =
+    preferredEngine === "webgpu" && minit2iWebGpuFailed ? "wasm" : preferredEngine;
+
+  if (minit2iSession && minit2iEngine === targetEngine) {
+    return minit2iEngine;
+  }
+
+  await releaseNitroSessions();
+  await releaseMiniT2iSession();
+
+  const graphBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.graph, requestId);
+  const weightsBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.weights, requestId);
+  postProgress(
+    requestId,
+    "loading",
+    `Loading MiniT2I-B-16-MF (${targetEngine.toUpperCase()})...`,
+    null
+  );
+
+  configureOrt();
+  const attempts: InferenceEngine[] =
+    targetEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
+  let lastErr: unknown;
+  for (const ep of attempts) {
+    try {
+      const session = await ort.InferenceSession.create(new Uint8Array(graphBuf), {
+        executionProviders: [ep],
+        externalData: [{ path: "minit2i.onnx.data", data: new Uint8Array(weightsBuf) }],
+        graphOptimizationLevel: "all"
+      });
+      if (targetEngine === "webgpu" && ep === "wasm") {
+        minit2iWebGpuFailed = true;
+      }
+      minit2iSession = session;
+      minit2iEngine = ep;
+      return ep;
+    } catch (err) {
+      lastErr = err;
+      if (ep === "webgpu") {
+        minit2iWebGpuFailed = true;
+        continue;
+      }
+    }
+  }
+  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+  throw new Error(`Failed to initialize MiniT2I-B-16-MF: ${msg}`);
+}
+
+async function handleMiniT2iGenerate(
+  requestId: number,
+  prompt: string,
+  seed: number,
+  engine: InferenceEngine,
+  variations: VariationCount = 1
+): Promise<void> {
+  const batchStartedAt = performance.now();
+  const variationTotal = sanitizeVariationCount(variations);
+  const variationSeeds = computeVariationSeeds(seed, variationTotal);
+
+  const activeEngine = await ensureMiniT2iSession(requestId, engine);
+  if (isCancelled(requestId)) return;
+
+  postProgress(requestId, "encoding", "Tokenizing prompt with FLAN-T5...", null);
+  const encoded = minit2iTokenizer!.encodePadded(prompt, MINIT2I_PROMPT_LENGTH);
+
+  for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++) {
+    if (isCancelled(requestId)) return;
+
+    const variationStartedAt = performance.now();
+    const variationSeed = variationSeeds[variationIndex];
+    const pct = Math.min(95, Math.max(5, Math.round(((variationIndex + 0.15) / variationTotal) * 100)));
+    const prefix = variationTotal > 1 ? `Variation ${variationIndex + 1} of ${variationTotal} · ` : "";
+    postProgress(
+      requestId,
+      "sampling",
+      `${prefix}Generating 512×512 (4-step MeanFlow, ${activeEngine.toUpperCase()})...`,
+      pct,
+      1,
+      1,
+      variationIndex,
+      variationTotal
+    );
+
+    const idsTensor = new ort.Tensor("int64", encoded.ids, [1, MINIT2I_PROMPT_LENGTH]);
+    const maskTensor = new ort.Tensor("int64", encoded.mask, [1, MINIT2I_PROMPT_LENGTH]);
+    const noiseTensor = new ort.Tensor("float32", generateMiniT2iNoise(variationSeed), [
+      1,
+      3,
+      MINIT2I_RESOLUTION,
+      MINIT2I_RESOLUTION
+    ]);
+    let outTensor: ort.Tensor | undefined;
+    let rgba: Uint8ClampedArray;
+    try {
+      const outputs = await minit2iSession!.run({
+        input_ids: idsTensor,
+        attention_mask: maskTensor,
+        noise: noiseTensor
+      });
+      outTensor = outputs.image ?? outputs[minit2iSession!.outputNames[0]];
+      const rawImage = (await outTensor.getData()) as Float32Array;
+      rgba = chwToRgba(rawImage, MINIT2I_RESOLUTION, MINIT2I_RESOLUTION);
+    } finally {
+      idsTensor.dispose();
+      maskTensor.dispose();
+      noiseTensor.dispose();
+      outTensor?.dispose();
+    }
+
+    if (isCancelled(requestId)) return;
+    const elapsedMs = Math.round(performance.now() - variationStartedAt);
+    const batchElapsedMs = Math.round(performance.now() - batchStartedAt);
+    self.postMessage(
+      {
+        type: "result",
+        requestId,
+        modelUsed: "minit2i",
+        variationIndex,
+        variationTotal,
+        seed: variationSeed,
+        width: MINIT2I_RESOLUTION,
+        height: MINIT2I_RESOLUTION,
+        rgba,
+        engineUsed: activeEngine,
+        vaeEngineUsed: activeEngine,
+        ditMs: elapsedMs,
+        decodeMs: 0,
+        elapsedMs,
+        batchElapsedMs,
+        matchedTokens: encoded.tokenCount,
+        matchedWholeWords: encoded.tokenCount,
+        unmatchedWords: []
+      },
+      { transfer: [rgba.buffer] }
+    );
+  }
+
+  if (isCancelled(requestId)) return;
+  self.postMessage({
+    type: "done",
+    requestId,
+    variationTotal,
+    elapsedMs: Math.round(performance.now() - batchStartedAt)
+  });
+}
+
 async function ensureSessions(
   requestId: number,
   preferredEngine: InferenceEngine
 ): Promise<InferenceEngine> {
+  await releaseMiniT2iSession();
   const targetEngine: InferenceEngine =
     preferredEngine === "webgpu" && ditWebGpuFailed ? "wasm" : preferredEngine;
   let effectiveEngine: InferenceEngine = targetEngine;
@@ -613,6 +799,7 @@ async function handleGenerate(
         {
           type: "result",
           requestId,
+          modelUsed: "nitro-e",
           variationIndex,
           variationTotal,
           seed: variationSeed,
@@ -650,7 +837,7 @@ export interface NitroWorkerRuntime {
   cancel: (requestId: number) => void;
   markLatestGenerate: (requestId: number) => void;
   clearSessions: () => Promise<void>;
-  validatePrompt: (requestId: number, prompt: string) => Promise<void>;
+  validatePrompt: (requestId: number, prompt: string, model?: GenerateModelId) => Promise<void>;
   generate: (msg: Extract<NitroRequest, { type: "generate" }>) => Promise<void>;
 }
 
@@ -670,7 +857,7 @@ export function createNitroWorkerMessageHandler(runtime: NitroWorkerRuntime) {
     }
 
     if (msg.type === "validatePrompt") {
-      void runtime.enqueue(() => runtime.validatePrompt(msg.requestId, msg.prompt));
+      void runtime.enqueue(() => runtime.validatePrompt(msg.requestId, msg.prompt, msg.model));
       return;
     }
 
@@ -697,14 +884,20 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
       latestGenerateRequestId = requestId;
     },
     clearSessions: async () => {
-      await ditSession?.release().catch(() => undefined);
-      await vaeSession?.release().catch(() => undefined);
-      ditSession = null;
-      ditEngine = null;
-      vaeSession = null;
-      vaeEngine = null;
+      await releaseNitroSessions();
+      await releaseMiniT2iSession();
     },
-    validatePrompt: async (requestId, prompt) => {
+    validatePrompt: async (requestId, prompt, model = DEFAULT_GENERATE_MODEL) => {
+      if (model === "minit2i") {
+        self.postMessage({
+          type: "promptValidation",
+          requestId,
+          available: false,
+          unmatchedWords: [],
+          tokenCount: 0
+        });
+        return;
+      }
       try {
         const hasVocab = await loadCachedVocabsOnly();
         if (!hasVocab || !cachedVocab) {
@@ -746,14 +939,25 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
         return;
       }
       try {
-        await handleGenerate(
-          msg.requestId,
-          msg.prompt,
-          msg.seed,
-          msg.engine,
-          sanitizeVariationCount(msg.variations),
-          msg.steps
-        );
+        const model = msg.model ?? DEFAULT_GENERATE_MODEL;
+        if (model === "minit2i") {
+          await handleMiniT2iGenerate(
+            msg.requestId,
+            msg.prompt,
+            msg.seed,
+            msg.engine,
+            sanitizeVariationCount(msg.variations)
+          );
+        } else {
+          await handleGenerate(
+            msg.requestId,
+            msg.prompt,
+            msg.seed,
+            msg.engine,
+            sanitizeVariationCount(msg.variations),
+            msg.steps
+          );
+        }
       } catch (err) {
         if (isCancelled(msg.requestId)) return;
         const message = err instanceof Error ? err.message : String(err);
