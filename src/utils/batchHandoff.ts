@@ -1,4 +1,5 @@
 import { isBatchItemOutdated, type BatchQueueItem } from "./batchRunner";
+import { extractLeafFilename } from "./zipPackager";
 
 /**
  * Resolves the File to open in Studio for a batch queue item.
@@ -15,7 +16,7 @@ export function resolveBatchItemStudioFile(
     !isBatchItemOutdated(item, currentRecipeHash);
 
   if (isFreshDone && item.outputBlob) {
-    const fileName = item.outputName || item.name;
+    const fileName = extractLeafFilename(item.outputName || item.name);
     const mimeType = item.outputBlob.type || item.file.type || "image/png";
     return new File([item.outputBlob], fileName, { type: mimeType });
   }

@@ -1,15 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   buildDeterministicOutputName,
+  buildTemplatedOutputPath,
   CRC_CHUNK_SIZE,
   crc32,
   crc32Finalize,
   crc32Update,
   createZipBlob,
   deduplicateFilenames,
+  extractLeafFilename,
   MAX_ZIP_ENTRIES,
+  MAX_ZIP_PATH_DEPTH,
+  MAX_ZIP_PATH_LENGTH,
   readZipBlob,
   readZipBlobEntries,
+  sanitizePathSegment,
+  sanitizeZipEntryPath,
   YIELD_BUDGET_MS
 } from "./zipPackager";
 
@@ -574,5 +580,152 @@ describe("zipPackager", () => {
     await expect(readZipBlobEntries(zipBlob, { maxTotalExtractedBytes: 1024 })).rejects.toThrow(
       /maximum total extracted size/i
     );
+  });
+
+  it("sanitizes individual path segments and rejects traversal or empty segments", () => {
+    expect(sanitizePathSegment("..")).toBe("");
+    expect(sanitizePathSegment(".")).toBe("");
+    expect(sanitizePathSegment("...leading-dots...")).toBe("leading-dots");
+    expect(sanitizePathSegment("a<b>c:d\"e/f\\g|h?i*j\x00\x1f")).toBe("abcdefghij");
+    expect(sanitizePathSegment("   ")).toBe("");
+  });
+
+  it("builds templated output paths with all dynamic tokens and nested subfolders", () => {
+    const fixedDate = new Date(2026, 11, 13); // 2026-12-13 local
+    expect(
+      buildTemplatedOutputPath({
+        originalName: "product-shot.jpg",
+        template: "{date}/{preset}/{name}_{seq}_{w}x{h}",
+        format: "image/webp",
+        queueIndex: 0,
+        sequenceStart: 1,
+        sequencePad: 3,
+        date: fixedDate,
+        presetName: "E-commerce Cutout",
+        width: 1080,
+        height: 1080
+      })
+    ).toBe("2026-12-13/e-commerce-cutout/product-shot_001_1080x1080.webp");
+
+    // Falls back to "custom" when no preset is active and respects {format} token
+    expect(
+      buildTemplatedOutputPath({
+        originalName: "hero.png",
+        template: "{preset}/{name}_{seq}.{format}",
+        format: "image/jpeg",
+        queueIndex: 4,
+        sequenceStart: 10,
+        sequencePad: 4,
+        date: fixedDate,
+        width: 800,
+        height: 600
+      })
+    ).toBe("custom/hero_0014.jpg");
+  });
+
+  it("falls back to image when template resolves to an empty filename leaf", () => {
+    expect(
+      buildTemplatedOutputPath({
+        originalName: "shot.png",
+        template: "folder/",
+        format: "image/webp",
+        queueIndex: 0
+      })
+    ).toBe("folder/image.webp");
+
+    expect(
+      buildTemplatedOutputPath({
+        originalName: "shot.png",
+        template: "",
+        format: "image/png",
+        queueIndex: 0
+      })
+    ).toBe("image.png");
+  });
+
+  it("sanitizes malformed traversal paths, backslashes, excessive nesting depth, and path length", () => {
+    expect(
+      buildTemplatedOutputPath({
+        originalName: "photo.png",
+        template: "../../etc/{name}",
+        format: "image/webp",
+        queueIndex: 0
+      })
+    ).toBe("etc/photo.webp");
+
+    expect(
+      buildTemplatedOutputPath({
+        originalName: "photo.png",
+        template: "a//b\\c/{name}",
+        format: "image/webp",
+        queueIndex: 0
+      })
+    ).toBe("a/b/c/photo.webp");
+
+    // Max subfolder depth capped at 4
+    const deep = buildTemplatedOutputPath({
+      originalName: "photo.png",
+      template: "l1/l2/l3/l4/l5/l6/{name}",
+      format: "image/webp",
+      queueIndex: 0
+    });
+    expect(deep).toBe("l1/l2/l3/l4/photo.webp");
+    expect(deep.split("/").length - 1).toBe(MAX_ZIP_PATH_DEPTH);
+
+    // Max path length capped at 200 characters while preserving extension
+    const longTemplate = `${"dir".repeat(20)}/${"sub".repeat(20)}/{name}_${"x".repeat(120)}`;
+    const longPath = buildTemplatedOutputPath({
+      originalName: "long-filename-sample.png",
+      template: longTemplate,
+      format: "image/webp",
+      queueIndex: 0
+    });
+    expect(longPath.length).toBeLessThanOrEqual(MAX_ZIP_PATH_LENGTH);
+    expect(longPath.endsWith(".webp")).toBe(true);
+    expect(longPath.startsWith("/")).toBe(false);
+    expect(longPath.includes("\\")).toBe(false);
+  });
+
+  it("deduplicates colliding subfolder paths case-insensitively inside the leaf filename", () => {
+    expect(
+      deduplicateFilenames([
+        "2026-12-13/catalog/item.webp",
+        "2026-12-13/catalog/item.webp",
+        "2026-12-13/CATALOG/ITEM.webp",
+        "2026-12-13/other/item.webp",
+        "v1.2/noext",
+        "v1.2/noext"
+      ])
+    ).toEqual([
+      "2026-12-13/catalog/item.webp",
+      "2026-12-13/catalog/item-2.webp",
+      "2026-12-13/CATALOG/ITEM-3.webp",
+      "2026-12-13/other/item.webp",
+      "v1.2/noext",
+      "v1.2/noext-2"
+    ]);
+  });
+
+  it("extracts only the sanitized leaf filename for single-item downloads", () => {
+    expect(extractLeafFilename("2026-12-13/ecommerce/product_001.webp")).toBe("product_001.webp");
+    expect(extractLeafFilename("a\\b\\shot.png")).toBe("shot.png");
+    expect(extractLeafFilename("folder/")).toBe("image");
+    expect(extractLeafFilename("../..")).toBe("image");
+  });
+
+  it("sanitizes and preserves nested subfolder paths inside createZipBlob", async () => {
+    const zipBlob = await createZipBlob([
+      { name: "2026-12-13/preset/item_001.webp", blob: new Blob([new TextEncoder().encode("one")]) },
+      { name: "2026-12-13/preset/item_001.webp", blob: new Blob([new TextEncoder().encode("two")]) },
+      { name: "../../etc/passwd.webp", blob: new Blob([new TextEncoder().encode("three")]) }
+    ]);
+
+    const entries = await readZipBlob(zipBlob);
+    expect(Array.from(entries.keys())).toEqual([
+      "2026-12-13/preset/item_001.webp",
+      "2026-12-13/preset/item_001-2.webp",
+      "etc/passwd.webp"
+    ]);
+    expect(sanitizeZipEntryPath("/leading/slash/file.png")).toBe("leading/slash/file.png");
   });
 });

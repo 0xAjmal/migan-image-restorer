@@ -33,7 +33,11 @@ import {
   type ResizeMode
 } from "./imageOps";
 import { ensureLutHydrated } from "./lutStorage";
-import { buildDeterministicOutputName, deduplicateFilenames } from "./zipPackager";
+import {
+  buildTemplatedOutputPath,
+  DEFAULT_NAMING_TEMPLATE,
+  deduplicateFilenames
+} from "./zipPackager";
 
 export const BATCH_MAX_SOURCE_PIXELS = 64_000_000;
 export const BATCH_MAX_OUTPUT_PIXELS = 64_000_000;
@@ -132,6 +136,9 @@ export interface BatchRecipe {
     quality: number;
     targetKb: string;
     suffix: string;
+    namingTemplate: string;
+    sequenceStart: number;
+    sequencePad: number;
     bgMode: BatchBgMode;
     customBg: string;
     metadataPolicy: MetadataPolicy;
@@ -196,6 +203,9 @@ export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
     quality: 90,
     targetKb: "",
     suffix: "-restored",
+    namingTemplate: DEFAULT_NAMING_TEMPLATE,
+    sequenceStart: 1,
+    sequencePad: 3,
     bgMode: "transparent",
     customBg: "#f4f4f5",
     metadataPolicy: DEFAULT_METADATA_POLICY
@@ -393,21 +403,77 @@ export function computeWatermarkLogoDigest(logoDataUrl: string): string {
  * Synchronous, deterministic, dependency-free hash of a BatchRecipe.
  * Recursively serializes every recipe field in canonical sorted-key order and produces a 16-char hex digest.
  * Substitutes the cached digest for watermark.logoDataUrl so hashing stays O(1) with respect to logo size.
+ * Excludes export naming template/sequence fields so renaming does not mark encoded outputs outdated.
  */
 export function computeRecipeHash(recipe: BatchRecipe): string {
   const logoDataUrl = recipe.watermark?.logoDataUrl;
-  const recipeForHash =
-    typeof logoDataUrl === "string" && logoDataUrl.length > 0
+  const exportWithoutNaming = recipe.export
+    ? {
+        format: recipe.export.format,
+        quality: recipe.export.quality,
+        targetKb: recipe.export.targetKb,
+        suffix: recipe.export.suffix,
+        bgMode: recipe.export.bgMode,
+        customBg: recipe.export.customBg,
+        metadataPolicy: recipe.export.metadataPolicy
+      }
+    : recipe.export;
+  const recipeForHash = {
+    ...recipe,
+    export: exportWithoutNaming,
+    ...(typeof logoDataUrl === "string" && logoDataUrl.length > 0
       ? {
-          ...recipe,
           watermark: {
             ...recipe.watermark,
             logoDataUrl: computeWatermarkLogoDigest(logoDataUrl)
           }
         }
-      : recipe;
+      : {})
+  };
   const canonical = JSON.stringify(canonicalizeValue(recipeForHash));
   return hashStringHex16(canonical);
+}
+
+export interface ResolveBatchOutputNamesOptions {
+  presetName?: string;
+  date?: Date;
+}
+
+export function resolveEffectiveNamingTemplate(exportCfg: BatchRecipe["export"]): string {
+  if (typeof exportCfg.namingTemplate === "string") {
+    return exportCfg.namingTemplate;
+  }
+  return `{name}${exportCfg.suffix ?? ""}`;
+}
+
+export function resolveBatchOutputNames(
+  allQueueItems: readonly BatchQueueItem[],
+  targetItems: readonly BatchQueueItem[],
+  recipe: BatchRecipe,
+  options?: ResolveBatchOutputNamesOptions
+): Map<string, string> {
+  const queueIndexById = new Map<string, number>();
+  allQueueItems.forEach((it, idx) => queueIndexById.set(it.id, idx));
+  const template = resolveEffectiveNamingTemplate(recipe.export);
+  const exportDate = options?.date ?? new Date();
+  const rawNames = targetItems.map((it, fallbackIdx) =>
+    buildTemplatedOutputPath({
+      originalName: it.name,
+      template,
+      format: recipe.export.format,
+      queueIndex: queueIndexById.get(it.id) ?? fallbackIdx,
+      sequenceStart: recipe.export.sequenceStart,
+      sequencePad: recipe.export.sequencePad,
+      date: exportDate,
+      presetName: options?.presetName,
+      width: it.outputWidth ?? it.width,
+      height: it.outputHeight ?? it.height
+    })
+  );
+  const uniqueNames = deduplicateFilenames(rawNames);
+  const result = new Map<string, string>();
+  targetItems.forEach((it, idx) => result.set(it.id, uniqueNames[idx]));
+  return result;
 }
 
 export function isBatchItemOutdated(item: BatchQueueItem, currentRecipeHash: string): boolean {
@@ -923,7 +989,8 @@ export class BatchQueueRunner {
     recipe: BatchRecipe,
     onItemUpdate: (itemId: string, patch: BatchItemUpdate) => void,
     signal: AbortSignal,
-    allQueueItems?: BatchQueueItem[]
+    allQueueItems?: BatchQueueItem[],
+    options?: ResolveBatchOutputNamesOptions
   ): Promise<BatchRunSummary> {
     const effectiveBg = resolveEffectiveBg(
       recipe.export.format,
@@ -962,14 +1029,19 @@ export class BatchQueueRunner {
         : Boolean(recipe.watermark.text.trim()));
     let cachedLogoImage: CanvasImageSource | null | undefined = undefined;
 
-    // Precompute deterministic output names across the entire queue
+    // Track queue positions and already-claimed output names so dynamic names resolve after encoding
     const nameSource = allQueueItems ?? items;
-    const rawNames = nameSource.map(it =>
-      buildDeterministicOutputName(it.name, recipe.export.suffix, recipe.export.format)
-    );
-    const uniqueNames = deduplicateFilenames(rawNames);
-    const outputNameById = new Map<string, string>();
-    nameSource.forEach((it, idx) => outputNameById.set(it.id, uniqueNames[idx]));
+    const queueIndexById = new Map<string, number>();
+    nameSource.forEach((it, idx) => queueIndexById.set(it.id, idx));
+    const runItemIds = new Set(items.map(it => it.id));
+    const resolvedNamesInRun: string[] = [];
+    for (const existing of nameSource) {
+      if (!runItemIds.has(existing.id) && existing.outputName) {
+        resolvedNamesInRun.push(existing.outputName);
+      }
+    }
+    const effectiveTemplate = resolveEffectiveNamingTemplate(recipe.export);
+    const exportDate = options?.date ?? new Date();
 
     let completed = 0;
     let failed = 0;
@@ -1265,9 +1337,21 @@ export class BatchQueueRunner {
         const encoded = await encodeOutputFn(workingCanvas, recipe, itemMetadata);
         if (signal.aborted) throw new BatchCancelledError();
 
-        const outputName =
-          outputNameById.get(item.id) ??
-          buildDeterministicOutputName(item.name, recipe.export.suffix, recipe.export.format);
+        const rawOutputName = buildTemplatedOutputPath({
+          originalName: item.name,
+          template: effectiveTemplate,
+          format: recipe.export.format,
+          queueIndex: queueIndexById.get(item.id) ?? 0,
+          sequenceStart: recipe.export.sequenceStart,
+          sequencePad: recipe.export.sequencePad,
+          date: exportDate,
+          presetName: options?.presetName,
+          width: encoded.width,
+          height: encoded.height
+        });
+        const deduplicatedRunNames = deduplicateFilenames([...resolvedNamesInRun, rawOutputName]);
+        const outputName = deduplicatedRunNames[deduplicatedRunNames.length - 1];
+        resolvedNamesInRun.push(outputName);
 
         onItemUpdate(item.id, {
           status: "done",

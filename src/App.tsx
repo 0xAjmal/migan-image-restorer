@@ -96,6 +96,7 @@ import {
   formatBatchEta,
   inspectFileForQueue,
   isBatchItemOutdated,
+  resolveBatchOutputNames,
   type BatchItemUpdate,
   type BatchQueueItem,
   type BatchRecipe,
@@ -378,7 +379,7 @@ import {
   ProjectArchiveError,
   serializeProjectArchive
 } from "./utils/projectArchive";
-import { createZipBlob } from "./utils/zipPackager";
+import { createZipBlob, extractLeafFilename } from "./utils/zipPackager";
 import {
   computeActualPixelsZoom,
   shouldPreserveViewportOnLoad,
@@ -9358,12 +9359,14 @@ export default function App() {
     });
 
     try {
+      const activePresetName = allBatchPresets.find(p => p.id === activeBatchPresetId)?.name;
       const summary = await runner.run(
         itemsToRun,
         batchRecipe,
         handleBatchItemUpdate,
         controller.signal,
-        fullQueueSnapshot
+        fullQueueSnapshot,
+        { presetName: activePresetName }
       );
       if (summary.lastInferenceError) {
         const last = summary.lastInferenceError;
@@ -9501,14 +9504,24 @@ export default function App() {
   function downloadSingleBatchItem(id: string) {
     const target = batchItemsRef.current.find(i => i.id === id);
     if (!target || !target.outputBlob) return;
+    const activePresetName = allBatchPresets.find(p => p.id === activeBatchPresetId)?.name;
+    const resolvedMap = resolveBatchOutputNames(
+      batchItemsRef.current,
+      [target],
+      batchRecipe,
+      { presetName: activePresetName }
+    );
+    const leafName = extractLeafFilename(
+      resolvedMap.get(target.id) || target.outputName || target.name
+    );
     const url = URL.createObjectURL(target.outputBlob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = target.outputName || target.name;
+    a.download = leafName;
     a.click();
     URL.revokeObjectURL(url);
     setStatus("ready");
-    setMessage(`Downloaded ${target.outputName || target.name} (${formatBytes(target.outputBlob.size)}).`);
+    setMessage(`Downloaded ${leafName} (${formatBytes(target.outputBlob.size)}).`);
   }
 
   async function downloadBatchZip() {
@@ -9525,9 +9538,16 @@ export default function App() {
     if (ready.length === 0 || batchZipping) return;
     setBatchZipping(true);
     try {
+      const activePresetName = allBatchPresets.find(p => p.id === activeBatchPresetId)?.name;
+      const resolvedNames = resolveBatchOutputNames(
+        batchItemsRef.current,
+        ready,
+        batchRecipe,
+        { presetName: activePresetName }
+      );
       const zipBlob = await createZipBlob(
         ready.map(item => ({
-          name: item.outputName || item.name,
+          name: resolvedNames.get(item.id) || item.outputName || item.name,
           blob: item.outputBlob
         }))
       );

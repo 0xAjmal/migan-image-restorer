@@ -3,10 +3,13 @@ import {
   ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS,
   ACTIVE_RECIPE_STORAGE_KEY,
   attachActiveBatchRecipeFlushListeners,
+  BATCH_RECIPE_BUNDLE_KIND,
+  BATCH_RECIPE_BUNDLE_VERSION,
   BUILTIN_BATCH_PRESETS,
   createActiveBatchRecipePersister,
   USER_PRESETS_STORAGE_KEY,
   deleteUserBatchPreset,
+  importBatchRecipeBundle,
   loadActiveBatchRecipe,
   loadUserBatchPresets,
   sanitizeBatchRecipe,
@@ -28,6 +31,7 @@ import {
   formatBatchEta,
   isBatchItemOutdated,
   normalizeHexColor,
+  resolveBatchOutputNames,
   resolveEffectiveBg,
   type BatchItemUpdate,
   type BatchQueueItem,
@@ -1177,6 +1181,9 @@ describe("computeRecipeHash & isBatchItemOutdated", () => {
       export: {
         customBg: DEFAULT_BATCH_RECIPE.export.customBg,
         bgMode: DEFAULT_BATCH_RECIPE.export.bgMode,
+        sequencePad: DEFAULT_BATCH_RECIPE.export.sequencePad,
+        sequenceStart: DEFAULT_BATCH_RECIPE.export.sequenceStart,
+        namingTemplate: DEFAULT_BATCH_RECIPE.export.namingTemplate,
         suffix: DEFAULT_BATCH_RECIPE.export.suffix,
         targetKb: DEFAULT_BATCH_RECIPE.export.targetKb,
         quality: DEFAULT_BATCH_RECIPE.export.quality,
@@ -2579,5 +2586,172 @@ describe("cached logo digest, cached logo validation, and debounced active recip
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("Dynamic naming template & ZIP subfolder support", () => {
+  it("does not change computeRecipeHash when only namingTemplate, sequenceStart, or sequencePad changes", () => {
+    const baseHash = computeRecipeHash(DEFAULT_BATCH_RECIPE);
+    const updated: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      export: {
+        ...DEFAULT_BATCH_RECIPE.export,
+        namingTemplate: "{date}/{preset}/{name}_{seq}_{w}x{h}",
+        sequenceStart: 10,
+        sequencePad: 5
+      }
+    };
+    expect(computeRecipeHash(updated)).toBe(baseHash);
+
+    const doneItem: BatchQueueItem = {
+      id: "done-1",
+      file: new File(["x"], "shot.png", { type: "image/png" }),
+      name: "shot.png",
+      fileSize: 1,
+      width: 100,
+      height: 100,
+      thumbnailUrl: "blob:1",
+      status: "done",
+      progress: 100,
+      stageLabel: "Done",
+      appliedRecipeHash: baseHash
+    };
+    expect(isBatchItemOutdated(doneItem, computeRecipeHash(updated))).toBe(false);
+  });
+
+  it("migrates legacy export.suffix recipes and clamps namingTemplate, sequenceStart, and sequencePad", async () => {
+    const migrated = sanitizeBatchRecipe({
+      export: {
+        suffix: "-cutout"
+      }
+    });
+    expect(migrated.export.namingTemplate).toBe("{name}-cutout");
+    expect(migrated.export.sequenceStart).toBe(1);
+    expect(migrated.export.sequencePad).toBe(3);
+
+    const longTemplate = "a".repeat(250);
+    const clamped = sanitizeBatchRecipe({
+      export: {
+        namingTemplate: longTemplate,
+        sequenceStart: -5,
+        sequencePad: 99
+      }
+    });
+    expect(clamped.export.namingTemplate.length).toBe(160);
+    expect(clamped.export.sequenceStart).toBe(0);
+    expect(clamped.export.sequencePad).toBe(6);
+
+    const imported = await importBatchRecipeBundle(
+      JSON.stringify({
+        kind: BATCH_RECIPE_BUNDLE_KIND,
+        version: BATCH_RECIPE_BUNDLE_VERSION,
+        exportedAt: "2026-12-13T00:00:00.000Z",
+        name: "Legacy Cutout",
+        recipe: { export: { suffix: "-cutout" } },
+        luts: []
+      })
+    );
+    expect(imported.recipe.export.namingTemplate).toBe("{name}-cutout");
+  });
+
+  it("resolves dynamic output paths after encoding with actual output dimensions and re-resolves on template edit", async () => {
+    const fixedDate = new Date(2026, 11, 13);
+    const items: BatchQueueItem[] = [
+      {
+        id: "i1",
+        file: new File(["a"], "shoe.jpg", { type: "image/jpeg" }),
+        name: "shoe.jpg",
+        fileSize: 1,
+        width: 500,
+        height: 400,
+        thumbnailUrl: "blob:1",
+        status: "queued",
+        progress: 0,
+        stageLabel: "Queued"
+      },
+      {
+        id: "i2",
+        file: new File(["b"], "shoe.jpg", { type: "image/jpeg" }),
+        name: "shoe.jpg",
+        fileSize: 1,
+        width: 500,
+        height: 400,
+        thumbnailUrl: "blob:2",
+        status: "queued",
+        progress: 0,
+        stageLabel: "Queued"
+      },
+      {
+        id: "i3",
+        file: new File(["c"], "bag.png", { type: "image/png" }),
+        name: "bag.png",
+        fileSize: 1,
+        width: 600,
+        height: 600,
+        thumbnailUrl: "blob:3",
+        status: "queued",
+        progress: 0,
+        stageLabel: "Queued"
+      }
+    ];
+
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      export: {
+        ...DEFAULT_BATCH_RECIPE.export,
+        format: "image/webp",
+        namingTemplate: "{date}/{preset}/{name}_{seq}_{w}x{h}",
+        sequenceStart: 1,
+        sequencePad: 3
+      }
+    };
+
+    const patches = new Map<string, BatchItemUpdate>();
+    const runner = new BatchQueueRunner({
+      decodeFile: async file => ({ width: file.name === "bag.png" ? 600 : 500, height: file.name === "bag.png" ? 600 : 400 } as HTMLCanvasElement),
+      runEnhanceWorker: async () => {
+        throw new Error("not used");
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob(["encoded"], { type: "image/webp" }),
+        width: canvas.width * 2,
+        height: canvas.height * 2
+      })
+    });
+
+    await runner.run(
+      items,
+      recipe,
+      (id, patch) => {
+        patches.set(id, { ...patches.get(id), ...patch });
+      },
+      new AbortController().signal,
+      items,
+      { presetName: "E-commerce Cutout", date: fixedDate }
+    );
+
+    expect(patches.get("i1")?.outputName).toBe("2026-12-13/e-commerce-cutout/shoe_001_1000x800.webp");
+    expect(patches.get("i2")?.outputName).toBe("2026-12-13/e-commerce-cutout/shoe_002_1000x800.webp");
+    expect(patches.get("i3")?.outputName).toBe("2026-12-13/e-commerce-cutout/bag_003_1200x1200.webp");
+
+    // Re-resolve after editing template without re-running batch
+    const completedItems: BatchQueueItem[] = items.map(it => ({
+      ...it,
+      ...patches.get(it.id)
+    }));
+    const editedRecipe: BatchRecipe = {
+      ...recipe,
+      export: {
+        ...recipe.export,
+        namingTemplate: "catalog/{name}_{w}x{h}"
+      }
+    };
+    const reResolved = resolveBatchOutputNames(completedItems, completedItems, editedRecipe, {
+      presetName: "E-commerce Cutout",
+      date: fixedDate
+    });
+    expect(reResolved.get("i1")).toBe("catalog/shoe_1000x800.webp");
+    expect(reResolved.get("i2")).toBe("catalog/shoe_1000x800-2.webp");
+    expect(reResolved.get("i3")).toBe("catalog/bag_1200x1200.webp");
   });
 });
