@@ -85,20 +85,32 @@ export function parseNel1Lut(buffer: ArrayBuffer): NitroLutData {
   let offset = 16;
   const mean = new Float32Array(d);
   for (let i = 0; i < d; i++) {
-    mean[i] = float16ToFloat32(view.getUint16(offset, true));
+    const val = float16ToFloat32(view.getUint16(offset, true));
+    if (!Number.isFinite(val)) {
+      throw new Error(`Invalid NEL1 LUT: non-finite float16 value in mean at index ${i}`);
+    }
+    mean[i] = val;
     offset += 2;
   }
 
   const vkLen = r * d;
   const vk = new Float32Array(vkLen);
   for (let i = 0; i < vkLen; i++) {
-    vk[i] = float16ToFloat32(view.getUint16(offset, true));
+    const val = float16ToFloat32(view.getUint16(offset, true));
+    if (!Number.isFinite(val)) {
+      throw new Error(`Invalid NEL1 LUT: non-finite float16 value in vk at index ${i}`);
+    }
+    vk[i] = val;
     offset += 2;
   }
 
   const scales = new Float32Array(k);
   for (let i = 0; i < k; i++) {
-    scales[i] = float16ToFloat32(view.getUint16(offset, true));
+    const val = float16ToFloat32(view.getUint16(offset, true));
+    if (!Number.isFinite(val)) {
+      throw new Error(`Invalid NEL1 LUT: non-finite float16 value in scales at index ${i}`);
+    }
+    scales[i] = val;
     offset += 2;
   }
 
@@ -120,6 +132,14 @@ export function extractTokenizerVocab(tokenizerJson: unknown): Record<string, nu
   return model.vocab;
 }
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
 function greedySubwordTokenIds(
   piece: string,
   tokenizerVocab: Record<string, number>
@@ -131,7 +151,16 @@ function greedySubwordTokenIds(
     let matchedId: number | undefined;
     const maxLen = Math.min(piece.length - pos, 24);
     for (let len = maxLen; len >= 1; len--) {
-      const sub = piece.slice(pos, pos + len);
+      const end = pos + len;
+      // Avoid slicing in the middle of a UTF-16 surrogate pair
+      if (
+        end < piece.length &&
+        isHighSurrogate(piece.charCodeAt(end - 1)) &&
+        isLowSurrogate(piece.charCodeAt(end))
+      ) {
+        continue;
+      }
+      const sub = piece.slice(pos, end);
       const id = tokenizerVocab[sub];
       if (id !== undefined) {
         matchedLen = len;
@@ -143,7 +172,8 @@ function greedySubwordTokenIds(
       ids.push(matchedId);
       pos += matchedLen;
     } else {
-      pos += 1;
+      const cp = piece.codePointAt(pos) ?? 0;
+      pos += cp > 0xffff ? 2 : 1;
     }
   }
   return ids;
@@ -182,7 +212,7 @@ export function reconstructLutRow(
 }
 
 export const NITRO_PROMPT_CHUNK_REGEX =
-  /[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?|[^\sA-Za-z0-9]+/g;
+  /[\p{L}\p{N}]+(?:'[\p{L}\p{N}]+)?|[^\s\p{L}\p{N}]+/gu;
 
 export interface PromptTokenEstimate {
   count: number;
@@ -249,15 +279,15 @@ function matchPromptToLutRows(
       continue;
     }
 
+    const isWord = /[\p{L}\p{N}]/u.test(raw);
     if (!tokenizerVocab) {
-      if (/[a-z0-9]/i.test(raw)) {
+      if (isWord) {
         unmatchedWords.push(raw);
       }
       continue;
     }
 
     // 2) Try Llama-3.2 token ID with leading space ("Ġ") when not first token
-    const isWord = /[A-Za-z0-9]/.test(raw[0]);
     const candidates = isWord && i > 0 ? [`Ġ${lower}`, `Ġ${raw}`, lower, raw] : [lower, raw];
     let matched = false;
     for (const cand of candidates) {

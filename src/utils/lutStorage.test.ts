@@ -5,11 +5,14 @@ import {
   deleteLut3D,
   ensureLutHydrated,
   getCachedLut3D,
+  getLutMemoryCacheStats,
   hydrateLutCache,
   importCubeLutToStorage,
   listLut3Ds,
   loadLut3D,
+  MAX_LUT_CACHE_ENTRIES,
   saveLut3D,
+  setCachedLut3D,
   type StoredLut3D
 } from "./lutStorage";
 
@@ -408,5 +411,22 @@ describe("lutStorage fault handling, onblocked, and read-error cache fallback", 
 
     const failDelete = createFaultyLutIndexedDB({ failRequestOn: "delete" });
     expect(await deleteLut3D(record.id, { indexedDBFactory: failDelete.factory })).toBe(false);
+  });
+
+  it("evicts least-recently-used LUT entries and refreshes recency on getCachedLut3D", () => {
+    for (let i = 0; i < MAX_LUT_CACHE_ENTRIES; i++) {
+      setCachedLut3D(makeStoredLut(`lut-${i}`, `LUT ${i}`, 17));
+    }
+    expect(getLutMemoryCacheStats().count).toBe(MAX_LUT_CACHE_ENTRIES);
+
+    // Access lut-0 to mark it most-recently-used
+    expect(getCachedLut3D("lut-0")?.id).toBe("lut-0");
+
+    // Inserting one more should evict lut-1 (now oldest), keeping lut-0
+    setCachedLut3D(makeStoredLut("lut-new", "LUT New", 17));
+    expect(getLutMemoryCacheStats().count).toBe(MAX_LUT_CACHE_ENTRIES);
+    expect(getCachedLut3D("lut-1")).toBeNull();
+    expect(getCachedLut3D("lut-0")?.id).toBe("lut-0");
+    expect(getCachedLut3D("lut-new")?.id).toBe("lut-new");
   });
 });

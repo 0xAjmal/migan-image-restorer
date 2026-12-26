@@ -200,6 +200,35 @@ const checks = [
   { label: "focus ring on panel (--focus-ring vs --surface-panel)", fg: "--focus-ring", bg: "--surface-panel", min: 3.0 },
   { label: "focus ring on card (--focus-ring vs --surface-card)", fg: "--focus-ring", bg: "--surface-card", min: 3.0 },
   { label: "focus offset on primary (--focus-offset-bg vs --accent-primary)", fg: "--focus-offset-bg", bg: "--accent-primary", min: 3.0 },
+
+  // Generate Workspace (.generate-*) text & control contrast
+  { label: ".generate-view-btn (--text-muted on --surface-bg)", fg: "--text-muted", bg: "--surface-bg", min: 4.5 },
+  { label: ".generate-view-btn.active (--accent-primary on --accent-primary-soft over --surface-bg)", fg: "--accent-primary", bg: "--accent-primary-soft", bgBase: "--surface-bg", min: 4.5 },
+  { label: ".generate-tile-badge (--text-bright on --surface-overlay over --surface-card)", fg: "--text-bright", bg: "--surface-overlay", bgBase: "--surface-card", min: 4.5 },
+  { label: ".generate-tile.active .generate-tile-badge (--accent-primary on --surface-overlay over --surface-card)", fg: "--accent-primary", bg: "--surface-overlay", bgBase: "--surface-card", min: 4.5 },
+  { label: ".generate-tile-pending-title (--text-secondary on --surface-card)", fg: "--text-secondary", bg: "--surface-card", min: 4.5 },
+  { label: ".generate-empty-state (--text-muted on --surface-canvas)", fg: "--text-muted", bg: "--surface-canvas", min: 4.5 },
+  { label: ".generate-empty-title (--text-heading on --surface-canvas)", fg: "--text-heading", bg: "--surface-canvas", min: 4.5 },
+  { label: ".generate-progress-text (--text-primary on --surface-overlay over --surface-panel)", fg: "--text-primary", bg: "--surface-overlay", bgBase: "--surface-panel", min: 4.5 },
+  { label: ".generate-history-title (--text-muted on --surface-subbar)", fg: "--text-muted", bg: "--surface-subbar", min: 4.5 },
+  { label: ".generate-history-reuse (--accent-primary on --accent-primary-soft over --surface-subbar)", fg: "--accent-primary", bg: "--accent-primary-soft", bgBase: "--surface-subbar", min: 4.5 },
+  { label: ".generate-history-remove (--text-primary on --surface-panel)", fg: "--text-primary", bg: "--surface-panel", min: 4.5 },
+  { label: ".generate-history-remove:hover (--text-on-danger on --surface-danger)", fg: "--text-on-danger", bg: "--surface-danger", min: 4.5 },
+  { label: ".generate-variations-btn (--text-muted on --surface-bg)", fg: "--text-muted", bg: "--surface-bg", min: 4.5 },
+  { label: ".generate-variations-btn.active (--accent-primary on --accent-primary-soft over --surface-bg)", fg: "--accent-primary", bg: "--accent-primary-soft", bgBase: "--surface-bg", min: 4.5 },
+  { label: ".generate-bundle-list (--text-muted on --surface-card)", fg: "--text-muted", bg: "--surface-card", min: 4.5 },
+  { label: ".generate-bundle-cache (--text-secondary on --surface-card)", fg: "--text-secondary", bg: "--surface-card", min: 4.5 },
+  { label: ".generate-error-text (--status-error-text on --surface-card)", fg: "--status-error-text", bg: "--surface-card", min: 4.5 },
+
+  // Overlay controls (.overlay-*) & Collage Workspace (.collage-*) contrast
+  { label: ".overlay-layer-name (--text-primary on --surface-input)", fg: "--text-primary", bg: "--surface-input", min: 4.5 },
+  { label: ".overlay-layer-row.active .overlay-layer-name (--text-primary on --surface-pill-active)", fg: "--text-primary", bg: "--surface-pill-active", min: 4.5 },
+  { label: ".overlay-blend-row .subtle.active (--accent-primary on --accent-primary-soft over --surface-card)", fg: "--accent-primary", bg: "--accent-primary-soft", bgBase: "--surface-card", min: 4.5 },
+  { label: ".collage-mode-toggle .seg-btn (--text-secondary on --surface-pill)", fg: "--text-secondary", bg: "--surface-pill", min: 4.5 },
+  { label: ".collage-mode-toggle .seg-btn.active (--accent-primary on --accent-primary-soft over --surface-pill)", fg: "--accent-primary", bg: "--accent-primary-soft", bgBase: "--surface-pill", min: 4.5 },
+  { label: ".collage-empty-dropzone strong (--text-heading on --surface-card)", fg: "--text-heading", bg: "--surface-card", min: 4.5 },
+  { label: ".collage-empty-dropzone span (--text-secondary on --surface-card)", fg: "--text-secondary", bg: "--surface-card", min: 4.5 },
+  { label: ".collage-empty-dropzone border (--border-control vs --surface-card)", fg: "--border-control", bg: "--surface-card", min: 3.0 },
 ];
 
 let failures = 0;

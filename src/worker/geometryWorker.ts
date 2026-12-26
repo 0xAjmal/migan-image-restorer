@@ -26,6 +26,9 @@ export type GeometryWorkerRequest =
       recycleBuffer?: ArrayBuffer;
     };
 
+export const MAX_GEOMETRY_OUTPUT_DIM = 16_384;
+export const MAX_GEOMETRY_OUTPUT_PIXELS = 64 * 1024 * 1024; // 64 MP
+
 export type GeometryWorkerResponse =
   | {
       type: "warpResult";
@@ -38,7 +41,7 @@ export type GeometryWorkerResponse =
       type: "error";
       requestId: number;
       message: string;
-      code?: "SOURCE_MISMATCH";
+      code?: "SOURCE_MISMATCH" | "INVALID_DIMENSIONS";
     };
 
 interface CachedGeometrySource {
@@ -98,8 +101,39 @@ export function createGeometryWorkerHandler(postMessage: GeometryWorkerPostMessa
           return;
         }
 
-        const outW = Math.max(1, Math.round(msg.outWidth));
-        const outH = Math.max(1, Math.round(msg.outHeight));
+        if (
+          !Number.isFinite(msg.outWidth) ||
+          !Number.isFinite(msg.outHeight) ||
+          msg.outWidth <= 0 ||
+          msg.outHeight <= 0
+        ) {
+          postMessage({
+            type: "error",
+            requestId: msg.requestId,
+            code: "INVALID_DIMENSIONS",
+            message: `Geometry output dimensions must be finite positive numbers (received ${String(msg.outWidth)}×${String(msg.outHeight)}).`
+          });
+          return;
+        }
+
+        const outW = Math.round(msg.outWidth);
+        const outH = Math.round(msg.outHeight);
+        if (
+          outW < 1 ||
+          outH < 1 ||
+          outW > MAX_GEOMETRY_OUTPUT_DIM ||
+          outH > MAX_GEOMETRY_OUTPUT_DIM ||
+          outW * outH > MAX_GEOMETRY_OUTPUT_PIXELS
+        ) {
+          postMessage({
+            type: "error",
+            requestId: msg.requestId,
+            code: "INVALID_DIMENSIONS",
+            message: `Geometry output size (${outW}×${outH}) exceeds the browser safety limit (max ${MAX_GEOMETRY_OUTPUT_DIM}px per side, ${Math.round(MAX_GEOMETRY_OUTPUT_PIXELS / (1024 * 1024))} MP total).`
+          });
+          return;
+        }
+
         const requiredBytes = outW * outH * 4;
         const reusableOut =
           msg.recycleBuffer && msg.recycleBuffer.byteLength === requiredBytes

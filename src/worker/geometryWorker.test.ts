@@ -6,6 +6,8 @@ import {
 } from "../utils/perspective";
 import {
   createGeometryWorkerHandler,
+  MAX_GEOMETRY_OUTPUT_DIM,
+  MAX_GEOMETRY_OUTPUT_PIXELS,
   type GeometryWorkerRequest,
   type GeometryWorkerResponse
 } from "./geometryWorker";
@@ -431,5 +433,50 @@ describe("geometryWorker cached source & projective warp protocol", () => {
       await Promise.resolve();
     }
     expect(paintedCount).toBe(beforeStaleCount);
+  });
+
+  it("rejects non-finite, non-positive, and oversized output dimensions before allocating", () => {
+    const responses: GeometryWorkerResponse[] = [];
+    const handler = createGeometryWorkerHandler(msg => responses.push(msg));
+    const identity: Matrix3x3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+
+    const rgba = makeTestRgba(8, 8);
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      slot: "preview",
+      sourceKey: "preview:1:8x8",
+      imageRgba: rgba.slice().buffer,
+      width: 8,
+      height: 8
+    });
+
+    const badSizes: Array<[number, number]> = [
+      [NaN, 16],
+      [16, Infinity],
+      [0, 16],
+      [-4, 16],
+      [MAX_GEOMETRY_OUTPUT_DIM + 1, 16],
+      [8192, Math.ceil(MAX_GEOMETRY_OUTPUT_PIXELS / 8192) + 1]
+    ];
+
+    badSizes.forEach(([outWidth, outHeight], idx) => {
+      dispatchMessage(handler, {
+        type: "warp",
+        requestId: 500 + idx,
+        slot: "preview",
+        sourceKey: "preview:1:8x8",
+        dstToSrc: identity,
+        outWidth,
+        outHeight
+      });
+    });
+
+    expect(responses).toHaveLength(badSizes.length);
+    for (const res of responses) {
+      expect(res.type).toBe("error");
+      if (res.type === "error") {
+        expect(res.code).toBe("INVALID_DIMENSIONS");
+      }
+    }
   });
 });

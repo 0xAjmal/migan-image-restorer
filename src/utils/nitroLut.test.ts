@@ -151,4 +151,47 @@ describe("nitroLut", () => {
     expect(result.unmatchedWords).toEqual(["zzzunknown"]);
     expect(result.tokenCount).toBe(3);
   });
+
+  it("rejects non-finite float16 values (NaN, Infinity, -Infinity) in NEL1 mean, vk, and scales", () => {
+    const k = 4;
+    const d = 4;
+    const r = 2;
+
+    const meanBuf = buildSyntheticNel1();
+    new DataView(meanBuf).setUint16(16, 0x7e00, true); // NaN in mean[0]
+    expect(() => parseNel1Lut(meanBuf)).toThrow(/non-finite.*mean/i);
+
+    const vkBuf = buildSyntheticNel1();
+    const vkOffset = 16 + d * 2;
+    new DataView(vkBuf).setUint16(vkOffset, 0x7c00, true); // +Infinity in vk[0]
+    expect(() => parseNel1Lut(vkBuf)).toThrow(/non-finite.*vk/i);
+
+    const scaleBuf = buildSyntheticNel1();
+    const scalesOffset = 16 + d * 2 + r * d * 2;
+    new DataView(scaleBuf).setUint16(scalesOffset, 0xfc00, true); // -Infinity in scales[0]
+    expect(() => parseNel1Lut(scaleBuf)).toThrow(/non-finite.*scales/i);
+  });
+
+  it("handles Unicode accented words and multi-codepoint emoji without splitting surrogate pairs", () => {
+    const vocab: NitroLutVocab = {
+      format: "NEL1-SVD256-INT8",
+      bosIndex: 0,
+      padIndex: 1,
+      tokenToIndex: { "201": 2, "202": 3 },
+      wordToIndex: { "café": 2 }
+    };
+    const tokVocab: Record<string, number> = {
+      "Ġcat": 201,
+      "🐱": 202
+    };
+
+    const est = estimatePromptTokens("café 🐱 👨‍👩‍👧‍👦");
+    expect(est.count).toBe(3);
+    expect(est.truncated).toBe(false);
+
+    const res = findUnmatchedPromptWords("café 🐱 👨‍👩‍👧‍👦 unknown", vocab, tokVocab, 16);
+    expect(res.matchedWholeWords).toBe(1);
+    expect(res.matchedTokens).toBeGreaterThanOrEqual(1);
+    expect(res.unmatchedWords).toEqual(["unknown"]);
+  });
 });

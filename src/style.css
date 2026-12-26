@@ -3305,7 +3305,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   gap: 10px;
   padding: 36px 28px;
   border-radius: 12px;
-  border: 1px dashed var(--border-upload);
+  border: 1px dashed var(--border-control);
   background: var(--surface-card);
   max-width: 460px;
   cursor: pointer;

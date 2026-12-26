@@ -5,8 +5,7 @@ import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
 const ORT_PRECACHE_FILES = [
-  "ort/ort-wasm-simd-threaded.jsep.mjs",
-  "ort/ort-wasm-simd-threaded.jsep.wasm"
+  "ort/ort-wasm-simd-threaded.jsep.mjs"
 ];
 
 function skipDuplicateOrtWasm(): Plugin {

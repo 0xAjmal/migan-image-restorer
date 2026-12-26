@@ -59,8 +59,21 @@ function configureOrt(): void {
   ortConfigured = true;
 }
 
-let activeRequestId = 0;
-let cancelledRequestId = 0;
+let latestGenerateRequestId = 0;
+const cancelledRequestIds = new Set<number>();
+const verifiedUrlsInSession = new Set<string>();
+let commandQueue: Promise<void> = Promise.resolve();
+
+export function createSerialCommandQueue() {
+  let tail: Promise<void> = Promise.resolve();
+  return function enqueue(task: () => Promise<void>): Promise<void> {
+    const next = tail.then(task, task);
+    tail = next.catch(() => undefined);
+    return next;
+  };
+}
+
+const enqueueCommand = createSerialCommandQueue();
 
 let cachedLut: NitroLutData | null = null;
 let cachedVocab: NitroLutVocab | null = null;
@@ -72,7 +85,11 @@ let vaeSession: ort.InferenceSession | null = null;
 let vaeEngine: InferenceEngine | null = null;
 
 function isCancelled(requestId: number): boolean {
-  return cancelledRequestId === requestId || activeRequestId !== requestId;
+  return cancelledRequestIds.has(requestId) || latestGenerateRequestId !== requestId;
+}
+
+function clearCancelledId(requestId: number): void {
+  cancelledRequestIds.delete(requestId);
 }
 
 function postProgress(
@@ -99,9 +116,84 @@ function postProgress(
   });
 }
 
+/**
+ * Reads a streaming Fetch Response into a single contiguous Uint8Array while
+ * minimizing transient peak memory.
+ *
+ * When Content-Length is known and reasonable (<= maxPreallocBytes), chunks are
+ * copied directly into a single preallocated buffer instead of holding both
+ * `chunks[]` and a concatenated copy simultaneously.
+ */
+export async function readStreamedResponseBytes(
+  res: Response,
+  expectedLength: number,
+  maxPreallocBytes: number,
+  shouldAbort: () => boolean,
+  onProgress?: (loaded: number, total: number) => void
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (!res.body) {
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  const reader = res.body.getReader();
+  const canPrealloc =
+    Number.isFinite(expectedLength) &&
+    expectedLength > 0 &&
+    expectedLength <= maxPreallocBytes;
+
+  let prealloc: Uint8Array<ArrayBuffer> | null = canPrealloc
+    ? new Uint8Array(new ArrayBuffer(expectedLength))
+    : null;
+  const overflowChunks: Uint8Array[] = [];
+  let loaded = 0;
+
+  while (true) {
+    if (shouldAbort()) {
+      await reader.cancel().catch(() => undefined);
+      prealloc = null;
+      overflowChunks.length = 0;
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value || value.byteLength === 0) continue;
+
+    if (prealloc && loaded + value.byteLength <= prealloc.byteLength) {
+      prealloc.set(value, loaded);
+    } else {
+      if (prealloc) {
+        if (loaded > 0) {
+          overflowChunks.push(prealloc.subarray(0, loaded));
+        }
+        prealloc = null;
+      }
+      overflowChunks.push(value);
+    }
+
+    loaded += value.byteLength;
+    onProgress?.(loaded, expectedLength);
+  }
+
+  if (prealloc) {
+    return loaded === prealloc.byteLength
+      ? prealloc
+      : new Uint8Array(prealloc.buffer, 0, loaded);
+  }
+
+  const out = new Uint8Array(new ArrayBuffer(loaded));
+  let offset = 0;
+  for (const chunk of overflowChunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  overflowChunks.length = 0;
+  return out;
+}
+
 async function fetchAndCacheAsset(
   asset: NitroBinaryAsset,
-  requestId: number
+  requestId: number,
+  options?: { allowSessionVerifiedSkip?: boolean }
 ): Promise<ArrayBuffer> {
   if (typeof caches !== "undefined") {
     try {
@@ -109,12 +201,19 @@ async function fetchAndCacheAsset(
       const hit = await cache.match(asset.url);
       if (hit) {
         const buf = await hit.arrayBuffer();
+        if (options?.allowSessionVerifiedSkip && verifiedUrlsInSession.has(asset.url)) {
+          return buf;
+        }
         try {
           await verifyIntegrity(new Uint8Array(buf), asset.sha256, asset.label);
+          verifiedUrlsInSession.add(asset.url);
           return buf;
         } catch {
+          verifiedUrlsInSession.delete(asset.url);
           await cache.delete(asset.url);
         }
+      } else {
+        verifiedUrlsInSession.delete(asset.url);
       }
     } catch {
       // CacheStorage unavailable or corrupted; fall through to network
@@ -128,55 +227,44 @@ async function fetchAndCacheAsset(
   }
 
   const contentLenHeader = res.headers.get("Content-Length");
-  const totalBytes = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : asset.maxBytes;
+  const parsedLen = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : 0;
+  const totalBytes = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : asset.maxBytes;
+  const maxPreallocBytes = Math.max(asset.maxBytes * 2, 16 * 1024 * 1024);
 
-  let bytes: Uint8Array;
-  if (res.body) {
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let loaded = 0;
-    while (true) {
-      if (isCancelled(requestId)) {
-        await reader.cancel().catch(() => undefined);
-        throw new DOMException("Generation cancelled", "AbortError");
-      }
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        loaded += value.byteLength;
-        const pct = totalBytes > 0 ? Math.min(100, Math.round((loaded / totalBytes) * 100)) : null;
-        postProgress(
-          requestId,
-          "downloading",
-          `Downloading ${asset.label}${pct !== null ? ` (${pct}%)` : ""}`,
-          pct
-        );
-      }
+  const bytes = await readStreamedResponseBytes(
+    res,
+    Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : 0,
+    maxPreallocBytes,
+    () => isCancelled(requestId),
+    (loaded) => {
+      const pct = totalBytes > 0 ? Math.min(100, Math.round((loaded / totalBytes) * 100)) : null;
+      postProgress(
+        requestId,
+        "downloading",
+        `Downloading ${asset.label}${pct !== null ? ` (${pct}%)` : ""}`,
+        pct
+      );
     }
-    bytes = new Uint8Array(loaded);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-  } else {
-    bytes = new Uint8Array(await res.arrayBuffer());
-  }
+  );
 
   await verifyIntegrity(bytes, asset.sha256, asset.label);
+  verifiedUrlsInSession.add(asset.url);
 
   if (typeof caches !== "undefined") {
     try {
       const cache = await caches.open(MODEL_CACHE_NAME);
+      const cacheBody =
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? bytes
+          : bytes.slice();
       await cache.put(
         asset.url,
-        new Response(bytes.buffer.slice(0) as ArrayBuffer, {
+        new Response(cacheBody, {
           headers: {
             "Content-Type": asset.localFile.endsWith(".json")
               ? "application/json"
               : "application/octet-stream",
-            "Content-Length": String(bytes.byteLength)
+            "Content-Length": String(cacheBody.byteLength)
           }
         })
       );
@@ -185,7 +273,10 @@ async function fetchAndCacheAsset(
     }
   }
 
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+    return bytes.buffer;
+  }
+  return bytes.slice().buffer;
 }
 
 async function loadCachedVocabsOnly(): Promise<boolean> {
@@ -201,8 +292,10 @@ async function loadCachedVocabsOnly(): Promise<boolean> {
         const buf = await vocabHit.arrayBuffer();
         try {
           await verifyIntegrity(new Uint8Array(buf), NITRO_ASSETS.lutVocab.sha256, NITRO_ASSETS.lutVocab.label);
+          verifiedUrlsInSession.add(NITRO_ASSETS.lutVocab.url);
           cachedVocab = JSON.parse(decoder.decode(buf)) as NitroLutVocab;
         } catch {
+          verifiedUrlsInSession.delete(NITRO_ASSETS.lutVocab.url);
           await cache.delete(NITRO_ASSETS.lutVocab.url);
         }
       }
@@ -213,8 +306,10 @@ async function loadCachedVocabsOnly(): Promise<boolean> {
         const buf = await tokHit.arrayBuffer();
         try {
           await verifyIntegrity(new Uint8Array(buf), NITRO_ASSETS.tokenizer.sha256, NITRO_ASSETS.tokenizer.label);
+          verifiedUrlsInSession.add(NITRO_ASSETS.tokenizer.url);
           cachedTokVocab = extractTokenizerVocab(JSON.parse(decoder.decode(buf)));
         } catch {
+          verifiedUrlsInSession.delete(NITRO_ASSETS.tokenizer.url);
           await cache.delete(NITRO_ASSETS.tokenizer.url);
         }
       }
@@ -491,7 +586,9 @@ async function handleGenerate(
           await vaeSession?.release().catch(() => undefined);
           vaeSession = null;
           vaeEngine = null;
-          const vaeBuf = await fetchAndCacheAsset(NITRO_ASSETS.vae, requestId);
+          const vaeBuf = await fetchAndCacheAsset(NITRO_ASSETS.vae, requestId, {
+            allowSessionVerifiedSkip: true
+          });
           const created = await createSessionWithFallback(vaeBuf, "wasm", "DC-AE MP16 Decoder");
           vaeSession = created.session;
           vaeEngine = created.actualEngine;
@@ -532,7 +629,7 @@ async function handleGenerate(
           matchedWholeWords: encoded.matchedWholeWords,
           unmatchedWords: encoded.unmatchedWords
         },
-        { transfer: [rgba.buffer] } as unknown as string
+        { transfer: [rgba.buffer] }
       );
     }
   } finally {
@@ -548,86 +645,126 @@ async function handleGenerate(
   });
 }
 
-self.onmessage = async (event: MessageEvent<NitroRequest>) => {
-  const msg = event.data;
-  if (!msg || typeof msg !== "object") return;
+export interface NitroWorkerRuntime {
+  enqueue: (task: () => Promise<void>) => Promise<void>;
+  cancel: (requestId: number) => void;
+  markLatestGenerate: (requestId: number) => void;
+  clearSessions: () => Promise<void>;
+  validatePrompt: (requestId: number, prompt: string) => Promise<void>;
+  generate: (msg: Extract<NitroRequest, { type: "generate" }>) => Promise<void>;
+}
 
-  if (msg.type === "cancel") {
-    cancelledRequestId = msg.requestId;
-    if (activeRequestId === msg.requestId) {
-      activeRequestId = 0;
+export function createNitroWorkerMessageHandler(runtime: NitroWorkerRuntime) {
+  return (event: MessageEvent<NitroRequest>): void => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "cancel") {
+      runtime.cancel(msg.requestId);
+      return;
     }
-    return;
-  }
 
-  if (msg.type === "clearSessions") {
-    await ditSession?.release().catch(() => undefined);
-    await vaeSession?.release().catch(() => undefined);
-    ditSession = null;
-    ditEngine = null;
-    vaeSession = null;
-    vaeEngine = null;
-    return;
-  }
+    if (msg.type === "clearSessions") {
+      void runtime.enqueue(() => runtime.clearSessions());
+      return;
+    }
 
-  if (msg.type === "validatePrompt") {
-    try {
-      const hasVocab = await loadCachedVocabsOnly();
-      if (!hasVocab || !cachedVocab) {
+    if (msg.type === "validatePrompt") {
+      void runtime.enqueue(() => runtime.validatePrompt(msg.requestId, msg.prompt));
+      return;
+    }
+
+    if (msg.type === "generate") {
+      runtime.markLatestGenerate(msg.requestId);
+      void runtime.enqueue(() => runtime.generate(msg));
+    }
+  };
+}
+
+if (typeof self !== "undefined" && typeof self.postMessage === "function") {
+  self.onmessage = createNitroWorkerMessageHandler({
+    enqueue: (task) => {
+      commandQueue = enqueueCommand(task);
+      return commandQueue;
+    },
+    cancel: (requestId) => {
+      cancelledRequestIds.add(requestId);
+      if (latestGenerateRequestId === requestId) {
+        latestGenerateRequestId = 0;
+      }
+    },
+    markLatestGenerate: (requestId) => {
+      latestGenerateRequestId = requestId;
+    },
+    clearSessions: async () => {
+      await ditSession?.release().catch(() => undefined);
+      await vaeSession?.release().catch(() => undefined);
+      ditSession = null;
+      ditEngine = null;
+      vaeSession = null;
+      vaeEngine = null;
+    },
+    validatePrompt: async (requestId, prompt) => {
+      try {
+        const hasVocab = await loadCachedVocabsOnly();
+        if (!hasVocab || !cachedVocab) {
+          self.postMessage({
+            type: "promptValidation",
+            requestId,
+            available: false,
+            unmatchedWords: [],
+            tokenCount: 0
+          });
+          return;
+        }
+        const validation = findUnmatchedPromptWords(
+          prompt,
+          cachedVocab,
+          cachedTokVocab ?? undefined,
+          NITRO_SEQ_LEN
+        );
         self.postMessage({
           type: "promptValidation",
-          requestId: msg.requestId,
+          requestId,
+          available: true,
+          unmatchedWords: validation.unmatchedWords,
+          tokenCount: validation.tokenCount
+        });
+      } catch {
+        self.postMessage({
+          type: "promptValidation",
+          requestId,
           available: false,
           unmatchedWords: [],
           tokenCount: 0
         });
+      }
+    },
+    generate: async (msg) => {
+      if (isCancelled(msg.requestId)) {
+        clearCancelledId(msg.requestId);
         return;
       }
-      const validation = findUnmatchedPromptWords(
-        msg.prompt,
-        cachedVocab,
-        cachedTokVocab ?? undefined,
-        NITRO_SEQ_LEN
-      );
-      self.postMessage({
-        type: "promptValidation",
-        requestId: msg.requestId,
-        available: true,
-        unmatchedWords: validation.unmatchedWords,
-        tokenCount: validation.tokenCount
-      });
-    } catch {
-      self.postMessage({
-        type: "promptValidation",
-        requestId: msg.requestId,
-        available: false,
-        unmatchedWords: [],
-        tokenCount: 0
-      });
+      try {
+        await handleGenerate(
+          msg.requestId,
+          msg.prompt,
+          msg.seed,
+          msg.engine,
+          sanitizeVariationCount(msg.variations),
+          msg.steps
+        );
+      } catch (err) {
+        if (isCancelled(msg.requestId)) return;
+        const message = err instanceof Error ? err.message : String(err);
+        self.postMessage({
+          type: "error",
+          requestId: msg.requestId,
+          message
+        });
+      } finally {
+        clearCancelledId(msg.requestId);
+      }
     }
-    return;
-  }
-
-  if (msg.type === "generate") {
-    activeRequestId = msg.requestId;
-    cancelledRequestId = 0;
-    try {
-      await handleGenerate(
-        msg.requestId,
-        msg.prompt,
-        msg.seed,
-        msg.engine,
-        sanitizeVariationCount(msg.variations),
-        msg.steps
-      );
-    } catch (err) {
-      if (isCancelled(msg.requestId)) return;
-      const message = err instanceof Error ? err.message : String(err);
-      self.postMessage({
-        type: "error",
-        requestId: msg.requestId,
-        message
-      });
-    }
-  }
-};
+  });
+}

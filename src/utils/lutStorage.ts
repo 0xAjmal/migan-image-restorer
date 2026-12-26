@@ -45,25 +45,62 @@ export type SaveLutResult =
   | { ok: false; reason: "quota" | "unavailable" | "error"; message: string };
 
 /**
- * Synchronous in-memory cache so createPreviewAdjustmentContext and applyCanvasAdjustments
+ * Bounded LRU in-memory cache so createPreviewAdjustmentContext and applyCanvasAdjustments
  * remain synchronous while binary Float32Array LUT payloads persist in IndexedDB.
  */
+export const MAX_LUT_CACHE_ENTRIES = 16;
+export const MAX_LUT_CACHE_BYTES = 64 * 1024 * 1024; // 64 MiB
+
 const lutMemoryCache = new Map<string, StoredLut3D>();
+let lutMemoryCacheBytes = 0;
+
+function evictLutCacheOverflow(protectedId: string): void {
+  for (const [key, entry] of lutMemoryCache) {
+    if (lutMemoryCache.size <= MAX_LUT_CACHE_ENTRIES && lutMemoryCacheBytes <= MAX_LUT_CACHE_BYTES) {
+      break;
+    }
+    if (key === protectedId) {
+      continue;
+    }
+    lutMemoryCache.delete(key);
+    lutMemoryCacheBytes = Math.max(0, lutMemoryCacheBytes - entry.data.byteLength);
+  }
+}
+
+export function getLutMemoryCacheStats(): { count: number; bytes: number } {
+  return { count: lutMemoryCache.size, bytes: lutMemoryCacheBytes };
+}
 
 export function getCachedLut3D(id: string): StoredLut3D | null {
-  return lutMemoryCache.get(id) ?? null;
+  const existing = lutMemoryCache.get(id);
+  if (!existing) return null;
+  // Refresh recency for LRU eviction
+  lutMemoryCache.delete(id);
+  lutMemoryCache.set(id, existing);
+  return existing;
 }
 
 export function setCachedLut3D(record: StoredLut3D): void {
+  const existing = lutMemoryCache.get(record.id);
+  if (existing) {
+    lutMemoryCacheBytes = Math.max(0, lutMemoryCacheBytes - existing.data.byteLength);
+    lutMemoryCache.delete(record.id);
+  }
   lutMemoryCache.set(record.id, record);
+  lutMemoryCacheBytes += record.data.byteLength;
+  evictLutCacheOverflow(record.id);
 }
 
 export function deleteCachedLut3D(id: string): void {
+  const existing = lutMemoryCache.get(id);
+  if (!existing) return;
   lutMemoryCache.delete(id);
+  lutMemoryCacheBytes = Math.max(0, lutMemoryCacheBytes - existing.data.byteLength);
 }
 
 export function clearLutMemoryCache(): void {
   lutMemoryCache.clear();
+  lutMemoryCacheBytes = 0;
 }
 
 export function getCachedLutMetadataList(): Lut3DMetadata[] {
