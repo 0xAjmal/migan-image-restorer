@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, FocusEvent } from "react";
 import {
-  DEFAULT_STATUS_TOAST_DURATION_MS,
+  DEFAULT_STATUS_TOAST_TIMING_MODE,
+  resolveStatusToastDurationMs,
+  type StatusToastTimingMode,
   type StatusToastTone
 } from "../utils/statusToast";
 
@@ -9,7 +11,8 @@ interface StatusToastProps {
   id: number;
   message: string;
   tone: StatusToastTone;
-  durationMs?: number;
+  timingMode?: StatusToastTimingMode;
+  durationMs?: number | null;
   onDismiss: () => void;
 }
 
@@ -17,14 +20,18 @@ export function StatusToast({
   id,
   message,
   tone,
-  durationMs = DEFAULT_STATUS_TOAST_DURATION_MS,
+  timingMode = DEFAULT_STATUS_TOAST_TIMING_MODE,
+  durationMs,
   onDismiss
 }: StatusToastProps) {
+  const resolvedDurationMs =
+    durationMs !== undefined ? durationMs : resolveStatusToastDurationMs(timingMode);
+
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const paused = hovered || focused;
 
-  const remainingMsRef = useRef(durationMs);
+  const remainingMsRef = useRef<number | null>(resolvedDurationMs);
   const startedAtRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
   const onDismissRef = useRef(onDismiss);
@@ -32,17 +39,27 @@ export function StatusToast({
 
   // Reset countdown whenever a new toast id or duration arrives.
   useEffect(() => {
-    remainingMsRef.current = durationMs;
+    remainingMsRef.current = resolvedDurationMs;
     startedAtRef.current = null;
-  }, [id, durationMs]);
+  }, [id, resolvedDurationMs]);
 
   useEffect(() => {
+    if (resolvedDurationMs === null) {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      startedAtRef.current = null;
+      remainingMsRef.current = null;
+      return;
+    }
+
     if (paused) {
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
       }
-      if (startedAtRef.current !== null) {
+      if (startedAtRef.current !== null && remainingMsRef.current !== null) {
         const elapsed = Date.now() - startedAtRef.current;
         remainingMsRef.current = Math.max(0, remainingMsRef.current - elapsed);
         startedAtRef.current = null;
@@ -50,7 +67,7 @@ export function StatusToast({
       return;
     }
 
-    const delay = Math.max(0, remainingMsRef.current);
+    const delay = Math.max(0, remainingMsRef.current ?? resolvedDurationMs);
     startedAtRef.current = Date.now();
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
@@ -65,7 +82,7 @@ export function StatusToast({
         timerRef.current = null;
       }
     };
-  }, [id, durationMs, paused]);
+  }, [id, resolvedDurationMs, paused]);
 
   const handleBlur = (event: FocusEvent<HTMLDivElement>) => {
     if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
@@ -73,9 +90,12 @@ export function StatusToast({
     }
   };
 
-  const progressStyle = {
-    "--status-toast-duration": `${durationMs}ms`
-  } as CSSProperties;
+  const progressStyle =
+    resolvedDurationMs !== null
+      ? ({
+          "--status-toast-duration": `${resolvedDurationMs}ms`
+        } as CSSProperties)
+      : undefined;
 
   return (
     <div
@@ -124,13 +144,15 @@ export function StatusToast({
           ×
         </button>
       </div>
-      <div className="status-toast-progress" aria-hidden="true">
-        <div
-          key={id}
-          className="status-toast-progress-bar"
-          style={progressStyle}
-        />
-      </div>
+      {resolvedDurationMs !== null && (
+        <div className="status-toast-progress" aria-hidden="true">
+          <div
+            key={`${id}-${resolvedDurationMs}`}
+            className="status-toast-progress-bar"
+            style={progressStyle}
+          />
+        </div>
+      )}
     </div>
   );
 }
