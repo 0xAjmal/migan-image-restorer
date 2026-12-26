@@ -75,8 +75,8 @@ export const NITRO_TOTAL_BYTES =
   NITRO_ASSETS.tokenizer.maxBytes;
 
 export const NITRO_EXAMPLE_PROMPTS = [
-  "a red ceramic vase with sunflowers on a wooden table, soft morning sunlight",
-  "a cozy glass greenhouse filled with lush ferns in gentle rain",
+  "a futuristic greenhouse inside a misty pine forest, photorealistic",
+  "a watercolor lighthouse beside a calm waterfall at sunset",
   "two green apples and one orange on a marble kitchen counter",
-  "a happy corgi sitting on sunlit grass in a park"
+  "a happy corgi sitting on fresh snow under an aurora sky, cinematic"
 ] as const;

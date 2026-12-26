@@ -239,7 +239,7 @@ async function ensureSessions(
     effectiveEngine = ditEngine;
   }
 
-  if (!vaeSession || vaeEngine !== effectiveEngine) {
+  if (!vaeSession || vaeEngine !== "wasm") {
     if (vaeSession) {
       await vaeSession.release().catch(() => undefined);
       vaeSession = null;
@@ -249,13 +249,14 @@ async function ensureSessions(
     postProgress(
       requestId,
       "loading",
-      `Loading DC-AE Decoder (${effectiveEngine.toUpperCase()})...`,
+      "Loading DC-AE Decoder (WASM fast INT8)...",
       null
     );
-    const created = await createSessionWithFallback(vaeBuf, effectiveEngine, "DC-AE Decoder");
+    // Run INT8 DC-AE decoder on WASM: ORT WebGPU lacks fast native ConvInteger/
+    // DynamicQuantizeLinear kernels and stalls with repeated GPU<->CPU fallbacks.
+    const created = await createSessionWithFallback(vaeBuf, "wasm", "DC-AE Decoder");
     vaeSession = created.session;
     vaeEngine = created.actualEngine;
-    effectiveEngine = created.actualEngine;
   }
 
   return effectiveEngine;
@@ -335,7 +336,7 @@ async function handleGenerate(
   postProgress(
     requestId,
     "decoding",
-    `Decoding 512×512 image (${activeEngine.toUpperCase()})...`,
+    "Decoding 512×512 image (WASM)...",
     92
   );
 
