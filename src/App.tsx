@@ -389,6 +389,7 @@ import {
   resolveInferenceError,
   type ResolveInferenceErrorOptions
 } from "./utils/inferenceError";
+import { sendMaskWorkerRequest, sendMaskWorkerSourceRequest } from "./worker/maskWorkerClient";
 import { isAbortError, WorkerRequestController } from "./worker/requestController";
 import {
   computePinchTransform,
@@ -5400,8 +5401,7 @@ export default function App() {
     seedY: number,
     tol: number,
     isContiguous: boolean,
-    requestId: number,
-    retried = false
+    requestId: number
   ): Promise<MaskPatch | null> {
     const pixelCount = base.width * base.height;
     if (pixelCount <= SELECTION_WORKER_PIXELS || typeof Worker === "undefined") {
@@ -5414,45 +5414,23 @@ export default function App() {
       return Promise.resolve(patch);
     }
 
-    return new Promise((resolve, reject) => {
-      const worker = getMaskWorker();
-      const imageVersion = sourceImageVersionRef.current;
-      syncWorkerSourceImage(worker, base, imageVersion);
-      const onMessage = (event: MessageEvent) => {
-        const msg = event.data;
-        if (msg.requestId !== requestId) return;
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
-        if (msg.type === "patchResult") {
-          resolve(msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null);
-        } else if (msg.type === "error") {
-          if (msg.code === "IMAGE_VERSION_MISMATCH") {
-            workerImageVersionRef.current = -1;
-            if (!retried && sourceImageVersionRef.current === imageVersion) {
-              computeSelectionPatch(base, seedX, seedY, tol, isContiguous, requestId, true).then(resolve, reject);
-              return;
-            }
-          }
-          reject(new Error(msg.message));
-        }
-      };
-      const onError = (err: ErrorEvent) => {
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
+    const worker = getMaskWorker();
+    return sendMaskWorkerSourceRequest({
+      worker,
+      getCurrentImageVersion: () => sourceImageVersionRef.current,
+      syncSourceImage: (_worker, imageVersion) => syncWorkerSourceImage(worker, base, imageVersion),
+      onResetWorkerImageVersion: () => {
         workerImageVersionRef.current = -1;
-        reject(new Error(err.message || "Mask worker failed."));
-      };
-      worker.addEventListener("message", onMessage);
-      worker.addEventListener("error", onError);
-      worker.postMessage({
+      },
+      buildRequest: imageVersion => ({
         type: isContiguous ? "floodFill" : "colorRange",
         requestId,
         imageVersion,
         seedX,
         seedY,
         tolerance: tol
-      });
-    });
+      })
+    }).then(msg => (msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null));
   }
 
   async function runSelectionAtPoint(
@@ -5640,8 +5618,7 @@ export default function App() {
   function computeDefectDetection(
     base: HTMLCanvasElement,
     options: DefectDetectionOptions,
-    requestId: number,
-    retried = false
+    requestId: number
   ): Promise<DefectDetectionResult> {
     const pixelCount = base.width * base.height;
     if (pixelCount <= SELECTION_WORKER_PIXELS || typeof Worker === "undefined") {
@@ -5651,40 +5628,15 @@ export default function App() {
       return Promise.resolve(detectDustAndScratches(data, width, height, options));
     }
 
-    return new Promise((resolve, reject) => {
-      const worker = getMaskWorker();
-      const imageVersion = sourceImageVersionRef.current;
-      syncWorkerSourceImage(worker, base, imageVersion);
-      const onMessage = (event: MessageEvent) => {
-        const msg = event.data;
-        if (msg.requestId !== requestId) return;
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
-        if (msg.type === "patchResult") {
-          resolve({
-            patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
-            regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
-          });
-        } else if (msg.type === "error") {
-          if (msg.code === "IMAGE_VERSION_MISMATCH") {
-            workerImageVersionRef.current = -1;
-            if (!retried && sourceImageVersionRef.current === imageVersion) {
-              computeDefectDetection(base, options, requestId, true).then(resolve, reject);
-              return;
-            }
-          }
-          reject(new Error(msg.message));
-        }
-      };
-      const onError = (err: ErrorEvent) => {
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
+    const worker = getMaskWorker();
+    return sendMaskWorkerSourceRequest({
+      worker,
+      getCurrentImageVersion: () => sourceImageVersionRef.current,
+      syncSourceImage: (_worker, imageVersion) => syncWorkerSourceImage(worker, base, imageVersion),
+      onResetWorkerImageVersion: () => {
         workerImageVersionRef.current = -1;
-        reject(new Error(err.message || "Mask worker failed."));
-      };
-      worker.addEventListener("message", onMessage);
-      worker.addEventListener("error", onError);
-      worker.postMessage({
+      },
+      buildRequest: imageVersion => ({
         type: "detectDefects",
         requestId,
         imageVersion,
@@ -5693,8 +5645,11 @@ export default function App() {
         maxSize: options.maxSize,
         scratchBoost: options.scratchBoost,
         scopeRect: options.scopeRect ?? null
-      });
-    });
+      })
+    }).then(msg => ({
+      patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
+      regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
+    }));
   }
 
   function ensureDustPreMaskSnapshot(): boolean {
@@ -5906,38 +5861,23 @@ export default function App() {
     } else {
       const roiImg = mctx.getImageData(dirtyRect.x, dirtyRect.y, dirtyRect.w, dirtyRect.h);
       const roiBuf = roiImg.data.buffer;
-      const res = await new Promise<{ rgba: ArrayBuffer; dirtyRect: Rect; nextBounds: Rect | null }>((resolve, reject) => {
-        const worker = getMaskWorker();
-        const onMessage = (event: MessageEvent) => {
-          const msg = event.data;
-          if (msg.requestId !== requestId) return;
-          worker.removeEventListener("message", onMessage);
-          worker.removeEventListener("error", onError);
-          if (msg.type === "morphResult") {
-            resolve({ rgba: msg.rgba, dirtyRect: msg.dirtyRect, nextBounds: msg.nextBounds });
-          } else if (msg.type === "error") {
-            reject(new Error(msg.message));
+      const res = await sendMaskWorkerRequest(
+        getMaskWorker(),
+        {
+          type: "morph",
+          requestId,
+          roiRgba: roiBuf,
+          dirtyRect,
+          op,
+          radius: r
+        },
+        {
+          transfer: [roiBuf],
+          onWorkerError: () => {
+            workerImageVersionRef.current = -1;
           }
-        };
-        const onError = (err: ErrorEvent) => {
-          worker.removeEventListener("message", onMessage);
-          worker.removeEventListener("error", onError);
-          reject(new Error(err.message || "Mask worker failed."));
-        };
-        worker.addEventListener("message", onMessage);
-        worker.addEventListener("error", onError);
-        worker.postMessage(
-          {
-            type: "morph",
-            requestId,
-            roiRgba: roiBuf,
-            dirtyRect,
-            op,
-            radius: r
-          },
-          [roiBuf]
-        );
-      });
+        }
+      );
       if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current) return;
       mctx.putImageData(
         new ImageData(new Uint8ClampedArray(res.rgba), res.dirtyRect.w, res.dirtyRect.h),
