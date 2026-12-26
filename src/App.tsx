@@ -178,10 +178,12 @@ import {
   DEFAULT_CUTOUT_TRANSFORM,
   DEFAULT_CUTOUT_TRIM,
   decontaminateForegroundRgba,
+  isIdentityCutoutTransform,
   mapPointToCutoutCanvas,
   mapPointToCutoutSource,
   matteToMaskCanvasRgba,
   refineAlphaMatte,
+  type CompositeCutoutScratch,
   type CutoutBackdropMode,
   type CutoutBounds,
   type CutoutCompositeOptions,
@@ -754,6 +756,7 @@ export default function App() {
   const cutoutBgSourceRef = useRef<HTMLCanvasElement | null>(null);
   const cutoutBgScaledRef = useRef<{ source: HTMLCanvasElement; w: number; h: number; rgba: Uint8ClampedArray } | null>(null);
   const cutoutBlurCacheRef = useRef<{ source: Uint8ClampedArray; radius: number; rgba: Uint8ClampedArray } | null>(null);
+  const cutoutFullResScratchRef = useRef<{ w: number; h: number; scratch: CompositeCutoutScratch } | null>(null);
   const cutoutLastPtRef = useRef<Point | null>(null);
   const cutoutRafRef = useRef<number | null>(null);
   const cutoutCommandsRef = useRef<CutoutTouchupCommand[]>([]);
@@ -1361,6 +1364,7 @@ export default function App() {
       cutoutPreviewCtxRef.current.dispose();
       cutoutPreviewCtxRef.current = null;
     }
+    cutoutFullResScratchRef.current = null;
   }, []);
 
   const invalidateMaskProxy = useCallback(() => {
@@ -1930,6 +1934,7 @@ export default function App() {
       cutoutHasTouchupRef.current = false;
       cutoutFullResDirtyRef.current = false;
       cutoutBlurCacheRef.current = null;
+      cutoutFullResScratchRef.current = null;
       resetCutoutHistory();
       setCutoutActive(false);
       setCutoutHasTouchup(false);
@@ -2349,6 +2354,7 @@ export default function App() {
       cutoutHasTouchupRef.current = false;
       cutoutFullResDirtyRef.current = false;
       cutoutBlurCacheRef.current = null;
+      cutoutFullResScratchRef.current = null;
       cutoutLastPtRef.current = null;
       cutoutTransformDragRef.current = null;
       cutoutSnapGuidesRef.current = { x: false, y: false };
@@ -2573,13 +2579,62 @@ export default function App() {
 
       const fgRgba =
         decontaminateVal > 0 ? decontaminateForegroundRgba(srcRgba, refinedMatte, w, h, decontaminateVal) : srcRgba;
-      const composited = compositeCutoutResult(fgRgba, refinedMatte, w, h, {
-        backdrop: { ...currentOptions.backdrop, backgroundRgba },
-        shadow: currentOptions.shadow,
-        transform: currentOptions.transform,
-        outline: currentOptions.outline,
-        trim: currentOptions.trim
-      });
+
+      let fullResEntry = cutoutFullResScratchRef.current;
+      if (!fullResEntry || fullResEntry.w !== w || fullResEntry.h !== h) {
+        fullResEntry = { w, h, scratch: {} };
+        cutoutFullResScratchRef.current = fullResEntry;
+      }
+      const fullResScratch = fullResEntry.scratch;
+      const total = w * h;
+      const maxDim = Math.max(w, h);
+      const outlineActive = Boolean(
+        currentOptions.outline &&
+        currentOptions.outline.enabled &&
+        currentOptions.outline.width > 0 &&
+        currentOptions.outline.opacity > 0
+      );
+      const shadowActive = Boolean(
+        currentOptions.shadow &&
+        currentOptions.shadow.enabled &&
+        currentOptions.shadow.opacity > 0
+      );
+      const transformActive = !isIdentityCutoutTransform(currentOptions.transform);
+
+      if (outlineActive) {
+        if (!fullResScratch.edtGrid) fullResScratch.edtGrid = new Float32Array(total);
+        if (!fullResScratch.edtTmp) fullResScratch.edtTmp = new Float32Array(total);
+        if (!fullResScratch.edtV) fullResScratch.edtV = new Int32Array(maxDim);
+        if (!fullResScratch.edtZ) fullResScratch.edtZ = new Float32Array(maxDim + 1);
+        if (!fullResScratch.outlineAlpha) fullResScratch.outlineAlpha = new Uint8ClampedArray(total);
+      }
+      if (shadowActive) {
+        if (!fullResScratch.shadowAlpha) fullResScratch.shadowAlpha = new Uint8ClampedArray(total);
+        if (!fullResScratch.blurTmp) fullResScratch.blurTmp = new Uint8ClampedArray(total);
+        if (!fullResScratch.blurDst) fullResScratch.blurDst = new Uint8ClampedArray(total);
+        if (outlineActive && !fullResScratch.silhouetteMatte) {
+          fullResScratch.silhouetteMatte = new Uint8ClampedArray(total);
+        }
+      }
+      if (transformActive) {
+        if (!fullResScratch.transformedRgba) fullResScratch.transformedRgba = new Uint8ClampedArray(total * 4);
+        if (!fullResScratch.transformedMatte) fullResScratch.transformedMatte = new Uint8ClampedArray(total);
+      }
+
+      const composited = compositeCutoutResult(
+        fgRgba,
+        refinedMatte,
+        w,
+        h,
+        {
+          backdrop: { ...currentOptions.backdrop, backgroundRgba },
+          shadow: currentOptions.shadow,
+          transform: currentOptions.transform,
+          outline: currentOptions.outline,
+          trim: currentOptions.trim
+        },
+        fullResScratch
+      );
       const outW = composited.width;
       const outH = composited.height;
       const imgData = new ImageData(new Uint8ClampedArray(composited.rgba), outW, outH);
