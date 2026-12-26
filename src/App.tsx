@@ -343,6 +343,7 @@ import {
   isExportShortcut,
   isInteractiveSpaceTarget,
   loadSingleKeyShortcutMode,
+  resolveBeforeAfterShortcut,
   resolveBrushShortcut,
   resolveHelpShortcut,
   resolveToolShortcut,
@@ -3128,6 +3129,21 @@ export default function App() {
         setEyedropperTarget(null);
         setPresetEditorMode(null);
       } else if (!showExport && !showProjectsDrawer && workspace !== "batch" && !textActive) {
+        if (
+          Boolean(fileName) &&
+          !busy &&
+          ((workspace === "edit" && !showResult) || showResult) &&
+          resolveBeforeAfterShortcut(e, singleKeyShortcutMode)
+        ) {
+          e.preventDefault();
+          if (e.repeat) return;
+          if (showResult) {
+            setHoldingOriginal(v => !v);
+          } else {
+            setEditShowBefore(v => !v);
+          }
+          return;
+        }
         if (workspace === "restore" && Boolean(fileName) && !busy && !showResult) {
           const nextTool = resolveToolShortcut(e, singleKeyShortcutMode);
           if (nextTool) {
@@ -11149,6 +11165,12 @@ export default function App() {
               </b>{" "}
               Actual / Fit
             </span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("\\", singleKeyShortcutMode)}
+              </b>{" "}
+              Before / After (Edit / Compare)
+            </span>
             <span><b>Space + Drag</b> Pan canvas</span>
             <span><b>Scroll</b> Zoom toward cursor</span>
           </div>
@@ -11766,73 +11788,95 @@ export default function App() {
                     : `${getWorkspaceTabLabel(workspace).toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool === "dustScratch" ? "DUST & SCRATCHES" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
-                  {workspace === "edit" && fileName && !showResult && (
-                    <button
-                      type="button"
-                      className={`subtle small-btn header-toggle-btn ${editShowBefore ? "active" : ""}`}
-                      aria-pressed={editShowBefore}
-                      onClick={() => setEditShowBefore(v => !v)}
-                      disabled={busy}
-                      title="Toggle between original committed image and live preview"
-                    >
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
-                      </svg>
-                      Before / After
-                    </button>
-                  )}
+                  {workspace === "edit" && fileName && !showResult && (() => {
+                    const beforeAfterHint = formatCharacterShortcutHint("\\", singleKeyShortcutMode);
+                    return (
+                      <button
+                        type="button"
+                        className={`subtle small-btn header-toggle-btn ${editShowBefore ? "active" : ""}`}
+                        aria-pressed={editShowBefore}
+                        onClick={() => setEditShowBefore(v => !v)}
+                        disabled={busy}
+                        title={
+                          beforeAfterHint
+                            ? `Toggle between original committed image and live preview (${beforeAfterHint})`
+                            : "Toggle between original committed image and live preview"
+                        }
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
+                        </svg>
+                        Before / After
+                        {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
+                      </button>
+                    );
+                  })()}
                   {workspace === "cutout" && cutoutActive && !showResult && (
                     <button className="subtle small-btn" onClick={compareCutout} disabled={busy}>Compare</button>
                   )}
-                  {showResult && (
-                    <div className="zoom-pill">
-                      <button
-                        type="button"
-                        className={compareLayout === "slider" && !holdingOriginal ? "active-mini" : ""}
-                        onMouseDown={e => e.preventDefault()}
-                        onClick={() => setCompareLayout("slider")}
-                      >
-                        Slider
-                      </button>
-                      <button
-                        type="button"
-                        className={compareLayout === "side" && !holdingOriginal ? "active-mini" : ""}
-                        onMouseDown={e => e.preventDefault()}
-                        onClick={() => setCompareLayout("side")}
-                      >
-                        Side-by-side
-                      </button>
-                      <button
-                        type="button"
-                        className={`hold-original-btn ${holdingOriginal ? "active-mini" : ""}`}
-                        aria-pressed={holdingOriginal}
-                        title="Hold to view original image (Space or Enter when focused)"
-                        onMouseDown={e => e.preventDefault()}
-                        onPointerDown={e => {
-                          if (e.button !== 0) return;
-                          e.currentTarget.setPointerCapture(e.pointerId);
-                          setHoldingOriginal(true);
-                        }}
-                        onPointerUp={() => setHoldingOriginal(false)}
-                        onPointerCancel={() => setHoldingOriginal(false)}
-                        onLostPointerCapture={() => setHoldingOriginal(false)}
-                        onKeyDown={e => {
-                          if ((e.key === " " || e.key === "Enter") && !e.repeat) {
-                            e.preventDefault();
-                            setHoldingOriginal(true);
-                          }
-                        }}
-                        onKeyUp={e => {
-                          if (e.key === " " || e.key === "Enter") {
+                  {showResult && (() => {
+                    const beforeAfterHint = formatCharacterShortcutHint("\\", singleKeyShortcutMode);
+                    return (
+                      <div className="zoom-pill">
+                        <button
+                          type="button"
+                          className={compareLayout === "slider" && !holdingOriginal ? "active-mini" : ""}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => {
                             setHoldingOriginal(false);
+                            setCompareLayout("slider");
+                          }}
+                        >
+                          Slider
+                        </button>
+                        <button
+                          type="button"
+                          className={compareLayout === "side" && !holdingOriginal ? "active-mini" : ""}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => {
+                            setHoldingOriginal(false);
+                            setCompareLayout("side");
+                          }}
+                        >
+                          Side-by-side
+                        </button>
+                        <button
+                          type="button"
+                          className={`hold-original-btn ${holdingOriginal ? "active-mini" : ""}`}
+                          aria-pressed={holdingOriginal}
+                          title={
+                            beforeAfterHint
+                              ? `Hold to view original image (Space or Enter when focused, or press ${beforeAfterHint} to toggle)`
+                              : "Hold to view original image (Space or Enter when focused)"
                           }
-                        }}
-                        onBlur={() => setHoldingOriginal(false)}
-                      >
-                        Hold Original
-                      </button>
-                    </div>
-                  )}
+                          onMouseDown={e => e.preventDefault()}
+                          onPointerDown={e => {
+                            if (e.button !== 0) return;
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            setHoldingOriginal(true);
+                          }}
+                          onPointerUp={() => setHoldingOriginal(false)}
+                          onPointerCancel={() => setHoldingOriginal(false)}
+                          onLostPointerCapture={() => setHoldingOriginal(false)}
+                          onKeyDown={e => {
+                            if ((e.key === " " || e.key === "Enter") && !e.repeat) {
+                              e.preventDefault();
+                              setHoldingOriginal(true);
+                            }
+                          }}
+                          onKeyUp={e => {
+                            if (e.key === " " || e.key === "Enter") {
+                              setHoldingOriginal(false);
+                            }
+                          }}
+                          onBlur={() => setHoldingOriginal(false)}
+                        >
+                          Hold Original
+                          {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
+                        </button>
+                      </div>
+                    );
+                  })()}
                   {fileName && (() => {
                     const zoomOutHint = formatCharacterShortcutHint("-", singleKeyShortcutMode);
                     const zoomInHint = formatCharacterShortcutHint("+", singleKeyShortcutMode);
