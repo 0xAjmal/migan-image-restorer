@@ -813,13 +813,14 @@ function parseIptcIimBlock(block: Uint8Array, out: ParsedIptcSummary): void {
     pos += 5;
     if ((size & 0x8000) !== 0) {
       const lenBytes = size & 0x7fff;
-      if (lenBytes > 4 || pos + lenBytes > block.length) break;
+      if (lenBytes === 0 || lenBytes > 4 || lenBytes > block.length - pos) break;
       size = 0;
       for (let i = 0; i < lenBytes; i++) {
         size = (size << 8) | block[pos++];
       }
+      size >>>= 0;
     }
-    if (pos + size > block.length) break;
+    if (size < 0 || size > block.length - pos) break;
 
     if (record === 2) {
       const text = sanitizeCleanText(textDecoderUtf8.decode(block.subarray(pos, pos + size)));
