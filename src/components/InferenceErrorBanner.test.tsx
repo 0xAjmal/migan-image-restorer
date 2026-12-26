@@ -75,4 +75,18 @@ describe("InferenceErrorBanner plain-language recovery copy", () => {
     expect(html).not.toContain("ORMBG");
     expect(html).not.toContain("Failed to fetch");
   });
+
+  it("renders Face detection operation label for face_detect inference errors", () => {
+    const html = renderBanner({
+      code: "inference_error",
+      operation: "face_detect",
+      modelKey: "faceDetect",
+      engine: "wasm",
+      rawMessage: "YuNet runtime error"
+    });
+
+    expect(html).toContain("Face detection could not complete");
+    expect(html).toContain("Something went wrong while running face detection.");
+    expect(html).not.toContain("Enhance could not complete");
+  });
 });

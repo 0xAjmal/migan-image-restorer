@@ -1416,9 +1416,6 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-sub-divider{height:1px;background:var(--border-decorative-subtle);margin:4px 0}
 .batch-sub-label{font:600 11px 'DM Sans',sans-serif;color:var(--text-secondary)}
 .cutout-prerun-notice{flex-shrink:0;border:1px solid var(--border-decorative);border-radius:10px;padding:10px 11px;background:var(--surface-card);font-size:11px;line-height:1.45;color:var(--text-muted)}
-.enhance-compat-card{display:flex;flex-direction:column;gap:4px;margin-top:4px;border:1px solid var(--border-control);border-radius:8px;padding:10px 11px;background:var(--surface-card)}
-.enhance-compat-title{font-size:11px;font-weight:600;color:var(--text-heading)}
-.enhance-compat-body{margin:0;font-size:11.5px;line-height:1.45;color:var(--text-secondary)}
 .cutout-prerun-card{gap:10px}
 .cutout-prerun-desc{margin:0;font-size:11px;line-height:1.45;color:var(--text-secondary)}
 .cutout-prerun-list{margin:0;padding-left:15px;display:flex;flex-direction:column;gap:6px;font-size:11px;line-height:1.4;color:var(--text-muted)}

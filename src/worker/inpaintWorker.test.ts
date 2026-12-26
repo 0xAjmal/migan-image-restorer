@@ -2093,6 +2093,53 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect((detectedMsg?.faces as unknown[]).length).toBe(3);
   });
 
+  it("reports operation='face_detect' and modelKey='faceDetect' when faceDetect or detectFaces fails", async () => {
+    await loadWorker({ webgpuAvailable: false, detectFace: true });
+    createMock.mockImplementationOnce(async () => {
+      throw new Error("HTTP 503");
+    });
+
+    await workerSelf.onmessage!({
+      data: {
+        type: "faceDetect",
+        requestId: 502,
+        ortPath: "https://example.test/ort/",
+        engine: "webgpu",
+        width: 64,
+        height: 64,
+        imageRgba: new Uint8ClampedArray(64 * 64 * 4).buffer
+      }
+    } as MessageEvent);
+
+    const faceDetectErr = postedMessages.find(m => m.requestId === 502 && m.type === "error");
+    expect(faceDetectErr).toBeDefined();
+    expect(faceDetectErr?.operation).toBe("face_detect");
+    expect(faceDetectErr?.modelKey).toBe("faceDetect");
+    expect(faceDetectErr?.engine).toBe("webgpu");
+
+    createMock.mockImplementationOnce(async () => {
+      throw new Error("HTTP 503");
+    });
+
+    await workerSelf.onmessage!({
+      data: {
+        type: "detectFaces",
+        requestId: 503,
+        ortPath: "https://example.test/ort/",
+        engine: "wasm",
+        width: 64,
+        height: 64,
+        imageRgba: new Uint8ClampedArray(64 * 64 * 4).buffer
+      }
+    } as MessageEvent);
+
+    const detectFacesErr = postedMessages.find(m => m.requestId === 503 && m.type === "error");
+    expect(detectFacesErr).toBeDefined();
+    expect(detectFacesErr?.operation).toBe("face_detect");
+    expect(detectFacesErr?.modelKey).toBe("faceDetect");
+    expect(detectFacesErr?.engine).toBe("wasm");
+  });
+
   it("routes per-face fidelityPct and blendPct when faces targets are supplied and skips YuNet", async () => {
     await loadWorker({ webgpuAvailable: true, detectFaces: 3 });
 
