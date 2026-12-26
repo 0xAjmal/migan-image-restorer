@@ -24,7 +24,7 @@ export const DEFAULT_EXPORT_PREFS: Readonly<ExportPrefs> = Object.freeze({
   targetKb: ""
 });
 
-const VALID_EXPORT_FORMATS = new Set<ExportFormat>(["image/png", "image/jpeg", "image/webp"]);
+const VALID_EXPORT_FORMATS = new Set<ExportFormat>(["image/png", "image/jpeg", "image/webp", "image/avif"]);
 const VALID_RESIZE_MODES = new Set<ResizeMode>(["fit", "fill", "stretch"]);
 const VALID_BG_MODES = new Set<ExportBgMode>(["transparent", "white", "black", "custom"]);
 const VALID_TARGET_KBS = new Set<ExportTargetKb>(["", "500", "1024", "2048"]);

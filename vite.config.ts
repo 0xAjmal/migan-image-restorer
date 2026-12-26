@@ -30,7 +30,13 @@ function collectFilesRecursive(baseDir: string, subDir: string): string[] {
     const rel = path.posix.join(subDir.split(path.sep).join("/"), entry.name);
     if (entry.isDirectory()) {
       results.push(...collectFilesRecursive(baseDir, rel));
-    } else if (entry.isFile() && !entry.name.endsWith(".onnx") && !entry.name.endsWith(".map")) {
+    } else if (
+      entry.isFile() &&
+      !entry.name.endsWith(".onnx") &&
+      !entry.name.endsWith(".map") &&
+      !entry.name.includes("avif_enc") &&
+      !entry.name.includes("avifEncoderWorker")
+    ) {
       results.push(rel);
     }
   }
@@ -95,6 +101,6 @@ export default defineConfig({
   },
   worker: { format: "es" },
   optimizeDeps: {
-    exclude: ["onnxruntime-web"]
+    exclude: ["onnxruntime-web", "@jsquash/avif"]
   }
 });
