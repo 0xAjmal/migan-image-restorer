@@ -11,7 +11,175 @@ import {
   type ExportPackVariant
 } from "./exportPack";
 import { MAX_DIMENSION, MIN_DIMENSION } from "./exportValidation";
+import {
+  computeCrc32,
+  extractImageMetadata,
+  type ExtractedMetadata,
+  type MetadataPolicy
+} from "./imageMetadata";
 import { readZipBlob } from "./zipPackager";
+
+const textEnc = new TextEncoder();
+
+function u16be(v: number): number[] {
+  return [(v >>> 8) & 0xff, v & 0xff];
+}
+
+function u32be(v: number): number[] {
+  return [(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff];
+}
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  let len = 0;
+  for (const p of parts) len += p.length;
+  const out = new Uint8Array(len);
+  let pos = 0;
+  for (const p of parts) {
+    out.set(p, pos);
+    pos += p.length;
+  }
+  return out;
+}
+
+function buildMinimalJpegBlob(): Blob {
+  const app0Payload = textEnc.encode("JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+  const bytes = concatBytes(
+    new Uint8Array([0xff, 0xd8]),
+    new Uint8Array([0xff, 0xe0, ...u16be(app0Payload.length + 2)]),
+    app0Payload,
+    new Uint8Array([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x00, 0xff, 0xd9])
+  );
+  return new Blob([bytes.buffer as ArrayBuffer], { type: "image/jpeg" });
+}
+
+function buildMinimalPngBlob(): Blob {
+  const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const mkChunk = (type: string, data: Uint8Array) => {
+    const out = new Uint8Array(12 + data.length);
+    out.set(u32be(data.length), 0);
+    out.set(textEnc.encode(type), 4);
+    out.set(data, 8);
+    out.set(u32be(computeCrc32(out, 4, 8 + data.length)), 8 + data.length);
+    return out;
+  };
+  const ihdr = new Uint8Array([...u32be(16), ...u32be(12), 8, 2, 0, 0, 0]);
+  const idat = new Uint8Array([0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01]);
+  const bytes = concatBytes(
+    sig,
+    mkChunk("IHDR", ihdr),
+    mkChunk("IDAT", idat),
+    mkChunk("IEND", new Uint8Array(0))
+  );
+  return new Blob([bytes.buffer as ArrayBuffer], { type: "image/png" });
+}
+
+function buildSyntheticExifWithGps(): Uint8Array {
+  const w16 = (buf: Uint8Array, off: number, val: number) => {
+    buf[off] = val & 0xff;
+    buf[off + 1] = (val >>> 8) & 0xff;
+  };
+  const w32 = (buf: Uint8Array, off: number, val: number) => {
+    buf[off] = val & 0xff;
+    buf[off + 1] = (val >>> 8) & 0xff;
+    buf[off + 2] = (val >>> 16) & 0xff;
+    buf[off + 3] = (val >>> 24) & 0xff;
+  };
+
+  const makeBytes = textEnc.encode("Fujifilm\0");
+  const modelBytes = textEnc.encode("X-T5\0");
+  const gpsRefBytes = textEnc.encode("N\0");
+
+  // Little-endian TIFF header + IFD0 (Make, Model, GPSIFD pointer) + GPS Sub-IFD (GPSLatitudeRef)
+  const out = new Uint8Array(256);
+  out[0] = 0x49;
+  out[1] = 0x49;
+  w16(out, 2, 42);
+  w32(out, 4, 8);
+
+  // IFD0 at offset 8: 3 entries (3*12 + 2 + 4 = 42 bytes -> ends at 50)
+  let pos = 8;
+  w16(out, pos, 3);
+  pos += 2;
+  const makeOffset = 50;
+  const modelOffset = makeOffset + makeBytes.length;
+  const gpsIfdOffset = (modelOffset + modelBytes.length + 1) & ~1;
+
+  // Entry 0: Make (0x010f)
+  w16(out, pos, 0x010f);
+  w16(out, pos + 2, 2);
+  w32(out, pos + 4, makeBytes.length);
+  w32(out, pos + 8, makeOffset);
+  pos += 12;
+
+  // Entry 1: Model (0x0110)
+  w16(out, pos, 0x0110);
+  w16(out, pos + 2, 2);
+  w32(out, pos + 4, modelBytes.length);
+  w32(out, pos + 8, modelOffset);
+  pos += 12;
+
+  // Entry 2: GPSIFD pointer (0x8825)
+  w16(out, pos, 0x8825);
+  w16(out, pos + 2, 4);
+  w32(out, pos + 4, 1);
+  w32(out, pos + 8, gpsIfdOffset);
+  pos += 12;
+
+  // nextIFD = 0
+  w32(out, pos, 0);
+
+  out.set(makeBytes, makeOffset);
+  out.set(modelBytes, modelOffset);
+
+  // GPS Sub-IFD: 1 entry (GPSLatitudeRef 0x0001 = "N\0")
+  w16(out, gpsIfdOffset, 1);
+  const gpsEntryPos = gpsIfdOffset + 2;
+  w16(out, gpsEntryPos, 0x0001);
+  w16(out, gpsEntryPos + 2, 2);
+  w32(out, gpsEntryPos + 4, gpsRefBytes.length);
+  out.set(gpsRefBytes, gpsEntryPos + 8);
+  w32(out, gpsEntryPos + 12, 0);
+
+  return out.subarray(0, gpsEntryPos + 16);
+}
+
+function buildSyntheticIccProfile(description: string): Uint8Array {
+  const descAscii = textEnc.encode(`${description}\0`);
+  const tagBodyLen = 12 + descAscii.length;
+  const headerAndTableSize = 128 + 4 + 12;
+  const totalSize = headerAndTableSize + tagBodyLen;
+  const icc = new Uint8Array(totalSize);
+  icc.set(u32be(totalSize), 0);
+  icc.set(u32be(1), 128);
+  icc.set(textEnc.encode("desc"), 132);
+  icc.set(u32be(headerAndTableSize), 136);
+  icc.set(u32be(tagBodyLen), 140);
+  icc.set(textEnc.encode("desc"), headerAndTableSize);
+  icc.set(u32be(descAscii.length), headerAndTableSize + 8);
+  icc.set(descAscii, headerAndTableSize + 12);
+  return icc;
+}
+
+function buildSampleExtractedMetadata(): ExtractedMetadata {
+  const exif = buildSyntheticExifWithGps();
+  const icc = buildSyntheticIccProfile("Display P3");
+  return {
+    sourceFormat: "image/jpeg",
+    exif,
+    icc,
+    iccName: "Display P3",
+    summary: {
+      camera: "Fujifilm X-T5",
+      colorProfile: "Display P3",
+      hasGps: true,
+      hasExif: true,
+      hasIptc: false,
+      hasIcc: true,
+      hasXmp: false
+    },
+    totalBytes: exif.byteLength + icc.byteLength
+  };
+}
 
 function makeCanvas(width: number, height: number): HTMLCanvasElement {
   return { width, height } as HTMLCanvasElement;
@@ -102,6 +270,41 @@ describe("exportPack helpers", () => {
         500
       )
     ).toBe("Lossless PNG cannot target 500 KB (1 of 1 exceeded limit).");
+  });
+
+  it("reports metadata fallback notices cleanly instead of hiding them behind a generic adjustment message", () => {
+    const malformedNotice =
+      "Source EXIF metadata was malformed and could not be re-injected; exported clean image.";
+
+    // Standalone metadata fallback across all variants
+    expect(
+      summarizePackTargetNotes([{ note: malformedNotice }, { note: malformedNotice }], 0)
+    ).toBe(malformedNotice);
+
+    // Combined with targetKb fitting notes
+    expect(
+      summarizePackTargetNotes(
+        [
+          { note: `Fitted to 480 KB (1080 × 1080) at 62% quality. ${malformedNotice}` },
+          { note: malformedNotice }
+        ],
+        500
+      )
+    ).toBe(`1 of 2 variant fitted to 500 KB. ${malformedNotice}`);
+
+    // Partial-variant metadata fallback
+    expect(
+      summarizePackTargetNotes(
+        [
+          { note: "" },
+          { note: "Source metadata could not be re-injected into this output; exported clean image." },
+          { note: "" }
+        ],
+        0
+      )
+    ).toBe(
+      "Source metadata could not be re-injected into this output; exported clean image (1 of 3 variant)."
+    );
   });
 });
 
@@ -368,5 +571,190 @@ describe("exportImagePack", () => {
     expect(res.summaryNote).toContain("Exported 3 sizes in ZIP archive");
     expect(res.summaryNote).toContain("1 of 3 variant fitted to 500 KB");
     expect(res.summaryNote).toContain("1 of 3 variant still exceeded 500 KB");
+  });
+
+  it("forwards metadata and metadataPolicy to prepareExport for every variant", async () => {
+    const src = makeCanvas(1600, 1200);
+    const metadata = buildSampleExtractedMetadata();
+    const policies: MetadataPolicy[] = ["strip_gps", "preserve_all", "strip_all"];
+
+    for (const metadataPolicy of policies) {
+      const prepareExport = vi.fn(
+        async (
+          opts: Parameters<typeof import("./exportOps").prepareExportBlob>[0],
+          deps?: Parameters<typeof import("./exportOps").prepareExportBlob>[1]
+        ) => {
+          expect(deps?.cache).toBeUndefined();
+          expect(opts.metadata).toBe(metadata);
+          expect(opts.metadataPolicy).toBe(metadataPolicy);
+          return {
+            blob: makeBlob(256, opts.format),
+            width: opts.width,
+            height: opts.height,
+            effectiveQuality: opts.quality,
+            note: ""
+          };
+        }
+      );
+
+      await exportImagePack(
+        {
+          sourceCanvas: src,
+          variants: sampleVariants,
+          baseName: "portrait",
+          resizeMode: "fill",
+          bgColor: "#ffffff",
+          format: "image/jpeg",
+          quality: 90,
+          metadata,
+          metadataPolicy
+        },
+        { prepareExport }
+      );
+
+      expect(prepareExport).toHaveBeenCalledTimes(sampleVariants.length);
+    }
+  });
+
+  it("preserves or strips EXIF, GPS, and ICC metadata in every JPEG and PNG ZIP entry according to metadataPolicy", async () => {
+    const src = makeCanvas(1600, 1200);
+    const metadata = buildSampleExtractedMetadata();
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.round(w), Math.round(h))
+    );
+
+    const formats: Array<{ format: ExportFormat; buildBlob: () => Blob }> = [
+      { format: "image/jpeg", buildBlob: buildMinimalJpegBlob },
+      { format: "image/png", buildBlob: buildMinimalPngBlob }
+    ];
+
+    for (const { format, buildBlob } of formats) {
+      const encode = vi.fn(async () => buildBlob());
+
+      // strip_gps: keeps camera EXIF + ICC, strips GPS
+      const stripGpsPack = await exportImagePack(
+        {
+          sourceCanvas: src,
+          variants: sampleVariants.slice(0, 2),
+          baseName: "trip",
+          resizeMode: "fit",
+          bgColor: "#ffffff",
+          format,
+          quality: 90,
+          metadata,
+          metadataPolicy: "strip_gps"
+        },
+        { resize, encode }
+      );
+      const stripGpsZip = await readZipBlob(stripGpsPack.zipBlob);
+      expect(stripGpsZip.size).toBe(2);
+      for (const bytes of stripGpsZip.values()) {
+        const extracted = await extractImageMetadata(
+          new Blob([bytes.buffer as ArrayBuffer], { type: format })
+        );
+        expect(extracted?.summary.hasExif).toBe(true);
+        expect(extracted?.summary.camera).toBe("Fujifilm X-T5");
+        expect(extracted?.summary.hasIcc).toBe(true);
+        expect(extracted?.summary.hasGps).toBe(false);
+      }
+
+      // preserve_all: keeps camera EXIF + GPS + ICC
+      const preserveAllPack = await exportImagePack(
+        {
+          sourceCanvas: src,
+          variants: sampleVariants.slice(0, 2),
+          baseName: "trip",
+          resizeMode: "fit",
+          bgColor: "#ffffff",
+          format,
+          quality: 90,
+          metadata,
+          metadataPolicy: "preserve_all"
+        },
+        { resize, encode }
+      );
+      const preserveAllZip = await readZipBlob(preserveAllPack.zipBlob);
+      expect(preserveAllZip.size).toBe(2);
+      for (const bytes of preserveAllZip.values()) {
+        const extracted = await extractImageMetadata(
+          new Blob([bytes.buffer as ArrayBuffer], { type: format })
+        );
+        expect(extracted?.summary.hasExif).toBe(true);
+        expect(extracted?.summary.camera).toBe("Fujifilm X-T5");
+        expect(extracted?.summary.hasIcc).toBe(true);
+        expect(extracted?.summary.hasGps).toBe(true);
+      }
+
+      // strip_all: omits EXIF, GPS, and ICC
+      const stripAllPack = await exportImagePack(
+        {
+          sourceCanvas: src,
+          variants: sampleVariants.slice(0, 2),
+          baseName: "trip",
+          resizeMode: "fit",
+          bgColor: "#ffffff",
+          format,
+          quality: 90,
+          metadata,
+          metadataPolicy: "strip_all"
+        },
+        { resize, encode }
+      );
+      const stripAllZip = await readZipBlob(stripAllPack.zipBlob);
+      expect(stripAllZip.size).toBe(2);
+      for (const bytes of stripAllZip.values()) {
+        const extracted = await extractImageMetadata(
+          new Blob([bytes.buffer as ArrayBuffer], { type: format })
+        );
+        expect(extracted?.totalBytes ?? 0).toBe(0);
+        expect(extracted?.exif).toBeUndefined();
+        expect(extracted?.icc).toBeUndefined();
+        expect(extracted?.summary.hasExif ?? false).toBe(false);
+        expect(extracted?.summary.hasIcc ?? false).toBe(false);
+        expect(extracted?.summary.hasGps ?? false).toBe(false);
+      }
+    }
+  });
+
+  it("surfaces malformed EXIF fallback notice in pack summaryNote", async () => {
+    const src = makeCanvas(1600, 1200);
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.round(w), Math.round(h))
+    );
+    const encode = vi.fn(async () => buildMinimalJpegBlob());
+
+    const malformedMetadata: ExtractedMetadata = {
+      sourceFormat: "image/jpeg",
+      exif: new Uint8Array([0x00, 0x01, 0x02, 0x03]), // invalid TIFF header
+      summary: {
+        hasGps: false,
+        hasExif: true,
+        hasIptc: false,
+        hasIcc: false,
+        hasXmp: false
+      },
+      totalBytes: 4,
+      malformed: true
+    };
+
+    const res = await exportImagePack(
+      {
+        sourceCanvas: src,
+        variants: sampleVariants.slice(0, 2),
+        baseName: "broken-exif",
+        resizeMode: "fit",
+        bgColor: "#ffffff",
+        format: "image/jpeg",
+        quality: 90,
+        metadata: malformedMetadata,
+        metadataPolicy: "strip_gps"
+      },
+      { resize, encode }
+    );
+
+    expect(res.summaryNote).toContain(
+      "Source EXIF metadata was malformed and could not be re-injected; exported clean image."
+    );
+    expect(res.summaryNote).not.toContain("reported export adjustments");
   });
 });
