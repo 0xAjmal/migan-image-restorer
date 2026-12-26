@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
   BATCH_MAX_ENHANCEMENT_STEPS,
@@ -60,6 +60,30 @@ import {
   type ResizeMode
 } from "../utils/imageOps";
 import { type Lut3DMetadata } from "../utils/lutStorage";
+
+export interface BatchConfirmKeyEventLike {
+  key: string;
+  preventDefault: () => void;
+  stopPropagation: () => void;
+}
+
+export function handleBatchClearConfirmKeyDown(
+  e: BatchConfirmKeyEventLike,
+  options: {
+    confirmingClear: boolean;
+    previewOpen: boolean;
+    onCancelClear: () => void;
+  }
+): boolean {
+  if (!options.confirmingClear || options.previewOpen) return false;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    options.onCancelClear();
+    return true;
+  }
+  return false;
+}
 
 interface BatchWorkspaceProps {
   items: BatchQueueItem[];
@@ -193,6 +217,9 @@ export function BatchWorkspace({
   const [recipeBundleError, setRecipeBundleError] = useState<string | null>(null);
   const [batchLutError, setBatchLutError] = useState<string | null>(null);
   const [confirmingClear, setConfirmingClear] = useState(false);
+  const clearQueueBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cancelClearBtnRef = useRef<HTMLButtonElement | null>(null);
+  const restoreClearFocusRef = useRef(false);
   const [widthDraft, setWidthDraft] = useState(String(recipe.transform.width));
   const [heightDraft, setHeightDraft] = useState(String(recipe.transform.height));
 
@@ -223,14 +250,28 @@ export function BatchWorkspace({
   const targetSizeSupported = isTargetSizeSupported(recipe.export.format);
   const transparencySupported = isTransparencySupported(recipe.export.format);
 
+  const cancelClearConfirmation = useCallback(() => {
+    restoreClearFocusRef.current = true;
+    setConfirmingClear(false);
+  }, []);
+
   useEffect(() => {
-    if (!confirmingClear) return;
-    const timer = setTimeout(() => setConfirmingClear(false), 5000);
-    return () => clearTimeout(timer);
+    if (confirmingClear) {
+      restoreClearFocusRef.current = false;
+      cancelClearBtnRef.current?.focus();
+      return;
+    }
+    if (restoreClearFocusRef.current) {
+      restoreClearFocusRef.current = false;
+      clearQueueBtnRef.current?.focus();
+    }
   }, [confirmingClear]);
 
   useEffect(() => {
-    if (running || items.length === 0) setConfirmingClear(false);
+    if (running || items.length === 0) {
+      restoreClearFocusRef.current = false;
+      setConfirmingClear(false);
+    }
   }, [running, items.length]);
 
   const currentRecipeHash = useMemo(() => computeRecipeHash(recipe), [recipe]);
@@ -361,6 +402,19 @@ export function BatchWorkspace({
       setExportingComparison(false);
     }
   }
+
+  useEffect(() => {
+    if (!confirmingClear) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      handleBatchClearConfirmKeyDown(e, {
+        confirmingClear,
+        previewOpen: Boolean(previewItem),
+        onCancelClear: cancelClearConfirmation
+      });
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [confirmingClear, previewItem, cancelClearConfirmation]);
 
   useEffect(() => {
     if (!previewItem) return;
@@ -579,6 +633,7 @@ export function BatchWorkspace({
                   type="button"
                   className="batch-confirm-btn"
                   onClick={() => {
+                    restoreClearFocusRef.current = false;
                     setConfirmingClear(false);
                     onClearQueue();
                   }}
@@ -587,15 +642,17 @@ export function BatchWorkspace({
                   Confirm clear
                 </button>
                 <button
+                  ref={cancelClearBtnRef}
                   type="button"
                   className="batch-text-btn"
-                  onClick={() => setConfirmingClear(false)}
+                  onClick={cancelClearConfirmation}
                 >
                   Cancel
                 </button>
               </div>
             ) : (
               <button
+                ref={clearQueueBtnRef}
                 type="button"
                 className="batch-text-btn"
                 onClick={() => setConfirmingClear(true)}
