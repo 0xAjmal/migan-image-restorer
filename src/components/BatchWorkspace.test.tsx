@@ -1,8 +1,13 @@
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createBatchEnhanceStep, DEFAULT_BATCH_RECIPE, type BatchQueueItem, type BatchRecipe } from "../utils/batchRunner";
-import { BatchWorkspace } from "./BatchWorkspace";
+import {
+  BatchWorkspace,
+  handleBatchClearConfirmKeyDown,
+  type BatchConfirmKeyEventLike
+} from "./BatchWorkspace";
 
 function makeItem(id: string, name: string, status: BatchQueueItem["status"]): BatchQueueItem {
   const file = new File(["img"], name, { type: "image/png" });
@@ -226,5 +231,127 @@ describe("BatchWorkspace step button target size and responsive wrapping", () =>
     const iconBtnMatches = html.match(/class="batch-step-icon-btn(?:\s+danger)?"/g) ?? [];
     // 2 enhancement steps * 3 action buttons + 1 watermark logo clear button = 7
     expect(iconBtnMatches).toHaveLength(7);
+  });
+
+  it("applies --target-min-size to .batch-switch via Technique C42 while preserving the 34x19px pill track", () => {
+    const switchRule = extractCssRule(styleCss, ".batch-switch");
+    expect(switchRule).toMatch(/position\s*:\s*relative/);
+    expect(switchRule).toMatch(/min-width\s*:\s*max\(34px\s*,\s*var\(--target-min-size\)\)/);
+    expect(switchRule).toMatch(/min-height\s*:\s*var\(--target-min-size\)/);
+    expect(switchRule).toMatch(/background\s*:\s*transparent/);
+    expect(switchRule).toMatch(/border\s*:\s*0/);
+    expect(switchRule).toMatch(/border-radius\s*:\s*99px/);
+    expect(switchRule).not.toMatch(/(^|;)\s*height\s*:\s*19px/);
+
+    const trackRule = extractCssRule(styleCss, ".batch-switch::before");
+    expect(trackRule).toMatch(/width\s*:\s*34px/);
+    expect(trackRule).toMatch(/height\s*:\s*19px/);
+    expect(trackRule).toMatch(/border-radius\s*:\s*99px/);
+
+    const activeTrackRule = extractCssRule(styleCss, ".batch-switch.on::before");
+    expect(activeTrackRule).toMatch(/background\s*:\s*var\(--accent-primary\)/);
+    expect(activeTrackRule).toMatch(/border-color\s*:\s*var\(--accent-primary\)/);
+
+    const knobRule = extractCssRule(styleCss, ".batch-switch-knob");
+    expect(knobRule).toMatch(/position\s*:\s*relative/);
+    expect(knobRule).toMatch(/z-index\s*:\s*1/);
+  });
+
+  it("applies --target-min-size to sibling sub-24px Batch controls", () => {
+    const textBtnRule = extractCssRule(styleCss, ".batch-text-btn");
+    expect(textBtnRule).toMatch(/min-height\s*:\s*var\(--target-min-size\)/);
+
+    const replaceBtnRule = extractCssRule(styleCss, ".batch-logo-replace-btn");
+    expect(replaceBtnRule).toMatch(/min-height\s*:\s*var\(--target-min-size\)/);
+
+    const hexTextRule = extractCssRule(styleCss, ".batch-hex-text");
+    expect(hexTextRule).toMatch(/min-height\s*:\s*var\(--target-min-size\)/);
+
+    const colorInputRule = extractCssRule(
+      styleCss,
+      '.batch-color-chip input[type="color"],.batch-swatch-input'
+    );
+    expect(colorInputRule).toMatch(/min-width\s*:\s*var\(--target-min-size\)/);
+    expect(colorInputRule).toMatch(/min-height\s*:\s*var\(--target-min-size\)/);
+    expect(colorInputRule).not.toMatch(/(^|;)\s*width\s*:\s*22px/);
+    expect(colorInputRule).not.toMatch(/(^|;)\s*height\s*:\s*22px/);
+  });
+
+  it("reserves desktop and mobile bottom clearance above .batch-actions", () => {
+    const scrollRule = extractCssRule(styleCss, ".batch-recipe-scroll");
+    expect(scrollRule).toMatch(/padding-bottom\s*:\s*4px/);
+
+    expect(styleCss).toMatch(
+      /@media\s*\(\s*max-width\s*:\s*760px\s*\)\s*\{[\s\S]*?\.batch-inspector\s*\{[^}]*padding-bottom\s*:\s*calc\(120px\s*\+\s*env\(safe-area-inset-bottom,\s*0px\)\)/
+    );
+  });
+});
+
+function makeConfirmKeyEvent(key: string): BatchConfirmKeyEventLike & {
+  preventDefault: ReturnType<typeof vi.fn<() => void>>;
+  stopPropagation: ReturnType<typeof vi.fn<() => void>>;
+} {
+  return {
+    key,
+    preventDefault: vi.fn<() => void>(),
+    stopPropagation: vi.fn<() => void>()
+  };
+}
+
+describe("BatchWorkspace untimed clear queue confirmation", () => {
+  it("cancels clear confirmation on Escape when preview modal is closed", () => {
+    const onCancelClear = vi.fn<() => void>();
+    const event = makeConfirmKeyEvent("Escape");
+
+    const handled = handleBatchClearConfirmKeyDown(event, {
+      confirmingClear: true,
+      previewOpen: false,
+      onCancelClear
+    });
+
+    expect(handled).toBe(true);
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(event.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(onCancelClear).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores Escape when not confirming or when the preview modal is open", () => {
+    const onCancelClear = vi.fn<() => void>();
+    const eventClosed = makeConfirmKeyEvent("Escape");
+    expect(
+      handleBatchClearConfirmKeyDown(eventClosed, {
+        confirmingClear: false,
+        previewOpen: false,
+        onCancelClear
+      })
+    ).toBe(false);
+
+    const eventPreview = makeConfirmKeyEvent("Escape");
+    expect(
+      handleBatchClearConfirmKeyDown(eventPreview, {
+        confirmingClear: true,
+        previewOpen: true,
+        onCancelClear
+      })
+    ).toBe(false);
+
+    const eventEnter = makeConfirmKeyEvent("Enter");
+    expect(
+      handleBatchClearConfirmKeyDown(eventEnter, {
+        confirmingClear: true,
+        previewOpen: false,
+        onCancelClear
+      })
+    ).toBe(false);
+
+    expect(onCancelClear).not.toHaveBeenCalled();
+  });
+
+  it("does not schedule an auto-reset timeout for confirmingClear", () => {
+    const source = readFileSync(
+      resolve(process.cwd(), "src/components/BatchWorkspace.tsx"),
+      "utf8"
+    );
+    expect(source).not.toMatch(/setTimeout\s*\([^)]*setConfirmingClear/);
   });
 });

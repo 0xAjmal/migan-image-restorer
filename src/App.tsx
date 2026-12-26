@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
+import { GenerateWorkspace } from "./components/GenerateWorkspace";
 import { DraftSwitchModal } from "./components/DraftSwitchModal";
 import { CurvesEditor } from "./components/CurvesEditor";
 import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
@@ -10,6 +11,8 @@ import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
 import { MetadataInspector } from "./components/MetadataInspector";
 import { ModelCachePopover, type ModelDownloadProgress } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
+import { resolveReturnFocusTarget } from "./utils/focusTrap";
+import { usePopoverDismiss } from "./utils/usePopoverDismiss";
 import {
   APP_BRAND_NAME,
   APP_BRAND_UPPERCASE,
@@ -22,8 +25,12 @@ import {
 import { StatusToast } from "./components/StatusToast";
 import {
   classifyStatusToastTone,
+  getStatusToastTimingModeAnnouncement,
   INITIAL_STATUS_MESSAGE,
+  loadStatusToastTimingMode,
+  saveStatusToastTimingMode,
   shouldShowStatusToast,
+  type StatusToastTimingMode,
   type StatusToastTone
 } from "./utils/statusToast";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
@@ -59,6 +66,8 @@ import {
   renderRedactionOverlay,
   resizeAnnotation,
   resizeRedaction,
+  scaleRedactionRegionsForProxy,
+  scaleRedactStrengthForProxy,
   type AnnotationHandle,
   type AnnotationItem,
   type AnnotationTool,
@@ -93,7 +102,7 @@ import {
   computeRecipeHash,
   decodeFileToCanvas,
   formatBatchEta,
-  inspectFileForQueue,
+  inspectFilesForQueue,
   isBatchItemOutdated,
   type BatchItemUpdate,
   type BatchQueueItem,
@@ -263,11 +272,14 @@ import {
 } from "./utils/outpaintGeometry";
 import {
   buildTransparentCornerMask,
+  clampStraightenDeg,
+  commitStraightenDraft,
   composeGeometryHomography,
   computeHorizonAngleDeg,
   createDefaultDewarpQuad,
   hitTestPerspectiveHandle,
   isDewarpQuadModified,
+  parseStraightenDraft,
   PERSPECTIVE_CORNER_KEYS,
   scaleQuad,
   validateQuad,
@@ -290,12 +302,17 @@ import {
   getAllPresets,
   importColorPresetsBundle,
   loadCustomPresets,
+  MAX_PRESET_BUNDLE_BYTES,
   renameCustomPreset,
   sanitizeAdjustments,
   saveCustomPresets,
   type ColorPreset
 } from "./utils/colorPresets";
-import { exportAdjustmentsToCubeLut, parseCubeLut } from "./utils/lut3d";
+import {
+  exportAdjustmentsToCubeLut,
+  MAX_CUBE_LUT_FILE_BYTES,
+  parseCubeLut
+} from "./utils/lut3d";
 import {
   deleteLut3D,
   hydrateLutCache,
@@ -402,6 +419,7 @@ import {
   resolveInferenceError,
   type ResolveInferenceErrorOptions
 } from "./utils/inferenceError";
+import { sendMaskWorkerRequest, sendMaskWorkerSourceRequest } from "./worker/maskWorkerClient";
 import { isAbortError, WorkerRequestController } from "./worker/requestController";
 import {
   computePinchTransform,
@@ -737,6 +755,8 @@ export default function App() {
   const toleranceRafRef = useRef<number | null>(null);
   const docIdRef = useRef<number>(0);
   const batchIdRef = useRef<number>(0);
+  const batchImportGenRef = useRef<number>(0);
+  const removedBatchIdsRef = useRef<Set<string>>(new Set());
   const batchAbortRef = useRef<AbortController | null>(null);
   const batchItemsRef = useRef<BatchQueueItem[]>([]);
 
@@ -946,6 +966,23 @@ export default function App() {
   const [sourceMetadata, setSourceMetadata] = useState<ExtractedMetadata | null>(null);
   const [metadataPolicy, setMetadataPolicy] = useState<MetadataPolicy>(DEFAULT_METADATA_POLICY);
   const [showMetadataInspector, setShowMetadataInspector] = useState(false);
+  const metadataAnchorRef = useRef<HTMLDivElement>(null);
+  const metadataTriggerRef = useRef<HTMLButtonElement>(null);
+  const closeMetadataInspector = useCallback((restoreFocus = false) => {
+    setShowMetadataInspector(false);
+    if (restoreFocus) {
+      resolveReturnFocusTarget(metadataTriggerRef.current)?.focus();
+    }
+  }, []);
+  const dismissMetadataInspector = useCallback(() => {
+    closeMetadataInspector(false);
+  }, [closeMetadataInspector]);
+  usePopoverDismiss({
+    open: showMetadataInspector,
+    containerRef: metadataAnchorRef,
+    triggerRef: metadataTriggerRef,
+    onDismiss: dismissMetadataInspector
+  });
   const [tool, setTool] = useState<Tool>(initialRouteCmd?.tool ?? "brush");
   const [retouchSettings, setRetouchSettings] = useState<Record<RetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
   const [retouchSource, setRetouchSource] = useState<Point | null>(null);
@@ -977,6 +1014,9 @@ export default function App() {
   const [singleKeyShortcutMode, setSingleKeyShortcutMode] = useState<SingleKeyShortcutMode>(() =>
     loadSingleKeyShortcutMode()
   );
+  const [statusToastTimingMode, setStatusToastTimingMode] = useState<StatusToastTimingMode>(() =>
+    loadStatusToastTimingMode()
+  );
   const [shortcutModeAnnouncement, setShortcutModeAnnouncement] = useState("");
   const [showAdvancedBrush, setShowAdvancedBrush] = useState(false);
   const [showMaskMore, setShowMaskMore] = useState(false);
@@ -992,6 +1032,12 @@ export default function App() {
   const [resizeLock, setResizeLock] = useState(true);
   const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
   const [straightenDeg, setStraightenDeg] = useState(0);
+  const [straightenDraft, setStraightenDraft] = useState("0");
+  const [pendingCardinalTransform, setPendingCardinalTransform] = useState<
+    | { kind: "rotate"; deg: number; label: string }
+    | { kind: "flip"; h: boolean; v: boolean; label: string }
+    | null
+  >(null);
   const [verticalKeystone, setVerticalKeystone] = useState(0);
   const [horizontalKeystone, setHorizontalKeystone] = useState(0);
   const [edgeFill, setEdgeFill] = useState<EdgeFillMode>("auto-crop");
@@ -1014,7 +1060,17 @@ export default function App() {
     width: number;
     height: number;
   } | null>(null);
+  const redactProxySourceRef = useRef<{
+    docVersion: number;
+    width: number;
+    height: number;
+    sourceRgba: Uint8ClampedArray;
+    outputCanvas: HTMLCanvasElement;
+    outputCtx: CanvasRenderingContext2D;
+  } | null>(null);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
+  const adjRef = useRef<AdjustmentValues>(adj);
+  adjRef.current = adj;
   const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl" | "lut">(initialRouteCmd?.colorTab ?? "basic");
   const resetAdjSlider = useCallback((key: NumericAdjustmentKey) => {
     const defaultVal = getDefaultAdjustmentValue(key);
@@ -1392,6 +1448,7 @@ export default function App() {
       previewCtxRef.current.dispose();
       previewCtxRef.current = null;
     }
+    redactProxySourceRef.current = null;
   }, [cancelPreviewFrame]);
 
   const disposeCutoutPreviewContext = useCallback(() => {
@@ -2148,11 +2205,14 @@ export default function App() {
       disposePreviewContext();
       clearEditPreviewCanvas();
       geometryProxySourceRef.current = null;
+      redactProxySourceRef.current = null;
     };
   }, [workspace, showResult, fileName, docVersion, disposePreviewContext, clearEditPreviewCanvas]);
 
   const resetGeometryDraft = useCallback((keepModes = false) => {
     setStraightenDeg(0);
+    setStraightenDraft("0");
+    setPendingCardinalTransform(null);
     setVerticalKeystone(0);
     setHorizontalKeystone(0);
     setHorizonLine(null);
@@ -2841,8 +2901,23 @@ export default function App() {
     if (workspace === "cutout" && cutoutActive) {
       materializeFullResCutout(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
     }
+    if (workspace === "edit" && !showResult && hasGeometryDraft && !geometryShowBefore && edgeFill === "ai-fill") {
+      setMessage("AI Fill corner inpainting requires clicking Apply in Rotate & Perspective first; direct export leaves exposed corners transparent.");
+    }
     setShowExport(true);
-  }, [workspace, cutoutActive, materializeFullResCutout, cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate]);
+  }, [
+    workspace,
+    cutoutActive,
+    materializeFullResCutout,
+    cutoutFeather,
+    cutoutThreshold,
+    cutoutShiftEdge,
+    cutoutDecontaminate,
+    showResult,
+    hasGeometryDraft,
+    geometryShowBefore,
+    edgeFill
+  ]);
 
   useEffect(() => {
     const resetSpacePan = () => {
@@ -2864,6 +2939,11 @@ export default function App() {
       const activeEl = document.activeElement;
       if (e.key === "Escape") {
         if (showExport || showProjectsDrawer) return;
+        if (pendingCardinalTransform) {
+          e.preventDefault();
+          setPendingCardinalTransform(null);
+          return;
+        }
         if (pendingWorkspaceTab) {
           e.preventDefault();
           setPendingWorkspaceTab(null);
@@ -2924,6 +3004,11 @@ export default function App() {
           setMessage("Object selection cancelled.");
           return;
         }
+        if (statusToast) {
+          e.preventDefault();
+          setStatusToast(null);
+          return;
+        }
         return;
       }
       if (isExportShortcut(e)) {
@@ -2939,7 +3024,7 @@ export default function App() {
             showProjectsDrawer,
             textActive,
             pendingSwitch: Boolean(pendingSwitch),
-            pendingWorkspaceTab: Boolean(pendingWorkspaceTab)
+            pendingWorkspaceTab: Boolean(pendingWorkspaceTab || pendingCardinalTransform)
           })
         ) {
           openExportModal();
@@ -3166,6 +3251,7 @@ export default function App() {
     textActive,
     showExport,
     pendingWorkspaceTab,
+    pendingCardinalTransform,
     pendingSwitch,
     showProjectsDrawer,
     showShortcuts,
@@ -3189,7 +3275,8 @@ export default function App() {
     dustMaxSize,
     dustScratchBoost,
     selectionMode,
-    openExportModal
+    openExportModal,
+    statusToast
   ]);
 
   useEffect(() => {
@@ -3442,7 +3529,7 @@ export default function App() {
       const projectId = generateProjectId();
       deletedActiveProjectRef.current = false;
       setSourceMetadata(null);
-      setShowMetadataInspector(false);
+      closeMetadataInspector(false);
       docRef.current = {
         id: projectId,
         original: {
@@ -3489,6 +3576,7 @@ export default function App() {
       setUpscaleCustomWidthDraft("");
       setAdj(DEFAULT_ADJUSTMENTS);
       setStraightenDeg(0);
+      setStraightenDraft("0");
       showResultRef.current = false;
       setShowResult(false);
       setComparisonSource(null);
@@ -3636,7 +3724,7 @@ export default function App() {
       mask: { commands: [...session.document.mask.commands] }
     };
     setSourceMetadata(session.document.original.metadata ?? null);
-    setShowMetadataInspector(false);
+    closeMetadataInspector(false);
     setActiveProjectId(session.id);
 
     loadWorkingCanvas(activeState.canvas, activeState.crop);
@@ -3668,6 +3756,7 @@ export default function App() {
     setWorkspace(session.workspace);
     setAdj(DEFAULT_ADJUSTMENTS);
     setStraightenDeg(0);
+    setStraightenDraft("0");
 
     setExpandLeft(0);
     setExpandRight(0);
@@ -3992,7 +4081,7 @@ export default function App() {
       // fall back to generating a fresh thumbnail from the active canvas if missing or undecodable.
       if (session.thumbnailBlob) {
         try {
-          const thumbCanvas = await blobToCanvas(session.thumbnailBlob);
+          const thumbCanvas = await blobToCanvas(session.thumbnailBlob, MAX_SOURCE_PIXELS);
           session.thumbnailBlob = await createThumbnailBlob(thumbCanvas, 96);
         } catch {
           session.thumbnailBlob = undefined;
@@ -5082,7 +5171,16 @@ export default function App() {
   }, [editMaskShowOverlay]);
 
   useEffect(() => {
-    if (workspace !== "edit" || showResult || !fileName || cropMode) return;
+    if (
+      workspace !== "edit" ||
+      showResult ||
+      !fileName ||
+      cropMode ||
+      activeEditSection === "annotate" ||
+      activeEditSection === "redact"
+    ) {
+      return;
+    }
     const overlay = overlayCanvas.current;
     if (!overlay) return;
     const ctx = overlay.getContext("2d");
@@ -5099,6 +5197,7 @@ export default function App() {
     showResult,
     fileName,
     cropMode,
+    activeEditSection,
     showGeometryOverlay,
     showEditMaskOverlay,
     editMaskShowOverlay,
@@ -5239,10 +5338,16 @@ export default function App() {
   const canPaint = workspace === "restore" || canPaintCutout || canEditMask;
   const canCrop = workspace === "edit" && cropMode && !showResult;
   const canOutpaint = workspace === "expand" && Boolean(fileName) && !showResult;
-  const canGeometry =
-    workspace === "edit" && !showResult && Boolean(fileName) && !cropMode && (dewarpEnabled || horizonMode);
   const canAnnotate = workspace === "edit" && activeEditSection === "annotate" && !showResult && Boolean(fileName);
   const canRedact = workspace === "edit" && activeEditSection === "redact" && !showResult && Boolean(fileName);
+  const canGeometry =
+    workspace === "edit" &&
+    !showResult &&
+    Boolean(fileName) &&
+    !cropMode &&
+    !canAnnotate &&
+    !canRedact &&
+    (dewarpEnabled || horizonMode);
   const canInteractiveEdit = canCrop || canAnnotate || canRedact;
   const isHandPan =
     (workspace === "restore" && !showResult && tool === "hand") ||
@@ -5596,25 +5701,78 @@ export default function App() {
     const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
     if (!pCanvas || !base || base.width <= 0 || base.height <= 0) return;
     if (activeRegions.length === 0) {
-      if (isDefaultAdj(adj)) {
+      if (isDefaultAdj(adjRef.current)) {
         const pctx = pCanvas.getContext("2d");
         pctx?.clearRect(0, 0, pCanvas.width, pCanvas.height);
       }
       return;
     }
     const raf = requestAnimationFrame(() => {
-      const bctx = base.getContext("2d", { willReadFrequently: true });
-      if (!bctx) return;
-      const srcData = bctx.getImageData(0, 0, base.width, base.height);
-      const redacted = applyRedactionsToRgba(srcData.data, base.width, base.height, activeRegions, redactStyle, redactStrength);
+      const stage = stageRef.current;
+      const { width: proxyW, height: proxyH } = computePreviewProxyDimensions(
+        base.width,
+        base.height,
+        stage?.clientWidth,
+        stage?.clientHeight,
+        window.devicePixelRatio || 1
+      );
+
+      let cached = redactProxySourceRef.current;
+      if (
+        !cached ||
+        cached.docVersion !== docVersion ||
+        cached.width !== proxyW ||
+        cached.height !== proxyH
+      ) {
+        const proxyCanvas = document.createElement("canvas");
+        proxyCanvas.width = proxyW;
+        proxyCanvas.height = proxyH;
+        const proxyCtx = proxyCanvas.getContext("2d", { willReadFrequently: true });
+        if (!proxyCtx) return;
+        proxyCtx.imageSmoothingEnabled = true;
+        proxyCtx.imageSmoothingQuality = "high";
+        proxyCtx.drawImage(base, 0, 0, proxyW, proxyH);
+        const sourceRgba = proxyCtx.getImageData(0, 0, proxyW, proxyH).data;
+        cached = {
+          docVersion,
+          width: proxyW,
+          height: proxyH,
+          sourceRgba,
+          outputCanvas: proxyCanvas,
+          outputCtx: proxyCtx
+        };
+        redactProxySourceRef.current = cached;
+      }
+
+      const scaleX = proxyW / base.width;
+      const scaleY = proxyH / base.height;
+      const proxyScale = Math.min(scaleX, scaleY);
+      const scaledRegions = scaleRedactionRegionsForProxy(activeRegions, scaleX, scaleY, proxyW, proxyH);
+      const scaledStrength = scaleRedactStrengthForProxy(redactStyle, redactStrength, proxyScale);
+
+      const redacted = applyRedactionsToRgba(
+        cached.sourceRgba,
+        proxyW,
+        proxyH,
+        scaledRegions,
+        redactStyle,
+        scaledStrength
+      );
+      cached.outputCtx.putImageData(new ImageData(redacted, proxyW, proxyH), 0, 0);
+
       if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
         pCanvas.width = base.width;
         pCanvas.height = base.height;
       }
-      pCanvas.getContext("2d")!.putImageData(new ImageData(redacted, base.width, base.height), 0, 0);
+      const pctx = pCanvas.getContext("2d");
+      if (!pctx) return;
+      pctx.imageSmoothingEnabled = true;
+      pctx.imageSmoothingQuality = "high";
+      pctx.clearRect(0, 0, pCanvas.width, pCanvas.height);
+      pctx.drawImage(cached.outputCanvas, 0, 0, proxyW, proxyH, 0, 0, pCanvas.width, pCanvas.height);
     });
     return () => cancelAnimationFrame(raf);
-  }, [canRedact, redactRegions, redactStyle, redactStrength, docVersion, adj]);
+  }, [canRedact, redactRegions, redactStyle, redactStrength, docVersion]);
 
   cancelAccidentalStrokeRef.current = () => {
     drawingRef.current = false;
@@ -5900,8 +6058,7 @@ export default function App() {
     seedY: number,
     tol: number,
     isContiguous: boolean,
-    requestId: number,
-    retried = false
+    requestId: number
   ): Promise<MaskPatch | null> {
     const pixelCount = base.width * base.height;
     if (pixelCount <= SELECTION_WORKER_PIXELS || typeof Worker === "undefined") {
@@ -5914,45 +6071,23 @@ export default function App() {
       return Promise.resolve(patch);
     }
 
-    return new Promise((resolve, reject) => {
-      const worker = getMaskWorker();
-      const imageVersion = sourceImageVersionRef.current;
-      syncWorkerSourceImage(worker, base, imageVersion);
-      const onMessage = (event: MessageEvent) => {
-        const msg = event.data;
-        if (msg.requestId !== requestId) return;
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
-        if (msg.type === "patchResult") {
-          resolve(msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null);
-        } else if (msg.type === "error") {
-          if (msg.code === "IMAGE_VERSION_MISMATCH") {
-            workerImageVersionRef.current = -1;
-            if (!retried && sourceImageVersionRef.current === imageVersion) {
-              computeSelectionPatch(base, seedX, seedY, tol, isContiguous, requestId, true).then(resolve, reject);
-              return;
-            }
-          }
-          reject(new Error(msg.message));
-        }
-      };
-      const onError = (err: ErrorEvent) => {
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
+    const worker = getMaskWorker();
+    return sendMaskWorkerSourceRequest({
+      worker,
+      getCurrentImageVersion: () => sourceImageVersionRef.current,
+      syncSourceImage: (_worker, imageVersion) => syncWorkerSourceImage(worker, base, imageVersion),
+      onResetWorkerImageVersion: () => {
         workerImageVersionRef.current = -1;
-        reject(new Error(err.message || "Mask worker failed."));
-      };
-      worker.addEventListener("message", onMessage);
-      worker.addEventListener("error", onError);
-      worker.postMessage({
+      },
+      buildRequest: imageVersion => ({
         type: isContiguous ? "floodFill" : "colorRange",
         requestId,
         imageVersion,
         seedX,
         seedY,
         tolerance: tol
-      });
-    });
+      })
+    }).then(msg => (msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null));
   }
 
   async function runSelectionAtPoint(
@@ -6140,8 +6275,7 @@ export default function App() {
   function computeDefectDetection(
     base: HTMLCanvasElement,
     options: DefectDetectionOptions,
-    requestId: number,
-    retried = false
+    requestId: number
   ): Promise<DefectDetectionResult> {
     const pixelCount = base.width * base.height;
     if (pixelCount <= SELECTION_WORKER_PIXELS || typeof Worker === "undefined") {
@@ -6151,40 +6285,15 @@ export default function App() {
       return Promise.resolve(detectDustAndScratches(data, width, height, options));
     }
 
-    return new Promise((resolve, reject) => {
-      const worker = getMaskWorker();
-      const imageVersion = sourceImageVersionRef.current;
-      syncWorkerSourceImage(worker, base, imageVersion);
-      const onMessage = (event: MessageEvent) => {
-        const msg = event.data;
-        if (msg.requestId !== requestId) return;
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
-        if (msg.type === "patchResult") {
-          resolve({
-            patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
-            regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
-          });
-        } else if (msg.type === "error") {
-          if (msg.code === "IMAGE_VERSION_MISMATCH") {
-            workerImageVersionRef.current = -1;
-            if (!retried && sourceImageVersionRef.current === imageVersion) {
-              computeDefectDetection(base, options, requestId, true).then(resolve, reject);
-              return;
-            }
-          }
-          reject(new Error(msg.message));
-        }
-      };
-      const onError = (err: ErrorEvent) => {
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
+    const worker = getMaskWorker();
+    return sendMaskWorkerSourceRequest({
+      worker,
+      getCurrentImageVersion: () => sourceImageVersionRef.current,
+      syncSourceImage: (_worker, imageVersion) => syncWorkerSourceImage(worker, base, imageVersion),
+      onResetWorkerImageVersion: () => {
         workerImageVersionRef.current = -1;
-        reject(new Error(err.message || "Mask worker failed."));
-      };
-      worker.addEventListener("message", onMessage);
-      worker.addEventListener("error", onError);
-      worker.postMessage({
+      },
+      buildRequest: imageVersion => ({
         type: "detectDefects",
         requestId,
         imageVersion,
@@ -6193,8 +6302,11 @@ export default function App() {
         maxSize: options.maxSize,
         scratchBoost: options.scratchBoost,
         scopeRect: options.scopeRect ?? null
-      });
-    });
+      })
+    }).then(msg => ({
+      patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
+      regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
+    }));
   }
 
   function ensureDustPreMaskSnapshot(): boolean {
@@ -6406,38 +6518,23 @@ export default function App() {
     } else {
       const roiImg = mctx.getImageData(dirtyRect.x, dirtyRect.y, dirtyRect.w, dirtyRect.h);
       const roiBuf = roiImg.data.buffer;
-      const res = await new Promise<{ rgba: ArrayBuffer; dirtyRect: Rect; nextBounds: Rect | null }>((resolve, reject) => {
-        const worker = getMaskWorker();
-        const onMessage = (event: MessageEvent) => {
-          const msg = event.data;
-          if (msg.requestId !== requestId) return;
-          worker.removeEventListener("message", onMessage);
-          worker.removeEventListener("error", onError);
-          if (msg.type === "morphResult") {
-            resolve({ rgba: msg.rgba, dirtyRect: msg.dirtyRect, nextBounds: msg.nextBounds });
-          } else if (msg.type === "error") {
-            reject(new Error(msg.message));
+      const res = await sendMaskWorkerRequest(
+        getMaskWorker(),
+        {
+          type: "morph",
+          requestId,
+          roiRgba: roiBuf,
+          dirtyRect,
+          op,
+          radius: r
+        },
+        {
+          transfer: [roiBuf],
+          onWorkerError: () => {
+            workerImageVersionRef.current = -1;
           }
-        };
-        const onError = (err: ErrorEvent) => {
-          worker.removeEventListener("message", onMessage);
-          worker.removeEventListener("error", onError);
-          reject(new Error(err.message || "Mask worker failed."));
-        };
-        worker.addEventListener("message", onMessage);
-        worker.addEventListener("error", onError);
-        worker.postMessage(
-          {
-            type: "morph",
-            requestId,
-            roiRgba: roiBuf,
-            dirtyRect,
-            op,
-            radius: r
-          },
-          [roiBuf]
-        );
-      });
+        }
+      );
       if (requestId !== maskReqIdRef.current || activeDocId !== docIdRef.current) return;
       mctx.putImageData(
         new ImageData(new Uint8ClampedArray(res.rgba), res.dirtyRect.w, res.dirtyRect.h),
@@ -6662,6 +6759,11 @@ export default function App() {
   ) {
     setLutError(null);
     try {
+      if (file.size > MAX_CUBE_LUT_FILE_BYTES) {
+        throw new Error(
+          `The .cube file is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_CUBE_LUT_FILE_BYTES / (1024 * 1024)} MB.`
+        );
+      }
       const text = await file.text();
       const parsed = parseCubeLut(text, file.name);
       const stored = await importCubeLutToStorage(parsed, { id: options?.targetId });
@@ -6770,6 +6872,11 @@ export default function App() {
   async function handleImportColorPresetBundle(file: File) {
     setPresetTransferError(null);
     try {
+      if (file.size > MAX_PRESET_BUNDLE_BYTES) {
+        throw new Error(
+          `Color preset bundle is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_PRESET_BUNDLE_BYTES / (1024 * 1024)} MB.`
+        );
+      }
       const text = await file.text();
       const result = await importColorPresetsBundle(text, customPresets);
       setCustomPresets(result.presets);
@@ -7635,6 +7742,7 @@ export default function App() {
         setHorizonLine({ start: drag.start, end: p });
         const nextDeg = computeHorizonAngleDeg(drag.start, p);
         setStraightenDeg(nextDeg);
+        setStraightenDraft(String(nextDeg));
       } else if (drag?.mode === "corner" && dewarpQuadRef.current) {
         const clampedPt: Point = {
           x: Math.max(0, Math.min(cw, p.x)),
@@ -7918,6 +8026,7 @@ export default function App() {
       if (drag?.mode === "horizon") {
         const finalDeg = computeHorizonAngleDeg(drag.start, p);
         setStraightenDeg(finalDeg);
+        setStraightenDraft(String(finalDeg));
         setHorizonLine(null);
         setHorizonMode(false);
         setMessage(`Horizon leveled to ${finalDeg > 0 ? "+" : ""}${finalDeg.toFixed(1)}°. Click Apply to commit.`);
@@ -8512,7 +8621,7 @@ export default function App() {
     setMessage(`Resized working image to ${resized.width} × ${resized.height} px.`);
   }
 
-  function applyRotate(deg: number) {
+  function executeRotate(deg: number) {
     const base = getCommittedCanvas();
     if (!base) return;
     resetGeometryDraft(false);
@@ -8521,13 +8630,36 @@ export default function App() {
     setMessage(`Rotated image by ${deg}°.`);
   }
 
-  function applyFlip(h: boolean, v: boolean) {
+  function executeFlip(h: boolean, v: boolean) {
     const base = getCommittedCanvas();
     if (!base) return;
     resetGeometryDraft(false);
     const flipped = flipCanvas(base, h, v);
     pushDocumentState(flipped, { id: String(Date.now()), kind: "crop", label: h ? "Flip horizontal" : "Flip vertical", crop: { x: 0, y: 0, w: flipped.width, h: flipped.height } });
     setMessage(`Flipped image ${h ? "horizontally" : "vertically"}.`);
+  }
+
+  function applyRotate(deg: number) {
+    if (!getCommittedCanvas() || busy) return;
+    if (hasGeometryDraft) {
+      setPendingCardinalTransform({ kind: "rotate", deg, label: `Rotate ${deg}°` });
+      return;
+    }
+    executeRotate(deg);
+  }
+
+  function applyFlip(h: boolean, v: boolean) {
+    if (!getCommittedCanvas() || busy) return;
+    if (hasGeometryDraft) {
+      setPendingCardinalTransform({
+        kind: "flip",
+        h,
+        v,
+        label: h ? "Flip horizontal" : "Flip vertical"
+      });
+      return;
+    }
+    executeFlip(h, v);
   }
 
   function toggleDewarpMode() {
@@ -8871,44 +9003,6 @@ export default function App() {
     setMessage(`Permanently redacted ${count} ${count === 1 ? "region" : "regions"} (${modeLabel}).`);
   }
 
-  function runDetectFacesTask(
-    payload: Record<string, unknown>,
-    transfer: Transferable[]
-  ): Promise<{ faces: DetectedFace[]; engine: Engine }> {
-    return getRequestController().run<{ faces: DetectedFace[]; engine: Engine }>(
-      payload,
-      transfer,
-      {
-        onMessage: (msg) => {
-          if (msg.type === "progress") {
-            const loaded = Number(msg.loaded) || 0;
-            const total = Number(msg.total) || 0;
-            const mbLoaded = (loaded / 1048576).toFixed(1);
-            const label = typeof msg.label === "string" && msg.label ? msg.label : "YuNet face detector";
-            if (total > 0) {
-              const pct = Math.min(100, Math.round((loaded / total) * 100));
-              const mbTotal = (total / 1048576).toFixed(1);
-              setProgress(pct);
-              setMessage(`Downloading ${label}… ${mbLoaded} / ${mbTotal} MB (${pct}%)`);
-            } else {
-              setMessage(`Downloading ${label}… ${mbLoaded} MB`);
-            }
-          } else if (msg.type === "status") {
-            setProgress(null);
-            setStatus("running");
-            if (typeof msg.message === "string") setMessage(msg.message);
-          } else if (msg.type === "facesDetected") {
-            return {
-              faces: (msg.faces as DetectedFace[]) ?? [],
-              engine: msg.engine as Engine
-            };
-          }
-          return undefined;
-        }
-      }
-    );
-  }
-
   async function handleDetectFaces() {
     const base = getCommittedCanvas();
     if (!base || busy) return;
@@ -8923,62 +9017,53 @@ export default function App() {
     setInferenceError(null);
     setMessage("Detecting faces locally with YuNet…");
 
-    try {
-      const bctx = base.getContext("2d", { willReadFrequently: true })!;
-      const imgData = bctx.getImageData(0, 0, base.width, base.height);
-      const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
-      const res = await runDetectFacesTask(
-        {
-          type: "detectFaces",
-          ortPath,
-          engine: activeEngine,
-          width: base.width,
-          height: base.height,
-          imageRgba: rgbaCopy
-        },
-        [rgbaCopy]
-      );
-      if (cancelEpochRef.current !== runEpoch || activeDocId !== docIdRef.current) return;
-
-      const manualRegions = redactRegionsRef.current.filter(r => r.source !== "face");
-      const faceRegions = res.faces.map((face, idx) =>
-        faceToRedactionRegion(face, idx, base.width, base.height)
-      );
-      const merged = [...manualRegions, ...faceRegions];
-      commitRedactStage(merged, faceRegions[0]?.id ?? null);
-      const count = faceRegions.length;
-      const summary =
-        count === 0 ? "No faces detected" : count === 1 ? "1 face found" : `${count} faces found`;
-      setRedactFacesSummary(summary);
-      setModelCacheRefreshToken(t => t + 1);
-      setStatus("ready");
-      setMessage(
-        count === 0
-          ? "No faces detected. Draw manual Box, Ellipse, or Brush regions to redact."
-          : `${summary}. Click any checkmark badge to include or exclude a face, then click Apply.`
-      );
-    } catch (err) {
-      if (isAbortError(err) || cancelEpochRef.current !== runEpoch) {
-        setStatus("ready");
-        setMessage("Face detection cancelled.");
-        return;
-      }
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
-      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
-      setStatus("error");
-      setMessage(rawMessage);
-      setInferenceError({
-        code: errCode,
+    await runSingleImageInference(
+      activeDocId,
+      {
         operation: "enhance",
-        modelKey: "faceDetect",
-        engine: errEngine,
-        rawMessage
-      });
-    } finally {
-      setBusy(false);
-      setProgress(null);
-    }
+        defaultEngine: activeEngine,
+        defaultModelKey: "faceDetect",
+        handleAbort: true,
+        reportBannerError: true,
+        formatFailureMessage: detail => detail
+      },
+      async () => {
+        const bctx = base.getContext("2d", { willReadFrequently: true })!;
+        const imgData = bctx.getImageData(0, 0, base.width, base.height);
+        const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
+        const res = await runFaceDetectTask(
+          {
+            type: "faceDetect",
+            ortPath,
+            engine: activeEngine,
+            width: base.width,
+            height: base.height,
+            imageRgba: rgbaCopy
+          },
+          [rgbaCopy]
+        );
+        if (cancelEpochRef.current !== runEpoch || activeDocId !== docIdRef.current) return;
+
+        const manualRegions = redactRegionsRef.current.filter(r => r.source !== "face");
+        const faceRegions = res.faces.map((face, idx) =>
+          faceToRedactionRegion(face, idx, base.width, base.height)
+        );
+        const merged = [...manualRegions, ...faceRegions];
+        commitRedactStage(merged, faceRegions[0]?.id ?? null);
+        const count = faceRegions.length;
+        const summary =
+          count === 0 ? "No faces detected" : count === 1 ? "1 face found" : `${count} faces found`;
+        setRedactFacesSummary(summary);
+        setModelCacheRefreshToken(t => t + 1);
+        setStatus("ready");
+        setProgress(null);
+        setMessage(
+          count === 0
+            ? "No faces detected. Draw manual Box, Ellipse, or Brush regions to redact."
+            : `${summary}. Click any checkmark badge to include or exclude a face, then click Apply.`
+        );
+      }
+    );
   }
 
   // Expand / Outpaint workspace (automatic transparent-border preview from committed state)
@@ -9850,47 +9935,49 @@ export default function App() {
       return;
     }
 
-    const newItems: BatchQueueItem[] = [];
-    for (const file of incoming) {
-      const id = `batch-${++batchIdRef.current}`;
-      try {
-        const meta = await inspectFileForQueue(file);
-        newItems.push({
-          id,
-          file,
-          name: file.name,
-          fileSize: file.size,
-          width: meta.width,
-          height: meta.height,
-          thumbnailUrl: meta.thumbnailUrl,
-          status: "queued",
-          progress: 0,
-          stageLabel: "Queued"
-        });
-      } catch (err) {
-        newItems.push({
-          id,
-          file,
-          name: file.name,
-          fileSize: file.size,
-          width: 0,
-          height: 0,
-          thumbnailUrl: "",
-          status: "error",
-          progress: 0,
-          stageLabel: "Failed",
-          error: err instanceof Error ? err.message : `Could not decode "${file.name}".`
+    const importGen = batchImportGenRef.current;
+    const entries = incoming.map(file => ({
+      id: `batch-${++batchIdRef.current}`,
+      file
+    }));
+
+    await inspectFilesForQueue(entries, {
+      isCancelled: () => batchImportGenRef.current !== importGen,
+      onBatchReady: readyBatch => {
+        if (batchImportGenRef.current !== importGen) {
+          for (const item of readyBatch) {
+            if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+          }
+          return;
+        }
+        const activeBatch: BatchQueueItem[] = [];
+        for (const item of readyBatch) {
+          if (removedBatchIdsRef.current.has(item.id)) {
+            if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+          } else {
+            activeBatch.push(item);
+          }
+        }
+        if (activeBatch.length === 0) return;
+        setBatchItems(prev => {
+          const existingIds = new Set(prev.map(item => item.id));
+          const uniqueItems = activeBatch.filter(item => !existingIds.has(item.id));
+          if (uniqueItems.length === 0) return prev;
+          return [...prev, ...uniqueItems];
         });
       }
+    });
+
+    if (batchImportGenRef.current !== importGen) {
+      return;
     }
 
-    setBatchItems(prev => [...prev, ...newItems]);
     setStatus("ready");
     const skippedNote =
       skippedCount > 0
         ? ` (skipped ${skippedCount} unsupported ${skippedCount === 1 ? "file" : "files"})`
         : "";
-    setMessage(`Added ${newItems.length} ${newItems.length === 1 ? "image" : "images"} to batch queue${skippedNote}.`);
+    setMessage(`Added ${entries.length} ${entries.length === 1 ? "image" : "images"} to batch queue${skippedNote}.`);
   }
 
   function handleDroppedFiles(fileList: FileList | readonly File[] | null | undefined) {
@@ -9977,28 +10064,40 @@ export default function App() {
   }
 
   async function handleImportBatchRecipeBundle(file: File) {
-    const text = await file.text();
-    const result = await importBatchRecipeBundle(text);
-    const nextLibrary = await listLut3Ds();
-    setLutLibrary(nextLibrary);
-    setLutCacheVersion(v => v + 1);
-    const { preset, userPresets } = upsertUserBatchPreset(result.name, result.recipe);
-    setUserBatchPresets(userPresets);
-    setActiveBatchPresetId(preset.id);
-    setBatchRecipe(preset.recipe);
-    activeBatchRecipePersisterRef.current?.saveNow(preset.recipe);
-    const missingNote =
-      result.missingLutIds.length > 0
-        ? " (referenced 3D LUT missing — re-attach in Color & Tone card)"
-        : "";
-    setMessage(
-      `Imported batch recipe "${preset.name}"${
-        result.importedLutCount > 0 ? ` and ${result.importedLutCount} 3D LUT` : ""
-      }.${missingNote}`
-    );
+    try {
+      if (file.size > MAX_PRESET_BUNDLE_BYTES) {
+        throw new Error(
+          `Batch recipe bundle is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_PRESET_BUNDLE_BYTES / (1024 * 1024)} MB.`
+        );
+      }
+      const text = await file.text();
+      const result = await importBatchRecipeBundle(text);
+      const nextLibrary = await listLut3Ds();
+      setLutLibrary(nextLibrary);
+      setLutCacheVersion(v => v + 1);
+      const { preset, userPresets } = upsertUserBatchPreset(result.name, result.recipe);
+      setUserBatchPresets(userPresets);
+      setActiveBatchPresetId(preset.id);
+      setBatchRecipe(preset.recipe);
+      activeBatchRecipePersisterRef.current?.saveNow(preset.recipe);
+      const missingNote =
+        result.missingLutIds.length > 0
+          ? " (referenced 3D LUT missing — re-attach in Color & Tone card)"
+          : "";
+      setMessage(
+        `Imported batch recipe "${preset.name}"${
+          result.importedLutCount > 0 ? ` and ${result.importedLutCount} 3D LUT` : ""
+        }.${missingNote}`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to import batch recipe bundle.";
+      setMessage(msg);
+      throw err;
+    }
   }
 
   function removeBatchItem(id: string) {
+    removedBatchIdsRef.current.add(id);
     setBatchItems(prev => {
       const target = prev.find(item => item.id === id);
       if (target?.thumbnailUrl) URL.revokeObjectURL(target.thumbnailUrl);
@@ -10009,6 +10108,8 @@ export default function App() {
 
   function clearBatchQueue() {
     if (batchRunning) return;
+    batchImportGenRef.current += 1;
+    removedBatchIdsRef.current.clear();
     setBatchItems(prev => {
       for (const item of prev) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
@@ -11266,15 +11367,57 @@ export default function App() {
     if (showExport && hasEditPreview) {
       const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
       if (base) {
-        return applyCanvasAdjustments(
-          base,
-          adj,
-          hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
-        );
+        const adjusted =
+          hasPendingEditAdjustments && !editShowBefore
+            ? applyCanvasAdjustments(
+                base,
+                adj,
+                hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null
+              )
+            : base;
+        if (hasGeometryPreview) {
+          const composed = composeGeometryHomography(adjusted.width, adjusted.height, {
+            straightenDeg,
+            verticalKeystone,
+            horizontalKeystone,
+            dewarpEnabled,
+            dewarpQuad,
+            edgeFill
+          });
+          if (composed.valid) {
+            return warpPerspectiveCanvas(
+              adjusted,
+              composed.dstToSrc,
+              composed.outWidth,
+              composed.outHeight
+            );
+          }
+        }
+        return adjusted;
       }
     }
     return imageCanvas.current;
-  }, [workspace, cutoutActive, showResult, showExport, hasEditPreview, adj, hasEditMask, editMaskVersion, docVersion, maskVersion]);
+  }, [
+    workspace,
+    cutoutActive,
+    showResult,
+    showExport,
+    hasEditPreview,
+    hasPendingEditAdjustments,
+    editShowBefore,
+    hasGeometryPreview,
+    adj,
+    hasEditMask,
+    editMaskVersion,
+    straightenDeg,
+    verticalKeystone,
+    horizontalKeystone,
+    dewarpEnabled,
+    dewarpQuad,
+    edgeFill,
+    docVersion,
+    maskVersion
+  ]);
 
   const cutoutIsTransparent =
     cutoutBackdrop === "transparent" ||
@@ -11343,7 +11486,7 @@ export default function App() {
     setDimensions("");
     setImgInfo("");
     setSourceMetadata(null);
-    setShowMetadataInspector(false);
+    closeMetadataInspector(false);
     showResultRef.current = false;
     setShowResult(false);
     beforeCanvasRef.current = null;
@@ -11449,6 +11592,10 @@ export default function App() {
         setCropMode(false);
         setCropRect(null);
         cropDragRef.current = null;
+        setDewarpEnabled(false);
+        setHorizonMode(false);
+        setHorizonLine(null);
+        geometryDragRef.current = null;
       }
       if (next !== "annotate" && next !== "redact" && !cropMode) {
         paintOverlay(null);
@@ -11542,7 +11689,7 @@ export default function App() {
           <div><strong>{APP_BRAND_UPPERCASE}</strong><span>LOCAL IMAGE EDITOR · ON-DEVICE AI</span></div>
         </button>
         <nav className="nav-tabs" aria-label="Workspace modes">
-          {(["restore", "edit", "expand", "enhance", "cutout", "batch"] as WorkspaceTab[]).map(tab => {
+          {(["restore", "edit", "expand", "enhance", "cutout", "generate", "batch"] as WorkspaceTab[]).map(tab => {
             const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;
             return (
               <button
@@ -11629,40 +11776,78 @@ export default function App() {
                 Turn off or require Alt+Shift to prevent accidental single-key triggers.
               </span>
             </div>
-            <div className="shortcuts-mode-control">
-              <span className="shortcuts-mode-label" id="single-key-shortcuts-label">
-                Single-key shortcuts
-              </span>
-              <div
-                className="shortcuts-mode-group"
-                role="group"
-                aria-labelledby="single-key-shortcuts-label"
-              >
-                {(
-                  [
-                    { value: "single", label: "Single key" },
-                    { value: "alt-shift", label: "Alt+Shift" },
-                    { value: "off", label: "Off" }
-                  ] as const
-                ).map(opt => {
-                  const active = singleKeyShortcutMode === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      className={`shortcuts-mode-btn${active ? " active" : ""}`}
-                      aria-pressed={active}
-                      onClick={() => {
-                        if (opt.value === singleKeyShortcutMode) return;
-                        setSingleKeyShortcutMode(opt.value);
-                        saveSingleKeyShortcutMode(opt.value);
-                        setShortcutModeAnnouncement(getSingleKeyShortcutModeAnnouncement(opt.value));
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
+            <div className="shortcuts-bar-controls">
+              <div className="shortcuts-mode-control">
+                <span className="shortcuts-mode-label" id="single-key-shortcuts-label">
+                  Single-key shortcuts
+                </span>
+                <div
+                  className="shortcuts-mode-group"
+                  role="group"
+                  aria-labelledby="single-key-shortcuts-label"
+                >
+                  {(
+                    [
+                      { value: "single", label: "Single key" },
+                      { value: "alt-shift", label: "Alt+Shift" },
+                      { value: "off", label: "Off" }
+                    ] as const
+                  ).map(opt => {
+                    const active = singleKeyShortcutMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`shortcuts-mode-btn${active ? " active" : ""}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          if (opt.value === singleKeyShortcutMode) return;
+                          setSingleKeyShortcutMode(opt.value);
+                          saveSingleKeyShortcutMode(opt.value);
+                          setShortcutModeAnnouncement(getSingleKeyShortcutModeAnnouncement(opt.value));
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="shortcuts-mode-control">
+                <span className="shortcuts-mode-label" id="notification-timing-label">
+                  Notifications
+                </span>
+                <div
+                  className="shortcuts-mode-group"
+                  role="group"
+                  aria-labelledby="notification-timing-label"
+                >
+                  {(
+                    [
+                      { value: "off", label: "Stay open" },
+                      { value: "extended", label: "50s" },
+                      { value: "auto", label: "5s" }
+                    ] as const
+                  ).map(opt => {
+                    const active = statusToastTimingMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`shortcuts-mode-btn${active ? " active" : ""}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          if (opt.value === statusToastTimingMode) return;
+                          setStatusToastTimingMode(opt.value);
+                          saveStatusToastTimingMode(opt.value);
+                          setShortcutModeAnnouncement(getStatusToastTimingModeAnnouncement(opt.value));
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>
@@ -11814,11 +11999,13 @@ export default function App() {
                 <div className="file-meta-sub">
                   <span>{imgInfo || "PNG · JPG · WEBP · BMP · .KROMA"}</span>
                   {fileName && (
-                    <div className="metadata-popover-anchor">
+                    <div className="metadata-popover-anchor" ref={metadataAnchorRef}>
                       <button
+                        ref={metadataTriggerRef}
                         type="button"
                         className={`metadata-trigger-btn${showMetadataInspector ? " active" : ""}`}
                         aria-expanded={showMetadataInspector}
+                        aria-controls="metadata-inspector-popover"
                         aria-label="Inspect image metadata"
                         onClick={() => setShowMetadataInspector(v => !v)}
                       >
@@ -11828,12 +12015,18 @@ export default function App() {
                         Metadata
                       </button>
                       {showMetadataInspector && (
-                        <div className="metadata-popover" role="region" aria-label="Image metadata inspector">
+                        <div
+                          id="metadata-inspector-popover"
+                          className="metadata-popover"
+                          role="region"
+                          aria-label="Image metadata inspector"
+                        >
                           <MetadataInspector
                             metadata={sourceMetadata}
                             policy={metadataPolicy}
                             collapsible={false}
-                            onClose={() => setShowMetadataInspector(false)}
+                            autoFocusClose
+                            onClose={() => closeMetadataInspector(true)}
                           />
                         </div>
                       )}
@@ -12268,10 +12461,20 @@ export default function App() {
           />
         )}
 
+        {workspace === "generate" && (
+          <GenerateWorkspace
+            defaultEngine={engine}
+            onOpenInEditor={file => {
+              openImage(file);
+              switchWorkspace("restore", { skipDraftCleanup: true });
+            }}
+          />
+        )}
+
         {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) — kept mounted to preserve single-image refs */}
         <div
           className={`studio-body${!fileName ? " studio-body--empty" : ""}`}
-          style={{ display: workspace === "batch" ? "none" : undefined }}
+          style={{ display: workspace === "batch" || workspace === "generate" ? "none" : undefined }}
         >
           <div className="studio-main" inert={showProjectsDrawer}>
             <div className="canvas-frame">
@@ -13700,19 +13903,38 @@ export default function App() {
                             <input
                               id="straighten-number"
                               aria-label="Straighten degrees"
-                              type="number"
+                              type="text"
+                              inputMode="decimal"
                               className="geo-num-input"
-                              min={-45}
-                              max={45}
-                              step={0.1}
-                              value={straightenDeg}
+                              style={{ width: 58 }}
+                              value={straightenDraft}
                               disabled={!fileName || busy}
                               onChange={e => {
-                                const parsed = parseFloat(e.target.value);
-                                if (Number.isFinite(parsed)) {
-                                  setStraightenDeg(Math.max(-45, Math.min(45, Math.round(parsed * 10) / 10)));
-                                } else {
-                                  setStraightenDeg(0);
+                                const raw = e.target.value;
+                                setStraightenDraft(raw);
+                                const parsed = parseStraightenDraft(raw);
+                                if (parsed !== null) {
+                                  setStraightenDeg(parsed);
+                                }
+                              }}
+                              onBlur={() => {
+                                const committed = commitStraightenDraft(straightenDraft, straightenDeg);
+                                setStraightenDeg(committed.value);
+                                setStraightenDraft(committed.draft);
+                              }}
+                              onKeyDown={e => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  const committed = commitStraightenDraft(straightenDraft, straightenDeg);
+                                  setStraightenDeg(committed.value);
+                                  setStraightenDraft(committed.draft);
+                                } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                                  e.preventDefault();
+                                  const step = e.shiftKey ? 1 : 0.1;
+                                  const delta = e.key === "ArrowUp" ? step : -step;
+                                  const next = clampStraightenDeg(straightenDeg + delta);
+                                  setStraightenDeg(next);
+                                  setStraightenDraft(String(next));
                                 }
                               }}
                             />
@@ -13727,7 +13949,11 @@ export default function App() {
                           step={0.1}
                           value={straightenDeg}
                           disabled={!fileName || busy}
-                          onChange={e => setStraightenDeg(parseFloat(e.target.value))}
+                          onChange={e => {
+                            const next = clampStraightenDeg(parseFloat(e.target.value));
+                            setStraightenDeg(next);
+                            setStraightenDraft(String(next));
+                          }}
                         />
                         <button
                           type="button"
@@ -13777,6 +14003,11 @@ export default function App() {
                             Transparent
                           </button>
                         </div>
+                        {edgeFill === "ai-fill" && hasGeometryDraft && (
+                          <div className="hint-text" role="status">
+                            AI Fill runs when you click Apply; direct Export leaves exposed corners transparent.
+                          </div>
+                        )}
                       </div>
 
                       <div className="geo-subgroup">
@@ -13840,11 +14071,24 @@ export default function App() {
                         <button
                           type="button"
                           className={`subtle small-btn geo-before-btn ${geometryShowBefore ? "active" : ""}`}
+                          aria-pressed={geometryShowBefore}
                           disabled={!fileName || busy || !hasGeometryDraft}
                           onPointerDown={() => setGeometryShowBefore(true)}
                           onPointerUp={() => setGeometryShowBefore(false)}
                           onPointerLeave={() => setGeometryShowBefore(false)}
                           onPointerCancel={() => setGeometryShowBefore(false)}
+                          onKeyDown={e => {
+                            if (e.key === " " || e.key === "Enter") {
+                              e.preventDefault();
+                              setGeometryShowBefore(true);
+                            }
+                          }}
+                          onKeyUp={e => {
+                            if (e.key === " " || e.key === "Enter") {
+                              e.preventDefault();
+                              setGeometryShowBefore(false);
+                            }
+                          }}
                           onBlur={() => setGeometryShowBefore(false)}
                         >
                           Before
@@ -16318,6 +16562,83 @@ export default function App() {
           </div>
         </div>
       )}
+      {pendingCardinalTransform && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setPendingCardinalTransform(null)}
+        >
+          <div
+            className="modal-card confirm-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="uncommitted-geometry-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <strong id="uncommitted-geometry-title">Uncommitted Rotate &amp; Perspective draft</strong>
+              <button
+                type="button"
+                className="subtle small-btn"
+                onClick={() => setPendingCardinalTransform(null)}
+                aria-label="Close dialog"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="confirm-modal-body">
+              <p>
+                You have uncommitted geometry changes. Apply them before running {pendingCardinalTransform.label}, or discard the draft?
+              </p>
+            </div>
+            <div className="modal-foot">
+              <div className="confirm-modal-actions">
+                <button
+                  type="button"
+                  className="subtle small-btn"
+                  onClick={() => setPendingCardinalTransform(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="subtle small-btn danger-link"
+                  onClick={() => {
+                    const pending = pendingCardinalTransform;
+                    setPendingCardinalTransform(null);
+                    if (pending.kind === "rotate") {
+                      executeRotate(pending.deg);
+                    } else {
+                      executeFlip(pending.h, pending.v);
+                    }
+                  }}
+                >
+                  {pendingCardinalTransform.kind === "rotate" ? "Discard & rotate" : "Discard & flip"}
+                </button>
+                <button
+                  type="button"
+                  className="primary small-btn"
+                  disabled={busy || Boolean(geometryError)}
+                  onClick={() => {
+                    const pending = pendingCardinalTransform;
+                    setPendingCardinalTransform(null);
+                    void (async () => {
+                      const applied = await applyGeometry();
+                      if (!applied) return;
+                      if (pending.kind === "rotate") {
+                        executeRotate(pending.deg);
+                      } else {
+                        executeFlip(pending.h, pending.v);
+                      }
+                    })();
+                  }}
+                >
+                  {pendingCardinalTransform.kind === "rotate" ? "Apply & rotate" : "Apply & flip"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       <ProjectsDrawer
         open={showProjectsDrawer}
         returnFocusRef={projectsToggleBtnRef}
@@ -16344,6 +16665,7 @@ export default function App() {
               id={statusToast.id}
               message={statusToast.message}
               tone={statusToast.tone}
+              timingMode={statusToastTimingMode}
               onDismiss={() => setStatusToast(null)}
             />
           )}
@@ -16396,20 +16718,41 @@ export default function App() {
       )}
 
       {showExport && exportSource && (
-        <ExportModal
-          sourceCanvas={exportSource}
-          originalBlob={docRef.current?.original.blob ?? null}
-          initialCompareActive={showResult}
-          initialCompareLayout={compareLayout}
-          initialSplitPct={split}
-          defaultName={fileName}
-          sourceHasTransparency={exportSourceHasTransparency}
-          metadata={sourceMetadata}
-          metadataPolicy={metadataPolicy}
-          onMetadataPolicyChange={setMetadataPolicy}
-          onClose={() => setShowExport(false)}
-          onSaveProjectArchive={exportCurrentProjectArchive}
-        />
+        <>
+          <ExportModal
+            sourceCanvas={exportSource}
+            originalBlob={docRef.current?.original.blob ?? null}
+            initialCompareActive={showResult}
+            initialCompareLayout={compareLayout}
+            initialSplitPct={split}
+            defaultName={fileName}
+            sourceHasTransparency={exportSourceHasTransparency}
+            metadata={sourceMetadata}
+            metadataPolicy={metadataPolicy}
+            onMetadataPolicyChange={setMetadataPolicy}
+            onClose={() => setShowExport(false)}
+            onSaveProjectArchive={exportCurrentProjectArchive}
+          />
+          {hasGeometryPreview && edgeFill === "ai-fill" && (
+            <div
+              className="status-toast status-toast--warning"
+              role="alert"
+              style={{
+                position: "fixed",
+                top: 16,
+                left: "50%",
+                transform: "translateX(-50%)",
+                zIndex: 60
+              }}
+            >
+              <div className="status-toast-body">
+                <span className="status-toast-msg">
+                  AI Fill corner inpainting requires clicking Apply in Rotate &amp; Perspective first; exposed corners remain transparent in this export.
+                </span>
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {pendingSwitch && (

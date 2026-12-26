@@ -3,6 +3,8 @@ import { applyPixelAdjustments, type AdjustmentValues } from "./imageOps";
 export type Lut3DSize = 17 | 33 | 65;
 
 export const SUPPORTED_LUT_3D_SIZES: readonly Lut3DSize[] = [17, 33, 65];
+export const MAX_CUBE_LUT_FILE_BYTES = 16 * 1024 * 1024;
+export const MAX_LUT_3D_ROWS = 65 * 65 * 65;
 
 /**
  * Compact 3D LUT reference stored inside AdjustmentValues / localStorage / BatchRecipe.
@@ -135,7 +137,15 @@ function deriveLutName(title: string | undefined, fallbackName?: string): string
  * Supports LUT_3D_SIZE 17, 33, and 65, TITLE, DOMAIN_MIN, DOMAIN_MAX, comments, and CRLF/LF endings.
  */
 export function parseCubeLut(text: string, fallbackName?: string): ParsedLut3D {
-  if (typeof text !== "string" || text.trim().length === 0) {
+  if (typeof text !== "string") {
+    throw new Error("The .cube file is empty.");
+  }
+  if (text.length > MAX_CUBE_LUT_FILE_BYTES) {
+    throw new Error(
+      `The .cube file is too large (${(text.length / (1024 * 1024)).toFixed(1)} MB). Maximum supported size is ${MAX_CUBE_LUT_FILE_BYTES / (1024 * 1024)} MB.`
+    );
+  }
+  if (text.trim().length === 0) {
     throw new Error("The .cube file is empty.");
   }
 
@@ -236,15 +246,24 @@ export function parseCubeLut(text: string, fallbackName?: string): ParsedLut3D {
       throw new Error(`Malformed .cube RGB row on line ${lineNum}: non-numeric value.`);
     }
 
-    if (data) {
-      const offset = rowCount * 3;
-      if (offset + 2 < data.length) {
-        data[offset] = r;
-        data[offset + 1] = g;
-        data[offset + 2] = b;
+    if (data && size !== null) {
+      const expectedRows = size * size * size;
+      if (rowCount >= expectedRows) {
+        throw new Error(
+          `Row count mismatch: expected ${expectedRows} RGB entries for ${size}×${size}×${size} LUT, found more.`
+        );
       }
+      const offset = rowCount * 3;
+      data[offset] = r;
+      data[offset + 1] = g;
+      data[offset + 2] = b;
       rowCount += 1;
     } else {
+      if (rowCount >= MAX_LUT_3D_ROWS) {
+        throw new Error(
+          `Row limit exceeded: .cube file has more than ${MAX_LUT_3D_ROWS} RGB rows before LUT_3D_SIZE was declared.`
+        );
+      }
       pendingRows.push(r, g, b);
       rowCount += 1;
     }
@@ -492,19 +511,42 @@ export function encodeLutDataBase64(data: Float32Array): string {
  * Decodes a base64-encoded Float32Array and validates expected float length.
  */
 export function decodeLutDataBase64(base64: string, expectedFloatLength: number): Float32Array {
+  if (typeof base64 !== "string") {
+    throw new Error("Invalid embedded LUT payload: expected base64 string.");
+  }
+  if (!Number.isInteger(expectedFloatLength) || expectedFloatLength <= 0) {
+    throw new Error("Invalid embedded LUT payload: expected positive integer float length.");
+  }
+
+  const expectedByteLength = expectedFloatLength * 4;
+  const expectedBase64Length = Math.ceil(expectedByteLength / 3) * 4;
+
+  // Guard raw string length before scanning/stripping whitespace or invoking atob()/Buffer.from()
+  if (base64.length < expectedBase64Length || base64.length > expectedBase64Length * 2) {
+    throw new Error(
+      `Invalid embedded LUT payload size: expected ${expectedBase64Length} base64 characters for ${expectedByteLength} bytes, got ${base64.length}.`
+    );
+  }
+
+  const normalized = /\s/.test(base64) ? base64.replace(/\s+/g, "") : base64;
+  if (normalized.length !== expectedBase64Length) {
+    throw new Error(
+      `Invalid embedded LUT payload size: expected ${expectedBase64Length} base64 characters for ${expectedByteLength} bytes, got ${normalized.length}.`
+    );
+  }
+
   let bytes: Uint8Array;
   if (typeof atob === "function") {
-    const binary = atob(base64);
+    const binary = atob(normalized);
     bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) {
       bytes[i] = binary.charCodeAt(i);
     }
   } else {
-    const buf = Buffer.from(base64, "base64");
+    const buf = Buffer.from(normalized, "base64");
     bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   }
 
-  const expectedByteLength = expectedFloatLength * 4;
   if (bytes.byteLength !== expectedByteLength) {
     throw new Error(
       `Invalid embedded LUT payload size: expected ${expectedByteLength} bytes, got ${bytes.byteLength}.`
