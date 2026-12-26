@@ -42,6 +42,7 @@ export const MARKETPLACE_EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> =
     shortLabel: preset.stageLabel,
     slug: preset.slug,
     aspectLabel: preset.aspectLabel,
+    category: "digital",
     w: preset.width,
     h: preset.height
   })
