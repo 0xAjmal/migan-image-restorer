@@ -86,10 +86,18 @@ describe("format option normalization", () => {
     expect(isTargetSizeSupported("image/png")).toBe(false);
     expect(isTargetSizeSupported("image/jpeg")).toBe(true);
     expect(isTargetSizeSupported("image/webp")).toBe(true);
+    expect(isTargetSizeSupported("image/avif")).toBe(true);
 
     expect(isTransparencySupported("image/png")).toBe(true);
     expect(isTransparencySupported("image/jpeg")).toBe(false);
     expect(isTransparencySupported("image/webp")).toBe(true);
+    expect(isTransparencySupported("image/avif")).toBe(true);
+  });
+
+  it("preserves both targetKb and transparent background when switching to AVIF", () => {
+    expect(
+      normalizeExportOptionsForFormat("image/avif", { targetKb: "500", bgMode: "transparent" })
+    ).toEqual({ targetKb: "500", bgMode: "transparent" });
   });
 
   it("clears targetKb when switching to PNG while preserving background", () => {

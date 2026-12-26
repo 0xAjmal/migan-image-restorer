@@ -19,6 +19,7 @@ import {
   sanitizeAdjustments
 } from "./colorPresets";
 import { DEFAULT_CUTOUT_OUTLINE, DEFAULT_CUTOUT_TRIM } from "./cutout";
+import { type AvifEncodingSpeed } from "./avifEncoder";
 import { type ExportFormat } from "./exportImage";
 import { DEFAULT_METADATA_POLICY, type MetadataPolicy } from "./imageMetadata";
 import { DEFAULT_ADJUSTMENTS, type ResizeMode } from "./imageOps";
@@ -144,7 +145,13 @@ const VALID_ENHANCE_MODES = new Set<BatchEnhanceMode>([
 ]);
 const VALID_RESIZE_MODES = new Set<ResizeMode>(["fit", "fill", "stretch"]);
 const VALID_ROTATE_DEGS = new Set<BatchRotateDeg>([0, 90, 180, 270]);
-const VALID_EXPORT_FORMATS = new Set<ExportFormat>(["image/png", "image/jpeg", "image/webp"]);
+export const VALID_EXPORT_FORMATS = new Set<ExportFormat>([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/avif"
+]);
+const VALID_AVIF_SPEEDS = new Set<AvifEncodingSpeed>(["fast", "balanced", "smallest"]);
 const VALID_BG_MODES = new Set<BatchBgMode>(["transparent", "white", "black", "custom"]);
 const VALID_METADATA_POLICIES = new Set<MetadataPolicy>(["strip_gps", "preserve_all", "strip_all"]);
 const VALID_WATERMARK_KINDS = new Set<BatchWatermarkKind>(["text", "logo"]);
@@ -370,7 +377,10 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
         asString(expRaw.customBg, DEFAULT_BATCH_RECIPE.export.customBg, 16),
         DEFAULT_BATCH_RECIPE.export.customBg
       ),
-      metadataPolicy
+      metadataPolicy,
+      ...(VALID_AVIF_SPEEDS.has(expRaw.avifSpeed as AvifEncodingSpeed)
+        ? { avifSpeed: expRaw.avifSpeed as AvifEncodingSpeed }
+        : {})
     }
   };
 }

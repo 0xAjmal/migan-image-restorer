@@ -422,6 +422,10 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .field input, .field select { background: var(--surface-input); border: 1px solid var(--border-control); color: var(--text-bright); border-radius: 7px; padding: 8px; font: 12px 'DM Mono'; min-width: 0; width: 100%; }
 .field input:disabled, .field select:disabled { opacity: .58; cursor: not-allowed; border-color: var(--border-decorative); }
 .field-hint { font-size: 11px; color: var(--text-muted); line-height: 1.35; }
+.avif-encoder-panel { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 6px; }
+.avif-speed-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.avif-speed-label { font-size: 11px; color: var(--text-secondary); flex-shrink: 0; }
+.avif-speed-toggle { flex: 1; min-width: 0; }
 .field input[type=range] { padding: 0; border: 0; background: transparent; accent-color: var(--accent-primary); cursor: pointer; }
 .field input[type=color] { height: 34px; padding: 2px; cursor: pointer; }
 .modal-foot { flex-shrink: 0; margin-top: 0; padding: 12px 18px 16px; border-top: 1px solid var(--border-decorative); background: var(--surface-panel); display: flex; flex-direction: column; gap: 10px; }

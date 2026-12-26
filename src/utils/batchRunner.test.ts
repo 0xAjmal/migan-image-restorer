@@ -11,7 +11,8 @@ import {
   loadUserBatchPresets,
   sanitizeBatchRecipe,
   saveActiveBatchRecipe,
-  upsertUserBatchPreset
+  upsertUserBatchPreset,
+  VALID_EXPORT_FORMATS
 } from "./batchPresets";
 import {
   BatchCancelledError,
@@ -1690,6 +1691,30 @@ describe("Batch preset persistence and validation", () => {
     expect(presets).toHaveLength(1);
     expect(presets[0].id).toBe("ok");
     expect(presets[0].recipe).toEqual(DEFAULT_BATCH_RECIPE);
+  });
+
+  it("accepts image/avif in VALID_EXPORT_FORMATS and round-trips AVIF batch recipes cleanly", () => {
+    expect(VALID_EXPORT_FORMATS.has("image/avif")).toBe(true);
+    const storage = createMemoryStorage();
+    const avifRecipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      export: {
+        ...DEFAULT_BATCH_RECIPE.export,
+        format: "image/avif",
+        quality: 82,
+        targetKb: "500",
+        bgMode: "transparent",
+        avifSpeed: "fast"
+      }
+    };
+
+    saveActiveBatchRecipe(avifRecipe, storage);
+    const reloaded = loadActiveBatchRecipe(storage);
+    expect(reloaded.export.format).toBe("image/avif");
+    expect(reloaded.export.quality).toBe(82);
+    expect(reloaded.export.targetKb).toBe("500");
+    expect(reloaded.export.bgMode).toBe("transparent");
+    expect(reloaded.export.avifSpeed).toBe("fast");
   });
 
   it("migrates legacy enhancement.mode recipes into a one-step list and validates logo data URLs", () => {

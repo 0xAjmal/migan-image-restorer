@@ -1,3 +1,4 @@
+import type { AvifEncodingSpeed } from "./avifEncoder";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
 import type { ExportCache } from "./exportCache";
 import {
@@ -24,6 +25,7 @@ export interface PrepareExportOptions {
   bgColor: string;
   format: ExportFormat;
   quality: number;
+  avifSpeed?: AvifEncodingSpeed;
   targetKb?: number;
   metadata?: ExtractedMetadata | null;
   metadataPolicy?: MetadataPolicy;
@@ -70,6 +72,7 @@ export async function prepareExportBlob(
     bgColor,
     format,
     quality,
+    avifSpeed,
     targetKb = 0,
     metadata,
     metadataPolicy = DEFAULT_METADATA_POLICY,
@@ -95,6 +98,7 @@ export async function prepareExportBlob(
           effectiveBg: bgColor,
           format,
           quality: clampedQuality,
+          avifSpeed,
           targetBytes
         }
       : null;
@@ -118,17 +122,18 @@ export async function prepareExportBlob(
       resizeMode,
       effectiveBg: bgColor,
       format,
-      quality: clampedQuality
+      quality: clampedQuality,
+      avifSpeed
     };
     outCanvas = cache.getPreparedCanvas(cacheParams);
     blob = await cache.getEncodedBlob(cacheParams);
   } else {
     outCanvas = resize(sourceCanvas, width, height, resizeMode, bgColor);
-    blob = await encode(
-      outCanvas,
-      format,
-      effectiveQuality === null ? undefined : effectiveQuality / 100
-    );
+    const encodeQuality = effectiveQuality === null ? undefined : effectiveQuality / 100;
+    blob =
+      format === "image/avif"
+        ? await encode(outCanvas, format, encodeQuality, { avifSpeed, signal })
+        : await encode(outCanvas, format, encodeQuality);
   }
   throwIfAborted(signal);
 
@@ -153,9 +158,12 @@ export async function prepareExportBlob(
         baseHeight: height,
         resizeMode,
         effectiveBg: bgColor,
-        encode: async (c, f, q) => {
+        avifSpeed,
+        encode: async (c, f, q, opts) => {
           throwIfAborted(signal);
-          const encoded = await encode(c, f, q);
+          const mergedOpts =
+            f === "image/avif" ? { ...opts, avifSpeed: opts?.avifSpeed ?? avifSpeed, signal } : opts;
+          const encoded = mergedOpts ? await encode(c, f, q, mergedOpts) : await encode(c, f, q);
           throwIfAborted(signal);
           return encoded;
         },

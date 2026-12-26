@@ -140,6 +140,24 @@ describe("sanitizeExportPrefs", () => {
       resizeMode: "fill",
       targetKb: "2048"
     });
+
+    expect(
+      sanitizeExportPrefs({
+        format: "image/avif",
+        quality: 82,
+        bgMode: "transparent",
+        customBg: "#112233",
+        resizeMode: "fit",
+        targetKb: "500"
+      })
+    ).toEqual({
+      format: "image/avif",
+      quality: 82,
+      bgMode: "transparent",
+      customBg: "#112233",
+      resizeMode: "fit",
+      targetKb: "500"
+    });
   });
 });
 
