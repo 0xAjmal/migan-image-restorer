@@ -122,11 +122,11 @@ import {
   compositeMaskedRegion
 } from "./utils/compositing";
 import {
-  detectDustAndScratches,
   type DefectDetectionOptions,
   type DefectDetectionResult,
   type DefectPolarity
 } from "./utils/defectDetection";
+import { executeDefectDetection } from "./worker/defectDetectionClient";
 import {
   DEFAULT_METADATA_POLICY,
   compactMetadataForPersistence,
@@ -5643,57 +5643,17 @@ export default function App() {
     requestId: number,
     retried = false
   ): Promise<DefectDetectionResult> {
-    const pixelCount = base.width * base.height;
-    if (pixelCount <= SELECTION_WORKER_PIXELS || typeof Worker === "undefined") {
-      const { width, height, data } = base
-        .getContext("2d", { willReadFrequently: true })!
-        .getImageData(0, 0, base.width, base.height);
-      return Promise.resolve(detectDustAndScratches(data, width, height, options));
-    }
-
-    return new Promise((resolve, reject) => {
-      const worker = getMaskWorker();
-      const imageVersion = sourceImageVersionRef.current;
-      syncWorkerSourceImage(worker, base, imageVersion);
-      const onMessage = (event: MessageEvent) => {
-        const msg = event.data;
-        if (msg.requestId !== requestId) return;
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
-        if (msg.type === "patchResult") {
-          resolve({
-            patch: msg.rect && msg.data ? { rect: msg.rect, data: new Uint8Array(msg.data) } : null,
-            regionCount: typeof msg.regionCount === "number" ? msg.regionCount : 0
-          });
-        } else if (msg.type === "error") {
-          if (msg.code === "IMAGE_VERSION_MISMATCH") {
-            workerImageVersionRef.current = -1;
-            if (!retried && sourceImageVersionRef.current === imageVersion) {
-              computeDefectDetection(base, options, requestId, true).then(resolve, reject);
-              return;
-            }
-          }
-          reject(new Error(msg.message));
-        }
-      };
-      const onError = (err: ErrorEvent) => {
-        worker.removeEventListener("message", onMessage);
-        worker.removeEventListener("error", onError);
+    return executeDefectDetection({
+      base,
+      options,
+      requestId,
+      retried,
+      getMaskWorker,
+      syncWorkerSourceImage,
+      getSourceImageVersion: () => sourceImageVersionRef.current,
+      resetWorkerImageVersion: () => {
         workerImageVersionRef.current = -1;
-        reject(new Error(err.message || "Mask worker failed."));
-      };
-      worker.addEventListener("message", onMessage);
-      worker.addEventListener("error", onError);
-      worker.postMessage({
-        type: "detectDefects",
-        requestId,
-        imageVersion,
-        polarity: options.polarity,
-        sensitivity: options.sensitivity,
-        maxSize: options.maxSize,
-        scratchBoost: options.scratchBoost,
-        scopeRect: options.scopeRect ?? null
-      });
+      }
     });
   }
 
