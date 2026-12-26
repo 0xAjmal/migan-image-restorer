@@ -29,6 +29,10 @@ describe("parseUrlCommand", () => {
       workspace: "enhance",
       enhanceMode: "span4x"
     });
+    expect(parseUrlCommand("?go=lens-blur", "")).toEqual({
+      workspace: "enhance",
+      enhanceMode: "lens_blur"
+    });
     expect(parseUrlCommand("", "#outpaint")).toEqual({ workspace: "expand" });
     expect(parseUrlCommand("", "#blur-redact")).toEqual({
       workspace: "edit",
