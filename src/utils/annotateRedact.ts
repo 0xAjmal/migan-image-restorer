@@ -71,7 +71,95 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-export function normalizeBox(p1: Point2D, p2: Point2D, maxW: number, maxH: number): Rect {
+export function snapAnglePoint(
+  anchor: Point2D,
+  pt: Point2D,
+  maxW: number,
+  maxH: number,
+  stepDeg = 15
+): Point2D {
+  const ax = clamp(anchor.x, 0, maxW);
+  const ay = clamp(anchor.y, 0, maxH);
+  const dx = pt.x - ax;
+  const dy = pt.y - ay;
+  const dist = Math.hypot(dx, dy);
+  if (!Number.isFinite(dist) || dist <= 1e-6) {
+    return { x: ax, y: ay };
+  }
+  const safeStep = Number.isFinite(stepDeg) && stepDeg > 0 ? stepDeg : 15;
+  const stepRad = (safeStep * Math.PI) / 180;
+  const snappedAngle = Math.round(Math.atan2(dy, dx) / stepRad) * stepRad;
+  let cos = Math.cos(snappedAngle);
+  let sin = Math.sin(snappedAngle);
+  if (Math.abs(cos) < 1e-12) cos = 0;
+  if (Math.abs(sin) < 1e-12) sin = 0;
+
+  let maxDist = dist;
+  if (cos > 0) {
+    maxDist = Math.min(maxDist, (maxW - ax) / cos);
+  } else if (cos < 0) {
+    maxDist = Math.min(maxDist, -ax / cos);
+  }
+  if (sin > 0) {
+    maxDist = Math.min(maxDist, (maxH - ay) / sin);
+  } else if (sin < 0) {
+    maxDist = Math.min(maxDist, -ay / sin);
+  }
+  maxDist = Math.max(0, maxDist);
+
+  return {
+    x: clamp(ax + cos * maxDist, 0, maxW),
+    y: clamp(ay + sin * maxDist, 0, maxH)
+  };
+}
+
+export function constrainSquarePoint(
+  anchor: Point2D,
+  pt: Point2D,
+  maxW: number,
+  maxH: number
+): Point2D {
+  const ax = clamp(anchor.x, 0, maxW);
+  const ay = clamp(anchor.y, 0, maxH);
+  const dx = pt.x - ax;
+  const dy = pt.y - ay;
+  const rawSide = Math.max(Math.abs(dx), Math.abs(dy));
+  if (!Number.isFinite(rawSide) || rawSide <= 1e-6) {
+    return { x: ax, y: ay };
+  }
+  const sx = dx < 0 ? -1 : dx > 0 ? 1 : ax < maxW ? 1 : -1;
+  const sy = dy < 0 ? -1 : dy > 0 ? 1 : ay < maxH ? 1 : -1;
+  const availX = sx > 0 ? maxW - ax : ax;
+  const availY = sy > 0 ? maxH - ay : ay;
+  const maxSide = Math.max(0, Math.min(availX, availY));
+  const side = Math.min(rawSide, maxSide);
+  return {
+    x: clamp(ax + sx * side, 0, maxW),
+    y: clamp(ay + sy * side, 0, maxH)
+  };
+}
+
+export function normalizeBox(
+  p1: Point2D,
+  p2: Point2D,
+  maxW: number,
+  maxH: number,
+  constrain = false
+): Rect {
+  if (constrain) {
+    const ax = clamp(p1.x, 0, maxW);
+    const ay = clamp(p1.y, 0, maxH);
+    const end = constrainSquarePoint({ x: ax, y: ay }, p2, maxW, maxH);
+    const x1 = Math.min(ax, end.x);
+    const y1 = Math.min(ay, end.y);
+    const x2 = Math.max(ax, end.x);
+    const y2 = Math.max(ay, end.y);
+    const rx = Math.round(x1);
+    const ry = Math.round(y1);
+    const rawSide = Math.max(0, Math.round(x2 - x1));
+    const side = Math.min(rawSide, Math.max(0, maxW - rx), Math.max(0, maxH - ry));
+    return { x: rx, y: ry, w: side, h: side };
+  }
   const x1 = clamp(Math.min(p1.x, p2.x), 0, maxW);
   const y1 = clamp(Math.min(p1.y, p2.y), 0, maxH);
   const x2 = clamp(Math.max(p1.x, p2.x), 0, maxW);
@@ -244,13 +332,26 @@ export function resizeAnnotation(
   handle: AnnotationHandle,
   pt: Point2D,
   maxW: number,
-  maxH: number
+  maxH: number,
+  constrain = false
 ): AnnotationItem {
   const px = clamp(pt.x, 0, maxW);
   const py = clamp(pt.y, 0, maxH);
   if (item.kind === "arrow" || item.kind === "line") {
-    if (handle === "start") return { ...item, x1: px, y1: py };
-    if (handle === "end") return { ...item, x2: px, y2: py };
+    if (handle === "start") {
+      if (constrain) {
+        const snapped = snapAnglePoint({ x: item.x2, y: item.y2 }, pt, maxW, maxH);
+        return { ...item, x1: snapped.x, y1: snapped.y };
+      }
+      return { ...item, x1: px, y1: py };
+    }
+    if (handle === "end") {
+      if (constrain) {
+        const snapped = snapAnglePoint({ x: item.x1, y: item.y1 }, pt, maxW, maxH);
+        return { ...item, x2: snapped.x, y2: snapped.y };
+      }
+      return { ...item, x2: px, y2: py };
+    }
     return item;
   }
   if (item.kind === "callout") {
@@ -265,6 +366,34 @@ export function resizeAnnotation(
   let ny1 = minY;
   let nx2 = maxX;
   let ny2 = maxY;
+  if (constrain && (handle === "nw" || handle === "ne" || handle === "sw" || handle === "se")) {
+    if (handle === "nw") {
+      const maxSide = Math.max(0, Math.min(maxX, maxY));
+      const minSide = Math.min(MIN_SHAPE_SIZE, maxSide);
+      const side = clamp(Math.max(maxX - px, maxY - py), minSide, maxSide);
+      nx1 = maxX - side;
+      ny1 = maxY - side;
+    } else if (handle === "ne") {
+      const maxSide = Math.max(0, Math.min(maxW - minX, maxY));
+      const minSide = Math.min(MIN_SHAPE_SIZE, maxSide);
+      const side = clamp(Math.max(px - minX, maxY - py), minSide, maxSide);
+      nx2 = minX + side;
+      ny1 = maxY - side;
+    } else if (handle === "sw") {
+      const maxSide = Math.max(0, Math.min(maxX, maxH - minY));
+      const minSide = Math.min(MIN_SHAPE_SIZE, maxSide);
+      const side = clamp(Math.max(maxX - px, py - minY), minSide, maxSide);
+      nx1 = maxX - side;
+      ny2 = minY + side;
+    } else {
+      const maxSide = Math.max(0, Math.min(maxW - minX, maxH - minY));
+      const minSide = Math.min(MIN_SHAPE_SIZE, maxSide);
+      const side = clamp(Math.max(px - minX, py - minY), minSide, maxSide);
+      nx2 = minX + side;
+      ny2 = minY + side;
+    }
+    return { ...item, x1: nx1, y1: ny1, x2: nx2, y2: ny2 };
+  }
   if (handle === "nw") {
     nx1 = Math.min(px, maxX - MIN_SHAPE_SIZE);
     ny1 = Math.min(py, maxY - MIN_SHAPE_SIZE);
@@ -398,7 +527,8 @@ export function resizeRedaction(
   handle: RedactionHandle,
   pt: Point2D,
   maxW: number,
-  maxH: number
+  maxH: number,
+  constrain = false
 ): RedactionRegion {
   if (region.kind === "brush") return region;
   const px = clamp(pt.x, 0, maxW);
@@ -408,6 +538,47 @@ export function resizeRedaction(
   let y1 = b.y;
   let x2 = b.x + b.w;
   let y2 = b.y + b.h;
+  if (constrain && (handle === "nw" || handle === "ne" || handle === "sw" || handle === "se")) {
+    let maxSide: number;
+    let rawSide: number;
+    if (handle === "nw") {
+      maxSide = Math.max(0, Math.floor(Math.min(x2, y2)));
+      rawSide = Math.max(x2 - px, y2 - py);
+    } else if (handle === "ne") {
+      maxSide = Math.max(0, Math.floor(Math.min(maxW - x1, y2)));
+      rawSide = Math.max(px - x1, y2 - py);
+    } else if (handle === "sw") {
+      maxSide = Math.max(0, Math.floor(Math.min(x2, maxH - y1)));
+      rawSide = Math.max(x2 - px, py - y1);
+    } else {
+      maxSide = Math.max(0, Math.floor(Math.min(maxW - x1, maxH - y1)));
+      rawSide = Math.max(px - x1, py - y1);
+    }
+    const minSide = Math.min(MIN_SHAPE_SIZE, maxSide);
+    const side = Math.round(clamp(rawSide, minSide, maxSide));
+    if (handle === "nw") {
+      x1 = x2 - side;
+      y1 = y2 - side;
+    } else if (handle === "ne") {
+      x2 = x1 + side;
+      y1 = y2 - side;
+    } else if (handle === "sw") {
+      x1 = x2 - side;
+      y2 = y1 + side;
+    } else {
+      x2 = x1 + side;
+      y2 = y1 + side;
+    }
+    return {
+      ...region,
+      rect: {
+        x: Math.round(x1),
+        y: Math.round(y1),
+        w: side,
+        h: side
+      }
+    };
+  }
   if (handle === "nw") {
     x1 = Math.min(px, x2 - MIN_SHAPE_SIZE);
     y1 = Math.min(py, y2 - MIN_SHAPE_SIZE);
