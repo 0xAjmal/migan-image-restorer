@@ -1,14 +1,21 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  applyDownloadedModelToInspection,
   DEFAULT_TRIGGER_TITLE,
   formatClearAllPrompt,
   formatDownloadAllLabel,
   formatTriggerDownloadSummary,
   ModelCachePopover,
-  resolvePopoverEscapeAction
+  resolvePopoverEscapeAction,
+  runBatchModelDownload
 } from "./ModelCachePopover";
-import { MODEL_CACHE_NAME, MODEL_CATALOG } from "../utils/modelCache";
+import {
+  MODEL_CACHE_NAME,
+  MODEL_CATALOG,
+  MODEL_CATALOG_LIST,
+  type ModelCacheInspection
+} from "../utils/modelCache";
 
 describe("ModelCachePopover helpers", () => {
   it("returns null trigger summary when no download is active", () => {
@@ -123,6 +130,106 @@ describe("ModelCachePopover helpers", () => {
     expect(resolvePopoverEscapeAction("migan")).toBe("cancel-confirm");
     expect(resolvePopoverEscapeAction("all")).toBe("cancel-confirm");
     expect(resolvePopoverEscapeAction(null)).toBe("close-popover");
+  });
+
+  it("updates inspection incrementally after each downloaded model without drifting totalCachedBytes", () => {
+    const initial: ModelCacheInspection = {
+      supported: true,
+      entries: MODEL_CATALOG_LIST.map(entry => ({
+        key: entry.key,
+        name: entry.name,
+        description: entry.description,
+        displayName: entry.displayName,
+        taskSummary: entry.taskSummary,
+        technicalName: entry.technicalName,
+        approxSize: entry.approxSize,
+        label: entry.label,
+        url: entry.url,
+        maxBytes: entry.maxBytes,
+        cached: false,
+        sizeBytes: null
+      })),
+      totalCachedBytes: 0
+    };
+
+    const afterMigan = applyDownloadedModelToInspection(initial, "migan", 28_079_181);
+    expect(afterMigan?.entries.find(e => e.key === "migan")).toMatchObject({
+      cached: true,
+      sizeBytes: 28_079_181
+    });
+    expect(afterMigan?.totalCachedBytes).toBe(28_079_181);
+
+    const afterSpan2x = applyDownloadedModelToInspection(afterMigan, "span2x", 1_659_067);
+    expect(afterSpan2x?.entries.find(e => e.key === "span2x")).toMatchObject({
+      cached: true,
+      sizeBytes: 1_659_067
+    });
+    expect(afterSpan2x?.totalCachedBytes).toBe(28_079_181 + 1_659_067);
+
+    // Re-applying with the same key replaces its byte count rather than double-counting.
+    const afterRedownload = applyDownloadedModelToInspection(afterSpan2x, "span2x", 1_659_067);
+    expect(afterRedownload?.totalCachedBytes).toBe(28_079_181 + 1_659_067);
+    expect(applyDownloadedModelToInspection(null, "migan", 100)).toBeNull();
+  });
+
+  it("downloads all 10 uncached models with suppressCacheRefresh, updates state incrementally, and runs only 1 reconciliation refresh", async () => {
+    let inspection: ModelCacheInspection | null = {
+      supported: true,
+      entries: MODEL_CATALOG_LIST.map(entry => ({
+        key: entry.key,
+        name: entry.name,
+        description: entry.description,
+        displayName: entry.displayName,
+        taskSummary: entry.taskSummary,
+        technicalName: entry.technicalName,
+        approxSize: entry.approxSize,
+        label: entry.label,
+        url: entry.url,
+        maxBytes: entry.maxBytes,
+        cached: false,
+        sizeBytes: null
+      })),
+      totalCachedBytes: 0
+    };
+
+    const refresh = vi.fn(async () => {});
+    const onDownloadModel = vi.fn(
+      async (
+        key: keyof typeof MODEL_CATALOG,
+        _onProgress: unknown,
+        _options?: { suppressCacheRefresh?: boolean }
+      ) => MODEL_CATALOG[key].maxBytes
+    );
+    const observedCounts: number[] = [];
+
+    await runBatchModelDownload({
+      entries: inspection.entries,
+      isCancelled: () => false,
+      onStep: () => {},
+      onDownloadModel,
+      onProgress: () => {},
+      onModelDownloaded: (key, sizeBytes) => {
+        // Refresh must not be called inside the per-model loop.
+        expect(refresh).not.toHaveBeenCalled();
+        inspection = applyDownloadedModelToInspection(inspection, key, sizeBytes);
+        observedCounts.push(inspection!.entries.filter(e => e.cached).length);
+      },
+      onError: err => {
+        throw err;
+      },
+      onFinally: async () => {
+        await refresh();
+      }
+    });
+
+    expect(onDownloadModel).toHaveBeenCalledTimes(MODEL_CATALOG_LIST.length);
+    for (const call of onDownloadModel.mock.calls) {
+      expect(call[2]).toEqual({ suppressCacheRefresh: true });
+    }
+    expect(observedCounts).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const expectedTotal = MODEL_CATALOG_LIST.reduce((sum, entry) => sum + entry.maxBytes, 0);
+    expect(inspection?.totalCachedBytes).toBe(expectedTotal);
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 });
 

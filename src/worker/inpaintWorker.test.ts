@@ -2734,4 +2734,171 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
     expect(cacheStore.size).toBe(0);
     expect(posted).toContainEqual({ type: "cancelled", requestId: 202 });
   });
+
+  it("writes Content-Length alongside Content-Type when caching downloaded models", async () => {
+    vi.resetModules();
+    vi.doMock("onnxruntime-web", () => ({
+      env: { wasm: { wasmPaths: "", numThreads: 1, proxy: false } },
+      InferenceSession: { create: vi.fn() },
+      Tensor: class {}
+    }));
+
+    const payload = new Uint8Array(512).fill(7);
+    const cacheStore = new Map<string, Response>();
+    const cachePut = vi.fn(async (url: string, res: Response) => {
+      cacheStore.set(url, res);
+    });
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => ["migan-model-v2"]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => cacheStore.get(url)),
+        put: cachePut,
+        delete: vi.fn(async (url: string) => cacheStore.delete(url))
+      }))
+    });
+
+    vi.spyOn(crypto.subtle, "digest").mockResolvedValue(hexToBytes(FACE_DETECT_MODEL.sha256).buffer);
+
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("/models/")) {
+        return new Response(payload, {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(payload.byteLength)
+          }
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    const posted: Array<Record<string, unknown>> = [];
+    const workerSelf: {
+      crossOriginIsolated: boolean;
+      postMessage: ReturnType<typeof vi.fn>;
+      onmessage: ((event: MessageEvent) => Promise<void>) | null;
+    } = {
+      crossOriginIsolated: false,
+      postMessage: vi.fn((msg: Record<string, unknown>) => posted.push(msg)),
+      onmessage: null
+    };
+    vi.stubGlobal("self", workerSelf);
+
+    await import("./inpaintWorker");
+    await workerSelf.onmessage!({
+      data: {
+        type: "prefetchModel",
+        requestId: 301,
+        ortPath: "https://example.test/ort/",
+        modelKey: "faceDetect"
+      }
+    } as MessageEvent);
+
+    expect(cachePut).toHaveBeenCalledTimes(1);
+    const [putUrl, putRes] = cachePut.mock.calls[0];
+    expect(putUrl).toBe(FACE_DETECT_MODEL.url);
+    expect(putRes.headers.get("content-type")).toBe("application/octet-stream");
+    expect(putRes.headers.get("content-length")).toBe(String(payload.byteLength));
+    expect(posted).toContainEqual({
+      type: "modelPrefetched",
+      requestId: 301,
+      modelKey: "faceDetect",
+      sizeBytes: payload.byteLength
+    });
+  });
+
+  it("backfills Content-Length on verified legacy cache hits and ignores backfill write errors", async () => {
+    vi.resetModules();
+    vi.doMock("onnxruntime-web", () => ({
+      env: { wasm: { wasmPaths: "", numThreads: 1, proxy: false } },
+      InferenceSession: { create: vi.fn() },
+      Tensor: class {}
+    }));
+
+    const payload = new Uint8Array(256).fill(9);
+    const cacheStore = new Map<string, Response>();
+    cacheStore.set(
+      FACE_DETECT_MODEL.url,
+      new Response(payload, { headers: { "Content-Type": "application/octet-stream" } })
+    );
+
+    let shouldFailPut = false;
+    const cachePut = vi.fn(async (url: string, res: Response) => {
+      if (shouldFailPut) {
+        throw new Error("QuotaExceededError");
+      }
+      cacheStore.set(url, res);
+    });
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => ["migan-model-v2"]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => cacheStore.get(url)?.clone()),
+        put: cachePut,
+        delete: vi.fn(async (url: string) => cacheStore.delete(url))
+      }))
+    });
+
+    vi.spyOn(crypto.subtle, "digest").mockResolvedValue(hexToBytes(FACE_DETECT_MODEL.sha256).buffer);
+
+    const posted: Array<Record<string, unknown>> = [];
+    const workerSelf: {
+      crossOriginIsolated: boolean;
+      postMessage: ReturnType<typeof vi.fn>;
+      onmessage: ((event: MessageEvent) => Promise<void>) | null;
+    } = {
+      crossOriginIsolated: false,
+      postMessage: vi.fn((msg: Record<string, unknown>) => posted.push(msg)),
+      onmessage: null
+    };
+    vi.stubGlobal("self", workerSelf);
+
+    await import("./inpaintWorker");
+
+    // First hit: legacy entry missing Content-Length gets backfilled.
+    await workerSelf.onmessage!({
+      data: {
+        type: "prefetchModel",
+        requestId: 302,
+        ortPath: "https://example.test/ort/",
+        modelKey: "faceDetect"
+      }
+    } as MessageEvent);
+
+    expect(cachePut).toHaveBeenCalledTimes(1);
+    expect(cacheStore.get(FACE_DETECT_MODEL.url)?.headers.get("content-length")).toBe("256");
+
+    // Second hit: entry now has valid Content-Length, so cache.put is NOT called again.
+    await workerSelf.onmessage!({
+      data: {
+        type: "prefetchModel",
+        requestId: 303,
+        ortPath: "https://example.test/ort/",
+        modelKey: "faceDetect"
+      }
+    } as MessageEvent);
+    expect(cachePut).toHaveBeenCalledTimes(1);
+
+    // Third hit: legacy entry with failing cache.put still succeeds without error.
+    cacheStore.set(FACE_DETECT_MODEL.url, new Response(payload));
+    shouldFailPut = true;
+    await workerSelf.onmessage!({
+      data: {
+        type: "prefetchModel",
+        requestId: 304,
+        ortPath: "https://example.test/ort/",
+        modelKey: "faceDetect"
+      }
+    } as MessageEvent);
+    expect(cachePut).toHaveBeenCalledTimes(2);
+    expect(posted).toContainEqual({
+      type: "modelPrefetched",
+      requestId: 304,
+      modelKey: "faceDetect",
+      sizeBytes: 256
+    });
+  });
 });

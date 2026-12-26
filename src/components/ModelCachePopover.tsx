@@ -5,6 +5,7 @@ import {
   MODEL_CACHE_NAME,
   MODEL_CATALOG,
   summarizeUncachedModels,
+  type ModelCacheEntryStatus,
   type ModelCacheInspection,
   type ModelKey
 } from "../utils/modelCache";
@@ -15,6 +16,76 @@ export interface ModelDownloadProgress {
   loaded: number;
   total: number;
   statusText?: string;
+}
+
+export interface ModelDownloadOptions {
+  suppressCacheRefresh?: boolean;
+}
+
+export function applyDownloadedModelToInspection(
+  prev: ModelCacheInspection | null,
+  key: ModelKey,
+  sizeBytes: number | null
+): ModelCacheInspection | null {
+  if (!prev) return prev;
+  const normalizedSize =
+    typeof sizeBytes === "number" && Number.isFinite(sizeBytes) && sizeBytes >= 0 ? sizeBytes : null;
+  let changed = false;
+  const entries = prev.entries.map(entry => {
+    if (entry.key !== key) return entry;
+    changed = true;
+    return {
+      ...entry,
+      cached: true,
+      sizeBytes: normalizedSize ?? entry.sizeBytes
+    };
+  });
+  if (!changed) return prev;
+  const totalCachedBytes = entries.reduce(
+    (sum, entry) => (entry.cached && typeof entry.sizeBytes === "number" ? sum + entry.sizeBytes : sum),
+    0
+  );
+  return {
+    ...prev,
+    entries,
+    totalCachedBytes
+  };
+}
+
+export async function runBatchModelDownload(params: {
+  entries: readonly ModelCacheEntryStatus[];
+  isCancelled: () => boolean;
+  onStep: (step: DownloadBatchStep, key: ModelKey) => void;
+  onDownloadModel: (
+    key: ModelKey,
+    onProgress: (info: ModelDownloadProgress) => void,
+    options?: ModelDownloadOptions
+  ) => Promise<number | null | void>;
+  onProgress: (key: ModelKey, info: ModelDownloadProgress) => void;
+  onModelDownloaded: (key: ModelKey, sizeBytes: number | null) => void;
+  onError: (err: unknown) => void;
+  onFinally: () => Promise<void>;
+}): Promise<void> {
+  const uncached = params.entries.filter(entry => !entry.cached);
+  if (uncached.length === 0) return;
+
+  try {
+    for (let idx = 0; idx < uncached.length; idx++) {
+      const entry = uncached[idx];
+      if (params.isCancelled()) break;
+      params.onStep({ current: idx + 1, total: uncached.length }, entry.key);
+      const sizeBytes = await params.onDownloadModel(
+        entry.key,
+        info => params.onProgress(entry.key, info),
+        { suppressCacheRefresh: true }
+      );
+      params.onModelDownloaded(entry.key, sizeBytes ?? null);
+    }
+  } catch (err) {
+    params.onError(err);
+  } finally {
+    await params.onFinally();
+  }
 }
 
 export interface ActiveModelDownload {
@@ -168,8 +239,9 @@ interface ModelCachePopoverProps {
   onClearAll: () => Promise<void>;
   onDownloadModel: (
     key: ModelKey,
-    onProgress: (info: ModelDownloadProgress) => void
-  ) => Promise<void>;
+    onProgress: (info: ModelDownloadProgress) => void,
+    options?: ModelDownloadOptions
+  ) => Promise<number | null | void>;
   onCancelDownload: () => void;
 }
 
@@ -335,8 +407,15 @@ export function ModelCachePopover({
       statusText: "Downloading…"
     });
     try {
-      await onDownloadModel(key, info => updateDownloadProgress(key, info));
-      await refresh();
+      const sizeBytes = await onDownloadModel(
+        key,
+        info => updateDownloadProgress(key, info),
+        { suppressCacheRefresh: true }
+      );
+      setInspection(prev => applyDownloadedModelToInspection(prev, key, sizeBytes ?? null));
+      if (!inspection || typeof sizeBytes !== "number") {
+        await refresh();
+      }
     } catch (err) {
       if (!isAbortError(err)) {
         setDownloadError(err instanceof Error ? err.message : String(err));
@@ -348,38 +427,43 @@ export function ModelCachePopover({
   };
 
   const handleDownloadAll = async () => {
-    const uncached = (inspection?.entries ?? []).filter(entry => !entry.cached);
-    if (uncached.length === 0) return;
+    const entries = inspection?.entries ?? [];
+    if (!entries.some(entry => !entry.cached)) return;
 
     cancelAllRef.current = false;
     setConfirmingClear(null);
     setDownloadError(null);
     setDownloadingAll(true);
-    try {
-      for (let idx = 0; idx < uncached.length; idx++) {
-        const entry = uncached[idx];
-        if (cancelAllRef.current) break;
-        setDownloadBatch({ current: idx + 1, total: uncached.length });
+    await runBatchModelDownload({
+      entries,
+      isCancelled: () => cancelAllRef.current,
+      onStep: (step, key) => {
+        setDownloadBatch(step);
         setActiveDownload({
-          key: entry.key,
+          key,
           loaded: 0,
           total: 0,
           statusText: "Downloading…"
         });
-        await onDownloadModel(entry.key, info => updateDownloadProgress(entry.key, info));
+      },
+      onDownloadModel,
+      onProgress: updateDownloadProgress,
+      onModelDownloaded: (key, sizeBytes) => {
+        setInspection(prev => applyDownloadedModelToInspection(prev, key, sizeBytes));
+      },
+      onError: err => {
+        if (!isAbortError(err)) {
+          setDownloadError(err instanceof Error ? err.message : String(err));
+        }
+      },
+      onFinally: async () => {
+        cancelAllRef.current = false;
+        setActiveDownload(null);
+        setDownloadBatch(null);
+        setDownloadingAll(false);
         await refresh();
       }
-    } catch (err) {
-      if (!isAbortError(err)) {
-        setDownloadError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      cancelAllRef.current = false;
-      setActiveDownload(null);
-      setDownloadBatch(null);
-      setDownloadingAll(false);
-      await refresh();
-    }
+    });
   };
 
   const handleCancelDownload = () => {

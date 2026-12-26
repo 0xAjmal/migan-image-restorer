@@ -266,4 +266,130 @@ describe("modelCache Cache Storage helpers", () => {
     expect(after.totalCachedBytes).toBe(0);
     expect(after.entries.every(e => !e.cached)).toBe(true);
   });
+
+  it("reads zero response bodies when all 10 catalog entries have Content-Length headers and looks up entries in parallel", async () => {
+    const blobSpies: Array<ReturnType<typeof vi.fn>> = [];
+    const arrayBufferSpies: Array<ReturnType<typeof vi.fn>> = [];
+    const store = new Map<string, Response>();
+
+    for (const entry of MODEL_CATALOG_LIST) {
+      const blobSpy = vi.fn(async () => new Blob([new Uint8Array(entry.maxBytes)]));
+      const arrayBufferSpy = vi.fn(async () => new ArrayBuffer(entry.maxBytes));
+      blobSpies.push(blobSpy);
+      arrayBufferSpies.push(arrayBufferSpy);
+      store.set(entry.url, {
+        headers: new Headers({
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(entry.maxBytes)
+        }),
+        blob: blobSpy,
+        arrayBuffer: arrayBufferSpy
+      } as unknown as Response);
+    }
+
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const cachePut = vi.fn(async () => {});
+    const cacheMatch = vi.fn(async (url: string) => {
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      await new Promise(resolve => setTimeout(resolve, 1));
+      inFlight -= 1;
+      return store.get(url);
+    });
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => [MODEL_CACHE_NAME]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: cacheMatch,
+        put: cachePut,
+        delete: vi.fn(async () => true)
+      }))
+    });
+
+    const result = await inspectModelCache();
+    const expectedTotal = MODEL_CATALOG_LIST.reduce((sum, entry) => sum + entry.maxBytes, 0);
+
+    expect(result.supported).toBe(true);
+    expect(result.entries.map(e => e.key)).toEqual(MODEL_CATALOG_LIST.map(e => e.key));
+    expect(result.entries.every(e => e.cached && e.sizeBytes === e.maxBytes)).toBe(true);
+    expect(result.totalCachedBytes).toBe(expectedTotal);
+    expect(maxConcurrent).toBe(MODEL_CATALOG_LIST.length);
+    expect(cachePut).not.toHaveBeenCalled();
+    for (const spy of blobSpies) {
+      expect(spy).not.toHaveBeenCalled();
+    }
+    for (const spy of arrayBufferSpies) {
+      expect(spy).not.toHaveBeenCalled();
+    }
+  });
+
+  it("backfills Content-Length on legacy entries after a single blob() fallback and uses headers on subsequent inspections", async () => {
+    const store = new Map<string, Response>();
+    const payload = new Uint8Array(4096);
+    const legacyResponse = new Response(payload, {
+      headers: { "Content-Type": "application/octet-stream" }
+    });
+    const legacyBlobSpy = vi.spyOn(legacyResponse, "blob");
+    store.set(MODEL_CATALOG.migan.url, legacyResponse);
+
+    const cachePut = vi.fn(async (url: string, res: Response) => {
+      store.set(url, res);
+    });
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => [MODEL_CACHE_NAME]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => store.get(url)),
+        put: cachePut,
+        delete: vi.fn(async () => true)
+      }))
+    });
+
+    const first = await inspectModelCache();
+    expect(first.entries.find(e => e.key === "migan")?.sizeBytes).toBe(4096);
+    expect(first.totalCachedBytes).toBe(4096);
+    expect(legacyBlobSpy).toHaveBeenCalledTimes(1);
+    expect(cachePut).toHaveBeenCalledTimes(1);
+    expect(cachePut.mock.calls[0][0]).toBe(MODEL_CATALOG.migan.url);
+    expect(store.get(MODEL_CATALOG.migan.url)?.headers.get("content-length")).toBe("4096");
+
+    const backfilledRes = store.get(MODEL_CATALOG.migan.url)!;
+    const backfilledBlobSpy = vi.spyOn(backfilledRes, "blob");
+    const backfilledAbSpy = vi.spyOn(backfilledRes, "arrayBuffer");
+
+    const second = await inspectModelCache();
+    expect(second.entries.find(e => e.key === "migan")?.sizeBytes).toBe(4096);
+    expect(second.totalCachedBytes).toBe(4096);
+    expect(backfilledBlobSpy).not.toHaveBeenCalled();
+    expect(backfilledAbSpy).not.toHaveBeenCalled();
+    expect(cachePut).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores backfill cache.put errors when inspecting legacy entries", async () => {
+    const store = new Map<string, Response>();
+    store.set(MODEL_CATALOG.span2x.url, new Response(new Uint8Array(2048)));
+
+    const failingPut = vi.fn(async () => {
+      throw new Error("QuotaExceededError");
+    });
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => [MODEL_CACHE_NAME]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => store.get(url)),
+        put: failingPut,
+        delete: vi.fn(async () => true)
+      }))
+    });
+
+    const result = await inspectModelCache();
+    expect(result.supported).toBe(true);
+    expect(result.entries.find(e => e.key === "span2x")?.sizeBytes).toBe(2048);
+    expect(result.totalCachedBytes).toBe(2048);
+    expect(failingPut).toHaveBeenCalledTimes(1);
+  });
 });
