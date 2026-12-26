@@ -1,6 +1,16 @@
 import type { WorkspaceTab } from "../types/document";
 
-export type WorkspaceDraftKind = "comparison" | "segment" | "cutout" | "outpaint" | "crop" | "geometry" | "text" | "overlay";
+export type WorkspaceDraftKind =
+  | "comparison"
+  | "segment"
+  | "cutout"
+  | "outpaint"
+  | "crop"
+  | "geometry"
+  | "text"
+  | "overlay"
+  | "annotate"
+  | "redact";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
@@ -26,6 +36,9 @@ export interface WorkspaceDraftInspectionInput {
   hasGeometryDraft?: boolean;
   textActive: boolean;
   overlayCount?: number;
+  hasAnnotateDraft?: boolean;
+  hasRedactDraft?: boolean;
+  canApplyRedactDraft?: boolean;
   hasSegmentDraft?: boolean;
   canApplySegmentDraft?: boolean;
 }
@@ -145,6 +158,27 @@ export function inspectWorkspaceDraft(
     };
   }
 
+  if (input.hasAnnotateDraft) {
+    return {
+      kind: "annotate",
+      title: "Unapplied annotations",
+      description:
+        "You have unapplied annotations on the canvas. Apply them or discard them before switching tabs.",
+      canApply: true
+    };
+  }
+
+  if (input.hasRedactDraft) {
+    const canApply = input.canApplyRedactDraft ?? true;
+    return {
+      kind: "redact",
+      title: "Unapplied redactions",
+      description: canApply
+        ? "You have unapplied redaction regions on the canvas. Apply them permanently or discard them before switching tabs."
+        : "You have unapplied redaction regions on the canvas, but none are currently enabled. Enable a region to apply or discard them before switching tabs.",
+      canApply
+    };
+  }
   return null;
 }
 

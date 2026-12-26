@@ -1,3 +1,4 @@
+import { MARKETPLACE_CANVAS_PRESETS } from "./cutout";
 import { encodeCanvas, formatBytes, type ExportFormat } from "./exportImage";
 import { prepareExportBlob, type PrepareExportDeps, type PrepareExportResult } from "./exportOps";
 import { clampDimension, type PhysicalUnit } from "./exportValidation";
@@ -33,6 +34,19 @@ export interface ExportPresetDefinition {
   dpi?: number;
   recommendedResizeMode?: ResizeMode;
 }
+
+export const MARKETPLACE_EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = MARKETPLACE_CANVAS_PRESETS.map(
+  preset => ({
+    id: preset.id,
+    label: preset.label,
+    shortLabel: preset.stageLabel,
+    slug: preset.slug,
+    aspectLabel: preset.aspectLabel,
+    category: "digital",
+    w: preset.width,
+    h: preset.height
+  })
+);
 
 export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
   {
@@ -113,6 +127,7 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
     w: 3840,
     h: 2160
   },
+  ...MARKETPLACE_EXPORT_PRESETS,
   {
     id: "print-4x6",
     label: "4×6 in Photo (300 DPI)",
@@ -219,6 +234,8 @@ export const EXPORT_PRESETS: ReadonlyArray<ExportPresetDefinition> = [
     recommendedResizeMode: "fill"
   }
 ];
+
+export const MARKETPLACE_PACK_PRESET_IDS: ReadonlyArray<string> = MARKETPLACE_EXPORT_PRESETS.map(p => p.id);
 
 export const SOCIAL_PACK_PRESET_IDS: ReadonlyArray<string> = [
   "ig-post",

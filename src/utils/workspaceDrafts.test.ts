@@ -95,6 +95,40 @@ describe("inspectWorkspaceDraft", () => {
     expect(draft?.canApply).toBe(true);
   });
 
+  it("detects unapplied Annotate and Redact drafts with appropriate canApply state", () => {
+    const annotateDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasAnnotateDraft: true
+      })
+    );
+    expect(annotateDraft).not.toBeNull();
+    expect(annotateDraft?.kind).toBe("annotate");
+    expect(annotateDraft?.canApply).toBe(true);
+
+    const activeRedactDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasRedactDraft: true,
+        canApplyRedactDraft: true
+      })
+    );
+    expect(activeRedactDraft).not.toBeNull();
+    expect(activeRedactDraft?.kind).toBe("redact");
+    expect(activeRedactDraft?.canApply).toBe(true);
+
+    const inactiveRedactDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasRedactDraft: true,
+        canApplyRedactDraft: false
+      })
+    );
+    expect(inactiveRedactDraft).not.toBeNull();
+    expect(inactiveRedactDraft?.kind).toBe("redact");
+    expect(inactiveRedactDraft?.canApply).toBe(false);
+  });
+
   it("detects active Object Select draft with canApply gated on preview readiness", () => {
     const readyDraft = inspectWorkspaceDraft(
       baseInput({
