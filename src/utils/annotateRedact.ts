@@ -568,6 +568,137 @@ export function buildRedactionMask(
   return mask;
 }
 
+export function computeRedactionRegionBounds(
+  regions: readonly RedactionRegion[],
+  width: number,
+  height: number
+): Rect[] {
+  if (width <= 0 || height <= 0) return [];
+  const bounds: Rect[] = [];
+  for (const region of regions) {
+    if (!region.active) continue;
+    if (region.kind === "box" || region.kind === "ellipse") {
+      const x0 = clamp(Math.floor(region.rect.x), 0, width);
+      const y0 = clamp(Math.floor(region.rect.y), 0, height);
+      const x1 = clamp(Math.ceil(region.rect.x + region.rect.w), 0, width);
+      const y1 = clamp(Math.ceil(region.rect.y + region.rect.h), 0, height);
+      if (x1 > x0 && y1 > y0) {
+        bounds.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+      }
+    } else if (region.kind === "brush" && region.points && region.points.length > 0) {
+      const raw = computeBrushBounds(region.points, region.brushSize ?? 28, width, height);
+      const x0 = clamp(Math.floor(raw.x), 0, width);
+      const y0 = clamp(Math.floor(raw.y), 0, height);
+      const x1 = clamp(Math.ceil(raw.x + raw.w), 0, width);
+      const y1 = clamp(Math.ceil(raw.y + raw.h), 0, height);
+      if (x1 > x0 && y1 > y0) {
+        bounds.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+      }
+    }
+  }
+  return bounds;
+}
+
+export function mergeRedactionBounds(
+  rects: readonly Rect[],
+  width: number,
+  height: number,
+  pad = 0
+): Rect[] {
+  if (width <= 0 || height <= 0 || rects.length === 0) return [];
+  const safePad = Math.max(0, Math.round(pad));
+  const merged: Rect[] = [];
+  for (const r of rects) {
+    const x0 = clamp(Math.floor(r.x), 0, width);
+    const y0 = clamp(Math.floor(r.y), 0, height);
+    const x1 = clamp(Math.ceil(r.x + r.w), 0, width);
+    const y1 = clamp(Math.ceil(r.y + r.h), 0, height);
+    if (x1 > x0 && y1 > y0) {
+      merged.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    }
+  }
+
+  let changed = true;
+  while (changed && merged.length > 1) {
+    changed = false;
+    for (let i = 0; i < merged.length; i++) {
+      const a = merged[i];
+      for (let j = i + 1; j < merged.length; j++) {
+        const b = merged[j];
+        if (
+          a.x - safePad < b.x + b.w + safePad &&
+          b.x - safePad < a.x + a.w + safePad &&
+          a.y - safePad < b.y + b.h + safePad &&
+          b.y - safePad < a.y + a.h + safePad
+        ) {
+          const nx0 = Math.min(a.x, b.x);
+          const ny0 = Math.min(a.y, b.y);
+          const nx1 = Math.max(a.x + a.w, b.x + b.w);
+          const ny1 = Math.max(a.y + a.h, b.y + b.h);
+          merged[i] = { x: nx0, y: ny0, w: nx1 - nx0, h: ny1 - ny0 };
+          merged.splice(j, 1);
+          changed = true;
+          break;
+        }
+      }
+      if (changed) break;
+    }
+  }
+  return merged;
+}
+
+export function scaleRedactionRegionsForProxy(
+  regions: readonly RedactionRegion[],
+  scaleX: number,
+  scaleY: number,
+  proxyWidth: number,
+  proxyHeight: number
+): RedactionRegion[] {
+  const sx = Number.isFinite(scaleX) && scaleX > 0 ? scaleX : 1;
+  const sy = Number.isFinite(scaleY) && scaleY > 0 ? scaleY : 1;
+  const avgScale = (sx + sy) * 0.5;
+  return regions.map(region => {
+    if (region.kind === "brush" && region.points && region.points.length > 0) {
+      const scaledPoints = region.points.map(p => ({ x: p.x * sx, y: p.y * sy }));
+      const scaledBrushSize = Math.max(2, (region.brushSize ?? 28) * avgScale);
+      return {
+        ...region,
+        rect: computeBrushBounds(scaledPoints, scaledBrushSize, proxyWidth, proxyHeight),
+        points: scaledPoints,
+        brushSize: scaledBrushSize
+      };
+    }
+    const x = clamp(region.rect.x * sx, 0, proxyWidth);
+    const y = clamp(region.rect.y * sy, 0, proxyHeight);
+    const rawW = region.rect.w > 0 ? Math.max(1, region.rect.w * sx) : 0;
+    const rawH = region.rect.h > 0 ? Math.max(1, region.rect.h * sy) : 0;
+    const w = Math.min(Math.max(0, proxyWidth - x), rawW);
+    const h = Math.min(Math.max(0, proxyHeight - y), rawH);
+    const scaled: RedactionRegion = {
+      ...region,
+      rect: { x, y, w, h }
+    };
+    if (region.points) {
+      scaled.points = region.points.map(p => ({ x: p.x * sx, y: p.y * sy }));
+    }
+    if (region.brushSize !== undefined) {
+      scaled.brushSize = Math.max(2, region.brushSize * avgScale);
+    }
+    return scaled;
+  });
+}
+
+export function scaleRedactStrengthForProxy(
+  style: RedactStyle,
+  strength: number,
+  scale: number
+): number {
+  const safeScale = Number.isFinite(scale) && scale > 0 ? Math.min(1, scale) : 1;
+  if (style === "blackout") return strength;
+  if (style === "blur") return Math.max(1, Math.round(strength * safeScale));
+  return Math.max(2, Math.round(strength * safeScale));
+}
+
 function getMaskTightBounds(mask: Uint8Array, width: number, height: number): Rect | null {
   let minX = width;
   let minY = height;
@@ -598,60 +729,82 @@ export function applyBlockAveragedPixelateRgba(
   width: number,
   height: number,
   blockSize: number,
-  regionMask: Uint8Array
+  regionMask: Uint8Array,
+  regionBounds?: readonly Rect[]
 ): Uint8ClampedArray<ArrayBuffer> {
   const out = new Uint8ClampedArray(srcRgba);
   const block = Math.max(2, Math.round(blockSize));
-  const bounds = getMaskTightBounds(regionMask, width, height);
-  if (!bounds) return out;
+  let clusters: Rect[];
+  if (regionBounds !== undefined) {
+    const snapped: Rect[] = [];
+    for (const r of regionBounds) {
+      const x0 = clamp(Math.floor(r.x), 0, width);
+      const y0 = clamp(Math.floor(r.y), 0, height);
+      const x1 = clamp(Math.ceil(r.x + r.w), 0, width);
+      const y1 = clamp(Math.ceil(r.y + r.h), 0, height);
+      if (x1 <= x0 || y1 <= y0) continue;
+      const bx0 = Math.floor(x0 / block) * block;
+      const by0 = Math.floor(y0 / block) * block;
+      const bx1 = Math.min(width, Math.ceil(x1 / block) * block);
+      const by1 = Math.min(height, Math.ceil(y1 / block) * block);
+      snapped.push({ x: bx0, y: by0, w: bx1 - bx0, h: by1 - by0 });
+    }
+    clusters = mergeRedactionBounds(snapped, width, height, 0);
+  } else {
+    const bounds = getMaskTightBounds(regionMask, width, height);
+    clusters = bounds ? [bounds] : [];
+  }
+  if (clusters.length === 0) return out;
 
-  const startBx = Math.floor(bounds.x / block) * block;
-  const startBy = Math.floor(bounds.y / block) * block;
-  const endBx = bounds.x + bounds.w;
-  const endBy = bounds.y + bounds.h;
+  for (const bounds of clusters) {
+    const startBx = Math.floor(bounds.x / block) * block;
+    const startBy = Math.floor(bounds.y / block) * block;
+    const endBx = bounds.x + bounds.w;
+    const endBy = bounds.y + bounds.h;
 
-  for (let by = startBy; by < endBy; by += block) {
-    const yEnd = Math.min(height, by + block);
-    for (let bx = startBx; bx < endBx; bx += block) {
-      const xEnd = Math.min(width, bx + block);
-      let hasMasked = false;
-      let sumR = 0;
-      let sumG = 0;
-      let sumB = 0;
-      let sumA = 0;
-      let count = 0;
+    for (let by = startBy; by < endBy; by += block) {
+      const yEnd = Math.min(height, by + block);
+      for (let bx = startBx; bx < endBx; bx += block) {
+        const xEnd = Math.min(width, bx + block);
+        let hasMasked = false;
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let sumA = 0;
+        let count = 0;
 
-      for (let y = by; y < yEnd; y++) {
-        const row = y * width;
-        for (let x = bx; x < xEnd; x++) {
-          const pIdx = row + x;
-          if (regionMask[pIdx] > 0) hasMasked = true;
-          const idx = pIdx * 4;
-          sumR += srcRgba[idx];
-          sumG += srcRgba[idx + 1];
-          sumB += srcRgba[idx + 2];
-          sumA += srcRgba[idx + 3];
-          count++;
+        for (let y = by; y < yEnd; y++) {
+          const row = y * width;
+          for (let x = bx; x < xEnd; x++) {
+            const pIdx = row + x;
+            if (regionMask[pIdx] > 0) hasMasked = true;
+            const idx = pIdx * 4;
+            sumR += srcRgba[idx];
+            sumG += srcRgba[idx + 1];
+            sumB += srcRgba[idx + 2];
+            sumA += srcRgba[idx + 3];
+            count++;
+          }
         }
-      }
 
-      if (!hasMasked || count === 0) continue;
+        if (!hasMasked || count === 0) continue;
 
-      const avgR = Math.round(sumR / count);
-      const avgG = Math.round(sumG / count);
-      const avgB = Math.round(sumB / count);
-      const avgA = Math.round(sumA / count);
+        const avgR = Math.round(sumR / count);
+        const avgG = Math.round(sumG / count);
+        const avgB = Math.round(sumB / count);
+        const avgA = Math.round(sumA / count);
 
-      for (let y = by; y < yEnd; y++) {
-        const row = y * width;
-        for (let x = bx; x < xEnd; x++) {
-          const pIdx = row + x;
-          if (regionMask[pIdx] === 0) continue;
-          const idx = pIdx * 4;
-          out[idx] = avgR;
-          out[idx + 1] = avgG;
-          out[idx + 2] = avgB;
-          out[idx + 3] = avgA;
+        for (let y = by; y < yEnd; y++) {
+          const row = y * width;
+          for (let x = bx; x < xEnd; x++) {
+            const pIdx = row + x;
+            if (regionMask[pIdx] === 0) continue;
+            const idx = pIdx * 4;
+            out[idx] = avgR;
+            out[idx + 1] = avgG;
+            out[idx + 2] = avgB;
+            out[idx + 3] = avgA;
+          }
         }
       }
     }
@@ -660,8 +813,8 @@ export function applyBlockAveragedPixelateRgba(
 }
 
 /**
- * Region-clipped 3-pass separable box blur (Gaussian approximation) that runs only on the
- * tight ROI bounding the active mask and composites strictly inside `regionMask[i] > 0`.
+ * Region-clipped 3-pass separable box blur (Gaussian approximation) that runs only on each
+ * disjoint cluster ROI bounding the active mask and composites strictly inside `regionMask[i] > 0`.
  * Pixels outside `regionMask` remain bit-for-bit identical to `srcRgba`.
  */
 export function applyRegionClippedBlurRgba(
@@ -669,123 +822,133 @@ export function applyRegionClippedBlurRgba(
   width: number,
   height: number,
   radius: number,
-  regionMask: Uint8Array
+  regionMask: Uint8Array,
+  regionBounds?: readonly Rect[]
 ): Uint8ClampedArray<ArrayBuffer> {
   const out = new Uint8ClampedArray(srcRgba);
   const r = Math.max(1, Math.round(radius));
-  const bounds = getMaskTightBounds(regionMask, width, height);
-  if (!bounds) return out;
-
   // Expand ROI by blur radius so interior pixels blur naturally against surrounding context
   const pad = r * 2;
-  const rx0 = Math.max(0, bounds.x - pad);
-  const ry0 = Math.max(0, bounds.y - pad);
-  const rx1 = Math.min(width, bounds.x + bounds.w + pad);
-  const ry1 = Math.min(height, bounds.y + bounds.h + pad);
-  const rw = rx1 - rx0;
-  const rh = ry1 - ry0;
-
-  let cur = new Float32Array(rw * rh * 4);
-  let tmp = new Float32Array(rw * rh * 4);
-
-  for (let y = 0; y < rh; y++) {
-    const srcRow = (ry0 + y) * width + rx0;
-    const dstRow = y * rw;
-    for (let x = 0; x < rw; x++) {
-      const si = (srcRow + x) * 4;
-      const di = (dstRow + x) * 4;
-      cur[di] = srcRgba[si];
-      cur[di + 1] = srcRgba[si + 1];
-      cur[di + 2] = srcRgba[si + 2];
-      cur[di + 3] = srcRgba[si + 3];
-    }
+  let clusters: Rect[];
+  if (regionBounds !== undefined) {
+    clusters = mergeRedactionBounds(regionBounds, width, height, pad);
+  } else {
+    const bounds = getMaskTightBounds(regionMask, width, height);
+    clusters = bounds ? [bounds] : [];
   }
+  if (clusters.length === 0) return out;
 
   // 3-pass separable box blur with radius `passR` approximates Gaussian sigma ≈ radius * 0.6
   const passR = Math.max(1, Math.round(r * 0.65));
   const win = passR * 2 + 1;
   const invWin = 1 / win;
 
-  for (let pass = 0; pass < 3; pass++) {
-    // Horizontal pass: cur -> tmp
+  for (const bounds of clusters) {
+    const rx0 = Math.max(0, bounds.x - pad);
+    const ry0 = Math.max(0, bounds.y - pad);
+    const rx1 = Math.min(width, bounds.x + bounds.w + pad);
+    const ry1 = Math.min(height, bounds.y + bounds.h + pad);
+    const rw = rx1 - rx0;
+    const rh = ry1 - ry0;
+    if (rw <= 0 || rh <= 0) continue;
+
+    const cur = new Float32Array(rw * rh * 4);
+    const tmp = new Float32Array(rw * rh * 4);
+
     for (let y = 0; y < rh; y++) {
-      const rowOff = y * rw;
-      let sumR = 0;
-      let sumG = 0;
-      let sumB = 0;
-      let sumA = 0;
-      for (let k = -passR; k <= passR; k++) {
-        const sx = clamp(k, 0, rw - 1);
-        const si = (rowOff + sx) * 4;
-        sumR += cur[si];
-        sumG += cur[si + 1];
-        sumB += cur[si + 2];
-        sumA += cur[si + 3];
-      }
+      const srcRow = (ry0 + y) * width + rx0;
+      const dstRow = y * rw;
       for (let x = 0; x < rw; x++) {
-        const di = (rowOff + x) * 4;
-        tmp[di] = sumR * invWin;
-        tmp[di + 1] = sumG * invWin;
-        tmp[di + 2] = sumB * invWin;
-        tmp[di + 3] = sumA * invWin;
-
-        const addX = clamp(x + passR + 1, 0, rw - 1);
-        const remX = clamp(x - passR, 0, rw - 1);
-        const addI = (rowOff + addX) * 4;
-        const remI = (rowOff + remX) * 4;
-        sumR += cur[addI] - cur[remI];
-        sumG += cur[addI + 1] - cur[remI + 1];
-        sumB += cur[addI + 2] - cur[remI + 2];
-        sumA += cur[addI + 3] - cur[remI + 3];
+        const si = (srcRow + x) * 4;
+        const di = (dstRow + x) * 4;
+        cur[di] = srcRgba[si];
+        cur[di + 1] = srcRgba[si + 1];
+        cur[di + 2] = srcRgba[si + 2];
+        cur[di + 3] = srcRgba[si + 3];
       }
     }
 
-    // Vertical pass: tmp -> cur
-    for (let x = 0; x < rw; x++) {
-      let sumR = 0;
-      let sumG = 0;
-      let sumB = 0;
-      let sumA = 0;
-      for (let k = -passR; k <= passR; k++) {
-        const sy = clamp(k, 0, rh - 1);
-        const si = (sy * rw + x) * 4;
-        sumR += tmp[si];
-        sumG += tmp[si + 1];
-        sumB += tmp[si + 2];
-        sumA += tmp[si + 3];
-      }
+    for (let pass = 0; pass < 3; pass++) {
+      // Horizontal pass: cur -> tmp
       for (let y = 0; y < rh; y++) {
-        const di = (y * rw + x) * 4;
-        cur[di] = sumR * invWin;
-        cur[di + 1] = sumG * invWin;
-        cur[di + 2] = sumB * invWin;
-        cur[di + 3] = sumA * invWin;
+        const rowOff = y * rw;
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let sumA = 0;
+        for (let k = -passR; k <= passR; k++) {
+          const sx = clamp(k, 0, rw - 1);
+          const si = (rowOff + sx) * 4;
+          sumR += cur[si];
+          sumG += cur[si + 1];
+          sumB += cur[si + 2];
+          sumA += cur[si + 3];
+        }
+        for (let x = 0; x < rw; x++) {
+          const di = (rowOff + x) * 4;
+          tmp[di] = sumR * invWin;
+          tmp[di + 1] = sumG * invWin;
+          tmp[di + 2] = sumB * invWin;
+          tmp[di + 3] = sumA * invWin;
 
-        const addY = clamp(y + passR + 1, 0, rh - 1);
-        const remY = clamp(y - passR, 0, rh - 1);
-        const addI = (addY * rw + x) * 4;
-        const remI = (remY * rw + x) * 4;
-        sumR += tmp[addI] - tmp[remI];
-        sumG += tmp[addI + 1] - tmp[remI + 1];
-        sumB += tmp[addI + 2] - tmp[remI + 2];
-        sumA += tmp[addI + 3] - tmp[remI + 3];
+          const addX = clamp(x + passR + 1, 0, rw - 1);
+          const remX = clamp(x - passR, 0, rw - 1);
+          const addI = (rowOff + addX) * 4;
+          const remI = (rowOff + remX) * 4;
+          sumR += cur[addI] - cur[remI];
+          sumG += cur[addI + 1] - cur[remI + 1];
+          sumB += cur[addI + 2] - cur[remI + 2];
+          sumA += cur[addI + 3] - cur[remI + 3];
+        }
+      }
+
+      // Vertical pass: tmp -> cur
+      for (let x = 0; x < rw; x++) {
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let sumA = 0;
+        for (let k = -passR; k <= passR; k++) {
+          const sy = clamp(k, 0, rh - 1);
+          const si = (sy * rw + x) * 4;
+          sumR += tmp[si];
+          sumG += tmp[si + 1];
+          sumB += tmp[si + 2];
+          sumA += tmp[si + 3];
+        }
+        for (let y = 0; y < rh; y++) {
+          const di = (y * rw + x) * 4;
+          cur[di] = sumR * invWin;
+          cur[di + 1] = sumG * invWin;
+          cur[di + 2] = sumB * invWin;
+          cur[di + 3] = sumA * invWin;
+
+          const addY = clamp(y + passR + 1, 0, rh - 1);
+          const remY = clamp(y - passR, 0, rh - 1);
+          const addI = (addY * rw + x) * 4;
+          const remI = (remY * rw + x) * 4;
+          sumR += tmp[addI] - tmp[remI];
+          sumG += tmp[addI + 1] - tmp[remI + 1];
+          sumB += tmp[addI + 2] - tmp[remI + 2];
+          sumA += tmp[addI + 3] - tmp[remI + 3];
+        }
       }
     }
-  }
 
-  // Composite strictly inside active mask
-  for (let y = bounds.y; y < bounds.y + bounds.h; y++) {
-    const row = y * width;
-    const roiRow = (y - ry0) * rw;
-    for (let x = bounds.x; x < bounds.x + bounds.w; x++) {
-      const pIdx = row + x;
-      if (regionMask[pIdx] === 0) continue;
-      const outIdx = pIdx * 4;
-      const roiIdx = (roiRow + (x - rx0)) * 4;
-      out[outIdx] = clamp(Math.round(cur[roiIdx]), 0, 255);
-      out[outIdx + 1] = clamp(Math.round(cur[roiIdx + 1]), 0, 255);
-      out[outIdx + 2] = clamp(Math.round(cur[roiIdx + 2]), 0, 255);
-      out[outIdx + 3] = srcRgba[outIdx + 3];
+    // Composite strictly inside active mask
+    for (let y = bounds.y; y < bounds.y + bounds.h; y++) {
+      const row = y * width;
+      const roiRow = (y - ry0) * rw;
+      for (let x = bounds.x; x < bounds.x + bounds.w; x++) {
+        const pIdx = row + x;
+        if (regionMask[pIdx] === 0) continue;
+        const outIdx = pIdx * 4;
+        const roiIdx = (roiRow + (x - rx0)) * 4;
+        out[outIdx] = clamp(Math.round(cur[roiIdx]), 0, 255);
+        out[outIdx + 1] = clamp(Math.round(cur[roiIdx + 1]), 0, 255);
+        out[outIdx + 2] = clamp(Math.round(cur[roiIdx + 2]), 0, 255);
+        out[outIdx + 3] = srcRgba[outIdx + 3];
+      }
     }
   }
 
@@ -800,10 +963,29 @@ export function applyBlackoutRgba(
   width: number,
   height: number,
   regionMask: Uint8Array,
-  fillRgb: readonly [number, number, number] = DEFAULT_BLACKOUT_RGB
+  fillRgb: readonly [number, number, number] = DEFAULT_BLACKOUT_RGB,
+  regionBounds?: readonly Rect[]
 ): Uint8ClampedArray<ArrayBuffer> {
   const out = new Uint8ClampedArray(srcRgba);
   const [fr, fg, fb] = fillRgb;
+  if (regionBounds !== undefined) {
+    const clusters = mergeRedactionBounds(regionBounds, width, height, 0);
+    for (const bounds of clusters) {
+      for (let y = bounds.y; y < bounds.y + bounds.h; y++) {
+        const row = y * width;
+        for (let x = bounds.x; x < bounds.x + bounds.w; x++) {
+          const pIdx = row + x;
+          if (regionMask[pIdx] === 0) continue;
+          const idx = pIdx * 4;
+          out[idx] = fr;
+          out[idx + 1] = fg;
+          out[idx + 2] = fb;
+          out[idx + 3] = 255;
+        }
+      }
+    }
+    return out;
+  }
   const total = width * height;
   for (let i = 0; i < total; i++) {
     if (regionMask[i] === 0) continue;
@@ -827,14 +1009,18 @@ export function applyRedactionsToRgba(
   style: RedactStyle,
   strength: number
 ): Uint8ClampedArray<ArrayBuffer> {
+  const regionBounds = computeRedactionRegionBounds(regions, width, height);
+  if (regionBounds.length === 0) {
+    return new Uint8ClampedArray(srcRgba);
+  }
   const mask = buildRedactionMask(width, height, regions);
   if (style === "blackout") {
-    return applyBlackoutRgba(srcRgba, width, height, mask);
+    return applyBlackoutRgba(srcRgba, width, height, mask, DEFAULT_BLACKOUT_RGB, regionBounds);
   }
   if (style === "blur") {
-    return applyRegionClippedBlurRgba(srcRgba, width, height, strength, mask);
+    return applyRegionClippedBlurRgba(srcRgba, width, height, strength, mask, regionBounds);
   }
-  return applyBlockAveragedPixelateRgba(srcRgba, width, height, strength, mask);
+  return applyBlockAveragedPixelateRgba(srcRgba, width, height, strength, mask, regionBounds);
 }
 
 /**
