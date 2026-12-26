@@ -1616,8 +1616,12 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .curve-preset-pill { padding: 3px 5px; border-radius: 5px; background: var(--surface-canvas); border: 1px solid var(--border-decorative); color: var(--text-muted); font-size: 10px; white-space: nowrap; cursor: pointer; transition: background .15s, color .15s, border-color .15s; }
 .curve-preset-pill:hover { color: var(--text-primary); }
 .curve-preset-pill.active { background: var(--accent-primary-soft); color: var(--accent-primary); border-color: var(--border-accent-mid); font-weight: 600; }
-.curves-readouts { display: flex; align-items: center; justify-content: space-between; padding: 0 2px; font: 11px 'DM Mono', monospace; color: var(--text-muted); font-variant-numeric: tabular-nums; }
-.curves-readouts strong { color: var(--text-bright); font-weight: 500; }
+.curves-readouts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding-top: 2px; }
+.curves-num-field { display: flex; align-items: center; justify-content: space-between; gap: 6px; background: var(--surface-input); border: 1px solid var(--border-control); border-radius: 6px; padding: 4px 6px 4px 8px; font: 11px 'DM Sans', sans-serif; color: var(--text-muted); cursor: text; transition: border-color .15s, box-shadow .15s; }
+.curves-num-field:focus-within { border-color: var(--focus-ring); box-shadow: 0 0 0 1px var(--focus-ring); }
+.curves-num-field span { flex-shrink: 0; }
+.curves-num-field input { width: 100%; min-width: 0; background: transparent; border: none; outline: none; padding: 0; text-align: right; color: var(--text-bright); font: 11px 'DM Mono', monospace; font-variant-numeric: tabular-nums; color-scheme: dark; }
+.curves-num-field input:focus-visible { outline: none; box-shadow: none; }
 
 .hsl-band-name { display: inline-flex; align-items: center; gap: 6px; }
 .hsl-dot { width: 7px; height: 7px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
