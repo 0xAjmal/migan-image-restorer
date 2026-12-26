@@ -181,24 +181,60 @@ export function reconstructLutRow(
   }
 }
 
+export const NITRO_PROMPT_CHUNK_REGEX =
+  /[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?|[^\sA-Za-z0-9]+/g;
+
+export interface PromptTokenEstimate {
+  count: number;
+  maxTokens: number;
+  truncated: boolean;
+}
+
+export interface PromptValidationResult {
+  unmatchedWords: string[];
+  matchedTokens: number;
+  matchedWholeWords: number;
+  tokenCount: number;
+}
+
 /**
- * Maps a raw text prompt into [1, seqLen, D] embeddings using the NEL1 LUT.
- * Whole-word entries (`wordToIndex`) take priority over subword token IDs (`tokenToIndex`).
+ * Estimates prompt token count using the same word/punctuation chunking as LUT encoding.
  */
-export function encodePromptFromLut(
+export function estimatePromptTokens(
   prompt: string,
-  lut: NitroLutData,
+  maxTokens = NITRO_SEQ_LEN
+): PromptTokenEstimate {
+  const trimmed = prompt.trim();
+  if (!trimmed) {
+    return { count: 0, maxTokens, truncated: false };
+  }
+  const chunks = trimmed.match(NITRO_PROMPT_CHUNK_REGEX) ?? [];
+  const count = chunks.length;
+  return {
+    count,
+    maxTokens,
+    truncated: count > maxTokens
+  };
+}
+
+function matchPromptToLutRows(
+  prompt: string,
   vocab: NitroLutVocab,
   tokenizerVocab?: Record<string, number>,
   seqLen = NITRO_SEQ_LEN
-): EncodedPromptResult {
+): {
+  rowIndices: number[];
+  matchedTokens: number;
+  matchedWholeWords: number;
+  unmatchedWords: string[];
+} {
   const rowIndices: number[] = [vocab.bosIndex];
   const unmatchedWords: string[] = [];
   let matchedWholeWords = 0;
   let matchedTokens = 0;
 
   // Split into words and punctuation while preserving word boundaries
-  const chunks = prompt.trim().match(/[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?|[^\sA-Za-z0-9]+/g) ?? [];
+  const chunks = prompt.trim().match(NITRO_PROMPT_CHUNK_REGEX) ?? [];
 
   for (let i = 0; i < chunks.length && rowIndices.length < seqLen; i++) {
     const raw = chunks[i];
@@ -255,6 +291,51 @@ export function encodePromptFromLut(
       unmatchedWords.push(raw);
     }
   }
+
+  return { rowIndices, matchedTokens, matchedWholeWords, unmatchedWords };
+}
+
+/**
+ * Lightweight pre-run prompt validation against cached LUT/tokenizer vocabularies
+ * without reconstructing embedding rows.
+ */
+export function findUnmatchedPromptWords(
+  prompt: string,
+  vocab: NitroLutVocab,
+  tokenizerVocab?: Record<string, number>,
+  seqLen = NITRO_SEQ_LEN
+): PromptValidationResult {
+  const { rowIndices, matchedTokens, matchedWholeWords, unmatchedWords } = matchPromptToLutRows(
+    prompt,
+    vocab,
+    tokenizerVocab,
+    seqLen
+  );
+  return {
+    unmatchedWords,
+    matchedTokens,
+    matchedWholeWords,
+    tokenCount: Math.min(rowIndices.length, seqLen)
+  };
+}
+
+/**
+ * Maps a raw text prompt into [1, seqLen, D] embeddings using the NEL1 LUT.
+ * Whole-word entries (`wordToIndex`) take priority over subword token IDs (`tokenToIndex`).
+ */
+export function encodePromptFromLut(
+  prompt: string,
+  lut: NitroLutData,
+  vocab: NitroLutVocab,
+  tokenizerVocab?: Record<string, number>,
+  seqLen = NITRO_SEQ_LEN
+): EncodedPromptResult {
+  const { rowIndices, matchedTokens, matchedWholeWords, unmatchedWords } = matchPromptToLutRows(
+    prompt,
+    vocab,
+    tokenizerVocab,
+    seqLen
+  );
 
   const d = lut.d;
   const embeddings = new Float32Array(seqLen * d);

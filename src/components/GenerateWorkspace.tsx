@@ -1,13 +1,21 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { InferenceEngine } from "../types/inference";
 import { formatCacheSize } from "../utils/modelCache";
 import {
   NITRO_ASSETS,
-  NITRO_EXAMPLE_PROMPTS,
   NITRO_HF_REPO,
+  NITRO_PROMPT_PRESETS,
   NITRO_RESOLUTION,
-  NITRO_TOTAL_BYTES
+  NITRO_SCHEDULER,
+  NITRO_SEQ_LEN,
+  NITRO_STYLE_PRESETS,
+  NITRO_TOTAL_BYTES,
+  hasStyleInPrompt,
+  toggleStyleInPrompt
 } from "../utils/nitroConfig";
+import { estimatePromptTokens } from "../utils/nitroLut";
+import { formatPrimaryShortcut } from "../utils/platform";
+import { embedPngParametersBlob } from "../utils/pngMetadata";
 
 interface GenerateWorkspaceProps {
   defaultEngine: InferenceEngine;
@@ -15,6 +23,8 @@ interface GenerateWorkspaceProps {
 }
 
 interface NitroResultMeta {
+  seed: number;
+  prompt: string;
   width: number;
   height: number;
   engineUsed: InferenceEngine;
@@ -28,19 +38,50 @@ interface NitroResultMeta {
   blob: Blob;
 }
 
+export const NITRO_SEED_MAX = 1_000_000;
+
+export function generateRandomSeed(randomFn: () => number = Math.random): number {
+  return Math.floor(randomFn() * NITRO_SEED_MAX);
+}
+
+export function resolveRunSeed(
+  currentSeed: number,
+  seedLocked: boolean,
+  randomFn: () => number = Math.random
+): number {
+  if (seedLocked && Number.isFinite(currentSeed)) {
+    return Math.max(0, Math.floor(currentSeed));
+  }
+  return generateRandomSeed(randomFn);
+}
+
+export function shouldTriggerPromptSubmit(
+  event: { key: string; ctrlKey: boolean; metaKey: boolean },
+  running: boolean
+): boolean {
+  return !running && event.key === "Enter" && (event.ctrlKey || event.metaKey);
+}
+
 export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWorkspaceProps) {
-  const [prompt, setPrompt] = useState<string>(NITRO_EXAMPLE_PROMPTS[0]);
-  const [seed, setSeed] = useState<number>(42);
+  const [prompt, setPrompt] = useState<string>(NITRO_PROMPT_PRESETS[0].prompt);
+  const [seed, setSeed] = useState<number>(() => generateRandomSeed());
+  const [seedLocked, setSeedLocked] = useState<boolean>(false);
   const [engine, setEngine] = useState<InferenceEngine>(defaultEngine);
   const [running, setRunning] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [progressPct, setProgressPct] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<NitroResultMeta | null>(null);
+  const [preRunOovWords, setPreRunOovWords] = useState<string[]>([]);
 
   const workerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
+  const validateReqIdRef = useRef<number>(0);
+  const pendingRunRef = useRef<{ requestId: number; seed: number; prompt: string } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const tokenEstimate = useMemo(() => estimatePromptTokens(prompt, NITRO_SEQ_LEN), [prompt]);
+  const submitShortcutLabel = useMemo(() => formatPrimaryShortcut("Enter"), []);
 
   useEffect(() => {
     return () => {
@@ -57,6 +98,17 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
       worker.onmessage = (event: MessageEvent) => {
         const msg = event.data;
         if (!msg || typeof msg !== "object") return;
+
+        if (msg.type === "promptValidation") {
+          if (msg.requestId !== validateReqIdRef.current) return;
+          if (msg.available && Array.isArray(msg.unmatchedWords)) {
+            setPreRunOovWords(msg.unmatchedWords);
+          } else {
+            setPreRunOovWords([]);
+          }
+          return;
+        }
+
         if (msg.requestId !== reqIdRef.current) return;
 
         if (msg.type === "progress") {
@@ -75,6 +127,7 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
 
         if (msg.type === "result") {
           const {
+            seed: resultSeedFromWorker,
             width,
             height,
             rgba,
@@ -87,6 +140,13 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
             matchedWholeWords,
             unmatchedWords
           } = msg;
+          const pending =
+            pendingRunRef.current?.requestId === msg.requestId ? pendingRunRef.current : null;
+          const resolvedSeed =
+            typeof resultSeedFromWorker === "number" && Number.isFinite(resultSeedFromWorker)
+              ? Math.floor(resultSeedFromWorker)
+              : (pending?.seed ?? 0);
+          const resolvedPrompt = pending?.prompt ?? "";
           const canvas = canvasRef.current;
           if (canvas) {
             canvas.width = width;
@@ -102,6 +162,8 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
               setProgressPct(null);
               if (blob) {
                 setResult({
+                  seed: resolvedSeed,
+                  prompt: resolvedPrompt,
                   width,
                   height,
                   engineUsed,
@@ -136,11 +198,35 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
     return workerRef.current;
   };
 
+  useEffect(() => {
+    if (running || typeof Worker === "undefined") return;
+    const trimmed = prompt.trim();
+    if (!trimmed) {
+      setPreRunOovWords([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const requestId = validateReqIdRef.current + 1;
+      validateReqIdRef.current = requestId;
+      ensureWorker().postMessage({
+        type: "validatePrompt",
+        requestId,
+        prompt: trimmed
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [prompt, running]);
+
   const handleGenerate = () => {
+    if (running) return;
     const trimmed = prompt.trim();
     if (!trimmed) {
       setErrorMsg("Enter a prompt first.");
       return;
+    }
+    const runSeed = resolveRunSeed(seed, seedLocked);
+    if (!seedLocked) {
+      setSeed(runSeed);
     }
     setErrorMsg(null);
     setRunning(true);
@@ -148,41 +234,68 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
     setStatusMessage("Starting Nitro-E generator...");
     const requestId = reqIdRef.current + 1;
     reqIdRef.current = requestId;
+    pendingRunRef.current = { requestId, seed: runSeed, prompt: trimmed };
     ensureWorker().postMessage({
       type: "generate",
       requestId,
       prompt: trimmed,
-      seed: Number.isFinite(seed) ? Math.floor(seed) : 42,
+      seed: runSeed,
       engine
     });
+  };
+
+  const handlePromptKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (shouldTriggerPromptSubmit(e, running)) {
+      e.preventDefault();
+      handleGenerate();
+    }
   };
 
   const handleCancel = () => {
     if (!running) return;
     workerRef.current?.postMessage({ type: "cancel", requestId: reqIdRef.current });
     reqIdRef.current += 1;
+    pendingRunRef.current = null;
     setRunning(false);
     setStatusMessage(null);
     setProgressPct(null);
   };
 
   const handleRandomSeed = () => {
-    setSeed(Math.floor(Math.random() * 1_000_000));
+    setSeed(generateRandomSeed());
   };
 
-  const handleDownload = () => {
+  const handleSeedInputChange = (rawValue: string) => {
+    const parsed = Number(rawValue);
+    setSeed(Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0);
+    setSeedLocked(true);
+  };
+
+  const handleToggleStyle = (suffix: string) => {
+    setPrompt(prev => toggleStyleInPrompt(prev, suffix));
+  };
+
+  const handleDownload = async () => {
     if (!result) return;
-    const url = URL.createObjectURL(result.blob);
+    const exportBlob = await embedPngParametersBlob(result.blob, {
+      prompt: result.prompt,
+      steps: NITRO_SCHEDULER.steps,
+      seed: result.seed,
+      width: result.width,
+      height: result.height,
+      model: NITRO_HF_REPO
+    });
+    const url = URL.createObjectURL(exportBlob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `nitro-e-${seed}.png`;
+    a.download = `nitro-e-${result.seed}.png`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleOpenInEditor = () => {
     if (!result) return;
-    const file = new File([result.blob], `nitro-e-${seed}.png`, { type: "image/png" });
+    const file = new File([result.blob], `nitro-e-${result.seed}.png`, { type: "image/png" });
     onOpenInEditor(file);
   };
 
@@ -314,7 +427,7 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
           <div className="canvas-foot">
             <span>
               {result
-                ? `DiT: ${(result.ditMs / 1000).toFixed(1)}s (${result.engineUsed.toUpperCase()}) · Decode: ${(result.decodeMs / 1000).toFixed(1)}s (${result.vaeEngineUsed.toUpperCase()}) · ${result.matchedTokens} LUT tokens (${result.matchedWholeWords} whole-word)`
+                ? `DiT: ${(result.ditMs / 1000).toFixed(1)}s (${result.engineUsed.toUpperCase()}) · Decode: ${(result.decodeMs / 1000).toFixed(1)}s (${result.vaeEngineUsed.toUpperCase()}) · ${result.matchedTokens} LUT tokens (${result.matchedWholeWords} whole-word) · Seed ${result.seed}`
                 : `First run downloads ${formatCacheSize(NITRO_TOTAL_BYTES)} from ${NITRO_HF_REPO} (SHA-256 verified)`}
             </span>
             {result && result.unmatchedWords.length > 0 && (
@@ -329,39 +442,68 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
       <aside className="inspector" aria-label="Generator settings">
         <div className="insp-scroll">
           <div className="insp-section">
-            <div className="insp-title">PROMPT</div>
+            <div className="gen-prompt-header">
+              <div className="insp-title">PROMPT</div>
+              <span
+                className={`gen-token-counter${tokenEstimate.truncated ? " gen-token-counter--warn" : ""}`}
+                aria-live="polite"
+              >
+                {tokenEstimate.count} / {tokenEstimate.maxTokens} tokens
+              </span>
+            </div>
             <textarea
+              aria-label="Generation prompt"
+              className="gen-prompt-textarea"
               value={prompt}
               onChange={e => setPrompt(e.target.value)}
-              rows={4}
+              onKeyDown={handlePromptKeyDown}
+              rows={3}
               placeholder="Describe the image to generate..."
               disabled={running}
-              style={{
-                width: "100%",
-                resize: "vertical",
-                borderRadius: "7px",
-                border: "1px solid var(--border-control)",
-                background: "var(--surface-input)",
-                color: "var(--text-bright)",
-                padding: "8px 10px",
-                fontSize: "12px",
-                lineHeight: 1.45,
-                fontFamily: "inherit"
-              }}
             />
+            {tokenEstimate.truncated && (
+              <div className="gen-prompt-warning" role="status">
+                Prompt exceeds {tokenEstimate.maxTokens} tokens; trailing tokens will be truncated.
+              </div>
+            )}
+            {preRunOovWords.length > 0 && (
+              <div className="gen-prompt-warning" role="status">
+                Skipped OOV: {preRunOovWords.slice(0, 6).join(", ")}
+              </div>
+            )}
             <div className="tool-pills tool-pills-2">
-              {NITRO_EXAMPLE_PROMPTS.map((sample, idx) => (
+              {NITRO_PROMPT_PRESETS.map(preset => (
                 <button
-                  key={sample}
+                  key={preset.id}
                   type="button"
-                  className="subtle small-btn"
+                  className="subtle small-btn gen-preset-btn"
                   disabled={running}
-                  onClick={() => setPrompt(sample)}
-                  title={sample}
+                  onClick={() => setPrompt(preset.prompt)}
+                  title={preset.prompt}
                 >
-                  Example {idx + 1}
+                  {preset.label}
                 </button>
               ))}
+            </div>
+            <div className="gen-styles-group">
+              <div className="gen-styles-label">STYLES</div>
+              <div className="gen-style-chips" role="group" aria-label="Prompt styles">
+                {NITRO_STYLE_PRESETS.map(style => {
+                  const active = hasStyleInPrompt(prompt, style.suffix);
+                  return (
+                    <button
+                      key={style.id}
+                      type="button"
+                      className={`gen-style-chip${active ? " active" : ""}`}
+                      aria-pressed={active}
+                      disabled={running}
+                      onClick={() => handleToggleStyle(style.suffix)}
+                    >
+                      {style.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
@@ -370,6 +512,7 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
             <label className="slider-field">
               <span>Execution Engine</span>
               <select
+                className="gen-engine-select"
                 value={engine}
                 onChange={e => setEngine(e.target.value as InferenceEngine)}
                 disabled={running}
@@ -378,16 +521,54 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
                 <option value="wasm">WASM (CPU fallback)</option>
               </select>
             </label>
-            <label className="slider-field">
-              <span>Seed</span>
-              <div style={{ display: "flex", gap: "6px" }}>
+            <div className="slider-field">
+              <label htmlFor="nitro-seed-input">Seed</label>
+              <div className="gen-seed-row">
                 <input
+                  id="nitro-seed-input"
                   type="number"
                   value={seed}
-                  onChange={e => setSeed(Number(e.target.value))}
+                  onChange={e => handleSeedInputChange(e.target.value)}
                   disabled={running}
-                  style={{ flex: 1, minWidth: 0 }}
+                  className="gen-seed-input"
                 />
+                <button
+                  type="button"
+                  className={`subtle small-btn gen-seed-lock-btn${seedLocked ? " active" : ""}`}
+                  aria-pressed={seedLocked}
+                  disabled={running}
+                  onClick={() => setSeedLocked(prev => !prev)}
+                  title={
+                    seedLocked
+                      ? "Seed locked — click to auto-randomize each run"
+                      : "Auto-randomizes each run — click to lock seed"
+                  }
+                >
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    {seedLocked ? (
+                      <>
+                        <rect x="5" y="11" width="14" height="10" rx="2" />
+                        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                      </>
+                    ) : (
+                      <>
+                        <rect x="5" y="11" width="14" height="10" rx="2" />
+                        <path d="M8 11V7a4 4 0 0 1 7.87-1" />
+                      </>
+                    )}
+                  </svg>
+                  <span>{seedLocked ? "Locked" : "Auto"}</span>
+                </button>
                 <button
                   type="button"
                   className="subtle small-btn"
@@ -397,7 +578,12 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
                   Random
                 </button>
               </div>
-            </label>
+              <div className="gen-seed-hint">
+                {seedLocked
+                  ? "Seed locked. Reuses this seed each run."
+                  : "Auto-randomizes each run. Lock to reuse seed."}
+              </div>
+            </div>
           </div>
 
           <div className="insp-section">
@@ -434,7 +620,11 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
         <div className="insp-actions">
           {result && !running && (
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
-              <button type="button" className="subtle small-btn" onClick={handleDownload}>
+              <button
+                type="button"
+                className="subtle small-btn"
+                onClick={() => void handleDownload()}
+              >
                 Download PNG
               </button>
               <button type="button" className="subtle small-btn" onClick={handleOpenInEditor}>
@@ -447,8 +637,10 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
               Cancel Generation
             </button>
           ) : (
-            <button type="button" className="primary" onClick={handleGenerate}>
-              ✦ Generate 512×512
+            <button type="button" className="primary gen-primary-btn" onClick={handleGenerate}>
+              <span className="gen-primary-spacer" aria-hidden="true" />
+              <span className="gen-primary-label">✦ Generate 512×512</span>
+              <span className="gen-shortcut-badge">{submitShortcutLabel}</span>
             </button>
           )}
         </div>
