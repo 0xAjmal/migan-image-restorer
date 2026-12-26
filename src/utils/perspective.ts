@@ -825,3 +825,36 @@ export function buildTransparentCornerMask(canvas: HTMLCanvasElement): {
     : null;
   return { mask, hasTransparentPixels: hasTransparent, bounds };
 }
+
+export const STRAIGHTEN_MIN_DEG = -45;
+export const STRAIGHTEN_MAX_DEG = 45;
+
+const STRICT_DECIMAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+
+/** Clamp a straighten angle to [-45, 45] rounded to 0.1 degree, normalizing -0 to 0. */
+export function clampStraightenDeg(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  const clamped = Math.max(STRAIGHTEN_MIN_DEG, Math.min(STRAIGHTEN_MAX_DEG, Math.round(deg * 10) / 10));
+  return clamped === 0 ? 0 : clamped;
+}
+
+/**
+ * Parse a Straighten numeric text draft while typing.
+ * Returns null for empty or partial numeric strings ("", "-", "-.", ".", "+", "+.")
+ * so callers can preserve the user's draft without snapping to 0 mid-edit.
+ */
+export function parseStraightenDraft(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!STRICT_DECIMAL_RE.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+  return clampStraightenDeg(parsed);
+}
+
+/** Commit a Straighten draft on blur/Enter, normalizing to a clamped value and formatted string. */
+export function commitStraightenDraft(raw: string, fallbackDeg: number): { value: number; draft: string } {
+  const parsed = parseStraightenDraft(raw);
+  const value = parsed !== null ? parsed : clampStraightenDeg(fallbackDeg);
+  return { value, draft: String(value) };
+}
+
