@@ -329,6 +329,8 @@ describe("exportAdjustmentsToCubeLut & base64 encoding", () => {
       contrast: 22,
       saturation: -18,
       temperature: 14,
+      clarity: 45,
+      dehaze: 55,
       blur: 8,
       pixelate: 10,
       vignette: 65
@@ -358,7 +360,7 @@ describe("exportAdjustmentsToCubeLut & base64 encoding", () => {
       180, 95, 60, 255,
       45, 130, 210, 255
     ]);
-    const colorOnlyGrade: AdjustmentValues = { ...grade, blur: 0, pixelate: 1, vignette: 0 };
+    const colorOnlyGrade: AdjustmentValues = { ...grade, clarity: 0, dehaze: 0, blur: 0, pixelate: 1, vignette: 0 };
     const directOut = applyPixelAdjustments(samplePixels, 4, 1, colorOnlyGrade);
     const bakedOut = applyPixelAdjustments(samplePixels, 4, 1, {
       ...DEFAULT_ADJUSTMENTS,

@@ -7,12 +7,14 @@ import {
   buildRedactionMask,
   computeBrushBounds,
   computeRedactionRegionBounds,
+  constrainSquarePoint,
   DEFAULT_BLACKOUT_RGB,
   faceToRedactionRegion,
   getToggleBadgeCenter,
   hitTestAnnotation,
   hitTestRedaction,
   mergeRedactionBounds,
+  MIN_SHAPE_SIZE,
   moveAnnotation,
   moveRedaction,
   normalizeBox,
@@ -20,6 +22,7 @@ import {
   resizeRedaction,
   scaleRedactionRegionsForProxy,
   scaleRedactStrengthForProxy,
+  snapAnglePoint,
   type AnnotationItem,
   type RedactionRegion
 } from "./annotateRedact";
@@ -160,6 +163,215 @@ describe("annotateRedact geometry helpers", () => {
     expect(region.rect.y).toBe(42);
     expect(region.rect.w).toBe(116);
     expect(region.rect.h).toBe(116);
+  });
+
+  it("snaps lines and arrows to 15-degree increments and clamps along the ray at canvas edges", () => {
+    const anchor = { x: 100, y: 100 };
+
+    // Near horizontal (0°) -> exact y === anchor.y
+    const horiz = snapAnglePoint(anchor, { x: 180, y: 106 }, 300, 300);
+    expect(horiz.y).toBe(100);
+    expect(horiz.x).toBeGreaterThan(179);
+
+    // Near 45° -> exact 45° diagonal
+    const diag = snapAnglePoint(anchor, { x: 170, y: 162 }, 300, 300);
+    expect(diag.x - anchor.x).toBeCloseTo(diag.y - anchor.y, 6);
+
+    // Near 15° -> snapped to 15°
+    const deg15 = snapAnglePoint(anchor, { x: 200, y: 130 }, 300, 300);
+    const angleDeg = (Math.atan2(deg15.y - anchor.y, deg15.x - anchor.x) * 180) / Math.PI;
+    expect(angleDeg).toBeCloseTo(15, 6);
+
+    // Negative / third quadrant (-135°)
+    const negDiag = snapAnglePoint(anchor, { x: 40, y: 46 }, 300, 300);
+    const negAngle = (Math.atan2(negDiag.y - anchor.y, negDiag.x - anchor.x) * 180) / Math.PI;
+    expect(negAngle).toBeCloseTo(-135, 6);
+
+    // Canvas-edge ray clamping preserves the snapped 45° angle instead of bending
+    const clamped = snapAnglePoint({ x: 80, y: 50 }, { x: 180, y: 150 }, 100, 200);
+    expect(clamped.x).toBeCloseTo(100, 6);
+    expect(clamped.y).toBeCloseTo(70, 6);
+
+    // Zero-length drag returns anchor cleanly with no NaN
+    const zero = snapAnglePoint(anchor, { x: 100, y: 100 }, 300, 300);
+    expect(zero).toEqual(anchor);
+    expect(Number.isNaN(zero.x)).toBe(false);
+    expect(Number.isNaN(zero.y)).toBe(false);
+  });
+
+  it("constrains square creation across all four quadrants and preserves 1:1 ratio at canvas edges", () => {
+    const anchor = { x: 100, y: 100 };
+
+    // SE quadrant
+    expect(constrainSquarePoint(anchor, { x: 160, y: 130 }, 300, 300)).toEqual({ x: 160, y: 160 });
+    // SW quadrant
+    expect(constrainSquarePoint(anchor, { x: 40, y: 120 }, 300, 300)).toEqual({ x: 40, y: 160 });
+    // NE quadrant
+    expect(constrainSquarePoint(anchor, { x: 130, y: 30 }, 300, 300)).toEqual({ x: 170, y: 30 });
+    // NW quadrant
+    expect(constrainSquarePoint(anchor, { x: 50, y: 80 }, 300, 300)).toEqual({ x: 50, y: 50 });
+
+    // Canvas-edge clamping: availX = 20, availY = 50 -> clamps both sides to 20 (1:1)
+    const edgePt = constrainSquarePoint({ x: 80, y: 50 }, { x: 150, y: 150 }, 100, 100);
+    expect(edgePt).toEqual({ x: 100, y: 70 });
+
+    // normalizeBox with constrain=true matches 1:1 in all quadrants and at canvas edges
+    expect(normalizeBox({ x: 80, y: 50 }, { x: 150, y: 150 }, 100, 100, true)).toEqual({
+      x: 80,
+      y: 50,
+      w: 20,
+      h: 20
+    });
+    expect(normalizeBox({ x: 80, y: 50 }, { x: 10, y: -20 }, 100, 100, true)).toEqual({
+      x: 30,
+      y: 0,
+      w: 50,
+      h: 50
+    });
+
+    // Zero-length drag produces 0x0 without NaN
+    expect(normalizeBox({ x: 50, y: 50 }, { x: 50, y: 50 }, 100, 100, true)).toEqual({
+      x: 50,
+      y: 50,
+      w: 0,
+      h: 0
+    });
+
+    // Default unconstrained behavior remains unchanged
+    expect(normalizeBox({ x: 20, y: 30 }, { x: 80, y: 60 }, 100, 100)).toEqual({
+      x: 20,
+      y: 30,
+      w: 60,
+      h: 30
+    });
+  });
+
+  it("applies Shift constraints during annotation endpoint and corner resizes with edge and minimum-size clamping", () => {
+    const arrowItem: AnnotationItem = {
+      id: "a-arrow",
+      kind: "arrow",
+      x1: 50,
+      y1: 50,
+      x2: 150,
+      y2: 50,
+      strokeColor: "#ff5965",
+      fillColor: "#ff5965",
+      fillEnabled: false,
+      strokeWidth: 4,
+      opacity: 100
+    };
+
+    // Constrained end handle snaps to 45° relative to start (50, 50)
+    const snappedEnd = resizeAnnotation(arrowItem, "end", { x: 130, y: 122 }, 200, 200, true);
+    expect(snappedEnd.x2 - snappedEnd.x1).toBeCloseTo(snappedEnd.y2 - snappedEnd.y1, 6);
+
+    // Constrained start handle snaps to 90° (vertical) relative to end (150, 50)
+    const snappedStart = resizeAnnotation(arrowItem, "start", { x: 154, y: 130 }, 200, 200, true);
+    expect(snappedStart.x1).toBeCloseTo(150, 6);
+    expect(snappedStart.y1).toBeGreaterThan(129);
+
+    // Unconstrained endpoint resize remains raw
+    const freeEnd = resizeAnnotation(arrowItem, "end", { x: 130, y: 122 }, 200, 200);
+    expect(freeEnd.x2).toBe(130);
+    expect(freeEnd.y2).toBe(122);
+
+    const rectItem: AnnotationItem = {
+      id: "a-rect",
+      kind: "rect",
+      x1: 40,
+      y1: 40,
+      x2: 100,
+      y2: 80,
+      strokeColor: "#70dfb9",
+      fillColor: "#70dfb9",
+      fillEnabled: false,
+      strokeWidth: 4,
+      opacity: 100
+    };
+
+    // Constrained SE resize locks 1:1 from NW anchor (40, 40)
+    const seSq = resizeAnnotation(rectItem, "se", { x: 140, y: 90 }, 200, 200, true);
+    expect({ x1: seSq.x1, y1: seSq.y1, x2: seSq.x2, y2: seSq.y2 }).toEqual({
+      x1: 40,
+      y1: 40,
+      x2: 140,
+      y2: 140
+    });
+
+    // Constrained NW resize hitting top edge clamps to 1:1 (maxSide = min(100, 80) = 80)
+    const nwEdge = resizeAnnotation(rectItem, "nw", { x: 0, y: -50 }, 200, 200, true);
+    expect(nwEdge.x2 - nwEdge.x1).toBe(80);
+    expect(nwEdge.y2 - nwEdge.y1).toBe(80);
+    expect(nwEdge.x1).toBe(20);
+    expect(nwEdge.y1).toBe(0);
+
+    // Constrained NE and SW resizes
+    const neSq = resizeAnnotation(rectItem, "ne", { x: 90, y: 20 }, 200, 200, true);
+    expect(neSq.x2 - neSq.x1).toBe(60);
+    expect(neSq.y2 - neSq.y1).toBe(60);
+    expect(neSq.x1).toBe(40);
+    expect(neSq.y2).toBe(80);
+
+    const swSq = resizeAnnotation(rectItem, "sw", { x: 20, y: 110 }, 200, 200, true);
+    expect(swSq.x2 - swSq.x1).toBe(80);
+    expect(swSq.y2 - swSq.y1).toBe(80);
+    expect(swSq.x2).toBe(100);
+    expect(swSq.y1).toBe(40);
+
+    // Resize below MIN_SHAPE_SIZE preserves minimum 1:1 size
+    const minSq = resizeAnnotation(rectItem, "se", { x: 10, y: 10 }, 200, 200, true);
+    expect(minSq.x2 - minSq.x1).toBe(MIN_SHAPE_SIZE);
+    expect(minSq.y2 - minSq.y1).toBe(MIN_SHAPE_SIZE);
+  });
+
+  it("applies Shift 1:1 constraints during redaction box and ellipse resizes without affecting brush or unconstrained mode", () => {
+    const boxRegion: RedactionRegion = {
+      id: "r-box",
+      kind: "box",
+      rect: { x: 40, y: 40, w: 60, h: 80 },
+      active: true,
+      source: "manual"
+    };
+
+    // Constrained NW resize hitting left edge clamps to 1:1 (maxSide = min(100, 120) = 100)
+    const nwEdge = resizeRedaction(boxRegion, "nw", { x: -20, y: 10 }, 160, 160, true);
+    expect(nwEdge.rect).toEqual({ x: 0, y: 20, w: 100, h: 100 });
+
+    // Constrained SE resize locks 1:1 from NW anchor (40, 40)
+    const seSq = resizeRedaction(boxRegion, "se", { x: 130, y: 90 }, 160, 160, true);
+    expect(seSq.rect).toEqual({ x: 40, y: 40, w: 90, h: 90 });
+
+    // Constrained ellipse SW resize below MIN_SHAPE_SIZE preserves MIN_SHAPE_SIZE
+    const ellipseRegion: RedactionRegion = {
+      id: "r-ellipse",
+      kind: "ellipse",
+      rect: { x: 40, y: 40, w: 60, h: 60 },
+      active: true,
+      source: "manual"
+    };
+    const minEllipse = resizeRedaction(ellipseRegion, "sw", { x: 150, y: 10 }, 160, 160, true);
+    expect(minEllipse.rect).toEqual({
+      x: 100 - MIN_SHAPE_SIZE,
+      y: 40,
+      w: MIN_SHAPE_SIZE,
+      h: MIN_SHAPE_SIZE
+    });
+
+    // Unconstrained resize remains unchanged
+    const freeNw = resizeRedaction(boxRegion, "nw", { x: 20, y: 10 }, 160, 160);
+    expect(freeNw.rect).toEqual({ x: 20, y: 10, w: 80, h: 110 });
+
+    // Brush redaction remains a no-op
+    const brushRegion: RedactionRegion = {
+      id: "r-brush",
+      kind: "brush",
+      rect: { x: 10, y: 10, w: 20, h: 20 },
+      points: [{ x: 20, y: 20 }],
+      brushSize: 12,
+      active: true,
+      source: "manual"
+    };
+    expect(resizeRedaction(brushRegion, "se", { x: 80, y: 80 }, 160, 160, true)).toBe(brushRegion);
   });
 });
 
