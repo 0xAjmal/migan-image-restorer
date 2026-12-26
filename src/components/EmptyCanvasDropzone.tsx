@@ -9,6 +9,7 @@ const WORKSPACE_BADGE_LABELS: Record<WorkspaceTab, string> = {
   expand: "Outpaint",
   enhance: "Enhance",
   cutout: "Cutout",
+  generate: "Generate",
   batch: "Batch"
 };
 
