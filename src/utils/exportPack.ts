@@ -1,4 +1,5 @@
 import { MARKETPLACE_CANVAS_PRESETS } from "./cutout";
+import type { AvifEncodingSpeed } from "./avifEncoder";
 import { encodeCanvas, formatBytes, type ExportFormat } from "./exportImage";
 import { prepareExportBlob, type PrepareExportDeps, type PrepareExportResult } from "./exportOps";
 import { clampDimension, type PhysicalUnit } from "./exportValidation";
@@ -291,6 +292,7 @@ export interface ExportImagePackOptions {
   bgColor: string;
   format: ExportFormat;
   quality: number;
+  avifSpeed?: AvifEncodingSpeed;
   targetKb?: number;
   dpi?: number;
   metadata?: ExtractedMetadata | null;
@@ -503,6 +505,7 @@ export async function exportImagePack(
     bgColor,
     format,
     quality,
+    avifSpeed,
     targetKb = 0,
     dpi,
     metadata,
@@ -551,9 +554,9 @@ export async function exportImagePack(
       return canvas;
     };
 
-    const trackedEncode: typeof encodeCanvas = async (canvas, fmt, q) => {
+    const trackedEncode: typeof encodeCanvas = async (canvas, fmt, q, opts) => {
       throwIfAborted(signal);
-      const encoded = await baseEncode(canvas, fmt, q);
+      const encoded = opts ? await baseEncode(canvas, fmt, q, opts) : await baseEncode(canvas, fmt, q);
       throwIfAborted(signal);
       return encoded;
     };
@@ -571,6 +574,7 @@ export async function exportImagePack(
           bgColor,
           format,
           quality,
+          avifSpeed,
           targetKb,
           ...(effectiveDpi !== undefined ? { dpi: effectiveDpi } : {}),
           ...(metadata !== undefined ? { metadata } : {}),

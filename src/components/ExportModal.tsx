@@ -1,4 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  DEFAULT_AVIF_SPEED,
+  detectAvifEncoderBackend,
+  getCachedAvifEncoderBackend,
+  type AvifEncoderBackend,
+  type AvifEncodingSpeed
+} from "../utils/avifEncoder";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
 import {
   MAX_SPLIT_PCT,
@@ -11,6 +18,7 @@ import {
 } from "../utils/comparisonExport";
 import { type ResizeMode } from "../utils/imageOps";
 import { createExportCache, type ExportCache } from "../utils/exportCache";
+import { extensionForFormat } from "../utils/exportImage";
 import {
   formatBytes,
   prepareExportBlob,
@@ -105,6 +113,7 @@ const PRESET_CATEGORIES: ReadonlyArray<ExportPresetCategory> = ["digital", "prin
 function formatLabel(format: ExportFormat): string {
   if (format === "image/jpeg") return "JPEG";
   if (format === "image/webp") return "WebP";
+  if (format === "image/avif") return "AVIF";
   return "PNG";
 }
 
@@ -166,6 +175,10 @@ export function ExportModal({
   const [lockAspect, setLockAspect] = useState(true);
   const [resizeMode, setResizeMode] = useState<ResizeMode>(initialPrefs.resizeMode);
   const [quality, setQuality] = useState(initialPrefs.quality);
+  const [avifSpeed, setAvifSpeed] = useState<AvifEncodingSpeed>(DEFAULT_AVIF_SPEED);
+  const [avifBackend, setAvifBackend] = useState<AvifEncoderBackend | null>(() =>
+    getCachedAvifEncoderBackend()
+  );
   const [bgMode, setBgMode] = useState<ExportBgMode>(initialPrefs.bgMode);
   const [customBg, setCustomBg] = useState(initialPrefs.customBg);
   const [targetKb, setTargetKb] = useState<ExportTargetKb>(initialPrefs.targetKb);
@@ -285,6 +298,7 @@ export function ExportModal({
         effectiveBg,
         format,
         quality,
+        format === "image/avif" ? avifSpeed : "",
         parsedTargetKb,
         effectivePreviewDpi ?? null,
         metadataPolicy
@@ -300,6 +314,7 @@ export function ExportModal({
       effectiveBg,
       format,
       quality,
+      avifSpeed,
       parsedTargetKb,
       effectivePreviewDpi,
       metadataPolicy
@@ -468,6 +483,25 @@ export function ExportModal({
     };
   }, []);
 
+  // Lazily probe native AVIF canvas support only when AVIF format is selected.
+  useEffect(() => {
+    if (format !== "image/avif") return;
+    const cached = getCachedAvifEncoderBackend();
+    if (cached) {
+      setAvifBackend(cached);
+      return;
+    }
+    let cancelled = false;
+    detectAvifEncoderBackend().then(backend => {
+      if (!cancelled && isMountedRef.current) {
+        setAvifBackend(backend);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [format]);
+
   useEffect(() => {
     if (comparePending) {
       setPreviewUpdating(!compareDecodeError);
@@ -492,6 +526,7 @@ export function ExportModal({
             bgColor: effectiveBg,
             format,
             quality,
+            avifSpeed: format === "image/avif" ? avifSpeed : undefined,
             targetKb: parsedTargetKb,
             dpi: effectivePreviewDpi,
             metadata,
@@ -526,6 +561,7 @@ export function ExportModal({
     effectiveBg,
     format,
     quality,
+    avifSpeed,
     parsedTargetKb,
     effectivePreviewDpi,
     metadata,
@@ -733,6 +769,7 @@ export function ExportModal({
     setFormat(defaults.format);
     setResizeMode(defaults.resizeMode);
     setQuality(defaults.quality);
+    setAvifSpeed(DEFAULT_AVIF_SPEED);
     setBgMode(defaults.bgMode);
     setCustomBg(defaults.customBg);
     setTargetKb(defaults.targetKb);
@@ -763,6 +800,7 @@ export function ExportModal({
         bgColor: effectiveBg,
         format,
         quality,
+        avifSpeed: format === "image/avif" ? avifSpeed : undefined,
         targetKb: parsedTargetKb,
         metadata,
         metadataPolicy,
@@ -829,6 +867,7 @@ export function ExportModal({
       effectiveBg,
       format,
       quality,
+      format === "image/avif" ? avifSpeed : "",
       parsedTargetKb,
       effectivePreviewDpi ?? null,
       metadataPolicy
@@ -849,6 +888,7 @@ export function ExportModal({
             bgColor: effectiveBg,
             format,
             quality,
+            avifSpeed: format === "image/avif" ? avifSpeed : undefined,
             targetKb: parsedTargetKb,
             dpi: effectivePreviewDpi,
             metadata,
@@ -861,7 +901,7 @@ export function ExportModal({
         }
       }
 
-      const ext = format === "image/jpeg" ? "jpg" : format === "image/webp" ? "webp" : "png";
+      const ext = extensionForFormat(format);
       const url = URL.createObjectURL(result.blob);
       const a = document.createElement("a");
       a.href = url;
@@ -1299,6 +1339,7 @@ export function ExportModal({
                     <option value="image/png">PNG (Lossless · Alpha)</option>
                     <option value="image/jpeg">JPEG (Smallest photos)</option>
                     <option value="image/webp">WebP (Modern · Alpha)</option>
+                    <option value="image/avif">AVIF (Smallest · Alpha)</option>
                   </select>
                   {showWebpPrintHint && (
                     <span className="field-hint">
@@ -1416,6 +1457,7 @@ export function ExportModal({
                   <option value="image/png">PNG (Lossless · Alpha)</option>
                   <option value="image/jpeg">JPEG (Smallest photos)</option>
                   <option value="image/webp">WebP (Modern · Alpha)</option>
+                  <option value="image/avif">AVIF (Smallest · Alpha)</option>
                 </select>
                 {showWebpPrintHint && (
                   <span className="field-hint">
@@ -1457,6 +1499,45 @@ export function ExportModal({
               <label className="field full">Quality ({quality}%)
                 <input type="range" min={10} max={100} value={quality} disabled={exporting} onChange={e => setQuality(Number(e.target.value))} />
               </label>
+            )}
+
+            {format === "image/avif" && (
+              <div className="avif-encoder-panel">
+                {avifBackend === "wasm" && (
+                  <div className="avif-speed-row">
+                    <span className="avif-speed-label">Encoding speed</span>
+                    <div
+                      className="seg-toggle seg-toggle-3 avif-speed-toggle"
+                      role="group"
+                      aria-label="Encoding speed"
+                    >
+                      {(["fast", "balanced", "smallest"] as const).map(speedOption => (
+                        <button
+                          key={speedOption}
+                          type="button"
+                          className={avifSpeed === speedOption ? "active" : undefined}
+                          aria-pressed={avifSpeed === speedOption}
+                          disabled={exporting}
+                          onClick={() => setAvifSpeed(speedOption)}
+                        >
+                          {speedOption === "fast"
+                            ? "Fast"
+                            : speedOption === "balanced"
+                            ? "Balanced"
+                            : "Smallest"}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <span className="field-hint">
+                  {avifBackend === "wasm"
+                    ? "On-device WASM encoder · runs in background worker"
+                    : avifBackend === "native"
+                    ? "Native browser encoder"
+                    : "Detecting AVIF encoder…"}
+                </span>
+              </div>
             )}
 
             <label className={`field${!targetSizeSupported ? " field-disabled" : ""}`}>Target file size (KB, optional)
@@ -1511,7 +1592,7 @@ export function ExportModal({
                 <option value="strip_all">Strip All Metadata</option>
               </select>
               <span className="field-hint">
-                {formatMetadataPolicyDescription(metadataPolicy)}
+                {formatMetadataPolicyDescription(metadataPolicy, format)}
               </span>
             </label>
 

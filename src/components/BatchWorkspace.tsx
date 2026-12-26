@@ -32,6 +32,12 @@ import {
   type BatchStatusFilter
 } from "../utils/batchSelection";
 import {
+  DEFAULT_AVIF_SPEED,
+  detectAvifEncoderBackend,
+  getCachedAvifEncoderBackend,
+  type AvifEncoderBackend
+} from "../utils/avifEncoder";
+import {
   encodeCanvas,
   extensionForFormat,
   formatBytes,
@@ -166,6 +172,7 @@ function summarizeAdjustments(adj: AdjustmentValues): string {
 function formatLabel(format: ExportFormat, quality: number): string {
   if (format === "image/png") return "PNG (Lossless)";
   if (format === "image/jpeg") return `JPEG (${quality}%)`;
+  if (format === "image/avif") return `AVIF (${quality}%)`;
   return `WebP (${quality}%)`;
 }
 
@@ -257,6 +264,27 @@ export function BatchWorkspace({
   const restoreClearFocusRef = useRef(false);
   const [widthDraft, setWidthDraft] = useState(String(recipe.transform.width));
   const [heightDraft, setHeightDraft] = useState(String(recipe.transform.height));
+  const [avifBackend, setAvifBackend] = useState<AvifEncoderBackend | null>(() =>
+    getCachedAvifEncoderBackend()
+  );
+
+  useEffect(() => {
+    if (recipe.export.format !== "image/avif") return;
+    const cached = getCachedAvifEncoderBackend();
+    if (cached) {
+      setAvifBackend(cached);
+      return;
+    }
+    let cancelled = false;
+    detectAvifEncoderBackend().then(backend => {
+      if (!cancelled) {
+        setAvifBackend(backend);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [recipe.export.format]);
 
   useEffect(() => {
     setWidthDraft(String(recipe.transform.width));
@@ -484,7 +512,14 @@ export function BatchWorkspace({
         exportSettings.format === "image/png"
           ? undefined
           : Math.max(10, Math.min(100, Math.round(exportSettings.quality))) / 100;
-      const blob = await encodeCanvas(composedCanvas, exportSettings.format, quality);
+      const blob = await encodeCanvas(
+        composedCanvas,
+        exportSettings.format,
+        quality,
+        exportSettings.format === "image/avif"
+          ? { avifSpeed: exportSettings.avifSpeed }
+          : undefined
+      );
       const ext = extensionForFormat(exportSettings.format);
       const baseName = (item.outputName || item.name).replace(/\.[^.]+$/, "") || "batch-item";
       const url = URL.createObjectURL(blob);
@@ -2706,6 +2741,7 @@ export function BatchWorkspace({
                     }}
                   >
                     <option value="image/webp">WebP (Modern · Alpha)</option>
+                    <option value="image/avif">AVIF (Smallest · Alpha)</option>
                     <option value="image/jpeg">JPEG (Smallest photos)</option>
                     <option value="image/png">PNG (Lossless · Alpha)</option>
                   </select>
@@ -2725,6 +2761,48 @@ export function BatchWorkspace({
                       onChange={e => updateRecipe("export", { quality: Number(e.target.value) })}
                     />
                   </label>
+                )}
+
+                {recipe.export.format === "image/avif" && (
+                  <div className="avif-encoder-panel">
+                    {avifBackend === "wasm" && (
+                      <div className="avif-speed-row">
+                        <span className="avif-speed-label">Encoding speed</span>
+                        <div
+                          className="seg-toggle seg-toggle-3 avif-speed-toggle"
+                          role="group"
+                          aria-label="Batch AVIF encoding speed"
+                        >
+                          {(["fast", "balanced", "smallest"] as const).map(speedOption => {
+                            const activeSpeed = recipe.export.avifSpeed ?? DEFAULT_AVIF_SPEED;
+                            return (
+                              <button
+                                key={speedOption}
+                                type="button"
+                                className={activeSpeed === speedOption ? "active" : undefined}
+                                aria-pressed={activeSpeed === speedOption}
+                                disabled={running}
+                                onClick={() => updateRecipe("export", { avifSpeed: speedOption })}
+                              >
+                                {speedOption === "fast"
+                                  ? "Fast"
+                                  : speedOption === "balanced"
+                                  ? "Balanced"
+                                  : "Smallest"}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                    <span className="field-hint">
+                      {avifBackend === "wasm"
+                        ? "On-device WASM encoder · runs in background worker"
+                        : avifBackend === "native"
+                        ? "Native browser encoder"
+                        : "Detecting AVIF encoder…"}
+                    </span>
+                  </div>
                 )}
 
                 <label className={`field${!targetSizeSupported ? " field-disabled" : ""}`}>
@@ -2814,7 +2892,10 @@ export function BatchWorkspace({
                     <option value="strip_all">Strip All Metadata</option>
                   </select>
                   <span className="field-hint">
-                    {formatMetadataPolicyDescription(recipe.export.metadataPolicy)}
+                    {formatMetadataPolicyDescription(
+                      recipe.export.metadataPolicy,
+                      recipe.export.format
+                    )}
                   </span>
                 </label>
 

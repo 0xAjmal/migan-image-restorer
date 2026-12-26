@@ -826,3 +826,66 @@ describe("resizeCanvas framing modes", () => {
     expect((out[16] << 8) | out[17]).toBe(300);
   });
 });
+
+describe("AVIF bounded target-size fitting", () => {
+  it("caps binary-search quality iterations for image/avif to at most 3 passes after the floor probe", async () => {
+    const src = makeCanvas(1920, 1080);
+    const encode = vi.fn(async (_c: HTMLCanvasElement, fmt: ExportFormat, q?: number) => {
+      const pct = Math.round((q ?? 0.85) * 100);
+      return makeBlob(pct * 10 * 1024, fmt);
+    });
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.round(w), Math.round(h))
+    );
+
+    const fit = await fitCanvasToTargetSize({
+      sourceCanvas: src,
+      initialCanvas: src,
+      initialBlob: makeBlob(920 * 1024, "image/avif"),
+      format: "image/avif",
+      maxQualityPct: 92,
+      targetBytes: 500 * 1024,
+      baseWidth: 1920,
+      baseHeight: 1080,
+      resizeMode: "fit",
+      effectiveBg: "transparent",
+      avifSpeed: "fast",
+      encode,
+      resize
+    });
+
+    expect(fit.fitted).toBe(true);
+    expect(fit.blob.size).toBeLessThanOrEqual(500 * 1024);
+    // 1 floor probe (10%) + at most 3 binary search iterations = 4 encodes max.
+    expect(encode.mock.calls.length).toBeLessThanOrEqual(4);
+    expect(resize).not.toHaveBeenCalled();
+  });
+
+  it("caps downscale passes for image/avif when even 10% quality exceeds targetBytes", async () => {
+    const src = makeCanvas(2400, 1600);
+    const encode = vi.fn(async (_c: HTMLCanvasElement, fmt: ExportFormat) => makeBlob(900 * 1024, fmt));
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.round(w), Math.round(h))
+    );
+
+    const fit = await fitCanvasToTargetSize({
+      sourceCanvas: src,
+      initialCanvas: src,
+      initialBlob: makeBlob(1200 * 1024, "image/avif"),
+      format: "image/avif",
+      maxQualityPct: 82,
+      targetBytes: 200 * 1024,
+      baseWidth: 2400,
+      baseHeight: 1600,
+      resizeMode: "fit",
+      effectiveBg: "transparent",
+      encode,
+      resize
+    });
+
+    expect(fit.fitted).toBe(false);
+    // 1 floor probe + 3 downscale passes = 4 total encodes.
+    expect(encode).toHaveBeenCalledTimes(4);
+    expect(resize).toHaveBeenCalledTimes(3);
+  });
+});

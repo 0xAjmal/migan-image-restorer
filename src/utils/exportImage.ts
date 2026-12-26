@@ -1,3 +1,4 @@
+import { encodeAvifCanvas, type AvifEncodingSpeed } from "./avifEncoder";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
 import {
   DEFAULT_METADATA_POLICY,
@@ -7,10 +8,18 @@ import {
   type MetadataPolicy
 } from "./imageMetadata";
 
-export type ExportFormat = "image/png" | "image/jpeg" | "image/webp";
+export type ExportFormat = "image/png" | "image/jpeg" | "image/webp" | "image/avif";
+
+export interface EncodeCanvasOptions {
+  avifSpeed?: AvifEncodingSpeed;
+  signal?: AbortSignal;
+}
 
 export function extensionForFormat(format: ExportFormat): string {
-  return format === "image/jpeg" ? "jpg" : format === "image/webp" ? "webp" : "png";
+  if (format === "image/jpeg") return "jpg";
+  if (format === "image/webp") return "webp";
+  if (format === "image/avif") return "avif";
+  return "png";
 }
 
 export function formatBytes(bytes: number): string {
@@ -19,7 +28,18 @@ export function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-export function encodeCanvas(canvas: HTMLCanvasElement, format: ExportFormat, quality?: number): Promise<Blob> {
+export function encodeCanvas(
+  canvas: HTMLCanvasElement,
+  format: ExportFormat,
+  quality?: number,
+  options?: EncodeCanvasOptions
+): Promise<Blob> {
+  if (format === "image/avif") {
+    return encodeAvifCanvas(canvas, quality, {
+      speed: options?.avifSpeed,
+      signal: options?.signal
+    });
+  }
   return new Promise((resolve, reject) => {
     canvas.toBlob(
       blob => (blob ? resolve(blob) : reject(new Error("Canvas export failed"))),
@@ -55,6 +75,7 @@ export interface FitCanvasToTargetSizeOptions {
   baseHeight: number;
   resizeMode: ResizeMode;
   effectiveBg: string;
+  avifSpeed?: AvifEncodingSpeed;
   encode?: typeof encodeCanvas;
   resize?: typeof resizeCanvas;
 }
@@ -85,6 +106,11 @@ export async function fitCanvasToTargetSize(
   } = options;
   const encode = options.encode ?? encodeCanvas;
   const resize = options.resize ?? resizeCanvas;
+  const encodeOpts: EncodeCanvasOptions | undefined =
+    format === "image/avif" && options.avifSpeed ? { avifSpeed: options.avifSpeed } : undefined;
+  const maxBinarySearchSteps = format === "image/avif" ? 3 : Number.POSITIVE_INFINITY;
+  const maxDownscaleSteps = format === "image/avif" ? 3 : Number.POSITIVE_INFINITY;
+  const downscaleFactor = format === "image/avif" ? 0.72 : 0.8;
   const overhead = Math.max(0, options.metadataOverheadBytes ?? 0);
   const effectiveTargetBytes = Math.max(0, targetBytes - overhead);
 
@@ -113,16 +139,22 @@ export async function fitCanvasToTargetSize(
 
   if (maxQualityPct > 10) {
     const floorQuality = 10;
-    const floorAttempt = await encode(initialCanvas, format, floorQuality / 100);
+    const floorAttempt = encodeOpts
+      ? await encode(initialCanvas, format, floorQuality / 100, encodeOpts)
+      : await encode(initialCanvas, format, floorQuality / 100);
     if (floorAttempt.size <= effectiveTargetBytes) {
       bestBlob = floorAttempt;
       bestQuality = floorQuality;
 
       let lo = floorQuality + 1;
       let hi = maxQualityPct - 1;
-      while (lo <= hi) {
+      let searchSteps = 0;
+      while (lo <= hi && searchSteps < maxBinarySearchSteps) {
+        searchSteps += 1;
         const mid = Math.floor((lo + hi) / 2);
-        const attempt = await encode(initialCanvas, format, mid / 100);
+        const attempt = encodeOpts
+          ? await encode(initialCanvas, format, mid / 100, encodeOpts)
+          : await encode(initialCanvas, format, mid / 100);
         if (attempt.size <= effectiveTargetBytes) {
           bestBlob = attempt;
           bestQuality = mid;
@@ -146,7 +178,9 @@ export async function fitCanvasToTargetSize(
 
   let scale = 0.85;
   const downscaleQuality = 55;
-  while (scale >= 0.25) {
+  let downscaleSteps = 0;
+  while (scale >= 0.25 && downscaleSteps < maxDownscaleSteps) {
+    downscaleSteps += 1;
     const scaled = resize(
       sourceCanvas,
       baseWidth * scale,
@@ -156,7 +190,9 @@ export async function fitCanvasToTargetSize(
     );
     let attempt: Blob;
     try {
-      attempt = await encode(scaled, format, downscaleQuality / 100);
+      attempt = encodeOpts
+        ? await encode(scaled, format, downscaleQuality / 100, encodeOpts)
+        : await encode(scaled, format, downscaleQuality / 100);
     } catch (err) {
       scaled.width = 0;
       scaled.height = 0;
@@ -174,7 +210,7 @@ export async function fitCanvasToTargetSize(
     }
     scaled.width = 0;
     scaled.height = 0;
-    scale *= 0.8;
+    scale *= downscaleFactor;
   }
 
   return {
@@ -194,7 +230,8 @@ export async function encodeCanvasWithTargetSize(
   resizeMode: ResizeMode = "fit",
   effectiveBg = "transparent",
   metadata?: ExtractedMetadata | null,
-  metadataPolicy: MetadataPolicy = DEFAULT_METADATA_POLICY
+  metadataPolicy: MetadataPolicy = DEFAULT_METADATA_POLICY,
+  avifSpeed?: AvifEncodingSpeed
 ): Promise<{ blob: Blob; width: number; height: number }> {
   let outCanvas = sourceCanvas;
   let ownsCanvas = false;
@@ -205,11 +242,12 @@ export async function encodeCanvasWithTargetSize(
   }
 
   try {
-    const initialBlob = await encodeCanvas(
-      outCanvas,
-      format,
-      format === "image/png" ? undefined : qualityPct / 100
-    );
+    const encodeOpts: EncodeCanvasOptions | undefined =
+      format === "image/avif" && avifSpeed ? { avifSpeed } : undefined;
+    const initialQuality = format === "image/png" ? undefined : qualityPct / 100;
+    const initialBlob = encodeOpts
+      ? await encodeCanvas(outCanvas, format, initialQuality, encodeOpts)
+      : await encodeCanvas(outCanvas, format, initialQuality);
     const targetBytes = targetKb > 0 ? targetKb * 1024 : 0;
     const metadataOverheadBytes = estimateMetadataOverheadBytes(metadata, format, metadataPolicy);
 
@@ -233,7 +271,8 @@ export async function encodeCanvasWithTargetSize(
         baseWidth: sourceCanvas.width,
         baseHeight: sourceCanvas.height,
         resizeMode,
-        effectiveBg
+        effectiveBg,
+        avifSpeed
       });
       if (fit.allocatedCanvas) {
         if (ownsCanvas) {
