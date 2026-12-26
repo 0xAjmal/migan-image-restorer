@@ -36,6 +36,7 @@ export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
   expand: "Outpaint",
   enhance: "Enhance",
   cutout: "Cutout",
+  generate: "Generate",
   batch: "Batch",
   collage: "Collage"
 };
@@ -47,7 +48,7 @@ export function getWorkspaceTabLabel(tab: WorkspaceTab): string {
 export function inspectWorkspaceDraft(
   input: WorkspaceDraftInspectionInput
 ): ActiveWorkspaceDraft | null {
-  if (!input.hasImage || input.workspace === "batch" || input.workspace === "collage") {
+  if (!input.hasImage || input.workspace === "batch" || input.workspace === "collage" || input.workspace === "generate") {
     return null;
   }
 
@@ -157,6 +158,9 @@ export function getWorkspaceReadyMessage(
   }
   if (tab === "collage") {
     return "Collage ready. Add 2 to 16 images and choose a grid or contact sheet layout.";
+  }
+  if (tab === "generate") {
+    return "Generate ready. Enter a prompt to create a 512×512 image locally.";
   }
   if (!hasImage) {
     switch (tab) {

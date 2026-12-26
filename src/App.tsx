@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
 import { CollageWorkspace, type CollageWorkspaceItem } from "./components/CollageWorkspace";
+import { GenerateWorkspace } from "./components/GenerateWorkspace";
 import { DraftSwitchModal } from "./components/DraftSwitchModal";
 import { CurvesEditor } from "./components/CurvesEditor";
 import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
@@ -11304,7 +11305,7 @@ export default function App() {
           <div><strong>{APP_BRAND_UPPERCASE}</strong><span>LOCAL IMAGE EDITOR · ON-DEVICE AI</span></div>
         </button>
         <nav className="nav-tabs" aria-label="Workspace modes">
-          {(["restore", "edit", "expand", "enhance", "cutout", "batch", "collage"] as WorkspaceTab[]).map(tab => {
+          {(["restore", "edit", "expand", "enhance", "cutout", "generate", "batch", "collage"] as WorkspaceTab[]).map(tab => {
             const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;
             return (
               <button
@@ -12112,10 +12113,20 @@ export default function App() {
           />
         )}
 
+        {workspace === "generate" && (
+          <GenerateWorkspace
+            defaultEngine={engine}
+            onOpenInEditor={file => {
+              openImage(file);
+              switchWorkspace("restore", { skipDraftCleanup: true });
+            }}
+          />
+        )}
+
         {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) — kept mounted to preserve single-image refs */}
         <div
           className={`studio-body${!fileName ? " studio-body--empty" : ""}`}
-          style={{ display: workspace === "batch" || workspace === "collage" ? "none" : undefined }}
+          style={{ display: workspace === "batch" || workspace === "collage" || workspace === "generate" ? "none" : undefined }}
         >
           <div className="studio-main" inert={showProjectsDrawer}>
             <div className="canvas-frame">
