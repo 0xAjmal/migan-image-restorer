@@ -22,6 +22,13 @@ import {
   chwToRgba,
   generateGaussianLatents
 } from "../utils/nitroSampler";
+import {
+  computeVariationProgressPct,
+  computeVariationSeeds,
+  formatVariationProgressMessage,
+  sanitizeVariationCount,
+  type VariationCount
+} from "../utils/generateHistory";
 import { verifyIntegrity } from "../utils/sha256";
 
 type NitroRequest =
@@ -31,6 +38,7 @@ type NitroRequest =
       prompt: string;
       seed: number;
       engine: InferenceEngine;
+      variations?: VariationCount;
     }
   | { type: "cancel"; requestId: number }
   | { type: "clearSessions" };
@@ -69,7 +77,9 @@ function postProgress(
   message: string,
   pct: number | null,
   step?: number,
-  totalSteps?: number
+  totalSteps?: number,
+  variationIndex?: number,
+  variationTotal?: number
 ): void {
   if (isCancelled(requestId)) return;
   self.postMessage({
@@ -79,7 +89,9 @@ function postProgress(
     message,
     pct,
     step,
-    totalSteps
+    totalSteps,
+    variationIndex,
+    variationTotal
   });
 }
 
@@ -264,9 +276,12 @@ async function handleGenerate(
   requestId: number,
   prompt: string,
   seed: number,
-  engine: InferenceEngine
+  engine: InferenceEngine,
+  variations: VariationCount = 1
 ): Promise<void> {
-  const startedAt = performance.now();
+  const batchStartedAt = performance.now();
+  const variationTotal = sanitizeVariationCount(variations);
+  const variationSeeds = computeVariationSeeds(seed, variationTotal);
 
   await ensureLutAssets(requestId);
   if (isCancelled(requestId)) return;
@@ -284,62 +299,12 @@ async function handleGenerate(
   if (isCancelled(requestId)) return;
 
   const [b, c, h, w] = NITRO_LATENT_SHAPE;
-  const latents = generateGaussianLatents(b * c * h * w, seed);
+  const totalSteps = NITRO_SCHEDULER.steps;
   const embedTensor = new ort.Tensor("float32", encoded.embeddings, [
     1,
     NITRO_SEQ_LEN,
     NITRO_HIDDEN_DIM
   ]);
-
-  const ditStartedAt = performance.now();
-  const totalSteps = NITRO_SCHEDULER.steps;
-  try {
-    for (let step = 0; step < totalSteps; step++) {
-      if (isCancelled(requestId)) return;
-      const tVal = NITRO_SCHEDULER.timesteps[step];
-      const sigma = NITRO_SCHEDULER.sigmas[step];
-      const sigmaNext = NITRO_SCHEDULER.sigmas[step + 1];
-
-      postProgress(
-        requestId,
-        "sampling",
-        `Generating step ${step + 1}/${totalSteps} (${activeEngine.toUpperCase()})...`,
-        Math.round(((step + 0.1) / (totalSteps + 1)) * 100),
-        step + 1,
-        totalSteps
-      );
-
-      const latentTensor = new ort.Tensor("float32", latents, [b, c, h, w]);
-      const timestepTensor = new ort.Tensor("float32", new Float32Array([tVal]), [1]);
-      let outTensor: ort.Tensor | undefined;
-      try {
-        const outputs = await ditSession!.run({
-          hidden_states: latentTensor,
-          timestep: timestepTensor,
-          encoder_hidden_states: embedTensor
-        });
-        outTensor = outputs[ditSession!.outputNames[0]];
-        const velocity = (await outTensor.getData()) as Float32Array;
-        applyFlowMatchEulerStep(latents, velocity, sigma, sigmaNext);
-      } finally {
-        latentTensor.dispose();
-        timestepTensor.dispose();
-        outTensor?.dispose();
-      }
-    }
-  } finally {
-    embedTensor.dispose();
-  }
-  const ditMs = Math.round(performance.now() - ditStartedAt);
-
-  if (isCancelled(requestId)) return;
-  let decodeEngine = vaeEngine ?? activeEngine;
-  postProgress(
-    requestId,
-    "decoding",
-    `Decoding 512×512 image (${decodeEngine.toUpperCase()})...`,
-    92
-  );
 
   const isDegenerateImage = (data: Float32Array): boolean => {
     let min = Infinity;
@@ -354,67 +319,180 @@ async function handleGenerate(
     return max - min < 0.02;
   };
 
-  const decodeStartedAt = performance.now();
-  const decodeInput = new ort.Tensor("float32", latents, [b, c, h, w]);
-  let decodedTensor: ort.Tensor | undefined;
-  let rgba: Uint8ClampedArray;
   try {
-    const outputs = await vaeSession!.run({ latents: decodeInput });
-    decodedTensor = outputs[vaeSession!.outputNames[0]];
-    let rawImage = (await decodedTensor.getData()) as Float32Array;
+    for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++) {
+      if (isCancelled(requestId)) return;
 
-    // Guard against WebGPU FP16 driver bugs (e.g., all-zero or NaN shader output):
-    // automatically retry the decode pass on WASM.
-    if (decodeEngine === "webgpu" && isDegenerateImage(rawImage)) {
+      const variationStartedAt = performance.now();
+      const variationSeed = variationSeeds[variationIndex];
+      const latents = generateGaussianLatents(b * c * h * w, variationSeed);
+
+      const ditStartedAt = performance.now();
+      for (let step = 0; step < totalSteps; step++) {
+        if (isCancelled(requestId)) return;
+        const tVal = NITRO_SCHEDULER.timesteps[step];
+        const sigma = NITRO_SCHEDULER.sigmas[step];
+        const sigmaNext = NITRO_SCHEDULER.sigmas[step + 1];
+
+        postProgress(
+          requestId,
+          "sampling",
+          formatVariationProgressMessage({
+            variationIndex,
+            variationTotal,
+            stage: "sampling",
+            step: step + 1,
+            totalSteps,
+            engineLabel: activeEngine.toUpperCase()
+          }),
+          computeVariationProgressPct({
+            variationIndex,
+            variationTotal,
+            stage: "sampling",
+            step,
+            totalSteps
+          }),
+          step + 1,
+          totalSteps,
+          variationIndex,
+          variationTotal
+        );
+
+        const latentTensor = new ort.Tensor("float32", latents, [b, c, h, w]);
+        const timestepTensor = new ort.Tensor("float32", new Float32Array([tVal]), [1]);
+        let outTensor: ort.Tensor | undefined;
+        try {
+          const outputs = await ditSession!.run({
+            hidden_states: latentTensor,
+            timestep: timestepTensor,
+            encoder_hidden_states: embedTensor
+          });
+          outTensor = outputs[ditSession!.outputNames[0]];
+          const velocity = (await outTensor.getData()) as Float32Array;
+          applyFlowMatchEulerStep(latents, velocity, sigma, sigmaNext);
+        } finally {
+          latentTensor.dispose();
+          timestepTensor.dispose();
+          outTensor?.dispose();
+        }
+      }
+      const ditMs = Math.round(performance.now() - ditStartedAt);
+
+      if (isCancelled(requestId)) return;
+      let decodeEngine = vaeEngine ?? activeEngine;
       postProgress(
         requestId,
         "decoding",
-        "WebGPU decode returned flat/NaN output — retrying on WASM...",
-        94
+        formatVariationProgressMessage({
+          variationIndex,
+          variationTotal,
+          stage: "decoding",
+          engineLabel: decodeEngine.toUpperCase()
+        }),
+        computeVariationProgressPct({
+          variationIndex,
+          variationTotal,
+          stage: "decoding",
+          totalSteps
+        }),
+        totalSteps,
+        totalSteps,
+        variationIndex,
+        variationTotal
       );
-      decodedTensor.dispose();
-      decodedTensor = undefined;
-      await vaeSession?.release().catch(() => undefined);
-      vaeSession = null;
-      vaeEngine = null;
-      const vaeBuf = await fetchAndCacheAsset(NITRO_ASSETS.vae, requestId);
-      const created = await createSessionWithFallback(vaeBuf, "wasm", "DC-AE MP16 Decoder");
-      vaeSession = created.session;
-      vaeEngine = created.actualEngine;
-      decodeEngine = created.actualEngine;
 
-      const retryOut = await vaeSession.run({ latents: decodeInput });
-      decodedTensor = retryOut[vaeSession.outputNames[0]];
-      rawImage = (await decodedTensor.getData()) as Float32Array;
+      const decodeStartedAt = performance.now();
+      const decodeInput = new ort.Tensor("float32", latents, [b, c, h, w]);
+      let decodedTensor: ort.Tensor | undefined;
+      let rgba: Uint8ClampedArray;
+      try {
+        const outputs = await vaeSession!.run({ latents: decodeInput });
+        decodedTensor = outputs[vaeSession!.outputNames[0]];
+        let rawImage = (await decodedTensor.getData()) as Float32Array;
+
+        // Guard against WebGPU FP16 driver bugs (e.g., all-zero or NaN shader output):
+        // automatically retry the decode pass on WASM.
+        if (decodeEngine === "webgpu" && isDegenerateImage(rawImage)) {
+          postProgress(
+            requestId,
+            "decoding",
+            formatVariationProgressMessage({
+              variationIndex,
+              variationTotal,
+              stage: "decoding-retry",
+              engineLabel: "WASM"
+            }),
+            computeVariationProgressPct({
+              variationIndex,
+              variationTotal,
+              stage: "decoding",
+              totalSteps
+            }),
+            totalSteps,
+            totalSteps,
+            variationIndex,
+            variationTotal
+          );
+          decodedTensor.dispose();
+          decodedTensor = undefined;
+          await vaeSession?.release().catch(() => undefined);
+          vaeSession = null;
+          vaeEngine = null;
+          const vaeBuf = await fetchAndCacheAsset(NITRO_ASSETS.vae, requestId);
+          const created = await createSessionWithFallback(vaeBuf, "wasm", "DC-AE MP16 Decoder");
+          vaeSession = created.session;
+          vaeEngine = created.actualEngine;
+          decodeEngine = created.actualEngine;
+
+          const retryOut = await vaeSession.run({ latents: decodeInput });
+          decodedTensor = retryOut[vaeSession.outputNames[0]];
+          rawImage = (await decodedTensor.getData()) as Float32Array;
+        }
+
+        rgba = chwToRgba(rawImage, NITRO_RESOLUTION, NITRO_RESOLUTION);
+      } finally {
+        decodeInput.dispose();
+        decodedTensor?.dispose();
+      }
+      const decodeMs = Math.round(performance.now() - decodeStartedAt);
+
+      if (isCancelled(requestId)) return;
+      const elapsedMs = Math.round(performance.now() - variationStartedAt);
+      const batchElapsedMs = Math.round(performance.now() - batchStartedAt);
+      self.postMessage(
+        {
+          type: "result",
+          requestId,
+          variationIndex,
+          variationTotal,
+          seed: variationSeed,
+          width: NITRO_RESOLUTION,
+          height: NITRO_RESOLUTION,
+          rgba,
+          engineUsed: activeEngine,
+          vaeEngineUsed: decodeEngine,
+          ditMs,
+          decodeMs,
+          elapsedMs,
+          batchElapsedMs,
+          matchedTokens: encoded.matchedTokens,
+          matchedWholeWords: encoded.matchedWholeWords,
+          unmatchedWords: encoded.unmatchedWords
+        },
+        { transfer: [rgba.buffer] } as unknown as string
+      );
     }
-
-    rgba = chwToRgba(rawImage, NITRO_RESOLUTION, NITRO_RESOLUTION);
   } finally {
-    decodeInput.dispose();
-    decodedTensor?.dispose();
+    embedTensor.dispose();
   }
-  const decodeMs = Math.round(performance.now() - decodeStartedAt);
 
   if (isCancelled(requestId)) return;
-  const elapsedMs = Math.round(performance.now() - startedAt);
-  self.postMessage(
-    {
-      type: "result",
-      requestId,
-      width: NITRO_RESOLUTION,
-      height: NITRO_RESOLUTION,
-      rgba,
-      engineUsed: activeEngine,
-      vaeEngineUsed: decodeEngine,
-      ditMs,
-      decodeMs,
-      elapsedMs,
-      matchedTokens: encoded.matchedTokens,
-      matchedWholeWords: encoded.matchedWholeWords,
-      unmatchedWords: encoded.unmatchedWords
-    },
-    { transfer: [rgba.buffer] } as unknown as string
-  );
+  self.postMessage({
+    type: "done",
+    requestId,
+    variationTotal,
+    elapsedMs: Math.round(performance.now() - batchStartedAt)
+  });
 }
 
 self.onmessage = async (event: MessageEvent<NitroRequest>) => {
@@ -443,7 +521,13 @@ self.onmessage = async (event: MessageEvent<NitroRequest>) => {
     activeRequestId = msg.requestId;
     cancelledRequestId = 0;
     try {
-      await handleGenerate(msg.requestId, msg.prompt, msg.seed, msg.engine);
+      await handleGenerate(
+        msg.requestId,
+        msg.prompt,
+        msg.seed,
+        msg.engine,
+        sanitizeVariationCount(msg.variations)
+      );
     } catch (err) {
       if (isCancelled(msg.requestId)) return;
       const message = err instanceof Error ? err.message : String(err);
