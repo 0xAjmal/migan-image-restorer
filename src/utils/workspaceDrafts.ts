@@ -52,6 +52,7 @@ export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
   expand: "Outpaint",
   enhance: "Enhance",
   cutout: "Cutout",
+  generate: "Generate",
   batch: "Batch"
 };
 
@@ -66,7 +67,7 @@ export function getNavigationTargetLabel(target: NavigationTarget): string {
 export function inspectWorkspaceDraft(
   input: WorkspaceDraftInspectionInput
 ): ActiveWorkspaceDraft | null {
-  if (!input.hasImage || input.workspace === "batch") {
+  if (!input.hasImage || input.workspace === "batch" || input.workspace === "generate") {
     return null;
   }
 
@@ -203,6 +204,9 @@ export function getWorkspaceReadyMessage(
 ): string {
   if (tab === "batch") {
     return "Batch ready. Add images and configure a recipe to process.";
+  }
+  if (tab === "generate") {
+    return "Generate ready. Enter a prompt to create a 512×512 image locally.";
   }
   if (!hasImage) {
     switch (tab) {
