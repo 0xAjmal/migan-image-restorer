@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   applyHomographyPoint,
+  clampStraightenDeg,
+  commitStraightenDraft,
   composeGeometryHomography,
   computeHorizonAngleDeg,
   computeInscribedRect,
@@ -10,6 +12,7 @@ import {
   isAffineHomography,
   isDewarpQuadModified,
   multiplyMatrix3x3,
+  parseStraightenDraft,
   solveHomography,
   validateQuad,
   warpPerspectiveCanvas,
@@ -596,6 +599,39 @@ describe("perspective geometry engine", () => {
         }
         expect(transparentCount).toBeGreaterThan(0);
       }
+    });
+  });
+
+  describe("straighten draft parsing and commit", () => {
+    it("returns null for empty and partial numeric drafts so typing never snaps to 0", () => {
+      expect(parseStraightenDraft("")).toBeNull();
+      expect(parseStraightenDraft("   ")).toBeNull();
+      expect(parseStraightenDraft("-")).toBeNull();
+      expect(parseStraightenDraft("-.")).toBeNull();
+      expect(parseStraightenDraft(".")).toBeNull();
+      expect(parseStraightenDraft("+")).toBeNull();
+      expect(parseStraightenDraft("abc")).toBeNull();
+    });
+
+    it("parses negative and decimal values and clamps to [-45, 45]", () => {
+      expect(parseStraightenDraft("-3")).toBe(-3);
+      expect(parseStraightenDraft("-3.")).toBe(-3);
+      expect(parseStraightenDraft("-3.5")).toBe(-3.5);
+      expect(parseStraightenDraft("-.5")).toBe(-0.5);
+      expect(parseStraightenDraft("-90")).toBe(-45);
+      expect(parseStraightenDraft("62.46")).toBe(45);
+      expect(parseStraightenDraft("-0")).toBe(0);
+      expect(Object.is(parseStraightenDraft("-0"), -0)).toBe(false);
+    });
+
+    it("commits valid drafts normalized and falls back to clamped previous value on partial/empty", () => {
+      expect(commitStraightenDraft("-3.5", 0)).toEqual({ value: -3.5, draft: "-3.5" });
+      expect(commitStraightenDraft("-3.", 0)).toEqual({ value: -3, draft: "-3" });
+      expect(commitStraightenDraft("-80", 2)).toEqual({ value: -45, draft: "-45" });
+      expect(commitStraightenDraft("80", 2)).toEqual({ value: 45, draft: "45" });
+      expect(commitStraightenDraft("-", 4.2)).toEqual({ value: 4.2, draft: "4.2" });
+      expect(commitStraightenDraft("", -6.5)).toEqual({ value: -6.5, draft: "-6.5" });
+      expect(clampStraightenDeg(Number.NaN)).toBe(0);
     });
   });
 });
