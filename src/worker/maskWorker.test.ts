@@ -1,6 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
 import type { MorphOp } from "../types/document";
-import { detectDustAndScratches } from "../utils/defectDetection";
+import {
+  computeDefectResponseMap,
+  detectDustAndScratches,
+  thresholdDefectResponseMap
+} from "../utils/defectDetection";
 import {
   applyMorphToMaskRgba,
   computeColorRangeMask,
@@ -8,6 +15,11 @@ import {
   computeMaskBoundsFromRgba,
   computeMorphDirtyRect
 } from "../utils/maskSelection";
+import {
+  executeDefectDetection,
+  type DefectDetectionCanvasLike,
+  type DefectDetectionWorkerLike
+} from "./defectDetectionClient";
 import {
   createMaskWorkerHandler,
   type MaskWorkerRequest,
@@ -532,5 +544,394 @@ describe("maskWorker detectDefects protocol", () => {
       expect(new Uint8Array(msg.data!)).toEqual(expected.patch!.data);
       expect(transfer).toEqual([msg.data]);
     }
+  });
+
+  it("reuses cached DefectResponseMap on sensitivity-only updates and handles sensitivity <= 0 without computing or invalidating cache", () => {
+    const responses: Array<{ msg: MaskWorkerResponse; transfer?: Transferable[] }> = [];
+    const computeSpy = vi.fn<typeof computeDefectResponseMap>(computeDefectResponseMap);
+    const thresholdSpy = vi.fn<typeof thresholdDefectResponseMap>(thresholdDefectResponseMap);
+    const handler = createMaskWorkerHandler(
+      (msg, transfer) => responses.push({ msg, transfer }),
+      {
+        computeDefectResponseMap: computeSpy,
+        thresholdDefectResponseMap: thresholdSpy
+      }
+    );
+
+    const width = 64;
+    const height = 64;
+    const rgba = makeSpeckledRgba(width, height);
+
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 1,
+      imageRgba: rgba.slice().buffer,
+      width,
+      height
+    });
+
+    // sensitivity <= 0 before any cache entry returns empty without computing
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 300,
+      imageVersion: 1,
+      polarity: "both",
+      sensitivity: 0,
+      maxSize: 6,
+      scratchBoost: true
+    });
+    expect(computeSpy).toHaveBeenCalledTimes(0);
+    expect(thresholdSpy).toHaveBeenCalledTimes(0);
+    expect(responses[0].msg).toEqual({
+      type: "patchResult",
+      requestId: 300,
+      rect: null,
+      data: null,
+      regionCount: 0
+    });
+
+    // First real scan populates the cache
+    const sensitivities = [62, 45, 85, 100];
+    for (let i = 0; i < sensitivities.length; i++) {
+      dispatchMessage(handler, {
+        type: "detectDefects",
+        requestId: 301 + i,
+        imageVersion: 1,
+        polarity: "both",
+        sensitivity: sensitivities[i],
+        maxSize: 6,
+        scratchBoost: true
+      });
+    }
+
+    // Regression assertion: morphology computed strictly once across all sensitivity drags
+    expect(computeSpy).toHaveBeenCalledTimes(1);
+    expect(thresholdSpy).toHaveBeenCalledTimes(sensitivities.length);
+
+    for (let i = 0; i < sensitivities.length; i++) {
+      const expected = detectDustAndScratches(rgba, width, height, {
+        polarity: "both",
+        sensitivity: sensitivities[i],
+        maxSize: 6,
+        scratchBoost: true
+      });
+      const res = responses[1 + i].msg;
+      expect(res.type).toBe("patchResult");
+      if (res.type === "patchResult") {
+        expect(res.regionCount).toBe(expected.regionCount);
+        expect(res.rect).toEqual(expected.patch!.rect);
+        expect(new Uint8Array(res.data!)).toEqual(expected.patch!.data);
+      }
+    }
+
+    // sensitivity <= 0 after cache population returns empty AND does not invalidate cache
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 310,
+      imageVersion: 1,
+      polarity: "both",
+      sensitivity: 0,
+      maxSize: 6,
+      scratchBoost: true
+    });
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 311,
+      imageVersion: 1,
+      polarity: "both",
+      sensitivity: 70,
+      maxSize: 6,
+      scratchBoost: true
+    });
+    expect(computeSpy).toHaveBeenCalledTimes(1);
+    expect(thresholdSpy).toHaveBeenCalledTimes(sensitivities.length + 1);
+  });
+
+  it("recomputes DefectResponseMap on polarity, maxSize, scratchBoost, scopeRect, imageVersion changes, and releases cache on clearSourceImage", () => {
+    const responses: MaskWorkerResponse[] = [];
+    const computeSpy = vi.fn<typeof computeDefectResponseMap>(computeDefectResponseMap);
+    const handler = createMaskWorkerHandler(msg => responses.push(msg), {
+      computeDefectResponseMap: computeSpy
+    });
+
+    const width = 64;
+    const height = 64;
+    const rgba = makeSpeckledRgba(width, height);
+
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 1,
+      imageRgba: rgba.slice().buffer,
+      width,
+      height
+    });
+
+    // 1. Initial miss
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 1,
+      imageVersion: 1,
+      polarity: "both",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: true,
+      scopeRect: null
+    });
+    expect(computeSpy).toHaveBeenCalledTimes(1);
+
+    // Equivalent normalized maxSize (6.2 -> 6) and undefined scopeRect -> cache hit
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 2,
+      imageVersion: 1,
+      polarity: "both",
+      sensitivity: 50,
+      maxSize: 6.2,
+      scratchBoost: true
+    });
+    expect(computeSpy).toHaveBeenCalledTimes(1);
+
+    // 2. polarity change -> miss
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 3,
+      imageVersion: 1,
+      polarity: "bright",
+      sensitivity: 50,
+      maxSize: 6,
+      scratchBoost: true,
+      scopeRect: null
+    });
+    expect(computeSpy).toHaveBeenCalledTimes(2);
+
+    // 3. maxSize change -> miss
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 4,
+      imageVersion: 1,
+      polarity: "bright",
+      sensitivity: 50,
+      maxSize: 8,
+      scratchBoost: true,
+      scopeRect: null
+    });
+    expect(computeSpy).toHaveBeenCalledTimes(3);
+
+    // 4. scratchBoost change -> miss
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 5,
+      imageVersion: 1,
+      polarity: "bright",
+      sensitivity: 50,
+      maxSize: 8,
+      scratchBoost: false,
+      scopeRect: null
+    });
+    expect(computeSpy).toHaveBeenCalledTimes(4);
+
+    // 5. scopeRect change -> miss
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 6,
+      imageVersion: 1,
+      polarity: "bright",
+      sensitivity: 50,
+      maxSize: 8,
+      scratchBoost: false,
+      scopeRect: { x: 8, y: 8, w: 30, h: 30 }
+    });
+    expect(computeSpy).toHaveBeenCalledTimes(5);
+
+    // Same normalized scopeRect -> cache hit
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 7,
+      imageVersion: 1,
+      polarity: "bright",
+      sensitivity: 75,
+      maxSize: 8,
+      scratchBoost: false,
+      scopeRect: { x: 8, y: 8, w: 30, h: 30 }
+    });
+    expect(computeSpy).toHaveBeenCalledTimes(5);
+
+    // 6. setSourceImage with new imageVersion invalidates cache -> miss
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 2,
+      imageRgba: rgba.slice().buffer,
+      width,
+      height
+    });
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 8,
+      imageVersion: 2,
+      polarity: "bright",
+      sensitivity: 75,
+      maxSize: 8,
+      scratchBoost: false,
+      scopeRect: { x: 8, y: 8, w: 30, h: 30 }
+    });
+    expect(computeSpy).toHaveBeenCalledTimes(6);
+
+    // 7. clearSourceImage releases cache even if same imageVersion is re-uploaded later -> miss
+    dispatchMessage(handler, { type: "clearSourceImage" });
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 2,
+      imageRgba: rgba.slice().buffer,
+      width,
+      height
+    });
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 9,
+      imageVersion: 2,
+      polarity: "bright",
+      sensitivity: 75,
+      maxSize: 8,
+      scratchBoost: false,
+      scopeRect: { x: 8, y: 8, w: 30, h: 30 }
+    });
+    expect(computeSpy).toHaveBeenCalledTimes(7);
+  });
+
+  it("routes 500x500 defect detection to the worker when Worker is available and only falls back synchronously when Worker is undefined", async () => {
+    const width = 500;
+    const height = 500;
+    const rgba = makeSpeckledRgba(width, height);
+
+    const canvasStub: DefectDetectionCanvasLike = {
+      width,
+      height,
+      getContext: () => ({
+        getImageData: () => ({ data: rgba, width, height, colorSpace: "srgb" } as ImageData)
+      })
+    };
+
+    const messageListeners = new Set<(event: MessageEvent<MaskWorkerResponse>) => void>();
+    const errorListeners = new Set<(event: ErrorEvent) => void>();
+    const postedMessages: MaskWorkerRequest[] = [];
+    const workerHandler = createMaskWorkerHandler(msg => {
+      for (const listener of messageListeners) {
+        listener({ data: msg } as MessageEvent<MaskWorkerResponse>);
+      }
+    });
+
+    const mockWorker: DefectDetectionWorkerLike = {
+      addEventListener(type, listener) {
+        if (type === "message") {
+          messageListeners.add(listener as (event: MessageEvent<MaskWorkerResponse>) => void);
+        } else {
+          errorListeners.add(listener as (event: ErrorEvent) => void);
+        }
+      },
+      removeEventListener(type, listener) {
+        if (type === "message") {
+          messageListeners.delete(listener as (event: MessageEvent<MaskWorkerResponse>) => void);
+        } else {
+          errorListeners.delete(listener as (event: ErrorEvent) => void);
+        }
+      },
+      postMessage(msg) {
+        postedMessages.push(msg);
+        queueMicrotask(() => dispatchMessage(workerHandler, msg));
+      }
+    };
+
+    const detectSyncSpy = vi.fn<typeof detectDustAndScratches>(detectDustAndScratches);
+    const getMaskWorkerSpy = vi.fn(() => mockWorker);
+    let syncedVersion = -1;
+    const syncWorkerSourceImage = (
+      worker: DefectDetectionWorkerLike,
+      base: DefectDetectionCanvasLike,
+      imageVersion: number
+    ) => {
+      if (syncedVersion === imageVersion) return;
+      const imgData = base.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, base.width, base.height);
+      const copy = imgData.data.slice();
+      worker.postMessage(
+        {
+          type: "setSourceImage",
+          imageVersion,
+          imageRgba: copy.buffer,
+          width: imgData.width,
+          height: imgData.height
+        },
+        [copy.buffer]
+      );
+      syncedVersion = imageVersion;
+    };
+
+    const originalWorker = globalThis.Worker;
+    try {
+      // Simulate browser environment where Worker is available
+      vi.stubGlobal("Worker", class MockWorker {});
+
+      const workerResult = await executeDefectDetection({
+        base: canvasStub,
+        options: {
+          polarity: "both",
+          sensitivity: 62,
+          maxSize: 6,
+          scratchBoost: false
+        },
+        requestId: 501,
+        getMaskWorker: getMaskWorkerSpy,
+        syncWorkerSourceImage,
+        getSourceImageVersion: () => 1,
+        resetWorkerImageVersion: () => {
+          syncedVersion = -1;
+        },
+        detectSync: detectSyncSpy
+      });
+
+      expect(getMaskWorkerSpy).toHaveBeenCalledTimes(1);
+      expect(detectSyncSpy).toHaveBeenCalledTimes(0);
+      expect(postedMessages.some(m => m.type === "detectDefects")).toBe(true);
+      expect(workerResult.regionCount).toBe(2);
+      expect(workerResult.patch).not.toBeNull();
+
+      // Simulate environment without Worker -> synchronous fallback runs
+      vi.stubGlobal("Worker", undefined);
+      const syncResult = await executeDefectDetection({
+        base: canvasStub,
+        options: {
+          polarity: "both",
+          sensitivity: 62,
+          maxSize: 6,
+          scratchBoost: false
+        },
+        requestId: 502,
+        getMaskWorker: getMaskWorkerSpy,
+        syncWorkerSourceImage,
+        getSourceImageVersion: () => 1,
+        resetWorkerImageVersion: () => {
+          syncedVersion = -1;
+        },
+        detectSync: detectSyncSpy
+      });
+
+      expect(getMaskWorkerSpy).toHaveBeenCalledTimes(1);
+      expect(detectSyncSpy).toHaveBeenCalledTimes(1);
+      expect(syncResult.regionCount).toBe(2);
+    } finally {
+      vi.stubGlobal("Worker", originalWorker);
+    }
+  });
+
+  it("ensures App.tsx computeDefectDetection does not gate on SELECTION_WORKER_PIXELS while keeping SELECTION_WORKER_PIXELS for selection tools", () => {
+    const workerDir = dirname(fileURLToPath(import.meta.url));
+    const appTsx = readFileSync(resolve(workerDir, "../App.tsx"), "utf8");
+
+    expect(appTsx).toContain("const SELECTION_WORKER_PIXELS = 250_000;");
+
+    const fnStart = appTsx.indexOf("function computeDefectDetection(");
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnSlice = appTsx.slice(fnStart, fnStart + 600);
+    expect(fnSlice).toContain("executeDefectDetection(");
+    expect(fnSlice).not.toContain("SELECTION_WORKER_PIXELS");
   });
 });

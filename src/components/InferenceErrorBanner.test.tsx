@@ -86,7 +86,7 @@ describe("InferenceErrorBanner plain-language recovery copy", () => {
     });
 
     expect(html).toContain("Face detection could not complete");
-    expect(html).toContain("running face detection");
+    expect(html).toContain("Something went wrong while running face detection.");
     expect(html).toContain("Switch to CPU mode &amp; Retry");
     expect(html).not.toContain("Enhance could not complete");
   });

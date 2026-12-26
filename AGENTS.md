@@ -32,13 +32,19 @@ Run these commands locally before opening or updating a pull request:
   ```
   Runs `prebuild` (`npm run sync-ort`), strict TypeScript compilation (`tsc -b`, including `src/**/*.test.ts`), and `vite build`.
 
+- **Benchmark smoke check** (mandatory Node 22 PR & `main` CI gate):
+  ```bash
+  npm run benchmark:smoke
+  ```
+  Runs `scripts/benchmark-perf.mjs --smoke` and `scripts/benchmark-preview.mjs --smoke` on Node 22 using the shared `scripts/ts-loader.mjs` resolver hook with reduced single-pass inputs and deterministic functional invariants (skipping wall-clock thresholds).
+
 - **Performance & latency benchmarks** (local verification, non-blocking in CI):
   ```bash
   npm run benchmark
   ```
   Executes `scripts/benchmark-perf.mjs` (50 ms cooperative-yield timer gaps, 150 ms mask selection/morph, 500 ms ROI clustering, and 1500 ms worker cancellation budgets) and `scripts/benchmark-preview.mjs` (4K and 64 MP preview proxy speedup and allocation budgets) on Node 22 with zero external dependencies.
 
-  > Note: `npm run benchmark` is intentionally **not** a blocking CI gate on shared `ubuntu-latest` runners because multi-tenant CPU jitter introduces wall-clock flakes.
+  > Note: Full `npm run benchmark` is intentionally **not** a blocking CI gate on shared `ubuntu-latest` runners because multi-tenant CPU jitter introduces wall-clock flakes; `npm run benchmark:smoke` guards script imports and functional invariants in CI on Node 22.
 
 ## Testing Conventions
 
