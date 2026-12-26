@@ -60,6 +60,8 @@ import {
   renderRedactionOverlay,
   resizeAnnotation,
   resizeRedaction,
+  scaleRedactionRegionsForProxy,
+  scaleRedactStrengthForProxy,
   type AnnotationHandle,
   type AnnotationItem,
   type AnnotationTool,
@@ -982,7 +984,17 @@ export default function App() {
     width: number;
     height: number;
   } | null>(null);
+  const redactProxySourceRef = useRef<{
+    docVersion: number;
+    width: number;
+    height: number;
+    sourceRgba: Uint8ClampedArray;
+    outputCanvas: HTMLCanvasElement;
+    outputCtx: CanvasRenderingContext2D;
+  } | null>(null);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
+  const adjRef = useRef<AdjustmentValues>(adj);
+  adjRef.current = adj;
   const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl" | "lut">(initialRouteCmd?.colorTab ?? "basic");
   const resetAdjSlider = useCallback((key: NumericAdjustmentKey) => {
     const defaultVal = getDefaultAdjustmentValue(key);
@@ -1350,6 +1362,7 @@ export default function App() {
       previewCtxRef.current.dispose();
       previewCtxRef.current = null;
     }
+    redactProxySourceRef.current = null;
   }, [cancelPreviewFrame]);
 
   const disposeCutoutPreviewContext = useCallback(() => {
@@ -2084,6 +2097,7 @@ export default function App() {
       disposePreviewContext();
       clearEditPreviewCanvas();
       geometryProxySourceRef.current = null;
+      redactProxySourceRef.current = null;
     };
   }, [workspace, showResult, fileName, docVersion, disposePreviewContext, clearEditPreviewCanvas]);
 
@@ -5103,25 +5117,78 @@ export default function App() {
     const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
     if (!pCanvas || !base || base.width <= 0 || base.height <= 0) return;
     if (activeRegions.length === 0) {
-      if (isDefaultAdj(adj)) {
+      if (isDefaultAdj(adjRef.current)) {
         const pctx = pCanvas.getContext("2d");
         pctx?.clearRect(0, 0, pCanvas.width, pCanvas.height);
       }
       return;
     }
     const raf = requestAnimationFrame(() => {
-      const bctx = base.getContext("2d", { willReadFrequently: true });
-      if (!bctx) return;
-      const srcData = bctx.getImageData(0, 0, base.width, base.height);
-      const redacted = applyRedactionsToRgba(srcData.data, base.width, base.height, activeRegions, redactStyle, redactStrength);
+      const stage = stageRef.current;
+      const { width: proxyW, height: proxyH } = computePreviewProxyDimensions(
+        base.width,
+        base.height,
+        stage?.clientWidth,
+        stage?.clientHeight,
+        window.devicePixelRatio || 1
+      );
+
+      let cached = redactProxySourceRef.current;
+      if (
+        !cached ||
+        cached.docVersion !== docVersion ||
+        cached.width !== proxyW ||
+        cached.height !== proxyH
+      ) {
+        const proxyCanvas = document.createElement("canvas");
+        proxyCanvas.width = proxyW;
+        proxyCanvas.height = proxyH;
+        const proxyCtx = proxyCanvas.getContext("2d", { willReadFrequently: true });
+        if (!proxyCtx) return;
+        proxyCtx.imageSmoothingEnabled = true;
+        proxyCtx.imageSmoothingQuality = "high";
+        proxyCtx.drawImage(base, 0, 0, proxyW, proxyH);
+        const sourceRgba = proxyCtx.getImageData(0, 0, proxyW, proxyH).data;
+        cached = {
+          docVersion,
+          width: proxyW,
+          height: proxyH,
+          sourceRgba,
+          outputCanvas: proxyCanvas,
+          outputCtx: proxyCtx
+        };
+        redactProxySourceRef.current = cached;
+      }
+
+      const scaleX = proxyW / base.width;
+      const scaleY = proxyH / base.height;
+      const proxyScale = Math.min(scaleX, scaleY);
+      const scaledRegions = scaleRedactionRegionsForProxy(activeRegions, scaleX, scaleY, proxyW, proxyH);
+      const scaledStrength = scaleRedactStrengthForProxy(redactStyle, redactStrength, proxyScale);
+
+      const redacted = applyRedactionsToRgba(
+        cached.sourceRgba,
+        proxyW,
+        proxyH,
+        scaledRegions,
+        redactStyle,
+        scaledStrength
+      );
+      cached.outputCtx.putImageData(new ImageData(redacted, proxyW, proxyH), 0, 0);
+
       if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
         pCanvas.width = base.width;
         pCanvas.height = base.height;
       }
-      pCanvas.getContext("2d")!.putImageData(new ImageData(redacted, base.width, base.height), 0, 0);
+      const pctx = pCanvas.getContext("2d");
+      if (!pctx) return;
+      pctx.imageSmoothingEnabled = true;
+      pctx.imageSmoothingQuality = "high";
+      pctx.clearRect(0, 0, pCanvas.width, pCanvas.height);
+      pctx.drawImage(cached.outputCanvas, 0, 0, proxyW, proxyH, 0, 0, pCanvas.width, pCanvas.height);
     });
     return () => cancelAnimationFrame(raf);
-  }, [canRedact, redactRegions, redactStyle, redactStrength, docVersion, adj]);
+  }, [canRedact, redactRegions, redactStyle, redactStrength, docVersion]);
 
   cancelAccidentalStrokeRef.current = () => {
     drawingRef.current = false;
