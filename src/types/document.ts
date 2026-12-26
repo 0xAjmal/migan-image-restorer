@@ -29,7 +29,7 @@ export type EditOperation =
   | { id: string; kind: "redact"; label: string; count: number; mode: "pixelate" | "blur" | "blackout" }
   | { id: string; kind: "snapshot"; label: string; snapshotId: string };
 
-export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout" | "batch";
+export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout" | "generate" | "batch";
 
 export const SESSION_SCHEMA_VERSION = 1;
 export const MAX_SOURCE_PIXELS = 64_000_000;
