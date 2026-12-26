@@ -49,6 +49,11 @@
     "url": "https://huggingface.co/animateoldphotosai/ddcolor-tiny-onnx/resolve/cf914c7c2c213a270e3a7f723cb827cec941c296/model.onnx",
     "sha256": "5ca87ea29b3ee557ee8aaf33cddb75f9c2f924d7ad09a592136ac70a0265d5d7"
   },
+  "depth": {
+    "localFile": "depth_anything_v2_small_quantized.onnx",
+    "url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_quantized.onnx",
+    "sha256": "fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d"
+  },
   "nitroDit": {
     "localFile": "nitro_e_dit_q4.onnx",
     "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/bfd1afac1d388f36dbeecb8d4d9c1e6a2a8c1d30/nitro_e_dit_q4.onnx",
