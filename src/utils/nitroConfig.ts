@@ -1,7 +1,7 @@
 import modelManifest from "../models/manifest.json";
 
 export const NITRO_HF_REPO = "ajmalpy575/nitro-e-512-webgpu-onnx";
-export const NITRO_HF_COMMIT = "37fed42fe8de15fd7d06d1827074ba78bb3a0909";
+export const NITRO_HF_COMMIT = "c79c7e7604675fa740b752898f886f9ba70c68a5";
 
 export const NITRO_RESOLUTION = 512;
 export const NITRO_LATENT_SHAPE = [1, 32, 16, 16] as const;
@@ -41,8 +41,8 @@ export const NITRO_ASSETS = {
     localFile: modelManifest.nitroVae.localFile,
     url: modelManifest.nitroVae.url,
     sha256: modelManifest.nitroVae.sha256,
-    maxBytes: 318_915_997,
-    label: "DC-AE Decoder FP16 (~319 MB)"
+    maxBytes: 319_120_424,
+    label: "DC-AE Decoder MP16 (~319 MB)"
   },
   lutBin: {
     localFile: "nitro_e_lut_svd256_i8.bin",

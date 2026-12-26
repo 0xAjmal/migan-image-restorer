@@ -374,7 +374,7 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
                 onChange={e => setEngine(e.target.value as InferenceEngine)}
                 disabled={running}
               >
-                <option value="webgpu">WebGPU (DiT + FP16 decoder)</option>
+                <option value="webgpu">WebGPU (DiT + MP16 decoder)</option>
                 <option value="wasm">WASM (CPU fallback)</option>
               </select>
             </label>

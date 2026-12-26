@@ -249,10 +249,10 @@ async function ensureSessions(
     postProgress(
       requestId,
       "loading",
-      `Loading DC-AE FP16 Decoder (${effectiveEngine.toUpperCase()})...`,
+      `Loading DC-AE MP16 Decoder (${effectiveEngine.toUpperCase()})...`,
       null
     );
-    const created = await createSessionWithFallback(vaeBuf, effectiveEngine, "DC-AE FP16 Decoder");
+    const created = await createSessionWithFallback(vaeBuf, effectiveEngine, "DC-AE MP16 Decoder");
     vaeSession = created.session;
     vaeEngine = created.actualEngine;
   }
@@ -378,7 +378,7 @@ async function handleGenerate(
       vaeSession = null;
       vaeEngine = null;
       const vaeBuf = await fetchAndCacheAsset(NITRO_ASSETS.vae, requestId);
-      const created = await createSessionWithFallback(vaeBuf, "wasm", "DC-AE FP16 Decoder");
+      const created = await createSessionWithFallback(vaeBuf, "wasm", "DC-AE MP16 Decoder");
       vaeSession = created.session;
       vaeEngine = created.actualEngine;
       decodeEngine = created.actualEngine;
