@@ -13,6 +13,11 @@ export type EditorTool =
   | "clone"
   | "heal";
 export type ZoomShortcutAction = "in" | "out" | "fit" | "actual";
+export type CropShortcutAction =
+  | "swap-orientation"
+  | "cycle-guide-next"
+  | "cycle-guide-prev"
+  | "toggle-guide";
 export type SingleKeyShortcutMode = "single" | "alt-shift" | "off";
 
 export const DEFAULT_SINGLE_KEY_SHORTCUT_MODE: SingleKeyShortcutMode = "single";
@@ -162,6 +167,10 @@ export type UndoRedoAction =
   | "redo-mask"
   | "undo-cutout"
   | "redo-cutout"
+  | "undo-annotate"
+  | "redo-annotate"
+  | "undo-redact"
+  | "redo-redact"
   | "undo-edit"
   | "redo-edit"
   | "none";
@@ -177,6 +186,14 @@ export interface UndoRedoRoutingContext {
   cutoutActive?: boolean;
   cutoutCommandIdx?: number;
   cutoutCommandCount?: number;
+  annotateActive?: boolean;
+  annotateHistoryIdx?: number;
+  annotateHistoryCount?: number;
+  annotateHasDrafts?: boolean;
+  redactActive?: boolean;
+  redactHistoryIdx?: number;
+  redactHistoryCount?: number;
+  redactHasDrafts?: boolean;
   docStateIdx: number;
   docStateCount: number;
   altKey?: boolean;
@@ -278,6 +295,37 @@ export function resolveZoomShortcut(
   return null;
 }
 
+export function resolveBeforeAfterShortcut(
+  e: KeyEventLike,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): boolean {
+  if (!matchesCharacterShortcutMode(e, mode)) return false;
+  if (e.key === "\\") return true;
+  if (mode === "alt-shift" && (e.key === "|" || e.code === "Backslash")) return true;
+  return false;
+}
+
+export function resolveCropShortcut(
+  e: KeyEventLike,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): CropShortcutAction | null {
+  const key = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (key === "o" || e.code === "KeyO")) {
+    return "toggle-guide";
+  }
+  if (!matchesCharacterShortcutMode(e, mode)) return null;
+  if (key === "x" || (mode === "alt-shift" && e.code === "KeyX")) {
+    return "swap-orientation";
+  }
+  if (key === "o" || (mode === "alt-shift" && e.code === "KeyO")) {
+    if (mode === "single" && e.shiftKey) {
+      return "cycle-guide-prev";
+    }
+    return "cycle-guide-next";
+  }
+  return null;
+}
+
 export function resolveUndoRedoAction(
   direction: UndoRedoDirection,
   ctx: UndoRedoRoutingContext
@@ -307,6 +355,32 @@ export function resolveUndoRedoAction(
   }
   if (ctx.altKey) {
     return "none";
+  }
+  if (ctx.workspace === "edit") {
+    const hasStageDrafts = Boolean(ctx.annotateHasDrafts || ctx.redactHasDrafts);
+    if (ctx.annotateActive) {
+      const idx = ctx.annotateHistoryIdx ?? 0;
+      const count = ctx.annotateHistoryCount ?? 0;
+      if (direction === "undo") {
+        if (idx > 0) return "undo-annotate";
+        if (hasStageDrafts) return "none";
+      } else {
+        if (idx >= 0 && idx < count - 1) return "redo-annotate";
+        if (hasStageDrafts) return "none";
+      }
+    } else if (ctx.redactActive) {
+      const idx = ctx.redactHistoryIdx ?? 0;
+      const count = ctx.redactHistoryCount ?? 0;
+      if (direction === "undo") {
+        if (idx > 0) return "undo-redact";
+        if (hasStageDrafts) return "none";
+      } else {
+        if (idx >= 0 && idx < count - 1) return "redo-redact";
+        if (hasStageDrafts) return "none";
+      }
+    } else if (hasStageDrafts) {
+      return "none";
+    }
   }
   if (direction === "undo") {
     return ctx.docStateIdx > 0 ? "undo-edit" : "none";

@@ -297,4 +297,43 @@ describe("replayMaskCommands and drawCommand bounds tracking", () => {
     // The trailing selectAll commands beyond MAX_MASK_COMMANDS must not be executed
     expect(bounds).toBeNull();
   });
+
+  it("replays linearGradient, radialGradient, and feather commands with continuous 0..255 values and accurate bounds", () => {
+    const width = 80;
+    const height = 80;
+    const canvas = createMockMaskCanvas(width, height);
+    // Attach createImageData to the mock context for gradient rendering
+    (canvas.ctx as unknown as { createImageData: (w: number, h: number) => ImageData }).createImageData = (
+      w: number,
+      h: number
+    ) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }) as ImageData;
+
+    const linBounds = replayMaskCommands(canvas.ctx, width, height, [
+      { kind: "linearGradient", start: { x: 0, y: 10 }, end: { x: 0, y: 50 }, feather: 0 }
+    ]);
+    expect(linBounds).not.toBeNull();
+    expect(canvas.data[(5 * width + 40) * 4]).toBe(0);
+    expect(canvas.data[(30 * width + 40) * 4]).toBeGreaterThan(100);
+    expect(canvas.data[(30 * width + 40) * 4]).toBeLessThan(155);
+    expect(canvas.data[(70 * width + 40) * 4]).toBe(255);
+
+    const radBounds = replayMaskCommands(canvas.ctx, width, height, [
+      { kind: "radialGradient", center: { x: 40, y: 40 }, radius: 10, feather: 15 }
+    ]);
+    expect(radBounds).not.toBeNull();
+    expect(canvas.data[(40 * width + 40) * 4]).toBe(0);
+    expect(canvas.data[(40 * width + 58) * 4]).toBeGreaterThan(20);
+    expect(canvas.data[(40 * width + 58) * 4]).toBeLessThan(235);
+    expect(canvas.data[(40 * width + 75) * 4]).toBe(255);
+
+    const featherBounds = replayMaskCommands(canvas.ctx, width, height, [
+      { kind: "box", rect: { x: 25, y: 25, w: 30, h: 30 } },
+      { kind: "feather", radius: 10 }
+    ]);
+    expect(featherBounds).not.toBeNull();
+    // Edge of feathered box must have continuous intermediate values (not binary 0/255)
+    const edgeVal = canvas.data[(40 * width + 25) * 4];
+    expect(edgeVal).toBeGreaterThan(0);
+    expect(edgeVal).toBeLessThan(255);
+  });
 });

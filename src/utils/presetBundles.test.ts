@@ -420,6 +420,7 @@ describe("Batch recipe hashing & Step 2 LUT hydration", () => {
       width: 16,
       height: 16,
       thumbnailUrl: "",
+      included: true,
       status: "queued",
       progress: 0,
       stageLabel: "Queued"

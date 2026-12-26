@@ -17,7 +17,9 @@ import {
   isInteractiveSpaceTarget,
   loadSingleKeyShortcutMode,
   matchesCharacterShortcutMode,
+  resolveBeforeAfterShortcut,
   resolveBrushShortcut,
+  resolveCropShortcut,
   resolveHelpShortcut,
   resolveToolShortcut,
   resolveUndoRedoAction,
@@ -274,6 +276,38 @@ describe("resolveZoomShortcut", () => {
   });
 });
 
+describe("resolveBeforeAfterShortcut", () => {
+  it("matches unmodified backslash in default single mode and rejects modifiers or unrelated keys", () => {
+    expect(resolveBeforeAfterShortcut({ key: "\\" })).toBe(true);
+    expect(resolveBeforeAfterShortcut({ key: "\\" }, "single")).toBe(true);
+    expect(resolveBeforeAfterShortcut({ key: "\\", ctrlKey: true })).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", metaKey: true })).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", altKey: true })).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "|", shiftKey: true })).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "/" })).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "b" })).toBe(false);
+  });
+
+  it("requires Alt+Shift in alt-shift mode and supports shifted pipe and Backslash code fallback", () => {
+    expect(resolveBeforeAfterShortcut({ key: "\\", code: "Backslash" }, "alt-shift")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "|", code: "Backslash", shiftKey: true }, "alt-shift")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", code: "Backslash", altKey: true }, "alt-shift")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", code: "Backslash", altKey: true, shiftKey: true, ctrlKey: true }, "alt-shift")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", code: "Backslash", altKey: true, shiftKey: true, metaKey: true }, "alt-shift")).toBe(false);
+
+    expect(resolveBeforeAfterShortcut({ key: "\\", altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(resolveBeforeAfterShortcut({ key: "|", altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(resolveBeforeAfterShortcut({ key: "»", code: "Backslash", altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(resolveBeforeAfterShortcut({ key: "a", code: "KeyA", altKey: true, shiftKey: true }, "alt-shift")).toBe(false);
+  });
+
+  it("blocks backslash shortcut in off mode", () => {
+    expect(resolveBeforeAfterShortcut({ key: "\\" }, "off")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "\\", code: "Backslash", altKey: true, shiftKey: true }, "off")).toBe(false);
+    expect(resolveBeforeAfterShortcut({ key: "|", code: "Backslash", altKey: true, shiftKey: true }, "off")).toBe(false);
+  });
+});
+
 function createRoutingContext(overrides: Partial<UndoRedoRoutingContext> = {}): UndoRedoRoutingContext {
   return {
     workspace: "restore",
@@ -505,6 +539,133 @@ describe("resolveUndoRedoAction", () => {
     expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeCutout, showExport: true }))).toBe("none");
     expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeCutout, showResult: true }))).toBe("none");
     expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeCutout, showResult: true }))).toBe("none");
+  });
+
+  it("routes Ctrl+Z and Ctrl+Y to Annotate and Redact stage history when active", () => {
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          annotateActive: true,
+          annotateHistoryIdx: 2,
+          annotateHistoryCount: 3,
+          annotateHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-annotate");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          annotateActive: true,
+          annotateHistoryIdx: 1,
+          annotateHistoryCount: 3,
+          annotateHasDrafts: true,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("redo-annotate");
+
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          redactActive: true,
+          redactHistoryIdx: 1,
+          redactHistoryCount: 2,
+          redactHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-redact");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          redactActive: true,
+          redactHistoryIdx: 0,
+          redactHistoryCount: 2,
+          redactHasDrafts: false,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("redo-redact");
+  });
+
+  it("blocks fallback to undo-edit while unapplied Annotate or Redact drafts exist, but preserves document undo when none exist", () => {
+    // At index 0 with drafts still present -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          annotateActive: true,
+          annotateHistoryIdx: 0,
+          annotateHistoryCount: 1,
+          annotateHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          redactActive: true,
+          redactHistoryIdx: 0,
+          redactHistoryCount: 1,
+          redactHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // On another Edit section while unapplied Annotate/Redact drafts exist -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          annotateActive: false,
+          redactActive: false,
+          annotateHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // At index 0 with NO unapplied drafts -> falls through to document undo-edit
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          annotateActive: true,
+          annotateHistoryIdx: 0,
+          annotateHistoryCount: 1,
+          annotateHasDrafts: false,
+          redactHasDrafts: false,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-edit");
   });
 });
 
@@ -773,5 +934,39 @@ describe("canTriggerExportShortcut", () => {
     expect(canTriggerExportShortcut(createExportContext({ textActive: true }))).toBe(false);
     expect(canTriggerExportShortcut(createExportContext({ pendingSwitch: true }))).toBe(false);
     expect(canTriggerExportShortcut(createExportContext({ pendingWorkspaceTab: true }))).toBe(false);
+  });
+});
+
+describe("resolveCropShortcut", () => {
+  it("handles X, O, Shift+O, and Ctrl/Cmd+O in single-key mode", () => {
+    expect(resolveCropShortcut({ key: "x" }, "single")).toBe("swap-orientation");
+    expect(resolveCropShortcut({ key: "X" }, "single")).toBe("swap-orientation");
+    expect(resolveCropShortcut({ key: "o" }, "single")).toBe("cycle-guide-next");
+    expect(resolveCropShortcut({ key: "O", shiftKey: true }, "single")).toBe("cycle-guide-prev");
+    expect(resolveCropShortcut({ key: "o", ctrlKey: true }, "single")).toBe("toggle-guide");
+    expect(resolveCropShortcut({ key: "o", metaKey: true }, "single")).toBe("toggle-guide");
+    expect(resolveCropShortcut({ key: "O", ctrlKey: true, shiftKey: true }, "single")).toBeNull();
+    expect(resolveCropShortcut({ key: "x", ctrlKey: true }, "single")).toBeNull();
+    expect(resolveCropShortcut({ key: "b" }, "single")).toBeNull();
+  });
+
+  it("requires Alt+Shift for X and O in alt-shift mode while keeping Ctrl/Cmd+O active", () => {
+    expect(resolveCropShortcut({ key: "x" }, "alt-shift")).toBeNull();
+    expect(resolveCropShortcut({ key: "o" }, "alt-shift")).toBeNull();
+    expect(resolveCropShortcut({ key: "X", altKey: true, shiftKey: true }, "alt-shift")).toBe("swap-orientation");
+    expect(resolveCropShortcut({ key: "˛", code: "KeyX", altKey: true, shiftKey: true }, "alt-shift")).toBe("swap-orientation");
+    expect(resolveCropShortcut({ key: "O", altKey: true, shiftKey: true }, "alt-shift")).toBe("cycle-guide-next");
+    expect(resolveCropShortcut({ key: "Ø", code: "KeyO", altKey: true, shiftKey: true }, "alt-shift")).toBe("cycle-guide-next");
+    expect(resolveCropShortcut({ key: "o", ctrlKey: true }, "alt-shift")).toBe("toggle-guide");
+    expect(resolveCropShortcut({ key: "o", metaKey: true }, "alt-shift")).toBe("toggle-guide");
+  });
+
+  it("disables character shortcuts X and O in off mode while keeping Ctrl/Cmd+O active", () => {
+    expect(resolveCropShortcut({ key: "x" }, "off")).toBeNull();
+    expect(resolveCropShortcut({ key: "o" }, "off")).toBeNull();
+    expect(resolveCropShortcut({ key: "X", altKey: true, shiftKey: true }, "off")).toBeNull();
+    expect(resolveCropShortcut({ key: "O", altKey: true, shiftKey: true }, "off")).toBeNull();
+    expect(resolveCropShortcut({ key: "o", ctrlKey: true }, "off")).toBe("toggle-guide");
+    expect(resolveCropShortcut({ key: "o", metaKey: true }, "off")).toBe("toggle-guide");
   });
 });

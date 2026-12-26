@@ -6,7 +6,14 @@ import {
   type CurvePoint,
   type CurvesAdjustment
 } from "../utils/imageOps";
-import { CurvesEditor, findCurveInsertPoint } from "./CurvesEditor";
+import {
+  clampCurveCoordinate,
+  CurvesEditor,
+  findCurveInsertPoint,
+  getCurvePointBounds,
+  parseCurveCoordinateInput,
+  resolveCurveCoordinateCommit
+} from "./CurvesEditor";
 
 describe("findCurveInsertPoint", () => {
   it("inserts at the midpoint of the default linear curve", () => {
@@ -134,5 +141,137 @@ describe("CurvesEditor markup and accessibility", () => {
     const addButtonMatch = html.match(/<button\b[^>]*>Add point<\/button>/);
     expect(addButtonMatch).not.toBeNull();
     expect(addButtonMatch![0]).toContain("disabled");
+  });
+
+  it("renders labeled Input and Output number inputs with dynamic min, max, and value attributes", () => {
+    const html = renderToStaticMarkup(
+      <CurvesEditor
+        data={null}
+        curves={{
+          ...createDefaultCurves(),
+          rgb: [
+            { x: 0, y: 12 },
+            { x: 64, y: 50 },
+            { x: 255, y: 255 }
+          ]
+        }}
+        activeChannel="rgb"
+        onChannelChange={() => {}}
+        onCurvesChange={() => {}}
+      />
+    );
+
+    const inputLabelMatch = html.match(
+      /<label\b[^>]*class="curves-num-field"[^>]*><span>Input<\/span>(<input\b[^>]*>)<\/label>/
+    );
+    expect(inputLabelMatch).not.toBeNull();
+    expect(inputLabelMatch![1]).toContain('type="number"');
+    expect(inputLabelMatch![1]).toContain('min="0"');
+    expect(inputLabelMatch![1]).toContain('max="62"');
+    expect(inputLabelMatch![1]).toContain('value="0"');
+
+    const outputLabelMatch = html.match(
+      /<label\b[^>]*class="curves-num-field"[^>]*><span>Output<\/span>(<input\b[^>]*>)<\/label>/
+    );
+    expect(outputLabelMatch).not.toBeNull();
+    expect(outputLabelMatch![1]).toContain('type="number"');
+    expect(outputLabelMatch![1]).toContain('min="0"');
+    expect(outputLabelMatch![1]).toContain('max="255"');
+    expect(outputLabelMatch![1]).toContain('value="12"');
+  });
+});
+
+describe("Curves coordinate bounds and numeric parsing helpers", () => {
+  it("computes neighbor-clamped Input bounds and fixed 0-255 Output bounds", () => {
+    const points: CurvePoint[] = [
+      { x: 0, y: 0 },
+      { x: 64, y: 50 },
+      { x: 192, y: 206 },
+      { x: 255, y: 255 }
+    ];
+
+    expect(getCurvePointBounds(points, 0)).toEqual({
+      minX: 0,
+      maxX: 62,
+      minY: 0,
+      maxY: 255
+    });
+    expect(getCurvePointBounds(points, 1)).toEqual({
+      minX: 2,
+      maxX: 190,
+      minY: 0,
+      maxY: 255
+    });
+    expect(getCurvePointBounds(points, 2)).toEqual({
+      minX: 66,
+      maxX: 253,
+      minY: 0,
+      maxY: 255
+    });
+    expect(getCurvePointBounds(points, 3)).toEqual({
+      minX: 194,
+      maxX: 255,
+      minY: 0,
+      maxY: 255
+    });
+  });
+
+  it("handles tightly spaced endpoints without inverting minX/maxX", () => {
+    const points: CurvePoint[] = [
+      { x: 0, y: 0 },
+      { x: 1, y: 10 },
+      { x: 255, y: 255 }
+    ];
+    expect(getCurvePointBounds(points, 0)).toEqual({
+      minX: 0,
+      maxX: 0,
+      minY: 0,
+      maxY: 255
+    });
+  });
+
+  it("parses valid numeric inputs and rejects empty or non-numeric strings", () => {
+    expect(parseCurveCoordinateInput("0")).toBe(0);
+    expect(parseCurveCoordinateInput(" 128 ")).toBe(128);
+    expect(parseCurveCoordinateInput("64.4")).toBe(64.4);
+    expect(parseCurveCoordinateInput("-10")).toBe(-10);
+    expect(parseCurveCoordinateInput("")).toBeNull();
+    expect(parseCurveCoordinateInput("   ")).toBeNull();
+    expect(parseCurveCoordinateInput("abc")).toBeNull();
+    expect(parseCurveCoordinateInput("12px")).toBeNull();
+    expect(parseCurveCoordinateInput("1e2")).toBeNull();
+  });
+
+  it("clamps and rounds coordinates within bounds", () => {
+    expect(clampCurveCoordinate(127.6, 0, 255)).toBe(128);
+    expect(clampCurveCoordinate(-5, 2, 190)).toBe(2);
+    expect(clampCurveCoordinate(300, 2, 190)).toBe(190);
+  });
+
+  it("resolves commits by clamping out-of-range values and reverting invalid input", () => {
+    expect(resolveCurveCoordinateCommit("100", 2, 190, 64)).toEqual({
+      value: 100,
+      changed: true
+    });
+    expect(resolveCurveCoordinateCommit("1", 2, 190, 64)).toEqual({
+      value: 2,
+      changed: true
+    });
+    expect(resolveCurveCoordinateCommit("250", 2, 190, 64)).toEqual({
+      value: 190,
+      changed: true
+    });
+    expect(resolveCurveCoordinateCommit("64", 2, 190, 64)).toEqual({
+      value: 64,
+      changed: false
+    });
+    expect(resolveCurveCoordinateCommit("", 2, 190, 64)).toEqual({
+      value: 64,
+      changed: false
+    });
+    expect(resolveCurveCoordinateCommit("not-a-number", 2, 190, 64)).toEqual({
+      value: 64,
+      changed: false
+    });
   });
 });

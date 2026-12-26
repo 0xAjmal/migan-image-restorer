@@ -788,4 +788,41 @@ describe("resizeCanvas framing modes", () => {
     expect(fillRect).toHaveBeenCalledWith(0, 0, 120, 180);
     expect(drawImage).toHaveBeenCalledWith(src, 0, 0, 120, 180);
   });
+
+  it("writes JPEG JFIF 300 DPI header in prepareExportBlob even when metadata is absent and policy is strip_all", async () => {
+    const src = makeCanvas(1200, 1800);
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.round(w), Math.round(h))
+    );
+    const minimalJpeg = new Uint8Array([
+      0xff, 0xd8,
+      0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x00,
+      0xff, 0xd9
+    ]);
+    const encode = vi.fn(async () => new Blob([minimalJpeg], { type: "image/jpeg" }));
+
+    const res = await prepareExportBlob(
+      {
+        sourceCanvas: src,
+        width: 1200,
+        height: 1800,
+        resizeMode: "fill",
+        bgColor: "#ffffff",
+        format: "image/jpeg",
+        quality: 92,
+        dpi: 300,
+        metadata: null,
+        metadataPolicy: "strip_all"
+      },
+      { resize, encode }
+    );
+
+    const out = new Uint8Array(await res.blob.arrayBuffer());
+    expect(out[2]).toBe(0xff);
+    expect(out[3]).toBe(0xe0);
+    expect(out[13]).toBe(1);
+    expect((out[14] << 8) | out[15]).toBe(300);
+    expect((out[16] << 8) | out[17]).toBe(300);
+  });
 });

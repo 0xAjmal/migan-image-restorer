@@ -3,8 +3,19 @@ import {
   SESSION_SCHEMA_VERSION,
   type MaskCommand,
   type PersistedSession,
+  type ProjectSnapshot,
+  type ProjectSnapshotSummary,
   type SessionSummary
 } from "../types/document";
+import {
+  getAllFromStore,
+  getRecordFromStore,
+  isQuotaError,
+  isUnavailableError,
+  openDatabase,
+  runWriteTransaction,
+  withDatabase
+} from "./idbHelpers";
 
 export const SESSION_DB_NAME = "kroma-studio-sessions";
 export const SESSION_DB_VERSION = 2;
@@ -18,6 +29,7 @@ export type SaveSessionResult =
   | {
       ok: true;
       trimmedHistoryCount: number;
+      trimmedSnapshotCount?: number;
       trimmedInactiveHistoryCount?: number;
       estimatedBytes: number;
       totalBytes?: number;
@@ -37,6 +49,7 @@ export interface SessionLibrarySnapshot {
 
 export interface StoredSessionSummary extends SessionSummary {
   editStateCount: number;
+  unpinnedSnapshotCount?: number;
 }
 
 export function generateProjectId(): string {
@@ -46,6 +59,15 @@ export function generateProjectId(): string {
   const rand = Math.random().toString(36).slice(2, 10);
   const rand2 = Math.random().toString(36).slice(2, 10);
   return `proj-${Date.now().toString(36)}-${rand}-${rand2}`;
+}
+
+export function generateSnapshotId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const rand = Math.random().toString(36).slice(2, 10);
+  const rand2 = Math.random().toString(36).slice(2, 10);
+  return `snap-${Date.now().toString(36)}-${rand}-${rand2}`;
 }
 
 export function isValidPersistedSession(record: unknown): record is PersistedSession {
@@ -59,36 +81,6 @@ export function isValidPersistedSession(record: unknown): record is PersistedSes
     Array.isArray(parsed.editStates) &&
     parsed.editStates.length > 0
   );
-}
-
-function isQuotaError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const e = err as { name?: string; code?: number; message?: string };
-  if (e.name === "QuotaExceededError" || e.name === "NS_ERROR_DOM_QUOTA_REACHED") return true;
-  if (e.code === 22 || e.code === 1014) return true;
-  if (typeof e.message === "string" && /quota/i.test(e.message)) return true;
-  return false;
-}
-
-function isUnavailableError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const e = err as { name?: string };
-  return (
-    e.name === "SecurityError" ||
-    e.name === "InvalidStateError" ||
-    e.name === "VersionError" ||
-    e.name === "NotSupportedError"
-  );
-}
-
-function getIdbFactory(override?: IDBFactory | null): IDBFactory | null {
-  if (override !== undefined) return override;
-  if (typeof globalThis === "undefined" || !("indexedDB" in globalThis)) return null;
-  try {
-    return globalThis.indexedDB ?? null;
-  } catch {
-    return null;
-  }
 }
 
 function isValidStoredSessionSummary(record: unknown): record is StoredSessionSummary {
@@ -110,14 +102,21 @@ function isValidStoredSessionSummary(record: unknown): record is StoredSessionSu
 }
 
 function toStoredSessionSummary(session: PersistedSession): StoredSessionSummary {
+  const snapshots = Array.isArray(session.snapshots) ? session.snapshots : [];
+  const unpinnedSnapshotCount = snapshots.filter(s => !s.pinned).length;
   return {
     ...extractSessionSummary(session),
-    editStateCount: session.editStates.length
+    editStateCount: session.editStates.length,
+    unpinnedSnapshotCount
   };
 }
 
 function toPublicSessionSummary(stored: StoredSessionSummary): SessionSummary {
-  const { editStateCount: _editStateCount, ...summary } = stored;
+  const {
+    editStateCount: _editStateCount,
+    unpinnedSnapshotCount: _unpinnedSnapshotCount,
+    ...summary
+  } = stored;
   return summary;
 }
 
@@ -131,25 +130,11 @@ function hasSummaryStore(db: IDBDatabase): boolean {
 }
 
 export function openSessionDb(overrideFactory?: IDBFactory | null): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const idb = getIdbFactory(overrideFactory);
-    if (!idb) {
-      const err = new Error("IndexedDB is not available in this browser context.");
-      err.name = "NotSupportedError";
-      reject(err);
-      return;
-    }
-
-    let req: IDBOpenDBRequest;
-    try {
-      req = idb.open(SESSION_DB_NAME, SESSION_DB_VERSION);
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
-    req.onupgradeneeded = () => {
-      const db = req.result;
+  return openDatabase({
+    factory: overrideFactory,
+    dbName: SESSION_DB_NAME,
+    version: SESSION_DB_VERSION,
+    onUpgradeNeeded: (db, req) => {
       const hadSessionsStore = db.objectStoreNames.contains(SESSION_STORE_NAME);
       if (!hadSessionsStore) {
         db.createObjectStore(SESSION_STORE_NAME, { keyPath: "id" });
@@ -177,10 +162,12 @@ export function openSessionDb(overrideFactory?: IDBFactory | null): Promise<IDBD
           // Ignore upgrade backfill errors; lazy backfill on first read can recover if needed
         }
       }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("Failed to open IndexedDB."));
-    req.onblocked = () => reject(new Error("IndexedDB upgrade blocked by another tab."));
+    },
+    messages: {
+      unavailable: "IndexedDB is not available in this browser context.",
+      openError: "Failed to open IndexedDB.",
+      blocked: "IndexedDB upgrade blocked by another tab."
+    }
   });
 }
 
@@ -216,11 +203,25 @@ function estimateMaskCommandsBytes(commands: MaskCommand[]): number {
   return Math.max(1024, bytes);
 }
 
+export function estimateSnapshotBytes(snapshot: ProjectSnapshot): number {
+  return snapshot.imageBlob.size + (snapshot.thumbnailBlob?.size ?? 0) + 128;
+}
+
+export function estimateSnapshotsBytes(snapshots?: ProjectSnapshot[]): number {
+  if (!Array.isArray(snapshots) || snapshots.length === 0) return 0;
+  let bytes = 0;
+  for (const snap of snapshots) {
+    bytes += estimateSnapshotBytes(snap);
+  }
+  return bytes;
+}
+
 export function estimateSessionBytes(session: PersistedSession): number {
   let bytes = 0;
   for (const state of session.editStates) {
     bytes += state.imageBlob.size;
   }
+  bytes += estimateSnapshotsBytes(session.snapshots);
   if (session.document.mask.checkpointBlob) {
     bytes += session.document.mask.checkpointBlob.size;
   }
@@ -239,19 +240,21 @@ export function estimateSessionBytes(session: PersistedSession): number {
 }
 
 /**
- * Trims older edit history snapshots first (and then farthest redo snapshots if still over budget)
- * while always preserving the currently active working image (`editStates[editStateIdx]`) and mask state.
+ * Trims older transient edit history states first (and then farthest redo states if still over budget),
+ * followed by oldest unpinned snapshots if needed, while always preserving the active working image
+ * (`editStates[editStateIdx]`), mask state, and all pinned checkpoints (`pinned: true`).
  */
 export function trimSessionToBudget(
   session: PersistedSession,
   maxBytes: number
-): { session: PersistedSession; trimmedHistoryCount: number } {
+): { session: PersistedSession; trimmedHistoryCount: number; trimmedSnapshotCount: number } {
   const states = [...session.editStates];
   let idx = Math.max(0, Math.min(session.editStateIdx, states.length - 1));
   let trimmed = 0;
+  let trimmedSnapshotCount = 0;
   let totalBytes = estimateSessionBytes(session);
 
-  // First trim oldest undo history snapshots (before current idx)
+  // First trim oldest transient undo history states (before current idx)
   while (idx > 0 && totalBytes > maxBytes) {
     const removed = states.shift();
     if (removed) {
@@ -261,7 +264,7 @@ export function trimSessionToBudget(
     trimmed += 1;
   }
 
-  // Next trim farthest redo snapshots (after current idx) if still over budget
+  // Next trim farthest redo states (after current idx) if still over budget
   while (states.length - 1 > idx && totalBytes > maxBytes) {
     const removed = states.pop();
     if (removed) {
@@ -270,10 +273,29 @@ export function trimSessionToBudget(
     trimmed += 1;
   }
 
+  // Next trim oldest unpinned snapshots if still over budget; NEVER evict pinned checkpoints
+  let nextSnapshots = session.snapshots ? [...session.snapshots] : undefined;
+  if (nextSnapshots && nextSnapshots.length > 0 && totalBytes > maxBytes) {
+    const unpinnedByAge = nextSnapshots
+      .filter(s => !s.pinned)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    const evictedIds = new Set<string>();
+    for (const snap of unpinnedByAge) {
+      if (totalBytes <= maxBytes) break;
+      evictedIds.add(snap.id);
+      totalBytes -= estimateSnapshotBytes(snap);
+      trimmedSnapshotCount += 1;
+    }
+    if (evictedIds.size > 0) {
+      nextSnapshots = nextSnapshots.filter(s => !evictedIds.has(s.id));
+    }
+  }
+
   const candidate: PersistedSession = {
     ...session,
     editStates: states,
     editStateIdx: idx,
+    ...(nextSnapshots !== undefined ? { snapshots: nextSnapshots } : {}),
     ...(trimmed > 0
       ? {
           document: {
@@ -286,7 +308,7 @@ export function trimSessionToBudget(
       : {})
   };
 
-  return { session: candidate, trimmedHistoryCount: trimmed };
+  return { session: candidate, trimmedHistoryCount: trimmed, trimmedSnapshotCount };
 }
 
 async function resolveStorageBudget(overrideBytes?: number): Promise<number> {
@@ -312,108 +334,15 @@ async function resolveStorageBudget(overrideBytes?: number): Promise<number> {
   return DEFAULT_STORAGE_BUDGET_BYTES;
 }
 
-interface WriteTransactionMessages {
-  txError: string;
-  txAbort: string;
-  requestError?: string;
-}
-
-function runWriteTransaction(
-  db: IDBDatabase,
-  storeNames: string | string[],
-  execute: (
-    tx: IDBTransaction,
-    watchRequest: (req: IDBRequest | null | undefined, errorMessage?: string) => void
-  ) => void,
-  messages: WriteTransactionMessages
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    let tx: IDBTransaction;
-    try {
-      tx = db.transaction(storeNames, "readwrite");
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
-    let settled = false;
-    const fail = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
-    };
-
-    const watchRequest = (req: IDBRequest | null | undefined, errorMessage?: string) => {
-      if (!req || typeof req !== "object") return;
-      req.onerror = () =>
-        fail(req.error ?? new Error(errorMessage ?? messages.requestError ?? messages.txError));
-    };
-
-    tx.oncomplete = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
-    tx.onerror = () => fail(tx.error ?? new Error(messages.txError));
-    tx.onabort = () => fail(tx.error ?? new Error(messages.txAbort));
-
-    try {
-      execute(tx, watchRequest);
-    } catch (err) {
-      fail(err);
-      try {
-        tx.abort();
-      } catch {
-        // Ignore abort errors if transaction already ended or mock lacks abort()
-      }
-    }
-  });
-}
-
-function getAllFromStore<T>(
-  db: IDBDatabase,
-  storeName: string,
-  guard: (record: unknown) => record is T
-): Promise<T[]> {
-  return new Promise(resolve => {
-    try {
-      const tx = db.transaction(storeName, "readonly");
-      const store = tx.objectStore(storeName);
-      if (typeof store.getAll !== "function") {
-        resolve([]);
-        return;
-      }
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const raw = Array.isArray(req.result) ? req.result : [];
-        resolve(raw.filter(guard));
-      };
-      req.onerror = () => resolve([]);
-    } catch {
-      resolve([]);
-    }
-  });
-}
-
 async function withSessionDb<T>(
   overrideFactory: IDBFactory | null | undefined,
   fallback: T,
   operation: (db: IDBDatabase) => Promise<T>
 ): Promise<T> {
-  let db: IDBDatabase;
   try {
-    db = await openSessionDb(overrideFactory);
+    return await withDatabase(() => openSessionDb(overrideFactory), operation);
   } catch {
     return fallback;
-  }
-
-  try {
-    return await operation(db);
-  } catch {
-    return fallback;
-  } finally {
-    db.close();
   }
 }
 
@@ -439,7 +368,10 @@ function putRecord(db: IDBDatabase, record: PersistedSession): Promise<void> {
 }
 
 function getAllRecords(db: IDBDatabase): Promise<PersistedSession[]> {
-  return getAllFromStore(db, SESSION_STORE_NAME, isValidPersistedSession);
+  return getAllFromStore(db, SESSION_STORE_NAME, {
+    guard: isValidPersistedSession,
+    onError: "resolve-empty"
+  });
 }
 
 function getStoreRecordCount(db: IDBDatabase, storeName: string): Promise<number> {
@@ -485,11 +417,10 @@ function putSummaryRecords(db: IDBDatabase, summaries: StoredSessionSummary[]): 
 }
 
 async function getAllSummaryRecords(db: IDBDatabase): Promise<StoredSessionSummary[]> {
-  const summaries = await getAllFromStore(
-    db,
-    SESSION_SUMMARY_STORE_NAME,
-    isValidStoredSessionSummary
-  );
+  const summaries = await getAllFromStore(db, SESSION_SUMMARY_STORE_NAME, {
+    guard: isValidStoredSessionSummary,
+    onError: "resolve-empty"
+  });
 
   // Lazy backfill on first read if `session_summaries` is empty while `sessions` still has records
   if (summaries.length === 0) {
@@ -509,20 +440,11 @@ async function getAllSummaryRecords(db: IDBDatabase): Promise<StoredSessionSumma
   return summaries;
 }
 
-function getRecordById(db: IDBDatabase, id: string): Promise<PersistedSession | null> {
-  return new Promise((resolve, reject) => {
-    try {
-      const tx = db.transaction(SESSION_STORE_NAME, "readonly");
-      const req = tx.objectStore(SESSION_STORE_NAME).get(id);
-      req.onsuccess = () => {
-        const result = req.result ?? null;
-        resolve(isValidPersistedSession(result) ? result : null);
-      };
-      req.onerror = () => reject(req.error ?? new Error("Failed to read session."));
-    } catch (err) {
-      reject(err);
-    }
+async function getRecordById(db: IDBDatabase, id: string): Promise<PersistedSession | null> {
+  const result = await getRecordFromStore(db, SESSION_STORE_NAME, id, {
+    errorMessage: "Failed to read session."
   });
+  return isValidPersistedSession(result) ? result : null;
 }
 
 function deleteRecordById(db: IDBDatabase, id: string): Promise<void> {
@@ -588,6 +510,7 @@ interface InactiveSessionCandidate {
   savedAt: number;
   estimatedBytes: number;
   editStateCount: number;
+  unpinnedSnapshotCount: number;
   loadSession: () => Promise<PersistedSession | null>;
 }
 
@@ -608,6 +531,7 @@ async function trimInactiveSessionsToBudget(
         savedAt: s.savedAt,
         estimatedBytes: s.estimatedBytes,
         editStateCount: s.editStateCount,
+        unpinnedSnapshotCount: s.unpinnedSnapshotCount ?? 0,
         loadSession: () => getRecordById(db, s.id)
       }));
   } else {
@@ -620,6 +544,9 @@ async function trimInactiveSessionsToBudget(
         savedAt: r.savedAt,
         estimatedBytes: estimateSessionBytes(r),
         editStateCount: r.editStates.length,
+        unpinnedSnapshotCount: Array.isArray(r.snapshots)
+          ? r.snapshots.filter(s => !s.pinned).length
+          : 0,
         loadSession: () => Promise.resolve(r)
       }));
   }
@@ -629,26 +556,30 @@ async function trimInactiveSessionsToBudget(
   let inactiveBytes = candidates.reduce((sum, c) => sum + c.estimatedBytes, 0);
   let trimmedInactiveHistoryCount = 0;
 
-  // Load full inactive records lazily only when combined usage exceeds budget and history is trimmable
+  // Load full inactive records lazily only when combined usage exceeds budget and history or unpinned snapshots are trimmable
   if (inactiveBytes + activeInitialBytes > budget) {
     for (let i = 0; i < candidates.length && inactiveBytes + activeInitialBytes > budget; i++) {
       const candidate = candidates[i];
-      if (candidate.editStateCount <= 1) continue;
+      if (candidate.editStateCount <= 1 && candidate.unpinnedSnapshotCount <= 0) continue;
       const inactive = await candidate.loadSession();
-      if (!inactive || inactive.editStates.length <= 1) continue;
+      const inactiveHasUnpinnedSnapshots = Array.isArray(inactive?.snapshots)
+        ? inactive.snapshots.some(s => !s.pinned)
+        : false;
+      if (!inactive || (inactive.editStates.length <= 1 && !inactiveHasUnpinnedSnapshots)) continue;
       const currentInactiveBytes = estimateSessionBytes(inactive);
       const overflow = inactiveBytes + activeInitialBytes - budget;
       const targetInactiveBytes = Math.max(0, currentInactiveBytes - overflow);
-      const { session: trimmedInactive, trimmedHistoryCount: trimmedCount } = trimSessionToBudget(
-        inactive,
-        targetInactiveBytes
-      );
-      if (trimmedCount > 0) {
+      const {
+        session: trimmedInactive,
+        trimmedHistoryCount: trimmedCount,
+        trimmedSnapshotCount: trimmedSnapshots
+      } = trimSessionToBudget(inactive, targetInactiveBytes);
+      if (trimmedCount > 0 || trimmedSnapshots > 0) {
         try {
           await putRecord(db, trimmedInactive);
           const updatedBytes = estimateSessionBytes(trimmedInactive);
           inactiveBytes = inactiveBytes - candidate.estimatedBytes + updatedBytes;
-          trimmedInactiveHistoryCount += trimmedCount;
+          trimmedInactiveHistoryCount += trimmedCount + trimmedSnapshots;
         } catch {
           // Continue attempting to save active session even if inactive trim write fails
         }
@@ -663,6 +594,7 @@ async function trySaveQuotaFallback(
   db: IDBDatabase,
   candidate: PersistedSession,
   trimmedHistoryCount: number,
+  trimmedSnapshotCount: number,
   trimmedInactiveHistoryCount: number,
   inactiveBytes: number
 ): Promise<SaveSessionResult | null> {
@@ -672,6 +604,7 @@ async function trySaveQuotaFallback(
     return {
       ok: true,
       trimmedHistoryCount,
+      ...(trimmedSnapshotCount > 0 ? { trimmedSnapshotCount } : {}),
       trimmedInactiveHistoryCount,
       estimatedBytes,
       totalBytes: inactiveBytes + estimatedBytes
@@ -721,10 +654,11 @@ export async function saveSessionRecord(
     );
 
     const remainingForActive = Math.max(0, budget - inactiveBytes);
-    const { session: budgeted, trimmedHistoryCount } = trimSessionToBudget(
-      session,
-      remainingForActive
-    );
+    const {
+      session: budgeted,
+      trimmedHistoryCount,
+      trimmedSnapshotCount
+    } = trimSessionToBudget(session, remainingForActive);
 
     try {
       await putRecord(db, budgeted);
@@ -732,6 +666,7 @@ export async function saveSessionRecord(
       return {
         ok: true,
         trimmedHistoryCount,
+        ...(trimmedSnapshotCount > 0 ? { trimmedSnapshotCount } : {}),
         trimmedInactiveHistoryCount,
         estimatedBytes,
         totalBytes: inactiveBytes + estimatedBytes
@@ -745,11 +680,12 @@ export async function saveSessionRecord(
         };
       }
 
-      // Quota exceeded: retry keeping only the active working image + mask
+      // Quota exceeded: retry keeping active working image + mask + snapshots
       const activeState = budgeted.editStates[budgeted.editStateIdx];
+      const hasPinnedSnapshots = Boolean(budgeted.snapshots?.some(s => s.pinned));
       if (activeState) {
         const trimmedAll = Math.max(trimmedHistoryCount, session.editStates.length - 1);
-        const minimalWithResult: PersistedSession = {
+        let fallbackCandidate: PersistedSession = {
           ...budgeted,
           editStates: [activeState],
           editStateIdx: 0,
@@ -758,22 +694,43 @@ export async function saveSessionRecord(
             operations: activeState.op ? [activeState.op] : []
           }
         };
+        let fallbackTrimmedSnapshots = trimmedSnapshotCount;
 
         if (budgeted.editStates.length > 1) {
           const retryResult = await trySaveQuotaFallback(
             db,
-            minimalWithResult,
+            fallbackCandidate,
             trimmedAll,
+            fallbackTrimmedSnapshots,
             trimmedInactiveHistoryCount,
             inactiveBytes
           );
           if (retryResult) return retryResult;
         }
 
-        // Still over quota: drop optional result/thumbnail and keep working image + mask only
-        if (minimalWithResult.result || minimalWithResult.thumbnailBlob) {
+        // Still over quota: drop unpinned snapshots while keeping all pinned checkpoints intact
+        if (fallbackCandidate.snapshots && fallbackCandidate.snapshots.some(s => !s.pinned)) {
+          const pinnedOnly = fallbackCandidate.snapshots.filter(s => s.pinned);
+          fallbackTrimmedSnapshots += fallbackCandidate.snapshots.length - pinnedOnly.length;
+          fallbackCandidate = {
+            ...fallbackCandidate,
+            snapshots: pinnedOnly
+          };
+          const retryPinnedResult = await trySaveQuotaFallback(
+            db,
+            fallbackCandidate,
+            trimmedAll,
+            fallbackTrimmedSnapshots,
+            trimmedInactiveHistoryCount,
+            inactiveBytes
+          );
+          if (retryPinnedResult) return retryPinnedResult;
+        }
+
+        // Still over quota: drop optional result/thumbnail while STILL preserving pinned checkpoints
+        if (fallbackCandidate.result || fallbackCandidate.thumbnailBlob) {
           const bareMinimum: PersistedSession = {
-            ...minimalWithResult,
+            ...fallbackCandidate,
             result: undefined,
             thumbnailBlob: undefined
           };
@@ -781,6 +738,7 @@ export async function saveSessionRecord(
             db,
             bareMinimum,
             trimmedAll,
+            fallbackTrimmedSnapshots,
             trimmedInactiveHistoryCount,
             inactiveBytes
           );
@@ -791,7 +749,9 @@ export async function saveSessionRecord(
       return {
         ok: false,
         reason: "quota",
-        message: "Browser storage quota reached; autosave paused while editing continues in memory."
+        message: hasPinnedSnapshots
+          ? "Browser storage quota reached with pinned checkpoints. Autosave paused — unpin a checkpoint or export a .kroma archive to free space."
+          : "Browser storage quota reached; autosave paused while editing continues in memory."
       };
     }
   } finally {
@@ -921,6 +881,22 @@ export async function migrateLegacyActiveSession(
 export function extractSessionSummary(session: PersistedSession): SessionSummary {
   const activeState = session.editStates[Math.max(0, Math.min(session.editStateIdx, session.editStates.length - 1))];
   const maskActions = Math.max(0, session.document.mask.commandIdx);
+  const rawSnapshots = Array.isArray(session.snapshots) ? session.snapshots : [];
+  const snapshots: ProjectSnapshotSummary[] = [...rawSnapshots]
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map(snap => ({
+      id: snap.id,
+      name: snap.name,
+      createdAt: snap.createdAt,
+      pinned: Boolean(snap.pinned),
+      note: snap.note,
+      width: snap.width,
+      height: snap.height,
+      opLabel: snap.opLabel,
+      estimatedBytes: estimateSnapshotBytes(snap),
+      thumbnailBlob: snap.thumbnailBlob
+    }));
+  const pinnedSnapshotCount = snapshots.filter(s => s.pinned).length;
   return {
     id: session.id,
     fileName: session.document.original.fileName,
@@ -931,7 +907,10 @@ export function extractSessionSummary(session: PersistedSession): SessionSummary
     savedAt: session.savedAt,
     workspace: session.workspace,
     estimatedBytes: estimateSessionBytes(session),
-    thumbnailBlob: session.thumbnailBlob
+    thumbnailBlob: session.thumbnailBlob,
+    snapshotCount: snapshots.length,
+    pinnedSnapshotCount,
+    ...(snapshots.length > 0 ? { snapshots } : {})
   };
 }
 
