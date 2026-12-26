@@ -11,7 +11,8 @@ import {
   type CutoutTrimOptions
 } from "./cutout";
 import { encodeCanvasWithTargetSize, type ExportFormat } from "./exportImage";
-import { isSupportedImageFile, normalizeImageMimeType } from "./fileImport";
+import { classifyImageFile, isSupportedImageFile, normalizeImageMimeType } from "./fileImport";
+import { decodeImageFile, getBatchDefaultImportOptions } from "./imageDecoder";
 import {
   DEFAULT_METADATA_POLICY,
   extractImageMetadata,
@@ -482,43 +483,21 @@ export function resolveEffectiveBg(
   return "transparent";
 }
 
-export function decodeFileToCanvas(file: File): Promise<HTMLCanvasElement> {
+export async function decodeFileToCanvas(
+  file: File,
+  signal?: AbortSignal
+): Promise<HTMLCanvasElement> {
   if (!isSupportedImageFile(file)) {
-    return Promise.reject(new Error(`Unsupported image file "${file.name}".`));
+    throw new Error(`Unsupported image file "${file.name}".`);
   }
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      URL.revokeObjectURL(url);
-      const w = img.naturalWidth;
-      const h = img.naturalHeight;
-      if (w * h > BATCH_MAX_SOURCE_PIXELS) {
-        reject(
-          new Error(
-            `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${((w * h) / 1e6).toFixed(1)} MP) exceeds the ${(BATCH_MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP browser memory limit.`
-          )
-        );
-        return;
-      }
-      const canvas = document.createElement("canvas");
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) {
-        releaseCanvas(canvas);
-        reject(new Error("Could not initialize 2D canvas context."));
-        return;
-      }
-      ctx.drawImage(img, 0, 0);
-      resolve(canvas);
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error(`Could not decode image "${file.name}".`));
-    };
-    img.src = url;
+  const kind = classifyImageFile(file) ?? "native";
+  const defaults = getBatchDefaultImportOptions(kind);
+  const decoded = await decodeImageFile(file, {
+    ...defaults,
+    maxPixels: BATCH_MAX_SOURCE_PIXELS,
+    signal
   });
+  return decoded.canvas;
 }
 
 /**
@@ -526,49 +505,36 @@ export function decodeFileToCanvas(file: File): Promise<HTMLCanvasElement> {
  * a lightweight downscaled thumbnail blob URL (<= maxDim px), immediately releasing
  * any temporary canvas so queued items never retain full-resolution bitmaps.
  */
-export function inspectFileForQueue(
+export async function inspectFileForQueue(
   file: File,
-  maxDim = 96
+  maxDim = 96,
+  signal?: AbortSignal
 ): Promise<{ width: number; height: number; thumbnailUrl: string }> {
   if (!isSupportedImageFile(file)) {
-    return Promise.reject(new Error(`Unsupported image file "${file.name}".`));
+    throw new Error(`Unsupported image file "${file.name}".`);
   }
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      const w = img.naturalWidth;
-      const h = img.naturalHeight;
-      const scale = Math.min(1, maxDim / Math.max(1, w, h));
-      const tw = Math.max(1, Math.round(w * scale));
-      const th = Math.max(1, Math.round(h * scale));
-      const thumbCanvas = document.createElement("canvas");
-      thumbCanvas.width = tw;
-      thumbCanvas.height = th;
-      const ctx = thumbCanvas.getContext("2d");
-      if (ctx) {
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = "medium";
-        ctx.drawImage(img, 0, 0, tw, th);
-      }
-      URL.revokeObjectURL(url);
-
-      thumbCanvas.toBlob(
-        blob => {
-          releaseCanvas(thumbCanvas);
-          const thumbnailUrl = blob ? URL.createObjectURL(blob) : "";
-          resolve({ width: w, height: h, thumbnailUrl });
-        },
-        "image/jpeg",
-        0.75
-      );
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error(`Could not decode image "${file.name}".`));
-    };
-    img.src = url;
+  const kind = classifyImageFile(file) ?? "native";
+  const defaults = getBatchDefaultImportOptions(kind);
+  const decoded = await decodeImageFile(file, {
+    ...defaults,
+    raw: kind === "raw" ? { ...defaults.raw, halfSize: true } : defaults.raw,
+    maxDim,
+    signal
   });
+  const thumbCanvas = decoded.canvas;
+  try {
+    const blob = await new Promise<Blob | null>(resolve => {
+      thumbCanvas.toBlob(resolve, "image/jpeg", 0.75);
+    });
+    const thumbnailUrl = blob ? URL.createObjectURL(blob) : "";
+    return {
+      width: decoded.sourceWidth,
+      height: decoded.sourceHeight,
+      thumbnailUrl
+    };
+  } finally {
+    releaseCanvas(thumbCanvas);
+  }
 }
 
 function defaultApplySharpen(

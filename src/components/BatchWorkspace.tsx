@@ -42,7 +42,8 @@ import {
   parseDimensionDraft
 } from "../utils/exportValidation";
 import { findMatchingPresetId, sanitizeAdjustments, type ColorPreset } from "../utils/colorPresets";
-import { isSupportedImageFile } from "../utils/fileImport";
+import { isNativeRasterFile, isSupportedImageFile } from "../utils/fileImport";
+import { renderImagePreviewUrl } from "../utils/imageDecoder";
 import {
   BATCH_CUTOUT_SUMMARY,
   ENHANCE_MODE_ORDER,
@@ -300,11 +301,43 @@ export function BatchWorkspace({
       setPreviewBeforeUrl(null);
       return;
     }
-    const url = URL.createObjectURL(previewItem.file);
-    setPreviewBeforeUrl(url);
     setPreviewSplit(50);
+
+    if (isNativeRasterFile(previewItem.file)) {
+      const url = URL.createObjectURL(previewItem.file);
+      setPreviewBeforeUrl(url);
+      return () => {
+        URL.revokeObjectURL(url);
+      };
+    }
+
+    const controller = new AbortController();
+    let activeUrl: string | null = null;
+    setPreviewBeforeUrl(null);
+
+    void renderImagePreviewUrl(previewItem.file, {
+      signal: controller.signal,
+      maxDim: 1600
+    })
+      .then(url => {
+        if (controller.signal.aborted) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        activeUrl = url;
+        setPreviewBeforeUrl(url);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setPreviewBeforeUrl(null);
+        }
+      });
+
     return () => {
-      URL.revokeObjectURL(url);
+      controller.abort();
+      if (activeUrl) {
+        URL.revokeObjectURL(activeUrl);
+      }
     };
   }, [previewItem]);
 
@@ -630,7 +663,7 @@ export function BatchWorkspace({
             >
               <div className="upload-icon">↥</div>
               <strong>Drop multiple images here</strong>
-              <span>or click + Add images above · PNG, JPG, WEBP, BMP</span>
+              <span>or click + Add images above · PNG, JPG, WEBP, BMP, RAW, TIFF, SVG</span>
             </div>
           ) : (
             items.map(item => {
