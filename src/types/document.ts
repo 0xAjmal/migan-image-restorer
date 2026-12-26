@@ -26,7 +26,8 @@ export type EditOperation =
   | { id: string; kind: "enhance"; label: string; scale: number }
   | { id: string; kind: "cutout"; label: string }
   | { id: string; kind: "annotate"; label: string; count: number }
-  | { id: string; kind: "redact"; label: string; count: number; mode: "pixelate" | "blur" | "blackout" };
+  | { id: string; kind: "redact"; label: string; count: number; mode: "pixelate" | "blur" | "blackout" }
+  | { id: string; kind: "snapshot"; label: string; snapshotId: string };
 
 export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout" | "generate" | "batch";
 
@@ -34,6 +35,34 @@ export const SESSION_SCHEMA_VERSION = 1;
 export const MAX_SOURCE_PIXELS = 64_000_000;
 export const MAX_MASK_COMMANDS = 100;
 export const MAX_EDIT_STATES = 15;
+export const MAX_PROJECT_SNAPSHOTS = 12;
+
+export interface ProjectSnapshot {
+  id: string;
+  name: string;
+  createdAt: number;
+  pinned: boolean;
+  note?: string;
+  width: number;
+  height: number;
+  crop?: Rect;
+  opLabel?: string;
+  imageBlob: Blob;
+  thumbnailBlob?: Blob;
+}
+
+export interface ProjectSnapshotSummary {
+  id: string;
+  name: string;
+  createdAt: number;
+  pinned: boolean;
+  note?: string;
+  width: number;
+  height: number;
+  opLabel?: string;
+  estimatedBytes: number;
+  thumbnailBlob?: Blob;
+}
 
 export interface ImageDocument {
   id: string;
@@ -93,6 +122,7 @@ export interface PersistedSession {
   };
   editStates: PersistedEditState[];
   editStateIdx: number;
+  snapshots?: ProjectSnapshot[];
   result?: {
     blob: Blob;
     width: number;
@@ -114,6 +144,9 @@ export interface SessionSummary {
   workspace: WorkspaceTab;
   estimatedBytes: number;
   thumbnailBlob?: Blob;
+  snapshotCount?: number;
+  pinnedSnapshotCount?: number;
+  snapshots?: ProjectSnapshotSummary[];
 }
 
 export type SessionSaveStatus = "idle" | "saving" | "saved" | "paused" | "quota" | "unavailable";
