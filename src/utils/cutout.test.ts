@@ -6,12 +6,15 @@ import {
   blurRgbaInto,
   boxBlurAlphaInto,
   boxBlurRgbaPassInto,
+  clampCutoutCanvasDimensions,
   compositeCutoutResult,
   compositeCutoutRgba,
   compositeCutoutRgbaInto,
   computeCenterTransform,
   computeFitTransform,
   computeMatteBounds,
+  computeMatteDistanceFieldInto,
+  computeTransformedSubjectCorners,
   computeTrimRect,
   createCutoutPreviewContext,
   createDropShadowAlpha,
@@ -25,7 +28,10 @@ import {
   isIdentityCutoutTransform,
   mapPointToCutoutCanvas,
   mapPointToCutoutSource,
+  MARKETPLACE_CANVAS_PRESETS,
   matteToMaskCanvasRgba,
+  MAX_CUTOUT_CANVAS_EDGE,
+  MIN_CUTOUT_CANVAS_EDGE,
   morphShiftAlphaInto,
   parseHexColor,
   refineAlphaMatte,
@@ -33,9 +39,12 @@ import {
   resizeAlphaFloat32ToUint8,
   resizeAlphaUint8,
   resizeRgbaToRgbNchwFloat32,
+  resolveStandardRatioDimensions,
   sampleUpscaledAlpha,
   scaleFeatherForProxy,
-  scaleShiftEdgeForProxy
+  scaleShiftEdgeForProxy,
+  thresholdOutlineDistanceFieldInto,
+  type CompositeCutoutScratch
 } from "./cutout";
 import { computePreviewProxyDimensions, MAX_PREVIEW_PROXY_EDGE } from "./imageOps";
 
@@ -1310,6 +1319,317 @@ describe("createCutoutPreviewContext", () => {
     expect(ctx.outputCanvas).toBeNull();
   });
 
+  it("matches createOutlineAlphaInto bit-for-bit across split EDT, width changes, soft mattes, and empty mattes", () => {
+    const w = 21;
+    const h = 21;
+    const total = w * h;
+    const maxDim = Math.max(w, h);
+    const scratch = {
+      edtGrid: new Float32Array(total),
+      edtTmp: new Float32Array(total),
+      edtV: new Int32Array(maxDim),
+      edtZ: new Float32Array(maxDim + 1)
+    };
+
+    // Standard matte with soft anti-aliased border around a 3x3 solid core
+    const matte = new Uint8ClampedArray(total);
+    for (let y = 8; y <= 12; y++) {
+      for (let x = 8; x <= 12; x++) {
+        const isCore = x >= 9 && x <= 11 && y >= 9 && y <= 11;
+        matte[y * w + x] = isCore ? 255 : 96;
+      }
+    }
+
+    const distSq = new Float32Array(total);
+    expect(computeMatteDistanceFieldInto(matte, distSq, w, h, scratch)).toBe(true);
+
+    // Reusing the same outAlpha buffer across growing and shrinking widths (including 0) matches bit-for-bit
+    const splitOut = new Uint8ClampedArray(total);
+    const refOut = new Uint8ClampedArray(total);
+    for (const widthPx of [6, 2, 4, 0, 1]) {
+      thresholdOutlineDistanceFieldInto(distSq, matte, splitOut, w, h, widthPx);
+      createOutlineAlphaInto(matte, refOut, w, h, widthPx);
+      expect(Array.from(splitOut)).toEqual(Array.from(refOut));
+    }
+
+    // Soft matte fallback (max alpha < 128)
+    const softMatte = new Uint8ClampedArray(total);
+    softMatte[10 * w + 10] = 64;
+    softMatte[10 * w + 11] = 40;
+    const softDistSq = new Float32Array(total);
+    expect(computeMatteDistanceFieldInto(softMatte, softDistSq, w, h, scratch)).toBe(true);
+    thresholdOutlineDistanceFieldInto(softDistSq, softMatte, splitOut, w, h, 3);
+    createOutlineAlphaInto(softMatte, refOut, w, h, 3);
+    expect(Array.from(splitOut)).toEqual(Array.from(refOut));
+    expect(splitOut[10 * w + 12]).toBe(255);
+
+    // Completely empty matte
+    const emptyMatte = new Uint8ClampedArray(total);
+    const emptyDistSq = new Float32Array(total);
+    expect(computeMatteDistanceFieldInto(emptyMatte, emptyDistSq, w, h, scratch)).toBe(false);
+    thresholdOutlineDistanceFieldInto(emptyDistSq, emptyMatte, splitOut, w, h, 4);
+    createOutlineAlphaInto(emptyMatte, refOut, w, h, 4);
+    expect(Array.from(splitOut)).toEqual(Array.from(refOut));
+    expect(splitOut.every(v => v === 0)).toBe(true);
+  });
+
+  it("reuses cached edtGrid/outlineAlpha flags in compositeCutoutRgbaInto and scratch buffers in full-res compositors", () => {
+    const w = 15;
+    const h = 15;
+    const total = w * h;
+    const maxDim = Math.max(w, h);
+    const srcRgba = new Uint8ClampedArray(total * 4);
+    const matteA = new Uint8ClampedArray(total);
+    const matteB = new Uint8ClampedArray(total);
+
+    for (let y = 6; y <= 8; y++) {
+      for (let x = 6; x <= 8; x++) {
+        const p = y * w + x;
+        matteA[p] = 255;
+        srcRgba[p * 4] = 30;
+        srcRgba[p * 4 + 1] = 180;
+        srcRgba[p * 4 + 2] = 90;
+        srcRgba[p * 4 + 3] = 255;
+      }
+    }
+    for (let y = 2; y <= 4; y++) {
+      for (let x = 2; x <= 4; x++) {
+        const p = y * w + x;
+        matteB[p] = 255;
+        srcRgba[p * 4] = 200;
+        srcRgba[p * 4 + 1] = 60;
+        srcRgba[p * 4 + 2] = 40;
+        srcRgba[p * 4 + 3] = 255;
+      }
+    }
+
+    const scratch: CompositeCutoutScratch = {
+      edtGrid: new Float32Array(total),
+      edtTmp: new Float32Array(total),
+      edtV: new Int32Array(maxDim),
+      edtZ: new Float32Array(maxDim + 1),
+      outlineAlpha: new Uint8ClampedArray(total),
+      shadowAlpha: new Uint8ClampedArray(total),
+      blurTmp: new Uint8ClampedArray(total),
+      blurDst: new Uint8ClampedArray(total),
+      silhouetteMatte: new Uint8ClampedArray(total),
+      transformedRgba: new Uint8ClampedArray(total * 4),
+      transformedMatte: new Uint8ClampedArray(total)
+    };
+
+    // 1. Verify edtGridValid skips recomputing edtGrid (sentinel pixel at (0,0) has distSq=0)
+    const sentinelGrid = new Float32Array(total).fill(1e20);
+    sentinelGrid[0] = 0;
+    const out1 = new Uint8ClampedArray(total * 4);
+    compositeCutoutRgbaInto(
+      srcRgba,
+      matteA,
+      out1,
+      w,
+      h,
+      {
+        backdrop: { mode: "transparent" },
+        outline: { enabled: true, width: 2, color: "#ff0000", opacity: 100 }
+      },
+      { ...scratch, edtGrid: sentinelGrid, edtGridValid: true, outlineAlphaValid: false }
+    );
+    expect(out1[0]).toBe(255);
+    expect(out1[1]).toBe(0);
+    expect(out1[3]).toBe(255);
+    expect(sentinelGrid[0]).toBe(0);
+
+    // 2. Verify outlineAlphaValid skips both EDT and thresholding
+    const sentinelOutline = new Uint8ClampedArray(total);
+    sentinelOutline[1] = 255;
+    const out2 = new Uint8ClampedArray(total * 4);
+    compositeCutoutRgbaInto(
+      srcRgba,
+      matteA,
+      out2,
+      w,
+      h,
+      {
+        backdrop: { mode: "transparent" },
+        outline: { enabled: true, width: 2, color: "#00ff00", opacity: 100 }
+      },
+      { ...scratch, outlineAlpha: sentinelOutline, edtGridValid: true, outlineAlphaValid: true }
+    );
+    expect(out2[0 + 3]).toBe(0);
+    expect(out2[4]).toBe(0);
+    expect(out2[5]).toBe(255);
+    expect(out2[7]).toBe(255);
+
+    // 3. compositeCutoutRgba and compositeCutoutResult (trimmed & untrimmed) reuse scratch cleanly across different mattes
+    const optsUntrimmed = {
+      backdrop: { mode: "solid" as const, solidColor: "#101010" },
+      outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 },
+      shadow: { enabled: true, opacity: 60, blur: 1, offsetX: 2, offsetY: 2, color: "#000000" }
+    };
+    const resA = compositeCutoutRgba(srcRgba, matteA, w, h, optsUntrimmed, scratch);
+    const refA = compositeCutoutRgba(srcRgba, matteA, w, h, optsUntrimmed);
+    expect(Array.from(resA)).toEqual(Array.from(refA));
+
+    // Reusing the same scratch on a different matte must not return stale outline data
+    const resB = compositeCutoutRgba(srcRgba, matteB, w, h, optsUntrimmed, scratch);
+    const refB = compositeCutoutRgba(srcRgba, matteB, w, h, optsUntrimmed);
+    expect(Array.from(resB)).toEqual(Array.from(refB));
+
+    // Trimmed compositeCutoutResult with scratch matches uncached output bit-for-bit
+    const optsTrimmed = {
+      ...optsUntrimmed,
+      backdrop: { mode: "transparent" as const },
+      transform: { ...DEFAULT_CUTOUT_TRANSFORM, offsetX: 1, offsetY: -1 },
+      trim: { enabled: true, padding: 2 }
+    };
+    const trimmedWithScratch = compositeCutoutResult(srcRgba, matteA, w, h, optsTrimmed, scratch);
+    const trimmedRef = compositeCutoutResult(srcRgba, matteA, w, h, optsTrimmed);
+    expect(trimmedWithScratch.width).toBe(trimmedRef.width);
+    expect(trimmedWithScratch.height).toBe(trimmedRef.height);
+    expect(trimmedWithScratch.trimRect).toEqual(trimmedRef.trimRect);
+    expect(Array.from(trimmedWithScratch.rgba)).toEqual(Array.from(trimmedRef.rgba));
+  });
+
+  it("caches outline EDT and alpha in createCutoutPreviewContext and invalidates on matte, touchup, transform, and source updates", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0
+    };
+    const ctx = createCutoutPreviewContext({ createCanvas: createMockCanvasFactory(metrics) });
+
+    const w = 17;
+    const h = 17;
+    const total = w * h;
+    const srcPixels = new Uint8ClampedArray(total * 4);
+    const rawAlpha = new Uint8ClampedArray(total);
+    for (let y = 7; y <= 9; y++) {
+      for (let x = 7; x <= 9; x++) {
+        const p = y * w + x;
+        rawAlpha[p] = 255;
+        srcPixels[p * 4] = 40;
+        srcPixels[p * 4 + 1] = 170;
+        srcPixels[p * 4 + 2] = 220;
+        srcPixels[p * 4 + 3] = 255;
+      }
+    }
+    const srcCanvas = createPixelCanvas(w, h, srcPixels);
+    ctx.syncSource(srcCanvas, rawAlpha, w, h);
+
+    const assertMatchesComposite = (
+      opts: Parameters<typeof compositeCutoutRgba>[4],
+      feather = 0,
+      threshold = 50,
+      shiftEdge = 0,
+      touchupCanvas: HTMLCanvasElement | null = null,
+      touchupRgba?: Uint8ClampedArray
+    ) => {
+      ctx.render(feather, threshold, touchupCanvas, opts, null, shiftEdge, 0);
+      const expectedMatte = refineAlphaMatte(rawAlpha, w, h, threshold, feather, touchupRgba, shiftEdge);
+      const expected = compositeCutoutRgba(srcPixels, expectedMatte, w, h, opts);
+      expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expected));
+    };
+
+    // Initial render with outline enabled
+    assertMatchesComposite({
+      backdrop: { mode: "transparent" },
+      outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+    });
+
+    const canvasesAfterInit = metrics.canvasesCreated;
+    const createImageDataAfterInit = metrics.createImageDataCalls;
+    const getImageDataAfterInit = metrics.getImageDataCalls;
+
+    // Width edits (grow then shrink) reuse cached EDT with zero allocations
+    assertMatchesComposite({
+      backdrop: { mode: "transparent" },
+      outline: { enabled: true, width: 4, color: "#ffffff", opacity: 100 }
+    });
+    assertMatchesComposite({
+      backdrop: { mode: "transparent" },
+      outline: { enabled: true, width: 1, color: "#ffffff", opacity: 100 }
+    });
+
+    // Color, opacity, shadow, and backdrop edits reuse cached outlineAlpha with zero allocations
+    assertMatchesComposite({
+      backdrop: { mode: "solid", solidColor: "#112233" },
+      outline: { enabled: true, width: 1, color: "#ff5500", opacity: 75 },
+      shadow: { enabled: true, opacity: 50, blur: 1, offsetX: 2, offsetY: 1, color: "#000000" }
+    });
+
+    // Toggling outline off and back on stays exact
+    assertMatchesComposite({
+      backdrop: { mode: "solid", solidColor: "#112233" },
+      outline: { enabled: false, width: 1, color: "#ff5500", opacity: 75 }
+    });
+    assertMatchesComposite({
+      backdrop: { mode: "solid", solidColor: "#112233" },
+      outline: { enabled: true, width: 1, color: "#ff5500", opacity: 75 }
+    });
+
+    expect(metrics.canvasesCreated).toBe(canvasesAfterInit);
+    expect(metrics.createImageDataCalls).toBe(createImageDataAfterInit);
+    expect(metrics.getImageDataCalls).toBe(getImageDataAfterInit);
+
+    // Matte refinement (shiftEdge) invalidates cached EDT
+    assertMatchesComposite(
+      {
+        backdrop: { mode: "transparent" },
+        outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+      },
+      0,
+      50,
+      1
+    );
+
+    // Transform changes (offset, flip) invalidate cached EDT
+    assertMatchesComposite({
+      backdrop: { mode: "transparent" },
+      transform: { ...DEFAULT_CUTOUT_TRANSFORM, offsetX: 3, offsetY: -2 },
+      outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+    });
+    assertMatchesComposite({
+      backdrop: { mode: "transparent" },
+      transform: { ...DEFAULT_CUTOUT_TRANSFORM, offsetX: 3, offsetY: -2, flipH: true },
+      outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+    });
+
+    // Touchup invalidation updates outline around newly kept pixel
+    const touchupPixels = new Uint8ClampedArray(total * 4);
+    const keepIdx = (2 * w + 2) * 4;
+    touchupPixels[keepIdx] = 255;
+    touchupPixels[keepIdx + 3] = 255;
+    const touchupCanvas = createPixelCanvas(w, h, touchupPixels);
+    ctx.invalidateTouchup();
+    assertMatchesComposite(
+      {
+        backdrop: { mode: "transparent" },
+        outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+      },
+      0,
+      50,
+      0,
+      touchupCanvas,
+      touchupPixels
+    );
+
+    // syncSource with a new matte invalidates cached EDT
+    const rawAlpha2 = new Uint8ClampedArray(total);
+    rawAlpha2[13 * w + 13] = 255;
+    ctx.syncSource(srcCanvas, rawAlpha2, w, h);
+    const optsAfterSync = {
+      backdrop: { mode: "transparent" as const },
+      outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+    };
+    ctx.render(0, 50, null, optsAfterSync, null, 0, 0);
+    const expectedAfterSync = compositeCutoutRgba(srcPixels, rawAlpha2, w, h, optsAfterSync);
+    expect(Array.from(ctx.outputBuffer!)).toEqual(Array.from(expectedAfterSync));
+
+    ctx.dispose();
+    expect(ctx.outputBuffer).toBeNull();
+  });
+
   it("matches reference 2-pass box blur bit-for-bit across interior, border, and small dimensions while reusing buffers", () => {
     function referenceBoxBlurPass(src: Uint8ClampedArray, w: number, h: number, r: number): Uint8ClampedArray {
       const windowSize = r * 2 + 1;
@@ -1516,3 +1836,260 @@ describe("createCutoutPreviewContext", () => {
     expect(ctx.outputCanvas).toBeNull();
   });
 });
+
+describe("Cutout canvas presets and output canvas sizing", () => {
+  it("clamps custom canvas dimensions to [1..4096] per side and within maxPixels", () => {
+    expect(clampCutoutCanvasDimensions(2000, 2000)).toEqual({ width: 2000, height: 2000, clamped: false });
+    expect(clampCutoutCanvasDimensions(0, -50)).toEqual({
+      width: MIN_CUTOUT_CANVAS_EDGE,
+      height: MIN_CUTOUT_CANVAS_EDGE,
+      clamped: true
+    });
+    expect(clampCutoutCanvasDimensions(9000, 5000)).toEqual({
+      width: MAX_CUTOUT_CANVAS_EDGE,
+      height: MAX_CUTOUT_CANVAS_EDGE,
+      clamped: true
+    });
+    const budgetClamped = clampCutoutCanvasDimensions(4000, 4000, 1_000_000);
+    expect(budgetClamped.clamped).toBe(true);
+    expect(budgetClamped.width * budgetClamped.height).toBeLessThanOrEqual(1_000_000);
+    expect(budgetClamped.width).toBeGreaterThanOrEqual(MIN_CUTOUT_CANVAS_EDGE);
+    expect(budgetClamped.height).toBeGreaterThanOrEqual(MIN_CUTOUT_CANVAS_EDGE);
+  });
+
+  it("resolves standard aspect ratio presets from source dimensions", () => {
+    expect(resolveStandardRatioDimensions(1, 1, 800, 600)).toEqual({ width: 800, height: 800 });
+    expect(resolveStandardRatioDimensions(4, 5, 800, 600)).toEqual({ width: 640, height: 800 });
+    expect(resolveStandardRatioDimensions(16, 9, 800, 600)).toEqual({ width: 800, height: 450 });
+  });
+
+  it("maps coordinates round-trip between source matte and non-square target canvas", () => {
+    const srcW = 800;
+    const srcH = 600;
+    const outW = 1080;
+    const outH = 1350;
+    const transform = {
+      offsetX: 45,
+      offsetY: -30,
+      scale: 1.35,
+      rotationDeg: 27,
+      flipH: true,
+      flipV: false
+    };
+
+    const pts = [
+      { x: 0, y: 0 },
+      { x: 400, y: 300 },
+      { x: 185, y: 412 },
+      { x: 799, y: 599 }
+    ];
+
+    for (const pt of pts) {
+      const onCanvas = mapPointToCutoutCanvas(pt, srcW, srcH, transform, outW, outH);
+      const backToSrc = mapPointToCutoutSource(onCanvas, srcW, srcH, transform, outW, outH);
+      expect(backToSrc.x).toBeCloseTo(pt.x, 5);
+      expect(backToSrc.y).toBeCloseTo(pt.y, 5);
+    }
+
+    // Identity transform still centers source inside target output canvas
+    const centerOnCanvas = mapPointToCutoutCanvas({ x: 400, y: 300 }, srcW, srcH, DEFAULT_CUTOUT_TRANSFORM, outW, outH);
+    expect(centerOnCanvas.x).toBeCloseTo(outW / 2, 5);
+    expect(centerOnCanvas.y).toBeCloseTo(outH / 2, 5);
+  });
+
+  it("centers and fits subject bounds relative to target output canvas dimensions", () => {
+    const srcW = 100;
+    const srcH = 60;
+    const outW = 200;
+    const outH = 240;
+    const bounds = { x: 10, y: 10, width: 30, height: 20 };
+
+    const centered = computeCenterTransform(bounds, srcW, srcH, DEFAULT_CUTOUT_TRANSFORM, outW, outH);
+    const centeredSubjectMid = mapPointToCutoutCanvas(
+      { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
+      srcW,
+      srcH,
+      centered,
+      outW,
+      outH
+    );
+    expect(Math.abs(centeredSubjectMid.x - outW / 2)).toBeLessThanOrEqual(1);
+    expect(Math.abs(centeredSubjectMid.y - outH / 2)).toBeLessThanOrEqual(1);
+
+    const fitted = computeFitTransform(bounds, srcW, srcH, DEFAULT_CUTOUT_TRANSFORM, 0.8, outW, outH);
+    // Target width = 200 * 0.8 = 160 -> 160 / 30 = 5.33 (clamped to 4.0)
+    expect(fitted.scale).toBe(4);
+    const corners = computeTransformedSubjectCorners(bounds, srcW, srcH, fitted, outW, outH);
+    const midX = (corners[0].x + corners[2].x) / 2;
+    const midY = (corners[0].y + corners[2].y) / 2;
+    expect(Math.abs(midX - outW / 2)).toBeLessThanOrEqual(1);
+    expect(Math.abs(midY - outH / 2)).toBeLessThanOrEqual(1);
+  });
+
+  it("preserves exact Original-mode fast-path parity when output dimensions match source or are omitted", () => {
+    const w = 12;
+    const h = 8;
+    const srcRgba = new Uint8ClampedArray(w * h * 4);
+    const matte = new Uint8ClampedArray(w * h);
+    for (let i = 0; i < w * h; i++) {
+      srcRgba[i * 4] = (i * 19) % 256;
+      srcRgba[i * 4 + 1] = (i * 37) % 256;
+      srcRgba[i * 4 + 2] = (i * 53) % 256;
+      srcRgba[i * 4 + 3] = 255;
+      matte[i] = i % 3 === 0 ? 255 : i % 3 === 1 ? 128 : 0;
+    }
+
+    const baseline = applyAlphaMatteToRgba(srcRgba, matte);
+    const omitted = compositeCutoutRgba(srcRgba, matte, w, h, { backdrop: { mode: "transparent" } });
+    const explicitSame = compositeCutoutRgba(srcRgba, matte, w, h, {
+      backdrop: { mode: "transparent" },
+      outputWidth: w,
+      outputHeight: h
+    });
+
+    expect(Array.from(omitted)).toEqual(Array.from(baseline));
+    expect(Array.from(explicitSame)).toEqual(Array.from(baseline));
+  });
+
+  it("composites non-square output canvases natively with solid, gradient, blur backdrops, outline, and drop shadow", () => {
+    const srcW = 16;
+    const srcH = 12;
+    const outW = 32;
+    const outH = 24;
+    const srcRgba = new Uint8ClampedArray(srcW * srcH * 4);
+    const matte = new Uint8ClampedArray(srcW * srcH);
+
+    // Paint distinct background (blue) and centered subject (red 6x6 box)
+    for (let y = 0; y < srcH; y++) {
+      for (let x = 0; x < srcW; x++) {
+        const p = y * srcW + x;
+        const isSubject = x >= 5 && x < 11 && y >= 3 && y < 9;
+        srcRgba[p * 4] = isSubject ? 220 : 30;
+        srcRgba[p * 4 + 1] = isSubject ? 40 : 80;
+        srcRgba[p * 4 + 2] = isSubject ? 40 : 200;
+        srcRgba[p * 4 + 3] = 255;
+        matte[p] = isSubject ? 255 : 0;
+      }
+    }
+
+    // 1. Solid white backdrop + drop shadow + sticker outline on 32x24 canvas
+    const solidResult = compositeCutoutResult(srcRgba, matte, srcW, srcH, {
+      backdrop: { mode: "solid", solidColor: "#ffffff" },
+      shadow: { enabled: true, opacity: 50, blur: 2, offsetX: 3, offsetY: 3, color: "#000000" },
+      outline: { enabled: true, width: 2, color: "#00ff00", opacity: 100 },
+      outputWidth: outW,
+      outputHeight: outH
+    });
+    expect(solidResult.width).toBe(outW);
+    expect(solidResult.height).toBe(outH);
+    expect(solidResult.rgba.length).toBe(outW * outH * 4);
+
+    // Outer corner fills pure white without letterboxing
+    expect([solidResult.rgba[0], solidResult.rgba[1], solidResult.rgba[2], solidResult.rgba[3]]).toEqual([
+      255, 255, 255, 255
+    ]);
+    // Bottom-right corner also pure white
+    const brIdx = ((outH - 1) * outW + (outW - 1)) * 4;
+    expect([solidResult.rgba[brIdx], solidResult.rgba[brIdx + 1], solidResult.rgba[brIdx + 2], solidResult.rgba[brIdx + 3]]).toEqual([
+      255, 255, 255, 255
+    ]);
+    // Center pixel is the red subject
+    const centerIdx = (Math.floor(outH / 2) * outW + Math.floor(outW / 2)) * 4;
+    expect(solidResult.rgba[centerIdx]).toBeGreaterThan(200);
+    expect(solidResult.rgba[centerIdx + 1]).toBeLessThan(60);
+
+    // Verify green sticker outline pixel exists around subject edge (x=12, y=12 is 1px left of subject [13..18])
+    const outlineIdx = (12 * outW + 12) * 4;
+    expect(solidResult.rgba[outlineIdx + 1]).toBeGreaterThan(200);
+    expect(solidResult.rgba[outlineIdx]).toBeLessThan(50);
+
+    // 2. Blur backdrop covers full 32x24 canvas with opaque pixels (no outer bars)
+    const blurOut = compositeCutoutRgba(srcRgba, matte, srcW, srcH, {
+      backdrop: { mode: "blur", blurRadius: 3 },
+      outputWidth: outW,
+      outputHeight: outH
+    });
+    expect(blurOut.length).toBe(outW * outH * 4);
+    expect(blurOut[3]).toBe(255);
+    expect(blurOut[brIdx + 3]).toBe(255);
+    expect(blurOut[2]).toBeGreaterThan(100); // blurred blue background at corner
+
+    // 3. Gradient backdrop spans full 32x24 canvas
+    const gradOut = compositeCutoutRgba(srcRgba, matte, srcW, srcH, {
+      backdrop: {
+        mode: "gradient",
+        gradientType: "linear",
+        gradientStart: "#102030",
+        gradientEnd: "#e0d0c0",
+        gradientAngle: 90
+      },
+      outputWidth: outW,
+      outputHeight: outH
+    });
+    expect(gradOut[0]).toBeLessThan(40);
+    expect(gradOut[brIdx]).toBeGreaterThan(200);
+  });
+
+  it("renders createCutoutPreviewContext natively at target canvas dimensions while preserving touch-up matte", () => {
+    const metrics: MockCanvasMetrics = {
+      canvasesCreated: 0,
+      getImageDataCalls: 0,
+      createImageDataCalls: 0,
+      putImageDataCalls: 0,
+      drawImageCalls: 0
+    };
+    const ctx = createCutoutPreviewContext({ createCanvas: createMockCanvasFactory(metrics) });
+
+    const srcW = 20;
+    const srcH = 12;
+    const srcPixels = new Uint8ClampedArray(srcW * srcH * 4);
+    const rawAlpha = new Uint8ClampedArray(srcW * srcH);
+    for (let y = 0; y < srcH; y++) {
+      for (let x = 0; x < srcW; x++) {
+        const p = y * srcW + x;
+        srcPixels[p * 4] = 200;
+        srcPixels[p * 4 + 1] = 60;
+        srcPixels[p * 4 + 2] = 60;
+        srcPixels[p * 4 + 3] = 255;
+        rawAlpha[p] = x >= 6 && x < 14 && y >= 3 && y < 9 ? 255 : 0;
+      }
+    }
+
+    const srcCanvas = createPixelCanvas(srcW, srcH, srcPixels);
+    ctx.syncSource(srcCanvas, rawAlpha, srcW, srcH);
+
+    // Render into a 24x24 square marketplace-style canvas with white backdrop
+    const outCanvas = ctx.render(0, 50, null, {
+      backdrop: { mode: "solid", solidColor: "#ffffff" },
+      outputWidth: 24,
+      outputHeight: 24
+    });
+
+    expect(outCanvas).not.toBeNull();
+    expect(outCanvas!.width).toBe(24);
+    expect(outCanvas!.height).toBe(24);
+    expect(ctx.outputBuffer!.length).toBe(24 * 24 * 4);
+    // Corner pixel is solid white
+    expect(Array.from(ctx.outputBuffer!.slice(0, 4))).toEqual([255, 255, 255, 255]);
+    // Center pixel is subject red
+    const centerIdx = (12 * 24 + 12) * 4;
+    expect(ctx.outputBuffer![centerIdx]).toBeGreaterThan(180);
+    expect(ctx.outputBuffer![centerIdx + 1]).toBeLessThan(80);
+
+    // Switching back to Original dimensions restores source dimensions cleanly
+    const origCanvas = ctx.render(0, 50, null, {
+      backdrop: { mode: "transparent" }
+    });
+    expect(origCanvas!.width).toBe(srcW);
+    expect(origCanvas!.height).toBe(srcH);
+
+    expect(MARKETPLACE_CANVAS_PRESETS.map(p => p.id)).toEqual([
+      "amazon-square",
+      "shopify-square",
+      "ebay-square",
+      "depop-square"
+    ]);
+    ctx.dispose();
+  });
+});
+

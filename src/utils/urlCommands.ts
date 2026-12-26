@@ -7,6 +7,7 @@ export type ColorTabKey = "basic" | "levels" | "curves" | "hsl" | "lut";
 export type EnhanceModeKey =
   | "sharpen"
   | "sharpen_grain"
+  | "lens_blur"
   | "colorize"
   | "denoise"
   | "face_restore"
@@ -67,6 +68,7 @@ const VALID_COLOR_TABS = new Set<ColorTabKey>(["basic", "levels", "curves", "hsl
 const VALID_ENHANCE_MODES = new Set<EnhanceModeKey>([
   "sharpen",
   "sharpen_grain",
+  "lens_blur",
   "colorize",
   "denoise",
   "face_restore",
@@ -106,6 +108,7 @@ const SLUG_ALIASES: Record<string, RouteCommand> = {
   enhance: { workspace: "enhance" },
   sharpen: { workspace: "enhance", enhanceMode: "sharpen" },
   "sharpen-grain": { workspace: "enhance", enhanceMode: "sharpen_grain" },
+  "lens-blur": { workspace: "enhance", enhanceMode: "lens_blur" },
   colorize: { workspace: "enhance", enhanceMode: "colorize" },
   denoise: { workspace: "enhance", enhanceMode: "denoise" },
   "face-restore": { workspace: "enhance", enhanceMode: "face_restore" },
@@ -270,6 +273,7 @@ export function getSeoMetaForState(state: {
     const modeTitles: Record<EnhanceModeKey, string> = {
       sharpen: "Sharpen Image",
       sharpen_grain: "Sharpen & Film Grain",
+      lens_blur: "Depth Lens Blur & Bokeh",
       colorize: "AI Photo Colorizer",
       denoise: "AI Image Denoiser",
       face_restore: "AI Face Enhancer",

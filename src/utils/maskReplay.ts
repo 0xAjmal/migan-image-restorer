@@ -1,8 +1,11 @@
 import { MAX_MASK_COMMANDS, type MaskCommand, type Point } from "../types/document";
 import type { Rect } from "./maskRoi";
 import {
+  applyFeatherToCanvas,
+  applyLinearGradientToCanvas,
   applyMaskPatchToCanvas,
   applyMorphToCanvas,
+  applyRadialGradientToCanvas,
   computeMaskBoundsFromRgba,
   mergeBounds
 } from "./maskSelection";
@@ -216,6 +219,31 @@ export function drawCommand(
   } else if (cmd.kind === "morph") {
     const { dirtyRect, nextBounds } = applyMorphToCanvas(ctx, w, h, cmd.op, cmd.radius, knownBounds);
     return { dirtyRect, nextBounds };
+  } else if (cmd.kind === "linearGradient") {
+    const { dirtyRect, nextBounds } = applyLinearGradientToCanvas(
+      ctx,
+      w,
+      h,
+      cmd.start,
+      cmd.end,
+      cmd.feather ?? 0,
+      cmd.inverted ?? false
+    );
+    return { dirtyRect, nextBounds };
+  } else if (cmd.kind === "radialGradient") {
+    const { dirtyRect, nextBounds } = applyRadialGradientToCanvas(
+      ctx,
+      w,
+      h,
+      cmd.center,
+      cmd.radius,
+      cmd.feather,
+      cmd.inverted ?? false
+    );
+    return { dirtyRect, nextBounds };
+  } else if (cmd.kind === "feather") {
+    const { dirtyRect, nextBounds } = applyFeatherToCanvas(ctx, w, h, cmd.radius, knownBounds);
+    return { dirtyRect, nextBounds };
   }
   return {};
 }
@@ -291,6 +319,19 @@ export function stepMaskCommand(
       return { bounds: null, known: true, needsRescan: false };
     }
     const res = drawCommand(ctx, cmd, w, h, state.known ? state.bounds : undefined);
+    return { bounds: res.nextBounds ?? null, known: true, needsRescan: false };
+  }
+
+  if (cmd.kind === "feather") {
+    if (state.known && state.bounds === null) {
+      return { bounds: null, known: true, needsRescan: false };
+    }
+    const res = drawCommand(ctx, cmd, w, h, state.known ? state.bounds : undefined);
+    return { bounds: res.nextBounds ?? null, known: true, needsRescan: false };
+  }
+
+  if (cmd.kind === "linearGradient" || cmd.kind === "radialGradient") {
+    const res = drawCommand(ctx, cmd, w, h);
     return { bounds: res.nextBounds ?? null, known: true, needsRescan: false };
   }
 

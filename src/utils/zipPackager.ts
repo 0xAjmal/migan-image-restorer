@@ -143,6 +143,236 @@ async function hashBlobEntry(
   };
 }
 
+export const MAX_ZIP_PATH_DEPTH = 4;
+export const MAX_ZIP_PATH_LENGTH = 200;
+export const MAX_NAMING_TEMPLATE_LENGTH = 160;
+export const DEFAULT_NAMING_TEMPLATE = "{name}-restored";
+
+export interface OutputPathTemplateContext {
+  originalName: string;
+  template: string;
+  format: ExportFormat;
+  queueIndex: number;
+  sequenceStart?: number;
+  sequencePad?: number;
+  date?: Date;
+  presetName?: string;
+  width?: number;
+  height?: number;
+}
+
+function formatLocalDateYmd(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Sanitizes a single POSIX path segment (folder name or filename leaf).
+ * Strips control characters, reserved OS characters, leading/trailing whitespace and dots,
+ * and rejects `.` / `..` traversal segments by returning an empty string.
+ */
+export function sanitizePathSegment(segment: string): string {
+  const cleaned = segment
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, "")
+    .trim()
+    .replace(/^\.+|\.+$/g, "")
+    .trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return "";
+  }
+  return cleaned;
+}
+
+function sanitizePresetSlug(presetName?: string): string {
+  if (!presetName) return "custom";
+  const slug = presetName
+    .trim()
+    .toLowerCase()
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, "")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "");
+  return sanitizePathSegment(slug) || "custom";
+}
+
+function sanitizeSourceBaseName(originalName: string): string {
+  const stripped = originalName
+    .replace(/^.*[\\/]/, "")
+    .replace(/\.[^.]+$/, "");
+  return sanitizePathSegment(stripped) || "image";
+}
+
+function fitPathToMaxLength(folders: string[], leaf: string, maxLength: number): string {
+  const dotIdx = leaf.lastIndexOf(".");
+  const hasExt = dotIdx > 0;
+  let stem = hasExt ? leaf.slice(0, dotIdx) : leaf;
+  const ext = hasExt ? leaf.slice(dotIdx) : "";
+
+  const currentFolders = [...folders];
+  const joinPath = (dirs: string[], leafStem: string): string => {
+    const cleanStem = sanitizePathSegment(leafStem) || "image";
+    const fullLeaf = `${cleanStem}${ext}`;
+    return dirs.length > 0 ? `${dirs.join("/")}/${fullLeaf}` : fullLeaf;
+  };
+
+  let candidate = joinPath(currentFolders, stem);
+  if (candidate.length <= maxLength) {
+    return candidate;
+  }
+
+  // First try trimming the leaf stem while preserving at least 8 chars (or full stem if shorter)
+  const dirPrefixLen = currentFolders.length > 0 ? currentFolders.join("/").length + 1 : 0;
+  const minStemLen = Math.min(stem.length, 8);
+  const availForStem = maxLength - dirPrefixLen - ext.length;
+  if (availForStem >= minStemLen) {
+    stem = sanitizePathSegment(stem.slice(0, availForStem)) || "image";
+    candidate = joinPath(currentFolders, stem);
+    if (candidate.length <= maxLength) {
+      return candidate;
+    }
+  }
+
+  // Trim folder segments from the right if directories consume too much budget
+  const reservedLeafLen = Math.max(1, minStemLen) + ext.length;
+  while (currentFolders.length > 0) {
+    const foldersLen = currentFolders.join("/").length + 1;
+    if (foldersLen + reservedLeafLen <= maxLength) break;
+    const excess = foldersLen + reservedLeafLen - maxLength;
+    const lastIdx = currentFolders.length - 1;
+    const last = currentFolders[lastIdx];
+    if (last.length > excess + 1) {
+      const trimmed = sanitizePathSegment(last.slice(0, last.length - excess));
+      if (trimmed) {
+        currentFolders[lastIdx] = trimmed;
+      } else {
+        currentFolders.pop();
+      }
+    } else {
+      currentFolders.pop();
+    }
+  }
+
+  const finalDirLen = currentFolders.length > 0 ? currentFolders.join("/").length + 1 : 0;
+  const maxStemLen = Math.max(1, maxLength - finalDirLen - ext.length);
+  if (stem.length > maxStemLen) {
+    stem = sanitizePathSegment(stem.slice(0, maxStemLen)) || "image".slice(0, maxStemLen);
+  }
+  candidate = joinPath(currentFolders, stem);
+  if (candidate.length <= maxLength) {
+    return candidate;
+  }
+  return candidate.slice(0, maxLength);
+}
+
+/**
+ * Sanitizes an arbitrary relative path into a safe POSIX ZIP entry path:
+ * - normalizes backslashes to `/`
+ * - strips leading `/` and drops empty, `.`, and `..` segments
+ * - sanitizes every folder and leaf segment independently
+ * - caps nesting depth at MAX_ZIP_PATH_DEPTH (4 subfolder levels)
+ * - falls back to `fallbackLeaf` if the leaf segment is empty
+ * - caps total path length at MAX_ZIP_PATH_LENGTH (200 characters)
+ */
+export function sanitizeZipEntryPath(rawPath: string, fallbackLeaf = "image"): string {
+  const normalized = rawPath.replace(/\\/g, "/");
+  const rawParts = normalized.split("/");
+  const rawLeaf = rawParts.length > 0 ? rawParts[rawParts.length - 1] : "";
+  const rawFolders = rawParts.slice(0, -1);
+
+  const folders: string[] = [];
+  for (const part of rawFolders) {
+    const clean = sanitizePathSegment(part);
+    if (clean) {
+      folders.push(clean);
+      if (folders.length >= MAX_ZIP_PATH_DEPTH) {
+        break;
+      }
+    }
+  }
+
+  const cleanLeaf = sanitizePathSegment(rawLeaf) || sanitizePathSegment(fallbackLeaf) || "image";
+  return fitPathToMaxLength(folders, cleanLeaf, MAX_ZIP_PATH_LENGTH);
+}
+
+/**
+ * Extracts only the sanitized leaf filename from a relative POSIX or Windows path.
+ * Used for single-file browser downloads so folder prefixes never leak into the filename.
+ */
+export function extractLeafFilename(path: string, fallback = "image"): string {
+  const normalized = path.replace(/\\/g, "/");
+  const lastSlash = normalized.lastIndexOf("/");
+  const rawLeaf = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+  return sanitizePathSegment(rawLeaf) || sanitizePathSegment(fallback) || "image";
+}
+
+/**
+ * Resolves a dynamic naming template (with optional `/` ZIP subfolder segments)
+ * into a sanitized relative POSIX path with the appropriate format extension.
+ */
+export function buildTemplatedOutputPath(ctx: OutputPathTemplateContext): string {
+  const ext = extensionForFormat(ctx.format);
+  const safeName = sanitizeSourceBaseName(ctx.originalName);
+  const safePreset = sanitizePresetSlug(ctx.presetName);
+  const seqStart = Number.isFinite(ctx.sequenceStart)
+    ? Math.max(0, Math.floor(ctx.sequenceStart as number))
+    : 1;
+  const seqPad = Number.isFinite(ctx.sequencePad)
+    ? Math.max(1, Math.min(6, Math.round(ctx.sequencePad as number)))
+    : 3;
+  const seqValue = String(seqStart + Math.max(0, Math.floor(ctx.queueIndex))).padStart(seqPad, "0");
+  const dateStr = formatLocalDateYmd(ctx.date ?? new Date());
+  const wStr = String(Math.max(0, Math.round(ctx.width ?? 0)));
+  const hStr = String(Math.max(0, Math.round(ctx.height ?? 0)));
+
+  const rawTemplate = (ctx.template ?? "").slice(0, MAX_NAMING_TEMPLATE_LENGTH);
+  const replaced = rawTemplate.replace(/\{(name|seq|date|preset|format|w|h)\}/g, (_match, token: string) => {
+    switch (token) {
+      case "name":
+        return safeName;
+      case "seq":
+        return seqValue;
+      case "date":
+        return dateStr;
+      case "preset":
+        return safePreset;
+      case "format":
+        return ext;
+      case "w":
+        return wStr;
+      case "h":
+        return hStr;
+      default:
+        return "";
+    }
+  });
+
+  const normalized = replaced.replace(/\\/g, "/");
+  const rawParts = normalized.split("/");
+  const rawLeaf = rawParts.length > 0 ? rawParts[rawParts.length - 1] : "";
+  const rawFolders = rawParts.slice(0, -1);
+
+  const folders: string[] = [];
+  for (const part of rawFolders) {
+    const clean = sanitizePathSegment(part);
+    if (clean) {
+      folders.push(clean);
+      if (folders.length >= MAX_ZIP_PATH_DEPTH) {
+        break;
+      }
+    }
+  }
+
+  let leaf = sanitizePathSegment(rawLeaf) || "image";
+  const extSuffix = `.${ext}`;
+  if (!leaf.toLowerCase().endsWith(extSuffix.toLowerCase())) {
+    leaf = `${leaf}${extSuffix}`;
+  }
+
+  return fitPathToMaxLength(folders, leaf, MAX_ZIP_PATH_LENGTH);
+}
+
 /**
  * Produces a deterministic output filename given the original filename, optional suffix, and export format.
  */
@@ -163,8 +393,9 @@ export function buildDeterministicOutputName(
 }
 
 /**
- * Ensures all filenames in a list are unique in a deterministic order.
- * Duplicate names receive `-2`, `-3`, etc. before the file extension.
+ * Ensures all filenames (or relative POSIX paths) in a list are unique in a deterministic order.
+ * Duplicate paths are matched case-insensitively across the full relative path, and `-2`, `-3`, etc.
+ * are inserted before the file extension inside the leaf filename.
  */
 export function deduplicateFilenames(names: string[]): string[] {
   const seen = new Map<string, number>();
@@ -175,14 +406,26 @@ export function deduplicateFilenames(names: string[]): string[] {
       seen.set(key, 1);
       return raw;
     }
-    const dotIdx = raw.lastIndexOf(".");
-    const stem = dotIdx > 0 ? raw.slice(0, dotIdx) : raw;
-    const ext = dotIdx > 0 ? raw.slice(dotIdx) : "";
+    const lastSlash = raw.lastIndexOf("/");
+    const dir = lastSlash >= 0 ? raw.slice(0, lastSlash + 1) : "";
+    const leaf = lastSlash >= 0 ? raw.slice(lastSlash + 1) : raw;
+    const dotIdx = leaf.lastIndexOf(".");
+    const stem = dotIdx > 0 ? leaf.slice(0, dotIdx) : leaf;
+    const ext = dotIdx > 0 ? leaf.slice(dotIdx) : "";
     let nextNum = count + 1;
-    let candidate = `${stem}-${nextNum}${ext}`;
+    const buildCandidate = (num: number): string => {
+      const suffix = `-${num}`;
+      const maxStemLen = MAX_ZIP_PATH_LENGTH - dir.length - suffix.length - ext.length;
+      const trimmedStem =
+        maxStemLen > 0 && stem.length > maxStemLen
+          ? sanitizePathSegment(stem.slice(0, maxStemLen)) || "image"
+          : stem;
+      return `${dir}${trimmedStem}${suffix}${ext}`;
+    };
+    let candidate = buildCandidate(nextNum);
     while (seen.has(candidate.toLowerCase())) {
       nextNum += 1;
-      candidate = `${stem}-${nextNum}${ext}`;
+      candidate = buildCandidate(nextNum);
     }
     seen.set(key, nextNum);
     seen.set(candidate.toLowerCase(), 1);
@@ -215,7 +458,7 @@ export interface ZipEntryInput {
 export async function createZipBlob(entries: ZipEntryInput[], timestamp = new Date()): Promise<Blob> {
   const encoder = new TextEncoder();
   const { dosTime, dosDate } = toDosTimeDate(timestamp);
-  const uniqueNames = deduplicateFilenames(entries.map(e => e.name));
+  const uniqueNames = deduplicateFilenames(entries.map(e => sanitizeZipEntryPath(e.name)));
 
   const localParts: BlobPart[] = [];
   const centralParts: Uint8Array[] = [];

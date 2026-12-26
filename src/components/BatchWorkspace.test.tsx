@@ -9,7 +9,12 @@ import {
   type BatchConfirmKeyEventLike
 } from "./BatchWorkspace";
 
-function makeItem(id: string, name: string, status: BatchQueueItem["status"]): BatchQueueItem {
+function makeItem(
+  id: string,
+  name: string,
+  status: BatchQueueItem["status"],
+  overrides: Partial<BatchQueueItem> = {}
+): BatchQueueItem {
   const file = new File(["img"], name, { type: "image/png" });
   return {
     id,
@@ -19,6 +24,7 @@ function makeItem(id: string, name: string, status: BatchQueueItem["status"]): B
     width: 100,
     height: 100,
     thumbnailUrl: `blob:${id}`,
+    included: true,
     status,
     progress: status === "processing" ? 40 : status === "done" ? 100 : 0,
     stageLabel: status,
@@ -29,7 +35,8 @@ function makeItem(id: string, name: string, status: BatchQueueItem["status"]): B
           outputThumbnailUrl: `blob:out-${id}`
         }
       : {}),
-    ...(status === "error" ? { error: "Decode failed" } : {})
+    ...(status === "error" ? { error: "Decode failed" } : {}),
+    ...overrides
   };
 }
 
@@ -242,6 +249,85 @@ describe("BatchWorkspace step button target size and responsive wrapping", () =>
     expect(iconBtnMatches).toHaveLength(7);
   });
 
+  it("renders Output template summary row and expanded inline naming template builder with live preview", () => {
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      export: {
+        ...DEFAULT_BATCH_RECIPE.export,
+        format: "image/webp",
+        namingTemplate: "{preset}/{name}_{seq}_{w}x{h}",
+        sequenceStart: 5,
+        sequencePad: 3
+      }
+    };
+    const firstItem: BatchQueueItem = {
+      ...makeItem("1", "sneaker-front.jpg", "queued"),
+      width: 1200,
+      height: 900
+    };
+
+    const html = renderToStaticMarkup(
+      <BatchWorkspace
+        items={[firstItem]}
+        recipe={recipe}
+        presets={[
+          {
+            id: "builtin-ecommerce-cutout",
+            name: "E-commerce Cutout",
+            builtIn: true,
+            recipe
+          }
+        ]}
+        activePresetId="builtin-ecommerce-cutout"
+        colorPresets={[]}
+        lutLibrary={[]}
+        onExportRecipeBundle={async () => {}}
+        onImportRecipeBundle={async () => {}}
+        onImportLutFile={async () => {}}
+        engine="wasm"
+        running={false}
+        busy={false}
+        zipping={false}
+        progressPct={null}
+        etaLabel={null}
+        onAddFiles={() => {}}
+        onRemoveItem={() => {}}
+        onRetryItem={() => {}}
+        onRetryFailed={() => {}}
+        onOpenInStudio={() => {}}
+        onPreviewItem={async () => false}
+        onClearQueue={() => {}}
+        onRecipeChange={() => {}}
+        onSelectPreset={() => {}}
+        onSavePreset={() => {}}
+        onDeletePreset={() => {}}
+        onDownloadItem={() => {}}
+        onRunBatch={() => {}}
+        onCancelBatch={() => {}}
+        onDownloadZip={() => {}}
+        onOpenFilePicker={() => {}}
+        initialShowExportControls
+      />
+    );
+
+    // Output summary row
+    expect(html).toContain("<span>Output</span>");
+    expect(html).toContain("{preset}/{name}_{seq}_{w}x{h}");
+    // Naming template input and token chips
+    expect(html).toContain('aria-label="Naming template"');
+    expect(html).toContain("+ Name");
+    expect(html).toContain("+ Seq");
+    expect(html).toContain("+ Date");
+    expect(html).toContain("+ Preset");
+    expect(html).toContain("+ W×H");
+    expect(html).toContain("+ Format");
+    // Sequence controls
+    expect(html).toContain('aria-label="Sequence start"');
+    expect(html).toContain('aria-label="Sequence padding"');
+    // Live ZIP path preview resolves first queued item's name, sequence, preset, and dimensions
+    expect(html).toContain("e-commerce-cutout/sneaker-front_005_1200x900.webp");
+  });
+
   it("applies --target-min-size to .batch-switch via Technique C42 while preserving the 34x19px pill track", () => {
     const switchRule = extractCssRule(styleCss, ".batch-switch");
     expect(switchRule).toMatch(/position\s*:\s*relative/);
@@ -362,5 +448,128 @@ describe("BatchWorkspace untimed clear queue confirmation", () => {
       "utf8"
     );
     expect(source).not.toMatch(/setTimeout\s*\([^)]*setConfirmingClear/);
+  });
+
+  it("exposes Presence Clarity and Dehaze in Batch Color recipe summary and controls", () => {
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      color: {
+        enabled: true,
+        adjustments: {
+          ...DEFAULT_BATCH_RECIPE.color.adjustments,
+          clarity: 34,
+          dehaze: -18
+        }
+      }
+    };
+    const html = renderToStaticMarkup(
+      <BatchWorkspace
+        items={[]}
+        recipe={recipe}
+        presets={[]}
+        activePresetId=""
+        colorPresets={[]}
+        lutLibrary={[]}
+        onExportRecipeBundle={async () => {}}
+        onImportRecipeBundle={async () => {}}
+        onImportLutFile={async () => {}}
+        engine="wasm"
+        running={false}
+        busy={false}
+        zipping={false}
+        progressPct={null}
+        etaLabel={null}
+        onAddFiles={() => {}}
+        onRemoveItem={() => {}}
+        onRetryItem={() => {}}
+        onRetryFailed={() => {}}
+        onOpenInStudio={() => {}}
+        onPreviewItem={async () => false}
+        onClearQueue={() => {}}
+        onRecipeChange={() => {}}
+        onSelectPreset={() => {}}
+        onSavePreset={() => {}}
+        onDeletePreset={() => {}}
+        onDownloadItem={() => {}}
+        onRunBatch={() => {}}
+        onCancelBatch={() => {}}
+        onDownloadZip={() => {}}
+        onOpenFilePicker={() => {}}
+      />
+    );
+    expect(html).toContain("Clarity +34 · Dehaze -18");
+
+    const source = readFileSync(
+      resolve(process.cwd(), "src/components/BatchWorkspace.tsx"),
+      "utf8"
+    );
+    expect(source).toContain('<div className="tone-group-label">Presence</div>');
+    expect(source).toContain('resetBatchAdj("clarity")');
+    expect(source).toContain('resetBatchAdj("dehaze")');
+  });
+});
+
+describe("BatchWorkspace inline selection, status filter bar, and scoped footer actions", () => {
+  it("renders filter bar counts, indeterminate state, row checkboxes, skipped rows, and scoped footer buttons", () => {
+    const items = [
+      makeItem("1", "shoe-01.png", "done", { included: true, appliedRecipeHash: "match" }),
+      makeItem("2", "shoe-02.png", "done", { included: true, appliedRecipeHash: "match" }),
+      makeItem("3", "bottle.webp", "done", { included: true, appliedRecipeHash: "match" }),
+      makeItem("4", "watch.jpg", "queued", { included: true }),
+      makeItem("5", "lifestyle.png", "queued", { included: false }),
+      makeItem("6", "corrupt.png", "error", { included: false })
+    ];
+
+    const html = renderWorkspace(items);
+    expect(html).toContain("4 of 6 selected");
+    expect(html).toContain("All 6");
+    expect(html).toContain("Queued 1");
+    expect(html).toContain("Done 3");
+    expect(html).toContain("Failed 1");
+    expect(html).toContain("Skipped 2");
+    expect(html).toContain("Remove selected");
+    expect(html).toContain('class="batch-checkbox indeterminate"');
+    expect(html).toContain('aria-label="Include shoe-01.png"');
+    expect(html).toContain('aria-label="Include lifestyle.png"');
+    expect(html).toContain('class="batch-status-pill skipped">Skipped</span>');
+    expect(html).toContain('class="batch-row   skipped"');
+    expect(html).toContain("Run selected (4)");
+  });
+
+  it("disables selection checkboxes and Remove selected while batch is running", () => {
+    const items = [
+      makeItem("1", "a.png", "queued", { included: true }),
+      makeItem("2", "b.png", "queued", { included: false })
+    ];
+
+    const html = renderWorkspace(items, { running: true });
+    const rowCheckboxes = Array.from(
+      html.matchAll(/<input\b[^>]*class="[^"]*\bbatch-row-checkbox\b[^"]*"[^>]*>/g),
+      m => m[0]
+    );
+    expect(rowCheckboxes).toHaveLength(2);
+    for (const cb of rowCheckboxes) {
+      expect(cb).toContain("disabled");
+    }
+    const removeSelectedBtn = html.match(
+      /<button\b[^>]*class="[^"]*\bbatch-remove-selected-btn\b[^"]*"[^>]*>/
+    );
+    expect(removeSelectedBtn?.[0]).toContain("disabled");
+  });
+
+  it("disables Run selected and Download ZIP when zero items are included", () => {
+    const items = [
+      makeItem("1", "a.png", "queued", { included: false }),
+      makeItem("2", "b.png", "done", { included: false })
+    ];
+
+    const html = renderWorkspace(items);
+    expect(html).toContain("0 of 2 selected");
+    expect(html).toContain("Run selected (0)");
+    expect(html).toContain("Download ZIP (0 selected)");
+    const runBtn = html.match(/<button\b[^>]*>Run selected \(0\)<\/button>/);
+    const zipBtn = html.match(/<button\b[^>]*>Download ZIP \(0 selected\)<\/button>/);
+    expect(runBtn?.[0]).toContain("disabled");
+    expect(zipBtn?.[0]).toContain("disabled");
   });
 });

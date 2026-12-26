@@ -1522,4 +1522,133 @@ describe("blobToCanvas pixel limit guard", () => {
     expect(imgCanvas.height).toBe(40);
     expect(drawImageSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("trims transient editStates before unpinned snapshots and never evicts pinned checkpoints", () => {
+    const base = makeSession([10_000, 10_000, 10_000], 2);
+    const session: PersistedSession = {
+      ...base,
+      snapshots: [
+        {
+          id: "snap-pinned",
+          name: "Clean sign removal",
+          createdAt: 1_700_000_001_000,
+          pinned: true,
+          width: 800,
+          height: 600,
+          imageBlob: makeBlob(12_000),
+          thumbnailBlob: makeBlob(256, "image/jpeg")
+        },
+        {
+          id: "snap-unpinned-old",
+          name: "Draft warm grade",
+          createdAt: 1_700_000_002_000,
+          pinned: false,
+          width: 800,
+          height: 600,
+          imageBlob: makeBlob(12_000)
+        },
+        {
+          id: "snap-unpinned-new",
+          name: "Latest grade",
+          createdAt: 1_700_000_003_000,
+          pinned: false,
+          width: 800,
+          height: 600,
+          imageBlob: makeBlob(12_000)
+        }
+      ]
+    };
+
+    // Budget allows active edit state (10k) + pinned snapshot (12k) + 1 unpinned snapshot (12k)
+    const { session: trimmed, trimmedHistoryCount, trimmedSnapshotCount } = trimSessionToBudget(
+      session,
+      38_000
+    );
+
+    expect(trimmedHistoryCount).toBe(2);
+    expect(trimmed.editStates.length).toBe(1);
+    expect(trimmedSnapshotCount).toBe(1);
+    expect(trimmed.snapshots?.map(s => s.id)).toEqual(["snap-pinned", "snap-unpinned-new"]);
+
+    // Even under extreme budget pressure (5k), pinned checkpoint MUST survive
+    const { session: extremeTrimmed, trimmedSnapshotCount: extremeSnapTrimmed } = trimSessionToBudget(
+      session,
+      5_000
+    );
+    expect(extremeSnapTrimmed).toBe(2);
+    expect(extremeTrimmed.snapshots?.map(s => s.id)).toEqual(["snap-pinned"]);
+  });
+
+  it("never silently deletes pinned checkpoints during quota fallback and pauses autosave instead", async () => {
+    // Allow 20k max put bytes: active state (8k) + pinned snapshot (16k) = 24k > 20k
+    const { factory } = createMockIndexedDB({ maxPutBytes: 20_000 });
+    const base = makeSession([8_000, 8_000], 1);
+    const session: PersistedSession = {
+      ...base,
+      snapshots: [
+        {
+          id: "snap-pinned",
+          name: "Protected milestone",
+          createdAt: 1_700_000_001_000,
+          pinned: true,
+          width: 800,
+          height: 600,
+          imageBlob: makeBlob(16_000)
+        },
+        {
+          id: "snap-unpinned",
+          name: "Unpinned draft",
+          createdAt: 1_700_000_002_000,
+          pinned: false,
+          width: 800,
+          height: 600,
+          imageBlob: makeBlob(8_000)
+        }
+      ]
+    };
+
+    const res = await saveSessionRecord(session, {
+      indexedDBFactory: factory,
+      budgetBytes: 100_000
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.reason).toBe("quota");
+      expect(res.message).toMatch(/pinned checkpoints/i);
+      expect(res.message).toMatch(/\.kroma/i);
+    }
+  });
+
+  it("extracts reverse-chronological snapshot summaries and counts in extractSessionSummary", () => {
+    const base = makeSession([5_000], 0);
+    const session: PersistedSession = {
+      ...base,
+      snapshots: [
+        {
+          id: "snap-1",
+          name: "Original import",
+          createdAt: 1_700_000_001_000,
+          pinned: true,
+          width: 800,
+          height: 600,
+          imageBlob: makeBlob(4_000)
+        },
+        {
+          id: "snap-2",
+          name: "Warm grade",
+          createdAt: 1_700_000_005_000,
+          pinned: false,
+          width: 800,
+          height: 600,
+          imageBlob: makeBlob(6_000)
+        }
+      ]
+    };
+
+    const summary = extractSessionSummary(session);
+    expect(summary.snapshotCount).toBe(2);
+    expect(summary.pinnedSnapshotCount).toBe(1);
+    expect(summary.snapshots?.map(s => s.id)).toEqual(["snap-2", "snap-1"]);
+    expect(summary.estimatedBytes).toBeGreaterThanOrEqual(5_000 + 4_000 + 6_000);
+  });
 });
