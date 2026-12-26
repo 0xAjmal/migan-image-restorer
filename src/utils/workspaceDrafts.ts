@@ -1,6 +1,18 @@
 import type { WorkspaceTab } from "../types/document";
 
-export type WorkspaceDraftKind = "comparison" | "segment" | "cutout" | "outpaint" | "crop" | "geometry" | "text";
+export type NavigationTarget = WorkspaceTab | "home";
+
+export type WorkspaceDraftKind =
+  | "comparison"
+  | "segment"
+  | "cutout"
+  | "outpaint"
+  | "crop"
+  | "geometry"
+  | "text"
+  | "color"
+  | "annotate"
+  | "redact";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
@@ -27,6 +39,11 @@ export interface WorkspaceDraftInspectionInput {
   textActive: boolean;
   hasSegmentDraft?: boolean;
   canApplySegmentDraft?: boolean;
+  hasColorAdjustments?: boolean;
+  changedColorAdjustmentCount?: number;
+  annotateItemCount?: number;
+  redactRegionCount?: number;
+  activeRedactRegionCount?: number;
 }
 
 export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
@@ -41,6 +58,10 @@ export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
 
 export function getWorkspaceTabLabel(tab: WorkspaceTab): string {
   return WORKSPACE_TAB_LABELS[tab];
+}
+
+export function getNavigationTargetLabel(target: NavigationTarget): string {
+  return target === "home" ? "Homepage" : getWorkspaceTabLabel(target);
 }
 
 export function inspectWorkspaceDraft(
@@ -64,7 +85,7 @@ export function inspectWorkspaceDraft(
     return {
       kind: "comparison",
       title: `Uncommitted ${sourceLabel} result`,
-      description: `You have an uncommitted ${sourceLabel.toLowerCase()} comparison preview. Commit it to document history or discard the preview before switching tabs.`,
+      description: `You have an uncommitted ${sourceLabel.toLowerCase()} comparison preview. Commit it to document history or discard the preview before leaving.`,
       canApply: true
     };
   }
@@ -75,8 +96,8 @@ export function inspectWorkspaceDraft(
       kind: "segment",
       title: "Unapplied object selection",
       description: canApply
-        ? "You have an unapplied object selection draft on the canvas. Apply it to the mask or discard it before switching tabs."
-        : "Your object selection is still encoding. Wait for the preview to finish or discard it before switching tabs.",
+        ? "You have an unapplied object selection draft on the canvas. Apply it to the mask or discard it before leaving."
+        : "Your object selection is still encoding. Wait for the preview to finish or discard it before leaving.",
       canApply
     };
   }
@@ -86,7 +107,7 @@ export function inspectWorkspaceDraft(
       kind: "cutout",
       title: "Uncommitted cutout matte",
       description:
-        "Switching tabs will clear your active background cutout matte and touch-up strokes unless you commit it first.",
+        "Leaving will clear your active background cutout matte and touch-up strokes unless you commit it first.",
       canApply: true
     };
   }
@@ -98,7 +119,7 @@ export function inspectWorkspaceDraft(
       kind: "outpaint",
       title: "Unsaved Outpaint borders",
       description:
-        "Your expanded canvas borders have not been generated yet. Switching tabs will reset the borders and restore the committed image.",
+        "Your expanded canvas borders have not been generated yet. Leaving will reset the borders and restore the committed image.",
       canApply: false
     };
   }
@@ -108,7 +129,7 @@ export function inspectWorkspaceDraft(
       kind: "crop",
       title: "Unapplied crop selection",
       description:
-        "You have an active crop selection on the canvas. Apply the crop or discard it before switching tabs.",
+        "You have an active crop selection on the canvas. Apply the crop or discard it before leaving.",
       canApply: true
     };
   }
@@ -118,7 +139,7 @@ export function inspectWorkspaceDraft(
       kind: "geometry",
       title: "Unapplied geometry transform",
       description:
-        "You have unapplied straighten or perspective changes. Apply the transform or discard it before switching tabs.",
+        "You have unapplied straighten or perspective changes. Apply the transform or discard it before leaving.",
       canApply: true
     };
   }
@@ -128,7 +149,47 @@ export function inspectWorkspaceDraft(
       kind: "text",
       title: "Unapplied text overlay",
       description:
-        "Your text overlay has not been committed to the image yet. Apply the text or discard it before switching tabs.",
+        "Your text overlay has not been committed to the image yet. Apply the text or discard it before leaving.",
+      canApply: true
+    };
+  }
+
+  const annotateCount = input.annotateItemCount ?? 0;
+  if (annotateCount > 0) {
+    return {
+      kind: "annotate",
+      title: "Unapplied annotations",
+      description: `You have ${annotateCount === 1 ? "1 unapplied annotation" : `${annotateCount} unapplied annotations`} on the canvas. Apply or discard before leaving.`,
+      canApply: true
+    };
+  }
+
+  const redactCount = input.redactRegionCount ?? 0;
+  if (redactCount > 0) {
+    const activeRedactCount = input.activeRedactRegionCount ?? redactCount;
+    return {
+      kind: "redact",
+      title: "Unapplied redactions",
+      description:
+        activeRedactCount > 0
+          ? `You have ${activeRedactCount === 1 ? "1 active redaction region" : `${activeRedactCount} active redaction regions`} on the canvas. Apply or discard before leaving.`
+          : "You have staged redaction regions on the canvas that are currently inactive. Discard them or stay to enable and apply.",
+      canApply: activeRedactCount > 0
+    };
+  }
+
+  if (input.hasColorAdjustments) {
+    const count = input.changedColorAdjustmentCount;
+    const summary =
+      typeof count === "number" && count > 0
+        ? count === 1
+          ? "1 unapplied Color & Tone adjustment"
+          : `${count} unapplied Color & Tone adjustments`
+        : "unapplied Color & Tone adjustments";
+    return {
+      kind: "color",
+      title: "Unapplied Color & Tone edits",
+      description: `You have ${summary}. Apply or discard before leaving.`,
       canApply: true
     };
   }
