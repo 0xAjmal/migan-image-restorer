@@ -239,7 +239,7 @@ async function ensureSessions(
     effectiveEngine = ditEngine;
   }
 
-  if (!vaeSession || vaeEngine !== "wasm") {
+  if (!vaeSession || vaeEngine !== effectiveEngine) {
     if (vaeSession) {
       await vaeSession.release().catch(() => undefined);
       vaeSession = null;
@@ -249,12 +249,10 @@ async function ensureSessions(
     postProgress(
       requestId,
       "loading",
-      "Loading DC-AE Decoder (WASM fast INT8)...",
+      `Loading DC-AE FP16 Decoder (${effectiveEngine.toUpperCase()})...`,
       null
     );
-    // Run INT8 DC-AE decoder on WASM: ORT WebGPU lacks fast native ConvInteger/
-    // DynamicQuantizeLinear kernels and stalls with repeated GPU<->CPU fallbacks.
-    const created = await createSessionWithFallback(vaeBuf, "wasm", "DC-AE Decoder");
+    const created = await createSessionWithFallback(vaeBuf, effectiveEngine, "DC-AE FP16 Decoder");
     vaeSession = created.session;
     vaeEngine = created.actualEngine;
   }
@@ -293,6 +291,7 @@ async function handleGenerate(
     NITRO_HIDDEN_DIM
   ]);
 
+  const ditStartedAt = performance.now();
   const totalSteps = NITRO_SCHEDULER.steps;
   try {
     for (let step = 0; step < totalSteps; step++) {
@@ -331,15 +330,18 @@ async function handleGenerate(
   } finally {
     embedTensor.dispose();
   }
+  const ditMs = Math.round(performance.now() - ditStartedAt);
 
   if (isCancelled(requestId)) return;
+  const decodeEngine = vaeEngine ?? activeEngine;
   postProgress(
     requestId,
     "decoding",
-    "Decoding 512×512 image (WASM)...",
+    `Decoding 512×512 image (${decodeEngine.toUpperCase()})...`,
     92
   );
 
+  const decodeStartedAt = performance.now();
   const decodeInput = new ort.Tensor("float32", latents, [b, c, h, w]);
   let decodedTensor: ort.Tensor | undefined;
   let rgba: Uint8ClampedArray;
@@ -351,6 +353,7 @@ async function handleGenerate(
     decodeInput.dispose();
     decodedTensor?.dispose();
   }
+  const decodeMs = Math.round(performance.now() - decodeStartedAt);
 
   if (isCancelled(requestId)) return;
   const elapsedMs = Math.round(performance.now() - startedAt);
@@ -362,6 +365,9 @@ async function handleGenerate(
       height: NITRO_RESOLUTION,
       rgba,
       engineUsed: activeEngine,
+      vaeEngineUsed: decodeEngine,
+      ditMs,
+      decodeMs,
       elapsedMs,
       matchedTokens: encoded.matchedTokens,
       matchedWholeWords: encoded.matchedWholeWords,

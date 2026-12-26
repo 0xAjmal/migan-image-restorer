@@ -167,14 +167,14 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   nitroVae: {
     key: "nitroVae",
     name: "Nitro-E DC-AE Decoder",
-    displayName: "Nitro-E Decoder (INT8)",
-    taskSummary: "Decodes generated 32-channel latents into 512×512 pixels",
-    technicalName: "DC-AE f32c32 INT8",
-    description: "INT8 latent image decoder for Nitro-E generation",
-    approxSize: "~160 MB",
-    label: "DC-AE Decoder INT8 (~160 MB)",
+    displayName: "Nitro-E Decoder (FP16)",
+    taskSummary: "Decodes generated 32-channel latents into 512×512 pixels on WebGPU",
+    technicalName: "DC-AE f32c32 FP16",
+    description: "Native WebGPU FP16 latent image decoder for Nitro-E",
+    approxSize: "~319 MB",
+    label: "DC-AE Decoder FP16 (~319 MB)",
     ...modelManifest.nitroVae,
-    maxBytes: 160_398_443
+    maxBytes: 318_915_997
   }
 };
 

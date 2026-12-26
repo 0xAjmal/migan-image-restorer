@@ -18,6 +18,9 @@ interface NitroResultMeta {
   width: number;
   height: number;
   engineUsed: InferenceEngine;
+  vaeEngineUsed: InferenceEngine;
+  ditMs: number;
+  decodeMs: number;
   elapsedMs: number;
   matchedTokens: number;
   matchedWholeWords: number;
@@ -76,6 +79,9 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
             height,
             rgba,
             engineUsed,
+            vaeEngineUsed,
+            ditMs,
+            decodeMs,
             elapsedMs,
             matchedTokens,
             matchedWholeWords,
@@ -99,6 +105,9 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
                   width,
                   height,
                   engineUsed,
+                  vaeEngineUsed: vaeEngineUsed ?? engineUsed,
+                  ditMs: typeof ditMs === "number" ? ditMs : elapsedMs,
+                  decodeMs: typeof decodeMs === "number" ? decodeMs : 0,
                   elapsedMs,
                   matchedTokens,
                   matchedWholeWords,
@@ -305,7 +314,7 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
           <div className="canvas-foot">
             <span>
               {result
-                ? `Done in ${(result.elapsedMs / 1000).toFixed(1)}s on ${result.engineUsed.toUpperCase()} · ${result.matchedTokens} LUT tokens (${result.matchedWholeWords} whole-word)`
+                ? `DiT: ${(result.ditMs / 1000).toFixed(1)}s (${result.engineUsed.toUpperCase()}) · Decode: ${(result.decodeMs / 1000).toFixed(1)}s (${result.vaeEngineUsed.toUpperCase()}) · ${result.matchedTokens} LUT tokens (${result.matchedWholeWords} whole-word)`
                 : `First run downloads ${formatCacheSize(NITRO_TOTAL_BYTES)} from ${NITRO_HF_REPO} (SHA-256 verified)`}
             </span>
             {result && result.unmatchedWords.length > 0 && (
@@ -365,7 +374,7 @@ export function GenerateWorkspace({ defaultEngine, onOpenInEditor }: GenerateWor
                 onChange={e => setEngine(e.target.value as InferenceEngine)}
                 disabled={running}
               >
-                <option value="webgpu">WebGPU (DiT) + fast decoder</option>
+                <option value="webgpu">WebGPU (DiT + FP16 decoder)</option>
                 <option value="wasm">WASM (CPU fallback)</option>
               </select>
             </label>

@@ -55,8 +55,8 @@
     "sha256": "8b32cc67b7f638ebf09e14341c57680cc1e5b1b940e577b6480bd9cf20adb31c"
   },
   "nitroVae": {
-    "localFile": "dcae_decoder_int8.onnx",
-    "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/bfd1afac1d388f36dbeecb8d4d9c1e6a2a8c1d30/dcae_decoder_int8.onnx",
-    "sha256": "cb6b814d7a6fa1dda52e9c7bd01619b79aa6b87a00bba9e1f87a7f7c2de3f102"
+    "localFile": "dcae_decoder_fp16.onnx",
+    "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/37fed42fe8de15fd7d06d1827074ba78bb3a0909/dcae_decoder_fp16.onnx",
+    "sha256": "3411714e2f498bac4bdd0ed48569a4098b52112c49e5c6035394ae67436ebcc3"
   }
 }
