@@ -4,6 +4,7 @@ export type MetadataPolicy = "strip_gps" | "preserve_all" | "strip_all";
 
 export const DEFAULT_METADATA_POLICY: MetadataPolicy = "strip_gps";
 export const MAX_PERSISTED_METADATA_BYTES = 256 * 1024; // 256 KB per project
+export const MAX_PNG_ZLIB_INFLATE_BYTES = 2 * 1024 * 1024; // 2 MiB per PNG decompression budget
 
 export interface PngTextChunk {
   keyword: string;
@@ -210,16 +211,48 @@ function toArrayBufferSlice(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-async function zlibInflate(compressed: Uint8Array): Promise<Uint8Array | null> {
+async function zlibInflate(
+  compressed: Uint8Array,
+  maxOutputBytes: number = MAX_PNG_ZLIB_INFLATE_BYTES
+): Promise<Uint8Array | null> {
   if (typeof DecompressionStream === "undefined") return null;
+  if (!Number.isFinite(maxOutputBytes) || maxOutputBytes < 0) return null;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   try {
     const stream = new Blob([toArrayBufferSlice(compressed)])
       .stream()
       .pipeThrough(new DecompressionStream("deflate"));
-    const buf = await new Response(stream).arrayBuffer();
-    return new Uint8Array(buf);
+    reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxOutputBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore secondary cancellation errors
+        }
+        return null;
+      }
+      chunks.push(value);
+    }
+    if (chunks.length === 0) return new Uint8Array(0);
+    return chunks.length === 1 ? chunks[0] : concatUint8Arrays(chunks);
   } catch {
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore secondary cancellation errors on already-errored streams
+      }
+    }
     return null;
+  } finally {
+    reader?.releaseLock();
   }
 }
 
@@ -341,13 +374,47 @@ function readTiffHeader(tiff: Uint8Array): { le: boolean; ifd0Offset: number } |
   return { le, ifd0Offset };
 }
 
+const MAX_IFD_ENTRIES = 512;
+const MAX_EXIF_PARSE_BYTES = 1024 * 1024; // 1 MiB cumulative value budget
+const MAX_IFD_NODES = 16;
+const MAX_SERIALIZED_EXIF_BYTES = 512 * 1024; // 512 KiB output cap
+
+interface ExifParseBudget {
+  usedBytes: number;
+  maxBytes: number;
+  exceeded: boolean;
+}
+
+interface IfdTraversalState {
+  visitedOffsets: Set<number>;
+  nodeCount: number;
+  maxNodes: number;
+  budget: ExifParseBudget;
+}
+
+function createExifParseBudget(tiffLength: number): ExifParseBudget {
+  return {
+    usedBytes: 0,
+    maxBytes: Math.min(Math.max(tiffLength * 2, 0), MAX_EXIF_PARSE_BYTES),
+    exceeded: false
+  };
+}
+
 function parseIfdEntries(
   tiff: Uint8Array,
   ifdOffset: number,
-  le: boolean
+  le: boolean,
+  options?: { budget?: ExifParseBudget; copyValues?: boolean }
 ): { entries: RawIfdEntry[]; nextIfdOffset: number } | null {
   if (ifdOffset < 8 || ifdOffset + 2 > tiff.length) return null;
+  const budget = options?.budget ?? createExifParseBudget(tiff.length);
+  const copyValues = options?.copyValues ?? true;
+
   const count = readU16(tiff, ifdOffset, le);
+  if (count > MAX_IFD_ENTRIES) {
+    budget.exceeded = true;
+    return null;
+  }
   const tableEnd = ifdOffset + 2 + count * 12;
   if (tableEnd > tiff.length) return null;
 
@@ -361,14 +428,24 @@ function parseIfdEntries(
     if (!typeSize || valueCount > 0x01000000) continue;
 
     const totalSize = valueCount * typeSize;
-    let valueBytes: Uint8Array;
+    let valueStart: number;
     if (totalSize <= 4) {
-      valueBytes = tiff.slice(entryOffset + 8, entryOffset + 8 + totalSize);
+      valueStart = entryOffset + 8;
     } else {
       const valueOffset = readU32(tiff, entryOffset + 8, le);
       if (valueOffset < 8 || valueOffset + totalSize > tiff.length) continue;
-      valueBytes = tiff.slice(valueOffset, valueOffset + totalSize);
+      valueStart = valueOffset;
     }
+
+    if (budget.usedBytes + totalSize > budget.maxBytes) {
+      budget.exceeded = true;
+      return null;
+    }
+    budget.usedBytes += totalSize;
+
+    const valueBytes = copyValues
+      ? tiff.slice(valueStart, valueStart + totalSize)
+      : tiff.subarray(valueStart, valueStart + totalSize);
 
     entries.push({ tag, type, count: valueCount, valueBytes });
   }
@@ -415,7 +492,12 @@ export function parseExifTiff(tiff: Uint8Array): ParsedExifSummary {
   const header = readTiffHeader(tiff);
   if (!header) return { hasGps: false, valid: false };
 
-  const ifd0 = parseIfdEntries(tiff, header.ifd0Offset, header.le);
+  const budget = createExifParseBudget(tiff.length);
+  const visitedOffsets = new Set<number>([header.ifd0Offset]);
+  const ifd0 = parseIfdEntries(tiff, header.ifd0Offset, header.le, {
+    budget,
+    copyValues: false
+  });
   if (!ifd0) return { hasGps: false, valid: false };
 
   const result: ParsedExifSummary = { hasGps: false, valid: true };
@@ -444,10 +526,14 @@ export function parseExifTiff(tiff: Uint8Array): ParsedExifSummary {
         result.copyright = readEntryAscii(entry);
         break;
       case 0x8769:
-        exifIfdOffset = readEntryU32(entry, header.le);
+        if (exifIfdOffset === undefined) {
+          exifIfdOffset = readEntryU32(entry, header.le);
+        }
         break;
       case 0x8825:
-        gpsIfdOffset = readEntryU32(entry, header.le);
+        if (gpsIfdOffset === undefined) {
+          gpsIfdOffset = readEntryU32(entry, header.le);
+        }
         result.hasGps = true;
         break;
       default:
@@ -455,8 +541,13 @@ export function parseExifTiff(tiff: Uint8Array): ParsedExifSummary {
     }
   }
 
-  if (exifIfdOffset !== undefined) {
-    const exifIfd = parseIfdEntries(tiff, exifIfdOffset, header.le);
+  if (exifIfdOffset !== undefined && !visitedOffsets.has(exifIfdOffset)) {
+    visitedOffsets.add(exifIfdOffset);
+    const exifIfd = parseIfdEntries(tiff, exifIfdOffset, header.le, {
+      budget,
+      copyValues: false
+    });
+    if (budget.exceeded) return { hasGps: false, valid: false };
     if (exifIfd) {
       let createDate: string | undefined;
       for (const entry of exifIfd.entries) {
@@ -493,8 +584,13 @@ export function parseExifTiff(tiff: Uint8Array): ParsedExifSummary {
     result.dateTaken = dateTimeFallback;
   }
 
-  if (gpsIfdOffset !== undefined) {
-    const gpsIfd = parseIfdEntries(tiff, gpsIfdOffset, header.le);
+  if (gpsIfdOffset !== undefined && !visitedOffsets.has(gpsIfdOffset)) {
+    visitedOffsets.add(gpsIfdOffset);
+    const gpsIfd = parseIfdEntries(tiff, gpsIfdOffset, header.le, {
+      budget,
+      copyValues: false
+    });
+    if (budget.exceeded) return { hasGps: false, valid: false };
     if (gpsIfd) {
       result.hasGps = gpsIfd.entries.length > 0;
     }
@@ -514,19 +610,35 @@ function buildSubIfdNode(
   tiff: Uint8Array,
   offset: number,
   le: boolean,
-  depth = 0
+  state: IfdTraversalState,
+  depth = 0,
+  allowInterop = false
 ): BuiltIfdNode | null {
-  if (depth > 3) return null;
-  const parsed = parseIfdEntries(tiff, offset, le);
+  if (depth > 3 || state.nodeCount >= state.maxNodes || state.visitedOffsets.has(offset)) {
+    return null;
+  }
+  state.visitedOffsets.add(offset);
+  state.nodeCount += 1;
+
+  const parsed = parseIfdEntries(tiff, offset, le, {
+    budget: state.budget,
+    copyValues: true
+  });
   if (!parsed) return null;
 
   const entries: BuiltIfdNode["entries"] = [];
+  let hasInteropSubIfd = false;
   for (const entry of parsed.entries) {
     if (entry.tag === 0xa005) {
-      // Interop IFD pointer inside Exif Sub-IFD
+      // Interop IFD pointer inside Exif Sub-IFD (at most one per Exif sub-IFD)
+      if (!allowInterop || hasInteropSubIfd) {
+        continue;
+      }
+      hasInteropSubIfd = true;
       const subOffset = readEntryU32(entry, le);
       if (subOffset !== undefined) {
-        const child = buildSubIfdNode(tiff, subOffset, le, depth + 1);
+        const child = buildSubIfdNode(tiff, subOffset, le, state, depth + 1, false);
+        if (state.budget.exceeded) return null;
         if (child && child.entries.length > 0) {
           entries.push({ kind: "subifd", tag: entry.tag, child });
         }
@@ -546,7 +658,11 @@ function buildSubIfdNode(
   return { entries };
 }
 
-function serializeIfdTree(root: BuiltIfdNode, le: boolean): Uint8Array {
+function serializeIfdTree(
+  root: BuiltIfdNode,
+  le: boolean,
+  maxOutputBytes = MAX_SERIALIZED_EXIF_BYTES
+): Uint8Array {
   // Two-pass layout: compute offsets for each IFD table and its out-of-line data
   interface PlannedIfd {
     node: BuiltIfdNode;
@@ -557,10 +673,17 @@ function serializeIfdTree(root: BuiltIfdNode, le: boolean): Uint8Array {
 
   let cursor = 8; // 8-byte TIFF header
 
+  function assertOutputBudget(): void {
+    if (cursor > maxOutputBytes) {
+      throw new Error("Sanitized EXIF payload exceeds maximum output size.");
+    }
+  }
+
   function planNode(node: BuiltIfdNode): PlannedIfd {
     const tableOffset = cursor;
     const tableSize = 2 + node.entries.length * 12 + 4;
     cursor += tableSize;
+    assertOutputBudget();
 
     const dataOffsets = new Map<number, number>();
     const childPlans = new Map<number, PlannedIfd>();
@@ -571,6 +694,7 @@ function serializeIfdTree(root: BuiltIfdNode, le: boolean): Uint8Array {
         if ((cursor & 1) !== 0) cursor += 1;
         dataOffsets.set(i, cursor);
         cursor += entry.valueBytes.length;
+        assertOutputBudget();
       }
     }
 
@@ -578,6 +702,7 @@ function serializeIfdTree(root: BuiltIfdNode, le: boolean): Uint8Array {
       const entry = node.entries[i];
       if (entry.kind === "subifd") {
         if ((cursor & 1) !== 0) cursor += 1;
+        assertOutputBudget();
         childPlans.set(i, planNode(entry.child));
       }
     }
@@ -643,23 +768,44 @@ export function sanitizeExifTiff(
   if (!header) {
     throw new Error("Malformed EXIF TIFF header.");
   }
-  const ifd0 = parseIfdEntries(tiff, header.ifd0Offset, header.le);
+
+  const budget = createExifParseBudget(tiff.length);
+  const traversalState: IfdTraversalState = {
+    visitedOffsets: new Set<number>([header.ifd0Offset]),
+    nodeCount: 1,
+    maxNodes: MAX_IFD_NODES,
+    budget
+  };
+
+  const ifd0 = parseIfdEntries(tiff, header.ifd0Offset, header.le, {
+    budget,
+    copyValues: true
+  });
   if (!ifd0) {
+    if (budget.exceeded) {
+      throw new Error("EXIF metadata exceeds safety budget.");
+    }
     throw new Error("Malformed EXIF IFD0 table.");
   }
 
   const rootEntries: BuiltIfdNode["entries"] = [];
   let hasOrientation = false;
+  let hasExifSubIfd = false;
+  let hasGpsSubIfd = false;
 
   for (const entry of ifd0.entries) {
     if (entry.tag === 0x8825) {
-      // GPSInfoIFDPointer
-      if (options.stripGps) {
+      // GPSInfoIFDPointer (at most one in IFD0)
+      if (options.stripGps || hasGpsSubIfd) {
         continue;
       }
+      hasGpsSubIfd = true;
       const gpsOffset = readEntryU32(entry, header.le);
       if (gpsOffset !== undefined) {
-        const gpsNode = buildSubIfdNode(tiff, gpsOffset, header.le, 1);
+        const gpsNode = buildSubIfdNode(tiff, gpsOffset, header.le, traversalState, 1, false);
+        if (budget.exceeded) {
+          throw new Error("EXIF metadata exceeds safety budget.");
+        }
         if (gpsNode && gpsNode.entries.length > 0) {
           rootEntries.push({ kind: "subifd", tag: 0x8825, child: gpsNode });
         }
@@ -668,10 +814,17 @@ export function sanitizeExifTiff(
     }
 
     if (entry.tag === 0x8769) {
-      // ExifIFDPointer
+      // ExifIFDPointer (at most one in IFD0)
+      if (hasExifSubIfd) {
+        continue;
+      }
+      hasExifSubIfd = true;
       const exifOffset = readEntryU32(entry, header.le);
       if (exifOffset !== undefined) {
-        const exifNode = buildSubIfdNode(tiff, exifOffset, header.le, 1);
+        const exifNode = buildSubIfdNode(tiff, exifOffset, header.le, traversalState, 1, true);
+        if (budget.exceeded) {
+          throw new Error("EXIF metadata exceeds safety budget.");
+        }
         if (exifNode && exifNode.entries.length > 0) {
           rootEntries.push({ kind: "subifd", tag: 0x8769, child: exifNode });
         }
@@ -703,7 +856,8 @@ export function sanitizeExifTiff(
   }
 
   rootEntries.sort((a, b) => a.tag - b.tag);
-  return serializeIfdTree({ entries: rootEntries }, header.le);
+  const maxOutputBytes = Math.min(Math.max(tiff.length * 2, 4096), MAX_SERIALIZED_EXIF_BYTES);
+  return serializeIfdTree({ entries: rootEntries }, header.le, maxOutputBytes);
 }
 
 // ============================================================================
@@ -835,7 +989,7 @@ function parseIptcIimBlock(block: Uint8Array, out: ParsedIptcSummary): void {
 }
 
 // ============================================================================
-// XMP Lightweight Parsing & GPS Scrubbing
+// XMP Namespace-Aware Parsing & Fail-Closed GPS Scrubbing
 // ============================================================================
 
 interface ParsedXmpSummary {
@@ -846,10 +1000,348 @@ interface ParsedXmpSummary {
   hasGps: boolean;
 }
 
+const EXIF_XMP_NAMESPACE_URIS = new Set([
+  "http://ns.adobe.com/exif/1.0",
+  "http://ns.adobe.com/exif/1.0/aux",
+  "http://cipa.jp/exif/1.0"
+]);
+
+const XML_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]*(?::[A-Za-z_][A-Za-z0-9_.-]*)?$/;
+const GPS_LOCAL_NAME_RE = /^GPS[A-Za-z0-9_.-]*$/i;
+const RESIDUAL_XMP_GPS_TOKEN_RE =
+  /(?:<\/?(?:[A-Za-z_][A-Za-z0-9_.-]*:)?GPS[A-Za-z0-9_.-]*(?=[\s/>])|(?:^|[\s])(?:[A-Za-z_][A-Za-z0-9_.-]*:)?GPS[A-Za-z0-9_.-]*\s*=)/i;
+
+function normalizeXmlNamespaceUri(uri: string): string {
+  return uri.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function splitXmlQName(qname: string): { prefix: string | null; localName: string } {
+  const colonIdx = qname.indexOf(":");
+  if (colonIdx === -1) {
+    return { prefix: null, localName: qname };
+  }
+  return {
+    prefix: qname.slice(0, colonIdx),
+    localName: qname.slice(colonIdx + 1)
+  };
+}
+
+function isXmlWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+}
+
+function isXmlNameChar(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 65 && c <= 90) || // A-Z
+    (c >= 97 && c <= 122) || // a-z
+    (c >= 48 && c <= 57) || // 0-9
+    ch === "_" ||
+    ch === "-" ||
+    ch === "." ||
+    ch === ":"
+  );
+}
+
+interface ParsedXmlAttr {
+  name: string;
+  quote: '"' | "'";
+  value: string;
+  raw: string;
+}
+
+interface XmpScopeFrame {
+  tagName: string;
+  isGpsSubtree: boolean;
+  exifPrefixes: Set<string>;
+  defaultNsIsExif: boolean;
+}
+
+interface XmpScanResult {
+  valid: boolean;
+  hasGps: boolean;
+  scrubbedXml?: string;
+}
+
+/**
+ * Deterministic, single-pass, namespace-aware XML scanner for XMP packets.
+ * Works identically in browsers and Node/Vitest without DOMParser dependency.
+ * Validates tag nesting, attribute quoting, and comments/PIs/CDATA, resolves
+ * scoped xmlns bindings to EXIF/AUX namespaces, detects GPS nodes/attributes,
+ * and emits a GPS-scrubbed XML string when valid.
+ */
+function scanAndScrubXmpXml(xml: string, emitScrubbed: boolean): XmpScanResult {
+  const len = xml.length;
+  let pos = 0;
+  // Skip optional UTF-8 BOM
+  if (len > 0 && xml.charCodeAt(0) === 0xfeff) {
+    pos = 1;
+  }
+
+  const stack: XmpScopeFrame[] = [];
+  const baseExifPrefixes = new Set<string>(["exif"]);
+  let sawRootElement = false;
+  let hasGps = false;
+  const out: string[] = [];
+
+  const inGpsSubtree = (): boolean => stack.length > 0 && stack[stack.length - 1].isGpsSubtree;
+
+  while (pos < len) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) {
+      const trailingText = xml.slice(pos);
+      if (stack.length === 0 && trailingText.trim().length > 0) {
+        return { valid: false, hasGps };
+      }
+      if (emitScrubbed && !inGpsSubtree()) {
+        out.push(trailingText);
+      }
+      pos = len;
+      break;
+    }
+
+    if (lt > pos) {
+      const textChunk = xml.slice(pos, lt);
+      if (stack.length === 0 && textChunk.trim().length > 0) {
+        return { valid: false, hasGps };
+      }
+      if (emitScrubbed && !inGpsSubtree()) {
+        out.push(textChunk);
+      }
+      pos = lt;
+    }
+
+    // Comment: <!-- ... -->
+    if (xml.startsWith("<!--", pos)) {
+      const end = xml.indexOf("-->", pos + 4);
+      if (end === -1) return { valid: false, hasGps };
+      const commentRaw = xml.slice(pos, end + 3);
+      if (RESIDUAL_XMP_GPS_TOKEN_RE.test(commentRaw)) {
+        hasGps = true;
+      }
+      if (emitScrubbed && !inGpsSubtree() && !RESIDUAL_XMP_GPS_TOKEN_RE.test(commentRaw)) {
+        out.push(commentRaw);
+      }
+      pos = end + 3;
+      continue;
+    }
+
+    // CDATA: <![CDATA[ ... ]]>
+    if (xml.startsWith("<![CDATA[", pos)) {
+      const end = xml.indexOf("]]>", pos + 9);
+      if (end === -1) return { valid: false, hasGps };
+      if (emitScrubbed && !inGpsSubtree()) {
+        out.push(xml.slice(pos, end + 3));
+      }
+      pos = end + 3;
+      continue;
+    }
+
+    // Processing Instruction: <? ... ?> (e.g. <?xpacket ...?>)
+    if (xml.startsWith("<?", pos)) {
+      const end = xml.indexOf("?>", pos + 2);
+      if (end === -1) return { valid: false, hasGps };
+      if (emitScrubbed && !inGpsSubtree()) {
+        out.push(xml.slice(pos, end + 2));
+      }
+      pos = end + 2;
+      continue;
+    }
+
+    // Disallow DOCTYPE / ENTITY / other <! declarations in XMP (fail closed)
+    if (xml.startsWith("<!", pos)) {
+      return { valid: false, hasGps };
+    }
+
+    // Closing tag: </name>
+    if (xml.startsWith("</", pos)) {
+      let cur = pos + 2;
+      const nameStart = cur;
+      while (cur < len && isXmlNameChar(xml[cur])) cur++;
+      const closeName = xml.slice(nameStart, cur);
+      if (!closeName || !XML_NAME_RE.test(closeName)) {
+        return { valid: false, hasGps };
+      }
+      while (cur < len && isXmlWhitespace(xml[cur])) cur++;
+      if (cur >= len || xml[cur] !== ">") {
+        return { valid: false, hasGps };
+      }
+      const top = stack.pop();
+      if (!top || top.tagName !== closeName) {
+        return { valid: false, hasGps };
+      }
+      if (emitScrubbed && !top.isGpsSubtree) {
+        out.push(xml.slice(pos, cur + 1));
+      }
+      pos = cur + 1;
+      continue;
+    }
+
+    // Opening or self-closing tag: <name ... > or <name ... />
+    let cur = pos + 1;
+    const nameStart = cur;
+    while (cur < len && isXmlNameChar(xml[cur])) cur++;
+    const tagName = xml.slice(nameStart, cur);
+    if (!tagName || !XML_NAME_RE.test(tagName)) {
+      return { valid: false, hasGps };
+    }
+
+    const attrs: ParsedXmlAttr[] = [];
+    let selfClosing = false;
+    let closedTag = false;
+
+    while (cur < len) {
+      const wsStart = cur;
+      while (cur < len && isXmlWhitespace(xml[cur])) cur++;
+      if (cur >= len) return { valid: false, hasGps };
+
+      if (xml[cur] === ">") {
+        closedTag = true;
+        cur += 1;
+        break;
+      }
+      if (xml[cur] === "/" && cur + 1 < len && xml[cur + 1] === ">") {
+        selfClosing = true;
+        closedTag = true;
+        cur += 2;
+        break;
+      }
+
+      // Attributes must be separated from tag name or prior attribute by whitespace
+      if (cur === wsStart) {
+        return { valid: false, hasGps };
+      }
+
+      const attrNameStart = cur;
+      while (cur < len && isXmlNameChar(xml[cur])) cur++;
+      const attrName = xml.slice(attrNameStart, cur);
+      if (!attrName || !XML_NAME_RE.test(attrName)) {
+        return { valid: false, hasGps };
+      }
+
+      while (cur < len && isXmlWhitespace(xml[cur])) cur++;
+      if (cur >= len || xml[cur] !== "=") {
+        return { valid: false, hasGps };
+      }
+      cur += 1; // consume '='
+      while (cur < len && isXmlWhitespace(xml[cur])) cur++;
+      if (cur >= len || (xml[cur] !== '"' && xml[cur] !== "'")) {
+        return { valid: false, hasGps };
+      }
+
+      const quote = xml[cur] as '"' | "'";
+      cur += 1;
+      const valStart = cur;
+      const valEnd = xml.indexOf(quote, cur);
+      if (valEnd === -1) {
+        return { valid: false, hasGps };
+      }
+      const value = xml.slice(valStart, valEnd);
+      cur = valEnd + 1;
+      attrs.push({
+        name: attrName,
+        quote,
+        value,
+        raw: xml.slice(wsStart, cur)
+      });
+    }
+
+    if (!closedTag) {
+      return { valid: false, hasGps };
+    }
+
+    sawRootElement = true;
+
+    // Resolve namespace bindings declared on this element
+    const parentFrame = stack.length > 0 ? stack[stack.length - 1] : null;
+    let exifPrefixes = parentFrame ? parentFrame.exifPrefixes : baseExifPrefixes;
+    let defaultNsIsExif = parentFrame ? parentFrame.defaultNsIsExif : false;
+    let clonedPrefixes = false;
+
+    for (const attr of attrs) {
+      if (attr.name === "xmlns") {
+        defaultNsIsExif = EXIF_XMP_NAMESPACE_URIS.has(normalizeXmlNamespaceUri(attr.value));
+      } else if (attr.name.startsWith("xmlns:")) {
+        const boundPrefix = attr.name.slice(6);
+        if (boundPrefix) {
+          const isExifNs = EXIF_XMP_NAMESPACE_URIS.has(normalizeXmlNamespaceUri(attr.value));
+          if (isExifNs !== exifPrefixes.has(boundPrefix)) {
+            if (!clonedPrefixes) {
+              exifPrefixes = new Set(exifPrefixes);
+              clonedPrefixes = true;
+            }
+            if (isExifNs) {
+              exifPrefixes.add(boundPrefix);
+            } else {
+              exifPrefixes.delete(boundPrefix);
+            }
+          }
+        }
+      }
+    }
+
+    const { prefix: tagPrefix, localName: tagLocalName } = splitXmlQName(tagName);
+    const tagIsGps =
+      GPS_LOCAL_NAME_RE.test(tagLocalName) &&
+      ((tagPrefix !== null && exifPrefixes.has(tagPrefix)) ||
+        (tagPrefix === null && defaultNsIsExif));
+
+    if (tagIsGps) {
+      hasGps = true;
+    }
+
+    const elemInGpsSubtree = inGpsSubtree() || tagIsGps;
+
+    const keptAttrs: ParsedXmlAttr[] = [];
+    for (const attr of attrs) {
+      const { prefix: attrPrefix, localName: attrLocalName } = splitXmlQName(attr.name);
+      const attrIsGps =
+        attrPrefix !== null &&
+        exifPrefixes.has(attrPrefix) &&
+        GPS_LOCAL_NAME_RE.test(attrLocalName);
+      if (attrIsGps) {
+        hasGps = true;
+      } else if (emitScrubbed && !elemInGpsSubtree) {
+        keptAttrs.push(attr);
+      }
+    }
+
+    if (emitScrubbed && !elemInGpsSubtree) {
+      out.push("<", tagName);
+      for (const attr of keptAttrs) {
+        out.push(attr.raw);
+      }
+      out.push(selfClosing ? "/>" : ">");
+    }
+
+    if (!selfClosing) {
+      stack.push({
+        tagName,
+        isGpsSubtree: elemInGpsSubtree,
+        exifPrefixes,
+        defaultNsIsExif
+      });
+    }
+
+    pos = cur;
+  }
+
+  if (!sawRootElement || stack.length > 0) {
+    return { valid: false, hasGps };
+  }
+
+  return {
+    valid: true,
+    hasGps,
+    scrubbedXml: emitScrubbed ? out.join("") : undefined
+  };
+}
+
 function parseXmpPacket(xmpBytes: Uint8Array): ParsedXmpSummary {
   const xml = textDecoderUtf8.decode(xmpBytes);
+  const scan = scanAndScrubXmpXml(xml, false);
   const result: ParsedXmpSummary = {
-    hasGps: /exif:GPS[A-Za-z0-9]+/i.test(xml)
+    hasGps: scan.hasGps || RESIDUAL_XMP_GPS_TOKEN_RE.test(xml)
   };
 
   const creatorMatch = /<dc:creator[\s\S]*?<rdf:li[^>]*>([^<]+)<\/rdf:li>/i.exec(xml);
@@ -860,31 +1352,78 @@ function parseXmpPacket(xmpBytes: Uint8Array): ParsedXmpSummary {
 
   const creditMatch =
     /<photoshop:Credit[^>]*>([^<]+)<\/photoshop:Credit>/i.exec(xml) ??
-    /photoshop:Credit="([^"]+)"/i.exec(xml);
-  if (creditMatch) result.credit = sanitizeCleanText(creditMatch[1]);
+    /photoshop:Credit\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(xml);
+  if (creditMatch) result.credit = sanitizeCleanText(creditMatch[1] ?? creditMatch[2] ?? "");
 
   const dateMatch =
-    /<exif:DateTimeOriginal[^>]*>([^<]+)<\/exif:DateTimeOriginal>/i.exec(xml) ??
-    /exif:DateTimeOriginal="([^"]+)"/i.exec(xml) ??
+    /<[A-Za-z_][A-Za-z0-9_.-]*:DateTimeOriginal[^>]*>([^<]+)<\/[A-Za-z_][A-Za-z0-9_.-]*:DateTimeOriginal>/i.exec(
+      xml
+    ) ??
+    /[A-Za-z_][A-Za-z0-9_.-]*:DateTimeOriginal\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(xml) ??
     /<xmp:CreateDate[^>]*>([^<]+)<\/xmp:CreateDate>/i.exec(xml) ??
-    /xmp:CreateDate="([^"]+)"/i.exec(xml);
+    /xmp:CreateDate\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(xml);
   if (dateMatch) {
-    result.dateTaken = sanitizeCleanText(dateMatch[1]).replace("T", " ").replace(/Z$/, "");
+    result.dateTaken = sanitizeCleanText(dateMatch[1] ?? dateMatch[2] ?? "")
+      .replace("T", " ")
+      .replace(/Z$/, "");
   }
 
   return result;
 }
 
-export function scrubXmpGps(xmpBytes: Uint8Array): Uint8Array {
+export function scrubXmpGps(xmpBytes: Uint8Array): Uint8Array | undefined {
   const xml = textDecoderUtf8.decode(xmpBytes);
-  const scrubbed = xml
-    // Remove <exif:GPS...>...</exif:GPS...> elements
-    .replace(/<exif:GPS[A-Za-z0-9]+[^>]*>[\s\S]*?<\/exif:GPS[A-Za-z0-9]+>/gi, "")
-    // Remove self-closing <exif:GPS.../> elements
-    .replace(/<exif:GPS[A-Za-z0-9]+[^>]*\/>/gi, "")
-    // Remove exif:GPS...="..." attributes
-    .replace(/\s+exif:GPS[A-Za-z0-9]+="[^"]*"/gi, "");
-  return textEncoder.encode(scrubbed);
+  const scan = scanAndScrubXmpXml(xml, true);
+  if (!scan.valid || scan.scrubbedXml === undefined) {
+    return undefined;
+  }
+  if (RESIDUAL_XMP_GPS_TOKEN_RE.test(scan.scrubbedXml)) {
+    return undefined;
+  }
+  return textEncoder.encode(scan.scrubbedXml);
+}
+
+// ============================================================================
+// PNG Text Chunk Allowlist & GPS / Raw Profile Detection
+// ============================================================================
+
+const SAFE_PNG_TEXT_KEYWORDS = new Set([
+  "author",
+  "copyright",
+  "description",
+  "title",
+  "software",
+  "creation time",
+  "comment"
+]);
+
+const PNG_TEXT_GPS_KEYWORD_RE =
+  /^(?:raw profile type (?:exif|xmp|app1)|xml:com\.adobe\.xmp)$|(?:^|[:._-])gps[a-z0-9_-]*$/i;
+
+const PNG_TEXT_GPS_CONTENT_RE =
+  /(?:^|[\s<:/])(?:[A-Za-z_][A-Za-z0-9_.-]*:)?GPS(?:Latitude|Longitude|Altitude|Position|DateStamp|TimeStamp|MapDatum|ImgDirection|Speed|Track|Dest|AreaInformation|ProcessingMethod|VersionID|Satellites|Status|MeasureMode|DOP|Differential|HPositioningError)[A-Za-z0-9_]*\b|raw profile type (?:exif|xmp)|xml:com\.adobe\.xmp/i;
+
+function pngTextChunkMayContainGps(chunk: PngTextChunk): boolean {
+  const normalizedKeyword = chunk.keyword.trim().toLowerCase();
+  if (PNG_TEXT_GPS_KEYWORD_RE.test(normalizedKeyword)) {
+    return true;
+  }
+  if (PNG_TEXT_GPS_CONTENT_RE.test(chunk.text)) {
+    return true;
+  }
+  return false;
+}
+
+function filterSafePngTextChunks(chunks?: PngTextChunk[]): PngTextChunk[] | undefined {
+  if (!chunks || chunks.length === 0) return undefined;
+  const filtered = chunks.filter((chunk) => {
+    const normalizedKeyword = chunk.keyword.trim().toLowerCase();
+    if (!SAFE_PNG_TEXT_KEYWORDS.has(normalizedKeyword)) {
+      return false;
+    }
+    return !pngTextChunkMayContainGps(chunk);
+  });
+  return filtered.length > 0 ? filtered : undefined;
 }
 
 // ============================================================================
@@ -985,7 +1524,8 @@ function buildSummary(parts: {
     attribution = creator || rights || undefined;
   }
 
-  const hasGps = Boolean(exifParsed?.hasGps || xmpParsed?.hasGps);
+  const hasPngTextGps = Boolean(parts.pngTextChunks?.some(pngTextChunkMayContainGps));
+  const hasGps = Boolean(exifParsed?.hasGps || xmpParsed?.hasGps || hasPngTextGps);
 
   return {
     summary: {
@@ -1153,6 +1693,7 @@ async function extractPngMetadata(bytes: Uint8Array): Promise<ExtractedMetadata>
   let iccName: string | undefined;
   const pngTextChunks: PngTextChunk[] = [];
   let malformed = false;
+  let remainingInflateBytes = MAX_PNG_ZLIB_INFLATE_BYTES;
 
   let pos = 8; // Skip PNG signature
   while (pos + 12 <= bytes.length) {
@@ -1174,12 +1715,14 @@ async function extractPngMetadata(bytes: Uint8Array): Promise<ExtractedMetadata>
     } else if (type === "iCCP" && !icc) {
       const nulIdx = data.indexOf(0);
       if (nulIdx > 0 && nulIdx + 2 <= data.length) {
-        iccName = sanitizeCleanText(readAscii(data, 0, nulIdx));
+        const parsedIccName = sanitizeCleanText(readAscii(data, 0, nulIdx));
         const compressionMethod = data[nulIdx + 1];
         if (compressionMethod === 0) {
-          const inflated = await zlibInflate(data.subarray(nulIdx + 2));
+          const inflated = await zlibInflate(data.subarray(nulIdx + 2), remainingInflateBytes);
           if (inflated && inflated.length > 0) {
+            remainingInflateBytes -= inflated.length;
             icc = inflated;
+            iccName = parsedIccName;
           } else {
             malformed = true;
           }
@@ -1206,11 +1749,19 @@ async function extractPngMetadata(bytes: Uint8Array): Promise<ExtractedMetadata>
           if (nul3 >= 0) {
             let textBytes: Uint8Array | null = data.subarray(nul3 + 1);
             if (compFlag === 1 && compMethod === 0) {
-              textBytes = await zlibInflate(textBytes);
+              textBytes = await zlibInflate(textBytes, remainingInflateBytes);
+              if (textBytes === null) {
+                malformed = true;
+              } else {
+                remainingInflateBytes -= textBytes.length;
+              }
             }
             if (textBytes && textBytes.length > 0) {
-              if (keyword === "XML:com.adobe.xmp" && !xmp) {
-                xmp = textBytes.slice();
+              if (keyword.toLowerCase() === "xml:com.adobe.xmp") {
+                if (!xmp) {
+                  xmp = textBytes.slice();
+                }
+                // Discard duplicate XML:com.adobe.xmp chunks instead of storing in pngTextChunks
               } else {
                 const text = sanitizeCleanText(textDecoderUtf8.decode(textBytes));
                 if (keyword && text) {
@@ -1311,12 +1862,42 @@ function extractTiffMetadata(bytes: Uint8Array, sourceFormat: string): Extracted
   const header = readTiffHeader(bytes);
   if (!header) return null;
 
-  const ifd0 = parseIfdEntries(bytes, header.ifd0Offset, header.le);
-  if (!ifd0) return null;
+  const budget = createExifParseBudget(bytes.length);
+  const traversalState: IfdTraversalState = {
+    visitedOffsets: new Set<number>([header.ifd0Offset]),
+    nodeCount: 1,
+    maxNodes: MAX_IFD_NODES,
+    budget
+  };
+
+  const ifd0 = parseIfdEntries(bytes, header.ifd0Offset, header.le, {
+    budget,
+    copyValues: true
+  });
+  if (!ifd0) {
+    if (budget.exceeded) {
+      return {
+        sourceFormat,
+        summary: {
+          hasGps: false,
+          hasExif: false,
+          hasIptc: false,
+          hasIcc: false,
+          hasXmp: false
+        },
+        totalBytes: 0,
+        malformed: true
+      };
+    }
+    return null;
+  }
 
   let icc: Uint8Array | undefined;
   let iptc: Uint8Array | undefined;
   let xmp: Uint8Array | undefined;
+  let malformed = false;
+  let hasExifSubIfd = false;
+  let hasGpsSubIfd = false;
   const rootEntries: BuiltIfdNode["entries"] = [];
 
   for (const entry of ifd0.entries) {
@@ -1339,9 +1920,17 @@ function extractTiffMetadata(bytes: Uint8Array, sourceFormat: string): Extracted
       continue;
     }
     if (entry.tag === 0x8769) {
+      if (hasExifSubIfd) {
+        continue;
+      }
+      hasExifSubIfd = true;
       const exifOffset = readEntryU32(entry, header.le);
       if (exifOffset !== undefined) {
-        const exifNode = buildSubIfdNode(bytes, exifOffset, header.le, 1);
+        const exifNode = buildSubIfdNode(bytes, exifOffset, header.le, traversalState, 1, true);
+        if (budget.exceeded) {
+          malformed = true;
+          break;
+        }
         if (exifNode && exifNode.entries.length > 0) {
           rootEntries.push({ kind: "subifd", tag: 0x8769, child: exifNode });
         }
@@ -1349,9 +1938,17 @@ function extractTiffMetadata(bytes: Uint8Array, sourceFormat: string): Extracted
       continue;
     }
     if (entry.tag === 0x8825) {
+      if (hasGpsSubIfd) {
+        continue;
+      }
+      hasGpsSubIfd = true;
       const gpsOffset = readEntryU32(entry, header.le);
       if (gpsOffset !== undefined) {
-        const gpsNode = buildSubIfdNode(bytes, gpsOffset, header.le, 1);
+        const gpsNode = buildSubIfdNode(bytes, gpsOffset, header.le, traversalState, 1, false);
+        if (budget.exceeded) {
+          malformed = true;
+          break;
+        }
         if (gpsNode && gpsNode.entries.length > 0) {
           rootEntries.push({ kind: "subifd", tag: 0x8825, child: gpsNode });
         }
@@ -1375,9 +1972,13 @@ function extractTiffMetadata(bytes: Uint8Array, sourceFormat: string): Extracted
   }
 
   let exif: Uint8Array | undefined;
-  if (rootEntries.length > 0) {
+  if (!malformed && rootEntries.length > 0) {
     rootEntries.sort((a, b) => a.tag - b.tag);
-    exif = serializeIfdTree({ entries: rootEntries }, header.le);
+    try {
+      exif = serializeIfdTree({ entries: rootEntries }, header.le);
+    } catch {
+      malformed = true;
+    }
   }
 
   const built = buildSummary({ exif, iptc, xmp, icc });
@@ -1389,7 +1990,7 @@ function extractTiffMetadata(bytes: Uint8Array, sourceFormat: string): Extracted
     icc,
     summary: built.summary,
     totalBytes: computeTotalBytes({ exif, iptc, xmp, icc }),
-    malformed: built.malformed || undefined
+    malformed: malformed || built.malformed || undefined
   };
 }
 
@@ -1545,10 +2146,6 @@ export function deserializeExtractedMetadata(raw: unknown): ExtractedMetadata | 
   }
 
   try {
-    const exif = typeof obj.exifBase64 === "string" ? base64ToUint8(obj.exifBase64) : undefined;
-    const iptc = typeof obj.iptcBase64 === "string" ? base64ToUint8(obj.iptcBase64) : undefined;
-    const xmp = typeof obj.xmpBase64 === "string" ? base64ToUint8(obj.xmpBase64) : undefined;
-    const icc = typeof obj.iccBase64 === "string" ? base64ToUint8(obj.iccBase64) : undefined;
     const pngTextChunks = Array.isArray(obj.pngTextChunks)
       ? obj.pngTextChunks.filter(
           (c): c is PngTextChunk =>
@@ -1559,8 +2156,36 @@ export function deserializeExtractedMetadata(raw: unknown): ExtractedMetadata | 
         )
       : undefined;
 
+    const maxMetadataBytes = MAX_PERSISTED_METADATA_BYTES * 2;
+    let pngTextBytes = 0;
+    if (pngTextChunks) {
+      for (const c of pngTextChunks) {
+        pngTextBytes += c.keyword.length + c.text.length + 12;
+        if (pngTextBytes > maxMetadataBytes) {
+          return undefined;
+        }
+      }
+    }
+
+    const totalBase64Chars =
+      (typeof obj.exifBase64 === "string" ? obj.exifBase64.length : 0) +
+      (typeof obj.iptcBase64 === "string" ? obj.iptcBase64.length : 0) +
+      (typeof obj.xmpBase64 === "string" ? obj.xmpBase64.length : 0) +
+      (typeof obj.iccBase64 === "string" ? obj.iccBase64.length : 0);
+
+    const remainingBytesForBase64 = maxMetadataBytes - pngTextBytes;
+    const maxAllowedBase64Chars = Math.ceil((remainingBytesForBase64 * 4) / 3) + 16;
+    if (totalBase64Chars > maxAllowedBase64Chars) {
+      return undefined;
+    }
+
+    const exif = typeof obj.exifBase64 === "string" ? base64ToUint8(obj.exifBase64) : undefined;
+    const iptc = typeof obj.iptcBase64 === "string" ? base64ToUint8(obj.iptcBase64) : undefined;
+    const xmp = typeof obj.xmpBase64 === "string" ? base64ToUint8(obj.xmpBase64) : undefined;
+    const icc = typeof obj.iccBase64 === "string" ? base64ToUint8(obj.iccBase64) : undefined;
+
     const totalBytes = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks });
-    if (totalBytes > MAX_PERSISTED_METADATA_BYTES * 2) {
+    if (totalBytes > maxMetadataBytes) {
       return undefined;
     }
 
@@ -1634,12 +2259,22 @@ function preparePayloadsForPolicy(
     }
   }
 
-  const xmp =
-    metadata.xmp && metadata.xmp.length > 0
-      ? stripGps
-        ? scrubXmpGps(metadata.xmp)
-        : metadata.xmp
-      : undefined;
+  let xmp: Uint8Array | undefined;
+  if (metadata.xmp && metadata.xmp.length > 0) {
+    if (stripGps) {
+      xmp = scrubXmpGps(metadata.xmp);
+      if (!xmp && !fallbackNotice) {
+        fallbackNotice =
+          "Source XMP metadata was malformed or could not be safely scrubbed of GPS data and was omitted.";
+      }
+    } else {
+      xmp = metadata.xmp;
+    }
+  }
+
+  const pngTextChunks = stripGps
+    ? filterSafePngTextChunks(metadata.pngTextChunks)
+    : metadata.pngTextChunks;
 
   return {
     exif,
@@ -1647,7 +2282,7 @@ function preparePayloadsForPolicy(
     xmp,
     icc: metadata.icc && metadata.icc.length > 0 ? metadata.icc : undefined,
     iccName: metadata.iccName,
-    pngTextChunks: metadata.pngTextChunks,
+    pngTextChunks,
     fallbackNotice
   };
 }

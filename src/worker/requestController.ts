@@ -17,7 +17,7 @@ const VALID_ERROR_CODES = new Set<InferenceErrorCode>([
   "inference_error"
 ]);
 
-const VALID_OPERATIONS = new Set<InferenceOperation>(["restore", "enhance", "cutout"]);
+const VALID_OPERATIONS = new Set<InferenceOperation>(["restore", "enhance", "cutout", "segment", "face_detect"]);
 
 function parseErrorCode(rawCode: string): InferenceErrorCode {
   if (rawCode === "timeout") return "download_timeout";
