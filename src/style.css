@@ -1556,6 +1556,19 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 
 .check-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .check-grid-2 .check-pill { justify-content: flex-start; }
+.seg-toggle-4, .seg-toggle.seg-toggle-4 { grid-template-columns: repeat(4, 1fr); }
+.seg-toggle.seg-toggle-4 button { padding: 5px 4px; font-size: 10.5px; white-space: nowrap; }
+.local-mask-card { display: flex; flex-direction: column; gap: 8px; padding: 9px 10px; border: 1px solid var(--border-control); border-radius: 9px; background: var(--surface-panel); }
+.local-mask-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.local-mask-header-actions { display: inline-flex; align-items: center; gap: 5px; }
+.local-mask-btn { padding: 4px 8px; font-size: 10.5px; white-space: nowrap; border-radius: 6px; border: 1px solid var(--border-control); background: var(--surface-subtle); color: var(--text-control); cursor: pointer; }
+.local-mask-btn:hover:not(:disabled) { background: var(--surface-subtle-hover); color: var(--text-primary); }
+.local-mask-btn.active { background: var(--accent-primary-soft); color: var(--accent-primary); border-color: var(--accent-primary); }
+.local-mask-btn:disabled { opacity: .45; cursor: not-allowed; }
+.local-mask-actions { display: grid; grid-template-columns: auto 1fr auto auto; gap: 5px; align-items: stretch; }
+.local-mask-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border-radius: 6px; border: 1px solid var(--border-control); background: var(--surface-subtle); color: var(--text-control); cursor: pointer; }
+.local-mask-icon-btn:hover:not(:disabled) { background: var(--surface-subtle-hover); color: var(--text-primary); }
+.local-mask-icon-btn:disabled { opacity: .4; cursor: not-allowed; }
 .tone-group { display: flex; flex-direction: column; gap: 7px; padding-top: 8px; border-top: 1px solid var(--border-decorative-subtle); }
 .tone-group-label { font: 700 9px 'DM Mono', monospace; letter-spacing: 1px; text-transform: uppercase; color: var(--text-muted); }
 .adj-sliders-col { display: flex; flex-direction: column; gap: 7px; }
