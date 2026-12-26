@@ -117,6 +117,112 @@ describe("parseCubeLut", () => {
     });
     expect(() => parseCubeLut(text)).toThrow(/DOMAIN_MAX must be greater than DOMAIN_MIN/i);
   });
+
+  it("handles CRLF, standalone CR, and mixed line endings identically", () => {
+    const lfText = buildCubeText(17, (r, g, b) => [r, g, b], { title: "Line Endings" });
+    const crlfText = lfText.replace(/\n/g, "\r\n");
+    const crText = lfText.replace(/\n/g, "\r");
+    // Mix \r\n, \r, and \n across lines
+    let idx = 0;
+    const mixedText = lfText.replace(/\n/g, () => {
+      const sep = idx % 3 === 0 ? "\r\n" : idx % 3 === 1 ? "\r" : "\n";
+      idx++;
+      return sep;
+    });
+
+    const parsedLf = parseCubeLut(lfText);
+    const parsedCrlf = parseCubeLut(crlfText);
+    const parsedCr = parseCubeLut(crText);
+    const parsedMixed = parseCubeLut(mixedText);
+
+    expect(parsedCrlf.contentHash).toBe(parsedLf.contentHash);
+    expect(parsedCr.contentHash).toBe(parsedLf.contentHash);
+    expect(parsedMixed.contentHash).toBe(parsedLf.contentHash);
+    expect(parsedCr.data).toEqual(parsedLf.data);
+    expect(parsedMixed.data).toEqual(parsedLf.data);
+  });
+
+  it("preserves quoted TITLE values containing '#' and strips inline '#' comments on RGB rows", () => {
+    const lines: string[] = [
+      "# Header comment",
+      'TITLE "Film #1 — Kodak #2383"',
+      "LUT_3D_SIZE 17 # cube size",
+      "DOMAIN_MIN 0 0 0 # min",
+      "DOMAIN_MAX 1 1 1 # max"
+    ];
+    const maxIdx = 16;
+    for (let b = 0; b < 17; b++) {
+      for (let g = 0; g < 17; g++) {
+        for (let r = 0; r < 17; r++) {
+          const row = `${(r / maxIdx).toFixed(6)} ${(g / maxIdx).toFixed(6)} ${(b / maxIdx).toFixed(6)}`;
+          if (r === 0 && g === 0 && b === 0) {
+            lines.push(`${row} # black point`);
+          } else if (r === 16 && g === 16 && b === 16) {
+            lines.push(`${row}#white point`);
+          } else {
+            lines.push(row);
+          }
+        }
+      }
+    }
+
+    const parsed = parseCubeLut(lines.join("\n"));
+    expect(parsed.name).toBe("Film #1 — Kodak #2383");
+    expect(parsed.title).toBe("Film #1 — Kodak #2383");
+    expect(parsed.data[0]).toBe(0);
+    expect(parsed.data[parsed.data.length - 1]).toBe(1);
+  });
+
+  it("parses scientific notation, signed decimals, leading dots, and high-precision floats accurately", () => {
+    const lines: string[] = ["LUT_3D_SIZE 17"];
+    const total = 17 * 17 * 17;
+    lines.push("1e-3 +2.5E-1 .5");
+    lines.push("-0.0 0.1234567890123456789 1.000000");
+    for (let i = 2; i < total; i++) {
+      lines.push("0.25 0.5 0.75");
+    }
+
+    const parsed = parseCubeLut(lines.join("\n"));
+    expect(parsed.data[0]).toBe(Math.fround(1e-3));
+    expect(parsed.data[1]).toBe(Math.fround(0.25));
+    expect(parsed.data[2]).toBe(Math.fround(0.5));
+    expect(parsed.data[3]).toBeCloseTo(0, 6);
+    expect(parsed.data[4]).toBe(Math.fround(0.1234567890123456789));
+    expect(parsed.data[5]).toBe(1);
+  });
+
+  it("supports RGB rows appearing before LUT_3D_SIZE via pendingRows", () => {
+    const total = 17 * 17 * 17;
+    const rows: string[] = [];
+    for (let i = 0; i < total; i++) {
+      const v = (i / (total - 1)).toFixed(6);
+      rows.push(`${v} ${v} ${v}`);
+    }
+    const text = [...rows.slice(0, 5), "LUT_3D_SIZE 17", ...rows.slice(5)].join("\n");
+    const parsed = parseCubeLut(text);
+    expect(parsed.size).toBe(17);
+    expect(parsed.data[0]).toBe(0);
+    expect(parsed.data[parsed.data.length - 1]).toBe(1);
+  });
+
+  it("reports exact line numbers and token counts for malformed RGB rows across mixed line endings", () => {
+    // Line 1: comment (\r\n), Line 2: LUT_3D_SIZE (\r), Line 3: empty (\n), Line 4: valid (\r\n), Line 5: malformed
+    expect(() =>
+      parseCubeLut("# c\r\nLUT_3D_SIZE 17\r\n\n0 0 0\r\n0.1 0.2 0.3 0.4\n")
+    ).toThrow("Malformed .cube RGB row on line 5: expected 3 values, found 4.");
+
+    expect(() =>
+      parseCubeLut("LUT_3D_SIZE 17\r0 0 0\r0.1 0.2 # only two\r")
+    ).toThrow("Malformed .cube RGB row on line 3: expected 3 values, found 2.");
+
+    expect(() =>
+      parseCubeLut("LUT_3D_SIZE 17\n\n0.1\n")
+    ).toThrow("Malformed .cube RGB row on line 3: expected 3 values, found 1.");
+
+    expect(() =>
+      parseCubeLut("LUT_3D_SIZE 17\r\n0.1 0.2abc 0.3\r\n")
+    ).toThrow("Malformed .cube RGB row on line 2: non-numeric value.");
+  });
 });
 
 describe("sampleLut3DTetrahedral & applyPixelAdjustments", () => {
@@ -261,5 +367,45 @@ describe("exportAdjustmentsToCubeLut & base64 encoding", () => {
     expect(computeLutContentHash(17, [0, 0, 0], [1, 1, 1], decoded)).toBe(
       computeLutContentHash(17, [0, 0, 0], [1, 1, 1], data)
     );
+  });
+
+  it("round-trips 65×65×65 Float32Array payloads via base64 with exact byte parity", () => {
+    const data = new Float32Array(65 * 65 * 65 * 3);
+    for (let i = 0; i < data.length; i++) {
+      data[i] = (i % 251) / 250;
+    }
+    const encoded = encodeLutDataBase64(data);
+    const expected = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64");
+    expect(encoded).toBe(expected);
+
+    const decoded = decodeLutDataBase64(encoded, data.length);
+    expect(decoded.length).toBe(data.length);
+    expect(computeLutContentHash(65, [0, 0, 0], [1, 1, 1], decoded)).toBe(
+      computeLutContentHash(65, [0, 0, 0], [1, 1, 1], data)
+    );
+  });
+
+  it("respects non-zero byteOffset and byteLength on Float32Array views and falls back when btoa is absent", () => {
+    const backing = new ArrayBuffer((12 + 24 + 8) * 4);
+    const full = new Float32Array(backing);
+    for (let i = 0; i < full.length; i++) {
+      full[i] = (i + 1) * 0.125;
+    }
+    const view = new Float32Array(backing, 12 * 4, 24);
+    const expected = Buffer.from(backing, 12 * 4, 24 * 4).toString("base64");
+
+    const encoded = encodeLutDataBase64(view);
+    expect(encoded).toBe(expected);
+    const decoded = decodeLutDataBase64(encoded, view.length);
+    expect(Array.from(decoded)).toEqual(Array.from(view));
+
+    // Verify Buffer fallback when globalThis.btoa is unavailable
+    const originalBtoa = globalThis.btoa;
+    try {
+      (globalThis as { btoa?: typeof btoa }).btoa = undefined;
+      expect(encodeLutDataBase64(view)).toBe(expected);
+    } finally {
+      globalThis.btoa = originalBtoa;
+    }
   });
 });
