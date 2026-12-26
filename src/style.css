@@ -1992,3 +1992,394 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
     animation: none;
   }
 }
+
+/* ============================================================
+   Edit Image Overlay Accordion Controls
+   ============================================================ */
+.overlay-import-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+}
+
+.overlay-layer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 156px;
+  overflow-y: auto;
+}
+
+.overlay-layer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface-input);
+  border: 1px solid var(--border-decorative);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.overlay-layer-row:hover {
+  border-color: var(--border-control);
+}
+
+.overlay-layer-row.active {
+  border-color: var(--accent-primary);
+  background: var(--surface-pill-active);
+}
+
+.overlay-layer-thumb {
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  object-fit: contain;
+  background: var(--surface-checker-dark);
+  border: 1px solid var(--border-decorative);
+  flex-shrink: 0;
+}
+
+.overlay-layer-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.overlay-layer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.overlay-layer-actions .icon-btn {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.overlay-blend-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.overlay-blend-field {
+  grid-column: 1 / -1;
+}
+
+.overlay-blend-row .subtle.active {
+  background: var(--accent-primary-soft);
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+
+.overlay-footer-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* ============================================================
+   Dedicated Collage Workspace
+   ============================================================ */
+.collage-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 316px;
+  min-height: 620px;
+  background: var(--surface-panel);
+}
+
+.collage-stage-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 14px;
+  gap: 12px;
+  background: var(--surface-canvas);
+  border-right: 1px solid var(--border-decorative);
+}
+
+.collage-mode-toggle {
+  display: inline-flex;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-pill);
+  border: 1px solid var(--border-decorative);
+}
+
+.collage-mode-toggle .seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.collage-mode-toggle .seg-btn.active {
+  background: var(--accent-primary-soft);
+  color: var(--accent-primary);
+}
+
+.collage-stage-viewport {
+  flex: 1;
+  min-height: 380px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--surface-stage);
+  border: 1px solid var(--border-decorative);
+  overflow: hidden;
+  transition: border-color 0.15s;
+}
+
+.collage-stage-viewport.drag-over {
+  border-color: var(--accent-primary);
+  background: var(--surface-pill);
+}
+
+.collage-empty-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 36px 28px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-upload);
+  background: var(--surface-card);
+  max-width: 460px;
+  cursor: pointer;
+}
+
+.collage-empty-dropzone strong {
+  font-size: 15px;
+  color: var(--text-heading);
+}
+
+.collage-empty-dropzone span {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.collage-preview-canvas {
+  max-width: 100%;
+  max-height: 520px;
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  box-shadow: var(--shadow-preview);
+  touch-action: none;
+}
+
+.collage-preview-canvas.mode-pan {
+  cursor: grab;
+}
+
+.collage-preview-canvas.mode-pan:active {
+  cursor: grabbing;
+}
+
+.collage-preview-canvas.mode-swap {
+  cursor: pointer;
+}
+
+.collage-tray-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-decorative);
+}
+
+.collage-tray-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.collage-tray-actions {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.collage-tray-list {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.collage-tray-item {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 2px solid var(--border-decorative);
+  background: var(--surface-stage);
+  flex-shrink: 0;
+  cursor: grab;
+}
+
+.collage-tray-item.active {
+  border-color: var(--accent-primary);
+}
+
+.collage-tray-item.dragging {
+  opacity: 0.45;
+}
+
+.collage-tray-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.collage-tray-index {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-family: 'DM Mono', monospace;
+  background: var(--surface-overlay);
+  color: var(--text-primary);
+}
+
+.collage-tray-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 18px;
+  height: 18px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border-radius: 50%;
+  border: 0;
+  background: var(--surface-overlay);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.collage-tray-remove:hover {
+  background: var(--surface-danger);
+  color: var(--text-white);
+}
+
+.collage-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  overflow-y: auto;
+  max-height: 760px;
+}
+
+.collage-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.collage-aspect-grid {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.collage-chip.active {
+  background: var(--accent-primary-soft);
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+
+.collage-bg-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.collage-swatch-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.collage-swatch-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid var(--border-control);
+  cursor: pointer;
+  padding: 0;
+}
+
+.collage-swatch-btn.active {
+  border-color: var(--accent-primary);
+}
+
+.collage-caption-check {
+  margin-top: 8px;
+}
+
+.collage-selected-name {
+  font-size: 12px;
+  font-family: 'DM Mono', monospace;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-bottom: 6px;
+}
+
+.collage-export-footer {
+  margin-top: auto;
+}
+
+.full-width-btn {
+  width: 100%;
+}
+
+@media (max-width: 960px) {
+  .collage-workspace {
+    grid-template-columns: 1fr;
+  }
+  .collage-stage-panel {
+    border-right: 0;
+    border-bottom: 1px solid var(--border-decorative);
+  }
+  .collage-inspector {
+    max-height: none;
+  }
+}
+
