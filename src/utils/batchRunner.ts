@@ -40,6 +40,7 @@ export const BATCH_MAX_OUTPUT_PIXELS = 64_000_000;
 export const BATCH_MAX_ENHANCEMENT_STEPS = 4;
 export const BATCH_WATERMARK_LOGO_MAX_DIM = 512;
 export const BATCH_WATERMARK_LOGO_MAX_BYTES = 256 * 1024;
+export const BATCH_IMPORT_CONCURRENCY = 4;
 
 export type BatchEnhanceMode = "span2x" | "span4x" | "denoise" | "face_restore" | "colorize" | "sharpen" | "sharpen_grain";
 export type BatchItemStatus = "queued" | "processing" | "done" | "error" | "cancelled";
@@ -521,47 +522,95 @@ export function decodeFileToCanvas(file: File): Promise<HTMLCanvasElement> {
   });
 }
 
+function drawThumbnailCanvas(
+  source: CanvasImageSource,
+  w: number,
+  h: number,
+  maxDim: number
+): HTMLCanvasElement {
+  const scale = Math.min(1, maxDim / Math.max(1, w, h));
+  const tw = Math.max(1, Math.round(w * scale));
+  const th = Math.max(1, Math.round(h * scale));
+  const thumbCanvas = document.createElement("canvas");
+  thumbCanvas.width = tw;
+  thumbCanvas.height = th;
+  const ctx = thumbCanvas.getContext("2d");
+  if (ctx) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "medium";
+    ctx.drawImage(source, 0, 0, tw, th);
+  }
+  return thumbCanvas;
+}
+
+function encodeCanvasThumbnail(
+  thumbCanvas: HTMLCanvasElement,
+  width: number,
+  height: number
+): Promise<{ width: number; height: number; thumbnailUrl: string }> {
+  return new Promise(resolve => {
+    thumbCanvas.toBlob(
+      blob => {
+        releaseCanvas(thumbCanvas);
+        const thumbnailUrl = blob ? URL.createObjectURL(blob) : "";
+        resolve({ width, height, thumbnailUrl });
+      },
+      "image/jpeg",
+      0.75
+    );
+  });
+}
+
+function revokeObjectUrlSafely(url: string | undefined): void {
+  if (!url) return;
+  if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    URL.revokeObjectURL(url);
+  }
+}
+
 /**
  * Decodes an image file just enough to read its original dimensions and produce
  * a lightweight downscaled thumbnail blob URL (<= maxDim px), immediately releasing
  * any temporary canvas so queued items never retain full-resolution bitmaps.
  */
-export function inspectFileForQueue(
+export async function inspectFileForQueue(
   file: File,
   maxDim = 96
 ): Promise<{ width: number; height: number; thumbnailUrl: string }> {
   if (!isSupportedImageFile(file)) {
-    return Promise.reject(new Error(`Unsupported image file "${file.name}".`));
+    throw new Error(`Unsupported image file "${file.name}".`);
   }
+
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(file);
+      let thumbCanvas: HTMLCanvasElement;
+      let w: number;
+      let h: number;
+      try {
+        w = bitmap.width;
+        h = bitmap.height;
+        thumbCanvas = drawThumbnailCanvas(bitmap, w, h, maxDim);
+      } finally {
+        if (typeof bitmap.close === "function") {
+          bitmap.close();
+        }
+      }
+      return await encodeCanvasThumbnail(thumbCanvas, w, h);
+    } catch {
+      // Fall back to HTMLImageElement below
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
       const w = img.naturalWidth;
       const h = img.naturalHeight;
-      const scale = Math.min(1, maxDim / Math.max(1, w, h));
-      const tw = Math.max(1, Math.round(w * scale));
-      const th = Math.max(1, Math.round(h * scale));
-      const thumbCanvas = document.createElement("canvas");
-      thumbCanvas.width = tw;
-      thumbCanvas.height = th;
-      const ctx = thumbCanvas.getContext("2d");
-      if (ctx) {
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = "medium";
-        ctx.drawImage(img, 0, 0, tw, th);
-      }
+      const thumbCanvas = drawThumbnailCanvas(img, w, h, maxDim);
       URL.revokeObjectURL(url);
-
-      thumbCanvas.toBlob(
-        blob => {
-          releaseCanvas(thumbCanvas);
-          const thumbnailUrl = blob ? URL.createObjectURL(blob) : "";
-          resolve({ width: w, height: h, thumbnailUrl });
-        },
-        "image/jpeg",
-        0.75
-      );
+      void encodeCanvasThumbnail(thumbCanvas, w, h).then(resolve, reject);
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
@@ -569,6 +618,119 @@ export function inspectFileForQueue(
     };
     img.src = url;
   });
+}
+
+export interface BatchImportEntry {
+  id: string;
+  file: File;
+}
+
+export interface InspectFilesForQueueOptions {
+  concurrency?: number;
+  maxDim?: number;
+  inspectFile?: (
+    file: File,
+    maxDim?: number
+  ) => Promise<{ width: number; height: number; thumbnailUrl: string }>;
+  onBatchReady?: (items: BatchQueueItem[]) => void;
+  isCancelled?: () => boolean;
+}
+
+/**
+ * Inspects incoming batch files in parallel with a bounded worker pool,
+ * preserving original input order, isolating per-file decode errors,
+ * flushing contiguous ready batches progressively, and revoking orphaned
+ * thumbnail URLs on cancellation.
+ */
+export async function inspectFilesForQueue(
+  entries: readonly BatchImportEntry[],
+  options: InspectFilesForQueueOptions = {}
+): Promise<BatchQueueItem[]> {
+  if (entries.length === 0) return [];
+
+  const concurrency = Math.max(1, Math.floor(options.concurrency ?? BATCH_IMPORT_CONCURRENCY));
+  const maxDim = options.maxDim ?? 96;
+  const inspectFile = options.inspectFile ?? inspectFileForQueue;
+  const isCancelled = options.isCancelled;
+  const onBatchReady = options.onBatchReady;
+
+  const results: Array<BatchQueueItem | undefined> = new Array(entries.length);
+  let nextIndex = 0;
+  let nextFlushIndex = 0;
+
+  const flushContiguous = () => {
+    if (isCancelled?.()) return;
+    const readyBatch: BatchQueueItem[] = [];
+    while (nextFlushIndex < results.length && results[nextFlushIndex] !== undefined) {
+      readyBatch.push(results[nextFlushIndex]!);
+      nextFlushIndex += 1;
+    }
+    if (readyBatch.length > 0) {
+      onBatchReady?.(readyBatch);
+    }
+  };
+
+  const workerCount = Math.min(concurrency, entries.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      if (isCancelled?.()) return;
+      const idx = nextIndex;
+      if (idx >= entries.length) return;
+      nextIndex += 1;
+
+      const entry = entries[idx];
+      try {
+        const meta = await inspectFile(entry.file, maxDim);
+        if (isCancelled?.()) {
+          revokeObjectUrlSafely(meta.thumbnailUrl);
+          return;
+        }
+        results[idx] = {
+          id: entry.id,
+          file: entry.file,
+          name: entry.file.name,
+          fileSize: entry.file.size,
+          width: meta.width,
+          height: meta.height,
+          thumbnailUrl: meta.thumbnailUrl,
+          status: "queued",
+          progress: 0,
+          stageLabel: "Queued"
+        };
+      } catch (err) {
+        if (isCancelled?.()) return;
+        results[idx] = {
+          id: entry.id,
+          file: entry.file,
+          name: entry.file.name,
+          fileSize: entry.file.size,
+          width: 0,
+          height: 0,
+          thumbnailUrl: "",
+          status: "error",
+          progress: 0,
+          stageLabel: "Failed",
+          error: err instanceof Error ? err.message : `Could not decode "${entry.file.name}".`
+        };
+      }
+
+      flushContiguous();
+    }
+  });
+
+  await Promise.all(workers);
+
+  if (isCancelled?.()) {
+    for (let i = nextFlushIndex; i < results.length; i += 1) {
+      revokeObjectUrlSafely(results[i]?.thumbnailUrl);
+    }
+    return results
+      .slice(0, nextFlushIndex)
+      .filter((item): item is BatchQueueItem => item !== undefined);
+  }
+
+  flushContiguous();
+  return results.filter((item): item is BatchQueueItem => item !== undefined);
 }
 
 function defaultApplySharpen(
