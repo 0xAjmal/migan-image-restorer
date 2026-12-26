@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
+import { CollageWorkspace, type CollageWorkspaceItem } from "./components/CollageWorkspace";
 import { GenerateWorkspace } from "./components/GenerateWorkspace";
 import { DraftSwitchModal } from "./components/DraftSwitchModal";
 import { CurvesEditor } from "./components/CurvesEditor";
@@ -129,6 +130,33 @@ import {
   type BatchRemovedEntry
 } from "./utils/batchSelection";
 import { drawComparisonCanvas } from "./utils/comparisonCanvas";
+import { decodeBlobToCanvas, releaseCanvas } from "./utils/comparisonExport";
+import {
+  COLLAGE_DEFAULT_EXPORT_LONG_EDGE,
+  COLLAGE_MAX_IMAGES,
+  DEFAULT_COLLAGE_OPTIONS,
+  computeCollageProxyDimensions,
+  renderCollageFullResCanvas,
+  swapCollageItems,
+  type CollageItemMeta,
+  type CollageLayoutOptions
+} from "./utils/collageLayout";
+import {
+  OVERLAY_BLEND_MODES,
+  compositeOverlaysSequentially,
+  computeOverlayProxyDimensions,
+  createInitialOverlayPlacement,
+  hitTestOverlay,
+  moveOverlayItem,
+  renderOverlaySelectionHandles,
+  renderOverlaysToContext,
+  reorderOverlayItem,
+  resizeOverlayItem,
+  rotateOverlayItem,
+  type OverlayBlendMode,
+  type OverlayHandle,
+  type OverlayItem
+} from "./utils/overlayCompositing";
 import {
   computeBrushCursorDiameter,
   isBrushCursorClamped,
@@ -505,7 +533,7 @@ const DEFAULT_RETOUCH_SETTINGS: Record<RetouchTool, RetouchToolSettings> = {
   clone: { brush: 24, hardness: 75, opacity: 100, aligned: true, blendMode: "normal" },
   heal: { brush: 24, hardness: 65, opacity: 100, aligned: true, blendMode: "normal" }
 };
-type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "frame" | "annotate" | "redact";
+type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | "snapshot" | null;
@@ -1254,6 +1282,35 @@ export default function App() {
   const [framePad, setFramePad] = useState(24);
   const [frameRadius, setFrameRadius] = useState(0);
   const [frameColor, setFrameColor] = useState("#10131a");
+
+  // Edit Image Overlay states
+  const [overlayItems, setOverlayItems] = useState<OverlayItem[]>([]);
+  const overlayItemsRef = useRef<OverlayItem[]>([]);
+  const [overlaySelectedId, setOverlaySelectedId] = useState<string | null>(null);
+  const overlaySelectedIdRef = useRef<string | null>(null);
+  const [overlayCursor, setOverlayCursor] = useState("default");
+  const [overlayApplying, setOverlayApplying] = useState(false);
+  const overlayFileInputRef = useRef<HTMLInputElement | null>(null);
+  const overlayAssetsRef = useRef<
+    Map<string, { file: File; proxyCanvas: HTMLCanvasElement; thumbUrl: string }>
+  >(new Map());
+  const overlayDragRef = useRef<
+    | { mode: "move"; id: string; startPoint: Point; origItem: OverlayItem }
+    | { mode: "resize"; id: string; handle: Exclude<OverlayHandle, "move" | "rotate">; origItem: OverlayItem }
+    | { mode: "rotate"; id: string; startPoint: Point; origItem: OverlayItem }
+    | null
+  >(null);
+
+  // Collage workspace states
+  const [collageItems, setCollageItems] = useState<CollageWorkspaceItem[]>([]);
+  const collageItemsRef = useRef<CollageWorkspaceItem[]>([]);
+  const [collageOptions, setCollageOptions] = useState<CollageLayoutOptions>(DEFAULT_COLLAGE_OPTIONS);
+  const [collageExporting, setCollageExporting] = useState(false);
+  const [collageExportCanvas, setCollageExportCanvas] = useState<HTMLCanvasElement | null>(null);
+  const [addingToCollage, setAddingToCollage] = useState(false);
+  const collageFileRef = useRef<HTMLInputElement | null>(null);
+  const collageProxiesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const handleOpenCollageExportRef = useRef<() => Promise<void>>(async () => {});
 
   // Edit Annotate states
   const [annotateTool, setAnnotateTool] = useState<AnnotationTool>("arrow");
@@ -2279,6 +2336,16 @@ export default function App() {
       setCropCursor("crosshair");
       setCropWInput("");
       setCropHInput("");
+      overlayDragRef.current = null;
+      overlayItemsRef.current = [];
+      setOverlayItems([]);
+      overlaySelectedIdRef.current = null;
+      setOverlaySelectedId(null);
+      for (const asset of overlayAssetsRef.current.values()) {
+        releaseCanvas(asset.proxyCanvas);
+        URL.revokeObjectURL(asset.thumbUrl);
+      }
+      overlayAssetsRef.current.clear();
       annotateItemsRef.current = [];
       setAnnotateItems([]);
       annotateSelectedIdRef.current = null;
@@ -3508,6 +3575,10 @@ export default function App() {
   }, [showResult, showExport, pendingSwitch]);
 
   const openExportModal = useCallback(() => {
+    if (workspace === "collage") {
+      void handleOpenCollageExportRef.current();
+      return;
+    }
     if (workspace === "cutout" && cutoutActive) {
       materializeFullResCutout(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
     }
@@ -3992,7 +4063,11 @@ export default function App() {
       const file = extractImageFromClipboardEvent(e);
       if (file) {
         e.preventDefault();
-        openImageRef.current(file);
+        if (workspace === "edit" && activeEditSection === "overlay" && fileName && !showResult) {
+          void addOverlayFilesRef.current([file]);
+        } else {
+          openImageRef.current(file);
+        }
         return;
       }
       const imageUrl = extractImageUrlFromClipboardEvent(e);
@@ -4011,7 +4086,7 @@ export default function App() {
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [busy, textActive, showExport]);
+  }, [busy, textActive, showExport, workspace, activeEditSection, fileName, showResult]);
 
   useEffect(() => {
     const canvas = imageCanvas.current;
@@ -4965,6 +5040,330 @@ export default function App() {
       setAddingToBatch(false);
     }
   }
+
+  async function addOverlayFiles(fileList: FileList | File[]) {
+    const base = getCommittedCanvas();
+    if (!base) return;
+    const files = Array.from(fileList).filter(f =>
+      /^image\/(png|jpeg|jpg|webp)$/i.test(f.type) || /\.(png|jpe?g|webp)$/i.test(f.name)
+    );
+    if (files.length === 0) {
+      setStatus("error");
+      setMessage("Please select PNG, WebP, or JPEG foreground images.");
+      return;
+    }
+
+    const added: OverlayItem[] = [];
+    for (const file of files) {
+      let decoded: HTMLCanvasElement | null = null;
+      try {
+        decoded = await decodeBlobToCanvas(file);
+        const natW = decoded.width;
+        const natH = decoded.height;
+        const proxyDims = computeOverlayProxyDimensions(natW, natH);
+        const proxyCanvas = document.createElement("canvas");
+        proxyCanvas.width = proxyDims.width;
+        proxyCanvas.height = proxyDims.height;
+        const pctx = proxyCanvas.getContext("2d");
+        if (pctx) {
+          pctx.imageSmoothingEnabled = true;
+          pctx.imageSmoothingQuality = "high";
+          pctx.drawImage(decoded, 0, 0, proxyDims.width, proxyDims.height);
+        }
+        releaseCanvas(decoded);
+        decoded = null;
+
+        const id = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const placement = createInitialOverlayPlacement(
+          natW,
+          natH,
+          base.width,
+          base.height,
+          overlayItemsRef.current.length + added.length
+        );
+        const thumbUrl = URL.createObjectURL(file);
+        overlayAssetsRef.current.set(id, { file, proxyCanvas, thumbUrl });
+        added.push({
+          id,
+          name: file.name || "overlay.png",
+          x: placement.x,
+          y: placement.y,
+          width: placement.width,
+          height: placement.height,
+          naturalWidth: natW,
+          naturalHeight: natH,
+          rotationDeg: 0,
+          opacity: 100,
+          blendMode: "normal",
+          flipH: false,
+          flipV: false
+        });
+      } catch (err) {
+        if (decoded) releaseCanvas(decoded);
+        setStatus("error");
+        setMessage(err instanceof Error ? err.message : `Could not decode overlay "${file.name}".`);
+      }
+    }
+
+    if (added.length > 0) {
+      const next = [...overlayItemsRef.current, ...added];
+      const newestId = added[added.length - 1].id;
+      overlayItemsRef.current = next;
+      setOverlayItems(next);
+      overlaySelectedIdRef.current = newestId;
+      setOverlaySelectedId(newestId);
+      setMessage(`Added ${added.length} foreground ${added.length === 1 ? "overlay" : "overlays"}. Drag handles to position, then click Apply Overlay.`);
+    }
+  }
+
+  const addOverlayFilesRef = useRef(addOverlayFiles);
+  addOverlayFilesRef.current = addOverlayFiles;
+
+  async function handlePasteOverlayImage() {
+    if (busy || !fileName) return;
+    try {
+      const file = await readImageFromClipboard();
+      await addOverlayFiles([file]);
+    } catch (error) {
+      setStatus("error");
+      setMessage(getClipboardErrorMessage(error, "Could not read an image from the clipboard."));
+    }
+  }
+
+  function updateSelectedOverlay(patch: Partial<OverlayItem>) {
+    const selId = overlaySelectedIdRef.current;
+    if (!selId) return;
+    const next = overlayItemsRef.current.map(item =>
+      item.id === selId ? { ...item, ...patch } : item
+    );
+    overlayItemsRef.current = next;
+    setOverlayItems(next);
+  }
+
+  function removeOverlayItem(id: string) {
+    const asset = overlayAssetsRef.current.get(id);
+    if (asset) {
+      releaseCanvas(asset.proxyCanvas);
+      URL.revokeObjectURL(asset.thumbUrl);
+      overlayAssetsRef.current.delete(id);
+    }
+    const next = overlayItemsRef.current.filter(i => i.id !== id);
+    overlayItemsRef.current = next;
+    setOverlayItems(next);
+    if (overlaySelectedIdRef.current === id) {
+      const fallback = next.length > 0 ? next[next.length - 1].id : null;
+      overlaySelectedIdRef.current = fallback;
+      setOverlaySelectedId(fallback);
+    }
+  }
+
+  function moveOverlayZOrder(id: string, direction: "up" | "down") {
+    const next = reorderOverlayItem(overlayItemsRef.current, id, direction);
+    overlayItemsRef.current = next;
+    setOverlayItems(next);
+  }
+
+  function cancelOverlayStage() {
+    overlayDragRef.current = null;
+    for (const asset of overlayAssetsRef.current.values()) {
+      releaseCanvas(asset.proxyCanvas);
+      URL.revokeObjectURL(asset.thumbUrl);
+    }
+    overlayAssetsRef.current.clear();
+    overlayItemsRef.current = [];
+    setOverlayItems([]);
+    overlaySelectedIdRef.current = null;
+    setOverlaySelectedId(null);
+    if (isDefaultAdj(adj)) {
+      clearEditPreviewCanvas();
+    }
+    const overlay = overlayCanvas.current;
+    if (overlay) {
+      overlay.getContext("2d")?.clearRect(0, 0, overlay.width, overlay.height);
+    }
+    setMessage("Image overlay stage cleared.");
+  }
+
+  async function addCollageFiles(fileList: FileList | File[]) {
+    const existingCount = collageItemsRef.current.length;
+    const remainingSlots = COLLAGE_MAX_IMAGES - existingCount;
+    if (remainingSlots <= 0) {
+      setMessage(`Collage tray is full (maximum ${COLLAGE_MAX_IMAGES} images). Remove an image to add more.`);
+      return;
+    }
+    const candidates = Array.from(fileList).filter(f =>
+      /^image\/(png|jpeg|jpg|webp|bmp)$/i.test(f.type) || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)
+    );
+    if (candidates.length === 0) {
+      setStatus("error");
+      setMessage("Please add PNG, JPEG, WebP, or BMP images to the collage.");
+      return;
+    }
+
+    const toProcess = candidates.slice(0, remainingSlots);
+    const totalAfter = existingCount + toProcess.length;
+    const added: CollageWorkspaceItem[] = [];
+
+    for (const file of toProcess) {
+      let decoded: HTMLCanvasElement | null = null;
+      try {
+        decoded = await decodeBlobToCanvas(file);
+        const natW = decoded.width;
+        const natH = decoded.height;
+        const proxyDims = computeCollageProxyDimensions(natW, natH, totalAfter, MAX_SOURCE_PIXELS);
+        const proxyCanvas = document.createElement("canvas");
+        proxyCanvas.width = proxyDims.width;
+        proxyCanvas.height = proxyDims.height;
+        const pctx = proxyCanvas.getContext("2d");
+        if (pctx) {
+          pctx.imageSmoothingEnabled = true;
+          pctx.imageSmoothingQuality = "high";
+          pctx.drawImage(decoded, 0, 0, proxyDims.width, proxyDims.height);
+        }
+        releaseCanvas(decoded);
+        decoded = null;
+
+        const id = `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const thumbUrl = URL.createObjectURL(file);
+        collageProxiesRef.current.set(id, proxyCanvas);
+        added.push({
+          id,
+          name: file.name || "image.png",
+          naturalWidth: natW,
+          naturalHeight: natH,
+          fit: "cover",
+          zoom: 1,
+          panX: 0,
+          panY: 0,
+          file,
+          thumbUrl
+        });
+      } catch (err) {
+        if (decoded) releaseCanvas(decoded);
+        setStatus("error");
+        setMessage(err instanceof Error ? err.message : `Could not decode "${file.name}" for collage.`);
+      }
+    }
+
+    if (added.length > 0) {
+      const next = [...collageItemsRef.current, ...added];
+      collageItemsRef.current = next;
+      setCollageItems(next);
+      const clipped = candidates.length > remainingSlots
+        ? ` (capped at ${COLLAGE_MAX_IMAGES} images)`
+        : "";
+      setMessage(`Added ${added.length} ${added.length === 1 ? "image" : "images"} to Collage (${next.length}/${COLLAGE_MAX_IMAGES})${clipped}.`);
+    }
+  }
+
+  async function handleAddStudioToCollage() {
+    if (busy || addingToCollage || !fileName) return;
+    const targetCanvas = getActiveStudioCanvas();
+    if (!targetCanvas || targetCanvas.width === 0 || targetCanvas.height === 0) return;
+    setAddingToCollage(true);
+    try {
+      const blob = await canvasToBlob(targetCanvas, "image/png");
+      const collageFile = new File([blob], buildStudioBatchFilename(fileName), {
+        type: "image/png"
+      });
+      await addCollageFiles([collageFile]);
+    } catch (error) {
+      setStatus("error");
+      setMessage(
+        error instanceof Error
+          ? error.message
+          : "Could not add the current Studio image to Collage."
+      );
+    } finally {
+      setAddingToCollage(false);
+    }
+  }
+
+  const getCollageProxySource = useCallback((item: CollageItemMeta) => {
+    const proxy = collageProxiesRef.current.get(item.id);
+    if (!proxy || proxy.width === 0 || proxy.height === 0) return null;
+    return { source: proxy, width: proxy.width, height: proxy.height };
+  }, []);
+
+  function removeCollageItem(id: string) {
+    const proxy = collageProxiesRef.current.get(id);
+    if (proxy) {
+      releaseCanvas(proxy);
+      collageProxiesRef.current.delete(id);
+    }
+    const target = collageItemsRef.current.find(i => i.id === id);
+    if (target) {
+      URL.revokeObjectURL(target.thumbUrl);
+    }
+    const next = collageItemsRef.current.filter(i => i.id !== id);
+    collageItemsRef.current = next;
+    setCollageItems(next);
+  }
+
+  function clearCollageItems() {
+    for (const proxy of collageProxiesRef.current.values()) {
+      releaseCanvas(proxy);
+    }
+    collageProxiesRef.current.clear();
+    for (const item of collageItemsRef.current) {
+      URL.revokeObjectURL(item.thumbUrl);
+    }
+    collageItemsRef.current = [];
+    setCollageItems([]);
+  }
+
+  function handleSwapCollageItems(fromIndex: number, toIndex: number) {
+    const next = swapCollageItems(collageItemsRef.current, fromIndex, toIndex);
+    collageItemsRef.current = next;
+    setCollageItems(next);
+  }
+
+  function handleUpdateCollageItem(
+    id: string,
+    patch: Partial<Pick<CollageItemMeta, "fit" | "zoom" | "panX" | "panY">>
+  ) {
+    const next = collageItemsRef.current.map(item =>
+      item.id === id ? { ...item, ...patch } : item
+    );
+    collageItemsRef.current = next;
+    setCollageItems(next);
+  }
+
+  const handleOpenCollageExport = useCallback(async () => {
+    const items = collageItemsRef.current;
+    if (items.length === 0 || collageExporting) return;
+    setCollageExporting(true);
+    try {
+      const fullCanvas = await renderCollageFullResCanvas(
+        items,
+        collageOptions,
+        COLLAGE_DEFAULT_EXPORT_LONG_EDGE,
+        async meta => {
+          const entry = items.find(i => i.id === meta.id);
+          if (!entry) return null;
+          const decoded = await decodeBlobToCanvas(entry.file);
+          return {
+            source: decoded,
+            width: decoded.width,
+            height: decoded.height,
+            tempCanvas: decoded
+          };
+        },
+        MAX_SOURCE_PIXELS
+      );
+      setCollageExportCanvas(prev => {
+        if (prev) releaseCanvas(prev);
+        return fullCanvas;
+      });
+      setShowExport(true);
+    } catch (error) {
+      setStatus("error");
+      setMessage(error instanceof Error ? error.message : "Could not prepare collage for export.");
+    } finally {
+      setCollageExporting(false);
+    }
+  }, [collageExporting, collageOptions]);
+  handleOpenCollageExportRef.current = handleOpenCollageExport;
 
   openImageRef.current = openImage;
   openImageUrlRef.current = handleOpenImageUrl;
@@ -6316,6 +6715,7 @@ export default function App() {
   const canPaint = workspace === "restore" || canPaintCutout || canEditMask;
   const canCrop = workspace === "edit" && cropMode && !showResult;
   const canOutpaint = workspace === "expand" && Boolean(fileName) && !showResult;
+  const canOverlay = workspace === "edit" && activeEditSection === "overlay" && !showResult && Boolean(fileName);
   const canAnnotate = workspace === "edit" && activeEditSection === "annotate" && !showResult && Boolean(fileName);
   const canRedact = workspace === "edit" && activeEditSection === "redact" && !showResult && Boolean(fileName);
   const canGeometry =
@@ -6323,10 +6723,11 @@ export default function App() {
     !showResult &&
     Boolean(fileName) &&
     !cropMode &&
+    !canOverlay &&
     !canAnnotate &&
     !canRedact &&
     (dewarpEnabled || horizonMode);
-  const canInteractiveEdit = canCrop || canAnnotate || canRedact;
+  const canInteractiveEdit = canCrop || canOverlay || canAnnotate || canRedact;
   const isHandPan =
     (workspace === "restore" && !showResult && tool === "hand") ||
     (workspace === "edit" && cropMode && !showResult && cropPanMode);
@@ -6811,13 +7212,63 @@ export default function App() {
     deleteRedaction: deleteSelectedRedaction
   };
 
+  const renderImageOverlayStage = useCallback((items: readonly OverlayItem[], selectedId: string | null) => {
+    const pCanvas = previewCanvas.current;
+    const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (pCanvas && base && base.width > 0 && base.height > 0) {
+      if (items.length > 0) {
+        if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
+          pCanvas.width = base.width;
+          pCanvas.height = base.height;
+        }
+        const pctx = pCanvas.getContext("2d");
+        if (pctx) {
+          pctx.clearRect(0, 0, pCanvas.width, pCanvas.height);
+          pctx.drawImage(base, 0, 0);
+          renderOverlaysToContext(pctx, items, item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null);
+        }
+      } else if (isDefaultAdj(adj)) {
+        pCanvas.getContext("2d")?.clearRect(0, 0, pCanvas.width, pCanvas.height);
+      }
+    }
+
+    const overlay = overlayCanvas.current;
+    if (!overlay) return;
+    const octx = overlay.getContext("2d");
+    if (!octx) return;
+    octx.clearRect(0, 0, overlay.width, overlay.height);
+    if (selectedId) {
+      const sel = items.find(i => i.id === selectedId);
+      if (sel) {
+        renderOverlaySelectionHandles(octx, sel, getOverlayRenderedScale());
+      }
+    }
+  }, [adj, getOverlayRenderedScale]);
+
   useEffect(() => {
-    if (canAnnotate) {
+    if (canOverlay) {
+      renderImageOverlayStage(overlayItems, overlaySelectedId);
+    } else if (canAnnotate) {
       renderAnnotateOverlay(annotateItems, annotateSelectedId);
     } else if (canRedact) {
       renderRedactOverlayCanvas(redactRegions, redactSelectedId);
     }
-  }, [canAnnotate, canRedact, annotateItems, annotateSelectedId, redactRegions, redactSelectedId, canvasDisplayScale, zoom, renderAnnotateOverlay, renderRedactOverlayCanvas]);
+  }, [
+    canOverlay,
+    canAnnotate,
+    canRedact,
+    overlayItems,
+    overlaySelectedId,
+    annotateItems,
+    annotateSelectedId,
+    redactRegions,
+    redactSelectedId,
+    canvasDisplayScale,
+    zoom,
+    renderImageOverlayStage,
+    renderAnnotateOverlay,
+    renderRedactOverlayCanvas
+  ]);
 
   useEffect(() => {
     if (!canRedact) return;
@@ -8399,6 +8850,33 @@ export default function App() {
       return;
     }
 
+    if (canOverlay) {
+      const hit = hitTestOverlay(p, overlayItemsRef.current, getOverlayRenderedScale(), overlaySelectedIdRef.current);
+      if (hit) {
+        const targetItem = overlayItemsRef.current.find(i => i.id === hit.id);
+        if (targetItem) {
+          overlaySelectedIdRef.current = hit.id;
+          setOverlaySelectedId(hit.id);
+          if (hit.handle === "move") {
+            overlayDragRef.current = { mode: "move", id: hit.id, startPoint: p, origItem: targetItem };
+            setOverlayCursor("grabbing");
+          } else if (hit.handle === "rotate") {
+            overlayDragRef.current = { mode: "rotate", id: hit.id, startPoint: p, origItem: targetItem };
+            setOverlayCursor("grabbing");
+          } else {
+            overlayDragRef.current = { mode: "resize", id: hit.id, handle: hit.handle, origItem: targetItem };
+            setOverlayCursor(hit.handle === "nw" || hit.handle === "se" ? "nwse-resize" : "nesw-resize");
+          }
+          renderImageOverlayStage(overlayItemsRef.current, hit.id);
+          return;
+        }
+      }
+      overlaySelectedIdRef.current = null;
+      setOverlaySelectedId(null);
+      renderImageOverlayStage(overlayItemsRef.current, null);
+      return;
+    }
+
     if (canAnnotate) {
       const hit = hitTestAnnotation(p, annotateItemsRef.current, getOverlayRenderedScale(), annotateSelectedIdRef.current);
       if (hit) {
@@ -8569,6 +9047,19 @@ export default function App() {
         const target = hitTestCrop(p, cropRectRef.current, getOverlayRenderedScale());
         const nextCursor = cursorForCropTarget(target, false);
         setCropCursor(prev => (prev === nextCursor ? prev : nextCursor));
+      } else if (canOverlay && !spaceDown && maskCanvas.current) {
+        const p = pointerPosition(e);
+        const hit = hitTestOverlay(p, overlayItemsRef.current, getOverlayRenderedScale(), overlaySelectedIdRef.current);
+        const nextCursor = !hit
+          ? "default"
+          : hit.handle === "move"
+            ? "grab"
+            : hit.handle === "rotate"
+              ? "crosshair"
+              : hit.handle === "nw" || hit.handle === "se"
+                ? "nwse-resize"
+                : "nesw-resize";
+        setOverlayCursor(prev => (prev === nextCursor ? prev : nextCursor));
       } else if (canAnnotate && !spaceDown && maskCanvas.current) {
         const p = pointerPosition(e);
         const hit = hitTestAnnotation(p, annotateItemsRef.current, getOverlayRenderedScale(), annotateSelectedIdRef.current);
@@ -8940,6 +9431,25 @@ export default function App() {
       return;
     }
 
+    if (canOverlay) {
+      const drag = overlayDragRef.current;
+      const cw = maskCanvas.current.width;
+      const ch = maskCanvas.current.height;
+      if (!drag) return;
+      let updated: OverlayItem;
+      if (drag.mode === "move") {
+        updated = moveOverlayItem(drag.origItem, p.x - drag.startPoint.x, p.y - drag.startPoint.y, cw, ch);
+      } else if (drag.mode === "rotate") {
+        updated = rotateOverlayItem(drag.origItem, drag.startPoint, p);
+      } else {
+        updated = resizeOverlayItem(drag.origItem, drag.handle, p, cw, ch);
+      }
+      const next = overlayItemsRef.current.map(i => (i.id === drag.id ? updated : i));
+      overlayItemsRef.current = next;
+      renderImageOverlayStage(next, drag.id);
+      return;
+    }
+
     if (canAnnotate) {
       const drag = annotateDragRef.current;
       const cw = maskCanvas.current.width;
@@ -9235,6 +9745,15 @@ export default function App() {
       return;
     }
 
+    if (canOverlay) {
+      const drag = overlayDragRef.current;
+      overlayDragRef.current = null;
+      if (!drag) return;
+      setOverlayItems([...overlayItemsRef.current]);
+      setOverlayCursor("default");
+      return;
+    }
+
     if (canAnnotate) {
       const drag = annotateDragRef.current;
       annotateDragRef.current = null;
@@ -9520,6 +10039,7 @@ export default function App() {
       hasAnnotateDraft: annotateItems.length > 0,
       hasRedactDraft: redactRegions.length > 0,
       canApplyRedactDraft: redactRegions.some(r => r.active),
+      overlayCount: overlayItems.length,
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
       canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy
     });
@@ -9562,6 +10082,8 @@ export default function App() {
       applyAnnotations();
     } else if (draft.kind === "redact") {
       applyRedactions();
+    } else if (draft.kind === "overlay") {
+      void applyOverlays();
     } else if (draft.kind === "segment") {
       applySegmentMask();
     }
@@ -10189,6 +10711,53 @@ export default function App() {
     const out = applyFrameToCanvas(base, framePad, frameRadius, frameColor);
     pushDocumentState(out, { id: String(Date.now()), kind: "crop", label: `Frame (+${framePad}px)`, crop: { x: 0, y: 0, w: out.width, h: out.height } });
     setMessage(`Frame applied (${out.width} × ${out.height} px).`);
+  }
+
+  async function applyOverlays() {
+    const base = getCommittedCanvas();
+    const items = overlayItemsRef.current;
+    if (!base || items.length === 0 || overlayApplying) return;
+    setOverlayApplying(true);
+    try {
+      const out = await compositeOverlaysSequentially(base, items, async item => {
+        const asset = overlayAssetsRef.current.get(item.id);
+        if (!asset) return null;
+        try {
+          const fullDecoded = await decodeBlobToCanvas(asset.file);
+          return { source: fullDecoded, tempCanvas: fullDecoded };
+        } catch {
+          return { source: asset.proxyCanvas, tempCanvas: null };
+        }
+      });
+      const count = items.length;
+      clearEditPreviewCanvas();
+      for (const asset of overlayAssetsRef.current.values()) {
+        releaseCanvas(asset.proxyCanvas);
+        URL.revokeObjectURL(asset.thumbUrl);
+      }
+      overlayAssetsRef.current.clear();
+      overlayItemsRef.current = [];
+      setOverlayItems([]);
+      overlaySelectedIdRef.current = null;
+      setOverlaySelectedId(null);
+      const overlay = overlayCanvas.current;
+      if (overlay) {
+        overlay.getContext("2d")?.clearRect(0, 0, overlay.width, overlay.height);
+      }
+      pushDocumentState(
+        out,
+        { id: String(Date.now()), kind: "overlay", label: `Image Overlay (${count})`, count },
+        docStatesRef.current[docStateIdxRef.current]?.crop,
+        undefined,
+        { preserveViewport: true }
+      );
+      setMessage(`Committed ${count} foreground ${count === 1 ? "overlay" : "overlays"} to Edit History.`);
+    } catch (error) {
+      setStatus("error");
+      setMessage(error instanceof Error ? error.message : "Could not apply image overlays.");
+    } finally {
+      setOverlayApplying(false);
+    }
   }
 
   function applyAnnotations() {
@@ -12832,10 +13401,11 @@ export default function App() {
         hasTextDraft: textActive && textInput.trim().length > 0,
         hasAnnotateDraft: annotateItems.length > 0,
         hasRedactDraft: redactRegions.length > 0,
+        hasOverlayDraft: overlayItems.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive
       }),
-    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
+    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, overlayItems.length, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
   );
 
   const hasUnsavedChanges = useMemo(
@@ -12848,6 +13418,7 @@ export default function App() {
         hasTextDraft: textActive && textInput.trim().length > 0,
         hasAnnotateDraft: annotateItems.length > 0,
         hasRedactDraft: redactRegions.length > 0,
+        hasOverlayDraft: overlayItems.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive,
         busy,
@@ -12866,6 +13437,7 @@ export default function App() {
       textInput,
       annotateItems,
       redactRegions,
+      overlayItems.length,
       expandLeft,
       expandRight,
       expandTop,
@@ -12882,9 +13454,10 @@ export default function App() {
   const hasPendingEditAdjustments = Boolean(fileName) && !isDefaultAdj(adj);
   const hasGeometryPreview = workspace === "edit" && !showResult && hasGeometryDraft && !geometryShowBefore;
   const hasActiveRedactRegions = redactRegions.some(r => r.active);
+  const hasActiveOverlayPreview = canOverlay && overlayItems.length > 0;
   const hasActiveRedactPreview = canRedact && hasActiveRedactRegions;
   const hasEditPreview =
-    (workspace === "edit" && !showResult && (hasPendingEditAdjustments || hasActiveRedactPreview) && !editShowBefore) ||
+    (workspace === "edit" && !showResult && (hasPendingEditAdjustments || hasActiveOverlayPreview || hasActiveRedactPreview) && !editShowBefore) ||
     hasGeometryPreview;
   const hasLiveEditOutput =
     hasEditPreview ||
@@ -12946,6 +13519,9 @@ export default function App() {
   ]);
 
   const exportSource = useMemo(() => {
+    if (workspace === "collage" && collageExportCanvas) {
+      return collageExportCanvas;
+    }
     if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
       return cutoutPreviewCanvasRef.current;
     }
@@ -12958,6 +13534,7 @@ export default function App() {
     return imageCanvas.current;
   }, [
     workspace,
+    collageExportCanvas,
     cutoutActive,
     showResult,
     showExport,
@@ -13365,7 +13942,7 @@ export default function App() {
   const toggleEditSection = (section: EditSection) => {
     setActiveEditSection(prev => {
       const next = prev === section ? null : section;
-      if (next === "annotate" || next === "redact") {
+      if (next === "overlay" || next === "annotate" || next === "redact") {
         setCropMode(false);
         setCropRect(null);
         cropDragRef.current = null;
@@ -13374,7 +13951,7 @@ export default function App() {
         setHorizonLine(null);
         geometryDragRef.current = null;
       }
-      if (next !== "annotate" && next !== "redact" && !cropMode) {
+      if (next !== "overlay" && next !== "annotate" && next !== "redact" && !cropMode) {
         paintOverlay(null);
       }
       return next;
@@ -13395,7 +13972,7 @@ export default function App() {
     container.scrollTop = Math.max(0, cardTop - 8);
   }, [workspace, activeEditSection, colorTab]);
 
-  const showUndoRedoActions = workspace !== "batch" && Boolean(fileName);
+  const showUndoRedoActions = workspace !== "batch" && workspace !== "collage" && Boolean(fileName);
   const isObjectSelectBusy = workspace === "restore" && tool === "object" && status !== "error";
   const showStatusLine =
     (anyBusy && !isObjectSelectBusy) ||
@@ -13469,7 +14046,7 @@ export default function App() {
           </div>
         </button>
         <nav className="nav-tabs" aria-label="Workspace modes">
-          {(["restore", "edit", "expand", "enhance", "cutout", "generate", "batch"] as WorkspaceTab[]).map(tab => {
+          {(["restore", "edit", "expand", "enhance", "cutout", "generate", "batch", "collage"] as WorkspaceTab[]).map(tab => {
             const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;
             return (
               <button
@@ -13507,7 +14084,16 @@ export default function App() {
               </button>
             );
           })()}
-          {workspace !== "batch" && (
+          {workspace === "collage" ? (
+            <button
+              className="primary small-btn"
+              onClick={openExportModal}
+              disabled={collageItems.length === 0 || busy || collageExporting}
+              title={`Export collage (${primaryMod}+S)`}
+            >
+              {collageExporting ? "Preparing…" : "↓ Export"}
+            </button>
+          ) : workspace !== "batch" && (
             <>
               <button
                 className={`subtle small-btn copy-action-btn${copyConfirmed ? " copied" : ""}`}
@@ -13729,20 +14315,62 @@ export default function App() {
                 </span>
               </div>
             </div>
+          ) : workspace === "collage" ? (
+            <div className="file-control">
+              <button
+                className="primary"
+                onClick={() => collageFileRef.current?.click()}
+                disabled={collageItems.length >= COLLAGE_MAX_IMAGES || collageExporting}
+              >
+                ＋ Add images
+              </button>
+              <input
+                ref={collageFileRef}
+                type="file"
+                multiple
+                accept="image/png,image/jpeg,image/webp,image/bmp"
+                hidden
+                onChange={e => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    void addCollageFiles(e.target.files);
+                  }
+                  e.target.value = "";
+                }}
+              />
+              <div className="file-meta">
+                <strong>
+                  {collageItems.length > 0
+                    ? `${collageItems.length} / ${COLLAGE_MAX_IMAGES} ${collageItems.length === 1 ? "image" : "images"} in collage`
+                    : "Add 2 to 16 images"}
+                </strong>
+                <span>PNG · JPG · WEBP · 100% Local</span>
+              </div>
+            </div>
           ) : (
             <div className="file-control">
               <button className="primary toolbar-open-btn" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
               <button className="subtle toolbar-desktop-only" onClick={() => void handlePasteImage()} disabled={busy} title={`Paste image from clipboard (${primaryMod}+V)`}>Paste</button>
               {fileName && (
-                <button
-                  type="button"
-                  className="subtle toolbar-desktop-only"
-                  onClick={() => void handleAddStudioToBatch()}
-                  disabled={busy || batchRunning || addingToBatch}
-                  title="Append current Studio image to the batch queue"
-                >
-                  Add to Batch
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="subtle toolbar-desktop-only"
+                    onClick={() => void handleAddStudioToBatch()}
+                    disabled={busy || batchRunning || addingToBatch}
+                    title="Append current Studio image to the batch queue"
+                  >
+                    Add to Batch
+                  </button>
+                  <button
+                    type="button"
+                    className="subtle toolbar-desktop-only"
+                    onClick={() => void handleAddStudioToCollage()}
+                    disabled={busy || addingToCollage || collageItems.length >= COLLAGE_MAX_IMAGES}
+                    title="Append current Studio canvas to the Collage tray"
+                  >
+                    Add to Collage
+                  </button>
+                </>
               )}
               <button
                 ref={projectsToggleBtnRef}
@@ -13964,18 +14592,32 @@ export default function App() {
                       Paste image
                     </button>
                     {fileName && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="toolbar-overflow-item"
-                        disabled={busy || batchRunning || addingToBatch}
-                        onClick={() => {
-                          setMobileToolbarMenuOpen(false);
-                          void handleAddStudioToBatch();
-                        }}
-                      >
-                        Add to Batch
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={busy || batchRunning || addingToBatch}
+                          onClick={() => {
+                            setMobileToolbarMenuOpen(false);
+                            void handleAddStudioToBatch();
+                          }}
+                        >
+                          Add to Batch
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={busy || addingToCollage || collageItems.length >= COLLAGE_MAX_IMAGES}
+                          onClick={() => {
+                            setMobileToolbarMenuOpen(false);
+                            void handleAddStudioToCollage();
+                          }}
+                        >
+                          Add to Collage
+                        </button>
+                      </>
                     )}
                     <button
                       type="button"
@@ -14311,6 +14953,23 @@ export default function App() {
           />
         )}
 
+        {workspace === "collage" && (
+          <CollageWorkspace
+            items={collageItems}
+            options={collageOptions}
+            exporting={collageExporting}
+            getProxySource={getCollageProxySource}
+            onAddFiles={files => { void addCollageFiles(files); }}
+            onRemoveItem={removeCollageItem}
+            onClearAll={clearCollageItems}
+            onSwapItems={handleSwapCollageItems}
+            onUpdateItem={handleUpdateCollageItem}
+            onOptionsChange={patch => setCollageOptions(prev => ({ ...prev, ...patch }))}
+            onOpenFilePicker={() => collageFileRef.current?.click()}
+            onExportCollage={() => { void handleOpenCollageExport(); }}
+          />
+        )}
+
         {workspace === "generate" && (
           <GenerateWorkspace
             defaultEngine={engine}
@@ -14324,7 +14983,7 @@ export default function App() {
         {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) — kept mounted to preserve single-image refs */}
         <div
           className={`studio-body${!fileName ? " studio-body--empty" : ""}`}
-          style={{ display: workspace === "batch" || workspace === "generate" ? "none" : undefined }}
+          style={{ display: workspace === "batch" || workspace === "collage" || workspace === "generate" ? "none" : undefined }}
         >
           <div className="studio-main" inert={showProjectsDrawer}>
             <div className="canvas-frame">
@@ -14539,6 +15198,7 @@ export default function App() {
                               Boolean(cropRect) ||
                               showGeometryOverlay ||
                               showEditMaskOverlay ||
+                              canOverlay ||
                               canAnnotate ||
                               canRedact ||
                               isRetouchTool ||
@@ -14558,19 +15218,21 @@ export default function App() {
                               ? undefined
                               : canCrop
                                 ? cropCursor
-                                : canAnnotate
-                                  ? annotateCursor
-                                  : canRedact
-                                    ? redactCursor
-                                    : canTransformCutout
-                                      ? cutoutTransformCursor
-                                      : canGeometry
-                                        ? geometryCursor
-                                        : canEditMask && (editMaskTool === "linear" || editMaskTool === "radial")
-                                          ? editMaskCursor
-                                        : canOutpaint
-                                          ? "default"
-                                          : undefined
+                                : canOverlay
+                                  ? overlayCursor
+                                  : canAnnotate
+                                    ? annotateCursor
+                                    : canRedact
+                                      ? redactCursor
+                                      : canTransformCutout
+                                        ? cutoutTransformCursor
+                                        : canGeometry
+                                          ? geometryCursor
+                                          : canEditMask && (editMaskTool === "linear" || editMaskTool === "radial")
+                                            ? editMaskCursor
+                                            : canOutpaint
+                                              ? "default"
+                                              : undefined
                     }}
                     onContextMenu={e => {
                       if (workspace === "restore" && !showResult && tool === "object") {
@@ -16869,6 +17531,208 @@ export default function App() {
                   )}
                 </div>
 
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.overlay = el; }}>
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "overlay"}
+                    onClick={() => toggleEditSection("overlay")}
+                  >
+                    <span className="insp-title">
+                      Image Overlay{overlayItems.length > 0 ? ` (${overlayItems.length})` : ""}
+                    </span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "overlay" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "overlay" && (() => {
+                    const selectedOverlay = overlayItems.find(i => i.id === overlaySelectedId) ?? null;
+                    return (
+                      <div className="accordion-body">
+                        <input
+                          ref={overlayFileInputRef}
+                          type="file"
+                          multiple
+                          accept="image/png,image/jpeg,image/webp"
+                          className="sr-only"
+                          aria-label="Import foreground overlay image"
+                          onChange={e => {
+                            if (e.target.files && e.target.files.length > 0) {
+                              void addOverlayFiles(e.target.files);
+                            }
+                            e.target.value = "";
+                          }}
+                        />
+                        <div className="row-inputs overlay-import-row">
+                          <button
+                            type="button"
+                            className="primary small-btn"
+                            onClick={() => overlayFileInputRef.current?.click()}
+                            disabled={!fileName || busy || showResult || overlayApplying}
+                          >
+                            + Add Image
+                          </button>
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            onClick={() => void handlePasteOverlayImage()}
+                            disabled={!fileName || busy || showResult || overlayApplying}
+                            title={`Paste foreground image from clipboard (${primaryMod}+V)`}
+                          >
+                            Paste
+                          </button>
+                        </div>
+
+                        {overlayItems.length > 0 ? (
+                          <div className="overlay-layer-list" role="list" aria-label="Staged image overlays">
+                            {[...overlayItems].reverse().map((item, revIdx) => {
+                              const actualIdx = overlayItems.length - 1 - revIdx;
+                              const thumb = overlayAssetsRef.current.get(item.id)?.thumbUrl;
+                              const isSelected = item.id === overlaySelectedId;
+                              return (
+                                <div
+                                  key={item.id}
+                                  role="listitem"
+                                  className={`overlay-layer-row${isSelected ? " active" : ""}`}
+                                  onClick={() => {
+                                    overlaySelectedIdRef.current = item.id;
+                                    setOverlaySelectedId(item.id);
+                                  }}
+                                >
+                                  {thumb && (
+                                    <img src={thumb} alt="" className="overlay-layer-thumb" aria-hidden="true" />
+                                  )}
+                                  <span className="overlay-layer-name" title={item.name}>
+                                    {item.name}
+                                  </span>
+                                  <div className="overlay-layer-actions">
+                                    <button
+                                      type="button"
+                                      className="subtle icon-btn"
+                                      title="Bring forward"
+                                      aria-label={`Bring ${item.name} forward`}
+                                      disabled={actualIdx >= overlayItems.length - 1}
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        moveOverlayZOrder(item.id, "up");
+                                      }}
+                                    >
+                                      ↑
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="subtle icon-btn"
+                                      title="Send backward"
+                                      aria-label={`Send ${item.name} backward`}
+                                      disabled={actualIdx <= 0}
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        moveOverlayZOrder(item.id, "down");
+                                      }}
+                                    >
+                                      ↓
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="subtle icon-btn"
+                                      title={`Remove ${item.name}`}
+                                      aria-label={`Remove ${item.name}`}
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        removeOverlayItem(item.id);
+                                      }}
+                                    >
+                                      ×
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="hint-text">
+                            Import a PNG, WebP, or JPEG logo or paste from clipboard to position directly on the canvas.
+                          </p>
+                        )}
+
+                        {selectedOverlay && (
+                          <>
+                            <div className="adj-sliders-col">
+                              <label className="slider-field">
+                                <span>Opacity <b>{Math.round(selectedOverlay.opacity)}%</b></span>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={100}
+                                  value={Math.round(selectedOverlay.opacity)}
+                                  onChange={e => updateSelectedOverlay({ opacity: Number(e.target.value) })}
+                                />
+                              </label>
+                              <label className="slider-field">
+                                <span>Rotation <b>{Math.round(selectedOverlay.rotationDeg)}°</b></span>
+                                <input
+                                  type="range"
+                                  min={-180}
+                                  max={180}
+                                  value={Math.round(selectedOverlay.rotationDeg)}
+                                  onChange={e => updateSelectedOverlay({ rotationDeg: Number(e.target.value) })}
+                                />
+                              </label>
+                            </div>
+
+                            <div className="row-inputs overlay-blend-row">
+                              <label className="engine-select overlay-blend-field">
+                                Blend mode
+                                <select
+                                  value={selectedOverlay.blendMode}
+                                  onChange={e => updateSelectedOverlay({ blendMode: e.target.value as OverlayBlendMode })}
+                                >
+                                  {OVERLAY_BLEND_MODES.map(m => (
+                                    <option key={m.id} value={m.id}>{m.label}</option>
+                                  ))}
+                                </select>
+                              </label>
+                              <button
+                                type="button"
+                                className={`subtle small-btn${selectedOverlay.flipH ? " active" : ""}`}
+                                aria-pressed={selectedOverlay.flipH}
+                                onClick={() => updateSelectedOverlay({ flipH: !selectedOverlay.flipH })}
+                              >
+                                Flip H
+                              </button>
+                              <button
+                                type="button"
+                                className={`subtle small-btn${selectedOverlay.flipV ? " active" : ""}`}
+                                aria-pressed={selectedOverlay.flipV}
+                                onClick={() => updateSelectedOverlay({ flipV: !selectedOverlay.flipV })}
+                              >
+                                Flip V
+                              </button>
+                            </div>
+                          </>
+                        )}
+
+                        <div className="row-inputs overlay-footer-row">
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            onClick={cancelOverlayStage}
+                            disabled={overlayItems.length === 0 || overlayApplying}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            className="primary small-btn"
+                            onClick={() => void applyOverlays()}
+                            disabled={overlayItems.length === 0 || overlayApplying || busy}
+                          >
+                            {overlayApplying ? "Applying…" : "Apply Overlay"}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+
                 <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.frame = el; }}>
                   <button
                     type="button"
@@ -18891,6 +19755,8 @@ export default function App() {
                   ? "Enhance"
                   : pendingWorkspaceTab === "cutout"
                   ? "Cutout"
+                  : pendingWorkspaceTab === "collage"
+                  ? "Collage"
                   : "Batch"}
                 ?
               </p>
@@ -19170,19 +20036,25 @@ export default function App() {
         <>
           <ExportModal
             sourceCanvas={exportSource}
-            originalBlob={docRef.current?.original.blob ?? null}
-            initialCompareActive={showResult}
+            originalBlob={workspace === "collage" ? null : (docRef.current?.original.blob ?? null)}
+            initialCompareActive={workspace === "collage" ? false : showResult}
             initialCompareLayout={compareLayout}
             initialSplitPct={split}
-            defaultName={fileName}
-            sourceHasTransparency={exportSourceHasTransparency}
-            metadata={sourceMetadata}
+            defaultName={workspace === "collage" ? `collage-${collageOptions.preset}.png` : fileName}
+            sourceHasTransparency={workspace === "collage" ? false : exportSourceHasTransparency}
+            metadata={workspace === "collage" ? null : sourceMetadata}
             metadataPolicy={metadataPolicy}
             onMetadataPolicyChange={setMetadataPolicy}
-            onClose={() => setShowExport(false)}
-            onSaveProjectArchive={exportCurrentProjectArchive}
+            onClose={() => {
+              setShowExport(false);
+              setCollageExportCanvas(prev => {
+                if (prev) releaseCanvas(prev);
+                return null;
+              });
+            }}
+            onSaveProjectArchive={workspace === "collage" ? undefined : exportCurrentProjectArchive}
           />
-          {hasGeometryPreview && edgeFill === "ai-fill" && (
+          {workspace !== "collage" && hasGeometryPreview && edgeFill === "ai-fill" && (
             <div
               className="status-toast status-toast--warning"
               role="alert"
