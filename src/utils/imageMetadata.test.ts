@@ -8,6 +8,7 @@ import {
   formatMetadataPolicyStatus,
   injectImageMetadata,
   MAX_PERSISTED_METADATA_BYTES,
+  MAX_PNG_ZLIB_INFLATE_BYTES,
   parseExifTiff,
   parseIccDescription,
   sanitizeExifTiff,
@@ -580,5 +581,130 @@ describe("imageMetadata pipeline", () => {
     expect(formatMetadataPolicyStatus(meta, "strip_all", "image/jpeg")).toBe(
       "Stripping all EXIF, IPTC, XMP & ICC metadata."
     );
+  });
+
+  async function deflateBytes(raw: Uint8Array): Promise<Uint8Array> {
+    const copy = new Uint8Array(raw.byteLength);
+    copy.set(raw);
+    const stream = new Blob([copy.buffer]).stream().pipeThrough(new CompressionStream("deflate"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  function buildPngChunk(type: string, data: Uint8Array): Uint8Array {
+    const out = new Uint8Array(12 + data.length);
+    out.set(u32be(data.length), 0);
+    out.set(enc.encode(type), 4);
+    out.set(data, 8);
+    out.set(u32be(computeCrc32(out, 4, 8 + data.length)), 8 + data.length);
+    return out;
+  }
+
+  function build1x1PngWithChunks(extraChunks: Uint8Array[]): Uint8Array {
+    const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const ihdr = new Uint8Array([...u32be(1), ...u32be(1), 8, 2, 0, 0, 0]);
+    const idat = new Uint8Array([0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01]);
+    return concatBytes(
+      sig,
+      buildPngChunk("IHDR", ihdr),
+      ...extraChunks,
+      buildPngChunk("IDAT", idat),
+      buildPngChunk("IEND", new Uint8Array(0))
+    );
+  }
+
+  function buildIccpChunk(profileName: string, compressedPayload: Uint8Array): Uint8Array {
+    return buildPngChunk(
+      "iCCP",
+      concatBytes(enc.encode(profileName), new Uint8Array([0, 0]), compressedPayload)
+    );
+  }
+
+  function buildCompressedItxtChunk(keyword: string, compressedPayload: Uint8Array): Uint8Array {
+    return buildPngChunk(
+      "iTXt",
+      concatBytes(enc.encode(keyword), new Uint8Array([0, 1, 0, 0, 0]), compressedPayload)
+    );
+  }
+
+  it("parses valid compressed PNG iCCP and iTXt chunks within the decompression limit", async () => {
+    const icc = buildSyntheticIccProfile("Wide Gamut CMYK", 512 * 1024);
+    const xmpXml = `<x:xmpmeta><rdf:RDF><rdf:Description dc:title="Archive"/></rdf:RDF></x:xmpmeta>`;
+    const xmpBytes = enc.encode(xmpXml);
+    const noteBytes = enc.encode("Restored archive scan");
+
+    const [compressedIcc, compressedXmp, compressedNote] = await Promise.all([
+      deflateBytes(icc),
+      deflateBytes(xmpBytes),
+      deflateBytes(noteBytes)
+    ]);
+
+    const png = build1x1PngWithChunks([
+      buildIccpChunk("Wide Gamut CMYK", compressedIcc),
+      buildCompressedItxtChunk("XML:com.adobe.xmp", compressedXmp),
+      buildCompressedItxtChunk("Description", compressedNote)
+    ]);
+
+    const meta = await extractImageMetadata(png, "image/png");
+    expect(meta).not.toBeNull();
+    expect(meta?.malformed).toBeUndefined();
+    expect(meta?.icc?.byteLength).toBe(icc.byteLength);
+    expect(meta?.iccName).toBe("Wide Gamut CMYK");
+    expect(meta?.summary.colorProfile).toBe("Wide Gamut CMYK (ICC)");
+    expect(new TextDecoder("utf-8").decode(meta?.xmp)).toBe(xmpXml);
+    expect(meta?.pngTextChunks).toEqual([
+      { keyword: "Description", text: "Restored archive scan", type: "iTXt" }
+    ]);
+  });
+
+  it("rejects oversized compressed PNG iCCP and iTXt payloads exceeding MAX_PNG_ZLIB_INFLATE_BYTES", async () => {
+    const bombPayload = new Uint8Array(10 * 1024 * 1024);
+    bombPayload.fill(0x41);
+    const compressed = await deflateBytes(bombPayload);
+    expect(compressed.byteLength).toBeLessThan(64 * 1024);
+
+    const iccpPng = build1x1PngWithChunks([buildIccpChunk("Bomb Profile", compressed)]);
+    const itxtPng = build1x1PngWithChunks([
+      buildCompressedItxtChunk("XML:com.adobe.xmp", compressed)
+    ]);
+
+    const iccpMeta = await extractImageMetadata(iccpPng, "image/png");
+    expect(iccpMeta).not.toBeNull();
+    expect(iccpMeta?.icc).toBeUndefined();
+    expect(iccpMeta?.iccName).toBeUndefined();
+    expect(iccpMeta?.malformed).toBe(true);
+
+    const itxtMeta = await extractImageMetadata(itxtPng, "image/png");
+    expect(itxtMeta).not.toBeNull();
+    expect(itxtMeta?.xmp).toBeUndefined();
+    expect(itxtMeta?.malformed).toBe(true);
+  });
+
+  it("enforces a cumulative decompression budget across multiple compressed PNG iTXt chunks", async () => {
+    const perChunkSize = Math.floor(MAX_PNG_ZLIB_INFLATE_BYTES * 0.45);
+    expect(perChunkSize * 2).toBeLessThanOrEqual(MAX_PNG_ZLIB_INFLATE_BYTES);
+    expect(perChunkSize * 3).toBeGreaterThan(MAX_PNG_ZLIB_INFLATE_BYTES);
+
+    const makeChunkBytes = (fillByte: number) => {
+      const buf = new Uint8Array(perChunkSize);
+      buf.fill(fillByte);
+      return buf;
+    };
+
+    const [c1, c2, c3] = await Promise.all([
+      deflateBytes(makeChunkBytes(0x61)),
+      deflateBytes(makeChunkBytes(0x62)),
+      deflateBytes(makeChunkBytes(0x63))
+    ]);
+
+    const png = build1x1PngWithChunks([
+      buildCompressedItxtChunk("Comment1", c1),
+      buildCompressedItxtChunk("Comment2", c2),
+      buildCompressedItxtChunk("Comment3", c3)
+    ]);
+
+    const meta = await extractImageMetadata(png, "image/png");
+    expect(meta).not.toBeNull();
+    expect(meta?.malformed).toBe(true);
+    expect(meta?.pngTextChunks?.map(chunk => chunk.keyword)).toEqual(["Comment1", "Comment2"]);
   });
 });
