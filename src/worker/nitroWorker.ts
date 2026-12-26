@@ -2,6 +2,7 @@ import * as ort from "onnxruntime-web";
 import type { InferenceEngine } from "../types/inference";
 import { MODEL_CACHE_NAME } from "../utils/modelCache";
 import {
+  buildFlowMatchSchedule,
   NITRO_ASSETS,
   NITRO_HIDDEN_DIM,
   NITRO_LATENT_SHAPE,
@@ -30,6 +31,7 @@ type NitroRequest =
       requestId: number;
       prompt: string;
       seed: number;
+      steps?: number;
       engine: InferenceEngine;
     }
   | { type: "cancel"; requestId: number }
@@ -264,7 +266,8 @@ async function handleGenerate(
   requestId: number,
   prompt: string,
   seed: number,
-  engine: InferenceEngine
+  engine: InferenceEngine,
+  steps: number = NITRO_SCHEDULER.steps
 ): Promise<void> {
   const startedAt = performance.now();
 
@@ -292,13 +295,17 @@ async function handleGenerate(
   ]);
 
   const ditStartedAt = performance.now();
-  const totalSteps = NITRO_SCHEDULER.steps;
+  const schedule =
+    steps === NITRO_SCHEDULER.steps
+      ? { timesteps: NITRO_SCHEDULER.timesteps, sigmas: NITRO_SCHEDULER.sigmas }
+      : buildFlowMatchSchedule(steps);
+  const totalSteps = schedule.timesteps.length;
   try {
     for (let step = 0; step < totalSteps; step++) {
       if (isCancelled(requestId)) return;
-      const tVal = NITRO_SCHEDULER.timesteps[step];
-      const sigma = NITRO_SCHEDULER.sigmas[step];
-      const sigmaNext = NITRO_SCHEDULER.sigmas[step + 1];
+      const tVal = schedule.timesteps[step];
+      const sigma = schedule.sigmas[step];
+      const sigmaNext = schedule.sigmas[step + 1];
 
       postProgress(
         requestId,
@@ -443,7 +450,7 @@ self.onmessage = async (event: MessageEvent<NitroRequest>) => {
     activeRequestId = msg.requestId;
     cancelledRequestId = 0;
     try {
-      await handleGenerate(msg.requestId, msg.prompt, msg.seed, msg.engine);
+      await handleGenerate(msg.requestId, msg.prompt, msg.seed, msg.engine, msg.steps);
     } catch (err) {
       if (isCancelled(msg.requestId)) return;
       const message = err instanceof Error ? err.message : String(err);
