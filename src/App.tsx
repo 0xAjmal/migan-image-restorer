@@ -29,6 +29,7 @@ import {
   getEnhanceModeLabel
 } from "./utils/uiCopy";
 import { StatusToast } from "./components/StatusToast";
+import { SnapshotsPopover } from "./components/SnapshotsPopover";
 import {
   classifyStatusToastTone,
   getStatusToastTimingModeAnnouncement,
@@ -44,6 +45,7 @@ import { WorkerInferenceError, type InferenceErrorState } from "./types/inferenc
 import {
   MAX_EDIT_STATES,
   MAX_MASK_COMMANDS,
+  MAX_PROJECT_SNAPSHOTS,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -53,6 +55,7 @@ import {
   type PersistedEditState,
   type PersistedSession,
   type Point,
+  type ProjectSnapshot,
   type SelectionMode,
   type SessionSaveStatus,
   type SessionSummary,
@@ -118,6 +121,13 @@ import {
   type BatchRecipe,
   type BatchRunSummary
 } from "./utils/batchRunner";
+import {
+  getBatchRunCandidates,
+  getBatchZipExportPlan,
+  isBatchItemIncluded,
+  restoreRemovedBatchItems,
+  type BatchRemovedEntry
+} from "./utils/batchSelection";
 import { drawComparisonCanvas } from "./utils/comparisonCanvas";
 import { decodeBlobToCanvas, releaseCanvas } from "./utils/comparisonExport";
 import {
@@ -187,22 +197,32 @@ import {
 } from "./utils/healing";
 import { createCanvasTileReader, RetouchTileCache } from "./utils/retouchTileCache";
 import {
+  CROP_OVERLAY_GUIDES,
   CROP_PRESETS,
+  DEFAULT_CROP_OVERLAY_GUIDE,
   MIN_CROP_SIZE,
   createCropRectFromDrag,
   createInitialCropRect,
   cursorForCropTarget,
+  cycleCropOverlayGuide,
   findMatchingPreset,
+  getCropGuideSegments,
   getCropHandlePositions,
+  getCropOverlayGuideLabel,
   hitTestCrop,
+  loadCropOverlayGuide,
   moveCropRect,
   nudgeCropRect,
   resizeCropRect,
   resolvePresetRatio,
+  saveCropOverlayGuide,
   swapCropOrientation,
+  toggleCropOverlayGuideVisibility,
   updateCropDimension,
+  type ActiveCropOverlayGuide,
   type CropAspectPreset,
-  type CropHandle
+  type CropHandle,
+  type CropOverlayGuide
 } from "./utils/cropGeometry";
 import {
   computeUpscalePlan,
@@ -316,6 +336,7 @@ import {
   computeHorizonAngleDeg,
   createDefaultDewarpQuad,
   hitTestPerspectiveHandle,
+  isAffineHomography,
   isDewarpQuadModified,
   parseStraightenDraft,
   PERSPECTIVE_CORNER_KEYS,
@@ -323,9 +344,15 @@ import {
   validateQuad,
   warpPerspectiveCanvas,
   type EdgeFillMode,
+  type Matrix3x3,
   type PerspectiveCornerKey,
-  type Quad
+  type Quad,
+  type WarpCanvasScratch
 } from "./utils/perspective";
+import type {
+  GeometrySourceSlot,
+  GeometryWorkerResponse
+} from "./worker/geometryWorker";
 import {
   buildUrlForState,
   getSeoMetaForState,
@@ -379,6 +406,7 @@ import {
   resolveUndoRedoAction,
   resolveZoomShortcut,
   saveSingleKeyShortcutMode,
+  resolveCropShortcut,
   TOOL_SHORTCUT_KEYS,
   type EditorTool,
   type SingleKeyShortcutMode,
@@ -433,6 +461,7 @@ import {
   DEFAULT_STORAGE_BUDGET_BYTES,
   deleteSessionById,
   generateProjectId,
+  generateSnapshotId,
   ImagePixelLimitError,
   listSessionSummaries,
   loadSessionById,
@@ -487,7 +516,19 @@ const DEFAULT_RETOUCH_SETTINGS: Record<RetouchTool, RetouchToolSettings> = {
 type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
-type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
+type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | "snapshot" | null;
+interface SnapshotCompareState {
+  beforeSnapshotId: string;
+  beforeLabel: string;
+  afterTarget: "current" | string;
+  afterLabel: string;
+}
+interface DiscardedBranchTip {
+  canvas: HTMLCanvasElement;
+  crop?: Rect;
+  op?: EditOperation;
+  redoCount: number;
+}
 type EyedropperTarget =
   | "wb"
   | "textColor"
@@ -798,6 +839,9 @@ export default function App() {
   const removedBatchIdsRef = useRef<Set<string>>(new Set());
   const batchAbortRef = useRef<AbortController | null>(null);
   const batchItemsRef = useRef<BatchQueueItem[]>([]);
+  const batchRemoveUndoRef = useRef<{ id: number; entries: BatchRemovedEntry[] } | null>(null);
+  const batchRemoveUndoTimerRef = useRef<number | null>(null);
+  const batchUndoIdRef = useRef<number>(0);
 
   const docRef = useRef<ImageDocument | null>(null);
   const docStatesRef = useRef<
@@ -977,6 +1021,10 @@ export default function App() {
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchZipping, setBatchZipping] = useState(false);
   const [addingToBatch, setAddingToBatch] = useState(false);
+  const [batchRemoveUndo, setBatchRemoveUndo] = useState<{
+    id: number;
+    entries: BatchRemovedEntry[];
+  } | null>(null);
   const [batchTelemetry, setBatchTelemetry] = useState<{
     progressPct: number;
     etaMs: number | null;
@@ -1101,6 +1149,35 @@ export default function App() {
     canvas: HTMLCanvasElement;
     width: number;
     height: number;
+  } | null>(null);
+  const geometryWorkerRef = useRef<Worker | null>(null);
+  const geometryReqIdRef = useRef<number>(0);
+  const geometryWorkerSourceKeysRef = useRef<Record<GeometrySourceSlot, string | null>>({
+    preview: null,
+    apply: null
+  });
+  const geometryPreviewScratchRef = useRef<WarpCanvasScratch | null>(null);
+  const geometryPreviewRecycleBufRef = useRef<ArrayBuffer | null>(null);
+  const geometryPreviewEpochRef = useRef<number>(0);
+  const geometryPreviewInFlightRef = useRef<boolean>(false);
+  const geometryPreviewActiveReqIdRef = useRef<number>(0);
+  const geometryAdjSourceMetaRef = useRef<{
+    adj: AdjustmentValues;
+    hasEditMask: boolean;
+    docVersion: number;
+    width: number;
+    height: number;
+    rev: number;
+  } | null>(null);
+  const pendingGeometryPreviewRef = useRef<{
+    sourceCanvas: HTMLCanvasElement;
+    sourceKey: string;
+    dstToSrc: Matrix3x3;
+    outWidth: number;
+    outHeight: number;
+    baseWidth: number;
+    baseHeight: number;
+    epoch: number;
   } | null>(null);
   const redactProxySourceRef = useRef<{
     docVersion: number;
@@ -1423,6 +1500,16 @@ export default function App() {
 
   const [showResult, setShowResult] = useState(false);
   const [comparisonSource, setComparisonSource] = useState<ComparisonSource>(null);
+  const comparisonSourceRef = useRef<ComparisonSource>(null);
+  comparisonSourceRef.current = comparisonSource;
+  const [snapshots, setSnapshots] = useState<ProjectSnapshot[]>([]);
+  const snapshotsRef = useRef<ProjectSnapshot[]>([]);
+  snapshotsRef.current = snapshots;
+  const [snapshotsOpen, setSnapshotsOpen] = useState(false);
+  const [snapshotCompare, setSnapshotCompare] = useState<SnapshotCompareState | null>(null);
+  const snapshotBeforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const snapshotAfterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [discardedBranchTip, setDiscardedBranchTip] = useState<DiscardedBranchTip | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<{
     targetTab: WorkspaceTab;
     draft: ActiveWorkspaceDraft;
@@ -1443,14 +1530,17 @@ export default function App() {
   const [cropRect, setCropRect] = useState<Rect | null>(null);
   const [cropPreset, setCropPreset] = useState<CropAspectPreset | null>("free");
   const [cropRatioOverride, setCropRatioOverride] = useState<number | null>(null);
-  const [showCropGrid, setShowCropGrid] = useState(true);
+  const [cropOverlayGuide, setCropOverlayGuide] = useState<CropOverlayGuide>(() => loadCropOverlayGuide());
   const [cropCursor, setCropCursor] = useState<string>("crosshair");
   const [cropWInput, setCropWInput] = useState("");
   const [cropHInput, setCropHInput] = useState("");
   const showMaskRef = useRef(showMask);
   showMaskRef.current = showMask;
-  const showCropGridRef = useRef(showCropGrid);
-  showCropGridRef.current = showCropGrid;
+  const cropOverlayGuideRef = useRef<CropOverlayGuide>(cropOverlayGuide);
+  cropOverlayGuideRef.current = cropOverlayGuide;
+  const lastActiveCropGuideRef = useRef<ActiveCropOverlayGuide>(
+    cropOverlayGuide !== "none" ? cropOverlayGuide : DEFAULT_CROP_OVERLAY_GUIDE
+  );
   const toolRef = useRef<Tool>(tool);
   toolRef.current = tool;
   const cropRectRef = useRef<Rect | null>(null);
@@ -1483,6 +1573,9 @@ export default function App() {
   const applyCropRef = useRef<() => void>(() => {});
   const cancelCropRef = useRef<() => void>(() => {});
   const nudgeCropRef = useRef<(dx: number, dy: number) => void>(() => {});
+  const swapCropOrientationRef = useRef<() => void>(() => {});
+  const cycleCropGuideRef = useRef<(direction: 1 | -1) => void>(() => {});
+  const toggleCropGuideRef = useRef<() => void>(() => {});
   const handleBackToEditorRef = useRef<() => void>(() => {});
 
   const syncHistoryFlags = useCallback(() => {
@@ -1594,6 +1687,8 @@ export default function App() {
   }, [committedDims, upscaleScale]);
 
   const clearEditPreviewCanvas = useCallback(() => {
+    geometryPreviewEpochRef.current += 1;
+    pendingGeometryPreviewRef.current = null;
     const preview = previewCanvas.current;
     if (!preview) return;
     const ctx = preview.getContext("2d");
@@ -1632,6 +1727,12 @@ export default function App() {
     requestControllerRef.current?.postNotification({ type: "clearSegmentEmbedding" });
     if (maskWorkerRef.current) {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
+    }
+    geometryWorkerSourceKeysRef.current = { preview: null, apply: null };
+    geometryPreviewEpochRef.current += 1;
+    pendingGeometryPreviewRef.current = null;
+    if (geometryWorkerRef.current) {
+      geometryWorkerRef.current.postMessage({ type: "clearSourceImage" });
     }
   }, []);
 
@@ -1719,13 +1820,14 @@ export default function App() {
         },
         editStates: persistedStates,
         editStateIdx: stateIdx,
+        ...(snapshotsRef.current.length > 0 ? { snapshots: snapshotsRef.current } : {}),
         result:
           resultBlob && resultCanvas && resultCanvasRef.current === resultCanvas
             ? {
                 blob: resultBlob,
                 width: resultCanvas.width,
                 height: resultCanvas.height,
-                showResult: showResultRef.current
+                showResult: showResultRef.current && comparisonSourceRef.current !== "snapshot"
               }
             : undefined,
         thumbnailBlob: activeEntry.thumbBlob,
@@ -1740,9 +1842,19 @@ export default function App() {
         setActiveProjectId(doc.id);
         setSaveStatus("saved");
         await refreshProjectLibrary();
-        if (res.trimmedHistoryCount > 0) {
+        if (res.trimmedHistoryCount > 0 || (res.trimmedSnapshotCount ?? 0) > 0) {
+          const parts: string[] = [];
+          if (res.trimmedHistoryCount > 0) {
+            parts.push(
+              `${res.trimmedHistoryCount} older edit state${res.trimmedHistoryCount > 1 ? "s" : ""}`
+            );
+          }
+          if ((res.trimmedSnapshotCount ?? 0) > 0) {
+            const sc = res.trimmedSnapshotCount ?? 0;
+            parts.push(`${sc} unpinned checkpoint${sc > 1 ? "s" : ""}`);
+          }
           setMessage(
-            `Saved locally (trimmed ${res.trimmedHistoryCount} older edit snapshot${res.trimmedHistoryCount > 1 ? "s" : ""} to stay within browser storage budget).`
+            `Saved locally (trimmed ${parts.join(" and ")} to stay within browser storage budget).`
           );
         }
       } else {
@@ -2208,6 +2320,23 @@ export default function App() {
       snap.height = source.height;
       snap.getContext("2d")!.drawImage(source, 0, 0);
 
+      const redoCount = docStatesRef.current.length - 1 - docStateIdxRef.current;
+      if (redoCount >= 2 && snapshotsRef.current.length < MAX_PROJECT_SNAPSHOTS) {
+        const redoTip = docStatesRef.current[docStatesRef.current.length - 1];
+        if (redoTip?.canvas && redoTip.canvas.width > 0 && redoTip.canvas.height > 0) {
+          const tipClone = document.createElement("canvas");
+          tipClone.width = redoTip.canvas.width;
+          tipClone.height = redoTip.canvas.height;
+          tipClone.getContext("2d")!.drawImage(redoTip.canvas, 0, 0);
+          setDiscardedBranchTip({
+            canvas: tipClone,
+            crop: redoTip.crop,
+            op: redoTip.op,
+            redoCount
+          });
+        }
+      }
+
       const next = docStatesRef.current.slice(0, docStateIdxRef.current + 1);
       next.push({ canvas: snap, crop, op });
       if (next.length > MAX_EDIT_STATES) next.shift();
@@ -2342,6 +2471,244 @@ export default function App() {
     !geometryShowBefore &&
     (hasGeometryDraft || dewarpEnabled || horizonMode);
 
+  const getGeometryWorker = useCallback((): Worker => {
+    if (!geometryWorkerRef.current) {
+      geometryWorkerRef.current = new Worker(
+        new URL("./worker/geometryWorker.ts", import.meta.url),
+        { type: "module" }
+      );
+    }
+    return geometryWorkerRef.current;
+  }, []);
+
+  const getGeometryPreviewScratch = useCallback((): WarpCanvasScratch => {
+    if (!geometryPreviewScratchRef.current) {
+      geometryPreviewScratchRef.current = {
+        canvas: document.createElement("canvas"),
+        imageData: null
+      };
+    }
+    return geometryPreviewScratchRef.current;
+  }, []);
+
+  const syncGeometryWorkerSource = useCallback(
+    (worker: Worker, slot: GeometrySourceSlot, canvas: HTMLCanvasElement, sourceKey: string) => {
+      if (geometryWorkerSourceKeysRef.current[slot] === sourceKey) return;
+      const imgData = canvas
+        .getContext("2d", { willReadFrequently: true })!
+        .getImageData(0, 0, canvas.width, canvas.height);
+      const buffer = imgData.data.buffer;
+      worker.postMessage(
+        {
+          type: "setSourceImage",
+          slot,
+          sourceKey,
+          imageRgba: buffer,
+          width: imgData.width,
+          height: imgData.height
+        },
+        [buffer]
+      );
+      geometryWorkerSourceKeysRef.current[slot] = sourceKey;
+    },
+    []
+  );
+
+  const runGeometryWorkerWarp = useCallback(
+    (
+      slot: GeometrySourceSlot,
+      sourceCanvas: HTMLCanvasElement,
+      sourceKey: string,
+      dstToSrc: Matrix3x3,
+      outWidth: number,
+      outHeight: number,
+      requestId: number,
+      recycleBuffer?: ArrayBuffer | null,
+      retried = false
+    ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> => {
+      return new Promise((resolve, reject) => {
+        const worker = getGeometryWorker();
+        syncGeometryWorkerSource(worker, slot, sourceCanvas, sourceKey);
+        const onMessage = (event: MessageEvent<GeometryWorkerResponse>) => {
+          const msg = event.data;
+          if (msg.requestId !== requestId) return;
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          if (msg.type === "warpResult") {
+            resolve({ rgba: msg.rgba, width: msg.width, height: msg.height });
+          } else if (msg.type === "error") {
+            if (msg.code === "SOURCE_MISMATCH" && !retried) {
+              geometryWorkerSourceKeysRef.current[slot] = null;
+              const retryId = ++geometryReqIdRef.current;
+              if (slot === "preview" && geometryPreviewActiveReqIdRef.current === requestId) {
+                geometryPreviewActiveReqIdRef.current = retryId;
+              }
+              runGeometryWorkerWarp(
+                slot,
+                sourceCanvas,
+                sourceKey,
+                dstToSrc,
+                outWidth,
+                outHeight,
+                retryId,
+                null,
+                true
+              ).then(resolve, reject);
+            } else {
+              reject(new Error(msg.message));
+            }
+          }
+        };
+        const onError = (err: ErrorEvent) => {
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          reject(new Error(err.message || "Geometry worker error"));
+        };
+        worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", onError);
+
+        const outW = Math.max(1, Math.round(outWidth));
+        const outH = Math.max(1, Math.round(outHeight));
+        const expectedBytes = outW * outH * 4;
+        const canRecycle = Boolean(recycleBuffer && recycleBuffer.byteLength === expectedBytes);
+        const payload = canRecycle
+          ? {
+              type: "warp" as const,
+              requestId,
+              slot,
+              sourceKey,
+              dstToSrc,
+              outWidth: outW,
+              outHeight: outH,
+              recycleBuffer: recycleBuffer!
+            }
+          : {
+              type: "warp" as const,
+              requestId,
+              slot,
+              sourceKey,
+              dstToSrc,
+              outWidth: outW,
+              outHeight: outH
+            };
+        if (canRecycle) {
+          worker.postMessage(payload, [recycleBuffer!]);
+        } else {
+          worker.postMessage(payload);
+        }
+      });
+    },
+    [getGeometryWorker, syncGeometryWorkerSource]
+  );
+
+  const drawGeometryResultToPreview = useCallback(
+    (finalPreview: HTMLCanvasElement, baseWidth: number, baseHeight: number, activeGeo: boolean) => {
+      const currentPreview = previewCanvas.current;
+      if (!currentPreview) return;
+      if (currentPreview.width !== baseWidth || currentPreview.height !== baseHeight) {
+        currentPreview.width = baseWidth;
+        currentPreview.height = baseHeight;
+      }
+      const pCtx = currentPreview.getContext("2d", { willReadFrequently: true })!;
+      pCtx.imageSmoothingEnabled = true;
+      pCtx.imageSmoothingQuality = "high";
+      pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
+
+      if (activeGeo) {
+        // Aspect-fit centered inside previewCanvas so non-uniform inscribed crops and expanded boxes never distort
+        const fitScale = Math.min(
+          currentPreview.width / Math.max(1, finalPreview.width),
+          currentPreview.height / Math.max(1, finalPreview.height)
+        );
+        const drawW = finalPreview.width * fitScale;
+        const drawH = finalPreview.height * fitScale;
+        const drawX = (currentPreview.width - drawW) / 2;
+        const drawY = (currentPreview.height - drawH) / 2;
+        pCtx.drawImage(
+          finalPreview,
+          0,
+          0,
+          finalPreview.width,
+          finalPreview.height,
+          drawX,
+          drawY,
+          drawW,
+          drawH
+        );
+      } else {
+        pCtx.drawImage(
+          finalPreview,
+          0,
+          0,
+          finalPreview.width,
+          finalPreview.height,
+          0,
+          0,
+          currentPreview.width,
+          currentPreview.height
+        );
+      }
+    },
+    []
+  );
+
+  const flushPendingGeometryPreview = useCallback(async () => {
+    if (geometryPreviewInFlightRef.current) return;
+    const job = pendingGeometryPreviewRef.current;
+    if (!job) return;
+    pendingGeometryPreviewRef.current = null;
+    if (job.epoch !== geometryPreviewEpochRef.current) return;
+
+    geometryPreviewInFlightRef.current = true;
+    const requestId = ++geometryReqIdRef.current;
+    geometryPreviewActiveReqIdRef.current = requestId;
+
+    const recycleBuf = geometryPreviewRecycleBufRef.current;
+    const expectedBytes =
+      Math.max(1, Math.round(job.outWidth)) * Math.max(1, Math.round(job.outHeight)) * 4;
+    const passedRecycle = recycleBuf && recycleBuf.byteLength === expectedBytes ? recycleBuf : null;
+    if (passedRecycle) {
+      geometryPreviewRecycleBufRef.current = null;
+    }
+
+    try {
+      const res = await runGeometryWorkerWarp(
+        "preview",
+        job.sourceCanvas,
+        job.sourceKey,
+        job.dstToSrc,
+        job.outWidth,
+        job.outHeight,
+        requestId,
+        passedRecycle
+      );
+      if (job.epoch !== geometryPreviewEpochRef.current) {
+        geometryPreviewRecycleBufRef.current = res.rgba;
+        return;
+      }
+      const scratch = getGeometryPreviewScratch();
+      if (scratch.canvas.width !== res.width || scratch.canvas.height !== res.height) {
+        scratch.canvas.width = res.width;
+        scratch.canvas.height = res.height;
+      }
+      const sCtx = scratch.canvas.getContext("2d", { willReadFrequently: true })!;
+      sCtx.putImageData(
+        new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+        0,
+        0
+      );
+      geometryPreviewRecycleBufRef.current = res.rgba;
+      drawGeometryResultToPreview(scratch.canvas, job.baseWidth, job.baseHeight, true);
+    } catch {
+      // Ignore stale or transient worker preview errors
+    } finally {
+      geometryPreviewInFlightRef.current = false;
+      if (pendingGeometryPreviewRef.current) {
+        void flushPendingGeometryPreview();
+      }
+    }
+  }, [drawGeometryResultToPreview, getGeometryPreviewScratch, runGeometryWorkerWarp]);
+
   // Live preview of ALL Edit adjustments and Geometry transforms on a dedicated non-destructive preview canvas layer
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) {
@@ -2393,6 +2760,7 @@ export default function App() {
       );
 
       let sourceForGeo: HTMLCanvasElement | null = null;
+      let geoSourceKey = `preview:${docVersion}:${width}x${height}`;
       if (activeAdj) {
         if (!previewCtxRef.current) {
           previewCtxRef.current = createPreviewAdjustmentContext();
@@ -2406,6 +2774,28 @@ export default function App() {
         const outBuf = previewCtxRef.current.outputBuffer;
         if (outBuf) {
           setHistogram(computeHistogram(outBuf));
+        }
+        const prevMeta = geometryAdjSourceMetaRef.current;
+        if (
+          !prevMeta ||
+          prevMeta.adj !== adj ||
+          prevMeta.hasEditMask !== hasEditMask ||
+          prevMeta.docVersion !== docVersion ||
+          prevMeta.width !== width ||
+          prevMeta.height !== height
+        ) {
+          const nextRev = (prevMeta?.rev ?? 0) + 1;
+          geometryAdjSourceMetaRef.current = {
+            adj,
+            hasEditMask,
+            docVersion,
+            width,
+            height,
+            rev: nextRev
+          };
+          geoSourceKey = `preview-adj:${docVersion}:${maskVersion}:${lutCacheVersion}:${nextRev}:${width}x${height}`;
+        } else {
+          geoSourceKey = `preview-adj:${docVersion}:${maskVersion}:${lutCacheVersion}:${prevMeta.rev}:${width}x${height}`;
         }
         sourceForGeo = preview;
       } else {
@@ -2437,7 +2827,6 @@ export default function App() {
 
       if (!sourceForGeo) return;
 
-      let finalPreview: HTMLCanvasElement = sourceForGeo;
       if (activeGeo) {
         const scaleX = sourceForGeo.width / Math.max(1, currentState.canvas.width);
         const scaleY = sourceForGeo.height / Math.max(1, currentState.canvas.height);
@@ -2455,57 +2844,54 @@ export default function App() {
           return;
         }
         setGeometryError(null);
-        finalPreview = warpPerspectiveCanvas(
-          sourceForGeo,
-          composed.dstToSrc,
-          composed.outWidth,
-          composed.outHeight
-        );
+
+        const isPureAffine = isAffineHomography(composed.srcToDst);
+        if (isPureAffine || typeof Worker === "undefined") {
+          // Cancel any stale projective worker preview before painting synchronously
+          geometryPreviewEpochRef.current += 1;
+          pendingGeometryPreviewRef.current = null;
+          const warpedPreview = warpPerspectiveCanvas(
+            sourceForGeo,
+            composed.dstToSrc,
+            composed.outWidth,
+            composed.outHeight,
+            {
+              srcToDst: composed.srcToDst,
+              scratch: getGeometryPreviewScratch()
+            }
+          );
+          drawGeometryResultToPreview(
+            warpedPreview,
+            currentState.canvas.width,
+            currentState.canvas.height,
+            true
+          );
+          return;
+        }
+
+        // Projective preview: coalesce in single-flight geometry worker
+        pendingGeometryPreviewRef.current = {
+          sourceCanvas: sourceForGeo,
+          sourceKey: geoSourceKey,
+          dstToSrc: composed.dstToSrc,
+          outWidth: composed.outWidth,
+          outHeight: composed.outHeight,
+          baseWidth: currentState.canvas.width,
+          baseHeight: currentState.canvas.height,
+          epoch: geometryPreviewEpochRef.current
+        };
+        void flushPendingGeometryPreview();
+        return;
       }
 
-      if (currentPreview.width !== currentState.canvas.width || currentPreview.height !== currentState.canvas.height) {
-        currentPreview.width = currentState.canvas.width;
-        currentPreview.height = currentState.canvas.height;
-      }
-      const pCtx = currentPreview.getContext("2d", { willReadFrequently: true })!;
-      pCtx.imageSmoothingEnabled = true;
-      pCtx.imageSmoothingQuality = "high";
-      pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
-
-      if (activeGeo) {
-        // Aspect-fit centered inside previewCanvas so non-uniform inscribed crops and expanded boxes never distort
-        const fitScale = Math.min(
-          currentPreview.width / Math.max(1, finalPreview.width),
-          currentPreview.height / Math.max(1, finalPreview.height)
-        );
-        const drawW = finalPreview.width * fitScale;
-        const drawH = finalPreview.height * fitScale;
-        const drawX = (currentPreview.width - drawW) / 2;
-        const drawY = (currentPreview.height - drawH) / 2;
-        pCtx.drawImage(
-          finalPreview,
-          0,
-          0,
-          finalPreview.width,
-          finalPreview.height,
-          drawX,
-          drawY,
-          drawW,
-          drawH
-        );
-      } else {
-        pCtx.drawImage(
-          finalPreview,
-          0,
-          0,
-          finalPreview.width,
-          finalPreview.height,
-          0,
-          0,
-          currentPreview.width,
-          currentPreview.height
-        );
-      }
+      geometryPreviewEpochRef.current += 1;
+      pendingGeometryPreviewRef.current = null;
+      drawGeometryResultToPreview(
+        sourceForGeo,
+        currentState.canvas.width,
+        currentState.canvas.height,
+        false
+      );
     });
 
     return () => {
@@ -2531,7 +2917,10 @@ export default function App() {
     maskVersion,
     lutCacheVersion,
     cancelPreviewFrame,
-    clearEditPreviewCanvas
+    clearEditPreviewCanvas,
+    drawGeometryResultToPreview,
+    flushPendingGeometryPreview,
+    getGeometryPreviewScratch
   ]);
 
   // Hydrate persistent IndexedDB 3D LUT library into synchronous memory cache on startup
@@ -2951,7 +3340,7 @@ export default function App() {
     } else {
       paintOverlay(null);
     }
-  }, [showMask, fileName, paintOverlay, cropMode, showCropGrid, zoom]);
+  }, [showMask, fileName, paintOverlay, cropMode, cropOverlayGuide, zoom]);
 
   useEffect(() => {
     let cancelled = false;
@@ -3016,11 +3405,30 @@ export default function App() {
       requestControllerRef.current?.dispose();
       requestControllerRef.current = null;
       maskWorkerRef.current?.terminate();
+      pendingGeometryPreviewRef.current = null;
+      geometryPreviewInFlightRef.current = false;
+      geometryPreviewEpochRef.current += 1;
+      geometryPreviewRecycleBufRef.current = null;
+      geometryPreviewScratchRef.current = null;
+      geometryWorkerSourceKeysRef.current = { preview: null, apply: null };
+      geometryWorkerRef.current?.terminate();
+      geometryWorkerRef.current = null;
       beforeCanvasRef.current = null;
       setResultCanvas(null);
       for (const item of batchItemsRef.current) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.outputThumbnailUrl) URL.revokeObjectURL(item.outputThumbnailUrl);
+      }
+      if (batchRemoveUndoTimerRef.current !== null) {
+        window.clearTimeout(batchRemoveUndoTimerRef.current);
+        batchRemoveUndoTimerRef.current = null;
+      }
+      if (batchRemoveUndoRef.current) {
+        for (const entry of batchRemoveUndoRef.current.entries) {
+          if (entry.item.thumbnailUrl) URL.revokeObjectURL(entry.item.thumbnailUrl);
+          if (entry.item.outputThumbnailUrl) URL.revokeObjectURL(entry.item.outputThumbnailUrl);
+        }
+        batchRemoveUndoRef.current = null;
       }
     };
   }, [disposeCutoutPreviewContext, disposePreviewContext]);
@@ -3176,6 +3584,27 @@ export default function App() {
         if (e.key === "Enter") {
           e.preventDefault();
           applyCropRef.current();
+          return;
+        }
+        const cropAction = resolveCropShortcut(e, singleKeyShortcutMode);
+        if (cropAction === "swap-orientation") {
+          e.preventDefault();
+          swapCropOrientationRef.current();
+          return;
+        }
+        if (cropAction === "cycle-guide-next") {
+          e.preventDefault();
+          cycleCropGuideRef.current(1);
+          return;
+        }
+        if (cropAction === "cycle-guide-prev") {
+          e.preventDefault();
+          cycleCropGuideRef.current(-1);
+          return;
+        }
+        if (cropAction === "toggle-guide") {
+          e.preventDefault();
+          toggleCropGuideRef.current();
           return;
         }
         const step = e.shiftKey ? 10 : 1;
@@ -3721,6 +4150,13 @@ export default function App() {
       showResultRef.current = false;
       setShowResult(false);
       setComparisonSource(null);
+      setSnapshotCompare(null);
+      snapshotBeforeCanvasRef.current = null;
+      snapshotAfterCanvasRef.current = null;
+      snapshotsRef.current = [];
+      setSnapshots([]);
+      setSnapshotsOpen(false);
+      setDiscardedBranchTip(null);
       docStatesRef.current = [];
       docStateIdxRef.current = -1;
       pushDocumentState(docCanvas);
@@ -3877,6 +4313,13 @@ export default function App() {
     docStatesRef.current = restoredStates;
     docStateIdxRef.current = clampedStateIdx;
     deletedActiveProjectRef.current = false;
+    const restoredSnapshots = Array.isArray(session.snapshots) ? [...session.snapshots] : [];
+    snapshotsRef.current = restoredSnapshots;
+    setSnapshots(restoredSnapshots);
+    setSnapshotCompare(null);
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    setDiscardedBranchTip(null);
     docRef.current = {
       id: session.id,
       original: {
@@ -3959,10 +4402,17 @@ export default function App() {
     setMessage(successMessage);
   }
 
-  async function openSavedProject(id: string, bypassDraftGuard = false) {
+  async function openSavedProject(
+    id: string,
+    bypassDraftGuard = false,
+    targetSnapshotId?: string
+  ) {
     if (busy || projectBusyId || importingArchive) return;
     if (id === docRef.current?.id) {
       setShowProjectsDrawer(false);
+      if (targetSnapshotId) {
+        void handleRestoreSnapshot(targetSnapshotId);
+      }
       return;
     }
     if (!bypassDraftGuard && activeDrafts.length > 0) {
@@ -4002,6 +4452,9 @@ export default function App() {
         `Opened project ${session.document.original.fileName}.`
       );
       setShowProjectsDrawer(false);
+      if (targetSnapshotId) {
+        await handleRestoreSnapshot(targetSnapshotId);
+      }
     } catch (err) {
       setStatus("error");
       setMessage(
@@ -4756,7 +5209,7 @@ export default function App() {
     ch: number,
     r: Rect,
     renderedScale: number = getOverlayRenderedScale(),
-    showGrid: boolean = showCropGridRef.current
+    guide: CropOverlayGuide = cropOverlayGuideRef.current
   ) {
     const invScale = 1 / Math.max(0.01, renderedScale);
     ctx.save();
@@ -4764,22 +5217,15 @@ export default function App() {
     ctx.fillRect(0, 0, cw, ch);
     ctx.clearRect(r.x, r.y, r.w, r.h);
 
-    if (showGrid && r.w >= MIN_CROP_SIZE && r.h >= MIN_CROP_SIZE) {
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+    const guideSegments = getCropGuideSegments(r, guide);
+    if (guideSegments.length > 0) {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.32)";
       ctx.lineWidth = Math.max(0.75, invScale);
       ctx.beginPath();
-      const x1 = r.x + r.w / 3;
-      const x2 = r.x + (r.w * 2) / 3;
-      const y1 = r.y + r.h / 3;
-      const y2 = r.y + (r.h * 2) / 3;
-      ctx.moveTo(x1, r.y);
-      ctx.lineTo(x1, r.y + r.h);
-      ctx.moveTo(x2, r.y);
-      ctx.lineTo(x2, r.y + r.h);
-      ctx.moveTo(r.x, y1);
-      ctx.lineTo(r.x + r.w, y1);
-      ctx.moveTo(r.x, y2);
-      ctx.lineTo(r.x + r.w, y2);
+      for (const seg of guideSegments) {
+        ctx.moveTo(seg.x1, seg.y1);
+        ctx.lineTo(seg.x2, seg.y2);
+      }
       ctx.stroke();
     }
 
@@ -5774,6 +6220,40 @@ export default function App() {
     setMessage(`Swapped crop orientation: ${next.w} × ${next.h} px.`);
   }
 
+  function handleSelectCropOverlayGuide(next: CropOverlayGuide, announce = false) {
+    cropOverlayGuideRef.current = next;
+    if (next !== "none") {
+      lastActiveCropGuideRef.current = next;
+    }
+    setCropOverlayGuide(next);
+    saveCropOverlayGuide(next);
+    const activeCrop = cropRectRef.current;
+    if (cropMode && activeCrop) {
+      renderCropOverlay(activeCrop);
+    }
+    if (announce) {
+      setMessage(
+        next === "none"
+          ? "Crop guide hidden."
+          : `Crop guide: ${getCropOverlayGuideLabel(next)}.`
+      );
+    }
+  }
+
+  function handleCycleCropOverlayGuide(direction: 1 | -1) {
+    const next = cycleCropOverlayGuide(cropOverlayGuideRef.current, direction);
+    handleSelectCropOverlayGuide(next, true);
+  }
+
+  function handleToggleCropOverlayGuide() {
+    const toggled = toggleCropOverlayGuideVisibility(
+      cropOverlayGuideRef.current,
+      lastActiveCropGuideRef.current
+    );
+    lastActiveCropGuideRef.current = toggled.lastActive;
+    handleSelectCropOverlayGuide(toggled.guide, true);
+  }
+
   function handleCropDimChange(axis: "w" | "h", raw: string) {
     if (axis === "w") setCropWInput(raw);
     else setCropHInput(raw);
@@ -6499,8 +6979,9 @@ export default function App() {
 
   const redrawComparisonCanvases = useCallback(() => {
     if (!showResult || compareRevision <= 0) return;
-    const beforeSrc = beforeCanvasRef.current;
-    const afterSrc = resultCanvasRef.current;
+    const isSnapshotCompare = comparisonSource === "snapshot";
+    const beforeSrc = isSnapshotCompare ? snapshotBeforeCanvasRef.current : beforeCanvasRef.current;
+    const afterSrc = isSnapshotCompare ? snapshotAfterCanvasRef.current : resultCanvasRef.current;
     if (!beforeSrc || !afterSrc) return;
     const stage = stageRef.current;
     const stageW = stage?.clientWidth ?? 0;
@@ -6520,7 +7001,7 @@ export default function App() {
         drawComparisonCanvas(afterSrc, sideAfterCanvasRef.current, halfW, stageH, dpr, activeZoom);
       }
     }
-  }, [showResult, compareRevision, compareLayout, holdingOriginal]);
+  }, [showResult, compareRevision, compareLayout, holdingOriginal, comparisonSource]);
 
   redrawComparisonCanvasesRef.current = redrawComparisonCanvases;
 
@@ -8922,6 +9403,9 @@ export default function App() {
   applyCropRef.current = applyCrop;
   cancelCropRef.current = cancelCrop;
   nudgeCropRef.current = nudgeCrop;
+  swapCropOrientationRef.current = handleSwapCropOrientation;
+  cycleCropGuideRef.current = handleCycleCropOverlayGuide;
+  toggleCropGuideRef.current = handleToggleCropOverlayGuide;
 
   function getActiveWorkspaceDraft(): ActiveWorkspaceDraft | null {
     const committed = docStatesRef.current[docStateIdxRef.current];
@@ -8935,8 +9419,8 @@ export default function App() {
     return inspectWorkspaceDraft({
       workspace,
       hasImage: Boolean(fileName),
-      showResult: showResult || showResultRef.current,
-      comparisonSource,
+      showResult: (showResult || showResultRef.current) && comparisonSource !== "snapshot",
+      comparisonSource: comparisonSource === "snapshot" ? null : comparisonSource,
       expandLeft,
       expandRight,
       expandTop,
@@ -9321,12 +9805,60 @@ export default function App() {
 
     cancelPreviewFrame();
     clearEditPreviewCanvas();
-    const warped = warpPerspectiveCanvas(
-      base,
-      composed.dstToSrc,
-      composed.outWidth,
-      composed.outHeight
-    );
+
+    const activeDocId = docIdRef.current;
+    const runCancelEpoch = cancelEpochRef.current;
+    let warped: HTMLCanvasElement;
+    let setBusyForWarp = false;
+
+    if (isAffineHomography(composed.srcToDst) || typeof Worker === "undefined") {
+      warped = warpPerspectiveCanvas(
+        base,
+        composed.dstToSrc,
+        composed.outWidth,
+        composed.outHeight,
+        { srcToDst: composed.srcToDst }
+      );
+    } else {
+      setBusyForWarp = true;
+      setBusy(true);
+      setStatus("loading");
+      setProgress(null);
+      setMessage("Applying geometry transform…");
+      try {
+        const applyKey = `apply:${sourceImageVersionRef.current}:${base.width}x${base.height}`;
+        const reqId = ++geometryReqIdRef.current;
+        const res = await runGeometryWorkerWarp(
+          "apply",
+          base,
+          applyKey,
+          composed.dstToSrc,
+          composed.outWidth,
+          composed.outHeight,
+          reqId
+        );
+        if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) {
+          setBusy(false);
+          setStatus("idle");
+          return false;
+        }
+        warped = document.createElement("canvas");
+        warped.width = res.width;
+        warped.height = res.height;
+        warped.getContext("2d", { willReadFrequently: true })!.putImageData(
+          new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+          0,
+          0
+        );
+      } catch (err) {
+        setBusy(false);
+        setStatus("idle");
+        setGeometryError(
+          err instanceof Error ? err.message : "Failed to apply geometry transform."
+        );
+        return false;
+      }
+    }
 
     const parts: string[] = [];
     if (Math.abs(straightenDeg) > 1e-6) {
@@ -9345,12 +9877,12 @@ export default function App() {
       if (hasTransparentPixels && bounds) {
         const clusters = extractRoiClusters(mask, bounds, Number(procRes));
         if (clusters.length > 0) {
-          const activeDocId = docIdRef.current;
-          const runCancelEpoch = cancelEpochRef.current;
           setInferenceError(null);
-          setBusy(true);
-          setStatus("loading");
-          setProgress(null);
+          if (!setBusyForWarp) {
+            setBusy(true);
+            setStatus("loading");
+            setProgress(null);
+          }
 
           const outCanvas = document.createElement("canvas");
           outCanvas.width = warped.width;
@@ -9453,6 +9985,10 @@ export default function App() {
       }
     }
 
+    if (setBusyForWarp) {
+      setBusy(false);
+      setStatus("idle");
+    }
     resetGeometryDraft(false);
     pushDocumentState(warped, {
       id: String(Date.now()),
@@ -10754,6 +11290,86 @@ export default function App() {
     }
   }
 
+  function clearBatchRemoveUndo(revokeUrls: boolean) {
+    if (batchRemoveUndoTimerRef.current !== null) {
+      window.clearTimeout(batchRemoveUndoTimerRef.current);
+      batchRemoveUndoTimerRef.current = null;
+    }
+    const pending = batchRemoveUndoRef.current;
+    if (pending && revokeUrls) {
+      for (const entry of pending.entries) {
+        if (entry.item.thumbnailUrl) URL.revokeObjectURL(entry.item.thumbnailUrl);
+        if (entry.item.outputThumbnailUrl) URL.revokeObjectURL(entry.item.outputThumbnailUrl);
+      }
+    }
+    batchRemoveUndoRef.current = null;
+    setBatchRemoveUndo(null);
+  }
+
+  function toggleBatchItemIncluded(id: string) {
+    if (batchRunning) return;
+    setBatchItems(prev =>
+      prev.map(item =>
+        item.id === id ? { ...item, included: !isBatchItemIncluded(item) } : item
+      )
+    );
+  }
+
+  function setBatchItemsIncluded(ids: string[], included: boolean) {
+    if (batchRunning || ids.length === 0) return;
+    const idSet = new Set(ids);
+    setBatchItems(prev =>
+      prev.map(item => (idSet.has(item.id) ? { ...item, included } : item))
+    );
+  }
+
+  function removeSelectedBatchItems(ids: string[]) {
+    if (batchRunning || ids.length === 0) return;
+    const idSet = new Set(ids);
+    const current = batchItemsRef.current;
+    const removedEntries: BatchRemovedEntry[] = [];
+    const remaining: BatchQueueItem[] = [];
+    current.forEach((item, index) => {
+      if (idSet.has(item.id)) {
+        removedBatchIdsRef.current.add(item.id);
+        removedEntries.push({ item, index });
+      } else {
+        remaining.push(item);
+      }
+    });
+    if (removedEntries.length === 0) return;
+    clearBatchRemoveUndo(true);
+    setBatchItems(remaining);
+    const nextUndo = {
+      id: ++batchUndoIdRef.current,
+      entries: removedEntries
+    };
+    batchRemoveUndoRef.current = nextUndo;
+    setBatchRemoveUndo(nextUndo);
+    batchRemoveUndoTimerRef.current = window.setTimeout(() => {
+      clearBatchRemoveUndo(true);
+    }, 8000);
+  }
+
+  function undoRemoveBatchItems() {
+    if (batchRunning) return;
+    const pending = batchRemoveUndoRef.current;
+    if (!pending) return;
+    clearBatchRemoveUndo(false);
+    for (const entry of pending.entries) {
+      removedBatchIdsRef.current.delete(entry.item.id);
+    }
+    setBatchItems(prev => restoreRemovedBatchItems(prev, pending.entries));
+    setStatus("ready");
+    setMessage(
+      `Restored ${pending.entries.length} ${pending.entries.length === 1 ? "item" : "items"} to batch queue.`
+    );
+  }
+
+  function dismissBatchRemoveUndo() {
+    clearBatchRemoveUndo(true);
+  }
+
   function removeBatchItem(id: string) {
     removedBatchIdsRef.current.add(id);
     setBatchItems(prev => {
@@ -10768,6 +11384,7 @@ export default function App() {
     if (batchRunning) return;
     batchImportGenRef.current += 1;
     removedBatchIdsRef.current.clear();
+    clearBatchRemoveUndo(true);
     setBatchItems(prev => {
       for (const item of prev) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
@@ -10972,13 +11589,17 @@ export default function App() {
     const current = batchItemsRef.current;
     if (current.length === 0) return;
     const currentHash = computeRecipeHash(batchRecipe);
-    const pending = current.filter(
-      i => i.status !== "done" || isBatchItemOutdated(i, currentHash)
+    const { includedItems, pendingItems, shouldResetIncluded } = getBatchRunCandidates(
+      current,
+      currentHash
     );
-    if (pending.length > 0) {
-      void executeBatchRun(pending, current);
-    } else {
+    if (includedItems.length === 0) return;
+    if (pendingItems.length > 0) {
+      void executeBatchRun(pendingItems, current);
+    } else if (shouldResetIncluded) {
+      const includedIds = new Set(includedItems.map(i => i.id));
       const reset = current.map(i => {
+        if (!includedIds.has(i.id)) return i;
         if (i.outputThumbnailUrl) URL.revokeObjectURL(i.outputThumbnailUrl);
         return {
           ...i,
@@ -10991,8 +11612,9 @@ export default function App() {
           outputThumbnailUrl: undefined
         };
       });
+      const toRun = reset.filter(i => includedIds.has(i.id));
       setBatchItems(reset);
-      void executeBatchRun(reset, reset);
+      void executeBatchRun(toRun, reset);
     }
   }
 
@@ -11093,15 +11715,15 @@ export default function App() {
 
   async function downloadBatchZip() {
     const currentHash = computeRecipeHash(batchRecipe);
-    const hasOutdated = batchItemsRef.current.some(i => isBatchItemOutdated(i, currentHash));
-    if (hasOutdated) {
+    const { hasOutdatedIncluded, readyItems: ready } = getBatchZipExportPlan(
+      batchItemsRef.current,
+      currentHash
+    );
+    if (hasOutdatedIncluded) {
       setStatus("error");
-      setMessage("Recipe changed since the last run. Re-run outdated items before downloading ZIP.");
+      setMessage("Recipe changed since the last run. Re-run outdated selected items before downloading ZIP.");
       return;
     }
-    const ready = batchItemsRef.current.filter(
-      (i): i is BatchQueueItem & { outputBlob: Blob } => i.status === "done" && Boolean(i.outputBlob)
-    );
     if (ready.length === 0 || batchZipping) return;
     setBatchZipping(true);
     try {
@@ -12127,6 +12749,7 @@ export default function App() {
 
   const anyBusy = busy || batchRunning || prefetchingModel;
   const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
+  const batchIncludedCount = batchItems.filter(isBatchItemIncluded).length;
 
   const saveStatusLabel =
     saveStatus === "saving"
@@ -12141,8 +12764,224 @@ export default function App() {
       ? "Local save off"
       : "Autosave ready";
 
+  const exitSnapshotCompare = useCallback(() => {
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    setSnapshotCompare(null);
+    setHoldingOriginal(false);
+    showResultRef.current = false;
+    setShowResult(false);
+    setComparisonSource(null);
+    const base = imageCanvas.current;
+    if (base && base.width > 0 && base.height > 0) {
+      setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
+    }
+  }, []);
+
+  const createSnapshotFromCanvas = useCallback(
+    async (
+      sourceCanvas: HTMLCanvasElement,
+      options: { name: string; pinned: boolean; note?: string; crop?: Rect; opLabel?: string }
+    ) => {
+      if (!docRef.current || snapshotsRef.current.length >= MAX_PROJECT_SNAPSHOTS) return;
+      const imageBlob = await canvasToBlob(sourceCanvas, "image/png");
+      const thumbnailBlob = await createThumbnailBlob(sourceCanvas, 96);
+      const nextSnap: ProjectSnapshot = {
+        id: generateSnapshotId(),
+        name: options.name.trim() || `Checkpoint ${snapshotsRef.current.length + 1}`,
+        createdAt: Date.now(),
+        pinned: options.pinned,
+        ...(options.note?.trim() ? { note: options.note.trim() } : {}),
+        width: sourceCanvas.width,
+        height: sourceCanvas.height,
+        ...(options.crop ? { crop: options.crop } : {}),
+        ...(options.opLabel ? { opLabel: options.opLabel } : {}),
+        imageBlob,
+        thumbnailBlob
+      };
+      const updated = [nextSnap, ...snapshotsRef.current];
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      scheduleAutosave(150);
+      setMessage(
+        `Saved ${nextSnap.pinned ? "pinned " : ""}checkpoint "${nextSnap.name}".`
+      );
+    },
+    [scheduleAutosave]
+  );
+
+  const handleCreateSnapshot = useCallback(
+    async (options: { name: string; pinned: boolean; note?: string }) => {
+      const currentEntry = docStatesRef.current[docStateIdxRef.current];
+      const sourceCanvas = currentEntry?.canvas ?? imageCanvas.current;
+      if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return;
+      await createSnapshotFromCanvas(sourceCanvas, {
+        ...options,
+        crop: currentEntry?.crop,
+        opLabel: currentEntry?.op?.label
+      });
+    },
+    [createSnapshotFromCanvas]
+  );
+
+  const handleSaveDiscardedBranch = useCallback(async () => {
+    const tip = discardedBranchTip;
+    if (!tip) return;
+    setDiscardedBranchTip(null);
+    const defaultName = tip.op?.label ? `Branch · ${tip.op.label}` : `Saved branch (${tip.redoCount} steps)`;
+    await createSnapshotFromCanvas(tip.canvas, {
+      name: defaultName,
+      pinned: true,
+      crop: tip.crop,
+      opLabel: tip.op?.label
+    });
+  }, [createSnapshotFromCanvas, discardedBranchTip]);
+
+  const handleRenameSnapshot = useCallback(
+    (id: string, name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const updated = snapshotsRef.current.map(s => (s.id === id ? { ...s, name: trimmed } : s));
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      setSnapshotCompare(prev => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          beforeLabel: prev.beforeSnapshotId === id ? trimmed : prev.beforeLabel,
+          afterLabel: prev.afterTarget === id ? trimmed : prev.afterLabel
+        };
+      });
+      scheduleAutosave(200);
+    },
+    [scheduleAutosave]
+  );
+
+  const handleTogglePinSnapshot = useCallback(
+    (id: string) => {
+      let nextPinned = false;
+      let snapName = "";
+      const updated = snapshotsRef.current.map(s => {
+        if (s.id !== id) return s;
+        nextPinned = !s.pinned;
+        snapName = s.name;
+        return { ...s, pinned: nextPinned };
+      });
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      scheduleAutosave(200);
+      if (snapName) {
+        setMessage(
+          nextPinned
+            ? `Pinned "${snapName}" (protected from storage trimming).`
+            : `Unpinned "${snapName}".`
+        );
+      }
+    },
+    [scheduleAutosave]
+  );
+
+  const handleDeleteSnapshot = useCallback(
+    (id: string) => {
+      const target = snapshotsRef.current.find(s => s.id === id);
+      const updated = snapshotsRef.current.filter(s => s.id !== id);
+      snapshotsRef.current = updated;
+      setSnapshots(updated);
+      if (
+        snapshotCompare &&
+        (snapshotCompare.beforeSnapshotId === id || snapshotCompare.afterTarget === id)
+      ) {
+        exitSnapshotCompare();
+      }
+      scheduleAutosave(200);
+      if (target) {
+        setMessage(`Deleted checkpoint "${target.name}".`);
+      }
+    },
+    [exitSnapshotCompare, scheduleAutosave, snapshotCompare]
+  );
+
+  const startSnapshotCompare = useCallback(
+    async (beforeId: string, afterTarget: "current" | string = "current") => {
+      const beforeSnap = snapshotsRef.current.find(s => s.id === beforeId);
+      if (!beforeSnap) return;
+      try {
+        const beforeCanvas = await blobToCanvas(beforeSnap.imageBlob, MAX_SOURCE_PIXELS);
+        let afterCanvas: HTMLCanvasElement;
+        let afterLabel: string;
+
+        if (afterTarget === "current") {
+          const active = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+          if (!active || active.width <= 0 || active.height <= 0) return;
+          afterCanvas = document.createElement("canvas");
+          afterCanvas.width = active.width;
+          afterCanvas.height = active.height;
+          afterCanvas.getContext("2d")!.drawImage(active, 0, 0);
+          afterLabel = "Current canvas";
+        } else {
+          const afterSnap = snapshotsRef.current.find(s => s.id === afterTarget);
+          if (!afterSnap) return;
+          afterCanvas = await blobToCanvas(afterSnap.imageBlob, MAX_SOURCE_PIXELS);
+          afterLabel = afterSnap.name;
+        }
+
+        snapshotBeforeCanvasRef.current = beforeCanvas;
+        snapshotAfterCanvasRef.current = afterCanvas;
+        setSnapshotCompare({
+          beforeSnapshotId: beforeSnap.id,
+          beforeLabel: beforeSnap.name,
+          afterTarget,
+          afterLabel
+        });
+        setComparisonSource("snapshot");
+        setHoldingOriginal(false);
+        setSplit(50);
+        showResultRef.current = true;
+        setShowResult(true);
+        setCompareRevision(r => r + 1);
+        setDimensions(`${afterCanvas.width.toLocaleString()} × ${afterCanvas.height.toLocaleString()}`);
+      } catch (err) {
+        setStatus("error");
+        setMessage(
+          err instanceof Error ? err.message : "Could not decode checkpoint for comparison."
+        );
+      }
+    },
+    []
+  );
+
+  const handleRestoreSnapshot = useCallback(
+    async (id: string) => {
+      const snap = snapshotsRef.current.find(s => s.id === id);
+      if (!snap) return;
+      try {
+        const restoredCanvas = await blobToCanvas(snap.imageBlob, MAX_SOURCE_PIXELS);
+        if (comparisonSourceRef.current === "snapshot") {
+          exitSnapshotCompare();
+        }
+        setSnapshotsOpen(false);
+        pushDocumentState(
+          restoredCanvas,
+          { id: String(Date.now()), kind: "snapshot", label: `Restore: ${snap.name}`, snapshotId: snap.id },
+          snap.crop,
+          undefined,
+          { preserveViewport: true }
+        );
+        setMessage(`Restored checkpoint "${snap.name}" onto working canvas.`);
+      } catch (err) {
+        setStatus("error");
+        setMessage(
+          err instanceof Error ? err.message : "Could not restore checkpoint."
+        );
+      }
+    },
+    [exitSnapshotCompare, pushDocumentState]
+  );
+
   const comparisonLabel =
-    comparisonSource === "enhance"
+    comparisonSource === "snapshot" && snapshotCompare
+      ? `Comparing "${snapshotCompare.beforeLabel}" vs ${snapshotCompare.afterLabel}`
+      : comparisonSource === "enhance"
       ? "Enhance preview · Uncommitted"
       : comparisonSource === "expand"
       ? "Outpaint preview · Uncommitted"
@@ -12153,6 +12992,10 @@ export default function App() {
       : "Comparison preview · Uncommitted";
 
   const handleBackToEditor = () => {
+    if (comparisonSourceRef.current === "snapshot") {
+      exitSnapshotCompare();
+      return;
+    }
     showResultRef.current = false;
     setShowResult(false);
     const base = imageCanvas.current;
@@ -12186,6 +13029,14 @@ export default function App() {
     closeMetadataInspector(false);
     showResultRef.current = false;
     setShowResult(false);
+    setComparisonSource(null);
+    setSnapshotCompare(null);
+    snapshotBeforeCanvasRef.current = null;
+    snapshotAfterCanvasRef.current = null;
+    snapshotsRef.current = [];
+    setSnapshots([]);
+    setSnapshotsOpen(false);
+    setDiscardedBranchTip(null);
     beforeCanvasRef.current = null;
     setResultCanvas(null);
     setCompareRevision(0);
@@ -12603,6 +13454,19 @@ export default function App() {
             <span><b>Alt + Click</b> Subtract Wand / Color Range · Sample Clone / Heal source</span>
             <span><b>Enter / Esc</b> Apply / Cancel crop</span>
             <span><b>Arrows (+Shift)</b> Nudge crop 1px (10px)</span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("O", singleKeyShortcutMode)}
+              </b>{" "}
+              Cycle crop guide
+            </span>
+            <span><b>{primaryMod}+O</b> Show / Hide crop guide</span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {formatShortcutBarCombo("X", singleKeyShortcutMode)}
+              </b>{" "}
+              Swap crop orientation
+            </span>
             <span><b>Esc</b> Exit comparison mode</span>
             <span>
               <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
@@ -12635,10 +13499,14 @@ export default function App() {
               <div className="file-meta">
                 <strong>
                   {batchItems.length > 0
-                    ? `${batchItems.length} ${batchItems.length === 1 ? "image" : "images"} queued · ${formatBytes(batchTotalBytes)}`
+                    ? `${batchItems.length} ${batchItems.length === 1 ? "image" : "images"} queued · ${batchIncludedCount} selected`
                     : "No images queued"}
                 </strong>
-                <span>PNG · JPG · WEBP · BMP</span>
+                <span>
+                  {batchItems.length > 0
+                    ? `PNG · JPG · WEBP · BMP · ${formatBytes(batchTotalBytes)}`
+                    : "PNG · JPG · WEBP · BMP"}
+                </span>
               </div>
             </div>
           ) : workspace === "collage" ? (
@@ -12836,6 +13704,38 @@ export default function App() {
                 >
                   ↷ Redo
                 </button>
+                <SnapshotsPopover
+                  snapshots={snapshots}
+                  totalUsedBytes={storageUsage.totalBytes}
+                  budgetBytes={storageUsage.budgetBytes}
+                  disabled={anyBusy}
+                  hasDocument={Boolean(fileName)}
+                  defaultCheckpointName={
+                    undoEditLabel ?? `Checkpoint ${snapshots.length + 1}`
+                  }
+                  activeCompareBeforeId={
+                    comparisonSource === "snapshot" ? snapshotCompare?.beforeSnapshotId ?? null : null
+                  }
+                  activeCompareAfterId={
+                    comparisonSource === "snapshot" &&
+                    snapshotCompare &&
+                    snapshotCompare.afterTarget !== "current"
+                      ? snapshotCompare.afterTarget
+                      : null
+                  }
+                  open={snapshotsOpen}
+                  onOpenChange={setSnapshotsOpen}
+                  onCreateSnapshot={handleCreateSnapshot}
+                  onRenameSnapshot={handleRenameSnapshot}
+                  onTogglePinSnapshot={handleTogglePinSnapshot}
+                  onCompareSnapshot={id => {
+                    void startSnapshotCompare(id, "current");
+                  }}
+                  onRestoreSnapshot={id => {
+                    void handleRestoreSnapshot(id);
+                  }}
+                  onDeleteSnapshot={handleDeleteSnapshot}
+                />
               </>
             )}
             <ModelCachePopover
@@ -12953,6 +13853,18 @@ export default function App() {
                           }}
                         >
                           ↷ Redo edit
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={!fileName}
+                          onClick={() => {
+                            setMobileToolbarMenuOpen(false);
+                            setSnapshotsOpen(true);
+                          }}
+                        >
+                          {snapshots.length > 0 ? `Snapshots (${snapshots.length})` : "Snapshots"}
                         </button>
                       </>
                     )}
@@ -13209,6 +14121,9 @@ export default function App() {
             progressPct={batchTelemetry?.progressPct ?? null}
             etaLabel={formatBatchEta(batchTelemetry?.etaMs ?? null)}
             onAddFiles={files => { void addBatchFiles(files); }}
+            onToggleItemIncluded={toggleBatchItemIncluded}
+            onSetItemsIncluded={setBatchItemsIncluded}
+            onRemoveSelected={removeSelectedBatchItems}
             onRemoveItem={removeBatchItem}
             onRetryItem={retryBatchItem}
             onRetryFailed={() => retryFailedBatchItems()}
@@ -13715,15 +14630,41 @@ export default function App() {
                           <div className="compare-handle">⇄</div>
                         </div>
                       )}
-                      <span className="compare-tag left">{holdingOriginal ? "ORIGINAL" : "BEFORE"}</span>
-                      {!holdingOriginal && <span className="compare-tag right">AFTER</span>}
+                      <span className="compare-tag left">
+                        {holdingOriginal
+                          ? "ORIGINAL"
+                          : comparisonSource === "snapshot" && snapshotCompare
+                          ? `BEFORE · ${snapshotCompare.beforeLabel}`
+                          : "BEFORE"}
+                      </span>
+                      {!holdingOriginal && (
+                        <span className="compare-tag right">
+                          {comparisonSource === "snapshot" && snapshotCompare
+                            ? `AFTER · ${snapshotCompare.afterLabel}`
+                            : "AFTER"}
+                        </span>
+                      )}
                     </div>
                   )}
                   {showResult && compareRevision > 0 && compareLayout === "side" && (
                     <>
                       <div className="side-by-side" style={{ display: holdingOriginal ? "none" : undefined }}>
-                        <div><canvas ref={sideBeforeCanvasRef} className="result-image" role="img" aria-label="Before" /><span>BEFORE</span></div>
-                        <div><canvas ref={sideAfterCanvasRef} className="result-image" role="img" aria-label="After" /><span>AFTER</span></div>
+                        <div>
+                          <canvas ref={sideBeforeCanvasRef} className="result-image" role="img" aria-label="Before" />
+                          <span>
+                            {comparisonSource === "snapshot" && snapshotCompare
+                              ? `BEFORE · ${snapshotCompare.beforeLabel}`
+                              : "BEFORE"}
+                          </span>
+                        </div>
+                        <div>
+                          <canvas ref={sideAfterCanvasRef} className="result-image" role="img" aria-label="After" />
+                          <span>
+                            {comparisonSource === "snapshot" && snapshotCompare
+                              ? `AFTER · ${snapshotCompare.afterLabel}`
+                              : "AFTER"}
+                          </span>
+                        </div>
                       </div>
                       {holdingOriginal && (
                         <div className="compare-box holding-original">
@@ -13869,7 +14810,77 @@ export default function App() {
                 )}
               </div>
 
-              {showResult && (
+              {showResult && comparisonSource === "snapshot" && snapshotCompare && (
+                <div
+                  className="snapshot-compare-pill"
+                  role="region"
+                  aria-label="Version comparison controls"
+                >
+                  <div className="snapshot-compare-seg">
+                    <button
+                      type="button"
+                      className={compareLayout === "slider" ? "active" : ""}
+                      onClick={() => setCompareLayout("slider")}
+                    >
+                      Split
+                    </button>
+                    <button
+                      type="button"
+                      className={compareLayout === "side" ? "active" : ""}
+                      onClick={() => setCompareLayout("side")}
+                    >
+                      Side by side
+                    </button>
+                  </div>
+                  {snapshots.length >= 2 && (
+                    <>
+                      <span className="snapshot-compare-sep" aria-hidden="true" />
+                      <label className="snapshot-compare-target">
+                        <span className="sr-only">Compare right side against</span>
+                        <select
+                          aria-label="Compare against"
+                          value={snapshotCompare.afterTarget}
+                          onChange={e => {
+                            const nextTarget = e.target.value;
+                            void startSnapshotCompare(
+                              snapshotCompare.beforeSnapshotId,
+                              nextTarget === "current" ? "current" : nextTarget
+                            );
+                          }}
+                        >
+                          <option value="current">vs Current canvas</option>
+                          {snapshots
+                            .filter(s => s.id !== snapshotCompare.beforeSnapshotId)
+                            .map(s => (
+                              <option key={s.id} value={s.id}>
+                                vs {s.name}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
+                  <span className="snapshot-compare-sep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="snapshot-compare-restore-btn"
+                    onClick={() => void handleRestoreSnapshot(snapshotCompare.beforeSnapshotId)}
+                    disabled={busy}
+                  >
+                    Restore checkpoint
+                  </button>
+                  <span className="snapshot-compare-sep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="primary small-btn snapshot-compare-done-btn"
+                    onClick={exitSnapshotCompare}
+                  >
+                    Done comparing
+                  </button>
+                </div>
+              )}
+
+              {showResult && comparisonSource !== "snapshot" && (
                 <div className="compare-action-bar" role="region" aria-label="Comparison actions">
                   <span className="compare-action-status">{comparisonLabel}</span>
                   <div className="compare-action-buttons">
@@ -13894,7 +14905,16 @@ export default function App() {
                       ? "Scroll to zoom toward cursor · Space + drag to pan · Esc to exit comparison"
                       : canPaintCutout
                         ? "Touch-up ready · [ / ] brush size · Ctrl+Z undo stroke · Space + drag to pan"
-                        : "Scroll to zoom toward cursor · Space + drag to pan"}
+                        : workspace === "edit" && cropMode
+                          ? (() => {
+                              const guideKey = formatCharacterShortcutHint("O", singleKeyShortcutMode);
+                              const swapKey = formatCharacterShortcutHint("X", singleKeyShortcutMode);
+                              if (guideKey && swapKey) {
+                                return `Scroll to zoom · Space + drag to pan · ${guideKey} cycle guide · ${swapKey} swap orientation`;
+                              }
+                              return `Scroll to zoom toward cursor · Space + drag to pan · ${primaryMod}+O toggle guide`;
+                            })()
+                          : "Scroll to zoom toward cursor · Space + drag to pan"}
                 </span>
                 <span className="canvas-foot-status">
                   {showResult
@@ -14540,24 +15560,58 @@ export default function App() {
                             ))}
                           </div>
                           <div className="crop-options-row">
-                            <button
-                              type="button"
-                              className="subtle small-btn"
-                              onClick={handleSwapCropOrientation}
-                              disabled={!cropRect || busy || showResult}
-                              title="Swap crop width and height"
-                            >
-                              ⇄ Swap
-                            </button>
-                            <label className="check-pill">
-                              <input
-                                type="checkbox"
-                                checked={showCropGrid}
-                                onChange={e => setShowCropGrid(e.target.checked)}
-                                disabled={busy}
-                              />
-                              Rule of thirds
-                            </label>
+                            {(() => {
+                              const swapHint = formatCharacterShortcutHint("X", singleKeyShortcutMode);
+                              const guideHint = formatCharacterShortcutHint("O", singleKeyShortcutMode);
+                              return (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="subtle small-btn crop-swap-btn"
+                                    onClick={handleSwapCropOrientation}
+                                    disabled={!cropRect || busy || showResult}
+                                    title={swapHint ? `Swap crop width and height (${swapHint})` : "Swap crop width and height"}
+                                  >
+                                    <span>⇄ Swap</span>
+                                    {swapHint && (
+                                      <kbd className="kbd-hint" aria-hidden="true">
+                                        {swapHint}
+                                      </kbd>
+                                    )}
+                                  </button>
+                                  <label
+                                    className={`crop-guide-control${busy ? " disabled" : ""}`}
+                                    title={
+                                      guideHint
+                                        ? `Crop overlay guide (${guideHint} to cycle, ${primaryMod}+O to show/hide)`
+                                        : `Crop overlay guide (${primaryMod}+O to show/hide)`
+                                    }
+                                  >
+                                    <span className="crop-guide-label">Guide</span>
+                                    <select
+                                      className="crop-guide-select"
+                                      aria-label="Crop overlay guide"
+                                      value={cropOverlayGuide}
+                                      onChange={e =>
+                                        handleSelectCropOverlayGuide(e.target.value as CropOverlayGuide)
+                                      }
+                                      disabled={busy}
+                                    >
+                                      {CROP_OVERLAY_GUIDES.map(option => (
+                                        <option key={option.id} value={option.id}>
+                                          {option.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {guideHint && (
+                                      <kbd className="kbd-hint" aria-hidden="true">
+                                        {guideHint}
+                                      </kbd>
+                                    )}
+                                  </label>
+                                </>
+                              );
+                            })()}
                           </div>
                           <div className="crop-dims-row">
                             <label className="crop-dim-field">
@@ -17697,12 +18751,51 @@ export default function App() {
         onDismissDeleteUndo={handleDismissDeleteUndo}
         onClose={closeProjectsDrawer}
         onOpenProject={id => { void openSavedProject(id); }}
+        onOpenProjectSnapshot={(projectId, snapshotId) => {
+          void openSavedProject(projectId, false, snapshotId);
+        }}
         onExportProject={id => { void exportProjectArchiveById(id); }}
         onDeleteProject={id => { void deleteSavedProject(id); }}
         onImportClick={() => kromaFileRef.current?.click()}
       />
-      {((!showStatusLine && statusToast) || (deletedProjectUndo && !showProjectsDrawer)) && (
+      {((!showStatusLine && statusToast) ||
+        (deletedProjectUndo && !showProjectsDrawer) ||
+        Boolean(discardedBranchTip) ||
+        (batchRemoveUndo && workspace === "batch")) && (
         <div className="toast-stack">
+          {discardedBranchTip && (
+            <div
+              className="branch-save-banner"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <div className="undo-toast-body">
+                <div className="undo-toast-msg">
+                  <span className="undo-toast-name">
+                    Replaced {discardedBranchTip.redoCount} redo steps
+                    {discardedBranchTip.op?.label ? ` (“${discardedBranchTip.op.label}”)` : ""}. Save previous branch tip?
+                  </span>
+                </div>
+                <div className="undo-toast-actions">
+                  <button
+                    type="button"
+                    className="undo-toast-btn"
+                    onClick={() => void handleSaveDiscardedBranch()}
+                  >
+                    Save branch
+                  </button>
+                  <button
+                    type="button"
+                    className="undo-toast-dismiss-btn"
+                    onClick={() => setDiscardedBranchTip(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
           {!showStatusLine && statusToast && (
             <StatusToast
               id={statusToast.id}
@@ -17711,6 +18804,42 @@ export default function App() {
               timingMode={statusToastTimingMode}
               onDismiss={() => setStatusToast(null)}
             />
+          )}
+          {batchRemoveUndo && workspace === "batch" && (
+            <div
+              className="undo-toast batch-undo-toast"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <div className="undo-toast-body">
+                <div className="undo-toast-msg">
+                  <span className="batch-undo-icon" aria-hidden="true">i</span>
+                  <span className="undo-toast-name">
+                    Removed {batchRemoveUndo.entries.length}{" "}
+                    {batchRemoveUndo.entries.length === 1 ? "item" : "items"}
+                  </span>
+                </div>
+                <div className="undo-toast-actions">
+                  <button
+                    type="button"
+                    className="undo-toast-btn"
+                    onClick={undoRemoveBatchItems}
+                    disabled={batchRunning}
+                  >
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    className="status-toast-close"
+                    aria-label="Dismiss notification"
+                    onClick={dismissBatchRemoveUndo}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
           {deletedProjectUndo && !showProjectsDrawer && (
             <div

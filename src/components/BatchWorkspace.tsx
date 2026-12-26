@@ -26,6 +26,12 @@ import {
   MAX_NAMING_TEMPLATE_LENGTH
 } from "../utils/zipPackager";
 import {
+  computeBatchFilterCounts,
+  isBatchItemIncluded,
+  matchesBatchStatusFilter,
+  type BatchStatusFilter
+} from "../utils/batchSelection";
+import {
   encodeCanvas,
   extensionForFormat,
   formatBytes,
@@ -106,6 +112,9 @@ interface BatchWorkspaceProps {
   progressPct: number | null;
   etaLabel: string | null;
   onAddFiles: (files: FileList | File[]) => void;
+  onToggleItemIncluded?: (id: string) => void;
+  onSetItemsIncluded?: (ids: string[], included: boolean) => void;
+  onRemoveSelected?: (ids: string[]) => void;
   onRemoveItem: (id: string) => void;
   onRetryItem: (id: string) => void;
   onRetryFailed: () => void;
@@ -201,6 +210,9 @@ export function BatchWorkspace({
   progressPct,
   etaLabel,
   onAddFiles,
+  onToggleItemIncluded = () => {},
+  onSetItemsIncluded = () => {},
+  onRemoveSelected = () => {},
   onRemoveItem,
   onRetryItem,
   onRetryFailed,
@@ -238,6 +250,8 @@ export function BatchWorkspace({
   const [recipeBundleError, setRecipeBundleError] = useState<string | null>(null);
   const [batchLutError, setBatchLutError] = useState<string | null>(null);
   const [confirmingClear, setConfirmingClear] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<BatchStatusFilter>("all");
+  const masterCheckboxRef = useRef<HTMLInputElement | null>(null);
   const clearQueueBtnRef = useRef<HTMLButtonElement | null>(null);
   const cancelClearBtnRef = useRef<HTMLButtonElement | null>(null);
   const restoreClearFocusRef = useRef(false);
@@ -539,14 +553,43 @@ export function BatchWorkspace({
       window.removeEventListener("pointercancel", onPointerUp);
     };
   }, []);
-  const completedCount = items.filter(i => i.status === "done" && i.outputBlob).length;
+  const filterCounts = useMemo(() => computeBatchFilterCounts(items), [items]);
+  const visibleItems = useMemo(
+    () => items.filter(item => matchesBatchStatusFilter(item, statusFilter)),
+    [items, statusFilter]
+  );
+  const visibleIncludedCount = visibleItems.filter(isBatchItemIncluded).length;
+  const allVisibleIncluded = visibleItems.length > 0 && visibleIncludedCount === visibleItems.length;
+  const someVisibleIncluded =
+    visibleIncludedCount > 0 && visibleIncludedCount < visibleItems.length;
+  const visibleSelectedIds = visibleItems.filter(isBatchItemIncluded).map(item => item.id);
+
+  useEffect(() => {
+    if (masterCheckboxRef.current) {
+      masterCheckboxRef.current.indeterminate = someVisibleIncluded;
+    }
+  }, [someVisibleIncluded]);
+
+  const includedItems = items.filter(isBatchItemIncluded);
+  const includedCount = includedItems.length;
+  const completedCount = filterCounts.done;
   const outdatedCount = items.filter(i => isBatchItemOutdated(i, currentRecipeHash)).length;
-  const failedCount = items.filter(i => i.status === "error").length;
-  const pendingCount = items.filter(
+  const includedCompletedCount = includedItems.filter(
+    i => i.status === "done" && Boolean(i.outputBlob)
+  ).length;
+  const includedOutdatedCount = includedItems.filter(i =>
+    isBatchItemOutdated(i, currentRecipeHash)
+  ).length;
+  const failedCount = filterCounts.failed;
+  const includedPendingCount = includedItems.filter(
     i => i.status !== "done" || isBatchItemOutdated(i, currentRecipeHash)
   ).length;
-  const runCount = pendingCount > 0 ? pendingCount : items.length;
-  const allReadyForZip = items.length > 0 && completedCount === items.length && outdatedCount === 0 && !running;
+  const runCount = includedPendingCount > 0 ? includedPendingCount : includedCount;
+  const allReadyForZip =
+    includedCount > 0 &&
+    includedCompletedCount === includedCount &&
+    includedOutdatedCount === 0 &&
+    !running;
   const actionsDisabled = running || busy;
 
   const builtInPresets = presets.filter(p => p.builtIn);
@@ -750,12 +793,73 @@ export function BatchWorkspace({
           </div>
         </div>
 
-        {outdatedCount > 0 && (
+        {items.length > 0 && (
+          <div className="batch-filter-bar" data-purpose="queue-filter-bar">
+            <div className="batch-filter-bar-left">
+              <label className="batch-select-all">
+                <input
+                  ref={masterCheckboxRef}
+                  type="checkbox"
+                  className={`batch-checkbox${someVisibleIncluded ? " indeterminate" : ""}`}
+                  checked={allVisibleIncluded}
+                  disabled={running || visibleItems.length === 0}
+                  onChange={() => {
+                    if (running || visibleItems.length === 0) return;
+                    onSetItemsIncluded(
+                      visibleItems.map(item => item.id),
+                      !allVisibleIncluded
+                    );
+                  }}
+                />
+                <span>
+                  {includedCount} of {items.length} selected
+                </span>
+              </label>
+
+              <div
+                className="batch-filter-pills"
+                role="group"
+                aria-label="Filter queue by status"
+              >
+                {(
+                  [
+                    { key: "all", label: "All", count: filterCounts.all },
+                    { key: "queued", label: "Queued", count: filterCounts.queued },
+                    { key: "done", label: "Done", count: filterCounts.done },
+                    { key: "failed", label: "Failed", count: filterCounts.failed },
+                    { key: "skipped", label: "Skipped", count: filterCounts.skipped }
+                  ] as const
+                ).map(pill => (
+                  <button
+                    key={pill.key}
+                    type="button"
+                    className={`batch-filter-pill${statusFilter === pill.key ? " active" : ""}`}
+                    aria-pressed={statusFilter === pill.key}
+                    onClick={() => setStatusFilter(pill.key)}
+                  >
+                    {pill.label} {pill.count}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="batch-text-btn batch-remove-selected-btn"
+              onClick={() => onRemoveSelected(visibleSelectedIds)}
+              disabled={running || visibleSelectedIds.length === 0}
+            >
+              Remove selected
+            </button>
+          </div>
+        )}
+
+        {includedOutdatedCount > 0 && (
           <div className="batch-notice-bar" role="status">
             <span className="batch-notice-dot" aria-hidden="true" />
             <span>
-              Recipe changed. {outdatedCount} completed{" "}
-              {outdatedCount === 1 ? "image is" : "images are"} outdated. Re-run batch to export a consistent ZIP.
+              Recipe changed. {includedOutdatedCount} selected completed{" "}
+              {includedOutdatedCount === 1 ? "image is" : "images are"} outdated. Re-run selected items to export a consistent ZIP.
             </span>
           </div>
         )}
@@ -775,8 +879,20 @@ export function BatchWorkspace({
               <strong>Drop multiple images here</strong>
               <span>or click + Add images above · PNG, JPG, WEBP, BMP</span>
             </div>
+          ) : visibleItems.length === 0 ? (
+            <div className="batch-filter-empty" role="status">
+              <span>No {statusFilter} items in the queue.</span>
+              <button
+                type="button"
+                className="subtle batch-filter-reset-btn"
+                onClick={() => setStatusFilter("all")}
+              >
+                Show all items
+              </button>
+            </div>
           ) : (
-            items.map(item => {
+            visibleItems.map(item => {
+              const isIncluded = isBatchItemIncluded(item);
               const isProcessing = item.status === "processing";
               const isDone = item.status === "done" && Boolean(item.outputBlob);
               const isOutdated = isBatchItemOutdated(item, currentRecipeHash);
@@ -789,9 +905,17 @@ export function BatchWorkspace({
               return (
                 <div
                   key={item.id}
-                  className={`batch-row ${isProcessing ? "active" : ""} ${isError ? "error" : ""}`}
+                  className={`batch-row ${isProcessing ? "active" : ""} ${isError ? "error" : ""} ${!isIncluded ? "skipped" : ""}`}
                 >
                   <div className="batch-row-left">
+                    <input
+                      type="checkbox"
+                      className="batch-checkbox batch-row-checkbox"
+                      checked={isIncluded}
+                      disabled={running}
+                      aria-label={`Include ${item.name}`}
+                      onChange={() => onToggleItemIncluded(item.id)}
+                    />
                     {displayThumb ? (
                       <button
                         type="button"
@@ -836,7 +960,9 @@ export function BatchWorkspace({
                   <div className="batch-row-right">
                     {isDone && (
                       <>
-                        {isOutdated ? (
+                        {!isIncluded ? (
+                          <span className="batch-status-pill skipped">Skipped</span>
+                        ) : isOutdated ? (
                           <span className="batch-status outdated">Outdated</span>
                         ) : (
                           <span className="batch-status-pill done">Done</span>
@@ -882,7 +1008,11 @@ export function BatchWorkspace({
 
                     {isQueued && (
                       <>
-                        <span className="batch-status queued">Queued</span>
+                        {!isIncluded ? (
+                          <span className="batch-status-pill skipped">Skipped</span>
+                        ) : (
+                          <span className="batch-status queued">Queued</span>
+                        )}
                         <button
                           type="button"
                           className="subtle batch-preview-btn queued-preview"
@@ -898,7 +1028,11 @@ export function BatchWorkspace({
                     )}
 
                     {isCancelled && (
-                      <span className="batch-status cancelled">Cancelled</span>
+                      !isIncluded ? (
+                        <span className="batch-status-pill skipped">Skipped</span>
+                      ) : (
+                        <span className="batch-status cancelled">Cancelled</span>
+                      )
                     )}
 
                     {isError && (
@@ -2786,24 +2920,26 @@ export function BatchWorkspace({
               type="button"
               className={`${allReadyForZip ? "subtle" : "primary"} full-btn`}
               onClick={onRunBatch}
-              disabled={items.length === 0}
+              disabled={includedCount === 0}
             >
-              {pendingCount === 0 && items.length > 0
-                ? `Re-run batch (${items.length})`
-                : `Run batch (${runCount})`}
+              {includedCount === 0
+                ? "Run selected (0)"
+                : includedPendingCount === 0
+                ? `Re-run selected (${includedCount})`
+                : `Run selected (${runCount})`}
             </button>
           )}
           <button
             type="button"
             className={`${allReadyForZip ? "primary" : "subtle"} full-btn`}
             onClick={onDownloadZip}
-            disabled={completedCount === 0 || outdatedCount > 0 || zipping || running}
+            disabled={includedCompletedCount === 0 || includedOutdatedCount > 0 || zipping || running}
           >
             {zipping
               ? "Building ZIP…"
-              : outdatedCount > 0
+              : includedOutdatedCount > 0
               ? "Download ZIP (re-run outdated first)"
-              : `Download ZIP (${completedCount} ready)`}
+              : `Download ZIP (${includedCompletedCount} selected)`}
           </button>
         </div>
       </aside>

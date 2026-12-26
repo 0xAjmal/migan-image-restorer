@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   encodePromptFromLut,
+  estimatePromptTokens,
+  findUnmatchedPromptWords,
   float16ToFloat32,
   parseNel1Lut,
   reconstructLutRow,
@@ -117,5 +119,36 @@ describe("nitroLut", () => {
     // t=3,4: PAD -> [1, 3, 3, 4]
     expect(Array.from(encoded.embeddings.subarray(12, 16))).toEqual([1, 3, 3, 4]);
     expect(Array.from(encoded.embeddings.subarray(16, 20))).toEqual([1, 3, 3, 4]);
+  });
+
+  it("estimates prompt token counts and flags truncation above 128 tokens", () => {
+    expect(estimatePromptTokens("")).toEqual({ count: 0, maxTokens: 128, truncated: false });
+    expect(estimatePromptTokens("   ")).toEqual({ count: 0, maxTokens: 128, truncated: false });
+
+    const short = estimatePromptTokens("a misty pine forest, photorealistic");
+    expect(short).toEqual({ count: 6, maxTokens: 128, truncated: false });
+
+    const exact = estimatePromptTokens(Array.from({ length: 128 }, () => "word").join(" "));
+    expect(exact).toEqual({ count: 128, maxTokens: 128, truncated: false });
+
+    const over = estimatePromptTokens(Array.from({ length: 129 }, () => "word").join(" "));
+    expect(over).toEqual({ count: 129, maxTokens: 128, truncated: true });
+  });
+
+  it("detects unmatched OOV words without reconstructing LUT embeddings", () => {
+    const vocab: NitroLutVocab = {
+      format: "NEL1-SVD256-INT8",
+      bosIndex: 0,
+      padIndex: 1,
+      tokenToIndex: { "101": 3 },
+      wordToIndex: { corgi: 2 }
+    };
+    const tokVocab = { "Ġapple": 101, apple: 101 };
+    const result = findUnmatchedPromptWords("corgi apple zzzunknown", vocab, tokVocab, 16);
+
+    expect(result.matchedWholeWords).toBe(1);
+    expect(result.matchedTokens).toBe(2);
+    expect(result.unmatchedWords).toEqual(["zzzunknown"]);
+    expect(result.tokenCount).toBe(3);
   });
 });

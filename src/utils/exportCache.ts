@@ -18,6 +18,7 @@ export interface EncodeExportParams extends PrepareCanvasParams {
 
 export interface FittedExportParams extends EncodeExportParams {
   targetBytes: number;
+  dpi?: number;
 }
 
 export interface CachedFittedExportResult {
@@ -95,7 +96,8 @@ function serializeFittedKey(params: FittedExportParams): string {
     key.effectiveBg,
     params.format,
     clampedQuality,
-    params.targetBytes
+    params.targetBytes,
+    params.dpi ?? null
   ]);
 }
 

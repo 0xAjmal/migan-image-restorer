@@ -25,6 +25,7 @@ export interface PrepareExportOptions {
   format: ExportFormat;
   quality: number;
   targetKb?: number;
+  dpi?: number;
   metadata?: ExtractedMetadata | null;
   metadataPolicy?: MetadataPolicy;
   signal?: AbortSignal;
@@ -71,6 +72,7 @@ export async function prepareExportBlob(
     format,
     quality,
     targetKb = 0,
+    dpi,
     metadata,
     metadataPolicy = DEFAULT_METADATA_POLICY,
     signal
@@ -83,7 +85,16 @@ export async function prepareExportBlob(
 
   const clampedQuality = Math.max(10, Math.min(100, Math.round(quality)));
   const targetBytes = targetKb > 0 ? targetKb * 1024 : 0;
-  const metadataOverheadBytes = estimateMetadataOverheadBytes(metadata, format, metadataPolicy);
+  const normalizedDpi =
+    dpi !== undefined && Number.isFinite(dpi) && dpi > 0
+      ? Math.max(1, Math.min(65535, Math.round(dpi)))
+      : undefined;
+  const metadataOverheadBytes = estimateMetadataOverheadBytes(
+    metadata,
+    format,
+    metadataPolicy,
+    normalizedDpi
+  );
 
   const fittedCacheParams =
     cache && targetBytes > 0 && format !== "image/png"
@@ -95,7 +106,8 @@ export async function prepareExportBlob(
           effectiveBg: bgColor,
           format,
           quality: clampedQuality,
-          targetBytes
+          targetBytes,
+          dpi: normalizedDpi
         }
       : null;
 
@@ -185,9 +197,16 @@ export async function prepareExportBlob(
   }
 
   let metadataNotice = "";
-  if (metadata && metadataPolicy !== "strip_all") {
+  const shouldInject = Boolean((metadata && metadataPolicy !== "strip_all") || normalizedDpi);
+  if (shouldInject) {
     throwIfAborted(signal);
-    const injected = await injectImageMetadata(blob, format, metadata, metadataPolicy);
+    const injected = await injectImageMetadata(
+      blob,
+      format,
+      metadata,
+      metadataPolicy,
+      normalizedDpi ? { dpi: normalizedDpi } : undefined
+    );
     throwIfAborted(signal);
     blob = injected.blob;
     if (injected.fallbackNotice) {
