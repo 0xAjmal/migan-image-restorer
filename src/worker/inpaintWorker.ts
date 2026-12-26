@@ -2137,7 +2137,7 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     modelKey = msg.modelKey;
     activeEngine = msg.engine;
   } else if (msg.type === "faceDetect") {
-    operation = "enhance";
+    operation = "face_detect";
     modelKey = "faceDetect";
     activeEngine = msg.engine;
   } else if (msg.type === "colorize") {

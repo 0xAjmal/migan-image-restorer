@@ -268,6 +268,49 @@ describe("WorkerRequestController", () => {
     expect(controller.hasWorker).toBe(true);
   });
 
+  it("preserves face_detect and segment operations on WorkerInferenceError", async () => {
+    const workers: MockWorker[] = [];
+    const controller = new WorkerRequestController({
+      createWorker: () => {
+        const w = new MockWorker();
+        workers.push(w);
+        return w;
+      }
+    });
+
+    const faceDetectPromise = controller.run<{ ok: boolean }>({ type: "faceDetect" }, [], {});
+    const faceDetectReqId = workers[0].posted[0].message.requestId as number;
+    workers[0].emitMessage({
+      type: "error",
+      requestId: faceDetectReqId,
+      code: "network_error",
+      operation: "face_detect",
+      modelKey: "faceDetect",
+      engine: "webgpu",
+      message: "HTTP 503"
+    });
+    const faceDetectErr = await faceDetectPromise.catch(err => err);
+    expect(faceDetectErr).toBeInstanceOf(WorkerInferenceError);
+    expect(faceDetectErr.operation).toBe("face_detect");
+    expect(faceDetectErr.modelKey).toBe("faceDetect");
+
+    const segmentPromise = controller.run<{ ok: boolean }>({ type: "segmentEncode" }, [], {});
+    const segmentReqId = workers[0].posted[1].message.requestId as number;
+    workers[0].emitMessage({
+      type: "error",
+      requestId: segmentReqId,
+      code: "inference_error",
+      operation: "segment",
+      modelKey: "samEncoder",
+      engine: "wasm",
+      message: "SAM encoder failed"
+    });
+    const segmentErr = await segmentPromise.catch(err => err);
+    expect(segmentErr).toBeInstanceOf(WorkerInferenceError);
+    expect(segmentErr.operation).toBe("segment");
+    expect(segmentErr.modelKey).toBe("samEncoder");
+  });
+
   it("uses cooperative cancel for external AbortSignal and rejects with custom error", async () => {
     vi.useFakeTimers();
     const workers: MockWorker[] = [];
