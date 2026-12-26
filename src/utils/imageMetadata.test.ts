@@ -581,4 +581,179 @@ describe("imageMetadata pipeline", () => {
       "Stripping all EXIF, IPTC, XMP & ICC metadata."
     );
   });
+
+  it("patches existing JPEG APP0 JFIF density to 300 DPI even when source metadata is absent or policy is strip_all", async () => {
+    const jpeg = buildMinimalJpeg();
+    const res = await injectImageMetadata(
+      new Blob([jpeg.buffer as ArrayBuffer], { type: "image/jpeg" }),
+      "image/jpeg",
+      null,
+      "strip_all",
+      { dpi: 300 }
+    );
+
+    expect(res.injected).toBe(true);
+    const out = new Uint8Array(await res.blob.arrayBuffer());
+    // SOI (0..1) + APP0 marker (2..3) + length (4..5) + "JFIF\0" (6..10) + ver (11..12) + units (13) + Xdensity (14..15) + Ydensity (16..17)
+    expect(out[0]).toBe(0xff);
+    expect(out[1]).toBe(0xd8);
+    expect(out[2]).toBe(0xff);
+    expect(out[3]).toBe(0xe0);
+    expect(out[13]).toBe(1); // units = dots per inch
+    expect((out[14] << 8) | out[15]).toBe(300); // Xdensity
+    expect((out[16] << 8) | out[17]).toBe(300); // Ydensity
+
+    // Ensure no EXIF/APP1 was injected under strip_all
+    const extracted = await extractImageMetadata(out, "image/jpeg");
+    expect(extracted?.summary.hasExif).toBe(false);
+    expect(extracted?.summary.hasGps).toBe(false);
+  });
+
+  it("synthesizes a valid JPEG APP0 JFIF segment when absent and updates EXIF resolution tags when EXIF is preserved", async () => {
+    // Minimal JPEG without APP0 (SOI + SOS + EOI)
+    const noApp0Jpeg = new Uint8Array([
+      0xff, 0xd8,
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x00,
+      0xff, 0xd9
+    ]);
+
+    const exifWithGps = buildSyntheticExifTiff({
+      le: true,
+      make: "Nikon",
+      model: "Z8",
+      includeGps: true
+    });
+
+    // Under strip_all: synthesizes JFIF 300 DPI and strips all EXIF/GPS
+    const stripped = await injectImageMetadata(
+      new Blob([noApp0Jpeg.buffer as ArrayBuffer], { type: "image/jpeg" }),
+      "image/jpeg",
+      {
+        sourceFormat: "image/jpeg",
+        exif: exifWithGps,
+        summary: { camera: "Nikon Z8", hasGps: true, hasExif: true, hasIptc: false, hasIcc: false, hasXmp: false },
+        totalBytes: exifWithGps.length
+      },
+      "strip_all",
+      { dpi: 300 }
+    );
+    const strippedOut = new Uint8Array(await stripped.blob.arrayBuffer());
+    expect(strippedOut[2]).toBe(0xff);
+    expect(strippedOut[3]).toBe(0xe0);
+    expect(strippedOut[13]).toBe(1);
+    expect((strippedOut[14] << 8) | strippedOut[15]).toBe(300);
+    expect((strippedOut[16] << 8) | strippedOut[17]).toBe(300);
+    const strippedMeta = await extractImageMetadata(strippedOut, "image/jpeg");
+    expect(strippedMeta?.summary.hasExif).toBe(false);
+    expect(strippedMeta?.summary.hasGps).toBe(false);
+
+    // Under strip_gps: synthesizes JFIF 300 DPI, preserves camera, strips GPS, and writes EXIF resolution tags
+    const safe = await injectImageMetadata(
+      new Blob([noApp0Jpeg.buffer as ArrayBuffer], { type: "image/jpeg" }),
+      "image/jpeg",
+      {
+        sourceFormat: "image/jpeg",
+        exif: exifWithGps,
+        summary: { camera: "Nikon Z8", hasGps: true, hasExif: true, hasIptc: false, hasIcc: false, hasXmp: false },
+        totalBytes: exifWithGps.length
+      },
+      "strip_gps",
+      { dpi: 300 }
+    );
+    const safeOut = new Uint8Array(await safe.blob.arrayBuffer());
+    expect(safeOut[2]).toBe(0xff);
+    expect(safeOut[3]).toBe(0xe0);
+    expect((safeOut[14] << 8) | safeOut[15]).toBe(300);
+
+    const safeMeta = await extractImageMetadata(safeOut, "image/jpeg");
+    expect(safeMeta?.summary.camera).toBe("Nikon Z8");
+    expect(safeMeta?.summary.hasGps).toBe(false);
+    expect(safeMeta?.exif).toBeDefined();
+
+    // Verify EXIF IFD0 contains XResolution (0x011a)=300/1, YResolution (0x011b)=300/1, ResolutionUnit (0x0128)=2
+    const tiff = safeMeta!.exif!;
+    const le = tiff[0] === 0x49 && tiff[1] === 0x49;
+    expect(le).toBe(true);
+    const ifd0Off = tiff[4] | (tiff[5] << 8) | (tiff[6] << 16) | (tiff[7] << 24);
+    const entryCount = tiff[ifd0Off] | (tiff[ifd0Off + 1] << 8);
+    const foundTags = new Map<number, { type: number; valOrOff: number }>();
+    for (let i = 0; i < entryCount; i++) {
+      const p = ifd0Off + 2 + i * 12;
+      const tag = tiff[p] | (tiff[p + 1] << 8);
+      const type = tiff[p + 2] | (tiff[p + 3] << 8);
+      const valOrOff = tiff[p + 8] | (tiff[p + 9] << 8) | (tiff[p + 10] << 16) | (tiff[p + 11] << 24);
+      foundTags.set(tag, { type, valOrOff });
+    }
+    expect(foundTags.has(0x011a)).toBe(true);
+    expect(foundTags.has(0x011b)).toBe(true);
+    expect((foundTags.get(0x0128)?.valOrOff ?? 0) & 0xffff).toBe(2);
+    const xOff = foundTags.get(0x011a)!.valOrOff;
+    const xNum = tiff[xOff] | (tiff[xOff + 1] << 8) | (tiff[xOff + 2] << 16) | (tiff[xOff + 3] << 24);
+    const xDen = tiff[xOff + 4] | (tiff[xOff + 5] << 8) | (tiff[xOff + 6] << 16) | (tiff[xOff + 7] << 24);
+    expect(xNum).toBe(300);
+    expect(xDen).toBe(1);
+  });
+
+  it("writes a valid PNG pHYs chunk with 11811 px/m at 300 DPI even under strip_all and replaces any existing pHYs chunk", async () => {
+    const png = buildMinimalPng();
+    const res = await injectImageMetadata(
+      new Blob([png.buffer as ArrayBuffer], { type: "image/png" }),
+      "image/png",
+      null,
+      "strip_all",
+      { dpi: 300 }
+    );
+    expect(res.injected).toBe(true);
+    const out = new Uint8Array(await res.blob.arrayBuffer());
+
+    // Walk chunks to find pHYs and validate CRC
+    const findPhysChunks = (bytes: Uint8Array) => {
+      const found: Array<{ xPpm: number; yPpm: number; unit: number; crcValid: boolean }> = [];
+      let pos = 8;
+      while (pos + 12 <= bytes.length) {
+        const len =
+          ((bytes[pos] << 24) | (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3]) >>> 0;
+        const type = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
+        const dataStart = pos + 8;
+        const dataEnd = dataStart + len;
+        if (type === "pHYs" && len === 9) {
+          const xPpm =
+            ((bytes[dataStart] << 24) |
+              (bytes[dataStart + 1] << 16) |
+              (bytes[dataStart + 2] << 8) |
+              bytes[dataStart + 3]) >>> 0;
+          const yPpm =
+            ((bytes[dataStart + 4] << 24) |
+              (bytes[dataStart + 5] << 16) |
+              (bytes[dataStart + 6] << 8) |
+              bytes[dataStart + 7]) >>> 0;
+          const unit = bytes[dataStart + 8];
+          const storedCrc =
+            ((bytes[dataEnd] << 24) |
+              (bytes[dataEnd + 1] << 16) |
+              (bytes[dataEnd + 2] << 8) |
+              bytes[dataEnd + 3]) >>> 0;
+          const computedCrc = computeCrc32(bytes, pos + 4, dataEnd);
+          found.push({ xPpm, yPpm, unit, crcValid: storedCrc === computedCrc });
+        }
+        pos = dataEnd + 4;
+      }
+      return found;
+    };
+
+    const chunks300 = findPhysChunks(out);
+    expect(chunks300).toEqual([{ xPpm: 11811, yPpm: 11811, unit: 1, crcValid: true }]);
+
+    // Re-injecting at 600 DPI replaces the existing pHYs chunk rather than duplicating it
+    const res600 = await injectImageMetadata(
+      res.blob,
+      "image/png",
+      null,
+      "strip_all",
+      { dpi: 600 }
+    );
+    const out600 = new Uint8Array(await res600.blob.arrayBuffer());
+    const chunks600 = findPhysChunks(out600);
+    expect(chunks600).toEqual([{ xPpm: 23622, yPpm: 23622, unit: 1, crcValid: true }]);
+  });
 });

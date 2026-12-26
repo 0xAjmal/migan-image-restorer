@@ -637,7 +637,7 @@ function serializeIfdTree(root: BuiltIfdNode, le: boolean): Uint8Array {
 
 export function sanitizeExifTiff(
   tiff: Uint8Array,
-  options: { stripGps: boolean; resetOrientation: boolean }
+  options: { stripGps: boolean; resetOrientation: boolean; dpi?: number }
 ): Uint8Array {
   const header = readTiffHeader(tiff);
   if (!header) {
@@ -647,6 +647,11 @@ export function sanitizeExifTiff(
   if (!ifd0) {
     throw new Error("Malformed EXIF IFD0 table.");
   }
+
+  const validDpi =
+    options.dpi !== undefined && Number.isFinite(options.dpi) && options.dpi > 0
+      ? Math.max(1, Math.min(65535, Math.round(options.dpi)))
+      : undefined;
 
   const rootEntries: BuiltIfdNode["entries"] = [];
   let hasOrientation = false;
@@ -687,6 +692,14 @@ export function sanitizeExifTiff(
       continue;
     }
 
+    if (
+      validDpi !== undefined &&
+      (entry.tag === 0x011a || entry.tag === 0x011b || entry.tag === 0x0128)
+    ) {
+      // Replaced below with updated XResolution, YResolution, ResolutionUnit
+      continue;
+    }
+
     rootEntries.push({
       kind: "data",
       tag: entry.tag,
@@ -700,6 +713,22 @@ export function sanitizeExifTiff(
     const val = new Uint8Array(2);
     writeU16(val, 0, 1, header.le);
     rootEntries.push({ kind: "data", tag: 0x0112, type: 3, count: 1, valueBytes: val });
+  }
+
+  if (validDpi !== undefined) {
+    const xRes = new Uint8Array(8);
+    writeU32(xRes, 0, validDpi, header.le);
+    writeU32(xRes, 4, 1, header.le);
+    rootEntries.push({ kind: "data", tag: 0x011a, type: 5, count: 1, valueBytes: xRes });
+
+    const yRes = new Uint8Array(8);
+    writeU32(yRes, 0, validDpi, header.le);
+    writeU32(yRes, 4, 1, header.le);
+    rootEntries.push({ kind: "data", tag: 0x011b, type: 5, count: 1, valueBytes: yRes });
+
+    const resUnit = new Uint8Array(2);
+    writeU16(resUnit, 0, 2, header.le); // 2 = inches
+    rootEntries.push({ kind: "data", tag: 0x0128, type: 3, count: 1, valueBytes: resUnit });
   }
 
   rootEntries.sort((a, b) => a.tag - b.tag);
@@ -1496,15 +1525,29 @@ interface PreparedPayloads {
   icc?: Uint8Array;
   iccName?: string;
   pngTextChunks?: PngTextChunk[];
+  dpi?: number;
   fallbackNotice?: string;
+}
+
+export interface InjectMetadataOptions {
+  dpi?: number;
+}
+
+const JFIF_HEADER = new Uint8Array([0x4a, 0x46, 0x49, 0x46, 0x00]); // "JFIF\0"
+
+function normalizeDpiOption(dpi?: number): number | undefined {
+  if (dpi === undefined || !Number.isFinite(dpi) || dpi <= 0) return undefined;
+  return Math.max(1, Math.min(65535, Math.round(dpi)));
 }
 
 function preparePayloadsForPolicy(
   metadata: ExtractedMetadata,
-  policy: MetadataPolicy
+  policy: MetadataPolicy,
+  dpi?: number
 ): PreparedPayloads {
+  const validDpi = normalizeDpiOption(dpi);
   if (policy === "strip_all") {
-    return {};
+    return validDpi !== undefined ? { dpi: validDpi } : {};
   }
 
   const stripGps = policy === "strip_gps";
@@ -1515,7 +1558,8 @@ function preparePayloadsForPolicy(
     try {
       exif = sanitizeExifTiff(metadata.exif, {
         stripGps,
-        resetOrientation: true
+        resetOrientation: true,
+        dpi: validDpi
       });
     } catch {
       fallbackNotice =
@@ -1537,6 +1581,7 @@ function preparePayloadsForPolicy(
     icc: metadata.icc && metadata.icc.length > 0 ? metadata.icc : undefined,
     iccName: metadata.iccName,
     pngTextChunks: metadata.pngTextChunks,
+    dpi: validDpi,
     fallbackNotice
   };
 }
@@ -1585,20 +1630,40 @@ function buildJpegMetadataSegments(prepared: PreparedPayloads): Uint8Array[] {
   return segments;
 }
 
+function buildJfifApp0Segment(dpi: number, existingPayload?: Uint8Array): Uint8Array {
+  if (existingPayload && startsWithBytes(existingPayload, JFIF_HEADER, 0) && existingPayload.length >= 14) {
+    const patched = existingPayload.slice();
+    patched[7] = 1; // units = 1 (dots per inch)
+    writeU16BE(patched, 8, dpi);
+    writeU16BE(patched, 10, dpi);
+    return buildJpegAppSegment(0xe0, patched);
+  }
+  const payload = new Uint8Array(14);
+  payload.set(JFIF_HEADER, 0);
+  payload[5] = 1; // JFIF major version 1
+  payload[6] = 1; // JFIF minor version 01
+  payload[7] = 1; // units = 1 (dots per inch)
+  writeU16BE(payload, 8, dpi);
+  writeU16BE(payload, 10, dpi);
+  return buildJpegAppSegment(0xe0, payload);
+}
+
 function injectJpegBytes(jpeg: Uint8Array, prepared: PreparedPayloads): Uint8Array {
   if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
     throw new Error("Encoded JPEG is missing SOI marker.");
   }
 
   const metaSegments = buildJpegMetadataSegments(prepared);
-  if (metaSegments.length === 0) return jpeg;
+  const dpi = prepared.dpi;
+  if (metaSegments.length === 0 && dpi === undefined) return jpeg;
 
-  // Walk leading segments up to SOS so we preserve APP0 (JFIF) and strip any canvas-emitted
+  // Walk leading segments up to SOS so we preserve/patch APP0 (JFIF) and strip any canvas-emitted
   // APP1 (EXIF/XMP), APP2 (ICC_PROFILE), or APP13 (IPTC) that would conflict with injected metadata.
   const leadingKept: Uint8Array[] = [jpeg.subarray(0, 2)]; // SOI
   const trailingKept: Uint8Array[] = [];
   let pos = 2;
   let insertedMeta = false;
+  let wroteJfif = false;
 
   while (pos + 2 <= jpeg.length && jpeg[pos] === 0xff) {
     const segStart = pos;
@@ -1627,18 +1692,27 @@ function injectJpegBytes(jpeg: Uint8Array, prepared: PreparedPayloads): Uint8Arr
     const payload = jpeg.subarray(pos + 2, segEnd);
 
     if (marker === 0xe0 && !insertedMeta) {
-      // Keep APP0 (JFIF) before injected metadata
-      leadingKept.push(jpeg.subarray(segStart, segEnd));
+      // Keep or patch APP0 (JFIF) before injected metadata
+      if (dpi !== undefined && startsWithBytes(payload, JFIF_HEADER, 0) && payload.length >= 14) {
+        leadingKept.push(buildJfifApp0Segment(dpi, payload));
+        wroteJfif = true;
+      } else {
+        leadingKept.push(jpeg.subarray(segStart, segEnd));
+        if (startsWithBytes(payload, JFIF_HEADER, 0)) {
+          wroteJfif = true;
+        }
+      }
       pos = segEnd;
       continue;
     }
 
     const isConflictingMeta =
-      (marker === 0xe1 &&
+      metaSegments.length > 0 &&
+      ((marker === 0xe1 &&
         (startsWithBytes(payload, EXIF_HEADER, 0) ||
           startsWithBytes(payload, XMP_JPEG_HEADER, 0))) ||
-      (marker === 0xe2 && startsWithBytes(payload, ICC_JPEG_HEADER, 0)) ||
-      (marker === 0xed && startsWithBytes(payload, PHOTOSHOP_HEADER, 0));
+        (marker === 0xe2 && startsWithBytes(payload, ICC_JPEG_HEADER, 0)) ||
+        (marker === 0xed && startsWithBytes(payload, PHOTOSHOP_HEADER, 0)));
 
     if (!isConflictingMeta) {
       insertedMeta = true;
@@ -1649,6 +1723,10 @@ function injectJpegBytes(jpeg: Uint8Array, prepared: PreparedPayloads): Uint8Arr
 
   if (pos < jpeg.length) {
     trailingKept.push(jpeg.subarray(pos));
+  }
+
+  if (dpi !== undefined && !wroteJfif) {
+    leadingKept.splice(1, 0, buildJfifApp0Segment(dpi));
   }
 
   return concatUint8Arrays([...leadingKept, ...metaSegments, ...trailingKept]);
@@ -1675,6 +1753,32 @@ function sanitizePngProfileName(name?: string): string {
   return cleaned || "ICC Profile";
 }
 
+function stripPngChunkType(png: Uint8Array, startPos: number, typeToStrip: string): Uint8Array {
+  const kept: Uint8Array[] = [];
+  let pos = startPos;
+  let stripped = false;
+  while (pos + 12 <= png.length) {
+    const chunkLen = readU32BE(png, pos);
+    const chunkEnd = pos + 12 + chunkLen;
+    if (chunkEnd > png.length) {
+      kept.push(png.subarray(pos));
+      return stripped ? concatUint8Arrays(kept) : png.subarray(startPos);
+    }
+    const chunkType = readAscii(png, pos + 4, 4);
+    if (chunkType === typeToStrip) {
+      stripped = true;
+    } else {
+      kept.push(png.subarray(pos, chunkEnd));
+    }
+    pos = chunkEnd;
+    if (chunkType === "IEND") {
+      if (pos < png.length) kept.push(png.subarray(pos));
+      break;
+    }
+  }
+  return stripped ? concatUint8Arrays(kept) : png.subarray(startPos);
+}
+
 async function injectPngBytes(png: Uint8Array, prepared: PreparedPayloads): Promise<Uint8Array> {
   if (png.length < 33 || !startsWithBytes(png, PNG_SIGNATURE, 0)) {
     throw new Error("Encoded PNG is missing signature.");
@@ -1689,6 +1793,15 @@ async function injectPngBytes(png: Uint8Array, prepared: PreparedPayloads): Prom
   const insertPos = 8 + 12 + ihdrLen;
 
   const chunks: Uint8Array[] = [];
+
+  if (prepared.dpi !== undefined) {
+    const pixelsPerMeter = Math.round(prepared.dpi / 0.0254);
+    const physData = new Uint8Array(9);
+    writeU32BE(physData, 0, pixelsPerMeter);
+    writeU32BE(physData, 4, pixelsPerMeter);
+    physData[8] = 1; // unit = 1 (meter)
+    chunks.push(buildPngChunk("pHYs", physData));
+  }
 
   if (prepared.icc && prepared.icc.length > 0) {
     const profileNameBytes = textEncoder.encode(sanitizePngProfileName(prepared.iccName));
@@ -1747,7 +1860,12 @@ async function injectPngBytes(png: Uint8Array, prepared: PreparedPayloads): Prom
 
   if (chunks.length === 0) return png;
 
-  return concatUint8Arrays([png.subarray(0, insertPos), ...chunks, png.subarray(insertPos)]);
+  const remainder =
+    prepared.dpi !== undefined
+      ? stripPngChunkType(png, insertPos, "pHYs")
+      : png.subarray(insertPos);
+
+  return concatUint8Arrays([png.subarray(0, insertPos), ...chunks, remainder]);
 }
 
 function buildWebpChunk(fourcc: string, data: Uint8Array): Uint8Array {
@@ -1891,15 +2009,22 @@ function injectWebpBytes(webp: Uint8Array, prepared: PreparedPayloads): Uint8Arr
 export function estimateMetadataOverheadBytes(
   metadata: ExtractedMetadata | null | undefined,
   format: ExportFormat,
-  policy: MetadataPolicy
+  policy: MetadataPolicy,
+  dpi?: number
 ): number {
-  if (!metadata || policy === "strip_all") return 0;
-  const prepared = preparePayloadsForPolicy(metadata, policy);
+  const validDpi = normalizeDpiOption(dpi);
+  if ((!metadata || policy === "strip_all") && validDpi === undefined) return 0;
+  const prepared: PreparedPayloads =
+    metadata && policy !== "strip_all"
+      ? preparePayloadsForPolicy(metadata, policy, validDpi)
+      : { dpi: validDpi };
 
   if (format === "image/jpeg") {
     const segs = buildJpegMetadataSegments(prepared);
     let total = 0;
     for (const s of segs) total += s.byteLength;
+    // Synthesized APP0 JFIF segment is at most 18 bytes if absent
+    if (prepared.dpi !== undefined) total += 18;
     return total;
   }
 
@@ -1918,6 +2043,7 @@ export function estimateMetadataOverheadBytes(
 
   if (format === "image/png") {
     let total = 0;
+    if (prepared.dpi !== undefined) total += 21; // 12-byte chunk framing + 9-byte pHYs data
     if (prepared.icc) total += 12 + sanitizePngProfileName(prepared.iccName).length + 2 + prepared.icc.byteLength;
     if (prepared.exif) total += 12 + prepared.exif.byteLength;
     if (prepared.xmp) total += 12 + "XML:com.adobe.xmp".length + 5 + prepared.xmp.byteLength;
@@ -1931,19 +2057,26 @@ export async function injectImageMetadata(
   blob: Blob,
   format: ExportFormat,
   metadata: ExtractedMetadata | null | undefined,
-  policy: MetadataPolicy
+  policy: MetadataPolicy,
+  options?: InjectMetadataOptions
 ): Promise<InjectMetadataResult> {
-  if (!metadata || policy === "strip_all") {
+  const validDpi = normalizeDpiOption(options?.dpi);
+  if ((!metadata || policy === "strip_all") && validDpi === undefined) {
     return { blob, injected: false };
   }
 
-  const prepared = preparePayloadsForPolicy(metadata, policy);
+  const prepared: PreparedPayloads =
+    metadata && policy !== "strip_all"
+      ? preparePayloadsForPolicy(metadata, policy, validDpi)
+      : { dpi: validDpi };
+
   const hasAny = Boolean(
     prepared.exif ||
       prepared.iptc ||
       prepared.xmp ||
       prepared.icc ||
-      (prepared.pngTextChunks && prepared.pngTextChunks.length > 0)
+      (prepared.pngTextChunks && prepared.pngTextChunks.length > 0) ||
+      (prepared.dpi !== undefined && (format === "image/jpeg" || format === "image/png"))
   );
 
   if (!hasAny) {

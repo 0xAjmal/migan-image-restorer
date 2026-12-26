@@ -1,14 +1,25 @@
 import { describe, expect, it } from "vitest";
 import {
   MAX_DIMENSION,
+  MAX_DPI,
   MIN_DIMENSION,
+  MIN_DPI,
   clampDimension,
+  clampDpi,
   computeAspectLockedDimensions,
+  computeEffectivePrintDpi,
+  evaluatePrintQualityWarning,
+  formatDimensionValue,
+  formatPhysicalDimensions,
   isTargetSizeSupported,
   isTransparencySupported,
   matchPresetSelection,
   normalizeExportOptionsForFormat,
-  parseDimensionDraft
+  parseDimensionDraft,
+  parseDpiDraft,
+  parsePhysicalDimensionDraft,
+  physicalToPixels,
+  pixelsToPhysical
 } from "./exportValidation";
 
 describe("clampDimension", () => {
@@ -116,5 +127,93 @@ describe("format option normalization", () => {
     expect(
       normalizeExportOptionsForFormat("image/webp", { targetKb: "1024", bgMode: "white" })
     ).toEqual({ targetKb: "1024", bgMode: "white" });
+  });
+});
+
+describe("physical units, DPI clamping, and print sharpness warnings", () => {
+  it("clamps DPI values and parses custom DPI drafts within [36, 1200]", () => {
+    expect(clampDpi(10)).toBe(MIN_DPI);
+    expect(clampDpi(2400)).toBe(MAX_DPI);
+    expect(clampDpi(300.4)).toBe(300);
+    expect(parseDpiDraft("", 300)).toBe(300);
+    expect(parseDpiDraft("abc", 150)).toBe(150);
+    expect(parseDpiDraft("20", 300)).toBe(MIN_DPI);
+    expect(parseDpiDraft("1800", 300)).toBe(MAX_DPI);
+    expect(parseDpiDraft("450", 300)).toBe(450);
+  });
+
+  it("converts between px, in, cm, and mm using Math.round(inches * dpi) and clamps to [1, 8192]", () => {
+    expect(physicalToPixels(4, "in", 300)).toBe(1200);
+    expect(physicalToPixels(6, "in", 300)).toBe(1800);
+    expect(physicalToPixels(210, "mm", 300)).toBe(2480);
+    expect(physicalToPixels(297, "mm", 300)).toBe(3508);
+    expect(physicalToPixels(35, "mm", 300)).toBe(413);
+    expect(physicalToPixels(45, "mm", 300)).toBe(531);
+    expect(physicalToPixels(10.16, "cm", 300)).toBe(1200);
+    expect(physicalToPixels(100, "in", 300)).toBe(MAX_DIMENSION);
+    expect(physicalToPixels(0.0001, "in", 300)).toBe(MIN_DIMENSION);
+
+    expect(pixelsToPhysical(1200, "in", 300)).toBeCloseTo(4, 5);
+    expect(pixelsToPhysical(1200, "cm", 300)).toBeCloseTo(10.16, 2);
+    expect(pixelsToPhysical(2480, "mm", 300)).toBeCloseTo(210, 0);
+  });
+
+  it("formats physical dimension values and parses physical drafts cleanly", () => {
+    expect(formatDimensionValue(4, "in")).toBe("4.00");
+    expect(formatDimensionValue(10.16, "cm")).toBe("10.16");
+    expect(formatDimensionValue(35, "mm")).toBe("35.0");
+    expect(formatPhysicalDimensions(1200, 1800, "in", 300)).toBe("4.00 × 6.00 in");
+    expect(formatPhysicalDimensions(1200, 1800, "px", 300)).toBe("4.00 × 6.00 in");
+
+    expect(parsePhysicalDimensionDraft("4.00", 600, "in", 300)).toBe(1200);
+    expect(parsePhysicalDimensionDraft("", 600, "in", 300)).toBe(600);
+    expect(parsePhysicalDimensionDraft("-5", 600, "in", 300)).toBe(600);
+  });
+
+  it("warns below 150 DPI for photo prints and below 300 DPI for ID presets", () => {
+    expect(computeEffectivePrintDpi(800, 600, 1200, 1800, 300, "fill")).toBe(100);
+
+    const photoWarn = evaluatePrintQualityWarning({
+      sourceWidth: 800,
+      sourceHeight: 600,
+      targetWidthPx: 1200,
+      targetHeightPx: 1800,
+      targetDpi: 300,
+      unit: "in",
+      resizeMode: "fill",
+      isIdPreset: false
+    });
+    expect(photoWarn).not.toBeNull();
+    expect(photoWarn?.effectiveDpi).toBe(100);
+    expect(photoWarn?.message).toContain("100 DPI");
+    expect(photoWarn?.message).toContain("4.00 × 6.00 in");
+
+    // 200 DPI source on a photo print passes the 150 DPI threshold
+    const photoOk = evaluatePrintQualityWarning({
+      sourceWidth: 800,
+      sourceHeight: 1200,
+      targetWidthPx: 1200,
+      targetHeightPx: 1800,
+      targetDpi: 300,
+      unit: "in",
+      resizeMode: "fill",
+      isIdPreset: false
+    });
+    expect(photoOk).toBeNull();
+
+    // 200 DPI source on a 2x2 in US Passport ID preset triggers the 300 DPI ID warning
+    const idWarn = evaluatePrintQualityWarning({
+      sourceWidth: 400,
+      sourceHeight: 400,
+      targetWidthPx: 600,
+      targetHeightPx: 600,
+      targetDpi: 300,
+      unit: "in",
+      resizeMode: "fill",
+      isIdPreset: true
+    });
+    expect(idWarn).not.toBeNull();
+    expect(idWarn?.effectiveDpi).toBe(200);
+    expect(idWarn?.thresholdDpi).toBe(300);
   });
 });
