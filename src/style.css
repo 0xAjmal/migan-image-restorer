@@ -1659,6 +1659,11 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .local-mask-btn.active { background: var(--accent-primary-soft); color: var(--accent-primary); border-color: var(--accent-primary); }
 .local-mask-btn:disabled { opacity: .45; cursor: not-allowed; }
 .local-mask-actions { display: grid; grid-template-columns: auto 1fr auto auto; gap: 5px; align-items: stretch; }
+.local-mask-angle-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; }
+.local-mask-angle-label { font-size: 11px; color: var(--text-muted); }
+.local-mask-angle-value { margin-left: auto; font: 500 11px 'DM Mono', monospace; font-variant-numeric: tabular-nums; color: var(--text-control); }
+.local-mask-angle-value.changed { color: var(--accent-primary); }
+.local-mask-angle-reset { padding: 2px 7px; font-size: 10px; }
 .local-mask-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border-radius: 6px; border: 1px solid var(--border-control); background: var(--surface-subtle); color: var(--text-control); cursor: pointer; }
 .local-mask-icon-btn:hover:not(:disabled) { background: var(--surface-subtle-hover); color: var(--text-primary); }
 .local-mask-icon-btn:disabled { opacity: .4; cursor: not-allowed; }
