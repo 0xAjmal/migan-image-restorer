@@ -59,6 +59,7 @@ export const OVERLAY_BLEND_MODES: ReadonlyArray<{ id: OverlayBlendMode; label: s
 export const MIN_OVERLAY_SIZE = 16;
 export const OVERLAY_PREVIEW_MAX_DIM = 1024;
 export const OVERLAY_ROTATION_STEM_PX = 26;
+export const OVERLAY_ROTATION_SNAP_DEG = 15;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -308,14 +309,19 @@ export function resizeOverlayItem(
 export function rotateOverlayItem(
   origItem: OverlayItem,
   startPointer: Point2D,
-  currentPointer: Point2D
+  currentPointer: Point2D,
+  snapToIncrement = false
 ): OverlayItem {
   const startAngle = Math.atan2(startPointer.y - origItem.y, startPointer.x - origItem.x);
   const currAngle = Math.atan2(currentPointer.y - origItem.y, currentPointer.x - origItem.x);
   const deltaDeg = ((currAngle - startAngle) * 180) / Math.PI;
+  const rawDeg = origItem.rotationDeg + deltaDeg;
+  const nextDeg = snapToIncrement
+    ? Math.round(rawDeg / OVERLAY_ROTATION_SNAP_DEG) * OVERLAY_ROTATION_SNAP_DEG
+    : rawDeg;
   return {
     ...origItem,
-    rotationDeg: normalizeRotationDeg(origItem.rotationDeg + deltaDeg)
+    rotationDeg: normalizeRotationDeg(nextDeg)
   };
 }
 
