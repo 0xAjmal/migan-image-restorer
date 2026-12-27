@@ -1579,6 +1579,7 @@ export default function App() {
   const [progress, setProgress] = useState<number | null>(null);
   const [inferenceError, setInferenceError] = useState<InferenceErrorState | null>(null);
   const [modelCacheRefreshToken, setModelCacheRefreshToken] = useState(0);
+  const [generateCacheRefreshToken, setGenerateCacheRefreshToken] = useState(0);
   const [prefetchingModel, setPrefetchingModel] = useState(false);
 
   const [showResult, setShowResult] = useState(false);
@@ -11317,6 +11318,7 @@ export default function App() {
     }
 
     setModelCacheRefreshToken(t => t + 1);
+    setGenerateCacheRefreshToken(t => t + 1);
     if (announce) {
       const label = modelKey ? MODEL_CATALOG[modelKey]?.name ?? modelKey : "All cached AI models";
       setMessage(modelKey ? `Cleared ${label} from local model cache.` : `${label} cleared from local cache.`);
@@ -11370,6 +11372,7 @@ export default function App() {
       if (!options?.suppressCacheRefresh) {
         setModelCacheRefreshToken(t => t + 1);
       }
+      setGenerateCacheRefreshToken(t => t + 1);
       setStatus("ready");
       setMessage(`Cached ${modelName} for offline use.`);
       return sizeBytes;
@@ -11381,6 +11384,7 @@ export default function App() {
         setStatus("error");
         setMessage(err instanceof Error ? err.message : `Failed to download ${modelName}.`);
       }
+      setGenerateCacheRefreshToken(t => t + 1);
       throw err;
     } finally {
       setProgress(null);
@@ -15050,6 +15054,14 @@ export default function App() {
         {workspace === "generate" && (
           <GenerateWorkspace
             defaultEngine={engine}
+            refreshToken={generateCacheRefreshToken}
+            externalBusy={anyBusy}
+            onDownloadModel={downloadModel}
+            onCancelDownload={cancelModelDownload}
+            onModelCacheUpdated={() => {
+              setModelCacheRefreshToken(t => t + 1);
+              setGenerateCacheRefreshToken(t => t + 1);
+            }}
             onHandoffToWorkspace={(file, targetTab) => {
               if (openImage(file, false, targetTab)) {
                 applyWorkspaceHandoffTarget(targetTab);

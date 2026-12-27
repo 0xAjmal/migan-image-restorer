@@ -1,3 +1,4 @@
+import modelManifest from "../models/manifest.json";
 import type { NitroBinaryAsset } from "./nitroConfig";
 import { generateGaussianLatents } from "./nitroSampler";
 
@@ -13,27 +14,29 @@ export const MINIT2I_PROMPT_LENGTH = 256;
 export const MINIT2I_STEPS = 4;
 export const MINIT2I_NOISE_SCALE = 2; // scheduler init_noise_sigma
 
+const [miniGraph, miniWeights, miniVocab] = modelManifest.minit2i.assets;
+
 export const MINIT2I_ASSETS = {
   graph: {
-    localFile: "minit2i.onnx",
-    url: `https://huggingface.co/${MINIT2I_HF_REPO}/resolve/${MINIT2I_HF_COMMIT}/minit2i.onnx`,
-    sha256: "0e8dc9f96ce8fdb8aa484d5f99576b18a2e6677c4b5a80ce8c20ce9eadfe251f",
-    maxBytes: 2_336_435,
-    label: "MiniT2I-B-16-MF Graph (~2.3 MB)"
+    localFile: miniGraph.localFile,
+    url: miniGraph.url,
+    sha256: miniGraph.sha256,
+    maxBytes: miniGraph.maxBytes,
+    label: miniGraph.label
   },
   weights: {
-    localFile: "minit2i.onnx.data",
-    url: `https://huggingface.co/${MINIT2I_HF_REPO}/resolve/${MINIT2I_HF_COMMIT}/minit2i.onnx.data`,
-    sha256: "ad297f126bb08e3b6c5a2f9240f85c97216ac5d83cfc775bcf00cba5973ab38e",
-    maxBytes: 310_480_256,
-    label: "MiniT2I INT8 Weights (~310.5 MB)"
+    localFile: miniWeights.localFile,
+    url: miniWeights.url,
+    sha256: miniWeights.sha256,
+    maxBytes: miniWeights.maxBytes,
+    label: miniWeights.label
   },
   vocab: {
-    localFile: "minit2i_vocab.json",
-    url: `https://huggingface.co/${MINIT2I_HF_REPO}/resolve/${MINIT2I_HF_COMMIT}/vocab.json`,
-    sha256: "8148978e0f4b4b45e67404b98f7ae4a8b10209d55c38e51a53510439418d500b",
-    maxBytes: 1_136_194,
-    label: "FLAN-T5 SentencePiece Vocab (~1.1 MB)"
+    localFile: miniVocab.localFile,
+    url: miniVocab.url,
+    sha256: miniVocab.sha256,
+    maxBytes: miniVocab.maxBytes,
+    label: miniVocab.label
   }
 } as const satisfies Record<string, NitroBinaryAsset>;
 

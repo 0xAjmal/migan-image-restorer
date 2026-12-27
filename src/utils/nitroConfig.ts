@@ -29,41 +29,43 @@ export interface NitroBinaryAsset {
   label: string;
 }
 
+const [nitroDit, nitroVae, nitroLutBin, nitroLutVocab, nitroTokenizer] = modelManifest.nitroE.assets;
+
 export const NITRO_ASSETS = {
   dit: {
-    localFile: modelManifest.nitroDit.localFile,
-    url: modelManifest.nitroDit.url,
-    sha256: modelManifest.nitroDit.sha256,
-    maxBytes: 257_932_798,
-    label: "Nitro-E DiT Q4 (~258 MB)"
+    localFile: nitroDit.localFile,
+    url: nitroDit.url,
+    sha256: nitroDit.sha256,
+    maxBytes: nitroDit.maxBytes,
+    label: nitroDit.label
   },
   vae: {
-    localFile: modelManifest.nitroVae.localFile,
-    url: modelManifest.nitroVae.url,
-    sha256: modelManifest.nitroVae.sha256,
-    maxBytes: 319_120_424,
-    label: "DC-AE Decoder MP16 (~319 MB)"
+    localFile: nitroVae.localFile,
+    url: nitroVae.url,
+    sha256: nitroVae.sha256,
+    maxBytes: nitroVae.maxBytes,
+    label: nitroVae.label
   },
   lutBin: {
-    localFile: "nitro_e_lut_boptw_svd512_i8.bin",
-    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_boptw_svd512_i8.bin`,
-    sha256: "27c44fd24ef75fef7c0e541a0469e7144d54ac3f71ae316574592c7e54222d44",
-    maxBytes: 10_479_464,
-    label: "Nitro-E BoPTW LUT SVD-512 (~10.5 MB)"
+    localFile: nitroLutBin.localFile,
+    url: nitroLutBin.url,
+    sha256: nitroLutBin.sha256,
+    maxBytes: nitroLutBin.maxBytes,
+    label: nitroLutBin.label
   },
   lutVocab: {
-    localFile: "nitro_e_lut_boptw_vocab.json",
-    url: `https://huggingface.co/${NITRO_HF_REPO}/resolve/${NITRO_HF_COMMIT}/nitro_e_lut_boptw_vocab.json`,
-    sha256: "00e19318aef206d8c0567a47b9c0924cc044e7ca9e6b0b443c42f9ed2c08907c",
-    maxBytes: 207_967,
-    label: "Nitro-E BoPTW Vocab (~208 KB)"
+    localFile: nitroLutVocab.localFile,
+    url: nitroLutVocab.url,
+    sha256: nitroLutVocab.sha256,
+    maxBytes: nitroLutVocab.maxBytes,
+    label: nitroLutVocab.label
   },
   tokenizer: {
-    localFile: "llama32_tokenizer.json",
-    url: "https://huggingface.co/unsloth/Llama-3.2-1B/resolve/9535bd9b1d1dea6acafbdc4813b728796aeb28da/tokenizer.json",
-    sha256: "6b9e4e7fb171f92fd137b777cc2714bf87d11576700a1dcd7a399e7bbe39537b",
-    maxBytes: 17_209_920,
-    label: "Llama-3.2 Tokenizer (~17.2 MB)"
+    localFile: nitroTokenizer.localFile,
+    url: nitroTokenizer.url,
+    sha256: nitroTokenizer.sha256,
+    maxBytes: nitroTokenizer.maxBytes,
+    label: nitroTokenizer.label
   }
 } as const satisfies Record<string, NitroBinaryAsset>;
 

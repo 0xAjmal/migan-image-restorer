@@ -54,14 +54,76 @@
     "url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_quantized.onnx",
     "sha256": "fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d"
   },
-  "nitroDit": {
-    "localFile": "nitro_e_dit_q4.onnx",
-    "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/bfd1afac1d388f36dbeecb8d4d9c1e6a2a8c1d30/nitro_e_dit_q4.onnx",
-    "sha256": "8b32cc67b7f638ebf09e14341c57680cc1e5b1b940e577b6480bd9cf20adb31c"
+  "minit2i": {
+    "assets": [
+      {
+        "id": "graph",
+        "localFile": "minit2i.onnx",
+        "url": "https://huggingface.co/cfahlgren1/MiniT2I-B-16-MF-compact-webgpu-int8/resolve/cfdc0d1ed60ac43d922b7ba8da4f365dd8579feb/minit2i.onnx",
+        "sha256": "0e8dc9f96ce8fdb8aa484d5f99576b18a2e6677c4b5a80ce8c20ce9eadfe251f",
+        "maxBytes": 2336435,
+        "label": "MiniT2I-B-16-MF Graph (~2.3 MB)"
+      },
+      {
+        "id": "weights",
+        "localFile": "minit2i.onnx.data",
+        "url": "https://huggingface.co/cfahlgren1/MiniT2I-B-16-MF-compact-webgpu-int8/resolve/cfdc0d1ed60ac43d922b7ba8da4f365dd8579feb/minit2i.onnx.data",
+        "sha256": "ad297f126bb08e3b6c5a2f9240f85c97216ac5d83cfc775bcf00cba5973ab38e",
+        "maxBytes": 310480256,
+        "label": "MiniT2I INT8 Weights (~310.5 MB)"
+      },
+      {
+        "id": "vocab",
+        "localFile": "minit2i_vocab.json",
+        "url": "https://huggingface.co/cfahlgren1/MiniT2I-B-16-MF-compact-webgpu-int8/resolve/cfdc0d1ed60ac43d922b7ba8da4f365dd8579feb/vocab.json",
+        "sha256": "8148978e0f4b4b45e67404b98f7ae4a8b10209d55c38e51a53510439418d500b",
+        "maxBytes": 1136194,
+        "label": "FLAN-T5 SentencePiece Vocab (~1.1 MB)"
+      }
+    ]
   },
-  "nitroVae": {
-    "localFile": "dcae_decoder_mp16.onnx",
-    "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/c79c7e7604675fa740b752898f886f9ba70c68a5/dcae_decoder_mp16.onnx",
-    "sha256": "6bb666c2c197f3cce39b8e78e4fe6953f5fafbb6979b3393dd94dc61a46398ac"
+  "nitroE": {
+    "assets": [
+      {
+        "id": "dit",
+        "localFile": "nitro_e_dit_q4.onnx",
+        "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/bfd1afac1d388f36dbeecb8d4d9c1e6a2a8c1d30/nitro_e_dit_q4.onnx",
+        "sha256": "8b32cc67b7f638ebf09e14341c57680cc1e5b1b940e577b6480bd9cf20adb31c",
+        "maxBytes": 257932798,
+        "label": "Nitro-E DiT Q4 (~258 MB)"
+      },
+      {
+        "id": "vae",
+        "localFile": "dcae_decoder_mp16.onnx",
+        "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/c79c7e7604675fa740b752898f886f9ba70c68a5/dcae_decoder_mp16.onnx",
+        "sha256": "6bb666c2c197f3cce39b8e78e4fe6953f5fafbb6979b3393dd94dc61a46398ac",
+        "maxBytes": 319120424,
+        "label": "DC-AE Decoder MP16 (~319 MB)"
+      },
+      {
+        "id": "lutBin",
+        "localFile": "nitro_e_lut_boptw_svd512_i8.bin",
+        "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/5da8018b5f4c22e293233167b015279e63bb3ea3/nitro_e_lut_boptw_svd512_i8.bin",
+        "sha256": "27c44fd24ef75fef7c0e541a0469e7144d54ac3f71ae316574592c7e54222d44",
+        "maxBytes": 10479464,
+        "label": "Nitro-E BoPTW LUT SVD-512 (~10.5 MB)"
+      },
+      {
+        "id": "lutVocab",
+        "localFile": "nitro_e_lut_boptw_vocab.json",
+        "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/5da8018b5f4c22e293233167b015279e63bb3ea3/nitro_e_lut_boptw_vocab.json",
+        "sha256": "00e19318aef206d8c0567a47b9c0924cc044e7ca9e6b0b443c42f9ed2c08907c",
+        "maxBytes": 207967,
+        "label": "Nitro-E BoPTW Vocab (~208 KB)"
+      },
+      {
+        "id": "tokenizer",
+        "localFile": "llama32_tokenizer.json",
+        "url": "https://huggingface.co/unsloth/Llama-3.2-1B/resolve/9535bd9b1d1dea6acafbdc4813b728796aeb28da/tokenizer.json",
+        "sha256": "6b9e4e7fb171f92fd137b777cc2714bf87d11576700a1dcd7a399e7bbe39537b",
+        "maxBytes": 17209920,
+        "label": "Llama-3.2 Tokenizer (~17.2 MB)"
+      }
+    ]
   }
 }

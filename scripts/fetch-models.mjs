@@ -80,37 +80,40 @@ export async function fetchModels({
   await mkdir(outDir, { recursive: true });
 
   for (const [key, entry] of Object.entries(manifest)) {
-    const { localFile, url, sha256 } = entry;
-    if (!localFile || path.basename(localFile) !== localFile) {
-      throw new Error(`Invalid localFile for model "${key}": ${localFile}`);
-    }
-
-    const destPath = path.join(outDir, localFile);
-
-    if (await fileExists(destPath)) {
-      const existingDigest = await sha256File(destPath);
-      if (existingDigest === sha256) {
-        console.log(`[ok] ${localFile} already verified (${sha256})`);
-        continue;
+    const assets = Array.isArray(entry.assets) ? entry.assets : [entry];
+    for (const asset of assets) {
+      const { localFile, url, sha256 } = asset;
+      if (!localFile || path.basename(localFile) !== localFile) {
+        throw new Error(`Invalid localFile for model "${key}": ${localFile}`);
       }
-      console.log(`[refetch] ${localFile} digest mismatch on disk; re-downloading`);
-    }
 
-    console.log(`[fetch] ${localFile} <- ${url}`);
-    const response = await fetchImpl(url);
-    if (!response.ok) {
-      throw new Error(`Failed to fetch ${localFile} (${url}): HTTP ${response.status}`);
-    }
+      const destPath = path.join(outDir, localFile);
 
-    const actualDigest = await downloadAndHash(response, destPath);
-    if (actualDigest !== sha256) {
-      await safeUnlink(destPath);
-      throw new Error(
-        `SHA-256 mismatch for ${localFile}: expected ${sha256}, got ${actualDigest}`
-      );
-    }
+      if (await fileExists(destPath)) {
+        const existingDigest = await sha256File(destPath);
+        if (existingDigest === sha256) {
+          console.log(`[ok] ${localFile} already verified (${sha256})`);
+          continue;
+        }
+        console.log(`[refetch] ${localFile} digest mismatch on disk; re-downloading`);
+      }
 
-    console.log(`[verified] ${localFile} (${actualDigest})`);
+      console.log(`[fetch] ${localFile} <- ${url}`);
+      const response = await fetchImpl(url);
+      if (!response.ok) {
+        throw new Error(`Failed to fetch ${localFile} (${url}): HTTP ${response.status}`);
+      }
+
+      const actualDigest = await downloadAndHash(response, destPath);
+      if (actualDigest !== sha256) {
+        await safeUnlink(destPath);
+        throw new Error(
+          `SHA-256 mismatch for ${localFile}: expected ${sha256}, got ${actualDigest}`
+        );
+      }
+
+      console.log(`[verified] ${localFile} (${actualDigest})`);
+    }
   }
 }
 

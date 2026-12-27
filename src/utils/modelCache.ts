@@ -14,8 +14,16 @@ export type ModelKey =
   | "samDecoder"
   | "colorize"
   | "depth"
-  | "nitroDit"
-  | "nitroVae";
+  | "minit2i"
+  | "nitroE";
+
+export interface ModelCatalogAsset {
+  localFile: string;
+  url: string;
+  sha256: string;
+  maxBytes: number;
+  label: string;
+}
 
 export interface ModelCatalogEntry {
   key: ModelKey;
@@ -30,7 +38,42 @@ export interface ModelCatalogEntry {
   url: string;
   sha256: string;
   maxBytes: number;
+  assets: readonly ModelCatalogAsset[];
 }
+
+function singleAsset(
+  manifestEntry: { localFile: string; url: string; sha256: string },
+  maxBytes: number,
+  label: string
+): readonly ModelCatalogAsset[] {
+  return [
+    {
+      localFile: manifestEntry.localFile,
+      url: manifestEntry.url,
+      sha256: manifestEntry.sha256,
+      maxBytes,
+      label
+    }
+  ];
+}
+
+const MINIT2I_BUNDLE_ASSETS: readonly ModelCatalogAsset[] = modelManifest.minit2i.assets.map(asset => ({
+  localFile: asset.localFile,
+  url: asset.url,
+  sha256: asset.sha256,
+  maxBytes: asset.maxBytes,
+  label: asset.label
+}));
+const MINIT2I_BUNDLE_MAX_BYTES = MINIT2I_BUNDLE_ASSETS.reduce((sum, asset) => sum + asset.maxBytes, 0);
+
+const NITRO_E_BUNDLE_ASSETS: readonly ModelCatalogAsset[] = modelManifest.nitroE.assets.map(asset => ({
+  localFile: asset.localFile,
+  url: asset.url,
+  sha256: asset.sha256,
+  maxBytes: asset.maxBytes,
+  label: asset.label
+}));
+const NITRO_E_BUNDLE_MAX_BYTES = NITRO_E_BUNDLE_ASSETS.reduce((sum, asset) => sum + asset.maxBytes, 0);
 
 export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   migan: {
@@ -43,7 +86,8 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~28 MB",
     label: "Object Removal (MI-GAN) (~28 MB)",
     ...modelManifest.migan,
-    maxBytes: 28_079_181
+    maxBytes: 28_079_181,
+    assets: singleAsset(modelManifest.migan, 28_079_181, "Object Removal (MI-GAN) (~28 MB)")
   },
   span2x: {
     key: "span2x",
@@ -55,7 +99,8 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~1.6 MB",
     label: "2x Upscale (~1.6 MB)",
     ...modelManifest.span2x,
-    maxBytes: 1_659_067
+    maxBytes: 1_659_067,
+    assets: singleAsset(modelManifest.span2x, 1_659_067, "2x Upscale (~1.6 MB)")
   },
   span4x: {
     key: "span4x",
@@ -67,7 +112,8 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~1.6 MB",
     label: "4x Upscale (~1.6 MB)",
     ...modelManifest.span4x,
-    maxBytes: 1_718_947
+    maxBytes: 1_718_947,
+    assets: singleAsset(modelManifest.span4x, 1_718_947, "4x Upscale (~1.6 MB)")
   },
   cutout: {
     key: "cutout",
@@ -79,7 +125,8 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~42 MB",
     label: "Background Cutout (~42 MB)",
     ...modelManifest.cutout,
-    maxBytes: 44_315_205
+    maxBytes: 44_315_205,
+    assets: singleAsset(modelManifest.cutout, 44_315_205, "Background Cutout (~42 MB)")
   },
   denoise: {
     key: "denoise",
@@ -91,7 +138,8 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~28.5 MB",
     label: "AI Denoise (~28.5 MB)",
     ...modelManifest.denoise,
-    maxBytes: 29_874_321
+    maxBytes: 29_874_321,
+    assets: singleAsset(modelManifest.denoise, 29_874_321, "AI Denoise (~28.5 MB)")
   },
   faceDetect: {
     key: "faceDetect",
@@ -103,7 +151,8 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~0.2 MB",
     label: "Face Detection (~0.2 MB)",
     ...modelManifest.faceDetect,
-    maxBytes: 232_589
+    maxBytes: 232_589,
+    assets: singleAsset(modelManifest.faceDetect, 232_589, "Face Detection (~0.2 MB)")
   },
   faceRestore: {
     key: "faceRestore",
@@ -115,7 +164,8 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~180 MB",
     label: "Face Restoration (~180 MB)",
     ...modelManifest.faceRestore,
-    maxBytes: 188_577_164
+    maxBytes: 188_577_164,
+    assets: singleAsset(modelManifest.faceRestore, 188_577_164, "Face Restoration (~180 MB)")
   },
   samEncoder: {
     key: "samEncoder",
@@ -127,7 +177,8 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~13.5 MB",
     label: "Smart Selection (Image Encoder) (~13.5 MB)",
     ...modelManifest.samEncoder,
-    maxBytes: 14_106_884
+    maxBytes: 14_106_884,
+    assets: singleAsset(modelManifest.samEncoder, 14_106_884, "Smart Selection (Image Encoder) (~13.5 MB)")
   },
   samDecoder: {
     key: "samDecoder",
@@ -139,7 +190,8 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~4.5 MB",
     label: "Smart Selection (Mask Decoder) (~4.5 MB)",
     ...modelManifest.samDecoder,
-    maxBytes: 4_675_484
+    maxBytes: 4_675_484,
+    assets: singleAsset(modelManifest.samDecoder, 4_675_484, "Smart Selection (Mask Decoder) (~4.5 MB)")
   },
   colorize: {
     key: "colorize",
@@ -151,7 +203,8 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~129 MB",
     label: "DDColor Tiny Colorizer (~129 MB)",
     ...modelManifest.colorize,
-    maxBytes: 135_602_344
+    maxBytes: 135_602_344,
+    assets: singleAsset(modelManifest.colorize, 135_602_344, "DDColor Tiny Colorizer (~129 MB)")
   },
   depth: {
     key: "depth",
@@ -163,31 +216,38 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~26 MB",
     label: "Depth Estimation (~26 MB)",
     ...modelManifest.depth,
-    maxBytes: 27_258_801
+    maxBytes: 27_258_801,
+    assets: singleAsset(modelManifest.depth, 27_258_801, "Depth Estimation (~26 MB)")
   },
-  nitroDit: {
-    key: "nitroDit",
-    name: "Nitro-E Text-to-Image DiT",
-    displayName: "Nitro-E Generator (Q4)",
-    taskSummary: "Generates 512×512 images from text prompts in 4 steps",
-    technicalName: "Nitro-E 512px Q4",
-    description: "4-step flow-matching diffusion transformer (Q4)",
-    approxSize: "~258 MB",
-    label: "Nitro-E DiT Q4 (~258 MB)",
-    ...modelManifest.nitroDit,
-    maxBytes: 257_932_798
+  minit2i: {
+    key: "minit2i",
+    name: "MiniT2I Generator (Default)",
+    displayName: "MiniT2I Generator (Default)",
+    taskSummary: "Generates 512×512 images from text in 4 steps",
+    technicalName: "MiniT2I-B-16-MF (INT8)",
+    description: "Default 4-step MeanFlow text-to-image generator bundle",
+    approxSize: `~${formatCacheSize(MINIT2I_BUNDLE_MAX_BYTES)}`,
+    label: `MiniT2I Generator (~${formatCacheSize(MINIT2I_BUNDLE_MAX_BYTES)})`,
+    localFile: MINIT2I_BUNDLE_ASSETS[0].localFile,
+    url: MINIT2I_BUNDLE_ASSETS[0].url,
+    sha256: MINIT2I_BUNDLE_ASSETS[0].sha256,
+    maxBytes: MINIT2I_BUNDLE_MAX_BYTES,
+    assets: MINIT2I_BUNDLE_ASSETS
   },
-  nitroVae: {
-    key: "nitroVae",
-    name: "Nitro-E DC-AE Decoder",
-    displayName: "Nitro-E Decoder (MP16)",
-    taskSummary: "Decodes generated 32-channel latents into 512×512 pixels on WebGPU",
-    technicalName: "DC-AE f32c32 MP16",
-    description: "FP16-weight / FP32-compute WebGPU decoder (zero attention overflow)",
-    approxSize: "~319 MB",
-    label: "DC-AE Decoder MP16 (~319 MB)",
-    ...modelManifest.nitroVae,
-    maxBytes: 319_120_424
+  nitroE: {
+    key: "nitroE",
+    name: "Nitro-E Generator (Backup)",
+    displayName: "Nitro-E Generator (Backup)",
+    taskSummary: "Backup 4-step text-to-image diffusion bundle",
+    technicalName: "Nitro-E 512px Q4 + DC-AE MP16",
+    description: "Backup 4-step flow-matching diffusion and decoder bundle",
+    approxSize: `~${formatCacheSize(NITRO_E_BUNDLE_MAX_BYTES)}`,
+    label: `Nitro-E Generator (~${formatCacheSize(NITRO_E_BUNDLE_MAX_BYTES)})`,
+    localFile: NITRO_E_BUNDLE_ASSETS[0].localFile,
+    url: NITRO_E_BUNDLE_ASSETS[0].url,
+    sha256: NITRO_E_BUNDLE_ASSETS[0].sha256,
+    maxBytes: NITRO_E_BUNDLE_MAX_BYTES,
+    assets: NITRO_E_BUNDLE_ASSETS
   }
 };
 
@@ -203,9 +263,20 @@ export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.samDecoder,
   MODEL_CATALOG.colorize,
   MODEL_CATALOG.depth,
-  MODEL_CATALOG.nitroDit,
-  MODEL_CATALOG.nitroVae
+  MODEL_CATALOG.minit2i,
+  MODEL_CATALOG.nitroE
 ];
+
+export type ModelCacheStatus = "cached" | "partial" | "uncached";
+
+export interface ModelAssetCacheStatus {
+  localFile: string;
+  url: string;
+  label: string;
+  maxBytes: number;
+  cached: boolean;
+  sizeBytes: number | null;
+}
 
 export interface ModelCacheEntryStatus {
   key: ModelKey;
@@ -218,8 +289,12 @@ export interface ModelCacheEntryStatus {
   label: string;
   url: string;
   maxBytes: number;
+  status: ModelCacheStatus;
   cached: boolean;
   sizeBytes: number | null;
+  assetCount: number;
+  cachedAssetCount: number;
+  assets: ModelAssetCacheStatus[];
 }
 
 export interface ModelCacheInspection {
@@ -250,14 +325,21 @@ export interface UncachedModelsSummary {
 }
 
 export function summarizeUncachedModels(
-  entries: readonly Pick<ModelCacheEntryStatus, "cached" | "maxBytes">[]
+  entries: readonly (Pick<ModelCacheEntryStatus, "cached" | "maxBytes"> &
+    Partial<Pick<ModelCacheEntryStatus, "assets">>)[]
 ): UncachedModelsSummary {
   let count = 0;
   let totalBytes = 0;
   for (const entry of entries) {
     if (!entry.cached) {
       count += 1;
-      if (Number.isFinite(entry.maxBytes) && entry.maxBytes > 0) {
+      if (Array.isArray(entry.assets) && entry.assets.length > 0) {
+        for (const asset of entry.assets) {
+          if (!asset.cached && Number.isFinite(asset.maxBytes) && asset.maxBytes > 0) {
+            totalBytes += asset.maxBytes;
+          }
+        }
+      } else if (Number.isFinite(entry.maxBytes) && entry.maxBytes > 0) {
         totalBytes += entry.maxBytes;
       }
     }
@@ -266,7 +348,8 @@ export function summarizeUncachedModels(
 }
 
 export function getRemainingDownloadBytes(
-  entries: readonly Pick<ModelCacheEntryStatus, "cached" | "maxBytes">[]
+  entries: readonly (Pick<ModelCacheEntryStatus, "cached" | "maxBytes"> &
+    Partial<Pick<ModelCacheEntryStatus, "assets">>)[]
 ): number {
   return summarizeUncachedModels(entries).totalBytes;
 }
@@ -354,24 +437,39 @@ async function getResponseByteLength(
   }
 }
 
+function buildUncachedEntryStatus(entry: ModelCatalogEntry): ModelCacheEntryStatus {
+  return {
+    key: entry.key,
+    name: entry.name,
+    description: entry.description,
+    displayName: entry.displayName,
+    taskSummary: entry.taskSummary,
+    technicalName: entry.technicalName,
+    approxSize: entry.approxSize,
+    label: entry.label,
+    url: entry.url,
+    maxBytes: entry.maxBytes,
+    status: "uncached",
+    cached: false,
+    sizeBytes: null,
+    assetCount: entry.assets.length,
+    cachedAssetCount: 0,
+    assets: entry.assets.map(asset => ({
+      localFile: asset.localFile,
+      url: asset.url,
+      label: asset.label,
+      maxBytes: asset.maxBytes,
+      cached: false,
+      sizeBytes: null
+    }))
+  };
+}
+
 export async function inspectModelCache(): Promise<ModelCacheInspection> {
   if (typeof caches === "undefined") {
     return {
       supported: false,
-      entries: MODEL_CATALOG_LIST.map(entry => ({
-        key: entry.key,
-        name: entry.name,
-        description: entry.description,
-        displayName: entry.displayName,
-        taskSummary: entry.taskSummary,
-        technicalName: entry.technicalName,
-        approxSize: entry.approxSize,
-        label: entry.label,
-        url: entry.url,
-        maxBytes: entry.maxBytes,
-        cached: false,
-        sizeBytes: null
-      })),
+      entries: MODEL_CATALOG_LIST.map(buildUncachedEntryStatus),
       totalCachedBytes: 0
     };
   }
@@ -380,25 +478,48 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
     const cache = await caches.open(MODEL_CACHE_NAME);
     const entries = await Promise.all(
       MODEL_CATALOG_LIST.map(async (model): Promise<ModelCacheEntryStatus> => {
-        const hit = await cache.match(model.url);
-        if (!hit) {
-          return {
-            key: model.key,
-            name: model.name,
-            description: model.description,
-            displayName: model.displayName,
-            taskSummary: model.taskSummary,
-            technicalName: model.technicalName,
-            approxSize: model.approxSize,
-            label: model.label,
-            url: model.url,
-            maxBytes: model.maxBytes,
-            cached: false,
-            sizeBytes: null
-          };
+        const assets = await Promise.all(
+          model.assets.map(async (asset): Promise<ModelAssetCacheStatus> => {
+            const hit = await cache.match(asset.url);
+            if (!hit) {
+              return {
+                localFile: asset.localFile,
+                url: asset.url,
+                label: asset.label,
+                maxBytes: asset.maxBytes,
+                cached: false,
+                sizeBytes: null
+              };
+            }
+            const sizeBytes = await getResponseByteLength(hit, cache, asset.url);
+            return {
+              localFile: asset.localFile,
+              url: asset.url,
+              label: asset.label,
+              maxBytes: asset.maxBytes,
+              cached: true,
+              sizeBytes
+            };
+          })
+        );
+
+        const cachedAssetCount = assets.filter(asset => asset.cached).length;
+        const status: ModelCacheStatus =
+          cachedAssetCount === assets.length
+            ? "cached"
+            : cachedAssetCount > 0
+            ? "partial"
+            : "uncached";
+
+        let knownSizeBytes = 0;
+        let hasKnownSize = false;
+        for (const asset of assets) {
+          if (asset.cached && typeof asset.sizeBytes === "number") {
+            knownSizeBytes += asset.sizeBytes;
+            hasKnownSize = true;
+          }
         }
 
-        const sizeBytes = await getResponseByteLength(hit, cache, model.url);
         return {
           key: model.key,
           name: model.name,
@@ -410,8 +531,12 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
           label: model.label,
           url: model.url,
           maxBytes: model.maxBytes,
-          cached: true,
-          sizeBytes
+          status,
+          cached: status === "cached",
+          sizeBytes: cachedAssetCount > 0 && hasKnownSize ? knownSizeBytes : null,
+          assetCount: assets.length,
+          cachedAssetCount,
+          assets
         };
       })
     );
@@ -425,20 +550,7 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
   } catch {
     return {
       supported: false,
-      entries: MODEL_CATALOG_LIST.map(entry => ({
-        key: entry.key,
-        name: entry.name,
-        description: entry.description,
-        displayName: entry.displayName,
-        taskSummary: entry.taskSummary,
-        technicalName: entry.technicalName,
-        approxSize: entry.approxSize,
-        label: entry.label,
-        url: entry.url,
-        maxBytes: entry.maxBytes,
-        cached: false,
-        sizeBytes: null
-      })),
+      entries: MODEL_CATALOG_LIST.map(buildUncachedEntryStatus),
       totalCachedBytes: 0
     };
   }
@@ -450,7 +562,8 @@ export async function deleteCachedModel(key: ModelKey): Promise<boolean> {
   if (!entry) return false;
   try {
     const cache = await caches.open(MODEL_CACHE_NAME);
-    return await cache.delete(entry.url);
+    const results = await Promise.all(entry.assets.map(asset => cache.delete(asset.url)));
+    return results.some(Boolean);
   } catch {
     return false;
   }

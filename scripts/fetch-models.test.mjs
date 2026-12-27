@@ -95,4 +95,47 @@ describe("fetchModels", () => {
     await expect(fetchModels({ manifestPath, outDir, fetchImpl })).rejects.toThrow(/HTTP 404/);
     await expect(stat(path.join(outDir, "missing.onnx"))).rejects.toThrow();
   });
+
+  it("downloads and verifies every asset in a multi-asset bundle entry", async () => {
+    const dir = await makeTempDir();
+    const graphPayload = Buffer.from("graph-bytes");
+    const vocabPayload = Buffer.from('{"vocab":true}');
+    const graphDigest = createHash("sha256").update(graphPayload).digest("hex");
+    const vocabDigest = createHash("sha256").update(vocabPayload).digest("hex");
+
+    const manifestPath = path.join(dir, "manifest.json");
+    const outDir = path.join(dir, "public", "models");
+    await writeFile(
+      manifestPath,
+      JSON.stringify({
+        bundleModel: {
+          assets: [
+            {
+              localFile: "bundle.onnx",
+              url: "https://example.com/bundle.onnx",
+              sha256: graphDigest
+            },
+            {
+              localFile: "bundle_vocab.json",
+              url: "https://example.com/bundle_vocab.json",
+              sha256: vocabDigest
+            }
+          ]
+        }
+      })
+    );
+
+    const fetchImpl = vi.fn(async (url) => {
+      if (url.endsWith("bundle.onnx")) {
+        return new Response(graphPayload, { status: 200 });
+      }
+      return new Response(vocabPayload, { status: 200 });
+    });
+
+    await fetchModels({ manifestPath, outDir, fetchImpl });
+
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect((await readFile(path.join(outDir, "bundle.onnx"))).equals(graphPayload)).toBe(true);
+    expect((await readFile(path.join(outDir, "bundle_vocab.json"))).equals(vocabPayload)).toBe(true);
+  });
 });
