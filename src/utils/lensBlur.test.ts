@@ -1,16 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyRefinementToCoc,
   computeCircleOfConfusion,
   computeDepthMapDimensions,
+  DEFAULT_LENS_BLUR_BRUSH_PARAMS,
   DEFAULT_LENS_BLUR_PARAMS,
   DEPTH_INPUT_SIZE,
   findForegroundFocusPoint,
   formatFocusDepthLabel,
+  hasNonZeroRefinement,
   normalizeDepthMap,
   prepareDepthInput,
   renderDepthLensBlur,
   renderDepthMapPreview,
-  sampleDepthAt
+  sampleDepthAt,
+  stampLensBlurRefinementDab,
+  stampLensBlurRefinementStroke
 } from "./lensBlur";
 
 function makeCheckerboard(w: number, h: number): Uint8ClampedArray {
@@ -117,13 +122,50 @@ describe("lensBlur depth utilities", () => {
     expect(formatFocusDepthLabel(82)).toBe("Focus · Far");
   });
 
-  it("renders near-bright to far-dark grayscale depth map visualization", () => {
-    const depth = new Float32Array([0, 1]);
-    const rgba = renderDepthMapPreview(depth, 2, 1, 2, 1);
-    expect(rgba[0]).toBe(255); // near = white
+  it("renders three-zone color-coded Visualize Depth overlay (amber near, cyan in-focus, violet far) and reflects Focus/Blur refinements", () => {
+    // 3 pixels: near (0.05), in-focus (0.5), far (0.95)
+    const depth = new Float32Array([0.05, 0.5, 0.95]);
+    const rgba = renderDepthMapPreview(depth, 3, 1, 3, 1, {
+      focusDepthPct: 50,
+      focusRangePct: 20
+    });
+
+    // Near = warm amber (high R, mid-high G, low B)
+    expect(rgba[0]).toBeGreaterThan(210);
+    expect(rgba[1]).toBeGreaterThan(130);
+    expect(rgba[2]).toBeLessThan(60);
     expect(rgba[3]).toBe(255);
-    expect(rgba[4]).toBe(0); // far = black
+
+    // In Focus = bright cyan (low R, high G, high B)
+    expect(rgba[4]).toBeLessThan(60);
+    expect(rgba[5]).toBeGreaterThan(190);
+    expect(rgba[6]).toBeGreaterThan(220);
     expect(rgba[7]).toBe(255);
+
+    // Far = deep violet (B > R > G)
+    expect(rgba[10]).toBeGreaterThan(160);
+    expect(rgba[8]).toBeGreaterThan(rgba[9]);
+    expect(rgba[10]).toBeGreaterThan(rgba[8]);
+    expect(rgba[11]).toBe(255);
+
+    // Painting Focus (-1) on far pixel turns it bright cyan; painting Blur (+1) on in-focus pixel turns it violet
+    const refine = new Float32Array([0, 1, -1]);
+    const refinedRgba = renderDepthMapPreview(
+      depth,
+      3,
+      1,
+      3,
+      1,
+      { focusDepthPct: 50, focusRangePct: 20 },
+      refine
+    );
+    // In-focus pixel with Blur (+1) is no longer cyan (violet: B > R, low G)
+    expect(refinedRgba[5]).toBeLessThan(120);
+    expect(refinedRgba[6]).toBeGreaterThan(160);
+    // Far pixel with Focus (-1) becomes bright cyan
+    expect(refinedRgba[8]).toBeLessThan(60);
+    expect(refinedRgba[9]).toBeGreaterThan(190);
+    expect(refinedRgba[10]).toBeGreaterThan(220);
   });
 
   it("shifts sharp focal plane cleanly between foreground and background", () => {
@@ -239,5 +281,127 @@ describe("lensBlur depth utilities", () => {
     });
     const ringIdx = (64 * w + 66) * 4;
     expect(withBoost[ringIdx]).toBeGreaterThan(noBoost[ringIdx]);
+  });
+
+  it("blends signed refinement values into circle-of-confusion cleanly", () => {
+    expect(applyRefinementToCoc(10, 0, 20)).toBe(10);
+    expect(applyRefinementToCoc(10, -1, 20)).toBe(0);
+    expect(applyRefinementToCoc(10, -0.5, 20)).toBeCloseTo(5, 4);
+    expect(applyRefinementToCoc(0, 1, 20)).toBe(20);
+    expect(applyRefinementToCoc(10, 0.5, 20)).toBeCloseTo(15, 4);
+  });
+
+  it("stamps Focus, Blur, and Erase brush strokes and gates edges when Auto Mask is enabled", () => {
+    const w = 40;
+    const h = 40;
+    const mask = new Float32Array(w * h);
+    // Left half bright red, right half dark blue
+    const guide = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        if (x < 20) {
+          guide[idx] = 240;
+          guide[idx + 1] = 40;
+          guide[idx + 2] = 40;
+        } else {
+          guide[idx] = 20;
+          guide[idx + 1] = 40;
+          guide[idx + 2] = 220;
+        }
+        guide[idx + 3] = 255;
+      }
+    }
+
+    // Stamp Focus centered near the boundary on the red side (x=18, y=20) with Auto Mask ON
+    const changed = stampLensBlurRefinementDab(
+      mask,
+      w,
+      h,
+      w,
+      h,
+      18 / w,
+      20 / h,
+      "focus",
+      { ...DEFAULT_LENS_BLUR_BRUSH_PARAMS, sizePx: 16, featherPct: 20, flowPct: 100, autoMask: true },
+      guide,
+      w,
+      h
+    );
+    expect(changed).toBe(true);
+    expect(hasNonZeroRefinement(mask)).toBe(true);
+    // Red side near center is strongly focused (-1)
+    expect(mask[20 * w + 18]).toBeCloseTo(-1, 2);
+    // Blue side immediately across the edge is gated off (~0)
+    expect(Math.abs(mask[20 * w + 22])).toBeLessThan(0.05);
+
+    // Stamp Blur on the blue side along a stroke
+    stampLensBlurRefinementStroke(
+      mask,
+      w,
+      h,
+      w,
+      h,
+      24 / w,
+      15 / h,
+      24 / w,
+      25 / h,
+      "blur",
+      { ...DEFAULT_LENS_BLUR_BRUSH_PARAMS, sizePx: 12, featherPct: 0, flowPct: 100, autoMask: false }
+    );
+    expect(mask[20 * w + 24]).toBeCloseTo(1, 2);
+
+    // Erase back to 0 over the blue stroke
+    stampLensBlurRefinementStroke(
+      mask,
+      w,
+      h,
+      w,
+      h,
+      24 / w,
+      15 / h,
+      24 / w,
+      25 / h,
+      "erase",
+      { ...DEFAULT_LENS_BLUR_BRUSH_PARAMS, sizePx: 14, featherPct: 0, flowPct: 100, autoMask: false }
+    );
+    expect(mask[20 * w + 24]).toBe(0);
+  });
+
+  it("restores sharpness with Focus refinement and adds bokeh with Blur refinement in renderDepthLensBlur", () => {
+    const w = 64;
+    const h = 32;
+    const src = makeCheckerboard(w, h);
+    // Left half sharp (depth 0.1), right half blurred (depth 0.9) when focusing at 10%
+    const depth = new Float32Array(w * h);
+    const refine = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        depth[y * w + x] = x < w / 2 ? 0.1 : 0.9;
+        // Paint Blur (+1) on left half, Focus (-1) on right half
+        refine[y * w + x] = x < w / 2 ? 1 : -1;
+      }
+    }
+
+    const params = {
+      ...DEFAULT_LENS_BLUR_PARAMS,
+      aperturePct: 85,
+      focusDepthPct: 10,
+      focusRangePct: 15,
+      bokehBoostPct: 0
+    };
+    const unrefined = renderDepthLensBlur(src, w, h, depth, w, h, params);
+    const refined = renderDepthLensBlur(src, w, h, depth, w, h, params, undefined, refine);
+
+    const leftUnrefined = measureRegionContrast(unrefined, w, 4, 4, 26, 28);
+    const rightUnrefined = measureRegionContrast(unrefined, w, 38, 4, 60, 28);
+    const leftRefined = measureRegionContrast(refined, w, 4, 4, 26, 28);
+    const rightRefined = measureRegionContrast(refined, w, 38, 4, 60, 28);
+
+    // Unrefined: left sharp, right blurred
+    expect(leftUnrefined).toBeGreaterThan(rightUnrefined * 2);
+    // Refined: Blur brush blurred left half, Focus brush restored sharpness on right half
+    expect(rightRefined).toBeGreaterThan(rightUnrefined * 2);
+    expect(leftUnrefined).toBeGreaterThan(leftRefined * 2);
   });
 });

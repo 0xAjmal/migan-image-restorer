@@ -7,6 +7,7 @@ export interface BrushCursorVisibilityInput {
   tool: string;
   cutoutActive?: boolean;
   editMaskTool?: string | null;
+  lensBlurBrushActive?: boolean;
   hasImage: boolean;
   busy: boolean;
   showResult: boolean;
@@ -82,7 +83,8 @@ export function shouldShowBrushCursor(input: BrushCursorVisibilityInput): boolea
   const isEditMaskBrush =
     input.workspace === "edit" &&
     (input.editMaskTool === "brush" || input.editMaskTool === "eraser");
-  if (!isRestoreBrush && !isCutoutBrush && !isEditMaskBrush) return false;
+  const isLensBlurBrush = input.workspace === "enhance" && Boolean(input.lensBlurBrushActive);
+  if (!isRestoreBrush && !isCutoutBrush && !isEditMaskBrush && !isLensBlurBrush) return false;
   if (isRestoreBrush && isRetouchTool && (input.pickingSource || input.altDown)) return false;
   if (!input.hasImage) return false;
   if (input.busy || input.showResult) return false;

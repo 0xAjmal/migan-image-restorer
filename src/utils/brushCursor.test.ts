@@ -158,4 +158,19 @@ describe("shouldShowBrushCursor", () => {
       shouldShowBrushCursor({ ...baseState, workspace: "edit", editMaskTool: "brush", spaceDown: true })
     ).toBe(false);
   });
+
+  it("returns true for Enhance workspace when lensBlurBrushActive is true and false when inactive or blocked", () => {
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "enhance", lensBlurBrushActive: true })
+    ).toBe(true);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "enhance", lensBlurBrushActive: false })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "enhance", lensBlurBrushActive: true, spaceDown: true })
+    ).toBe(false);
+    expect(
+      shouldShowBrushCursor({ ...baseState, workspace: "enhance", lensBlurBrushActive: true, pointerType: "touch" })
+    ).toBe(false);
+  });
 });

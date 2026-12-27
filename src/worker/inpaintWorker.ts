@@ -321,6 +321,7 @@ interface LensBlurRequest {
   focusDepthPct: number;
   focusRangePct: number;
   bokehBoostPct: number;
+  refineMask?: ArrayBuffer;
 }
 
 interface SharpenRequest {
@@ -1736,6 +1737,7 @@ async function handleLensBlur(msg: LensBlurRequest) {
 
   const srcRgba = new Uint8ClampedArray(msg.imageRgba);
   const depth = new Float32Array(msg.depthMap);
+  const refineMask = msg.refineMask ? new Float32Array(msg.refineMask) : undefined;
   const outRgba = renderDepthLensBlur(
     srcRgba,
     w,
@@ -1744,7 +1746,8 @@ async function handleLensBlur(msg: LensBlurRequest) {
     depthWidth,
     depthHeight,
     { aperturePct, focusDepthPct, focusRangePct, bokehBoostPct },
-    () => isCancelled(requestId)
+    () => isCancelled(requestId),
+    refineMask
   );
   throwIfCancelled(requestId);
   self.postMessage(
