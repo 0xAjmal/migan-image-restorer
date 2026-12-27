@@ -33,6 +33,7 @@ import {
   exportImagePack,
   HD_4K_PACK_PRESET_IDS,
   PRINT_PACK_PRESET_IDS,
+  resolveOrientedPresetDimensions,
   SCALE_MULTIPLIERS,
   SOCIAL_PACK_PRESET_IDS,
   type ExportPackProgress,
@@ -618,6 +619,20 @@ export function ExportModal({
     setHeightDraft(formatDraftForPx(current.height, nextUnit, dpi));
   }
 
+  function handleSwapDimensions() {
+    const current = commitPendingDimensions();
+    const nextWidth = current.height;
+    const nextHeight = current.width;
+    setWidth(nextWidth);
+    setHeight(nextHeight);
+    setWidthDraft(formatDraftForPx(nextWidth, unit, dpi));
+    setHeightDraft(formatDraftForPx(nextHeight, unit, dpi));
+    lastEditedAxisRef.current = null;
+    if (nextWidth !== nextHeight) {
+      setLockAspect(false);
+    }
+  }
+
   function applyDpi(nextDpiValue: number) {
     const clamped = clampDpi(nextDpiValue);
     setDpi(clamped);
@@ -674,16 +689,25 @@ export function ExportModal({
     lastEditedAxisRef.current = null;
     setSelectedPreset(String(idx));
     if (p.category !== "digital" && p.unit && p.dpi && p.physicalWidth && p.physicalHeight && p.w && p.h) {
+      const oriented = resolveOrientedPresetDimensions(
+        p,
+        activeSourceCanvas.width,
+        activeSourceCanvas.height
+      );
+      const nextWidth = oriented.w ?? p.w;
+      const nextHeight = oriented.h ?? p.h;
+      const nextPhysicalWidth = oriented.physicalWidth ?? p.physicalWidth;
+      const nextPhysicalHeight = oriented.physicalHeight ?? p.physicalHeight;
       setUnit(p.unit);
       setDpi(p.dpi);
       setDpiMode((DPI_PRESETS as ReadonlyArray<number>).includes(p.dpi) ? "preset" : "custom");
       setDpiDraft(String(p.dpi));
       setHasExplicitDpi(true);
       setLockAspect(false);
-      setWidth(p.w);
-      setHeight(p.h);
-      setWidthDraft(formatDimensionValue(p.physicalWidth, p.unit));
-      setHeightDraft(formatDimensionValue(p.physicalHeight, p.unit));
+      setWidth(nextWidth);
+      setHeight(nextHeight);
+      setWidthDraft(formatDimensionValue(nextPhysicalWidth, p.unit));
+      setHeightDraft(formatDimensionValue(nextPhysicalHeight, p.unit));
       if (p.recommendedResizeMode) {
         setResizeMode(p.recommendedResizeMode);
       }
@@ -1384,6 +1408,17 @@ export function ExportModal({
                         }}
                       />
                     </label>
+
+                    <button
+                      type="button"
+                      className="cutout-canvas-swap-btn modal-dims-swap-btn"
+                      aria-label="Swap width and height"
+                      title="Swap width and height"
+                      disabled={exporting || width === height}
+                      onClick={handleSwapDimensions}
+                    >
+                      ⇄
+                    </button>
 
                     <label className="field">Height ({unit})
                       <input

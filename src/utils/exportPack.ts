@@ -340,6 +340,41 @@ function disposeCanvas(canvas: HTMLCanvasElement, sourceCanvas: HTMLCanvasElemen
   canvas.height = 0;
 }
 
+export interface OrientedPresetDimensions {
+  w?: number;
+  h?: number;
+  physicalWidth?: number;
+  physicalHeight?: number;
+}
+
+export function resolveOrientedPresetDimensions(
+  preset: ExportPresetDefinition,
+  sourceWidth: number,
+  sourceHeight: number
+): OrientedPresetDimensions {
+  const shouldSwap =
+    preset.category === "print" &&
+    Number.isFinite(sourceWidth) &&
+    Number.isFinite(sourceHeight) &&
+    sourceWidth > 0 &&
+    sourceHeight > 0 &&
+    sourceWidth > sourceHeight;
+  if (shouldSwap) {
+    return {
+      w: preset.h,
+      h: preset.w,
+      physicalWidth: preset.physicalHeight,
+      physicalHeight: preset.physicalWidth
+    };
+  }
+  return {
+    w: preset.w,
+    h: preset.h,
+    physicalWidth: preset.physicalWidth,
+    physicalHeight: preset.physicalHeight
+  };
+}
+
 export function buildPresetVariant(
   preset: ExportPresetDefinition,
   sourceWidth: number,
