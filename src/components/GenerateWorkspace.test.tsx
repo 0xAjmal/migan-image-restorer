@@ -329,5 +329,48 @@ describe("GenerateWorkspace initial layout", () => {
     expect(html).not.toContain("Open in Editor");
     expect(html).not.toContain("Download PNG");
     expect(html).not.toContain('role="toolbar"');
+    expect(html).not.toContain(">Unload Model</button>");
+  });
+
+  it("renders Clear History button and SAVED LOCALLY indicator in Session History header", () => {
+    const history = makeBatchHistory(4, "batch-4", 418201);
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={history}
+        initialVariations={4}
+      />
+    );
+
+    expect(html).toContain("SESSION HISTORY (4) · SAVED LOCALLY");
+    expect(html).toContain(">Reuse Prompt &amp; Seed</button>");
+    expect(html).toContain(">Clear History</button>");
+    expect(html).not.toContain(">Unload Model</button>");
+    expect(html).not.toContain("Model warm in memory");
+  });
+
+  it("renders Unload Model button and Model warm in memory indicator when a model session is loaded", () => {
+    const history = makeBatchHistory(4, "batch-4", 418201);
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={history}
+        initialVariations={4}
+        initialModelLoaded={true}
+      />
+    );
+
+    expect(html).toContain(">Unload Model</button>");
+    expect(html).toContain("Model warm in memory");
+  });
+
+  it("lazy-mounts GenerateWorkspace in App.tsx and keeps it mounted with display: none and inert across tab switches", () => {
+    const appSrc = readFileSync(resolve(__dirname, "../App.tsx"), "utf8");
+    expect(appSrc).toContain("const [generateVisited, setGenerateVisited] = useState<boolean>");
+    expect(appSrc).toContain('{(generateVisited || workspace === "generate") && (');
+    expect(appSrc).toContain('style={{ display: workspace === "generate" ? "contents" : "none" }}');
+    expect(appSrc).toContain('inert={workspace !== "generate" || showProjectsDrawer}');
   });
 });

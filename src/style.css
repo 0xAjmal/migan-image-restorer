@@ -2630,6 +2630,32 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   border-color: var(--border-accent-mid);
 }
 
+.generate-unload-btn {
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-control);
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-family: 'DM Sans', sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .15s, border-color .15s, color .15s;
+}
+
+.generate-unload-btn:hover:not(:disabled) {
+  border-color: var(--text-muted);
+  color: var(--text-primary);
+}
+
+.generate-unload-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .generate-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2820,7 +2846,20 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.generate-history-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.generate-history-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .generate-history-title {
@@ -2848,6 +2887,51 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 }
 
 .generate-history-reuse:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.generate-history-clear {
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-control);
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, color .15s;
+}
+
+.generate-history-clear:hover:not(:disabled) {
+  border-color: var(--text-muted);
+  color: var(--text-primary);
+}
+
+.generate-history-clear:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.generate-history-clear-confirm {
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--surface-danger-hover);
+  background: var(--surface-danger);
+  color: var(--text-on-danger);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+
+.generate-history-clear-confirm:hover:not(:disabled) {
+  background: var(--surface-danger-hover);
+}
+
+.generate-history-clear-confirm:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }

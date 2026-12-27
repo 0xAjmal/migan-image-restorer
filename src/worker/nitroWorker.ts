@@ -886,6 +886,7 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
     clearSessions: async () => {
       await releaseNitroSessions();
       await releaseMiniT2iSession();
+      self.postMessage({ type: "sessionsCleared" });
     },
     validatePrompt: async (requestId, prompt, model = DEFAULT_GENERATE_MODEL) => {
       if (model === "minit2i") {
