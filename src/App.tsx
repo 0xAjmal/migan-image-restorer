@@ -420,6 +420,7 @@ import {
   BRUSH_SIZE_STEP,
   canTriggerExportShortcut,
   CUTOUT_BRUSH_MAX_SIZE,
+  cycleLiveEditCompareLayout,
   formatCharacterShortcutHint,
   formatEditHistoryTooltip,
   formatShortcutBarCombo,
@@ -430,14 +431,19 @@ import {
   loadSingleKeyShortcutMode,
   resolveBeforeAfterShortcut,
   resolveBrushShortcut,
+  resolveEditCompareShortcut,
   resolveHelpShortcut,
   resolveToolShortcut,
   resolveUndoRedoAction,
   resolveZoomShortcut,
   saveSingleKeyShortcutMode,
   resolveCropShortcut,
+  toggleBeforeEditCompareMode,
+  toggleLiveEditCompareMode,
   TOOL_SHORTCUT_KEYS,
+  type EditCompareMode,
   type EditorTool,
+  type LiveEditCompareMode,
   type SingleKeyShortcutMode,
   type UndoRedoDirection
 } from "./utils/keyboardShortcuts";
@@ -1259,7 +1265,31 @@ export default function App() {
   const showPinnedHistogram = showEditColorChrome && !(activeEditSection === "color" && colorTab === "levels");
   const editInspScrollRef = useRef<HTMLDivElement | null>(null);
   const editSectionCardRefs = useRef<Partial<Record<EditSection, HTMLDivElement | null>>>({});
-  const [editShowBefore, setEditShowBefore] = useState(false);
+  const [editCompareMode, setEditCompareMode] = useState<EditCompareMode>("off");
+  const [editSplit, setEditSplit] = useState(50);
+  const editSlidingRef = useRef(false);
+  const lastLiveEditCompareRef = useRef<LiveEditCompareMode>("split");
+  const preBeforeEditCompareRef = useRef<Exclude<EditCompareMode, "before">>("off");
+  const editSideBeforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editShowBefore = editCompareMode === "before";
+
+  const selectEditCompareMode = useCallback((next: EditCompareMode) => {
+    setEditCompareMode(prev => {
+      if (next === "split" || next === "side") {
+        lastLiveEditCompareRef.current = next;
+        preBeforeEditCompareRef.current = next;
+      } else if (next === "off") {
+        preBeforeEditCompareRef.current = "off";
+      } else if (prev !== "before") {
+        preBeforeEditCompareRef.current = prev;
+      }
+      return next;
+    });
+  }, []);
+
+  const exitEditBeforeMode = useCallback(() => {
+    setEditCompareMode(mode => (mode === "before" ? "off" : mode));
+  }, []);
   const [eyedropperTarget, setEyedropperTarget] = useState<EyedropperTarget>(null);
   const [customPresets, setCustomPresets] = useState<ColorPreset[]>(() => loadCustomPresets());
   const [presetEditorMode, setPresetEditorMode] = useState<"save" | "rename" | null>(null);
@@ -2490,7 +2520,7 @@ export default function App() {
       disposePreviewContext();
       clearEditPreviewCanvas();
       setHistogram(null);
-      setEditShowBefore(false);
+      selectEditCompareMode("off");
       return;
     }
     const state = docStatesRef.current[docStateIdxRef.current];
@@ -2804,6 +2834,24 @@ export default function App() {
   }, [drawGeometryResultToPreview, getGeometryPreviewScratch, runGeometryWorkerWarp]);
 
   // Live preview of ALL Edit adjustments and Geometry transforms on a dedicated non-destructive preview canvas layer
+  const isEditSplitActive = workspace === "edit" && Boolean(fileName) && !showResult && editCompareMode === "split";
+  const isEditSideActive = workspace === "edit" && Boolean(fileName) && !showResult && editCompareMode === "side";
+
+  useEffect(() => {
+    if (!isEditSideActive) return;
+    const beforeEl = editSideBeforeCanvasRef.current;
+    const src = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!beforeEl || !src || src.width <= 0 || src.height <= 0) return;
+    if (beforeEl.width !== src.width || beforeEl.height !== src.height) {
+      beforeEl.width = src.width;
+      beforeEl.height = src.height;
+    }
+    const ctx = beforeEl.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, beforeEl.width, beforeEl.height);
+    ctx.drawImage(src, 0, 0);
+  }, [isEditSideActive, docVersion, fileName]);
+
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) {
       cancelPreviewFrame();
@@ -3624,6 +3672,7 @@ export default function App() {
     const resetViewportHoldState = () => {
       resetSpacePan();
       slidingRef.current = false;
+      editSlidingRef.current = false;
       setHoldingOriginal(false);
       setAltDown(false);
     };
@@ -3929,9 +3978,41 @@ export default function App() {
           if (showResult) {
             setHoldingOriginal(v => !v);
           } else {
-            setEditShowBefore(v => !v);
+            setEditCompareMode(prev => {
+              if (prev !== "before") {
+                preBeforeEditCompareRef.current = prev;
+              }
+              return toggleBeforeEditCompareMode(prev, preBeforeEditCompareRef.current);
+            });
           }
           return;
+        }
+        if (workspace === "edit" && Boolean(fileName) && !busy && !showResult) {
+          const editCompareAction = resolveEditCompareShortcut(e, singleKeyShortcutMode);
+          if (editCompareAction) {
+            e.preventDefault();
+            if (e.repeat) return;
+            if (editCompareAction === "toggle-live") {
+              setEditCompareMode(prev => {
+                const next = toggleLiveEditCompareMode(prev, lastLiveEditCompareRef.current);
+                if (next === "split" || next === "side") {
+                  lastLiveEditCompareRef.current = next;
+                  preBeforeEditCompareRef.current = next;
+                } else if (next === "off") {
+                  preBeforeEditCompareRef.current = "off";
+                }
+                return next;
+              });
+            } else {
+              setEditCompareMode(prev => {
+                const next = cycleLiveEditCompareLayout(prev);
+                lastLiveEditCompareRef.current = next;
+                preBeforeEditCompareRef.current = next;
+                return next;
+              });
+            }
+            return;
+          }
         }
         if (workspace === "restore" && Boolean(fileName) && !busy && !showResult) {
           const nextTool = resolveToolShortcut(e, singleKeyShortcutMode);
@@ -4180,6 +4261,7 @@ export default function App() {
         }
         panningRef.current = false;
         slidingRef.current = false;
+        editSlidingRef.current = false;
 
         const [p1, p2] = Array.from(activeTouchPointersRef.current.values());
         const { distance, midpoint } = getTouchMetrics(p1, p2, getStageCenter());
@@ -4723,7 +4805,7 @@ export default function App() {
       cancelPreviewFrame();
       clearEditPreviewCanvas();
       setAdj(DEFAULT_ADJUSTMENTS);
-      setEditShowBefore(false);
+      selectEditCompareMode("off");
       setEyedropperTarget(null);
     }
     if (cropMode || cropRect) {
@@ -4775,7 +4857,7 @@ export default function App() {
         const out = applyCanvasAdjustments(state.canvas, adj, mask);
         pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
         setAdj(DEFAULT_ADJUSTMENTS);
-        setEditShowBefore(false);
+        selectEditCompareMode("off");
         setEyedropperTarget(null);
       }
     }
@@ -8285,7 +8367,7 @@ export default function App() {
         );
         setActiveEditSection("color");
         setAdj(a => ({ ...a, temperature, tint }));
-        setEditShowBefore(false);
+        exitEditBeforeMode();
         setMessage(
           `White balance calibrated from canvas (Temp ${formatSignedValue(temperature)}, Tint ${formatSignedValue(tint)}).`
         );
@@ -8431,7 +8513,7 @@ export default function App() {
             intensity: prev.lut ? prev.lut.intensity : 100
           }
         }));
-        setEditShowBefore(false);
+        exitEditBeforeMode();
       }
 
       setMessage(
@@ -8517,7 +8599,7 @@ export default function App() {
       setLutCacheVersion(v => v + 1);
       if (result.importedPresets.length > 0) {
         setAdj(sanitizeAdjustments(result.importedPresets[0].adjustments));
-        setEditShowBefore(false);
+        exitEditBeforeMode();
       }
       const missingNote =
         result.missingLutIds.length > 0
@@ -10168,7 +10250,7 @@ export default function App() {
 
     setEyedropperTarget(null);
     setPresetEditorMode(null);
-    if (nextTab !== "edit") setEditShowBefore(false);
+    if (nextTab !== "edit") selectEditCompareMode("off");
 
     cancelPreviewFrame();
     clearEditPreviewCanvas();
@@ -10719,7 +10801,7 @@ export default function App() {
       temperature: auto.temperature,
       tint: auto.tint
     }));
-    setEditShowBefore(false);
+    exitEditBeforeMode();
     setEyedropperTarget(null);
     setMessage("Auto tone & white balance applied. Refine in Levels or Basic, then click Apply.");
   }
@@ -10734,7 +10816,7 @@ export default function App() {
     const out = applyCanvasAdjustments(state.canvas, adj, activeEditMask);
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
     setAdj(DEFAULT_ADJUSTMENTS);
-    setEditShowBefore(false);
+    selectEditCompareMode("off");
     setEyedropperTarget(null);
     setEditMaskTool(null);
     setMessage("Adjustments applied to working image.");
@@ -13440,6 +13522,15 @@ export default function App() {
     setSplit(Math.max(0, Math.min(100, pct)));
   }
 
+  function updateEditSplit(clientX: number) {
+    const canvas = imageCanvas.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    setEditSplit(Math.max(0, Math.min(100, pct)));
+  }
+
   function zoomToActualPixels() {
     if (showResult) {
       const preferredCanvas = compareLayout === "side" ? sideAfterCanvasRef.current : compareAfterCanvasRef.current;
@@ -14325,6 +14416,14 @@ export default function App() {
               </b>{" "}
               Before / After (Edit / Compare)
             </span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {singleKeyShortcutMode === "single"
+                  ? "Y / Shift+Y"
+                  : formatShortcutBarCombo("Y", singleKeyShortcutMode)}
+              </b>{" "}
+              Split / Side-by-side (Edit)
+            </span>
             <span><b>Space + Drag</b> Pan canvas</span>
             <span><b>Scroll</b> Zoom toward cursor</span>
           </div>
@@ -15073,34 +15172,81 @@ export default function App() {
                     ? "COMPARISON"
                     : eyedropperTarget
                     ? `${getWorkspaceTabLabel(workspace).toUpperCase()} · EYEDROPPER`
-                    : workspace === "edit" && editShowBefore
+                    : workspace === "edit" && editCompareMode === "before"
                     ? "EDIT · BEFORE"
+                    : workspace === "edit" && editCompareMode === "split"
+                    ? "EDIT · SPLIT"
+                    : workspace === "edit" && editCompareMode === "side"
+                    ? "EDIT · SIDE-BY-SIDE"
                     : workspace === "cutout"
                     ? "CUTOUT · PREVIEW"
                     : `${getWorkspaceTabLabel(workspace).toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool === "dustScratch" ? "DUST & SCRATCHES" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
                   {workspace === "edit" && fileName && !showResult && (() => {
+                    const liveToggleHint = formatCharacterShortcutHint("Y", singleKeyShortcutMode);
+                    const cycleLayoutHint = singleKeyShortcutMode === "single" ? "Shift+Y" : null;
                     const beforeAfterHint = formatCharacterShortcutHint("\\", singleKeyShortcutMode);
                     return (
-                      <button
-                        type="button"
-                        className={`subtle small-btn header-toggle-btn ${editShowBefore ? "active" : ""}`}
-                        aria-pressed={editShowBefore}
-                        onClick={() => setEditShowBefore(v => !v)}
-                        disabled={busy}
-                        title={
-                          beforeAfterHint
-                            ? `Toggle between original committed image and live preview (${beforeAfterHint})`
-                            : "Toggle between original committed image and live preview"
-                        }
-                      >
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                          <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
-                        </svg>
-                        Before / After
-                        {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
-                      </button>
+                      <div className="zoom-pill" role="group" aria-label="Edit comparison mode">
+                        <button
+                          type="button"
+                          className={editCompareMode === "off" ? "active-mini" : ""}
+                          aria-pressed={editCompareMode === "off"}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => selectEditCompareMode("off")}
+                          disabled={busy}
+                          title="Single live preview"
+                        >
+                          Single
+                        </button>
+                        <button
+                          type="button"
+                          className={editCompareMode === "split" ? "active-mini" : ""}
+                          aria-pressed={editCompareMode === "split"}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => selectEditCompareMode("split")}
+                          disabled={busy}
+                          title={
+                            liveToggleHint
+                              ? `Live split-wipe comparison (${liveToggleHint})`
+                              : "Live split-wipe comparison"
+                          }
+                        >
+                          Split
+                        </button>
+                        <button
+                          type="button"
+                          className={editCompareMode === "side" ? "active-mini" : ""}
+                          aria-pressed={editCompareMode === "side"}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => selectEditCompareMode("side")}
+                          disabled={busy}
+                          title={
+                            cycleLayoutHint
+                              ? `Live side-by-side comparison (${cycleLayoutHint})`
+                              : "Live side-by-side comparison"
+                          }
+                        >
+                          Side-by-side
+                        </button>
+                        <button
+                          type="button"
+                          className={editCompareMode === "before" ? "active-mini" : ""}
+                          aria-pressed={editCompareMode === "before"}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => selectEditCompareMode("before")}
+                          disabled={busy}
+                          title={
+                            beforeAfterHint
+                              ? `Show full-frame original committed image (${beforeAfterHint})`
+                              : "Show full-frame original committed image"
+                          }
+                        >
+                          Before
+                          {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
+                        </button>
+                      </div>
                     );
                   })()}
                   {workspace === "cutout" && cutoutActive && !showResult && (
@@ -15231,7 +15377,7 @@ export default function App() {
                 }}
               >
                 <div
-                  className="canvas-viewport"
+                  className={`canvas-viewport${isEditSideActive ? " is-edit-side" : ""}`}
                   style={
                     {
                       transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
@@ -15240,22 +15386,40 @@ export default function App() {
                   }
                 >
                   <canvas ref={maskCanvas} hidden />
-                  <canvas
-                    ref={imageCanvas}
-                    className="base-canvas"
-                    style={{
-                      display: fileName && !showResult ? "block" : "none"
-                    }}
-                  />
-                  <canvas
-                    ref={previewCanvas}
-                    className="preview-canvas"
-                    style={{
-                      display: hasEditPreview || hasLensBlurPreview ? "block" : "none"
-                    }}
-                  />
-                  <canvas
-                    ref={overlayCanvas}
+                  <div
+                    className={`live-stage-grid${isEditSideActive ? " is-side-by-side" : ""}`}
+                    style={{ display: fileName && !showResult ? undefined : "none" }}
+                  >
+                    {isEditSideActive && (
+                      <div className="edit-side-pane edit-side-before">
+                        <canvas
+                          ref={editSideBeforeCanvasRef}
+                          className="base-canvas"
+                          role="img"
+                          aria-label="Before"
+                        />
+                        <span className="compare-tag left">BEFORE</span>
+                      </div>
+                    )}
+                    <div className={`live-canvas-pane${isEditSideActive ? " edit-side-pane edit-side-after" : ""}`}>
+                      <canvas
+                        ref={imageCanvas}
+                        className="base-canvas"
+                        style={{
+                          display: fileName && !showResult ? "block" : "none",
+                          clipPath: isEditSplitActive && hasEditPreview ? `inset(0 ${100 - editSplit}% 0 0)` : undefined
+                        }}
+                      />
+                      <canvas
+                        ref={previewCanvas}
+                        className="preview-canvas"
+                        style={{
+                          display: hasEditPreview || hasLensBlurPreview ? "block" : "none",
+                          clipPath: isEditSplitActive ? `inset(0 0 0 ${editSplit}%)` : undefined
+                        }}
+                      />
+                      <canvas
+                        ref={overlayCanvas}
                     className={`overlay-canvas ${
                       (eyedropperTarget || (isRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
@@ -15482,6 +15646,59 @@ export default function App() {
                       </div>
                     );
                   })()}
+                  {isEditSplitActive && (() => {
+                    const dividerInteractive = !spaceDown && !isHandPan && !busy && !eyedropperTarget;
+                    return (
+                      <div className="edit-split-overlay" data-testid="edit-split-overlay">
+                        <span className="compare-tag left">BEFORE</span>
+                        <span className="compare-tag right">AFTER</span>
+                        <div
+                          className={`edit-split-divider${dividerInteractive ? "" : " passthrough"}`}
+                          data-testid="edit-split-divider"
+                          role="slider"
+                          tabIndex={0}
+                          aria-label="Before and after split position"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={Math.round(editSplit)}
+                          style={{ left: `${editSplit}%` }}
+                          onPointerDown={e => {
+                            if (e.button !== 0 || !dividerInteractive) return;
+                            e.stopPropagation();
+                            editSlidingRef.current = true;
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            updateEditSplit(e.clientX);
+                          }}
+                          onPointerMove={e => {
+                            if (!editSlidingRef.current) return;
+                            e.stopPropagation();
+                            updateEditSplit(e.clientX);
+                          }}
+                          onPointerUp={e => {
+                            if (!editSlidingRef.current) return;
+                            e.stopPropagation();
+                            editSlidingRef.current = false;
+                          }}
+                          onPointerCancel={() => { editSlidingRef.current = false; }}
+                          onLostPointerCapture={() => { editSlidingRef.current = false; }}
+                          onKeyDown={e => {
+                            if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const step = e.shiftKey ? 10 : 2;
+                              setEditSplit(v => Math.max(0, Math.min(100, v + (e.key === "ArrowRight" ? step : -step))));
+                            }
+                          }}
+                        >
+                          <div className="edit-split-line" aria-hidden="true" />
+                          <div className="compare-handle" aria-hidden="true">⇄</div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                  {isEditSideActive && <span className="compare-tag left">AFTER</span>}
+                    </div>
+                  </div>
                   {showResult && compareRevision > 0 && compareLayout === "slider" && (
                     <div
                       className={`compare-box ${holdingOriginal ? "holding-original" : ""}`}
@@ -16909,7 +17126,7 @@ export default function App() {
                             const found = allPresets.find(p => p.id === id);
                             if (found) {
                               setAdj(sanitizeAdjustments(found.adjustments));
-                              setEditShowBefore(false);
+                              exitEditBeforeMode();
                             }
                           }}
                         >
@@ -17347,7 +17564,7 @@ export default function App() {
                           onChannelChange={setColorChannel}
                           onLevelsChange={levels => {
                             setAdj(a => ({ ...a, levels }));
-                            setEditShowBefore(false);
+                            exitEditBeforeMode();
                           }}
                         />
                       )}
@@ -17360,7 +17577,7 @@ export default function App() {
                           onChannelChange={setColorChannel}
                           onCurvesChange={curves => {
                             setAdj(a => ({ ...a, curves }));
-                            setEditShowBefore(false);
+                            exitEditBeforeMode();
                           }}
                         />
                       )}
@@ -17370,7 +17587,7 @@ export default function App() {
                           hsl={adj.hsl}
                           onHslChange={hsl => {
                             setAdj(a => ({ ...a, hsl }));
-                            setEditShowBefore(false);
+                            exitEditBeforeMode();
                           }}
                         />
                       )}
@@ -17457,7 +17674,7 @@ export default function App() {
                                         intensity: prev.lut ? prev.lut.intensity : 100
                                       }
                                     }));
-                                    setEditShowBefore(false);
+                                    exitEditBeforeMode();
                                   }
                                 }}
                               >
@@ -17530,7 +17747,7 @@ export default function App() {
                                       ? { ...prev, lut: { ...prev.lut, intensity: nextVal } }
                                       : prev
                                   );
-                                  setEditShowBefore(false);
+                                  exitEditBeforeMode();
                                 }}
                               />
                             </label>
@@ -18157,7 +18374,7 @@ export default function App() {
                         className="subtle small-btn"
                         onClick={() => {
                           setAdj(DEFAULT_ADJUSTMENTS);
-                          setEditShowBefore(false);
+                          selectEditCompareMode("off");
                         }}
                         disabled={busy || !hasUncommittedAdj}
                       >
@@ -19843,7 +20060,7 @@ export default function App() {
                   onClick={() => {
                     const target = pendingWorkspaceTab;
                     setAdj(DEFAULT_ADJUSTMENTS);
-                    setEditShowBefore(false);
+                    selectEditCompareMode("off");
                     setPendingWorkspaceTab(null);
                     performWorkspaceSwitch(target);
                   }}
