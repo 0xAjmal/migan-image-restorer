@@ -3,22 +3,62 @@ import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { GenerateHistoryItem } from "../utils/generateHistory";
+import { MINIT2I_HF_REPO } from "../utils/minit2iConfig";
 import {
   NITRO_EXAMPLE_PROMPTS,
+  NITRO_HF_REPO,
   NITRO_PROMPT_PRESETS,
   NITRO_STYLE_PRESETS,
   hasStyleInPrompt,
   toggleStyleInPrompt
 } from "../utils/nitroConfig";
+import {
+  crc32,
+  embedPngTextChunks,
+  formatAutomatic1111Parameters
+} from "../utils/pngMetadata";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import {
   GENERATE_HANDOFF_ACTIONS,
   GenerateHandoffDock,
   GenerateWorkspace,
   generateRandomSeed,
+  importPngParametersFromBytes,
+  resolveReuseHistoryItem,
   resolveRunSeed,
   shouldTriggerPromptSubmit
 } from "./GenerateWorkspace";
+
+function buildMinimalPng(): Uint8Array {
+  const buildChunk = (type: string, data: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(12 + data.length);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, data.length, false);
+    for (let i = 0; i < 4; i++) {
+      out[4 + i] = type.charCodeAt(i);
+    }
+    out.set(data, 8);
+    view.setUint32(8 + data.length, crc32(out, 4, 8 + data.length), false);
+    return out;
+  };
+  const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdrData = new Uint8Array(13);
+  const ihdrView = new DataView(ihdrData.buffer);
+  ihdrView.setUint32(0, 1, false);
+  ihdrView.setUint32(4, 1, false);
+  ihdrData[8] = 8;
+  ihdrData[9] = 6;
+  const ihdr = buildChunk("IHDR", ihdrData);
+  const idat = buildChunk("IDAT", new Uint8Array([0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01]));
+  const iend = buildChunk("IEND", new Uint8Array(0));
+  const out = new Uint8Array(sig.length + ihdr.length + idat.length + iend.length);
+  let off = 0;
+  for (const part of [sig, ihdr, idat, iend]) {
+    out.set(part, off);
+    off += part.length;
+  }
+  return out;
+}
 
 function makeBatchHistory(count: 1 | 2 | 4, batchId = "batch-1", baseSeed = 42): GenerateHistoryItem[] {
   const items: GenerateHistoryItem[] = [];
@@ -329,5 +369,148 @@ describe("GenerateWorkspace initial layout", () => {
     expect(html).not.toContain("Open in Editor");
     expect(html).not.toContain("Download PNG");
     expect(html).not.toContain('role="toolbar"');
+    expect(html).toContain("Import PNG");
+    expect(html).toContain('data-testid="generate-png-input"');
+    expect(html).toContain('accept=".png,image/png"');
+    expect(html).toContain("Drop a generated PNG anywhere on the canvas to restore prompt, seed, steps, and model");
+    expect(html).toContain(">Choose PNG</button>");
+    expect(html).not.toContain('data-testid="generate-import-banner"');
+    expect(html).not.toContain('data-testid="generate-drop-overlay"');
+  });
+});
+
+describe("GenerateWorkspace PNG parameter import and history reuse", () => {
+  it("restores prompt, locked seed, steps, and model from a Kroma Studio MiniT2I PNG", () => {
+    const png = embedPngTextChunks(buildMinimalPng(), {
+      parameters: formatAutomatic1111Parameters({
+        prompt: "a coastal lighthouse on rocky cliffs at golden sunset, dramatic sky",
+        steps: 4,
+        seed: 482910,
+        width: 512,
+        height: 512,
+        model: MINIT2I_HF_REPO
+      })
+    });
+
+    const result = importPngParametersFromBytes(png, "minit2i-482910.png", "nitro-e");
+    expect(result.kind).toBe("imported");
+    if (result.kind !== "imported") return;
+
+    expect(result.prompt).toBe("a coastal lighthouse on rocky cliffs at golden sunset, dramatic sky");
+    expect(result.seed).toBe(482910);
+    expect(result.seedLocked).toBe(true);
+    expect(result.steps).toBe(4);
+    expect(result.model).toBe("minit2i");
+    expect(result.skippedFields).toEqual([]);
+    expect(result.banner).toEqual({
+      tone: "success",
+      fileName: "minit2i-482910.png",
+      summary: "Prompt, Seed 482910 (locked), 4 steps, MiniT2I-B-16-MF",
+      skipped: undefined
+    });
+  });
+
+  it("restores prompt, locked seed, supported steps, and Nitro-E model from a Kroma Studio Nitro-E PNG", () => {
+    const png = embedPngTextChunks(buildMinimalPng(), {
+      parameters: formatAutomatic1111Parameters({
+        prompt: "a ceramic teacup beside fresh lavender",
+        steps: 6,
+        seed: 12345,
+        width: 512,
+        height: 512,
+        model: NITRO_HF_REPO
+      })
+    });
+
+    const result = importPngParametersFromBytes(png, "nitro-e-12345.png", "minit2i");
+    expect(result.kind).toBe("imported");
+    if (result.kind !== "imported") return;
+
+    expect(result.prompt).toBe("a ceramic teacup beside fresh lavender");
+    expect(result.seed).toBe(12345);
+    expect(result.seedLocked).toBe(true);
+    expect(result.steps).toBe(6);
+    expect(result.model).toBe("nitro-e");
+    expect(result.skippedFields).toEqual([]);
+  });
+
+  it("imports prompt and locked seed from an external Automatic1111 PNG while keeping current model and reporting skipped fields", () => {
+    const png = embedPngTextChunks(buildMinimalPng(), {
+      parameters: [
+        "mountain lake at dawn, photorealistic",
+        "Negative prompt: blurry, watermark",
+        "Steps: 20, Sampler: Euler a, CFG scale: 7, Seed: 998877, Size: 512x512, Model: dreamshaper_8"
+      ].join("\n")
+    });
+
+    const result = importPngParametersFromBytes(png, "a1111-export.png", "minit2i");
+    expect(result.kind).toBe("imported");
+    if (result.kind !== "imported") return;
+
+    expect(result.prompt).toBe("mountain lake at dawn, photorealistic");
+    expect(result.seed).toBe(998877);
+    expect(result.seedLocked).toBe(true);
+    expect(result.model).toBeUndefined();
+    expect(result.steps).toBeUndefined();
+    expect(result.skippedFields).toEqual(["steps (20)", "model (dreamshaper_8)", "negative prompt"]);
+    expect(result.banner.tone).toBe("success");
+    expect(result.banner.skipped).toContain("model (dreamshaper_8)");
+    expect(result.banner.skipped).toContain("steps (20)");
+  });
+
+  it("imports supported Nitro-E steps from an external Automatic1111 PNG when Nitro-E is active", () => {
+    const png = embedPngTextChunks(buildMinimalPng(), {
+      parameters: "neon alley in rain\nSteps: 8, Seed: 777, Model: sd_xl_base_1.0"
+    });
+
+    const result = importPngParametersFromBytes(png, "sdxl.png", "nitro-e");
+    expect(result.kind).toBe("imported");
+    if (result.kind !== "imported") return;
+
+    expect(result.steps).toBe(8);
+    expect(result.model).toBeUndefined();
+    expect(result.skippedFields).toEqual(["model (sd_xl_base_1.0)"]);
+  });
+
+  it("returns an error without modifying settings for non-PNG files", () => {
+    const notPng = new TextEncoder().encode("not a png file");
+    const result = importPngParametersFromBytes(notPng, "photo.jpg", "minit2i");
+    expect(result.kind).toBe("error");
+    expect(result.banner.tone).toBe("error");
+    expect(result.banner.fileName).toBe("photo.jpg");
+    expect(result.banner.message).toContain("not a valid PNG");
+  });
+
+  it("returns an informative notice without modifying settings for PNGs without parameters metadata", () => {
+    const plainPng = buildMinimalPng();
+    const result = importPngParametersFromBytes(plainPng, "plain.png", "minit2i");
+    expect(result.kind).toBe("notice");
+    expect(result.banner.tone).toBe("notice");
+    expect(result.banner.fileName).toBe("plain.png");
+    expect(result.banner.message).toContain("no generation parameters metadata");
+  });
+
+  it("restores modelUsed alongside prompt, locked seed, and steps in resolveReuseHistoryItem", () => {
+    const [item] = makeBatchHistory(1, "batch-reuse", 555);
+    item.modelUsed = "nitro-e";
+    item.steps = 8;
+
+    expect(resolveReuseHistoryItem(item)).toEqual({
+      prompt: item.prompt,
+      seed: 555,
+      seedLocked: true,
+      model: "nitro-e",
+      steps: 8
+    });
+
+    item.modelUsed = "minit2i";
+    item.steps = 4;
+    expect(resolveReuseHistoryItem(item)).toEqual({
+      prompt: item.prompt,
+      seed: 555,
+      seedLocked: true,
+      model: "minit2i",
+      steps: 4
+    });
   });
 });

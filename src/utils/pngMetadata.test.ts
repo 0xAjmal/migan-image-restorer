@@ -4,6 +4,8 @@ import {
   embedPngParametersBlob,
   embedPngTextChunks,
   formatAutomatic1111Parameters,
+  isValidPngSignature,
+  parseAutomatic1111Parameters,
   readPngTextChunks,
   sanitizePngTextKeyword,
   sanitizePngTextValue
@@ -141,5 +143,75 @@ describe("pngMetadata", () => {
       model: "test-model"
     });
     expect(fallback).toBe(invalidBlob);
+  });
+
+  it("validates PNG file signatures locally", () => {
+    expect(isValidPngSignature(buildMinimalPng())).toBe(true);
+    expect(isValidPngSignature(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]))).toBe(false);
+    expect(isValidPngSignature(new Uint8Array([0x89, 0x50, 0x4e]))).toBe(false);
+  });
+
+  it("round-trips Kroma Studio parameters formatted by formatAutomatic1111Parameters", async () => {
+    const meta = {
+      prompt: "a coastal lighthouse on rocky cliffs at golden sunset, dramatic sky",
+      steps: 4,
+      seed: 482910,
+      width: 512,
+      height: 512,
+      model: "cfahlgren1/MiniT2I-B-16-MF-compact-webgpu-int8"
+    };
+
+    const blob = new Blob([buildMinimalPng().buffer as ArrayBuffer], { type: "image/png" });
+    const embeddedBlob = await embedPngParametersBlob(blob, meta);
+    const bytes = new Uint8Array(await embeddedBlob.arrayBuffer());
+    const chunks = readPngTextChunks(bytes);
+    const parsed = parseAutomatic1111Parameters(chunks.parameters);
+
+    expect(parsed).toEqual({
+      prompt: meta.prompt,
+      steps: 4,
+      seed: 482910,
+      width: 512,
+      height: 512,
+      model: meta.model
+    });
+  });
+
+  it("parses standard Automatic1111 WebUI parameters with negative prompts, multi-line prompts, and quoted commas", () => {
+    const raw = [
+      "a cozy cabin in the snow,",
+      "warm lantern light in the window",
+      "Negative prompt: blurry, lowres, watermark",
+      'Steps: 20, Sampler: DPM++ 2M Karras, CFG scale: 7, Seed: 0, Size: 768x512, Model hash: abcd1234, Model: dreamshaper_8, Lora hashes: "detail: 123, lighting: 456"'
+    ].join("\r\n");
+
+    const parsed = parseAutomatic1111Parameters(raw);
+    expect(parsed).toEqual({
+      prompt: "a cozy cabin in the snow,\nwarm lantern light in the window",
+      negativePrompt: "blurry, lowres, watermark",
+      steps: 20,
+      seed: 0,
+      width: 768,
+      height: 512,
+      model: "dreamshaper_8",
+      extras: {
+        Sampler: "DPM++ 2M Karras",
+        "CFG scale": "7",
+        "Model hash": "abcd1234",
+        "Lora hashes": "detail: 123, lighting: 456"
+      }
+    });
+  });
+
+  it("returns null for empty or unrecognized parameters text and ignores negative seeds", () => {
+    expect(parseAutomatic1111Parameters("")).toBeNull();
+    expect(parseAutomatic1111Parameters("just some random comment without parameters")).toBeNull();
+
+    const parsed = parseAutomatic1111Parameters("sunset beach\nSteps: 6, Seed: -1, Model: custom_v1");
+    expect(parsed).toEqual({
+      prompt: "sunset beach",
+      steps: 6,
+      model: "custom_v1"
+    });
   });
 });
