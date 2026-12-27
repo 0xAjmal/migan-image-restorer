@@ -90,4 +90,33 @@ describe("InferenceErrorBanner plain-language recovery copy", () => {
     expect(html).toContain("Switch to CPU mode &amp; Retry");
     expect(html).not.toContain("Enhance could not complete");
   });
+
+  it("uses prompt-and-settings preservation copy for Generate errors without ROI limit actions", () => {
+    const oomHtml = renderBanner({
+      code: "webgpu_oom",
+      operation: "generate",
+      modelKey: "nitroDit",
+      engine: "webgpu",
+      rawMessage: "GPUDevice lost: out of memory"
+    });
+
+    expect(oomHtml).toContain("Graphics memory limit reached");
+    expect(oomHtml).toContain("Your prompt and settings are preserved.");
+    expect(oomHtml).toContain("Switch to CPU mode &amp; Retry");
+    expect(oomHtml).toContain("Retry");
+    expect(oomHtml).not.toContain("Your image and mask are preserved.");
+    expect(oomHtml).not.toContain("Use 1024px limit &amp; Retry");
+
+    const genericHtml = renderBanner({
+      code: "inference_error",
+      operation: "generate",
+      engine: "wasm",
+      rawMessage: "Unexpected ONNX runtime error"
+    });
+
+    expect(genericHtml).toContain("Generate could not complete");
+    expect(genericHtml).toContain("Something went wrong while running generate.");
+    expect(genericHtml).toContain("Your prompt and settings are preserved.");
+    expect(genericHtml).not.toContain("Your image and mask are preserved.");
+  });
 });

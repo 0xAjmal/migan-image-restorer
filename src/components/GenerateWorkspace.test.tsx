@@ -1,20 +1,27 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GenerateHistoryItem } from "../utils/generateHistory";
+import { MINIT2I_ASSETS } from "../utils/minit2iConfig";
+import { MODEL_CACHE_NAME } from "../utils/modelCache";
 import {
+  NITRO_ASSETS,
   NITRO_EXAMPLE_PROMPTS,
   NITRO_PROMPT_PRESETS,
   NITRO_STYLE_PRESETS,
   hasStyleInPrompt,
   toggleStyleInPrompt
 } from "../utils/nitroConfig";
+import { RUNTIME_COPY } from "../utils/uiCopy";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import {
   GENERATE_HANDOFF_ACTIONS,
   GenerateHandoffDock,
   GenerateWorkspace,
+  buildGenerateInferenceError,
+  clearGenerateModelCache,
+  createGenerateRecoveryHandlers,
   generateRandomSeed,
   resolveRunSeed,
   shouldTriggerPromptSubmit
@@ -329,5 +336,200 @@ describe("GenerateWorkspace initial layout", () => {
     expect(html).not.toContain("Open in Editor");
     expect(html).not.toContain("Download PNG");
     expect(html).not.toContain('role="toolbar"');
+  });
+});
+
+describe("GenerateWorkspace error recovery and WebGPU capability checks", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("disables and labels the WebGPU option when webGpuSupported is false", () => {
+    const unsupportedHtml = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="webgpu"
+        webGpuSupported={false}
+        onHandoffToWorkspace={() => {}}
+      />
+    );
+
+    expect(unsupportedHtml).toContain(`value="webgpu" disabled=""`);
+    expect(unsupportedHtml).toContain(RUNTIME_COPY.engineGpuUnavailable);
+    expect(unsupportedHtml).toContain("WASM (CPU fallback)");
+
+    const supportedHtml = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="webgpu"
+        webGpuSupported={true}
+        onHandoffToWorkspace={() => {}}
+      />
+    );
+
+    expect(supportedHtml).not.toContain(`value="webgpu" disabled=""`);
+    expect(supportedHtml).toContain("WebGPU (recommended)");
+  });
+
+  it("renders InferenceErrorBanner with recovery actions and fallback notice instead of static generate-error-card", () => {
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="webgpu"
+        webGpuSupported={true}
+        onHandoffToWorkspace={() => {}}
+        initialError={{
+          code: "webgpu_oom",
+          operation: "generate",
+          modelKey: "nitroDit",
+          engine: "webgpu",
+          rawMessage: "GPUDevice lost: out of memory"
+        }}
+        initialFallbackNotice="WebGPU initialization failed for MiniT2I; switched to CPU (WASM) mode for this run."
+      />
+    );
+
+    expect(html).toContain("inference-error-banner");
+    expect(html).toContain("Graphics memory limit reached");
+    expect(html).toContain("Your prompt and settings are preserved.");
+    expect(html).toContain("Switch to CPU mode &amp; Retry");
+    expect(html).toContain("Retry");
+    expect(html).toContain("Technical details");
+    expect(html).toContain('aria-label="Dismiss error banner"');
+    expect(html).toContain("generate-fallback-notice");
+    expect(html).not.toContain("generate-error-card");
+  });
+
+  it("renders Clear cache & Retry action for download and integrity errors in GenerateWorkspace", () => {
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        webGpuSupported={false}
+        onHandoffToWorkspace={() => {}}
+        initialError={{
+          code: "download_timeout",
+          operation: "generate",
+          engine: "wasm",
+          rawMessage: "Download timed out for MiniT2I Graph after 120000ms"
+        }}
+      />
+    );
+
+    expect(html).toContain("Model download timed out");
+    expect(html).toContain("Clear cache &amp; Retry");
+    expect(html).toContain("Retry");
+    expect(html).not.toContain("Switch to CPU mode &amp; Retry");
+  });
+
+  it("normalizes structured worker error payloads via buildGenerateInferenceError", () => {
+    const nitroErr = buildGenerateInferenceError({
+      code: "webgpu_oom",
+      engine: "webgpu",
+      model: "nitro-e",
+      message: "GPUDevice lost",
+      fallbackEngine: "wasm",
+      fallbackModel: "minit2i"
+    });
+    expect(nitroErr).toEqual({
+      code: "webgpu_oom",
+      operation: "generate",
+      modelKey: "nitroDit",
+      engine: "webgpu",
+      rawMessage: "GPUDevice lost"
+    });
+
+    const fallbackErr = buildGenerateInferenceError({
+      code: "unknown_code",
+      engine: undefined,
+      model: "minit2i",
+      message: "",
+      fallbackEngine: "wasm",
+      fallbackModel: "minit2i"
+    });
+    expect(fallbackErr).toEqual({
+      code: "inference_error",
+      operation: "generate",
+      engine: "wasm",
+      rawMessage: "Generation failed."
+    });
+  });
+
+  it("deletes active model assets from CacheStorage in clearGenerateModelCache and tolerates missing CacheStorage", async () => {
+    const deleted: string[] = [];
+    const openSpy = vi.fn(async (name: string) => {
+      expect(name).toBe(MODEL_CACHE_NAME);
+      return {
+        delete: vi.fn(async (url: string) => {
+          deleted.push(url);
+          return true;
+        })
+      };
+    });
+    vi.stubGlobal("caches", { open: openSpy });
+
+    await clearGenerateModelCache("minit2i");
+    expect(deleted).toEqual(Object.values(MINIT2I_ASSETS).map(a => a.url));
+
+    deleted.length = 0;
+    await clearGenerateModelCache("nitro-e");
+    expect(deleted).toEqual(Object.values(NITRO_ASSETS).map(a => a.url));
+
+    // When CacheStorage is unavailable, clearGenerateModelCache resolves cleanly without throwing.
+    vi.stubGlobal("caches", undefined);
+    await expect(clearGenerateModelCache("minit2i")).resolves.toBeUndefined();
+  });
+
+  it("wires recovery callbacks for retry, switch to CPU mode & retry, clear cache & retry, and dismiss", async () => {
+    const events: string[] = [];
+    const setEngine = vi.fn((next: "webgpu" | "wasm") => {
+      events.push(`setEngine:${next}`);
+    });
+    const clearError = vi.fn(() => {
+      events.push("clearError");
+    });
+    const postClearSessions = vi.fn(() => {
+      events.push("clearSessions");
+    });
+    const startGeneration = vi.fn((override?: { engine?: "webgpu" | "wasm" }) => {
+      events.push(`start:${override?.engine ?? "current"}`);
+    });
+    const deleted: string[] = [];
+    vi.stubGlobal("caches", {
+      open: vi.fn(async () => ({
+        delete: vi.fn(async (url: string) => {
+          deleted.push(url);
+          return true;
+        })
+      }))
+    });
+
+    const handlers = createGenerateRecoveryHandlers({
+      getModel: () => "nitro-e",
+      isBusy: () => false,
+      isMounted: () => true,
+      setEngine,
+      clearError,
+      postClearSessions,
+      startGeneration
+    });
+
+    handlers.onRetry();
+    handlers.onSwitchToWasmAndRetry();
+    await handlers.onClearCacheAndRetry();
+    handlers.onDismiss();
+
+    expect(deleted).toEqual(Object.values(NITRO_ASSETS).map(a => a.url));
+    expect(events).toEqual([
+      "start:current",
+      "setEngine:wasm",
+      "start:wasm",
+      "clearSessions",
+      "start:current",
+      "clearError"
+    ]);
+
+    // When CacheStorage is unavailable, Clear cache & Retry still clears worker sessions and retries.
+    events.length = 0;
+    vi.stubGlobal("caches", undefined);
+    await handlers.onClearCacheAndRetry();
+    expect(events).toEqual(["clearSessions", "start:current"]);
   });
 });

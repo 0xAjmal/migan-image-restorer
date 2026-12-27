@@ -15050,6 +15050,7 @@ export default function App() {
         {workspace === "generate" && (
           <GenerateWorkspace
             defaultEngine={engine}
+            webGpuSupported={webGpuSupported}
             onHandoffToWorkspace={(file, targetTab) => {
               if (openImage(file, false, targetTab)) {
                 applyWorkspaceHandoffTarget(targetTab);

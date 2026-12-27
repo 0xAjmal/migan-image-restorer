@@ -1,5 +1,5 @@
 import * as ort from "onnxruntime-web";
-import type { InferenceEngine } from "../types/inference";
+import type { InferenceEngine, InferenceErrorCode } from "../types/inference";
 import { MODEL_CACHE_NAME } from "../utils/modelCache";
 import {
   buildFlowMatchSchedule,
@@ -60,6 +60,7 @@ type NitroRequest =
 type NitroStage = "downloading" | "loading" | "encoding" | "sampling" | "decoding";
 
 const ORT_BASE = new URL("../ort/", import.meta.url).toString();
+export const NITRO_DOWNLOAD_TIMEOUT_MS = 120_000;
 let ortConfigured = false;
 
 function configureOrt(): void {
@@ -69,10 +70,61 @@ function configureOrt(): void {
   ortConfigured = true;
 }
 
+export function classifyNitroWorkerError(err: unknown, engine: InferenceEngine): InferenceErrorCode {
+  const detail = err instanceof Error ? err.message : String(err);
+  if (/timed out|timeout/i.test(detail)) {
+    return "download_timeout";
+  }
+  if (/integrity check failed|sha-256 mismatch|exceeds maximum allowed size|received html instead of/i.test(detail)) {
+    return "integrity_mismatch";
+  }
+  if (/failed to download .*\(http \d+\)|^http \d+|failed to fetch|networkerror|network error|load failed|err_network|fetch failed/i.test(detail)) {
+    return "network_error";
+  }
+  if (
+    engine === "webgpu" &&
+    /out of memory|\boom\b|allocation failed|device lost|gpudevice|createbuffer|buffer.*size|webgpu|vk_error_out_of_device_memory|storage buffer/i.test(detail)
+  ) {
+    return "webgpu_oom";
+  }
+  return "inference_error";
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
 let latestGenerateRequestId = 0;
 const cancelledRequestIds = new Set<number>();
+const activeDownloadControllers = new Map<number, AbortController>();
 const verifiedUrlsInSession = new Set<string>();
 let commandQueue: Promise<void> = Promise.resolve();
+
+export function abortActiveDownload(requestId: number): void {
+  const controller = activeDownloadControllers.get(requestId);
+  if (controller) {
+    controller.abort();
+    activeDownloadControllers.delete(requestId);
+  }
+}
+
+export function cancelNitroRequest(requestId: number): void {
+  cancelledRequestIds.add(requestId);
+  abortActiveDownload(requestId);
+  if (latestGenerateRequestId === requestId) {
+    latestGenerateRequestId = 0;
+  }
+}
+
+export function markLatestNitroGenerate(requestId: number): void {
+  if (latestGenerateRequestId !== 0 && latestGenerateRequestId !== requestId) {
+    abortActiveDownload(latestGenerateRequestId);
+  }
+  latestGenerateRequestId = requestId;
+}
 
 export function createSerialCommandQueue() {
   let tail: Promise<void> = Promise.resolve();
@@ -117,6 +169,7 @@ function postProgress(
   variationTotal?: number
 ): void {
   if (isCancelled(requestId)) return;
+  if (typeof self === "undefined" || typeof self.postMessage !== "function") return;
   self.postMessage({
     type: "progress",
     requestId,
@@ -127,6 +180,25 @@ function postProgress(
     totalSteps,
     variationIndex,
     variationTotal
+  });
+}
+
+function postFallbackNotice(
+  requestId: number,
+  model: GenerateModelId,
+  reason: string,
+  message: string
+): void {
+  if (isCancelled(requestId)) return;
+  if (typeof self === "undefined" || typeof self.postMessage !== "function") return;
+  self.postMessage({
+    type: "fallback",
+    requestId,
+    fromEngine: "webgpu",
+    toEngine: "wasm",
+    model,
+    reason,
+    message
   });
 }
 
@@ -143,13 +215,22 @@ export async function readStreamedResponseBytes(
   expectedLength: number,
   maxPreallocBytes: number,
   shouldAbort: () => boolean,
-  onProgress?: (loaded: number, total: number) => void
+  onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<Uint8Array<ArrayBuffer>> {
   if (!res.body) {
+    if (shouldAbort() || signal?.aborted) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
     return new Uint8Array(await res.arrayBuffer());
   }
 
   const reader = res.body.getReader();
+  const onSignalAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal?.addEventListener("abort", onSignalAbort, { once: true });
+
   const canPrealloc =
     Number.isFinite(expectedLength) &&
     expectedLength > 0 &&
@@ -161,31 +242,41 @@ export async function readStreamedResponseBytes(
   const overflowChunks: Uint8Array[] = [];
   let loaded = 0;
 
-  while (true) {
-    if (shouldAbort()) {
-      await reader.cancel().catch(() => undefined);
-      prealloc = null;
-      overflowChunks.length = 0;
-      throw new DOMException("Generation cancelled", "AbortError");
-    }
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value || value.byteLength === 0) continue;
-
-    if (prealloc && loaded + value.byteLength <= prealloc.byteLength) {
-      prealloc.set(value, loaded);
-    } else {
-      if (prealloc) {
-        if (loaded > 0) {
-          overflowChunks.push(prealloc.subarray(0, loaded));
-        }
+  try {
+    while (true) {
+      if (shouldAbort() || signal?.aborted) {
+        await reader.cancel().catch(() => undefined);
         prealloc = null;
+        overflowChunks.length = 0;
+        throw new DOMException("Generation cancelled", "AbortError");
       }
-      overflowChunks.push(value);
-    }
+      const { done, value } = await reader.read();
+      if (shouldAbort() || signal?.aborted) {
+        await reader.cancel().catch(() => undefined);
+        prealloc = null;
+        overflowChunks.length = 0;
+        throw new DOMException("Generation cancelled", "AbortError");
+      }
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
 
-    loaded += value.byteLength;
-    onProgress?.(loaded, expectedLength);
+      if (prealloc && loaded + value.byteLength <= prealloc.byteLength) {
+        prealloc.set(value, loaded);
+      } else {
+        if (prealloc) {
+          if (loaded > 0) {
+            overflowChunks.push(prealloc.subarray(0, loaded));
+          }
+          prealloc = null;
+        }
+        overflowChunks.push(value);
+      }
+
+      loaded += value.byteLength;
+      onProgress?.(loaded, expectedLength);
+    }
+  } finally {
+    signal?.removeEventListener("abort", onSignalAbort);
   }
 
   if (prealloc) {
@@ -204,11 +295,15 @@ export async function readStreamedResponseBytes(
   return out;
 }
 
-async function fetchAndCacheAsset(
+export async function fetchAndCacheAsset(
   asset: NitroBinaryAsset,
   requestId: number,
-  options?: { allowSessionVerifiedSkip?: boolean }
+  options?: { allowSessionVerifiedSkip?: boolean; timeoutMs?: number }
 ): Promise<ArrayBuffer> {
+  if (isCancelled(requestId)) {
+    throw new DOMException("Generation cancelled", "AbortError");
+  }
+
   if (typeof caches !== "undefined") {
     try {
       const cache = await caches.open(MODEL_CACHE_NAME);
@@ -234,32 +329,77 @@ async function fetchAndCacheAsset(
     }
   }
 
-  postProgress(requestId, "downloading", `Downloading ${asset.label}...`, 0);
-  const res = await fetch(asset.url, { mode: "cors", credentials: "omit" });
-  if (!res.ok) {
-    throw new Error(`Failed to download ${asset.label} (HTTP ${res.status})`);
+  if (isCancelled(requestId)) {
+    throw new DOMException("Generation cancelled", "AbortError");
   }
 
-  const contentLenHeader = res.headers.get("Content-Length");
-  const parsedLen = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : 0;
-  const totalBytes = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : asset.maxBytes;
-  const maxPreallocBytes = Math.max(asset.maxBytes * 2, 16 * 1024 * 1024);
+  postProgress(requestId, "downloading", `Downloading ${asset.label}...`, 0);
 
-  const bytes = await readStreamedResponseBytes(
-    res,
-    Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : 0,
-    maxPreallocBytes,
-    () => isCancelled(requestId),
-    (loaded) => {
-      const pct = totalBytes > 0 ? Math.min(100, Math.round((loaded / totalBytes) * 100)) : null;
-      postProgress(
-        requestId,
-        "downloading",
-        `Downloading ${asset.label}${pct !== null ? ` (${pct}%)` : ""}`,
-        pct
-      );
+  const timeoutMs = options?.timeoutMs ?? NITRO_DOWNLOAD_TIMEOUT_MS;
+  const controller = new AbortController();
+  activeDownloadControllers.set(requestId, controller);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  let bytes: Uint8Array<ArrayBuffer>;
+  try {
+    const res = await fetch(asset.url, {
+      mode: "cors",
+      credentials: "omit",
+      signal: controller.signal
+    });
+    if (isCancelled(requestId)) {
+      throw new DOMException("Generation cancelled", "AbortError");
     }
-  );
+    if (!res.ok) {
+      throw new Error(`Failed to download ${asset.label} (HTTP ${res.status})`);
+    }
+
+    const contentLenHeader = res.headers.get("Content-Length");
+    const parsedLen = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : 0;
+    const totalBytes = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : asset.maxBytes;
+    const maxPreallocBytes = Math.max(asset.maxBytes * 2, 16 * 1024 * 1024);
+
+    bytes = await readStreamedResponseBytes(
+      res,
+      Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : 0,
+      maxPreallocBytes,
+      () => isCancelled(requestId) || timedOut,
+      (loaded) => {
+        const pct = totalBytes > 0 ? Math.min(100, Math.round((loaded / totalBytes) * 100)) : null;
+        postProgress(
+          requestId,
+          "downloading",
+          `Downloading ${asset.label}${pct !== null ? ` (${pct}%)` : ""}`,
+          pct
+        );
+      },
+      controller.signal
+    );
+
+    if (isCancelled(requestId)) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    if (timedOut) {
+      throw new Error(`Download timed out for ${asset.label} after ${timeoutMs}ms`);
+    }
+  } catch (err) {
+    if (isCancelled(requestId)) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    if (timedOut) {
+      throw new Error(`Download timed out for ${asset.label} after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (activeDownloadControllers.get(requestId) === controller) {
+      activeDownloadControllers.delete(requestId);
+    }
+  }
 
   await verifyIntegrity(bytes, asset.sha256, asset.label);
   verifiedUrlsInSession.add(asset.url);
@@ -354,22 +494,30 @@ async function createSessionWithFallback(
   bytes: ArrayBuffer,
   preferredEngine: InferenceEngine,
   label: string
-): Promise<{ session: ort.InferenceSession; actualEngine: InferenceEngine }> {
+): Promise<{ session: ort.InferenceSession; actualEngine: InferenceEngine; fallbackReason?: string }> {
   configureOrt();
   const attempts: InferenceEngine[] =
     preferredEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
 
   let lastErr: unknown;
+  let webGpuErrorReason: string | undefined;
   for (const ep of attempts) {
     try {
       const session = await ort.InferenceSession.create(new Uint8Array(bytes), {
         executionProviders: [ep],
         graphOptimizationLevel: "all"
       });
-      return { session, actualEngine: ep };
+      return {
+        session,
+        actualEngine: ep,
+        ...(preferredEngine === "webgpu" && ep === "wasm" && webGpuErrorReason
+          ? { fallbackReason: webGpuErrorReason }
+          : {})
+      };
     } catch (err) {
       lastErr = err;
       if (ep === "webgpu") {
+        webGpuErrorReason = err instanceof Error ? err.message : String(err);
         // Retry cleanly on WASM
         continue;
       }
@@ -381,22 +529,33 @@ async function createSessionWithFallback(
 
 let ditWebGpuFailed = false;
 
-async function releaseNitroSessions(): Promise<void> {
+export function resetWebGpuFallbackFlags(): void {
+  minit2iWebGpuFailed = false;
+  ditWebGpuFailed = false;
+}
+
+export function getWebGpuFallbackFlags(): { minit2i: boolean; dit: boolean } {
+  return { minit2i: minit2iWebGpuFailed, dit: ditWebGpuFailed };
+}
+
+export async function releaseNitroSessions(): Promise<void> {
   await ditSession?.release().catch(() => undefined);
   await vaeSession?.release().catch(() => undefined);
   ditSession = null;
   ditEngine = null;
   vaeSession = null;
   vaeEngine = null;
+  ditWebGpuFailed = false;
 }
 
-async function releaseMiniT2iSession(): Promise<void> {
+export async function releaseMiniT2iSession(): Promise<void> {
   await minit2iSession?.release().catch(() => undefined);
   minit2iSession = null;
   minit2iEngine = null;
+  minit2iWebGpuFailed = false;
 }
 
-async function ensureMiniT2iSession(
+export async function ensureMiniT2iSession(
   requestId: number,
   preferredEngine: InferenceEngine
 ): Promise<InferenceEngine> {
@@ -406,8 +565,11 @@ async function ensureMiniT2iSession(
     minit2iTokenizer = new T5Tokenizer(vocab);
   }
 
-  const targetEngine: InferenceEngine =
-    preferredEngine === "webgpu" && minit2iWebGpuFailed ? "wasm" : preferredEngine;
+  // Do not silently latch WebGPU failure across later runs when the user chooses WebGPU again.
+  if (preferredEngine === "webgpu") {
+    minit2iWebGpuFailed = false;
+  }
+  const targetEngine: InferenceEngine = preferredEngine;
 
   if (minit2iSession && minit2iEngine === targetEngine) {
     return minit2iEngine;
@@ -429,6 +591,7 @@ async function ensureMiniT2iSession(
   const attempts: InferenceEngine[] =
     targetEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
   let lastErr: unknown;
+  let webGpuErrorReason = "";
   for (const ep of attempts) {
     try {
       const session = await ort.InferenceSession.create(new Uint8Array(graphBuf), {
@@ -438,6 +601,12 @@ async function ensureMiniT2iSession(
       });
       if (targetEngine === "webgpu" && ep === "wasm") {
         minit2iWebGpuFailed = true;
+        postFallbackNotice(
+          requestId,
+          "minit2i",
+          webGpuErrorReason || "WebGPU session initialization failed",
+          "WebGPU initialization failed for MiniT2I; switched to CPU (WASM) mode for this run."
+        );
       }
       minit2iSession = session;
       minit2iEngine = ep;
@@ -446,6 +615,7 @@ async function ensureMiniT2iSession(
       lastErr = err;
       if (ep === "webgpu") {
         minit2iWebGpuFailed = true;
+        webGpuErrorReason = err instanceof Error ? err.message : String(err);
         continue;
       }
     }
@@ -552,13 +722,16 @@ async function handleMiniT2iGenerate(
   });
 }
 
-async function ensureSessions(
+export async function ensureSessions(
   requestId: number,
   preferredEngine: InferenceEngine
 ): Promise<InferenceEngine> {
   await releaseMiniT2iSession();
-  const targetEngine: InferenceEngine =
-    preferredEngine === "webgpu" && ditWebGpuFailed ? "wasm" : preferredEngine;
+  // Do not silently latch WebGPU failure across later runs when the user chooses WebGPU again.
+  if (preferredEngine === "webgpu") {
+    ditWebGpuFailed = false;
+  }
+  const targetEngine: InferenceEngine = preferredEngine;
   let effectiveEngine: InferenceEngine = targetEngine;
 
   if (!ditSession || ditEngine !== targetEngine) {
@@ -572,6 +745,12 @@ async function ensureSessions(
     const created = await createSessionWithFallback(ditBuf, targetEngine, "Nitro-E DiT");
     if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
       ditWebGpuFailed = true;
+      postFallbackNotice(
+        requestId,
+        "nitro-e",
+        created.fallbackReason ?? "WebGPU session initialization failed",
+        "WebGPU initialization failed for Nitro-E; switched to CPU (WASM) mode for this run."
+      );
     }
     ditSession = created.session;
     ditEngine = created.actualEngine;
@@ -594,6 +773,14 @@ async function ensureSessions(
       null
     );
     const created = await createSessionWithFallback(vaeBuf, effectiveEngine, "DC-AE MP16 Decoder");
+    if (effectiveEngine === "webgpu" && created.actualEngine === "wasm") {
+      postFallbackNotice(
+        requestId,
+        "nitro-e",
+        created.fallbackReason ?? "WebGPU decoder initialization failed",
+        "WebGPU decoder failed; switched DC-AE decode to CPU (WASM) mode for this run."
+      );
+    }
     vaeSession = created.session;
     vaeEngine = created.actualEngine;
   }
@@ -747,6 +934,12 @@ async function handleGenerate(
         // Guard against WebGPU FP16 driver bugs (e.g., all-zero or NaN shader output):
         // automatically retry the decode pass on WASM.
         if (decodeEngine === "webgpu" && isDegenerateImage(rawImage)) {
+          postFallbackNotice(
+            requestId,
+            "nitro-e",
+            "Degenerate WebGPU VAE output detected",
+            "WebGPU decoder produced invalid output; switched DC-AE decode to CPU (WASM) mode for this run."
+          );
           postProgress(
             requestId,
             "decoding",
@@ -868,24 +1061,44 @@ export function createNitroWorkerMessageHandler(runtime: NitroWorkerRuntime) {
   };
 }
 
-if (typeof self !== "undefined" && typeof self.postMessage === "function") {
-  self.onmessage = createNitroWorkerMessageHandler({
+export function resetNitroWorkerStateForTests(): void {
+  for (const controller of activeDownloadControllers.values()) {
+    controller.abort();
+  }
+  activeDownloadControllers.clear();
+  cancelledRequestIds.clear();
+  verifiedUrlsInSession.clear();
+  latestGenerateRequestId = 0;
+  cachedLut = null;
+  cachedVocab = null;
+  cachedTokVocab = null;
+  ditSession = null;
+  ditEngine = null;
+  vaeSession = null;
+  vaeEngine = null;
+  minit2iSession = null;
+  minit2iEngine = null;
+  minit2iTokenizer = null;
+  minit2iWebGpuFailed = false;
+  ditWebGpuFailed = false;
+}
+
+export function createDefaultNitroWorkerRuntime(): NitroWorkerRuntime {
+  return {
     enqueue: (task) => {
       commandQueue = enqueueCommand(task);
       return commandQueue;
     },
     cancel: (requestId) => {
-      cancelledRequestIds.add(requestId);
-      if (latestGenerateRequestId === requestId) {
-        latestGenerateRequestId = 0;
-      }
+      cancelNitroRequest(requestId);
     },
     markLatestGenerate: (requestId) => {
-      latestGenerateRequestId = requestId;
+      markLatestNitroGenerate(requestId);
     },
     clearSessions: async () => {
       await releaseNitroSessions();
       await releaseMiniT2iSession();
+      resetWebGpuFallbackFlags();
     },
     validatePrompt: async (requestId, prompt, model = DEFAULT_GENERATE_MODEL) => {
       if (model === "minit2i") {
@@ -938,8 +1151,8 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
         clearCancelledId(msg.requestId);
         return;
       }
+      const model = msg.model ?? DEFAULT_GENERATE_MODEL;
       try {
-        const model = msg.model ?? DEFAULT_GENERATE_MODEL;
         if (model === "minit2i") {
           await handleMiniT2iGenerate(
             msg.requestId,
@@ -959,16 +1172,29 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
           );
         }
       } catch (err) {
-        if (isCancelled(msg.requestId)) return;
+        if (isCancelled(msg.requestId) || isAbortLikeError(err)) {
+          return;
+        }
+        const code = classifyNitroWorkerError(err, msg.engine);
         const message = err instanceof Error ? err.message : String(err);
-        self.postMessage({
-          type: "error",
-          requestId: msg.requestId,
-          message
-        });
+        if (typeof self !== "undefined" && typeof self.postMessage === "function") {
+          self.postMessage({
+            type: "error",
+            requestId: msg.requestId,
+            code,
+            engine: msg.engine,
+            model,
+            message
+          });
+        }
       } finally {
+        activeDownloadControllers.delete(msg.requestId);
         clearCancelledId(msg.requestId);
       }
     }
-  });
+  };
+}
+
+if (typeof self !== "undefined" && typeof self.postMessage === "function") {
+  self.onmessage = createNitroWorkerMessageHandler(createDefaultNitroWorkerRuntime());
 }
