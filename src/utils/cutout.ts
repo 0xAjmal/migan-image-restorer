@@ -620,7 +620,32 @@ export const DEFAULT_CUTOUT_TRIM: CutoutTrimOptions = {
   padding: 24
 };
 
-export type CutoutCanvasPresetCategory = "marketplace" | "social" | "standard" | "custom";
+export type CutoutCanvasPresetCategory = "marketplace" | "social" | "standard" | "passport" | "custom";
+
+export interface PassportBiometricSpec {
+  /** Allowed head height (chin to crown) as a fraction of canvas height. */
+  headHeightRatioMin: number;
+  headHeightRatioMax: number;
+  targetHeadHeightRatio: number;
+  /** Allowed eye-line Y position measured from top edge (fraction of canvas height). */
+  eyeYMin: number;
+  eyeYMax: number;
+  targetEyeY: number;
+  /** Allowed crown Y position measured from top edge (fraction of canvas height). */
+  crownYMin: number;
+  crownYMax: number;
+  targetCrownY: number;
+  /** Target chin Y position measured from top edge (fraction of canvas height). */
+  chinYTarget: number;
+  /** Maximum horizontal eye-midpoint deviation from canvas center (fraction of canvas width). */
+  maxCenterOffsetXRatio: number;
+  /** Default compliant solid backdrop hex color applied on preset selection. */
+  defaultBackdropColor: string;
+  /** Allowed solid backdrop hex colors (lowercase) for compliance check. */
+  compliantBackdropColors: ReadonlyArray<string>;
+  /** Human-readable backdrop requirement label for the compliance checklist. */
+  backdropRequirementLabel: string;
+}
 
 export interface CutoutCanvasPresetDefinition {
   id: string;
@@ -634,6 +659,12 @@ export interface CutoutCanvasPresetDefinition {
   height?: number;
   ratioW?: number;
   ratioH?: number;
+  physicalLabel?: string;
+  physicalWidth?: number;
+  physicalHeight?: number;
+  unit?: "in" | "mm";
+  dpi?: number;
+  biometrics?: PassportBiometricSpec;
 }
 
 export const MIN_CUTOUT_CANVAS_EDGE = 1;
@@ -759,10 +790,142 @@ export const STANDARD_CANVAS_PRESETS: ReadonlyArray<CutoutCanvasPresetDefinition
   }
 ];
 
+export const PASSPORT_CANVAS_PRESETS: ReadonlyArray<CutoutCanvasPresetDefinition> = [
+  {
+    id: "id-us-passport",
+    label: "US Passport (2×2 in · 300 DPI)",
+    shortLabel: "US Passport",
+    stageLabel: "US Passport",
+    slug: "us-passport",
+    category: "passport",
+    aspectLabel: "1:1",
+    width: 600,
+    height: 600,
+    physicalLabel: "2×2 in",
+    physicalWidth: 2,
+    physicalHeight: 2,
+    unit: "in",
+    dpi: 300,
+    biometrics: {
+      headHeightRatioMin: 0.50,
+      headHeightRatioMax: 0.69,
+      targetHeadHeightRatio: 0.60,
+      eyeYMin: 0.3125,
+      eyeYMax: 0.4375,
+      targetEyeY: 0.39,
+      crownYMin: 0.06,
+      crownYMax: 0.19,
+      targetCrownY: 0.11,
+      chinYTarget: 0.71,
+      maxCenterOffsetXRatio: 0.07,
+      defaultBackdropColor: "#ffffff",
+      compliantBackdropColors: ["#ffffff", "#f5f4f0"],
+      backdropRequirementLabel: "Solid white backdrop"
+    }
+  },
+  {
+    id: "id-eu-passport",
+    label: "EU/UK Passport (35×45 mm · 300 DPI)",
+    shortLabel: "EU/UK",
+    stageLabel: "EU/UK Passport",
+    slug: "eu-uk-passport",
+    category: "passport",
+    aspectLabel: "7:9",
+    width: 413,
+    height: 531,
+    physicalLabel: "35×45 mm",
+    physicalWidth: 35,
+    physicalHeight: 45,
+    unit: "mm",
+    dpi: 300,
+    biometrics: {
+      headHeightRatioMin: 0.65,
+      headHeightRatioMax: 0.80,
+      targetHeadHeightRatio: 0.73,
+      eyeYMin: 0.36,
+      eyeYMax: 0.48,
+      targetEyeY: 0.42,
+      crownYMin: 0.06,
+      crownYMax: 0.16,
+      targetCrownY: 0.10,
+      chinYTarget: 0.83,
+      maxCenterOffsetXRatio: 0.07,
+      defaultBackdropColor: "#ffffff",
+      compliantBackdropColors: ["#ffffff", "#f5f4f0", "#e5e7eb"],
+      backdropRequirementLabel: "Solid light backdrop"
+    }
+  },
+  {
+    id: "id-india-passport",
+    label: "India Passport (51×51 mm · 300 DPI)",
+    shortLabel: "India",
+    stageLabel: "India Passport",
+    slug: "india-passport",
+    category: "passport",
+    aspectLabel: "1:1",
+    width: 600,
+    height: 600,
+    physicalLabel: "51×51 mm",
+    physicalWidth: 51,
+    physicalHeight: 51,
+    unit: "mm",
+    dpi: 300,
+    biometrics: {
+      headHeightRatioMin: 0.50,
+      headHeightRatioMax: 0.69,
+      targetHeadHeightRatio: 0.60,
+      eyeYMin: 0.32,
+      eyeYMax: 0.44,
+      targetEyeY: 0.39,
+      crownYMin: 0.06,
+      crownYMax: 0.19,
+      targetCrownY: 0.11,
+      chinYTarget: 0.71,
+      maxCenterOffsetXRatio: 0.07,
+      defaultBackdropColor: "#ffffff",
+      compliantBackdropColors: ["#ffffff", "#f5f4f0"],
+      backdropRequirementLabel: "Solid white backdrop"
+    }
+  },
+  {
+    id: "id-japan-passport",
+    label: "Japan Passport (35×45 mm · 300 DPI)",
+    shortLabel: "Japan",
+    stageLabel: "Japan Passport",
+    slug: "japan-passport",
+    category: "passport",
+    aspectLabel: "7:9",
+    width: 413,
+    height: 531,
+    physicalLabel: "35×45 mm",
+    physicalWidth: 35,
+    physicalHeight: 45,
+    unit: "mm",
+    dpi: 300,
+    biometrics: {
+      headHeightRatioMin: 0.71,
+      headHeightRatioMax: 0.80,
+      targetHeadHeightRatio: 0.75,
+      eyeYMin: 0.35,
+      eyeYMax: 0.47,
+      targetEyeY: 0.41,
+      crownYMin: 0.045,
+      crownYMax: 0.135,
+      targetCrownY: 0.09,
+      chinYTarget: 0.84,
+      maxCenterOffsetXRatio: 0.07,
+      defaultBackdropColor: "#ffffff",
+      compliantBackdropColors: ["#ffffff", "#f5f4f0", "#e5e7eb", "#dbeafe"],
+      backdropRequirementLabel: "Solid light backdrop"
+    }
+  }
+];
+
 export const CUTOUT_CANVAS_PRESETS: ReadonlyArray<CutoutCanvasPresetDefinition> = [
   ...MARKETPLACE_CANVAS_PRESETS,
   ...SOCIAL_CANVAS_PRESETS,
-  ...STANDARD_CANVAS_PRESETS
+  ...STANDARD_CANVAS_PRESETS,
+  ...PASSPORT_CANVAS_PRESETS
 ];
 
 /**

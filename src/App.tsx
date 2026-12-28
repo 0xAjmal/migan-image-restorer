@@ -263,6 +263,7 @@ import {
   matteToMaskCanvasRgba,
   MAX_CUTOUT_CANVAS_EDGE,
   MIN_CUTOUT_CANVAS_EDGE,
+  PASSPORT_CANVAS_PRESETS,
   refineAlphaMatte,
   resolveStandardRatioDimensions,
   SOCIAL_CANVAS_PRESETS,
@@ -281,6 +282,18 @@ import {
   type MaskHandoffSelection
 } from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
+import { prepareExportBlob } from "./utils/exportOps";
+import {
+  PASSPORT_BACKDROP_SWATCHES,
+  PRINT_SHEET_4X6_DPI,
+  computePassportAutoFrameTransform,
+  computePrintSheetLayout,
+  drawPassportBiometricGuides,
+  evaluatePassportCompliance,
+  getPassportPresetById,
+  renderPassportPrintSheet,
+  type PassportPresetDefinition
+} from "./utils/passportPhoto";
 import {
   faceOverlapsMask,
   hitTestDetectedFace,
@@ -1497,6 +1510,22 @@ export default function App() {
   const [cutoutCanvasHeight, setCutoutCanvasHeight] = useState<number>(0);
   const [cutoutCanvasWidthDraft, setCutoutCanvasWidthDraft] = useState<string>("");
   const [cutoutCanvasHeightDraft, setCutoutCanvasHeightDraft] = useState<string>("");
+  const [passportFaceState, setPassportFaceState] = useState<{
+    status: "idle" | "detecting" | "detected" | "no-face" | "multiple-faces" | "error";
+    face: DetectedFace | null;
+    faceCount: number;
+    sourceVersion: number;
+  }>({
+    status: "idle",
+    face: null,
+    faceCount: 0,
+    sourceVersion: -1
+  });
+  const passportFaceStateRef = useRef(passportFaceState);
+  passportFaceStateRef.current = passportFaceState;
+  const drawCutoutOverlayRef = useRef<(() => void) | null>(null);
+  const [passportPrintPreviewUrl, setPassportPrintPreviewUrl] = useState<string>("");
+  const [passportExportBusy, setPassportExportBusy] = useState(false);
   const [cutoutTransform, setCutoutTransform] = useState<CutoutTransformOptions>(() => ({ ...DEFAULT_CUTOUT_TRANSFORM }));
   const [cutoutOutline, setCutoutOutline] = useState<CutoutOutlineOptions>(() => ({ ...DEFAULT_CUTOUT_OUTLINE }));
   const [cutoutTrim, setCutoutTrim] = useState<CutoutTrimOptions>(() => ({ ...DEFAULT_CUTOUT_TRIM }));
@@ -3052,6 +3081,8 @@ export default function App() {
       setCutoutCanvasHeight(0);
       setCutoutCanvasWidthDraft("");
       setCutoutCanvasHeightDraft("");
+      setPassportFaceState({ status: "idle", face: null, faceCount: 0, sourceVersion: -1 });
+      setPassportPrintPreviewUrl("");
       setCutoutTransform({ ...DEFAULT_CUTOUT_TRANSFORM });
       setCutoutActive(false);
       setCutoutHasTouchup(false);
@@ -3129,9 +3160,11 @@ export default function App() {
         base.width = targetW;
         base.height = targetH;
       }
+      let overlayResized = false;
       if (overlayCanvas.current && (overlayCanvas.current.width !== targetW || overlayCanvas.current.height !== targetH)) {
         overlayCanvas.current.width = targetW;
         overlayCanvas.current.height = targetH;
+        overlayResized = true;
       }
 
       const baseCtx = base.getContext("2d", { willReadFrequently: true })!;
@@ -3149,6 +3182,9 @@ export default function App() {
         base.width,
         base.height
       );
+      if (overlayResized) {
+        drawCutoutOverlayRef.current?.();
+      }
     },
     []
   );
@@ -6890,9 +6926,127 @@ export default function App() {
     [cutoutCanvasPresetId, getCutoutSourceDimensions, getCutoutSubjectBounds, setMessage]
   );
 
+  const activePassportPreset = useMemo(
+    () => (cutoutActive ? getPassportPresetById(cutoutCanvasPresetId) : null),
+    [cutoutActive, cutoutCanvasPresetId]
+  );
+
+  const autoFramePassportFace = useCallback(
+    async (preset: PassportPresetDefinition, opts?: { forceDetect?: boolean }) => {
+      const srcCanvas = cutoutSourceCanvasRef.current;
+      if (!srcCanvas || !fileName) return;
+
+      const srcW = srcCanvas.width;
+      const srcH = srcCanvas.height;
+      const matteBounds = getCutoutSubjectBounds();
+      const currentVersion = sourceImageVersionRef.current;
+      const cached = passportFaceStateRef.current;
+
+      if (!opts?.forceDetect && cached.sourceVersion === currentVersion) {
+        if (cached.status === "detected" && cached.face) {
+          cutoutTransformManualRef.current = false;
+          setCutoutTransform(
+            computePassportAutoFrameTransform(cached.face, preset, srcW, srcH, preset.width, preset.height, matteBounds)
+          );
+          setMessage(`Framed face to ${preset.stageLabel} biometric guides.`);
+          return;
+        }
+        if (cached.status === "no-face" || cached.status === "multiple-faces") {
+          return;
+        }
+      }
+
+      if (busy) return;
+
+      const activeEngine = engine;
+      const activeDocId = docIdRef.current;
+      setInferenceError(null);
+      setBusy(true);
+      setStatus("loading");
+      setProgress(null);
+      setPassportFaceState({ status: "detecting", face: null, faceCount: 0, sourceVersion: currentVersion });
+      setMessage("Detecting face locally (~0.2 MB YuNet) for passport framing…");
+
+      const imgBuf = srcCanvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, srcW, srcH).data.buffer;
+      const ortPath = new URL("ort/", window.location.href).href;
+
+      await runSingleImageInference(
+        activeDocId,
+        {
+          operation: "face_detect",
+          defaultEngine: activeEngine,
+          defaultModelKey: "faceDetect",
+          handleAbort: true,
+          reportBannerError: true,
+          formatFailureMessage: detail => `Passport face detection failed: ${detail}`
+        },
+        async () => {
+          const res = await runFaceDetectTask(
+            {
+              type: "faceDetect",
+              ortPath,
+              engine: activeEngine,
+              width: srcW,
+              height: srcH,
+              imageRgba: imgBuf
+            },
+            [imgBuf]
+          );
+          if (docIdRef.current !== activeDocId || sourceImageVersionRef.current !== currentVersion) {
+            return;
+          }
+
+          setInferenceError(null);
+          setModelCacheRefreshToken(t => t + 1);
+          setStatus("ready");
+          setProgress(null);
+
+          if (res.faces.length === 1) {
+            const detected = res.faces[0];
+            setPassportFaceState({
+              status: "detected",
+              face: detected,
+              faceCount: 1,
+              sourceVersion: currentVersion
+            });
+            cutoutTransformManualRef.current = false;
+            setCutoutTransform(
+              computePassportAutoFrameTransform(detected, preset, srcW, srcH, preset.width, preset.height, matteBounds)
+            );
+            setMessage(`Auto-framed face to ${preset.stageLabel} guides (${preset.width}×${preset.height} px · 300 DPI).`);
+          } else if (res.faces.length === 0) {
+            setPassportFaceState({
+              status: "no-face",
+              face: null,
+              faceCount: 0,
+              sourceVersion: currentVersion
+            });
+            setMessage(`No face detected — align manually using the ${preset.stageLabel} guides.`);
+          } else {
+            setPassportFaceState({
+              status: "multiple-faces",
+              face: null,
+              faceCount: res.faces.length,
+              sourceVersion: currentVersion
+            });
+            setMessage(`Detected ${res.faces.length} faces — align manually using the ${preset.stageLabel} guides.`);
+          }
+        }
+      );
+    },
+    [busy, engine, fileName, getCutoutSubjectBounds, runSingleImageInference, setMessage]
+  );
+
   const handleSelectCutoutCanvasPreset = useCallback(
     (preset: CutoutCanvasPresetDefinition) => {
       const { w: srcW, h: srcH } = getCutoutSourceDimensions();
+      if (preset.category === "passport" && preset.width && preset.height && preset.biometrics) {
+        applyCutoutCanvasSize(preset.id, preset.width, preset.height, { category: "passport" });
+        setCutoutBackdrop("solid");
+        setCutoutSolidColor(preset.biometrics.defaultBackdropColor);
+        void autoFramePassportFace(preset as PassportPresetDefinition);
+        return;
+      }
       if (preset.width && preset.height) {
         applyCutoutCanvasSize(preset.id, preset.width, preset.height, { category: preset.category });
       } else if (preset.ratioW && preset.ratioH) {
@@ -6906,7 +7060,86 @@ export default function App() {
         applyCutoutCanvasSize(preset.id, resolved.width, resolved.height, { category: preset.category });
       }
     },
-    [applyCutoutCanvasSize, getCutoutSourceDimensions]
+    [applyCutoutCanvasSize, autoFramePassportFace, getCutoutSourceDimensions]
+  );
+
+  const exportPassportPhoto = useCallback(
+    async (kind: "single" | "sheet") => {
+      if (!activePassportPreset || !cutoutActive || passportExportBusy) return;
+      setPassportExportBusy(true);
+      try {
+        const fullRes = materializeFullResCutout(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
+        if (!fullRes) {
+          setMessage("Could not render passport photo for export.");
+          return;
+        }
+        const stem = (fileName || "passport-photo").replace(/\.[^.]+$/, "");
+        if (kind === "single") {
+          const prepared = await prepareExportBlob({
+            sourceCanvas: fullRes,
+            width: activePassportPreset.width,
+            height: activePassportPreset.height,
+            resizeMode: "fill",
+            bgColor: cutoutSolidColor || "#ffffff",
+            format: "image/png",
+            quality: 100,
+            dpi: activePassportPreset.dpi
+          });
+          const url = URL.createObjectURL(prepared.blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `${stem}-${activePassportPreset.slug}-${activePassportPreset.dpi}dpi.png`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          setMessage(
+            `Exported ${activePassportPreset.stageLabel} (${activePassportPreset.width}×${activePassportPreset.height} px · ${activePassportPreset.dpi} DPI).`
+          );
+        } else {
+          const { canvas: sheetCanvas, layout } = renderPassportPrintSheet(fullRes, activePassportPreset);
+          const prepared = await prepareExportBlob({
+            sourceCanvas: sheetCanvas,
+            width: layout.sheetWidth,
+            height: layout.sheetHeight,
+            resizeMode: "fill",
+            bgColor: "#ffffff",
+            format: "image/png",
+            quality: 100,
+            dpi: PRINT_SHEET_4X6_DPI
+          });
+          releaseCanvas(sheetCanvas);
+          const url = URL.createObjectURL(prepared.blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `${stem}-${activePassportPreset.slug}-4x6-print-sheet-${PRINT_SHEET_4X6_DPI}dpi.png`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          setMessage(
+            `Exported 4×6 print sheet (${layout.sheetWidth}×${layout.sheetHeight} px · ${layout.count} copies · ${PRINT_SHEET_4X6_DPI} DPI).`
+          );
+        }
+      } catch (err) {
+        setMessage(`Passport export failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setPassportExportBusy(false);
+      }
+    },
+    [
+      activePassportPreset,
+      cutoutActive,
+      cutoutDecontaminate,
+      cutoutFeather,
+      cutoutShiftEdge,
+      cutoutSolidColor,
+      cutoutThreshold,
+      fileName,
+      materializeFullResCutout,
+      passportExportBusy,
+      setMessage
+    ]
   );
 
   const commitCustomCutoutCanvasDimensions = useCallback(
@@ -6986,13 +7219,19 @@ export default function App() {
 
     const showTransformHandles = cutoutInteractionMode === "transform";
     const trim = cutoutTrimRef.current;
-    if (!showTransformHandles && !trim.enabled) return;
+    const passportPreset = getPassportPresetById(cutoutCanvasPresetId);
+    if (!showTransformHandles && !trim.enabled && !passportPreset) return;
 
     const renderedScale = Math.max(0.05, getOverlayRenderedScale());
     const invScale = 1 / renderedScale;
     const { corners, topMid, rotHandle } = computeCutoutOverlayMetrics(srcW, srcH, w, h, renderedScale);
 
     ctx.save();
+
+    // 0. Biometric framing guides for Passport & ID presets (overlay only — never exported)
+    if (passportPreset) {
+      drawPassportBiometricGuides(ctx, w, h, passportPreset, invScale);
+    }
 
     // 1. Dashed Trim to Subject preview frame
     if (trim.enabled) {
@@ -7099,7 +7338,52 @@ export default function App() {
     }
 
     ctx.restore();
-  }, [computeCutoutOverlayMetrics, cutoutActive, cutoutInteractionMode, getCutoutSourceDimensions, showResult, workspace]);
+  }, [computeCutoutOverlayMetrics, cutoutActive, cutoutCanvasPresetId, cutoutInteractionMode, getCutoutSourceDimensions, showResult, workspace]);
+  drawCutoutOverlayRef.current = drawCutoutOverlay;
+
+  useEffect(() => {
+    if (workspace !== "cutout" || !cutoutActive || !activePassportPreset || showResult) {
+      setPassportPrintPreviewUrl("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const base = imageCanvas.current;
+      if (!base || base.width <= 0 || base.height <= 0) return;
+      const thumbMax = 160;
+      const scale = Math.min(1, thumbMax / Math.max(base.width, base.height));
+      const thumb = document.createElement("canvas");
+      thumb.width = Math.max(1, Math.round(base.width * scale));
+      thumb.height = Math.max(1, Math.round(base.height * scale));
+      const tctx = thumb.getContext("2d");
+      if (!tctx) return;
+      tctx.fillStyle = "#ffffff";
+      tctx.fillRect(0, 0, thumb.width, thumb.height);
+      tctx.drawImage(base, 0, 0, thumb.width, thumb.height);
+      setPassportPrintPreviewUrl(thumb.toDataURL("image/jpeg", 0.78));
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [
+    workspace,
+    cutoutActive,
+    activePassportPreset,
+    showResult,
+    cutoutTransform,
+    cutoutBackdrop,
+    cutoutSolidColor,
+    cutoutGradientType,
+    cutoutGradientStart,
+    cutoutGradientEnd,
+    cutoutGradientAngle,
+    cutoutBlurRadius,
+    cutoutBgVersion,
+    cutoutFeather,
+    cutoutThreshold,
+    cutoutShiftEdge,
+    cutoutDecontaminate,
+    cutoutHasTouchup,
+    cutoutCanvasWidth,
+    cutoutCanvasHeight
+  ]);
 
   useEffect(() => {
     if (workspace === "cutout" && cutoutActive && !showResult) {
@@ -18861,7 +19145,12 @@ export default function App() {
                   className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
-                  <div className="insp-title">Canvas Size</div>
+                  <div className="cutout-card-head">
+                    <div className="insp-title">Canvas Size</div>
+                    {(cutoutCanvasCategory === "passport" || activePassportPreset) && (
+                      <span className="passport-dpi-badge">300 DPI</span>
+                    )}
+                  </div>
                   <div
                     className="cutout-canvas-tabs"
                     role="tablist"
@@ -18872,6 +19161,7 @@ export default function App() {
                         { id: "marketplace", label: "Marketplace" },
                         { id: "social", label: "Social" },
                         { id: "standard", label: "Standard" },
+                        { id: "passport", label: "Passport & ID" },
                         { id: "custom", label: "Custom" }
                       ] as const
                     ).map(tab => (
@@ -18883,6 +19173,7 @@ export default function App() {
                         className={`cutout-canvas-tab ${cutoutCanvasCategory === tab.id ? "active" : ""}`}
                         onClick={() => setCutoutCanvasCategory(tab.id)}
                         disabled={cutoutControlsDisabled}
+                        title={tab.label}
                       >
                         {tab.label}
                       </button>
@@ -18898,10 +19189,35 @@ export default function App() {
                           ? SOCIAL_CANVAS_PRESETS
                           : cutoutCanvasCategory === "standard"
                             ? STANDARD_CANVAS_PRESETS
-                            : [];
+                            : cutoutCanvasCategory === "passport"
+                              ? PASSPORT_CANVAS_PRESETS
+                              : [];
                     return (
                       <>
-                        {cutoutCanvasCategory !== "custom" && (
+                        {cutoutCanvasCategory === "passport" && (
+                          <div className="cutout-canvas-grid" role="group" aria-label="Passport and ID presets">
+                            {categoryPresets.map(preset => {
+                              const isActive = cutoutActive && cutoutCanvasPresetId === preset.id;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  className={`cutout-canvas-preset ${isActive ? "active" : ""}`}
+                                  aria-pressed={isActive}
+                                  onClick={() => handleSelectCutoutCanvasPreset(preset)}
+                                  disabled={cutoutControlsDisabled}
+                                >
+                                  <span>{preset.shortLabel}</span>
+                                  <span className="cutout-canvas-preset-dims">
+                                    {preset.physicalLabel ? `${preset.physicalLabel} · ` : ""}
+                                    {preset.width}×{preset.height}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                        {cutoutCanvasCategory !== "custom" && cutoutCanvasCategory !== "passport" && (
                           <div className="cutout-canvas-grid" role="group" aria-label="Canvas size presets">
                             <button
                               type="button"
@@ -18985,6 +19301,7 @@ export default function App() {
                             </button>
                           </div>
                         )}
+                        {cutoutCanvasCategory !== "passport" && (
                         <div className="cutout-canvas-dims-row">
                           <label className="cutout-canvas-dim-field">
                             <span>Width</span>
@@ -19049,15 +19366,82 @@ export default function App() {
                             />
                           </label>
                         </div>
+                        )}
                       </>
                     );
                   })()}
                 </div>
+                {activePassportPreset && (() => {
+                  const srcDims = getCutoutSourceDimensions();
+                  const activeDims = getActiveCutoutCanvasDimensions();
+                  const matteBounds = getCutoutSubjectBounds();
+                  const activeFace =
+                    passportFaceState.sourceVersion === sourceImageVersionRef.current &&
+                    passportFaceState.status === "detected"
+                      ? passportFaceState.face
+                      : null;
+                  const compliance = evaluatePassportCompliance({
+                    preset: activePassportPreset,
+                    face: activeFace,
+                    matteBounds,
+                    srcW: srcDims.w,
+                    srcH: srcDims.h,
+                    outW: activeDims.w,
+                    outH: activeDims.h,
+                    transform: cutoutTransform,
+                    backdropMode: cutoutBackdrop,
+                    backdropSolidColor: cutoutSolidColor
+                  });
+                  const isDetecting = passportFaceState.status === "detecting";
+                  return (
+                    <div
+                      className="insp-section passport-framing-section"
+                      aria-disabled={cutoutControlsDisabled || undefined}
+                    >
+                      <div className="insp-title">Passport Framing</div>
+                      <button
+                        type="button"
+                        className="subtle full-btn passport-autoframe-btn"
+                        onClick={() => void autoFramePassportFace(activePassportPreset, { forceDetect: !activeFace })}
+                        disabled={cutoutControlsDisabled || isDetecting}
+                      >
+                        {isDetecting ? "Detecting face locally…" : "Auto-Frame Face"}
+                      </button>
+                      <ul className="passport-compliance-list" aria-label="Passport framing compliance checks">
+                        {compliance.checks.map(check => (
+                          <li key={check.id} className={`passport-check-item status-${check.status}`}>
+                            <span className="passport-check-icon" aria-hidden="true">
+                              {check.status === "pass" ? "✓" : check.status === "warn" ? "!" : "○"}
+                            </span>
+                            <span>{check.label}</span>
+                          </li>
+                        ))}
+                      </ul>
+                      {passportFaceState.sourceVersion === sourceImageVersionRef.current &&
+                        passportFaceState.status === "no-face" && (
+                          <small className="hint-text">
+                            No face detected — drag or adjust Subject Transform below to align with the guides.
+                          </small>
+                        )}
+                      {passportFaceState.sourceVersion === sourceImageVersionRef.current &&
+                        passportFaceState.status === "multiple-faces" && (
+                          <small className="hint-text">
+                            Detected {passportFaceState.faceCount} faces — align the subject manually using the guides.
+                          </small>
+                        )}
+                    </div>
+                  );
+                })()}
                 <div
                   className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
-                  <div className="insp-title">Backdrop</div>
+                  <div className="cutout-card-head">
+                    <div className="insp-title">Backdrop</div>
+                    {activePassportPreset && cutoutBackdrop === "solid" && (
+                      <span className="passport-solid-pill">Solid</span>
+                    )}
+                  </div>
                   <div className="cutout-backdrop-grid">
                     {(["transparent", "solid", "gradient", "image", "blur"] as CutoutBackdropMode[]).map(mode => (
                       <button
@@ -19082,6 +19466,30 @@ export default function App() {
                   </div>
                   {cutoutBackdrop === "solid" && (
                     <div className="cutout-mode-panel">
+                      {activePassportPreset && (
+                        <div className="passport-swatch-grid" role="group" aria-label="Passport solid backdrop swatches">
+                          {PASSPORT_BACKDROP_SWATCHES.map(swatch => {
+                            const isSelected = cutoutSolidColor.toLowerCase() === swatch.hex;
+                            return (
+                              <button
+                                key={swatch.id}
+                                type="button"
+                                className={`passport-swatch-btn ${isSelected ? "active" : ""}`}
+                                aria-pressed={isSelected}
+                                onClick={() => setCutoutSolidColor(swatch.hex)}
+                                disabled={cutoutControlsDisabled}
+                              >
+                                <span
+                                  className="passport-swatch-chip"
+                                  style={{ backgroundColor: swatch.hex }}
+                                  aria-hidden="true"
+                                />
+                                <span className="passport-swatch-label">{swatch.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                       <div className="cutout-solid-presets">
                         <button
                           type="button"
@@ -19385,6 +19793,63 @@ export default function App() {
                     })()}
                   </div>
                 </div>
+
+                {activePassportPreset && (() => {
+                  const layout = computePrintSheetLayout(activePassportPreset.width, activePassportPreset.height);
+                  return (
+                    <div
+                      className="insp-section passport-sheet-section"
+                      aria-disabled={cutoutControlsDisabled || undefined}
+                    >
+                      <div className="cutout-card-head">
+                        <div className="insp-title">4×6 Print Sheet</div>
+                        <span className="passport-dpi-badge">{layout.count} photos</span>
+                      </div>
+                      <div className="passport-sheet-preview-card" aria-label={`4x6 print sheet preview with ${layout.count} photos`}>
+                        <div
+                          className="passport-sheet-preview-grid"
+                          style={{ gridTemplateColumns: `repeat(${layout.rows}, minmax(0, 1fr))` }}
+                        >
+                          {layout.tiles.map((_, idx) => (
+                            <div
+                              key={idx}
+                              className="passport-sheet-tile"
+                              style={{ aspectRatio: `${activePassportPreset.width} / ${activePassportPreset.height}` }}
+                            >
+                              {passportPrintPreviewUrl ? (
+                                <img src={passportPrintPreviewUrl} alt="" className="passport-sheet-tile-img" />
+                              ) : (
+                                <span className="passport-sheet-tile-placeholder" />
+                              )}
+                              <span className="passport-crop-mark tl" aria-hidden="true" />
+                              <span className="passport-crop-mark tr" aria-hidden="true" />
+                              <span className="passport-crop-mark bl" aria-hidden="true" />
+                              <span className="passport-crop-mark br" aria-hidden="true" />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="passport-export-actions">
+                        <button
+                          type="button"
+                          className="subtle full-btn"
+                          onClick={() => void exportPassportPhoto("single")}
+                          disabled={cutoutControlsDisabled || passportExportBusy}
+                        >
+                          Export Single Photo
+                        </button>
+                        <button
+                          type="button"
+                          className="primary full-btn"
+                          onClick={() => void exportPassportPhoto("sheet")}
+                          disabled={cutoutControlsDisabled || passportExportBusy}
+                        >
+                          {passportExportBusy ? "Exporting…" : "Export 4×6 Print Sheet"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 <div
                   className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
