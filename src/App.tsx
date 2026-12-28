@@ -18,6 +18,7 @@ import {
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
 import { SrOnly } from "./components/SrOnly";
 import { resolveReturnFocusTarget } from "./utils/focusTrap";
+import { computeHorizontalScrollCueState } from "./utils/navScrollCue";
 import { usePopoverDismiss } from "./utils/usePopoverDismiss";
 
 const ImportOptionsModal = lazy(() => import("./components/ImportOptionsModal"));
@@ -1038,6 +1039,14 @@ export default function App() {
   const [mobileToolbarMenuOpen, setMobileToolbarMenuOpen] = useState(false);
   const mobileToolbarMenuRef = useRef<HTMLDivElement>(null);
   const mobileToolbarTriggerRef = useRef<HTMLButtonElement>(null);
+  const [secondaryToolbarMenuOpen, setSecondaryToolbarMenuOpen] = useState(false);
+  const secondaryToolbarMenuRef = useRef<HTMLDivElement>(null);
+  const secondaryToolbarTriggerRef = useRef<HTMLButtonElement>(null);
+  const navTabsRef = useRef<HTMLElement>(null);
+  const [navScrollState, setNavScrollState] = useState({
+    canScrollLeft: false,
+    canScrollRight: false
+  });
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projectBusyId, setProjectBusyId] = useState<string | null>(null);
   const [importingArchive, setImportingArchive] = useState(false);
@@ -1097,7 +1106,11 @@ export default function App() {
   const closeMetadataInspector = useCallback((restoreFocus = false) => {
     setShowMetadataInspector(false);
     if (restoreFocus) {
-      resolveReturnFocusTarget(metadataTriggerRef.current)?.focus();
+      const preferredTrigger =
+        metadataTriggerRef.current && metadataTriggerRef.current.offsetParent !== null
+          ? metadataTriggerRef.current
+          : mobileToolbarTriggerRef.current;
+      resolveReturnFocusTarget(preferredTrigger)?.focus();
     }
   }, []);
   const dismissMetadataInspector = useCallback(() => {
@@ -14106,6 +14119,69 @@ export default function App() {
     };
   }, [mobileToolbarMenuOpen]);
 
+  useEffect(() => {
+    if (!secondaryToolbarMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (secondaryToolbarMenuRef.current && !secondaryToolbarMenuRef.current.contains(event.target as Node)) {
+        setSecondaryToolbarMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSecondaryToolbarMenuOpen(false);
+        secondaryToolbarTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [secondaryToolbarMenuOpen]);
+
+  const updateNavScrollState = useCallback(() => {
+    const el = navTabsRef.current;
+    if (!el) return;
+    const next = computeHorizontalScrollCueState({
+      scrollLeft: el.scrollLeft,
+      clientWidth: el.clientWidth,
+      scrollWidth: el.scrollWidth
+    });
+    setNavScrollState(prev =>
+      prev.canScrollLeft === next.canScrollLeft && prev.canScrollRight === next.canScrollRight
+        ? prev
+        : next
+    );
+  }, []);
+
+  useEffect(() => {
+    const el = navTabsRef.current;
+    if (!el) return;
+    updateNavScrollState();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(updateNavScrollState);
+      observer.observe(el);
+    }
+    window.addEventListener("resize", updateNavScrollState);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", updateNavScrollState);
+    };
+  }, [updateNavScrollState]);
+
+  useEffect(() => {
+    const el = navTabsRef.current;
+    if (!el) return;
+    if (el.scrollWidth > el.clientWidth + 2) {
+      const activeBtn = el.querySelector<HTMLButtonElement>(".nav-tab.active");
+      activeBtn?.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "center" });
+    }
+    updateNavScrollState();
+  }, [workspace, updateNavScrollState]);
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -14122,28 +14198,58 @@ export default function App() {
             <span aria-hidden="true">LOCAL IMAGE EDITOR · ON-DEVICE AI</span>
           </div>
         </button>
-        <nav className="nav-tabs" aria-label="Workspace modes">
-          {(["restore", "edit", "expand", "enhance", "cutout", "generate", "batch", "collage"] as WorkspaceTab[]).map(tab => {
-            const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;
-            return (
-              <button
-                key={tab}
-                className={`nav-tab ${workspace === tab ? "active" : ""}`}
-                onClick={() => requestWorkspaceSwitch(tab)}
-                disabled={anyBusy}
-                title={showEditPendingDot ? "Edit (unapplied Color & Tone adjustments)" : undefined}
-              >
-                {getWorkspaceTabLabel(tab)}
-                {showEditPendingDot && (
-                  <>
-                    <span className="nav-tab-dot" aria-hidden="true" />
-                    <span className="sr-only"> (unapplied adjustments)</span>
-                  </>
-                )}
-              </button>
-            );
-          })}
-        </nav>
+        <div
+          className="nav-tabs-wrap"
+          data-scroll-left={navScrollState.canScrollLeft ? "true" : "false"}
+          data-scroll-right={navScrollState.canScrollRight ? "true" : "false"}
+        >
+          <nav
+            ref={navTabsRef}
+            className="nav-tabs"
+            aria-label="Workspace modes"
+            onScroll={updateNavScrollState}
+          >
+            {(["restore", "edit", "expand", "enhance", "cutout", "generate", "batch", "collage"] as WorkspaceTab[]).map(tab => {
+              const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;
+              return (
+                <button
+                  key={tab}
+                  className={`nav-tab ${workspace === tab ? "active" : ""}`}
+                  onClick={() => requestWorkspaceSwitch(tab)}
+                  onFocus={event => {
+                    const nav = navTabsRef.current;
+                    if (nav && nav.scrollWidth > nav.clientWidth + 2) {
+                      event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+                      updateNavScrollState();
+                    }
+                  }}
+                  disabled={anyBusy}
+                  title={showEditPendingDot ? "Edit (unapplied Color & Tone adjustments)" : undefined}
+                >
+                  {getWorkspaceTabLabel(tab)}
+                  {showEditPendingDot && (
+                    <>
+                      <span className="nav-tab-dot" aria-hidden="true" />
+                      <span className="sr-only"> (unapplied adjustments)</span>
+                    </>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+          <span
+            className={`nav-tabs-fade nav-tabs-fade--left${navScrollState.canScrollLeft ? " visible" : ""}`}
+            aria-hidden="true"
+          >
+            ‹
+          </span>
+          <span
+            className={`nav-tabs-fade nav-tabs-fade--right${navScrollState.canScrollRight ? " visible" : ""}`}
+            aria-hidden="true"
+          >
+            ›
+          </span>
+        </div>
         <div className="topbar-right">
           {(() => {
             const helpHint = formatCharacterShortcutHint("?", singleKeyShortcutMode);
@@ -14426,12 +14532,80 @@ export default function App() {
           ) : (
             <div className="file-control">
               <button className="primary toolbar-open-btn" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
-              <button className="subtle toolbar-desktop-only" onClick={() => void handlePasteImage()} disabled={busy} title={`Paste image from clipboard (${primaryMod}+V)`}>Paste</button>
+              <div className="toolbar-secondary-wrap toolbar-desktop-only" ref={secondaryToolbarMenuRef}>
+                <button
+                  ref={secondaryToolbarTriggerRef}
+                  type="button"
+                  className={`subtle small-btn toolbar-secondary-btn${secondaryToolbarMenuOpen ? " active" : ""}`}
+                  aria-haspopup="menu"
+                  aria-expanded={secondaryToolbarMenuOpen}
+                  aria-controls="toolbar-secondary-menu"
+                  title="Paste image, Add to Batch, or Add to Collage"
+                  onClick={() => setSecondaryToolbarMenuOpen(open => !open)}
+                >
+                  <span>More</span>
+                  <span className="toolbar-secondary-caret" aria-hidden="true">▾</span>
+                </button>
+                {secondaryToolbarMenuOpen && (
+                  <div
+                    id="toolbar-secondary-menu"
+                    className="toolbar-overflow-menu toolbar-secondary-menu"
+                    role="menu"
+                    aria-label="More file actions"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="toolbar-overflow-item"
+                      disabled={busy}
+                      title={`Paste image from clipboard (${primaryMod}+V)`}
+                      onClick={() => {
+                        setSecondaryToolbarMenuOpen(false);
+                        void handlePasteImage();
+                      }}
+                    >
+                      <span>Paste image</span>
+                      <span className="toolbar-menu-kbd" aria-hidden="true">{primaryMod}+V</span>
+                    </button>
+                    {fileName && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={busy || batchRunning || addingToBatch}
+                          title="Append current Studio image to the batch queue"
+                          onClick={() => {
+                            setSecondaryToolbarMenuOpen(false);
+                            void handleAddStudioToBatch();
+                          }}
+                        >
+                          <span>Add to Batch</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={busy || addingToCollage || collageItems.length >= COLLAGE_MAX_IMAGES}
+                          title="Append current Studio canvas to the Collage tray"
+                          onClick={() => {
+                            setSecondaryToolbarMenuOpen(false);
+                            void handleAddStudioToCollage();
+                          }}
+                        >
+                          <span>Add to Collage</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+              <button className="subtle toolbar-desktop-only toolbar-wide-only" onClick={() => void handlePasteImage()} disabled={busy} title={`Paste image from clipboard (${primaryMod}+V)`}>Paste</button>
               {fileName && (
                 <>
                   <button
                     type="button"
-                    className="subtle toolbar-desktop-only"
+                    className="subtle toolbar-desktop-only toolbar-wide-only"
                     onClick={() => void handleAddStudioToBatch()}
                     disabled={busy || batchRunning || addingToBatch}
                     title="Append current Studio image to the batch queue"
@@ -14440,7 +14614,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    className="subtle toolbar-desktop-only"
+                    className="subtle toolbar-desktop-only toolbar-wide-only"
                     onClick={() => void handleAddStudioToCollage()}
                     disabled={busy || addingToCollage || collageItems.length >= COLLAGE_MAX_IMAGES}
                     title="Append current Studio canvas to the Collage tray"
@@ -14511,7 +14685,7 @@ export default function App() {
                       <button
                         ref={metadataTriggerRef}
                         type="button"
-                        className={`metadata-trigger-btn${showMetadataInspector ? " active" : ""}`}
+                        className={`metadata-trigger-btn toolbar-desktop-only${showMetadataInspector ? " active" : ""}`}
                         aria-expanded={showMetadataInspector}
                         aria-controls="metadata-inspector-popover"
                         aria-label="Inspect image metadata"
@@ -14618,6 +14792,7 @@ export default function App() {
                     void handleRestoreSnapshot(id);
                   }}
                   onDeleteSnapshot={handleDeleteSnapshot}
+                  fallbackFocusRef={mobileToolbarTriggerRef}
                 />
               </>
             )}
@@ -14696,6 +14871,23 @@ export default function App() {
                         </button>
                       </>
                     )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="toolbar-overflow-item"
+                      disabled={!fileName}
+                      onClick={() => {
+                        setMobileToolbarMenuOpen(false);
+                        setShowMetadataInspector(true);
+                      }}
+                    >
+                      <span className="toolbar-overflow-item-label">
+                        {sourceMetadata?.summary.hasGps && (
+                          <span className="metadata-trigger-dot" aria-hidden="true" />
+                        )}
+                        Metadata
+                      </span>
+                    </button>
                     <button
                       type="button"
                       role="menuitem"

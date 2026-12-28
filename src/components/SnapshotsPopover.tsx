@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import {
   MAX_PROJECT_SNAPSHOTS,
   type ProjectSnapshot
@@ -81,6 +81,7 @@ export interface SnapshotsPopoverProps {
   onCompareSnapshot: (id: string) => void;
   onRestoreSnapshot: (id: string) => void;
   onDeleteSnapshot: (id: string) => void;
+  fallbackFocusRef?: RefObject<HTMLButtonElement | null>;
 }
 
 export function SnapshotsPopover({
@@ -99,7 +100,8 @@ export function SnapshotsPopover({
   onTogglePinSnapshot,
   onCompareSnapshot,
   onRestoreSnapshot,
-  onDeleteSnapshot
+  onDeleteSnapshot,
+  fallbackFocusRef
 }: SnapshotsPopoverProps) {
   const [creating, setCreating] = useState(false);
   const [draftName, setDraftName] = useState("");
@@ -158,7 +160,11 @@ export function SnapshotsPopover({
         setRenamingId(null);
       } else {
         onOpenChange(false);
-        triggerRef.current?.focus();
+        if (triggerRef.current && triggerRef.current.offsetParent !== null) {
+          triggerRef.current.focus();
+        } else {
+          fallbackFocusRef?.current?.focus();
+        }
       }
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -167,7 +173,7 @@ export function SnapshotsPopover({
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [open, creating, renamingId, onOpenChange]);
+  }, [open, creating, renamingId, onOpenChange, fallbackFocusRef]);
 
   const sorted = sortSnapshotsReverseChrono(snapshots);
   const atCap = snapshots.length >= MAX_PROJECT_SNAPSHOTS;
