@@ -49,6 +49,9 @@ const VALID_TOOLS = new Set<EditorTool>([
   "colorRange",
   "clone",
   "heal",
+  "dodge",
+  "burn",
+  "sponge",
   "dustScratch",
   "hand"
 ]);
@@ -87,6 +90,9 @@ const SLUG_ALIASES: Record<string, RouteCommand> = {
   "dust-scratches": { workspace: "restore", tool: "dustScratch" },
   clone: { workspace: "restore", tool: "clone" },
   heal: { workspace: "restore", tool: "heal" },
+  dodge: { workspace: "restore", tool: "dodge" },
+  burn: { workspace: "restore", tool: "burn" },
+  sponge: { workspace: "restore", tool: "sponge" },
   edit: { workspace: "edit" },
   crop: { workspace: "edit", editSection: "crop" },
   resize: { workspace: "edit", editSection: "resize" },

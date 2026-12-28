@@ -11,7 +11,10 @@ export type EditorTool =
   | "hand"
   | "dustScratch"
   | "clone"
-  | "heal";
+  | "heal"
+  | "dodge"
+  | "burn"
+  | "sponge";
 export type ZoomShortcutAction = "in" | "out" | "fit" | "actual";
 export type CropShortcutAction =
   | "swap-orientation"
@@ -50,7 +53,10 @@ export const TOOL_SHORTCUT_KEYS: Record<EditorTool, string> = {
   hand: "H",
   dustScratch: "D",
   clone: "S",
-  heal: "J"
+  heal: "J",
+  dodge: "G",
+  burn: "U",
+  sponge: "P"
 };
 
 const KEY_TO_TOOL: Record<string, EditorTool> = {
@@ -64,7 +70,10 @@ const KEY_TO_TOOL: Record<string, EditorTool> = {
   h: "hand",
   d: "dustScratch",
   s: "clone",
-  j: "heal"
+  j: "heal",
+  g: "dodge",
+  u: "burn",
+  p: "sponge"
 };
 
 const CODE_TO_TOOL: Record<string, EditorTool> = {
@@ -77,7 +86,10 @@ const CODE_TO_TOOL: Record<string, EditorTool> = {
   KeyC: "colorRange",
   KeyH: "hand",
   KeyS: "clone",
-  KeyJ: "heal"
+  KeyJ: "heal",
+  KeyG: "dodge",
+  KeyU: "burn",
+  KeyP: "sponge"
 };
 
 function resolveShortcutStorage(storage?: ShortcutStorageLike | null): ShortcutStorageLike | null {
@@ -200,7 +212,7 @@ export interface UndoRedoRoutingContext {
 }
 
 export function isRetouchTool(tool?: EditorTool): boolean {
-  return tool === "clone" || tool === "heal";
+  return tool === "clone" || tool === "heal" || tool === "dodge" || tool === "burn" || tool === "sponge";
 }
 
 export function isEditableTarget(el: Element | null | undefined): boolean {
