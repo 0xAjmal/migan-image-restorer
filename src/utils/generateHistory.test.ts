@@ -1,13 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
+  GENERATE_UPSCALE_FACTORS,
   MAX_GENERATE_HISTORY,
   appendGenerateHistory,
   computeVariationProgressPct,
   computeVariationSeeds,
+  formatGenerateDownloadFilename,
+  formatResolutionBadge,
   formatVariationProgressMessage,
   getBatchHistoryItems,
+  getItemUpscaleFactor,
+  getSpanModelKeyForFactor,
+  getTargetResolution,
   removeGenerateHistoryItem,
+  sanitizeGenerateUpscaleFactor,
   sanitizeVariationCount,
+  updateGenerateHistoryItem,
   type GenerateHistoryItem,
   type VariationCount
 } from "./generateHistory";
@@ -179,5 +187,56 @@ describe("generateHistory", () => {
     expect(p1).toBeGreaterThan(p0);
     expect(p2).toBeGreaterThan(p1);
     expect(p2).toBeLessThanOrEqual(99);
+  });
+
+  it("sanitizes upscale factors, maps SPAN models, formats badges and filenames, and updates history items in place", () => {
+    expect(GENERATE_UPSCALE_FACTORS).toEqual([1, 2, 4]);
+    expect(sanitizeGenerateUpscaleFactor(1)).toBe(1);
+    expect(sanitizeGenerateUpscaleFactor(2)).toBe(2);
+    expect(sanitizeGenerateUpscaleFactor(4)).toBe(4);
+    expect(sanitizeGenerateUpscaleFactor(3)).toBe(2);
+    expect(sanitizeGenerateUpscaleFactor(8)).toBe(4);
+    expect(sanitizeGenerateUpscaleFactor("2")).toBe(2);
+    expect(sanitizeGenerateUpscaleFactor(undefined)).toBe(1);
+
+    expect(getSpanModelKeyForFactor(2)).toBe("span2x");
+    expect(getSpanModelKeyForFactor(4)).toBe("span4x");
+    expect(getTargetResolution(512, 1)).toBe(512);
+    expect(getTargetResolution(512, 2)).toBe(1024);
+    expect(getTargetResolution(512, 4)).toBe(2048);
+
+    expect(getItemUpscaleFactor({ width: 512, height: 512 })).toBe(1);
+    expect(getItemUpscaleFactor({ width: 1024, height: 1024 })).toBe(2);
+    expect(getItemUpscaleFactor({ width: 2048, height: 2048 })).toBe(4);
+    expect(getItemUpscaleFactor({ width: 512, height: 512, upscaleFactor: 2 })).toBe(2);
+
+    expect(formatResolutionBadge(512, 512)).toBe("512px");
+    expect(formatResolutionBadge(1024, 1024)).toBe("1024px");
+    expect(formatResolutionBadge(2048, 2048)).toBe("2048px");
+
+    expect(formatGenerateDownloadFilename("minit2i", 42, 1)).toBe("minit2i-42.png");
+    expect(formatGenerateDownloadFilename("minit2i", 42, 2)).toBe("minit2i-42-2x.png");
+    expect(formatGenerateDownloadFilename("nitro-e", 99, 4)).toBe("nitro-e-99-4x.png");
+
+    const a = makeHistoryItem({ id: "a", seed: 42 });
+    const b = makeHistoryItem({ id: "b", seed: 43 });
+    const history = [b, a];
+    const res = updateGenerateHistoryItem(history, "a", item => ({
+      ...item,
+      width: 1024,
+      height: 1024,
+      upscaleFactor: 2,
+      objectUrl: "blob:upscaled-a"
+    }));
+    expect(res.previous?.objectUrl).toBe("blob:test-a");
+    expect(res.updated?.width).toBe(1024);
+    expect(res.updated?.upscaleFactor).toBe(2);
+    expect(res.nextHistory.map(i => i.id)).toEqual(["b", "a"]);
+    expect(res.nextHistory[1].objectUrl).toBe("blob:upscaled-a");
+
+    const missing = updateGenerateHistoryItem(history, "missing", item => item);
+    expect(missing.previous).toBeNull();
+    expect(missing.updated).toBeNull();
+    expect(missing.nextHistory).toBe(history);
   });
 });

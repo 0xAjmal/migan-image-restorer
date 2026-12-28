@@ -10,6 +10,10 @@ import {
   hasStyleInPrompt,
   toggleStyleInPrompt
 } from "../utils/nitroConfig";
+import {
+  embedPngParametersBlob,
+  readPngTextChunks
+} from "../utils/pngMetadata";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import {
   GENERATE_HANDOFF_ACTIONS,
@@ -60,6 +64,11 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain(">1</button>");
     expect(html).toContain(">2</button>");
     expect(html).toContain(">4</button>");
+    expect(html).toContain("Output Upscale");
+    expect(html).toContain('aria-label="Output upscale"');
+    expect(html).toContain(">Off (512px)</button>");
+    expect(html).toContain(">2× (1024px)</button>");
+    expect(html).toContain(">4× (2048px)</button>");
     expect(html).not.toContain('data-testid="generate-history-strip"');
     expect(html).not.toContain('aria-label="Canvas view mode"');
 
@@ -114,10 +123,13 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("SESSION HISTORY (4)");
     expect(html).toContain("Reuse Prompt &amp; Seed");
     expect(html).toContain('role="toolbar"');
-    expect(html).toContain(">Upscale</button>");
+    expect(html).toContain(">Upscale 2×</button>");
+    expect(html).toContain(">Upscale 4×</button>");
+    expect(html).toContain(">Open in Enhance</button>");
     expect(html).toContain(">Edit</button>");
     expect(html).toContain(">Copy</button>");
     expect(html).toContain(">Download PNG</button>");
+    expect(html).toContain(">512px</span>");
     expect(html).toContain('aria-label="Remove Seed 42 from history"');
   });
 
@@ -232,31 +244,32 @@ describe("GenerateWorkspace", () => {
 describe("GENERATE_HANDOFF_ACTIONS", () => {
   it("exposes all five workspace handoff targets mapped to WORKSPACE_TAB_LABELS", () => {
     expect(GENERATE_HANDOFF_ACTIONS.map(action => action.label)).toEqual([
-      "Upscale",
       "Outpaint",
       "Cutout",
       "Edit",
+      "Open in Enhance",
       "Restore"
     ]);
     expect(GENERATE_HANDOFF_ACTIONS.map(action => action.tab)).toEqual([
-      "enhance",
       "expand",
       "cutout",
       "edit",
+      "enhance",
       "restore"
     ]);
     for (const action of GENERATE_HANDOFF_ACTIONS) {
       expect(action.workspaceLabel).toBe(WORKSPACE_TAB_LABELS[action.tab]);
     }
-    expect(GENERATE_HANDOFF_ACTIONS[0].accent).toBe(true);
   });
 });
 
 describe("GenerateHandoffDock", () => {
-  it("renders all five handoff buttons plus Copy and Download PNG in an accessible toolbar", () => {
+  it("renders in-place Upscale 2x/4x buttons, five handoff buttons including Open in Enhance, plus Copy and Download PNG in an accessible toolbar", () => {
     const html = renderToStaticMarkup(
       <GenerateHandoffDock
         onHandoff={() => {}}
+        onUpscale={() => {}}
+        currentUpscaleFactor={1}
         onCopy={() => {}}
         onDownload={() => {}}
         copyState="idle"
@@ -266,10 +279,12 @@ describe("GenerateHandoffDock", () => {
 
     expect(html).toContain('role="toolbar"');
     expect(html).toContain('aria-label="Post-generation actions"');
-    expect(html).toContain(">Upscale</button>");
+    expect(html).toContain(">Upscale 2×</button>");
+    expect(html).toContain(">Upscale 4×</button>");
     expect(html).toContain(">Outpaint</button>");
     expect(html).toContain(">Cutout</button>");
     expect(html).toContain(">Edit</button>");
+    expect(html).toContain(">Open in Enhance</button>");
     expect(html).toContain(">Restore</button>");
     expect(html).toContain(">Copy</button>");
     expect(html).toContain(">Download PNG</button>");
@@ -277,6 +292,53 @@ describe("GenerateHandoffDock", () => {
     expect(html).toContain("generate-handoff-divider");
     expect(html).not.toContain('role="status"');
     expect(html).not.toContain('role="alert"');
+  });
+
+  it("disables Upscale 2x with checkmark when already at 2x and disables both when at 4x or busy", () => {
+    const at2x = renderToStaticMarkup(
+      <GenerateHandoffDock
+        onHandoff={() => {}}
+        onUpscale={() => {}}
+        currentUpscaleFactor={2}
+        onCopy={() => {}}
+        onDownload={() => {}}
+        copyState="idle"
+        copyError={null}
+      />
+    );
+    expect(at2x).toMatch(/disabled=""[^>]*>✓ Upscale 2×<\/button>/);
+    expect(at2x).toContain(">Upscale 4×</button>");
+    expect(at2x).not.toMatch(/disabled=""[^>]*>Upscale 4×<\/button>/);
+
+    const at4x = renderToStaticMarkup(
+      <GenerateHandoffDock
+        onHandoff={() => {}}
+        onUpscale={() => {}}
+        currentUpscaleFactor={4}
+        onCopy={() => {}}
+        onDownload={() => {}}
+        copyState="idle"
+        copyError={null}
+      />
+    );
+    expect(at4x).toMatch(/disabled=""[^>]*>Upscale 2×<\/button>/);
+    expect(at4x).toMatch(/disabled=""[^>]*>✓ Upscale 4×<\/button>/);
+
+    const busy = renderToStaticMarkup(
+      <GenerateHandoffDock
+        onHandoff={() => {}}
+        onUpscale={() => {}}
+        currentUpscaleFactor={1}
+        upscalingFactor={2}
+        busy={true}
+        onCopy={() => {}}
+        onDownload={() => {}}
+        copyState="idle"
+        copyError={null}
+      />
+    );
+    expect(busy).toMatch(/disabled=""[^>]*>Upscaling 2×…<\/button>/);
+    expect(busy).toMatch(/disabled=""[^>]*>Upscale 4×<\/button>/);
   });
 
   it("renders inline confirmation when copyState is copied", () => {
@@ -329,5 +391,79 @@ describe("GenerateWorkspace initial layout", () => {
     expect(html).not.toContain("Open in Editor");
     expect(html).not.toContain("Download PNG");
     expect(html).not.toContain('role="toolbar"');
+  });
+
+  it("updates primary button label and canvas header resolution when Output Upscale is 2x or 4x", () => {
+    const html2x = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialOutputUpscale={2}
+      />
+    );
+    expect(html2x).toContain("GENERATE · MINIT2I 1024PX");
+    expect(html2x).toContain("1024 × 1024 · 2× SPAN · On-device");
+    expect(html2x).toContain("Generate 1024×1024");
+
+    const html4x = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialOutputUpscale={4}
+      />
+    );
+    expect(html4x).toContain("GENERATE · MINIT2I 2048PX");
+    expect(html4x).toContain("2048 × 2048 · 4× SPAN · On-device");
+    expect(html4x).toContain("Generate 2048×2048");
+  });
+
+  it("renders upscaled resolution badges in focus view and history strip and embeds accurate upscaled dimensions in PNG metadata", async () => {
+    const upscaledHistory: GenerateHistoryItem[] = [
+      {
+        ...makeBatchHistory(1, "batch-up", 482910)[0],
+        width: 1024,
+        height: 1024,
+        upscaleFactor: 2
+      }
+    ];
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={upscaledHistory}
+      />
+    );
+    expect(html).toContain("GENERATE · MINIT2I 1024PX");
+    expect(html).toContain("1024 × 1024 · 2× SPAN · On-device");
+    expect(html).toContain("Seed 482910 · 1024×1024");
+    expect(html).toContain("generate-tile-res-badge--upscaled");
+    expect(html).toContain("generate-history-res-badge--upscaled");
+    expect(html).toContain(">1024px</span>");
+    expect(html).toContain("✓ Upscale 2×");
+    expect(html).toContain("2× SPAN (1024×1024)");
+
+    // Minimal valid 1x1 PNG (signature + IHDR + IEND) to test embedPngParametersBlob
+    const minimalPng = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+      0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+      0xae, 0x42, 0x60, 0x82
+    ]);
+    const embedded = await embedPngParametersBlob(
+      new Blob([minimalPng], { type: "image/png" }),
+      {
+        prompt: upscaledHistory[0].prompt,
+        steps: 4,
+        seed: upscaledHistory[0].seed,
+        width: upscaledHistory[0].width,
+        height: upscaledHistory[0].height,
+        model: "cfahlgren1/MiniT2I-B-16-MF-compact-webgpu-int8"
+      }
+    );
+    const chunks = readPngTextChunks(new Uint8Array(await embedded.arrayBuffer()));
+    expect(chunks.parameters).toContain("Size: 1024x1024");
+    expect(chunks.parameters).toContain("Seed: 482910");
   });
 });

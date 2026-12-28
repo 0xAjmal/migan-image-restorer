@@ -3,14 +3,25 @@ import type { WorkspaceTab } from "../types/document";
 import type { InferenceEngine } from "../types/inference";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
 import {
+  GENERATE_UPSCALE_FACTORS,
   MAX_GENERATE_HISTORY,
   VARIATION_COUNTS,
   appendGenerateHistory,
   computeVariationSeeds,
+  formatGenerateDownloadFilename,
+  formatResolutionBadge,
   getBatchHistoryItems,
+  getItemUpscaleFactor,
+  getSpanModelKeyForFactor,
+  getTargetResolution,
   removeGenerateHistoryItem,
+  sanitizeGenerateUpscaleFactor,
   sanitizeVariationCount,
+  updateGenerateHistoryItem,
   type GenerateHistoryItem,
+  type GenerateUpscaleFactor,
+  type SpanModelKey,
+  type SpanUpscaleFactor,
   type VariationCount
 } from "../utils/generateHistory";
 import { formatCacheSize } from "../utils/modelCache";
@@ -54,10 +65,10 @@ export interface GenerateHandoffAction {
 }
 
 export const GENERATE_HANDOFF_ACTIONS: readonly GenerateHandoffAction[] = [
-  { tab: "enhance", label: "Upscale", workspaceLabel: WORKSPACE_TAB_LABELS.enhance, accent: true },
   { tab: "expand", label: "Outpaint", workspaceLabel: WORKSPACE_TAB_LABELS.expand },
   { tab: "cutout", label: "Cutout", workspaceLabel: WORKSPACE_TAB_LABELS.cutout },
   { tab: "edit", label: "Edit", workspaceLabel: WORKSPACE_TAB_LABELS.edit },
+  { tab: "enhance", label: "Open in Enhance", workspaceLabel: WORKSPACE_TAB_LABELS.enhance },
   { tab: "restore", label: "Restore", workspaceLabel: WORKSPACE_TAB_LABELS.restore }
 ];
 
@@ -65,6 +76,10 @@ export type CopyFeedbackState = "idle" | "copying" | "copied";
 
 export interface GenerateHandoffDockProps {
   onHandoff: (targetTab: GenerateHandoffTab) => void;
+  onUpscale?: (factor: SpanUpscaleFactor) => void;
+  currentUpscaleFactor?: GenerateUpscaleFactor;
+  upscalingFactor?: SpanUpscaleFactor | null;
+  busy?: boolean;
   onCopy: () => void;
   onDownload: () => void;
   copyState: CopyFeedbackState;
@@ -73,6 +88,10 @@ export interface GenerateHandoffDockProps {
 
 export function GenerateHandoffDock({
   onHandoff,
+  onUpscale,
+  currentUpscaleFactor = 1,
+  upscalingFactor = null,
+  busy = false,
   onCopy,
   onDownload,
   copyState,
@@ -85,11 +104,45 @@ export function GenerateHandoffDock({
         role="toolbar"
         aria-label="Post-generation actions"
       >
+        {([2, 4] as const).map(factor => {
+          const isAtOrAbove = currentUpscaleFactor >= factor;
+          const isActiveScale = currentUpscaleFactor === factor;
+          const isUpscalingThis = upscalingFactor === factor;
+          const targetPx = getTargetResolution(NITRO_RESOLUTION, factor);
+          const className = isActiveScale
+            ? "generate-handoff-btn generate-handoff-btn--done"
+            : factor === 2 && !isAtOrAbove
+              ? "generate-handoff-btn generate-handoff-btn--accent"
+              : "generate-handoff-btn";
+          return (
+            <button
+              key={factor}
+              type="button"
+              className={className}
+              aria-pressed={isActiveScale}
+              disabled={busy || isAtOrAbove}
+              onClick={() => onUpscale?.(factor)}
+              title={
+                isAtOrAbove
+                  ? `Already upscaled to ${targetPx}×${targetPx} or higher`
+                  : `Upscale in place to ${targetPx}×${targetPx} (${factor}× SPAN)`
+              }
+            >
+              {isUpscalingThis
+                ? `Upscaling ${factor}×…`
+                : isActiveScale
+                  ? `✓ Upscale ${factor}×`
+                  : `Upscale ${factor}×`}
+            </button>
+          );
+        })}
+        <span className="generate-handoff-divider" aria-hidden="true" />
         {GENERATE_HANDOFF_ACTIONS.map(action => (
           <button
             key={action.tab}
             type="button"
             className={`generate-handoff-btn${action.accent ? " generate-handoff-btn--accent" : ""}`}
+            disabled={busy}
             onClick={() => onHandoff(action.tab)}
             title={`Open generated image in ${action.workspaceLabel}`}
           >
@@ -101,13 +154,14 @@ export function GenerateHandoffDock({
           type="button"
           className={`generate-handoff-btn copy-action-btn${copyState === "copied" ? " copied" : ""}`}
           onClick={onCopy}
-          disabled={copyState === "copying"}
+          disabled={busy || copyState === "copying"}
         >
           {copyState === "copied" ? "Copied" : copyState === "copying" ? "Copying…" : "Copy"}
         </button>
         <button
           type="button"
           className="generate-handoff-btn"
+          disabled={busy}
           onClick={onDownload}
         >
           Download PNG
@@ -139,6 +193,7 @@ interface GenerateWorkspaceProps {
   onHandoffToWorkspace: (file: File, targetTab: GenerateHandoffTab) => void;
   initialHistory?: GenerateHistoryItem[];
   initialVariations?: VariationCount;
+  initialOutputUpscale?: GenerateUpscaleFactor;
 }
 
 interface ActiveBatchState {
@@ -150,6 +205,21 @@ interface ActiveBatchState {
   total: VariationCount;
   prompt: string;
   currentVariationIndex: number;
+  autoUpscaleFactor: GenerateUpscaleFactor;
+}
+
+interface SpanUpscaleResult {
+  rgba: ArrayBuffer;
+  width: number;
+  height: number;
+  elapsedMs: number;
+}
+
+class SpanUpscaleCancelledError extends Error {
+  constructor(message = "Upscaling cancelled.") {
+    super(message);
+    this.name = "SpanUpscaleCancelledError";
+  }
 }
 
 export const NITRO_SEED_MAX = 1_000_000;
@@ -202,11 +272,60 @@ function rgbaToPngBlob(
   });
 }
 
+async function blobToRgba(
+  blob: Blob
+): Promise<{ rgba: Uint8ClampedArray; width: number; height: number } | null> {
+  if (typeof createImageBitmap === "function") {
+    const bitmap = await createImageBitmap(blob);
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(bitmap, 0, 0);
+      const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+      return { rgba: imgData.data, width: bitmap.width, height: bitmap.height };
+    } finally {
+      bitmap.close();
+    }
+  }
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const width = img.naturalWidth || img.width;
+        const height = img.naturalHeight || img.height;
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0);
+        const imgData = ctx.getImageData(0, 0, width, height);
+        resolve({ rgba: imgData.data, width, height });
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(null);
+    };
+    img.src = url;
+  });
+}
+
 export function GenerateWorkspace({
   defaultEngine,
   onHandoffToWorkspace,
   initialHistory = [],
-  initialVariations = 1
+  initialVariations = 1,
+  initialOutputUpscale = 1
 }: GenerateWorkspaceProps) {
   const initialSelected = initialHistory[0] ?? null;
   const initialBatchItems = initialSelected
@@ -223,8 +342,13 @@ export function GenerateWorkspace({
   const [variations, setVariations] = useState<VariationCount>(
     sanitizeVariationCount(initialVariations)
   );
+  const [outputUpscale, setOutputUpscale] = useState<GenerateUpscaleFactor>(
+    sanitizeGenerateUpscaleFactor(initialOutputUpscale)
+  );
   const [engine, setEngine] = useState<InferenceEngine>(defaultEngine);
   const [running, setRunning] = useState(false);
+  const [upscalingFactor, setUpscalingFactor] = useState<SpanUpscaleFactor | null>(null);
+  const [upscalingItemId, setUpscalingItemId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [progressPct, setProgressPct] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -239,14 +363,26 @@ export function GenerateWorkspace({
   const [copyError, setCopyError] = useState<string | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
+  const upscaleWorkerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
+  const upscaleReqIdRef = useRef<number>(0);
   const validateReqIdRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const pendingEncodingsRef = useRef<number>(0);
   const doneReceivedRef = useRef<boolean>(false);
   const activeBatchRef = useRef<ActiveBatchState | null>(null);
+  const pendingAutoUpscaleRef = useRef<GenerateHistoryItem[]>([]);
+  const pendingUpscaleRef = useRef<{
+    requestId: number;
+    resolve: (res: SpanUpscaleResult) => void;
+    reject: (err: Error) => void;
+    onProgress?: (message: string, pct: number | null) => void;
+    startedAt: number;
+  } | null>(null);
   const copyResetTimerRef = useRef<number | null>(null);
+
+  const isBusy = running || upscalingFactor !== null;
 
   const revokeUrl = (url: string) => {
     if (objectUrlsRef.current.has(url)) {
@@ -279,8 +415,15 @@ export function GenerateWorkspace({
         window.clearTimeout(copyResetTimerRef.current);
         copyResetTimerRef.current = null;
       }
+      if (pendingUpscaleRef.current) {
+        const pending = pendingUpscaleRef.current;
+        pendingUpscaleRef.current = null;
+        pending.reject(new SpanUpscaleCancelledError("Workspace unmounted."));
+      }
       workerRef.current?.terminate();
       workerRef.current = null;
+      upscaleWorkerRef.current?.terminate();
+      upscaleWorkerRef.current = null;
       for (const url of objectUrlsRef.current) {
         if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
           URL.revokeObjectURL(url);
@@ -295,6 +438,10 @@ export function GenerateWorkspace({
     [history, selectedId]
   );
 
+  const selectedUpscaleFactor: GenerateUpscaleFactor = selectedItem
+    ? getItemUpscaleFactor(selectedItem, NITRO_RESOLUTION)
+    : 1;
+
   const activeBatchId =
     running && activeBatch ? activeBatch.id : (selectedItem?.batchId ?? null);
 
@@ -307,8 +454,247 @@ export function GenerateWorkspace({
   const canShowGrid = isMultiVariationRun || batchItems.length > 1;
   const effectiveViewMode: "grid" | "focus" = canShowGrid ? viewMode : "focus";
 
+  const ensureUpscaleWorker = (): Worker => {
+    if (!upscaleWorkerRef.current) {
+      const worker = new Worker(new URL("../worker/inpaintWorker.ts", import.meta.url), {
+        type: "module"
+      });
+      worker.onmessage = (event: MessageEvent) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+        const pending = pendingUpscaleRef.current;
+        if (!pending || msg.requestId !== pending.requestId) return;
+
+        if (msg.type === "status") {
+          pending.onProgress?.(msg.message ?? "Preparing SPAN upscaler…", null);
+          return;
+        }
+        if (msg.type === "progress") {
+          const pct =
+            typeof msg.loaded === "number" &&
+            typeof msg.total === "number" &&
+            msg.total > 0
+              ? Math.min(99, Math.max(1, Math.round((msg.loaded / msg.total) * 100)))
+              : null;
+          pending.onProgress?.(
+            msg.label ? `Downloading ${msg.label}…` : "Downloading SPAN model…",
+            pct
+          );
+          return;
+        }
+        if (msg.type === "tileProgress") {
+          const pct =
+            typeof msg.current === "number" &&
+            typeof msg.total === "number" &&
+            msg.total > 0
+              ? Math.min(99, Math.max(1, Math.round((msg.current / msg.total) * 100)))
+              : null;
+          pending.onProgress?.(msg.message ?? "Upscaling with SPAN…", pct);
+          return;
+        }
+        if (msg.type === "result") {
+          pendingUpscaleRef.current = null;
+          pending.resolve({
+            rgba: msg.rgba,
+            width: msg.width,
+            height: msg.height,
+            elapsedMs: Math.max(1, Date.now() - pending.startedAt)
+          });
+          return;
+        }
+        if (msg.type === "cancelled") {
+          pendingUpscaleRef.current = null;
+          pending.reject(new SpanUpscaleCancelledError("Upscaling cancelled."));
+          return;
+        }
+        if (msg.type === "error") {
+          pendingUpscaleRef.current = null;
+          pending.reject(new Error(msg.message || "SPAN upscaling failed."));
+        }
+      };
+      worker.onerror = err => {
+        const pending = pendingUpscaleRef.current;
+        pendingUpscaleRef.current = null;
+        upscaleWorkerRef.current?.terminate();
+        upscaleWorkerRef.current = null;
+        pending?.reject(new Error(err.message || "SPAN upscaling worker error."));
+      };
+      upscaleWorkerRef.current = worker;
+    }
+    return upscaleWorkerRef.current;
+  };
+
+  const runSpanUpscale = (params: {
+    rgba: Uint8ClampedArray;
+    width: number;
+    height: number;
+    modelKey: SpanModelKey;
+    engine: InferenceEngine;
+    onProgress?: (message: string, pct: number | null) => void;
+  }): Promise<SpanUpscaleResult> => {
+    const worker = ensureUpscaleWorker();
+    const requestId = upscaleReqIdRef.current + 1;
+    upscaleReqIdRef.current = requestId;
+    const ortPath = new URL("ort/", window.location.href).href;
+    const rgbaCopy = new Uint8ClampedArray(params.rgba).buffer;
+
+    return new Promise<SpanUpscaleResult>((resolve, reject) => {
+      pendingUpscaleRef.current = {
+        requestId,
+        resolve,
+        reject,
+        onProgress: params.onProgress,
+        startedAt: Date.now()
+      };
+      worker.postMessage(
+        {
+          type: "enhance",
+          requestId,
+          ortPath,
+          engine: params.engine,
+          modelKey: params.modelKey,
+          width: params.width,
+          height: params.height,
+          blendPct: 100,
+          imageRgba: rgbaCopy
+        },
+        [rgbaCopy]
+      );
+    });
+  };
+
+  const upscaleHistoryItemInPlace = async (
+    item: GenerateHistoryItem,
+    targetFactor: SpanUpscaleFactor,
+    options: {
+      engine: InferenceEngine;
+      prefix?: string;
+      isStale: () => boolean;
+    }
+  ): Promise<void> => {
+    const currentFactor = getItemUpscaleFactor(item, NITRO_RESOLUTION);
+    if (currentFactor >= targetFactor) return;
+
+    const targetPx = getTargetResolution(NITRO_RESOLUTION, targetFactor);
+    const useBaseBlob = currentFactor === 2 && targetFactor === 4 && item.baseBlob !== undefined;
+    const sourceBlob = useBaseBlob ? item.baseBlob! : item.blob;
+    const modelKey: SpanModelKey =
+      currentFactor === 2 && targetFactor === 4 && !useBaseBlob
+        ? "span2x"
+        : getSpanModelKeyForFactor(targetFactor);
+    const preservedBaseBlob =
+      targetFactor === 2 ? (item.baseBlob ?? item.blob) : undefined;
+    const prefix = options.prefix ?? "";
+
+    setStatusMessage(`${prefix}Upscaling ${targetFactor}× (${targetPx}×${targetPx})…`);
+    setProgressPct(null);
+
+    const decoded = await blobToRgba(sourceBlob);
+    if (options.isStale()) return;
+    if (!decoded) {
+      throw new Error("Could not decode image for SPAN upscaling.");
+    }
+
+    const result = await runSpanUpscale({
+      rgba: decoded.rgba,
+      width: decoded.width,
+      height: decoded.height,
+      modelKey,
+      engine: options.engine,
+      onProgress: (message, pct) => {
+        if (options.isStale()) return;
+        setStatusMessage(prefix ? `${prefix}${message}` : message);
+        setProgressPct(pct);
+      }
+    });
+    if (options.isStale()) return;
+
+    const upscaledBlob = await rgbaToPngBlob(result.rgba, result.width, result.height);
+    if (options.isStale()) return;
+    if (!upscaledBlob) {
+      throw new Error("Failed to encode upscaled PNG image.");
+    }
+
+    const objectUrl = URL.createObjectURL(upscaledBlob);
+    objectUrlsRef.current.add(objectUrl);
+
+    setHistory(prev => {
+      const { nextHistory, previous, updated } = updateGenerateHistoryItem(
+        prev,
+        item.id,
+        curr => ({
+          ...curr,
+          width: result.width,
+          height: result.height,
+          upscaleFactor: targetFactor,
+          upscaleMs: result.elapsedMs,
+          blob: upscaledBlob,
+          baseBlob: preservedBaseBlob,
+          objectUrl
+        })
+      );
+      if (!updated) {
+        revokeUrl(objectUrl);
+        return prev;
+      }
+      if (previous && previous.objectUrl !== objectUrl) {
+        revokeUrl(previous.objectUrl);
+      }
+      return nextHistory;
+    });
+  };
+
+  const runSequentialAutoUpscale = async (
+    items: GenerateHistoryItem[],
+    targetFactor: SpanUpscaleFactor,
+    batchRequestId: number,
+    activeEngine: InferenceEngine
+  ) => {
+    const isStale = () => !mountedRef.current || reqIdRef.current !== batchRequestId;
+    setUpscalingFactor(targetFactor);
+    try {
+      for (let i = 0; i < items.length; i++) {
+        if (isStale()) return;
+        const item = items[i];
+        setUpscalingItemId(item.id);
+        const prefix = items.length > 1 ? `Variation ${i + 1} of ${items.length} · ` : "";
+        await upscaleHistoryItemInPlace(item, targetFactor, {
+          engine: activeEngine,
+          prefix,
+          isStale
+        });
+      }
+    } catch (err) {
+      if (!(err instanceof SpanUpscaleCancelledError) && !isStale()) {
+        setErrorMsg(err instanceof Error ? err.message : "Auto-upscale failed.");
+      }
+    } finally {
+      if (!isStale()) {
+        setRunning(false);
+        setUpscalingFactor(null);
+        setUpscalingItemId(null);
+        setStatusMessage(null);
+        setProgressPct(null);
+      }
+    }
+  };
+
   const finishIfIdle = () => {
     if (doneReceivedRef.current && pendingEncodingsRef.current === 0) {
+      const batch = activeBatchRef.current;
+      const queued = pendingAutoUpscaleRef.current;
+      if (batch && batch.autoUpscaleFactor > 1 && queued.length > 0) {
+        const sorted = [...queued].sort((a, b) => a.variationIndex - b.variationIndex);
+        pendingAutoUpscaleRef.current = [];
+        void runSequentialAutoUpscale(
+          sorted,
+          batch.autoUpscaleFactor as SpanUpscaleFactor,
+          batch.requestId,
+          engine
+        );
+        return;
+      }
+      pendingAutoUpscaleRef.current = [];
       setRunning(false);
       setStatusMessage(null);
       setProgressPct(null);
@@ -354,7 +740,10 @@ export function GenerateWorkspace({
         if (msg.type === "error") {
           pendingEncodingsRef.current = 0;
           doneReceivedRef.current = false;
+          pendingAutoUpscaleRef.current = [];
           setRunning(false);
+          setUpscalingFactor(null);
+          setUpscalingItemId(null);
           setStatusMessage(null);
           setProgressPct(null);
           setErrorMsg(msg.message || "Generation failed.");
@@ -422,6 +811,7 @@ export function GenerateWorkspace({
               steps: stepsSnapshot,
               width,
               height,
+              upscaleFactor: 1,
               modelUsed: modelUsed === "minit2i" ? "minit2i" : "nitro-e",
               engineUsed,
               vaeEngineUsed: vaeEngineUsed ?? engineUsed,
@@ -449,6 +839,10 @@ export function GenerateWorkspace({
               return nextHistory;
             });
 
+            if (batchSnapshot && batchSnapshot.autoUpscaleFactor > 1) {
+              pendingAutoUpscaleRef.current.push(newItem);
+            }
+
             if (variationIndex === 0) {
               setSelectedId(newItem.id);
             } else {
@@ -462,7 +856,10 @@ export function GenerateWorkspace({
       worker.onerror = err => {
         pendingEncodingsRef.current = 0;
         doneReceivedRef.current = false;
+        pendingAutoUpscaleRef.current = [];
         setRunning(false);
+        setUpscalingFactor(null);
+        setUpscalingItemId(null);
         setStatusMessage(null);
         setProgressPct(null);
         setErrorMsg(err.message || "Nitro-E worker error.");
@@ -473,7 +870,7 @@ export function GenerateWorkspace({
   };
 
   useEffect(() => {
-    if (running || typeof Worker === "undefined") return;
+    if (isBusy || typeof Worker === "undefined") return;
     const trimmed = prompt.trim();
     if (!trimmed || isMiniT2i) {
       setPreRunOovWords([]);
@@ -490,10 +887,10 @@ export function GenerateWorkspace({
       });
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [prompt, running, model, isMiniT2i]);
+  }, [prompt, isBusy, model, isMiniT2i]);
 
   const handleGenerate = () => {
-    if (running) return;
+    if (isBusy) return;
     const trimmed = prompt.trim();
     if (!trimmed) {
       setErrorMsg("Enter a prompt first.");
@@ -508,6 +905,7 @@ export function GenerateWorkspace({
     reqIdRef.current = requestId;
     pendingEncodingsRef.current = 0;
     doneReceivedRef.current = false;
+    pendingAutoUpscaleRef.current = [];
 
     const activeSteps = isMiniT2i ? MINIT2I_STEPS : steps;
     const batch: ActiveBatchState = {
@@ -518,13 +916,16 @@ export function GenerateWorkspace({
       model,
       total: variations,
       prompt: trimmed,
-      currentVariationIndex: 0
+      currentVariationIndex: 0,
+      autoUpscaleFactor: outputUpscale
     };
     activeBatchRef.current = batch;
     setActiveBatch(batch);
     setViewMode(variations > 1 ? "grid" : "focus");
     setErrorMsg(null);
     setRunning(true);
+    setUpscalingFactor(null);
+    setUpscalingItemId(null);
     setProgressPct(null);
     setStatusMessage(
       variations > 1
@@ -546,20 +947,64 @@ export function GenerateWorkspace({
     });
   };
 
+  const handleUpscaleInPlace = (targetFactor: SpanUpscaleFactor) => {
+    if (isBusy || !selectedItem) return;
+    const currentFactor = getItemUpscaleFactor(selectedItem, NITRO_RESOLUTION);
+    if (currentFactor >= targetFactor) return;
+
+    clearCopyFeedback();
+    setErrorMsg(null);
+    const runToken = reqIdRef.current + 1;
+    reqIdRef.current = runToken;
+    const isStale = () => !mountedRef.current || reqIdRef.current !== runToken;
+
+    setUpscalingFactor(targetFactor);
+    setUpscalingItemId(selectedItem.id);
+
+    void upscaleHistoryItemInPlace(selectedItem, targetFactor, {
+      engine,
+      isStale
+    })
+      .catch(err => {
+        if (!(err instanceof SpanUpscaleCancelledError) && !isStale()) {
+          setErrorMsg(err instanceof Error ? err.message : "SPAN upscaling failed.");
+        }
+      })
+      .finally(() => {
+        if (!isStale()) {
+          setUpscalingFactor(null);
+          setUpscalingItemId(null);
+          setStatusMessage(null);
+          setProgressPct(null);
+        }
+      });
+  };
+
   const handlePromptKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (shouldTriggerPromptSubmit(e, running)) {
+    if (shouldTriggerPromptSubmit(e, isBusy)) {
       e.preventDefault();
       handleGenerate();
     }
   };
 
   const handleCancel = () => {
-    if (!running) return;
-    workerRef.current?.postMessage({ type: "cancel", requestId: reqIdRef.current });
+    if (!isBusy) return;
+    if (running) {
+      workerRef.current?.postMessage({ type: "cancel", requestId: reqIdRef.current });
+    }
+    if (pendingUpscaleRef.current) {
+      const pending = pendingUpscaleRef.current;
+      pendingUpscaleRef.current = null;
+      upscaleWorkerRef.current?.postMessage({ type: "cancel", requestId: pending.requestId });
+      pending.reject(new SpanUpscaleCancelledError("Upscaling cancelled."));
+    }
     reqIdRef.current += 1;
     pendingEncodingsRef.current = 0;
     doneReceivedRef.current = false;
+    pendingAutoUpscaleRef.current = [];
     setRunning(false);
+    setUpscalingFactor(null);
+    setUpscalingItemId(null);
     setStatusMessage(null);
     setProgressPct(null);
     const completedInBatch = activeBatch
@@ -585,7 +1030,7 @@ export function GenerateWorkspace({
   };
 
   const handleReusePromptAndSeed = () => {
-    if (!selectedItem || running) return;
+    if (!selectedItem || isBusy) return;
     setPrompt(selectedItem.prompt);
     setSeed(selectedItem.seed);
     setSeedLocked(true);
@@ -603,6 +1048,7 @@ export function GenerateWorkspace({
   };
 
   const handleRemoveHistoryItem = (id: string) => {
+    if (upscalingItemId === id) return;
     clearCopyFeedback();
     const { nextHistory, removed, nextSelectedId } = removeGenerateHistoryItem(
       history,
@@ -618,6 +1064,7 @@ export function GenerateWorkspace({
   const handleDownload = async () => {
     if (!selectedItem) return;
     const isItemMiniT2i = selectedItem.modelUsed === "minit2i";
+    const factor = getItemUpscaleFactor(selectedItem, NITRO_RESOLUTION);
     const exportBlob = await embedPngParametersBlob(selectedItem.blob, {
       prompt: selectedItem.prompt,
       steps: selectedItem.steps ?? (isItemMiniT2i ? MINIT2I_STEPS : NITRO_SCHEDULER.steps),
@@ -629,22 +1076,24 @@ export function GenerateWorkspace({
     const url = URL.createObjectURL(exportBlob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${isItemMiniT2i ? "minit2i" : "nitro-e"}-${selectedItem.seed}.png`;
+    a.download = formatGenerateDownloadFilename(selectedItem.modelUsed, selectedItem.seed, factor);
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleHandoff = (targetTab: GenerateHandoffTab) => {
     if (!selectedItem) return;
-    const prefix = selectedItem.modelUsed === "minit2i" ? "minit2i" : "nitro-e";
-    const file = new File([selectedItem.blob], `${prefix}-${selectedItem.seed}.png`, {
-      type: "image/png"
-    });
+    const factor = getItemUpscaleFactor(selectedItem, NITRO_RESOLUTION);
+    const file = new File(
+      [selectedItem.blob],
+      formatGenerateDownloadFilename(selectedItem.modelUsed, selectedItem.seed, factor),
+      { type: "image/png" }
+    );
     onHandoffToWorkspace(file, targetTab);
   };
 
   const handleCopyImage = async () => {
-    if (!selectedItem || copyState === "copying") return;
+    if (!selectedItem || copyState === "copying" || isBusy) return;
     if (copyResetTimerRef.current !== null) {
       window.clearTimeout(copyResetTimerRef.current);
       copyResetTimerRef.current = null;
@@ -677,6 +1126,15 @@ export function GenerateWorkspace({
       ? computeVariationSeeds(activeBatch.baseSeed, activeBatch.total)
       : [];
 
+  const targetResolution = getTargetResolution(NITRO_RESOLUTION, outputUpscale);
+  const headerUpscaleFactor: GenerateUpscaleFactor =
+    running
+      ? outputUpscale
+      : outputUpscale > 1
+        ? outputUpscale
+        : selectedUpscaleFactor;
+  const headerResolution = getTargetResolution(NITRO_RESOLUTION, headerUpscaleFactor);
+
   const batchSummaryText = useMemo(() => {
     if (!selectedItem) {
       return isMiniT2i
@@ -687,10 +1145,15 @@ export function GenerateWorkspace({
       selectedItem.modelUsed === "minit2i"
         ? `Active: Seed ${selectedItem.seed} · Total: ${(selectedItem.elapsedMs / 1000).toFixed(2)}s (${selectedItem.engineUsed.toUpperCase()}) · FLAN-T5-Large · ${selectedItem.matchedTokens} tokens`
         : `Active: Seed ${selectedItem.seed} · DiT: ${(selectedItem.ditMs / 1000).toFixed(1)}s (${selectedItem.engineUsed.toUpperCase()}) · Decode: ${(selectedItem.decodeMs / 1000).toFixed(1)}s (${selectedItem.vaeEngineUsed.toUpperCase()}) · ${selectedItem.matchedTokens} LUT tokens (${selectedItem.matchedWholeWords} whole-word)`;
+    const itemFactor = getItemUpscaleFactor(selectedItem, NITRO_RESOLUTION);
+    const upscaleNote =
+      itemFactor > 1
+        ? ` · ${itemFactor}× SPAN (${selectedItem.width}×${selectedItem.height})`
+        : "";
     if (batchItems.length > 1) {
-      return `${batchItems.length} variations · ${baseStats}`;
+      return `${batchItems.length} variations · ${baseStats}${upscaleNote}`;
     }
-    return baseStats;
+    return `${baseStats}${upscaleNote}`;
   }, [selectedItem, batchItems.length, isMiniT2i]);
 
   return (
@@ -698,11 +1161,20 @@ export function GenerateWorkspace({
       <div className="studio-main">
         <div className="canvas-frame">
           <div className="canvas-head">
-            <span>{isMiniT2i ? "GENERATE · MINIT2I 512PX" : "GENERATE · NITRO-E 512PX"}</span>
+            <span>
+              {isMiniT2i
+                ? `GENERATE · MINIT2I ${headerResolution}PX`
+                : `GENERATE · NITRO-E ${headerResolution}PX`}
+            </span>
             <div className="head-right">
               <span>
-                {NITRO_RESOLUTION} × {NITRO_RESOLUTION} ·{" "}
-                {isMiniT2i ? `${MINIT2I_STEPS} steps MeanFlow` : `${steps} steps`} · On-device
+                {headerResolution} × {headerResolution} ·{" "}
+                {headerUpscaleFactor > 1
+                  ? `${headerUpscaleFactor}× SPAN`
+                  : isMiniT2i
+                    ? `${MINIT2I_STEPS} steps MeanFlow`
+                    : `${steps} steps`}{" "}
+                · On-device
               </span>
               {canShowGrid && (
                 <div
@@ -744,6 +1216,9 @@ export function GenerateWorkspace({
 
                   if (completedItem) {
                     const isSelected = selectedItem?.id === completedItem.id;
+                    const tileFactor = getItemUpscaleFactor(completedItem, NITRO_RESOLUTION);
+                    const tileResBadge = formatResolutionBadge(completedItem.width, completedItem.height);
+                    const isUpscalingThisTile = upscalingItemId === completedItem.id;
                     return (
                       <button
                         key={completedItem.id}
@@ -754,7 +1229,7 @@ export function GenerateWorkspace({
                           setSelectedId(completedItem.id);
                           setViewMode("focus");
                         }}
-                        title={`Inspect Seed ${completedItem.seed} full size`}
+                        title={`Inspect Seed ${completedItem.seed} (${completedItem.width}×${completedItem.height}) full size`}
                       >
                         <img
                           src={completedItem.objectUrl}
@@ -764,6 +1239,26 @@ export function GenerateWorkspace({
                         <span className="generate-tile-badge">
                           Seed {completedItem.seed}
                         </span>
+                        <span
+                          className={`generate-tile-res-badge${tileFactor > 1 ? " generate-tile-res-badge--upscaled" : ""}`}
+                        >
+                          {tileResBadge}
+                        </span>
+                        {isUpscalingThisTile && (
+                          <div className="generate-progress-overlay">
+                            <div className="generate-progress-text">
+                              {statusMessage ?? `Upscaling ${upscalingFactor ?? 2}×…`}
+                            </div>
+                            {progressPct !== null && (
+                              <div className="generate-progress-bar">
+                                <div
+                                  className="generate-progress-fill"
+                                  style={{ width: `${progressPct}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </button>
                     );
                   }
@@ -814,7 +1309,14 @@ export function GenerateWorkspace({
                         alt={`${selectedItem.prompt}, Seed ${selectedItem.seed}`}
                         className="generate-focus-img"
                       />
-                      <span className="generate-tile-badge">Seed {selectedItem.seed}</span>
+                      <span className="generate-tile-badge">
+                        Seed {selectedItem.seed} · {selectedItem.width}×{selectedItem.height}
+                      </span>
+                      <span
+                        className={`generate-tile-res-badge${selectedUpscaleFactor > 1 ? " generate-tile-res-badge--upscaled" : ""}`}
+                      >
+                        {formatResolutionBadge(selectedItem.width, selectedItem.height)}
+                      </span>
                     </button>
                   ) : (
                     <>
@@ -823,11 +1325,18 @@ export function GenerateWorkspace({
                         alt={`${selectedItem.prompt}, Seed ${selectedItem.seed}`}
                         className="generate-focus-img"
                       />
-                      <span className="generate-tile-badge">Seed {selectedItem.seed}</span>
+                      <span className="generate-tile-badge">
+                        Seed {selectedItem.seed} · {selectedItem.width}×{selectedItem.height}
+                      </span>
+                      <span
+                        className={`generate-tile-res-badge${selectedUpscaleFactor > 1 ? " generate-tile-res-badge--upscaled" : ""}`}
+                      >
+                        {formatResolutionBadge(selectedItem.width, selectedItem.height)}
+                      </span>
                     </>
                   )
                 ) : (
-                  !running && (
+                  !isBusy && (
                     <div className="generate-empty-state">
                       <div className="generate-empty-title">
                         {isMiniT2i
@@ -843,10 +1352,10 @@ export function GenerateWorkspace({
                   )
                 )}
 
-                {running && (
+                {isBusy && (
                   <div className="generate-progress-overlay">
                     <div className="generate-progress-text">
-                      {statusMessage ?? "Generating..."}
+                      {statusMessage ?? (upscalingFactor ? `Upscaling ${upscalingFactor}×…` : "Generating...")}
                     </div>
                     {progressPct !== null && (
                       <div className="generate-progress-bar">
@@ -860,9 +1369,13 @@ export function GenerateWorkspace({
                 )}
               </div>
             )}
-            {selectedItem && !running && (
+            {selectedItem && (
               <GenerateHandoffDock
                 onHandoff={handleHandoff}
+                onUpscale={handleUpscaleInPlace}
+                currentUpscaleFactor={selectedUpscaleFactor}
+                upscalingFactor={upscalingFactor}
+                busy={isBusy}
                 onCopy={() => {
                   void handleCopyImage();
                 }}
@@ -888,7 +1401,7 @@ export function GenerateWorkspace({
                 <button
                   type="button"
                   className="generate-history-reuse"
-                  disabled={running || !selectedItem}
+                  disabled={isBusy || !selectedItem}
                   onClick={handleReusePromptAndSeed}
                 >
                   Reuse Prompt &amp; Seed
@@ -897,6 +1410,8 @@ export function GenerateWorkspace({
               <div className="generate-history-list" role="list">
                 {history.map(item => {
                   const isSelected = selectedItem?.id === item.id;
+                  const itemFactor = getItemUpscaleFactor(item, NITRO_RESOLUTION);
+                  const resBadge = formatResolutionBadge(item.width, item.height);
                   return (
                     <div
                       key={item.id}
@@ -907,8 +1422,8 @@ export function GenerateWorkspace({
                         type="button"
                         className={`generate-history-thumb${isSelected ? " active" : ""}`}
                         aria-pressed={isSelected}
-                        aria-label={`Select Seed ${item.seed}`}
-                        title={`Seed ${item.seed} — ${item.prompt}`}
+                        aria-label={`Select Seed ${item.seed} (${resBadge})`}
+                        title={`Seed ${item.seed} (${item.width}×${item.height}) — ${item.prompt}`}
                         onClick={() => handleSelectHistoryItem(item)}
                       >
                         <img
@@ -916,12 +1431,18 @@ export function GenerateWorkspace({
                           alt={`Seed ${item.seed}`}
                           className="generate-history-thumb-img"
                         />
+                        <span
+                          className={`generate-history-res-badge${itemFactor > 1 ? " generate-history-res-badge--upscaled" : ""}`}
+                        >
+                          {resBadge}
+                        </span>
                       </button>
                       <button
                         type="button"
                         className="generate-history-remove"
                         aria-label={`Remove Seed ${item.seed} from history`}
                         title={`Remove Seed ${item.seed}`}
+                        disabled={upscalingItemId === item.id}
                         onClick={() => handleRemoveHistoryItem(item.id)}
                       >
                         ×
@@ -964,7 +1485,7 @@ export function GenerateWorkspace({
               onKeyDown={handlePromptKeyDown}
               rows={3}
               placeholder="Describe the image to generate..."
-              disabled={running}
+              disabled={isBusy}
             />
             {tokenEstimate.truncated && (
               <div className="gen-prompt-warning" role="status">
@@ -982,7 +1503,7 @@ export function GenerateWorkspace({
                   key={preset.id}
                   type="button"
                   className="subtle small-btn gen-preset-btn"
-                  disabled={running}
+                  disabled={isBusy}
                   onClick={() => setPrompt(preset.prompt)}
                   title={preset.prompt}
                 >
@@ -1001,7 +1522,7 @@ export function GenerateWorkspace({
                       type="button"
                       className={`gen-style-chip${active ? " active" : ""}`}
                       aria-pressed={active}
-                      disabled={running}
+                      disabled={isBusy}
                       onClick={() => handleToggleStyle(style.suffix)}
                     >
                       {style.label}
@@ -1025,7 +1546,7 @@ export function GenerateWorkspace({
                   setModel(next);
                   setPreRunOovWords([]);
                 }}
-                disabled={running}
+                disabled={isBusy}
               >
                 <option value="minit2i">MiniT2I-B-16-MF (Default · ~314 MB)</option>
                 <option value="nitro-e">Nitro-E 512px (Backup · ~605 MB)</option>
@@ -1037,7 +1558,7 @@ export function GenerateWorkspace({
                 className="gen-engine-select"
                 value={engine}
                 onChange={e => setEngine(e.target.value as InferenceEngine)}
-                disabled={running}
+                disabled={isBusy}
               >
                 <option value="webgpu">
                   {isMiniT2i ? "WebGPU (recommended)" : "WebGPU (DiT + MP16 decoder)"}
@@ -1058,12 +1579,37 @@ export function GenerateWorkspace({
                     type="button"
                     className={`generate-variations-btn${variations === count ? " active" : ""}`}
                     aria-pressed={variations === count}
-                    disabled={running}
+                    disabled={isBusy}
                     onClick={() => setVariations(count)}
                   >
                     {count}
                   </button>
                 ))}
+              </div>
+            </div>
+            <div className="slider-field">
+              <span>Output Upscale</span>
+              <div
+                className="generate-variations-group"
+                role="group"
+                aria-label="Output upscale"
+              >
+                {GENERATE_UPSCALE_FACTORS.map(factor => {
+                  const px = getTargetResolution(NITRO_RESOLUTION, factor);
+                  const label = factor === 1 ? `Off (${px}px)` : `${factor}× (${px}px)`;
+                  return (
+                    <button
+                      key={factor}
+                      type="button"
+                      className={`generate-variations-btn generate-upscale-btn${outputUpscale === factor ? " active" : ""}`}
+                      aria-pressed={outputUpscale === factor}
+                      disabled={isBusy}
+                      onClick={() => setOutputUpscale(factor)}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
             {!isMiniT2i && (
@@ -1076,7 +1622,7 @@ export function GenerateWorkspace({
                       type="button"
                       className={steps === opt ? "primary small-btn" : "subtle small-btn"}
                       aria-pressed={steps === opt}
-                      disabled={running}
+                      disabled={isBusy}
                       onClick={() => setSteps(opt)}
                     >
                       {opt} steps
@@ -1093,14 +1639,14 @@ export function GenerateWorkspace({
                   type="number"
                   value={seed}
                   onChange={e => handleSeedInputChange(e.target.value)}
-                  disabled={running}
+                  disabled={isBusy}
                   className="gen-seed-input"
                 />
                 <button
                   type="button"
                   className={`subtle small-btn gen-seed-lock-btn${seedLocked ? " active" : ""}`}
                   aria-pressed={seedLocked}
-                  disabled={running}
+                  disabled={isBusy}
                   onClick={() => setSeedLocked(prev => !prev)}
                   title={
                     seedLocked
@@ -1136,7 +1682,7 @@ export function GenerateWorkspace({
                 <button
                   type="button"
                   className="subtle small-btn"
-                  disabled={running}
+                  disabled={isBusy}
                   onClick={handleRandomSeed}
                 >
                   Random
@@ -1189,14 +1735,16 @@ export function GenerateWorkspace({
         </div>
 
         <div className="insp-actions">
-          {running ? (
+          {isBusy ? (
             <button type="button" className="subtle" onClick={handleCancel}>
-              Cancel Generation
+              {running ? "Cancel Generation" : "Cancel Upscale"}
             </button>
           ) : (
             <button type="button" className="primary gen-primary-btn" onClick={handleGenerate}>
               <span className="gen-primary-spacer" aria-hidden="true" />
-              <span className="gen-primary-label">✦ Generate 512×512</span>
+              <span className="gen-primary-label">
+                ✦ Generate {targetResolution}×{targetResolution}
+              </span>
               <span className="gen-shortcut-badge">{submitShortcutLabel}</span>
             </button>
           )}
