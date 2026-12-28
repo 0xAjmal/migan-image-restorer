@@ -10,7 +10,8 @@ export type WorkspaceDraftKind =
   | "text"
   | "annotate"
   | "redact"
-  | "overlay";
+  | "overlay"
+  | "editMask";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
@@ -39,6 +40,7 @@ export interface WorkspaceDraftInspectionInput {
   hasRedactDraft?: boolean;
   canApplyRedactDraft?: boolean;
   overlayCount?: number;
+  hasEditMask?: boolean;
   hasSegmentDraft?: boolean;
   canApplySegmentDraft?: boolean;
 }
@@ -177,6 +179,16 @@ export function inspectWorkspaceDraft(
       description:
         "You have staged foreground image overlays on the canvas. Apply them to the image or discard them before switching tabs.",
       canApply: true
+    };
+  }
+
+  if (input.workspace === "edit" && input.hasEditMask) {
+    return {
+      kind: "editMask",
+      title: "Unapplied local mask",
+      description:
+        "You have an active local mask in Color & Tone. Adjust Color & Tone and apply, or discard the mask before switching tabs.",
+      canApply: false
     };
   }
   return null;

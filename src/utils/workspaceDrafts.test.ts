@@ -206,6 +206,27 @@ describe("inspectWorkspaceDraft", () => {
     expect(enhanceDraft?.kind).toBe("comparison");
     expect(enhanceDraft?.title).toContain("Enhance");
   });
+
+  it("detects active Edit local mask draft as non-committable (canApply: false) only on Edit workspace", () => {
+    const editMaskDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasEditMask: true
+      })
+    );
+    expect(editMaskDraft).not.toBeNull();
+    expect(editMaskDraft?.kind).toBe("editMask");
+    expect(editMaskDraft?.canApply).toBe(false);
+
+    expect(
+      inspectWorkspaceDraft(
+        baseInput({
+          workspace: "restore",
+          hasEditMask: true
+        })
+      )
+    ).toBeNull();
+  });
 });
 
 describe("getWorkspaceReadyMessage & getWorkspaceTabLabel", () => {

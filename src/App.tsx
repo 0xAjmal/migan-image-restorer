@@ -826,6 +826,7 @@ export default function App() {
   const editRadialGradientRef = useRef<RadialGradientSpec | null>(null);
   const editMaskFeatherRef = useRef<number>(0);
   const editMaskFeatherCommittedRef = useRef<number>(0);
+  const editMaskBaseBakedFeatherRef = useRef<boolean>(false);
   const editMaskShowOverlayRef = useRef<boolean>(true);
   const editMaskDragRef = useRef<
     | { kind: "linear"; target: LinearHandleTarget | "create"; startPt: Point; origGrad: LinearGradientSpec | null }
@@ -2311,6 +2312,7 @@ export default function App() {
       editRadialGradientRef.current = null;
       editMaskFeatherRef.current = 0;
       editMaskFeatherCommittedRef.current = 0;
+      editMaskBaseBakedFeatherRef.current = false;
       editMaskDragRef.current = null;
       setEditLinearGradient(null);
       setEditRadialGradient(null);
@@ -3821,30 +3823,14 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && (undoRedoKey === "z" || (undoRedoKey === "y" && !e.shiftKey))) {
         const direction: UndoRedoDirection = undoRedoKey === "y" || e.shiftKey ? "redo" : "undo";
         const resultOpen = showResult || showResultRef.current;
-        if (
-          workspace === "edit" &&
-          activeEditSection === "color" &&
-          editMaskTool !== null &&
-          !e.altKey &&
-          !(busy || batchRunning) &&
-          !showExport &&
-          !resultOpen
-        ) {
-          if (direction === "undo" && editMaskCommandIdxRef.current > 0) {
-            e.preventDefault();
-            undoEditMaskRef.current();
-            return;
-          }
-          if (direction === "redo" && editMaskCommandIdxRef.current < editMaskCommandsRef.current.length) {
-            e.preventDefault();
-            redoEditMaskRef.current();
-            return;
-          }
-        }
+        const isColorStage = workspace === "edit" && activeEditSection === "color" && !resultOpen && Boolean(fileName);
         const isAnnotateStage = workspace === "edit" && activeEditSection === "annotate" && !resultOpen && Boolean(fileName);
         const isRedactStage = workspace === "edit" && activeEditSection === "redact" && !resultOpen && Boolean(fileName);
         const hasAnnotateDrafts = annotateItemsRef.current.length > 0;
         const hasRedactDrafts = redactRegionsRef.current.length > 0;
+        const hasEditMaskNow = hasEditMask || Boolean(editMaskBoundsRef.current);
+        const editMaskCount = isColorStage ? editMaskCommandsRef.current.length : 0;
+        const editMaskIdx = isColorStage ? editMaskCommandIdxRef.current : 0;
         const action = resolveUndoRedoAction(direction, {
           workspace,
           tool,
@@ -3856,6 +3842,10 @@ export default function App() {
           cutoutActive,
           cutoutCommandIdx: cutoutCommandIdxRef.current,
           cutoutCommandCount: cutoutCommandsRef.current.length,
+          editMaskActive: isColorStage && editMaskTool !== null,
+          editMaskCommandIdx: editMaskIdx,
+          editMaskCommandCount: editMaskCount,
+          editMaskHasMask: hasEditMaskNow,
           annotateActive: isAnnotateStage,
           annotateHistoryIdx: annotateHistoryIdxRef.current,
           annotateHistoryCount: annotateHistoryRef.current.length,
@@ -3872,6 +3862,8 @@ export default function App() {
           e.preventDefault();
           if (action === "undo-mask") undo();
           else if (action === "redo-mask") redo();
+          else if (action === "undo-edit-mask") undoEditMaskRef.current();
+          else if (action === "redo-edit-mask") redoEditMaskRef.current();
           else if (action === "undo-cutout") undoCutoutTouchup();
           else if (action === "redo-cutout") redoCutoutTouchup();
           else if (action === "undo-annotate") annotateRedactActionsRef.current.undoAnnotate();
@@ -3880,6 +3872,18 @@ export default function App() {
           else if (action === "redo-redact") annotateRedactActionsRef.current.redoRedact();
           else if (action === "undo-edit") undoEdit();
           else if (action === "redo-edit") redoEdit();
+        } else if (
+          workspace === "edit" &&
+          !e.altKey &&
+          direction === "undo" &&
+          !(busy || batchRunning) &&
+          !showExport &&
+          !resultOpen &&
+          (hasEditMaskNow || (isColorStage && (editMaskTool !== null || editMaskCount > 0))) &&
+          docStateIdxRef.current > 0
+        ) {
+          e.preventDefault();
+          setMessage("No more local mask steps to undo. Clear the local mask before undoing document edits.");
         } else if (
           workspace === "edit" &&
           !e.altKey &&
@@ -4044,6 +4048,8 @@ export default function App() {
     cropRect,
     workspace,
     activeEditSection,
+    editMaskTool,
+    hasEditMask,
     cutoutActive,
     showResult,
     eyedropperTarget,
@@ -4725,6 +4731,9 @@ export default function App() {
       setAdj(DEFAULT_ADJUSTMENTS);
       setEditShowBefore(false);
       setEyedropperTarget(null);
+    }
+    if (hasEditMask) {
+      clearEditMask();
     }
     if (cropMode || cropRect) {
       cancelCrop();
@@ -6351,15 +6360,20 @@ export default function App() {
       let targetFeather = 0;
       let lastLinear = null as LinearGradientSpec | null;
       let lastRadial = null as RadialGradientSpec | null;
+      let hasBakedGradientFeather = false;
 
       for (const cmd of cmds) {
         if (cmd.kind === "feather") {
           targetFeather = cmd.radius;
+          hasBakedGradientFeather = false;
         } else {
           nonFeatherCmds.push(cmd);
           if (cmd.kind === "linearGradient") {
+            const linFeather = cmd.feather ?? 0;
             lastLinear = { start: cmd.start, end: cmd.end, inverted: Boolean(cmd.inverted) };
             lastRadial = null;
+            targetFeather = linFeather;
+            hasBakedGradientFeather = linFeather > 0;
           } else if (cmd.kind === "radialGradient") {
             lastRadial = {
               center: cmd.center,
@@ -6369,10 +6383,19 @@ export default function App() {
             };
             lastLinear = null;
             targetFeather = cmd.feather;
+            hasBakedGradientFeather = cmd.feather > 0;
           } else if (cmd.kind === "clear") {
             lastLinear = null;
             lastRadial = null;
             targetFeather = 0;
+            hasBakedGradientFeather = false;
+          } else if (cmd.kind === "replaceMask") {
+            lastLinear = null;
+            lastRadial = null;
+            hasBakedGradientFeather = false;
+          } else if (cmd.kind === "stroke") {
+            lastLinear = null;
+            lastRadial = null;
           } else if (cmd.kind === "invert") {
             const curLin: LinearGradientSpec | null = lastLinear;
             const curRad: RadialGradientSpec | null = lastRadial;
@@ -6389,13 +6412,14 @@ export default function App() {
 
       editLinearGradientRef.current = lastLinear;
       editRadialGradientRef.current = lastRadial;
+      editMaskBaseBakedFeatherRef.current = hasBakedGradientFeather;
       setEditLinearGradient(lastLinear);
       setEditRadialGradient(lastRadial);
       editMaskFeatherRef.current = targetFeather;
       editMaskFeatherCommittedRef.current = targetFeather;
       setEditMaskFeather(targetFeather);
-      // Radial gradient already encodes its own feather span; feather slider applies on top for non-radial masks
-      const postFeather = lastRadial ? 0 : targetFeather;
+      // Linear and radial gradients bake their own feather into canvases.base; skip post-blur to avoid double-feathering
+      const postFeather = lastRadial || lastLinear || hasBakedGradientFeather ? 0 : targetFeather;
       syncEditMaskOutput(postFeather, baseBounds);
       syncEditMaskHistoryFlags();
     },
@@ -6427,6 +6451,7 @@ export default function App() {
     bctx.fillRect(0, 0, canvases.base.width, canvases.base.height);
     editLinearGradientRef.current = null;
     editRadialGradientRef.current = null;
+    editMaskBaseBakedFeatherRef.current = false;
     setEditLinearGradient(null);
     setEditRadialGradient(null);
     editMaskFeatherRef.current = 0;
@@ -6455,7 +6480,10 @@ export default function App() {
       setEditRadialGradient(next);
     }
     pushEditMaskCommand({ kind: "invert" });
-    const postFeather = editRadialGradientRef.current ? 0 : editMaskFeatherRef.current;
+    const postFeather =
+      editRadialGradientRef.current || editLinearGradientRef.current || editMaskBaseBakedFeatherRef.current
+        ? 0
+        : editMaskFeatherRef.current;
     syncEditMaskOutput(postFeather);
     setMessage("Local Edit mask inverted.");
   }, [ensureEditMaskCanvases, pushEditMaskCommand, syncEditMaskOutput]);
@@ -6466,24 +6494,36 @@ export default function App() {
     if (!restoreMask || !img || !maskBoundsRef.current) return;
     const canvases = ensureEditMaskCanvases(img.width, img.height);
     if (!canvases) return;
-    // Duplicate Restore mask into an isolated offscreen canvas so Edit never mutates Restore
-    const cp = document.createElement("canvas");
-    cp.width = img.width;
-    cp.height = img.height;
-    cp.getContext("2d", { willReadFrequently: true })!.drawImage(restoreMask, 0, 0, img.width, img.height);
-    editMaskCheckpointRef.current = cp;
-    editMaskCommandsRef.current = [];
-    editMaskCommandIdxRef.current = 0;
+    const w = img.width;
+    const h = img.height;
+    // Extract compact single-channel mask buffer from Restore mask so Edit never mutates Restore
+    let srcData: Uint8ClampedArray;
+    if (restoreMask.width === w && restoreMask.height === h) {
+      srcData = restoreMask.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data;
+    } else {
+      const tmp = document.createElement("canvas");
+      tmp.width = w;
+      tmp.height = h;
+      const tctx = tmp.getContext("2d", { willReadFrequently: true })!;
+      tctx.drawImage(restoreMask, 0, 0, w, h);
+      srcData = tctx.getImageData(0, 0, w, h).data;
+    }
+    const maskBytes = new Uint8Array(w * h);
+    for (let i = 0; i < maskBytes.length; i++) {
+      maskBytes[i] = srcData[i * 4];
+    }
     editLinearGradientRef.current = null;
     editRadialGradientRef.current = null;
+    editMaskBaseBakedFeatherRef.current = false;
     setEditLinearGradient(null);
     setEditRadialGradient(null);
+    const cmd: MaskCommand = { kind: "replaceMask", width: w, height: h, data: maskBytes };
     const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
-    bctx.drawImage(cp, 0, 0);
-    syncEditMaskOutput(editMaskFeatherRef.current);
-    syncEditMaskHistoryFlags();
+    const res = drawCommand(bctx, cmd, w, h);
+    pushEditMaskCommand(cmd);
+    syncEditMaskOutput(editMaskFeatherRef.current, res.nextBounds);
     setMessage("Copied Restore mask into Edit. Local mask edits stay isolated from Restore.");
-  }, [ensureEditMaskCanvases, syncEditMaskHistoryFlags, syncEditMaskOutput]);
+  }, [ensureEditMaskCanvases, pushEditMaskCommand, syncEditMaskOutput]);
 
   const handleEditMaskFeatherChange = useCallback(
     (nextRadius: number) => {
@@ -6515,6 +6555,7 @@ export default function App() {
             nextRad.feather,
             Boolean(nextRad.inverted)
           );
+          editMaskBaseBakedFeatherRef.current = nextRad.feather > 0;
           syncEditMaskOutput(0, res.nextBounds);
           return;
         }
@@ -6533,11 +6574,13 @@ export default function App() {
             clamped,
             Boolean(lg.inverted)
           );
+          editMaskBaseBakedFeatherRef.current = clamped > 0;
           syncEditMaskOutput(0, res.nextBounds);
           return;
         }
 
         if (editMaskBoundsRef.current) {
+          editMaskBaseBakedFeatherRef.current = false;
           syncEditMaskOutput(clamped);
         }
       });
@@ -8873,13 +8916,13 @@ export default function App() {
       editMaskLastPtRef.current = p;
       editMaskStrokePtsRef.current = [p];
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
-      const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
-      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, editMaskTool === "eraser", brushHardness, 100);
+      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, editMaskTool === "eraser", 100, 100);
       const r = Math.ceil(editMaskBrushSize / 2) + 2;
       const dirty: Rect = { x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 };
       const nextBaseBounds =
         editMaskTool === "brush" ? mergeBounds(editMaskBoundsRef.current, dirty) : undefined;
-      syncEditMaskOutput(editMaskFeatherRef.current, nextBaseBounds);
+      const postFeather = editMaskBaseBakedFeatherRef.current ? 0 : editMaskFeatherRef.current;
+      syncEditMaskOutput(postFeather, nextBaseBounds);
       return;
     }
 
@@ -9372,6 +9415,7 @@ export default function App() {
               editMaskFeatherRef.current,
               Boolean(cur.inverted)
             );
+            editMaskBaseBakedFeatherRef.current = editMaskFeatherRef.current > 0;
             syncEditMaskOutput(0, res.nextBounds);
           });
         }
@@ -9418,6 +9462,7 @@ export default function App() {
               cur.feather,
               Boolean(cur.inverted)
             );
+            editMaskBaseBakedFeatherRef.current = cur.feather > 0;
             syncEditMaskOutput(0, res.nextBounds);
           });
         }
@@ -9432,8 +9477,7 @@ export default function App() {
       editMaskLastPtRef.current = p;
       editMaskStrokePtsRef.current.push(p);
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
-      const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
-      drawStrokePath(bctx, [prev, p], editMaskBrushSize, editMaskTool === "eraser", brushHardness, 100);
+      drawStrokePath(bctx, [prev, p], editMaskBrushSize, editMaskTool === "eraser", 100, 100);
       const pad = Math.ceil(editMaskBrushSize / 2) + 2;
       const dirty: Rect = {
         x: Math.min(prev.x, p.x) - pad,
@@ -9447,8 +9491,9 @@ export default function App() {
       if (editMaskRafRef.current === null) {
         editMaskRafRef.current = requestAnimationFrame(() => {
           editMaskRafRef.current = null;
+          const postFeather = editMaskBaseBakedFeatherRef.current ? 0 : editMaskFeatherRef.current;
           syncEditMaskOutput(
-            editMaskFeatherRef.current,
+            postFeather,
             editMaskTool === "brush" ? editMaskBoundsRef.current : undefined
           );
         });
@@ -9717,6 +9762,7 @@ export default function App() {
             inverted: Boolean(cur.inverted)
           });
           editMaskFeatherCommittedRef.current = editMaskFeatherRef.current;
+          editMaskBaseBakedFeatherRef.current = editMaskFeatherRef.current > 0;
           syncEditMaskOutput(0, res.nextBounds);
         }
         setEditMaskCursor("crosshair");
@@ -9746,6 +9792,7 @@ export default function App() {
             inverted: Boolean(cur.inverted)
           });
           editMaskFeatherCommittedRef.current = cur.feather;
+          editMaskBaseBakedFeatherRef.current = cur.feather > 0;
           syncEditMaskOutput(0, res.nextBounds);
         }
         setEditMaskCursor("crosshair");
@@ -9757,16 +9804,16 @@ export default function App() {
       const pts = editMaskStrokePtsRef.current;
       editMaskStrokePtsRef.current = [];
       if (pts.length > 0) {
-        const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
         pushEditMaskCommand({
           kind: "stroke",
           eraser: editMaskTool === "eraser",
           brush: editMaskBrushSize,
-          hardness: brushHardness,
+          hardness: 100,
           opacity: 100,
           points: pts
         });
-        syncEditMaskOutput(editMaskFeatherRef.current);
+        const postFeather = editMaskBaseBakedFeatherRef.current ? 0 : editMaskFeatherRef.current;
+        syncEditMaskOutput(postFeather);
       }
       return;
     }
@@ -10113,6 +10160,7 @@ export default function App() {
       hasRedactDraft: redactRegions.length > 0,
       canApplyRedactDraft: redactRegions.some(r => r.active),
       overlayCount: overlayItems.length,
+      hasEditMask: hasEditMask && isDefaultAdj(adj),
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
       canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy
     });
@@ -10226,6 +10274,9 @@ export default function App() {
       }
       if (redactRegionsRef.current.length > 0) {
         resetRedactStage();
+      }
+      if (hasEditMask) {
+        clearEditMask();
       }
     }
 
@@ -13469,6 +13520,7 @@ export default function App() {
       getActiveDraftKinds({
         hasDocument: Boolean(fileName),
         hasEditAdjustments: !isDefaultAdj(adj),
+        hasEditMask,
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
@@ -13478,7 +13530,7 @@ export default function App() {
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive
       }),
-    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, overlayItems.length, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
+    [fileName, adj, hasEditMask, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, overlayItems.length, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
   );
 
   const hasUnsavedChanges = useMemo(
@@ -13486,6 +13538,7 @@ export default function App() {
       computeHasUnsavedChanges({
         hasDocument: Boolean(fileName),
         hasEditAdjustments: !isDefaultAdj(adj),
+        hasEditMask,
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
@@ -13503,6 +13556,7 @@ export default function App() {
     [
       fileName,
       adj,
+      hasEditMask,
       cropMode,
       cropRect,
       hasGeometryDraft,
@@ -14932,7 +14986,9 @@ export default function App() {
                   Switch to {pendingOpenGuard.label}?{" "}
                   {hasCommittableDrafts(activeDrafts)
                     ? "Commit your active edits before switching, or discard them."
-                    : "Outpaint preview has not been generated yet — discard it to switch."}
+                    : activeDrafts.includes("outpaint") && !activeDrafts.includes("editMask")
+                      ? "Outpaint preview has not been generated yet — discard it to switch."
+                      : "Discard your active draft to switch."}
                 </span>
               </div>
             </div>

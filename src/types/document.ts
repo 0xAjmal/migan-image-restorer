@@ -18,6 +18,7 @@ export type MaskCommand =
   | { kind: "linearGradient"; start: Point; end: Point; feather?: number; inverted?: boolean }
   | { kind: "radialGradient"; center: Point; radius: number; feather: number; inverted?: boolean }
   | { kind: "feather"; radius: number }
+  | { kind: "replaceMask"; width: number; height: number; data: Uint8Array }
   | { kind: "invert" }
   | { kind: "selectAll" }
   | { kind: "clear" };
