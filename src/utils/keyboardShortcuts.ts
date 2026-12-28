@@ -441,3 +441,29 @@ export function canTriggerExportShortcut(ctx: ExportShortcutContext): boolean {
   }
   return true;
 }
+
+export interface CommandPaletteShortcutContext {
+  showExport: boolean;
+  pendingSwitch?: boolean;
+  pendingWorkspaceTab?: boolean;
+  pendingCardinalTransform?: boolean;
+  pendingImportModal?: boolean;
+}
+
+export function isCommandPaletteShortcut(e: KeyEventLike): boolean {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return false;
+  return e.key.toLowerCase() === "k" || e.code === "KeyK";
+}
+
+export function canTriggerCommandPaletteShortcut(ctx: CommandPaletteShortcutContext): boolean {
+  if (
+    ctx.showExport ||
+    ctx.pendingSwitch ||
+    ctx.pendingWorkspaceTab ||
+    ctx.pendingCardinalTransform ||
+    ctx.pendingImportModal
+  ) {
+    return false;
+  }
+  return true;
+}

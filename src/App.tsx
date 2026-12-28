@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BatchWorkspace } from "./components/BatchWorkspace";
 import { CollageWorkspace, type CollageWorkspaceItem } from "./components/CollageWorkspace";
+import { CommandPaletteModal } from "./components/CommandPaletteModal";
 import { GenerateWorkspace } from "./components/GenerateWorkspace";
 import { DraftSwitchModal } from "./components/DraftSwitchModal";
 import { CurvesEditor } from "./components/CurvesEditor";
@@ -415,15 +416,24 @@ import {
   type Lut3DMetadata
 } from "./utils/lutStorage";
 import {
+  buildCommandPaletteItems,
+  loadRecentCommandIds,
+  recordRecentCommandId,
+  saveRecentCommandIds,
+  type CommandPaletteItem
+} from "./utils/commandPalette";
+import {
   adjustBrushSize,
   BRUSH_MIN_SIZE,
   BRUSH_SIZE_STEP,
+  canTriggerCommandPaletteShortcut,
   canTriggerExportShortcut,
   CUTOUT_BRUSH_MAX_SIZE,
   formatCharacterShortcutHint,
   formatEditHistoryTooltip,
   formatShortcutBarCombo,
   getSingleKeyShortcutModeAnnouncement,
+  isCommandPaletteShortcut,
   isEditableTarget,
   isExportShortcut,
   isInteractiveSpaceTarget,
@@ -1137,6 +1147,10 @@ export default function App() {
   const [dustHasPreview, setDustHasPreview] = useState(false);
   const [showMask, setShowMask] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [recentCommandIds, setRecentCommandIds] = useState<string[]>(() => loadRecentCommandIds());
+  const commandPaletteTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const pendingPostSwitchActionRef = useRef<(() => void) | null>(null);
   const [singleKeyShortcutMode, setSingleKeyShortcutMode] = useState<SingleKeyShortcutMode>(() =>
     loadSingleKeyShortcutMode()
   );
@@ -3628,6 +3642,27 @@ export default function App() {
       setAltDown(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isCommandPaletteShortcut(e)) {
+        if (
+          canTriggerCommandPaletteShortcut({
+            showExport,
+            pendingSwitch: Boolean(pendingSwitch),
+            pendingWorkspaceTab: Boolean(pendingWorkspaceTab),
+            pendingCardinalTransform: Boolean(pendingCardinalTransform),
+            pendingImportModal: Boolean(pendingImportModal)
+          })
+        ) {
+          e.preventDefault();
+          setShowCommandPalette(open => {
+            if (!open && showProjectsDrawer) {
+              setShowProjectsDrawer(false);
+            }
+            return !open;
+          });
+        }
+        return;
+      }
+      if (showCommandPalette) return;
       if (pendingSwitch) return;
       if (e.key === "Alt") {
         setAltDown(true);
@@ -4037,6 +4072,8 @@ export default function App() {
     pendingWorkspaceTab,
     pendingCardinalTransform,
     pendingSwitch,
+    pendingImportModal,
+    showCommandPalette,
     showProjectsDrawer,
     showShortcuts,
     singleKeyShortcutMode,
@@ -10129,6 +10166,7 @@ export default function App() {
   }
 
   function handleStayOnWorkspace() {
+    pendingPostSwitchActionRef.current = null;
     setPendingSwitch(null);
   }
 
@@ -10244,6 +10282,11 @@ export default function App() {
 
     workspaceRef.current = nextTab;
     setWorkspace(nextTab);
+    const postSwitchAction = pendingPostSwitchActionRef.current;
+    pendingPostSwitchActionRef.current = null;
+    if (postSwitchAction) {
+      postSwitchAction();
+    }
     if (status === "error") {
       setStatus("idle");
     }
@@ -14106,6 +14149,209 @@ export default function App() {
     };
   }, [mobileToolbarMenuOpen]);
 
+  const selectRestoreToolFromPalette = (nextTool: Tool) => {
+    if (nextTool !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+      clearSegmentDraft();
+    }
+    if (nextTool !== "dustScratch" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
+      clearDustDraft(true);
+    }
+    setTool(nextTool);
+    setPickingRetouchSource(false);
+    if (nextTool === "dustScratch") {
+      clearActiveSeed();
+      setDustScopeToMask(false);
+      if (fileName) {
+        scheduleDustPreview({
+          polarity: dustPolarity,
+          sensitivity: dustSensitivity,
+          maxSize: dustMaxSize,
+          scratchBoost: dustScratchBoost,
+          mode: selectionMode,
+          scopeToMask: false
+        });
+      }
+    } else {
+      clearActiveSeed();
+    }
+  };
+
+  const navigateWithWorkspaceGuard = (targetTab: WorkspaceTab, afterSwitch?: () => void) => {
+    if (targetTab === workspace) {
+      afterSwitch?.();
+      return;
+    }
+    pendingPostSwitchActionRef.current = afterSwitch ?? null;
+    requestWorkspaceSwitch(targetTab);
+  };
+
+  const paletteUndoAction = resolveUndoRedoAction("undo", {
+    workspace,
+    tool,
+    busy: anyBusy,
+    showExport,
+    showResult,
+    commandIdx: commandIdxRef.current,
+    commandCount: commandsRef.current.length,
+    cutoutActive,
+    cutoutCommandIdx: cutoutCommandIdxRef.current,
+    cutoutCommandCount: cutoutCommandsRef.current.length,
+    annotateActive: workspace === "edit" && activeEditSection === "annotate" && !showResult && Boolean(fileName),
+    annotateHistoryIdx: annotateHistoryIdxRef.current,
+    annotateHistoryCount: annotateHistoryRef.current.length,
+    annotateHasDrafts: annotateItemsRef.current.length > 0,
+    redactActive: workspace === "edit" && activeEditSection === "redact" && !showResult && Boolean(fileName),
+    redactHistoryIdx: redactHistoryIdxRef.current,
+    redactHistoryCount: redactHistoryRef.current.length,
+    redactHasDrafts: redactRegionsRef.current.length > 0,
+    docStateIdx: docStateIdxRef.current,
+    docStateCount: docStatesRef.current.length
+  });
+
+  const paletteRedoAction = resolveUndoRedoAction("redo", {
+    workspace,
+    tool,
+    busy: anyBusy,
+    showExport,
+    showResult,
+    commandIdx: commandIdxRef.current,
+    commandCount: commandsRef.current.length,
+    cutoutActive,
+    cutoutCommandIdx: cutoutCommandIdxRef.current,
+    cutoutCommandCount: cutoutCommandsRef.current.length,
+    annotateActive: workspace === "edit" && activeEditSection === "annotate" && !showResult && Boolean(fileName),
+    annotateHistoryIdx: annotateHistoryIdxRef.current,
+    annotateHistoryCount: annotateHistoryRef.current.length,
+    annotateHasDrafts: annotateItemsRef.current.length > 0,
+    redactActive: workspace === "edit" && activeEditSection === "redact" && !showResult && Boolean(fileName),
+    redactHistoryIdx: redactHistoryIdxRef.current,
+    redactHistoryCount: redactHistoryRef.current.length,
+    redactHasDrafts: redactRegionsRef.current.length > 0,
+    docStateIdx: docStateIdxRef.current,
+    docStateCount: docStatesRef.current.length
+  });
+
+  const executePaletteUndoRedo = (action: ReturnType<typeof resolveUndoRedoAction>) => {
+    if (action === "undo-mask") undo();
+    else if (action === "redo-mask") redo();
+    else if (action === "undo-cutout") undoCutoutTouchup();
+    else if (action === "redo-cutout") redoCutoutTouchup();
+    else if (action === "undo-annotate") annotateRedactActionsRef.current.undoAnnotate();
+    else if (action === "redo-annotate") annotateRedactActionsRef.current.redoAnnotate();
+    else if (action === "undo-redact") annotateRedactActionsRef.current.undoRedact();
+    else if (action === "redo-redact") annotateRedactActionsRef.current.redoRedact();
+    else if (action === "undo-edit") undoEdit();
+    else if (action === "redo-edit") redoEdit();
+  };
+
+  const commandPaletteItems = buildCommandPaletteItems({
+    workspace,
+    hasImage: Boolean(fileName),
+    busy: anyBusy,
+    collageItemCount: collageItems.length,
+    collageExporting,
+    primaryMod,
+    singleKeyShortcutMode,
+    canUndo: paletteUndoAction !== "none" || canUndo || canUndoEdit,
+    canRedo: paletteRedoAction !== "none" || canRedo || canRedoEdit,
+    undoLabel: paletteUndoAction === "undo-edit" ? undoEditLabel : null,
+    redoLabel: paletteRedoAction === "redo-edit" ? redoEditLabel : null,
+    colorPresets: allPresets,
+    batchPresets: allBatchPresets,
+    recentProjects: projectSummaries,
+    activeProjectId,
+    snapshots,
+    actions: {
+      navigateWorkspace: tab => navigateWithWorkspaceGuard(tab),
+      navigateRestoreTool: nextTool =>
+        navigateWithWorkspaceGuard("restore", () => selectRestoreToolFromPalette(nextTool)),
+      navigateEditSection: section =>
+        navigateWithWorkspaceGuard("edit", () => setActiveEditSection(section)),
+      navigateColorTab: tab =>
+        navigateWithWorkspaceGuard("edit", () => {
+          setActiveEditSection("color");
+          setColorTab(tab);
+        }),
+      navigateEnhanceMode: mode =>
+        navigateWithWorkspaceGuard("enhance", () => setEnhanceMode(mode)),
+      goHome: () => goHome(),
+      applyColorPreset: presetId => {
+        const found = allPresets.find(p => p.id === presetId);
+        if (!found) return;
+        navigateWithWorkspaceGuard("edit", () => {
+          setActiveEditSection("color");
+          setColorTab("basic");
+          setAdj(sanitizeAdjustments(found.adjustments));
+          setMessage(`Applied color preset "${found.name}".`);
+        });
+      },
+      applyBatchPreset: presetId => {
+        navigateWithWorkspaceGuard("batch", () => {
+          handleSelectBatchPreset(presetId);
+        });
+      },
+      openProject: projectId => {
+        void openSavedProject(projectId);
+      },
+      openSnapshots: () => {
+        setSnapshotsOpen(true);
+      },
+      restoreSnapshot: snapshotId => {
+        void handleRestoreSnapshot(snapshotId);
+      },
+      openProjectsDrawer: () => {
+        setShowProjectsDrawer(true);
+      },
+      copyImage: () => {
+        void copyActiveImage();
+      },
+      exportImage: () => {
+        openExportModal();
+      },
+      undo: () => {
+        if (paletteUndoAction !== "none") {
+          executePaletteUndoRedo(paletteUndoAction);
+        } else if (canUndoEdit) {
+          undoEdit();
+        } else if (canUndo) {
+          undo();
+        }
+      },
+      redo: () => {
+        if (paletteRedoAction !== "none") {
+          executePaletteUndoRedo(paletteRedoAction);
+        } else if (canRedoEdit) {
+          redoEdit();
+        } else if (canRedo) {
+          redo();
+        }
+      },
+      toggleShortcuts: () => {
+        setShowShortcuts(s => !s);
+      }
+    }
+  });
+
+  const handleSelectCommandPaletteItem = (item: CommandPaletteItem) => {
+    setShowCommandPalette(false);
+    setRecentCommandIds(prev => {
+      const next = recordRecentCommandId(prev, item.id);
+      saveRecentCommandIds(next);
+      return next;
+    });
+    item.execute();
+  };
+
+  const commandPaletteBlocked = !canTriggerCommandPaletteShortcut({
+    showExport,
+    pendingSwitch: Boolean(pendingSwitch),
+    pendingWorkspaceTab: Boolean(pendingWorkspaceTab),
+    pendingCardinalTransform: Boolean(pendingCardinalTransform),
+    pendingImportModal: Boolean(pendingImportModal)
+  });
+
+  const commandPaletteHint = primaryMod === "⌘" ? "⌘K" : `${primaryMod}+K`;
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -14145,6 +14391,42 @@ export default function App() {
           })}
         </nav>
         <div className="topbar-right">
+          <button
+            ref={commandPaletteTriggerRef}
+            type="button"
+            className={`subtle small-btn cmd-palette-trigger-btn${showCommandPalette ? " active" : ""}`}
+            onClick={() => {
+              if (commandPaletteBlocked) return;
+              if (!showCommandPalette && showProjectsDrawer) {
+                setShowProjectsDrawer(false);
+              }
+              setShowCommandPalette(open => !open);
+            }}
+            disabled={commandPaletteBlocked}
+            aria-label={`Search commands (${commandPaletteHint})`}
+            aria-haspopup="dialog"
+            aria-expanded={showCommandPalette}
+            title={`Command palette (${commandPaletteHint})`}
+          >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="9" cy="9" r="6" />
+              <path d="M13.5 13.5L17.5 17.5" />
+            </svg>
+            <span className="cmd-palette-trigger-label">Search</span>
+            <kbd className="cmd-palette-trigger-kbd" aria-hidden="true">
+              {commandPaletteHint}
+            </kbd>
+          </button>
           {(() => {
             const helpHint = formatCharacterShortcutHint("?", singleKeyShortcutMode);
             return (
@@ -14329,6 +14611,7 @@ export default function App() {
             <span><b>Scroll</b> Zoom toward cursor</span>
           </div>
           <div className="shortcuts-row">
+            <span><b>{commandPaletteHint}</b> Command palette</span>
             <span><b>{primaryMod}+V</b> Paste image</span>
             <span><b>{primaryMod}+C</b> Copy image as PNG</span>
             <span><b>{primaryMod}+S / {primaryMod}+Shift+E</b> Export image</span>
@@ -19802,7 +20085,10 @@ export default function App() {
       {pendingWorkspaceTab && (
         <div
           className="modal-backdrop"
-          onClick={() => setPendingWorkspaceTab(null)}
+          onClick={() => {
+            pendingPostSwitchActionRef.current = null;
+            setPendingWorkspaceTab(null);
+          }}
         >
           <div
             className="modal-card confirm-modal-card"
@@ -19816,7 +20102,10 @@ export default function App() {
               <button
                 type="button"
                 className="subtle small-btn"
-                onClick={() => setPendingWorkspaceTab(null)}
+                onClick={() => {
+                  pendingPostSwitchActionRef.current = null;
+                  setPendingWorkspaceTab(null);
+                }}
                 aria-label="Close dialog"
               >
                 ✕
@@ -19833,7 +20122,10 @@ export default function App() {
                 <button
                   type="button"
                   className="subtle small-btn"
-                  onClick={() => setPendingWorkspaceTab(null)}
+                  onClick={() => {
+                    pendingPostSwitchActionRef.current = null;
+                    setPendingWorkspaceTab(null);
+                  }}
                 >
                   Cancel
                 </button>
@@ -20153,6 +20445,15 @@ export default function App() {
           onApplyAndSwitch={handleApplyAndSwitch}
         />
       )}
+
+      <CommandPaletteModal
+        open={showCommandPalette}
+        items={commandPaletteItems}
+        recentIds={recentCommandIds}
+        onClose={() => setShowCommandPalette(false)}
+        onSelectCommand={handleSelectCommandPaletteItem}
+        returnFocusRef={commandPaletteTriggerRef}
+      />
 
       {pendingImportModal && (
         <Suspense fallback={null}>

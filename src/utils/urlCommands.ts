@@ -28,7 +28,7 @@ export interface SeoMetadata {
   description: string;
 }
 
-const VALID_WORKSPACES = new Set<WorkspaceTab>([
+export const WORKSPACES: readonly WorkspaceTab[] = [
   "restore",
   "edit",
   "expand",
@@ -37,9 +37,9 @@ const VALID_WORKSPACES = new Set<WorkspaceTab>([
   "generate",
   "batch",
   "collage"
-]);
+] as const;
 
-const VALID_TOOLS = new Set<EditorTool>([
+export const RESTORE_TOOLS: readonly EditorTool[] = [
   "brush",
   "eraser",
   "box",
@@ -51,9 +51,9 @@ const VALID_TOOLS = new Set<EditorTool>([
   "heal",
   "dustScratch",
   "hand"
-]);
+] as const;
 
-const VALID_EDIT_SECTIONS = new Set<EditSectionKey>([
+export const EDIT_SECTIONS: readonly EditSectionKey[] = [
   "crop",
   "resize",
   "rotate",
@@ -63,11 +63,11 @@ const VALID_EDIT_SECTIONS = new Set<EditSectionKey>([
   "frame",
   "annotate",
   "redact"
-]);
+] as const;
 
-const VALID_COLOR_TABS = new Set<ColorTabKey>(["basic", "levels", "curves", "hsl", "lut"]);
+export const COLOR_TABS: readonly ColorTabKey[] = ["basic", "levels", "curves", "hsl", "lut"] as const;
 
-const VALID_ENHANCE_MODES = new Set<EnhanceModeKey>([
+export const ENHANCE_MODES: readonly EnhanceModeKey[] = [
   "sharpen",
   "sharpen_grain",
   "lens_blur",
@@ -76,9 +76,19 @@ const VALID_ENHANCE_MODES = new Set<EnhanceModeKey>([
   "face_restore",
   "span2x",
   "span4x"
-]);
+] as const;
 
-const SLUG_ALIASES: Record<string, RouteCommand> = {
+const VALID_WORKSPACES = new Set<WorkspaceTab>(WORKSPACES);
+
+const VALID_TOOLS = new Set<EditorTool>(RESTORE_TOOLS);
+
+const VALID_EDIT_SECTIONS = new Set<EditSectionKey>(EDIT_SECTIONS);
+
+const VALID_COLOR_TABS = new Set<ColorTabKey>(COLOR_TABS);
+
+const VALID_ENHANCE_MODES = new Set<EnhanceModeKey>(ENHANCE_MODES);
+
+export const SLUG_ALIASES: Readonly<Record<string, RouteCommand>> = {
   home: { home: true, workspace: "restore" },
   restore: { workspace: "restore" },
   inpaint: { workspace: "restore", tool: "brush" },

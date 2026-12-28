@@ -4,6 +4,7 @@ import {
   BRUSH_MAX_SIZE,
   BRUSH_MIN_SIZE,
   BRUSH_SIZE_STEP,
+  canTriggerCommandPaletteShortcut,
   canTriggerExportShortcut,
   CUTOUT_BRUSH_MAX_SIZE,
   DEFAULT_SINGLE_KEY_SHORTCUT_MODE,
@@ -12,6 +13,7 @@ import {
   formatShortcutBarCombo,
   getSingleKeyShortcutModeAnnouncement,
   hasShortcutModifier,
+  isCommandPaletteShortcut,
   isEditableTarget,
   isExportShortcut,
   isInteractiveSpaceTarget,
@@ -968,5 +970,26 @@ describe("resolveCropShortcut", () => {
     expect(resolveCropShortcut({ key: "O", altKey: true, shiftKey: true }, "off")).toBeNull();
     expect(resolveCropShortcut({ key: "o", ctrlKey: true }, "off")).toBe("toggle-guide");
     expect(resolveCropShortcut({ key: "o", metaKey: true }, "off")).toBe("toggle-guide");
+  });
+});
+
+describe("command palette shortcuts", () => {
+  it("matches Cmd+K and Ctrl+K without Alt or Shift", () => {
+    expect(isCommandPaletteShortcut({ key: "k", metaKey: true })).toBe(true);
+    expect(isCommandPaletteShortcut({ key: "K", ctrlKey: true })).toBe(true);
+    expect(isCommandPaletteShortcut({ key: "k", code: "KeyK", metaKey: true })).toBe(true);
+    expect(isCommandPaletteShortcut({ key: "k" })).toBe(false);
+    expect(isCommandPaletteShortcut({ key: "k", ctrlKey: true, shiftKey: true })).toBe(false);
+    expect(isCommandPaletteShortcut({ key: "k", metaKey: true, altKey: true })).toBe(false);
+    expect(isCommandPaletteShortcut({ key: "p", metaKey: true })).toBe(false);
+  });
+
+  it("blocks triggering when export modal or confirmation dialogs are active", () => {
+    expect(canTriggerCommandPaletteShortcut({ showExport: false })).toBe(true);
+    expect(canTriggerCommandPaletteShortcut({ showExport: true })).toBe(false);
+    expect(canTriggerCommandPaletteShortcut({ showExport: false, pendingSwitch: true })).toBe(false);
+    expect(canTriggerCommandPaletteShortcut({ showExport: false, pendingWorkspaceTab: true })).toBe(false);
+    expect(canTriggerCommandPaletteShortcut({ showExport: false, pendingCardinalTransform: true })).toBe(false);
+    expect(canTriggerCommandPaletteShortcut({ showExport: false, pendingImportModal: true })).toBe(false);
   });
 });
