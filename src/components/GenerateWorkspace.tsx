@@ -137,6 +137,7 @@ export function GenerateHandoffDock({
 interface GenerateWorkspaceProps {
   defaultEngine: InferenceEngine;
   onHandoffToWorkspace: (file: File, targetTab: GenerateHandoffTab) => void;
+  onModelChange?: (model: GenerateModelId) => void;
   initialHistory?: GenerateHistoryItem[];
   initialVariations?: VariationCount;
 }
@@ -205,6 +206,7 @@ function rgbaToPngBlob(
 export function GenerateWorkspace({
   defaultEngine,
   onHandoffToWorkspace,
+  onModelChange,
   initialHistory = [],
   initialVariations = 1
 }: GenerateWorkspaceProps) {
@@ -677,11 +679,15 @@ export function GenerateWorkspace({
       ? computeVariationSeeds(activeBatch.baseSeed, activeBatch.total)
       : [];
 
+  const miniT2iSizeLabel = formatCacheSize(MINIT2I_TOTAL_BYTES);
+  const nitroSizeLabel = formatCacheSize(NITRO_TOTAL_BYTES);
+  const hasPreviewContent = Boolean(selectedItem) || running || history.length > 0;
+
   const batchSummaryText = useMemo(() => {
     if (!selectedItem) {
       return isMiniT2i
-        ? `First run downloads ${formatCacheSize(MINIT2I_TOTAL_BYTES)} from ${MINIT2I_HF_REPO} (SHA-256 verified)`
-        : `First run downloads ${formatCacheSize(NITRO_TOTAL_BYTES)} from ${NITRO_HF_REPO} (SHA-256 verified)`;
+        ? `First run downloads ${miniT2iSizeLabel} from ${MINIT2I_HF_REPO} (SHA-256 verified)`
+        : `First run downloads ${nitroSizeLabel} from ${NITRO_HF_REPO} (SHA-256 verified)`;
     }
     const baseStats =
       selectedItem.modelUsed === "minit2i"
@@ -691,10 +697,14 @@ export function GenerateWorkspace({
       return `${batchItems.length} variations · ${baseStats}`;
     }
     return baseStats;
-  }, [selectedItem, batchItems.length, isMiniT2i]);
+  }, [selectedItem, batchItems.length, isMiniT2i, miniT2iSizeLabel, nitroSizeLabel]);
 
   return (
-    <div className="studio-body" role="main" aria-label="Text-to-Image Generator">
+    <div
+      className={`studio-body generate-studio-body${hasPreviewContent ? " generate-studio-body--active" : " generate-studio-body--idle"}`}
+      role="main"
+      aria-label="Text-to-Image Generator"
+    >
       <div className="studio-main">
         <div className="canvas-frame">
           <div className="canvas-head">
@@ -829,15 +839,33 @@ export function GenerateWorkspace({
                 ) : (
                   !running && (
                     <div className="generate-empty-state">
-                      <div className="generate-empty-title">
-                        {isMiniT2i
-                          ? "On-device MiniT2I Generator"
-                          : "On-device Nitro-E Generator"}
+                      <div className="generate-empty-icon" aria-hidden="true">
+                        <svg
+                          width="18"
+                          height="18"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                          <circle cx="8.5" cy="8.5" r="1.5" />
+                          <polyline points="21 15 16 10 5 21" />
+                        </svg>
                       </div>
-                      <div>
-                        {isMiniT2i
-                          ? "Generates 512×512 images locally in a single 4-step MeanFlow graph with a real FLAN-T5-Large text encoder (~314 MB, MIT, no VAE)."
-                          : "Generates 512×512 images locally using a 4-step DiT (Q4) and compact 10.5 MB BoPTW lookup table instead of the 2.4 GB text encoder."}
+                      <div className="generate-empty-copy">
+                        <div className="generate-empty-title">
+                          {isMiniT2i
+                            ? "On-device MiniT2I Generator"
+                            : "On-device Nitro-E Generator"}
+                        </div>
+                        <div>
+                          {isMiniT2i
+                            ? `Generates 512×512 images locally on your device (${miniT2iSizeLabel} first-run download).`
+                            : `Generates 512×512 images locally on your device (${nitroSizeLabel} first-run download).`}
+                        </div>
                       </div>
                     </div>
                   )
@@ -946,7 +974,7 @@ export function GenerateWorkspace({
 
       <aside className="inspector" aria-label="Generator settings">
         <div className="insp-scroll">
-          <div className="insp-section">
+          <div className="insp-section gen-prompt-section">
             <div className="gen-prompt-header">
               <div className="insp-title">PROMPT</div>
               <span
@@ -1012,7 +1040,7 @@ export function GenerateWorkspace({
             </div>
           </div>
 
-          <div className="insp-section">
+          <div className="insp-section gen-settings-section">
             <div className="insp-title">GENERATION SETTINGS</div>
             <label className="slider-field">
               <span>Model</span>
@@ -1024,11 +1052,12 @@ export function GenerateWorkspace({
                   const next = e.target.value as GenerateModelId;
                   setModel(next);
                   setPreRunOovWords([]);
+                  onModelChange?.(next);
                 }}
                 disabled={running}
               >
-                <option value="minit2i">MiniT2I-B-16-MF (Default · ~314 MB)</option>
-                <option value="nitro-e">Nitro-E 512px (Backup · ~605 MB)</option>
+                <option value="minit2i">MiniT2I-B-16-MF (Default · {miniT2iSizeLabel})</option>
+                <option value="nitro-e">Nitro-E 512px (Backup · {nitroSizeLabel})</option>
               </select>
             </label>
             <label className="slider-field">
@@ -1155,7 +1184,7 @@ export function GenerateWorkspace({
             </div>
           </div>
 
-          <div className="insp-section">
+          <div className="insp-section gen-bundle-section">
             <div className="insp-title">MODEL BUNDLE</div>
             <div className="generate-bundle-list">
               {isMiniT2i ? (
@@ -1164,7 +1193,7 @@ export function GenerateWorkspace({
                   <div>• {MINIT2I_ASSETS.weights.label}</div>
                   <div>• {MINIT2I_ASSETS.vocab.label}</div>
                   <div className="generate-bundle-cache">
-                    Cached locally: {formatCacheSize(MINIT2I_TOTAL_BYTES)}
+                    Cached locally: {miniT2iSizeLabel}
                   </div>
                 </>
               ) : (
@@ -1174,7 +1203,7 @@ export function GenerateWorkspace({
                   <div>• {NITRO_ASSETS.lutBin.label}</div>
                   <div>• {NITRO_ASSETS.tokenizer.label}</div>
                   <div className="generate-bundle-cache">
-                    Cached locally: {formatCacheSize(NITRO_TOTAL_BYTES)}
+                    Cached locally: {nitroSizeLabel}
                   </div>
                 </>
               )}

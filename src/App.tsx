@@ -445,10 +445,17 @@ import { extractRoiClusters, type Rect } from "./utils/maskRoi";
 import {
   clearAllCachedModels,
   deleteCachedModel,
+  formatCacheSize,
   formatModelDownloadStatus,
   MODEL_CATALOG,
   type ModelKey
 } from "./utils/modelCache";
+import {
+  DEFAULT_GENERATE_MODEL,
+  MINIT2I_TOTAL_BYTES,
+  type GenerateModelId
+} from "./utils/minit2iConfig";
+import { NITRO_TOTAL_BYTES } from "./utils/nitroConfig";
 import type { SegmentPromptPoint } from "./utils/segmentMask";
 import {
   drawLinearGradientOverlay,
@@ -807,6 +814,84 @@ function drawCutoutCommand(
     drawStrokePath(ctx, cmd.points, cmd.size, cmd.mode === "keep", 75, 100);
   }
 }
+
+export type WorkspaceToolbarVariant = "single-image" | "batch" | "collage" | "generate";
+
+export interface WorkspaceChromeConfig {
+  showTopbarCopy: boolean;
+  showTopbarExport: boolean;
+  toolbarVariant: WorkspaceToolbarVariant;
+  showModelCachePopover: boolean;
+  showMobileOverflowMenu: boolean;
+  showUndoRedo: boolean;
+}
+
+export const WORKSPACE_CHROME_MANIFEST: Record<WorkspaceTab, WorkspaceChromeConfig> = {
+  restore: {
+    showTopbarCopy: true,
+    showTopbarExport: true,
+    toolbarVariant: "single-image",
+    showModelCachePopover: true,
+    showMobileOverflowMenu: true,
+    showUndoRedo: true
+  },
+  edit: {
+    showTopbarCopy: true,
+    showTopbarExport: true,
+    toolbarVariant: "single-image",
+    showModelCachePopover: true,
+    showMobileOverflowMenu: true,
+    showUndoRedo: true
+  },
+  expand: {
+    showTopbarCopy: true,
+    showTopbarExport: true,
+    toolbarVariant: "single-image",
+    showModelCachePopover: true,
+    showMobileOverflowMenu: true,
+    showUndoRedo: true
+  },
+  enhance: {
+    showTopbarCopy: true,
+    showTopbarExport: true,
+    toolbarVariant: "single-image",
+    showModelCachePopover: true,
+    showMobileOverflowMenu: true,
+    showUndoRedo: true
+  },
+  cutout: {
+    showTopbarCopy: true,
+    showTopbarExport: true,
+    toolbarVariant: "single-image",
+    showModelCachePopover: true,
+    showMobileOverflowMenu: true,
+    showUndoRedo: true
+  },
+  generate: {
+    showTopbarCopy: false,
+    showTopbarExport: false,
+    toolbarVariant: "generate",
+    showModelCachePopover: true,
+    showMobileOverflowMenu: false,
+    showUndoRedo: false
+  },
+  batch: {
+    showTopbarCopy: false,
+    showTopbarExport: false,
+    toolbarVariant: "batch",
+    showModelCachePopover: true,
+    showMobileOverflowMenu: false,
+    showUndoRedo: false
+  },
+  collage: {
+    showTopbarCopy: false,
+    showTopbarExport: true,
+    toolbarVariant: "collage",
+    showModelCachePopover: false,
+    showMobileOverflowMenu: false,
+    showUndoRedo: false
+  }
+};
 
 export default function App() {
   const imageCanvas = useRef<HTMLCanvasElement>(null);
@@ -1326,6 +1411,7 @@ export default function App() {
   const collageFileRef = useRef<HTMLInputElement | null>(null);
   const collageProxiesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const handleOpenCollageExportRef = useRef<() => Promise<void>>(async () => {});
+  const [activeGenerateModel, setActiveGenerateModel] = useState<GenerateModelId>(DEFAULT_GENERATE_MODEL);
 
   // Edit Annotate states
   const [annotateTool, setAnnotateTool] = useState<AnnotationTool>("arrow");
@@ -14045,11 +14131,15 @@ export default function App() {
     container.scrollTop = Math.max(0, cardTop - 8);
   }, [workspace, activeEditSection, colorTab]);
 
-  const showUndoRedoActions =
-    workspace !== "batch" &&
-    workspace !== "collage" &&
-    workspace !== "generate" &&
-    Boolean(fileName);
+  const workspaceChrome = WORKSPACE_CHROME_MANIFEST[workspace];
+  const showUndoRedoActions = workspaceChrome.showUndoRedo && Boolean(fileName);
+  const activeGenerateSizeLabel = formatCacheSize(
+    activeGenerateModel === "minit2i" ? MINIT2I_TOTAL_BYTES : NITRO_TOTAL_BYTES
+  );
+  const showToolbarActions =
+    showUndoRedoActions ||
+    workspaceChrome.showModelCachePopover ||
+    workspaceChrome.showMobileOverflowMenu;
   const isObjectSelectBusy = workspace === "restore" && tool === "object" && status !== "error";
   const showStatusLine =
     (anyBusy && !isObjectSelectBusy) ||
@@ -14161,38 +14251,40 @@ export default function App() {
               </button>
             );
           })()}
-          {workspace === "collage" ? (
+          {workspaceChrome.showTopbarCopy && (
             <button
-              className="primary small-btn"
-              onClick={openExportModal}
-              disabled={collageItems.length === 0 || busy || collageExporting}
-              title={`Export collage (${primaryMod}+S)`}
+              className={`subtle small-btn copy-action-btn${copyConfirmed ? " copied" : ""}`}
+              onClick={() => void copyActiveImage()}
+              disabled={!fileName || busy}
+              title={`Copy image as PNG (${primaryMod}+C)`}
             >
-              {collageExporting ? "Preparing…" : "↓ Export"}
+              {copyConfirmed ? (
+                <>
+                  <svg width="13" height="13" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path
+                      fillRule="evenodd"
+                      clipRule="evenodd"
+                      d="M16.704 5.29a1 1 0 010 1.415l-7.25 7.25a1 1 0 01-1.414 0l-3.25-3.25a1 1 0 111.414-1.414l2.543 2.543 6.543-6.544a1 1 0 011.414 0z"
+                    />
+                  </svg>
+                  <span>Copied</span>
+                </>
+              ) : (
+                "Copy"
+              )}
             </button>
-          ) : workspace !== "batch" && (
-            <>
+          )}
+          {workspaceChrome.showTopbarExport && (
+            workspace === "collage" ? (
               <button
-                className={`subtle small-btn copy-action-btn${copyConfirmed ? " copied" : ""}`}
-                onClick={() => void copyActiveImage()}
-                disabled={!fileName || busy}
-                title={`Copy image as PNG (${primaryMod}+C)`}
+                className="primary small-btn"
+                onClick={openExportModal}
+                disabled={collageItems.length === 0 || busy || collageExporting}
+                title={`Export collage (${primaryMod}+S)`}
               >
-                {copyConfirmed ? (
-                  <>
-                    <svg width="13" height="13" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-                      <path
-                        fillRule="evenodd"
-                        clipRule="evenodd"
-                        d="M16.704 5.29a1 1 0 010 1.415l-7.25 7.25a1 1 0 01-1.414 0l-3.25-3.25a1 1 0 111.414-1.414l2.543 2.543 6.543-6.544a1 1 0 011.414 0z"
-                      />
-                    </svg>
-                    <span>Copied</span>
-                  </>
-                ) : (
-                  "Copy"
-                )}
+                {collageExporting ? "Preparing…" : "↓ Export"}
               </button>
+            ) : (
               <button
                 className="primary small-btn"
                 onClick={openExportModal}
@@ -14201,7 +14293,7 @@ export default function App() {
               >
                 ↓ Export
               </button>
-            </>
+            )
           )}
         </div>
       </header>
@@ -14362,8 +14454,8 @@ export default function App() {
       )}
 
       <section className="workspace">
-        <div className="toolbar">
-          {workspace === "batch" ? (
+        <div className={`toolbar${workspaceChrome.toolbarVariant === "generate" ? " toolbar--generate" : ""}`}>
+          {workspaceChrome.toolbarVariant === "batch" ? (
             <div className="file-control">
               <button className="primary" onClick={() => batchFileRef.current?.click()} disabled={batchRunning}>＋ Add images</button>
               <input
@@ -14392,15 +14484,17 @@ export default function App() {
                 </span>
               </div>
             </div>
-          ) : workspace === "collage" ? (
+          ) : workspaceChrome.toolbarVariant === "collage" ? (
             <div className="file-control">
-              <button
-                className="primary"
-                onClick={() => collageFileRef.current?.click()}
-                disabled={collageItems.length >= COLLAGE_MAX_IMAGES || collageExporting}
-              >
-                ＋ Add images
-              </button>
+              {collageItems.length > 0 && (
+                <button
+                  className="primary"
+                  onClick={() => collageFileRef.current?.click()}
+                  disabled={collageItems.length >= COLLAGE_MAX_IMAGES || collageExporting}
+                >
+                  ＋ Add images
+                </button>
+              )}
               <input
                 ref={collageFileRef}
                 type="file"
@@ -14422,6 +14516,10 @@ export default function App() {
                 </strong>
                 <span>PNG · JPG · WEBP · 100% Local</span>
               </div>
+            </div>
+          ) : workspaceChrome.toolbarVariant === "generate" ? (
+            <div className="generate-toolbar-meta">
+              <span>On-device · {activeGenerateSizeLabel}</span>
             </div>
           ) : (
             <div className="file-control">
@@ -14566,8 +14664,9 @@ export default function App() {
               )}
             </div>
           )}
-          <div className="tool-actions">
-            {showUndoRedoActions && (
+          {showToolbarActions && (
+            <div className="tool-actions">
+              {showUndoRedoActions && (
               <>
                 <button
                   className="subtle small-btn toolbar-desktop-only"
@@ -14621,20 +14720,22 @@ export default function App() {
                 />
               </>
             )}
-            <ModelCachePopover
-              busy={busy || batchRunning}
-              refreshToken={modelCacheRefreshToken}
-              engine={engine}
-              webGpuSupported={webGpuSupported}
-              onEngineChange={setEngine}
-              procRes={procRes}
-              onProcResChange={setProcRes}
-              onClearModel={key => clearModelCache(key, true)}
-              onClearAll={() => clearModelCache(undefined, true)}
-              onDownloadModel={downloadModel}
-              onCancelDownload={cancelModelDownload}
-            />
-            {workspace !== "batch" && (
+              {workspaceChrome.showModelCachePopover && (
+                <ModelCachePopover
+                  busy={busy || batchRunning}
+                  refreshToken={modelCacheRefreshToken}
+                  engine={engine}
+                  webGpuSupported={webGpuSupported}
+                  onEngineChange={setEngine}
+                  procRes={procRes}
+                  onProcResChange={setProcRes}
+                  onClearModel={key => clearModelCache(key, true)}
+                  onClearAll={() => clearModelCache(undefined, true)}
+                  onDownloadModel={downloadModel}
+                  onCancelDownload={cancelModelDownload}
+                />
+              )}
+              {workspaceChrome.showMobileOverflowMenu && (
               <div className="toolbar-overflow-wrap" ref={mobileToolbarMenuRef}>
                 <button
                   ref={mobileToolbarTriggerRef}
@@ -14755,7 +14856,8 @@ export default function App() {
                 )}
               </div>
             )}
-          </div>
+            </div>
+          )}
         </div>
 
         <div className={showStatusLine ? `status-line ${status === "error" ? "error" : ""}` : "sr-only"}>
@@ -15034,7 +15136,6 @@ export default function App() {
           <CollageWorkspace
             items={collageItems}
             options={collageOptions}
-            exporting={collageExporting}
             getProxySource={getCollageProxySource}
             onAddFiles={files => { void addCollageFiles(files); }}
             onRemoveItem={removeCollageItem}
@@ -15043,13 +15144,13 @@ export default function App() {
             onUpdateItem={handleUpdateCollageItem}
             onOptionsChange={patch => setCollageOptions(prev => ({ ...prev, ...patch }))}
             onOpenFilePicker={() => collageFileRef.current?.click()}
-            onExportCollage={() => { void handleOpenCollageExport(); }}
           />
         )}
 
         {workspace === "generate" && (
           <GenerateWorkspace
             defaultEngine={engine}
+            onModelChange={setActiveGenerateModel}
             onHandoffToWorkspace={(file, targetTab) => {
               if (openImage(file, false, targetTab)) {
                 applyWorkspaceHandoffTarget(targetTab);

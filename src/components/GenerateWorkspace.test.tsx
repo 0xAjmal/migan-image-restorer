@@ -65,8 +65,13 @@ describe("GenerateWorkspace", () => {
 
     expect(html).toContain("10 / 256 tokens");
     expect(html).toContain('aria-label="Generation model"');
-    expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB)");
-    expect(html).toContain("Nitro-E 512px (Backup · ~605 MB)");
+    expect(html).toContain("MiniT2I-B-16-MF (Default · 299.4 MB)");
+    expect(html).toContain("Nitro-E 512px (Backup · 576.9 MB)");
+    expect(html).toContain("Generates 512×512 images locally on your device (299.4 MB first-run download).");
+    expect(html).not.toContain("~314 MB");
+    expect(html).not.toContain("~605 MB");
+    expect(html).not.toContain("MeanFlow graph");
+    expect(html).toContain("generate-studio-body--idle");
     expect(html).toContain("Pine Greenhouse");
     expect(html).toContain("Sunset Lighthouse");
     expect(html).toContain("Lavender Teacup");
