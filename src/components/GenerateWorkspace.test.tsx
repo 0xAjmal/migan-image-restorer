@@ -4,12 +4,30 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { GenerateHistoryItem } from "../utils/generateHistory";
 import {
+  applyReuseHistoryItem,
+  buildGenerationPngMetadata,
+  createInitialSeedState,
+  embedGeneratedPngMetadata,
+  getFocusProgressMode,
+  getFocusReturnTooltip,
+  getGridModeLabel,
+  resolveSeedStateForRun,
+  resolveViewModeOnHistorySelect,
+  rollRandomSeed,
+  selectCanvasHeaderInfo,
+  toggleSeedMode,
+  updateSeedInput
+} from "../utils/generateState";
+import { MINIT2I_HF_REPO, MINIT2I_STEPS } from "../utils/minit2iConfig";
+import {
   NITRO_EXAMPLE_PROMPTS,
+  NITRO_HF_REPO,
   NITRO_PROMPT_PRESETS,
   NITRO_STYLE_PRESETS,
   hasStyleInPrompt,
   toggleStyleInPrompt
 } from "../utils/nitroConfig";
+import { crc32, readPngTextChunks } from "../utils/pngMetadata";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import {
   GENERATE_HANDOFF_ACTIONS,
@@ -329,5 +347,276 @@ describe("GenerateWorkspace initial layout", () => {
     expect(html).not.toContain("Open in Editor");
     expect(html).not.toContain("Download PNG");
     expect(html).not.toContain('role="toolbar"');
+  });
+});
+
+function buildMinimalPng(): Uint8Array {
+  const buildChunk = (type: string, data: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(12 + data.length);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, data.length, false);
+    for (let i = 0; i < 4; i++) {
+      out[4 + i] = type.charCodeAt(i);
+    }
+    out.set(data, 8);
+    view.setUint32(8 + data.length, crc32(out, 4, 8 + data.length), false);
+    return out;
+  };
+  const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdrData = new Uint8Array(13);
+  const ihdrView = new DataView(ihdrData.buffer);
+  ihdrView.setUint32(0, 1, false);
+  ihdrView.setUint32(4, 1, false);
+  ihdrData[8] = 8;
+  ihdrData[9] = 6;
+  const ihdr = buildChunk("IHDR", ihdrData);
+  const idat = buildChunk(
+    "IDAT",
+    new Uint8Array([0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01])
+  );
+  const iend = buildChunk("IEND", new Uint8Array(0));
+
+  const out = new Uint8Array(sig.length + ihdr.length + idat.length + iend.length);
+  let offset = 0;
+  for (const part of [sig, ihdr, idat, iend]) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+describe("generateState pure transitions and selectors", () => {
+  it("locks seed on Random and uses that exact seed on the next run", () => {
+    const initial = createInitialSeedState(42);
+    expect(initial).toEqual({ seedInput: "42", mode: "auto" });
+
+    const rolled = rollRandomSeed(() => 0.314159);
+    expect(rolled).toEqual({ seedInput: "314159", mode: "locked" });
+
+    const runResult = resolveSeedStateForRun(rolled, () => 0.999999);
+    expect(runResult.runSeed).toBe(314159);
+    expect(runResult.nextState).toEqual({ seedInput: "314159", mode: "locked" });
+  });
+
+  it("clears seed input to Auto mode without locking 0, and locks valid non-negative integers", () => {
+    const cleared = updateSeedInput("");
+    expect(cleared).toEqual({ seedInput: "", mode: "auto" });
+
+    const whitespaceCleared = updateSeedInput("   ");
+    expect(whitespaceCleared).toEqual({ seedInput: "", mode: "auto" });
+
+    const autoRun = resolveSeedStateForRun(cleared, () => 0.54321);
+    expect(autoRun.runSeed).toBe(543210);
+    expect(autoRun.nextState).toEqual({ seedInput: "543210", mode: "auto" });
+
+    const explicitZero = updateSeedInput("0");
+    expect(explicitZero).toEqual({ seedInput: "0", mode: "locked" });
+
+    const typed = updateSeedInput("88421");
+    expect(typed).toEqual({ seedInput: "88421", mode: "locked" });
+
+    const unlocked = toggleSeedMode(typed);
+    expect(unlocked).toEqual({ seedInput: "88421", mode: "auto" });
+
+    const relockedFromEmpty = toggleSeedMode({ seedInput: "", mode: "auto" }, () => 0.2);
+    expect(relockedFromEmpty).toEqual({ seedInput: "200000", mode: "locked" });
+  });
+
+  it("restores prompt, seed, locked mode, steps, and modelUsed on Reuse and clears OOV words for minit2i", () => {
+    const startState = {
+      prompt: "old prompt",
+      seedState: { seedInput: "10", mode: "auto" as const },
+      steps: 4,
+      model: "minit2i" as const,
+      preRunOovWords: ["zxqword"]
+    };
+
+    const reusedNitro = applyReuseHistoryItem(startState, {
+      prompt: "sunset lighthouse, cinematic",
+      seed: 777123,
+      steps: 8,
+      modelUsed: "nitro-e"
+    });
+    expect(reusedNitro).toEqual({
+      prompt: "sunset lighthouse, cinematic",
+      seedState: { seedInput: "777123", mode: "locked" },
+      steps: 8,
+      model: "nitro-e",
+      preRunOovWords: ["zxqword"]
+    });
+
+    const reusedMini = applyReuseHistoryItem(reusedNitro, {
+      prompt: "aurora corgi",
+      seed: 9001,
+      steps: MINIT2I_STEPS,
+      modelUsed: "minit2i"
+    });
+    expect(reusedMini).toEqual({
+      prompt: "aurora corgi",
+      seedState: { seedInput: "9001", mode: "locked" },
+      steps: MINIT2I_STEPS,
+      model: "minit2i",
+      preRunOovWords: []
+    });
+  });
+
+  it("derives canvas header from selectedItem, then activeBatch, then inspector form state", () => {
+    const displayedNitroHeader = selectCanvasHeaderInfo({
+      selectedItem: {
+        modelUsed: "nitro-e",
+        width: 512,
+        height: 512,
+        steps: 6
+      },
+      running: false,
+      activeBatch: null,
+      inspectorModel: "minit2i",
+      inspectorSteps: 8
+    });
+    expect(displayedNitroHeader.model).toBe("nitro-e");
+    expect(displayedNitroHeader.title).toBe("GENERATE · NITRO-E 512PX");
+    expect(displayedNitroHeader.metaText).toBe("512 × 512 · 6 steps · On-device");
+
+    const firstRunHeader = selectCanvasHeaderInfo({
+      selectedItem: null,
+      running: true,
+      activeBatch: {
+        model: "minit2i",
+        steps: MINIT2I_STEPS,
+        total: 4
+      },
+      inspectorModel: "nitro-e",
+      inspectorSteps: 8
+    });
+    expect(firstRunHeader.model).toBe("minit2i");
+    expect(firstRunHeader.title).toBe("GENERATE · MINIT2I 512PX");
+    expect(firstRunHeader.metaText).toBe("512 × 512 · 4 steps MeanFlow · On-device");
+
+    const emptyCanvasHeader = selectCanvasHeaderInfo({
+      selectedItem: null,
+      running: false,
+      activeBatch: null,
+      inspectorModel: "nitro-e",
+      inspectorSteps: 8
+    });
+    expect(emptyCanvasHeader.model).toBe("nitro-e");
+    expect(emptyCanvasHeader.title).toBe("GENERATE · NITRO-E 512PX");
+    expect(emptyCanvasHeader.metaText).toBe("512 × 512 · 8 steps · On-device");
+  });
+
+  it("shares grid labels and Focus tooltips for 2-variation and 4-variation batches", () => {
+    expect(getGridModeLabel(2)).toBe("1×2 Grid");
+    expect(getFocusReturnTooltip(2)).toBe("Click to return to 1×2 Grid");
+    expect(getGridModeLabel(4)).toBe("2×2 Grid");
+    expect(getFocusReturnTooltip(4)).toBe("Click to return to 2×2 Grid");
+
+    const twoBatch = makeBatchHistory(2, "batch-two", 100);
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={twoBatch}
+        initialVariations={2}
+      />
+    );
+    expect(html).toContain(">1×2 Grid</button>");
+  });
+
+  it("uses compact banner in Focus mode when running with a selected image and overlay only when empty", () => {
+    expect(getFocusProgressMode(false, false)).toBe("none");
+    expect(getFocusProgressMode(false, true)).toBe("none");
+    expect(getFocusProgressMode(true, true)).toBe("banner");
+    expect(getFocusProgressMode(true, false)).toBe("overlay");
+  });
+
+  it("preserves Grid mode when switching to another multi-variation batch and switches to Focus for single-item batches", () => {
+    const batchA = makeBatchHistory(4, "batch-a", 10);
+    const batchB = makeBatchHistory(2, "batch-b", 20);
+    const batchSingle = makeBatchHistory(1, "batch-single", 30);
+    const history = [...batchSingle, ...batchB, ...batchA];
+
+    expect(
+      resolveViewModeOnHistorySelect({
+        currentViewMode: "grid",
+        activeBatchId: "batch-a",
+        selectedItem: batchB[0],
+        history
+      })
+    ).toBe("grid");
+
+    expect(
+      resolveViewModeOnHistorySelect({
+        currentViewMode: "grid",
+        activeBatchId: "batch-a",
+        selectedItem: batchSingle[0],
+        history
+      })
+    ).toBe("focus");
+
+    expect(
+      resolveViewModeOnHistorySelect({
+        currentViewMode: "focus",
+        activeBatchId: "batch-a",
+        selectedItem: batchB[0],
+        history
+      })
+    ).toBe("focus");
+  });
+
+  it("embeds Automatic1111 parameters metadata at encode time and falls back to raw blob on failure", async () => {
+    const rawPng = buildMinimalPng();
+    const rawBlob = new Blob([rawPng.buffer as ArrayBuffer], { type: "image/png" });
+
+    const embeddedBlob = await embedGeneratedPngMetadata(rawBlob, {
+      prompt: "a futuristic greenhouse inside a misty pine forest, photorealistic",
+      steps: 6,
+      seed: 482917,
+      width: 512,
+      height: 512,
+      modelUsed: "nitro-e"
+    });
+
+    // Download, Copy, and Handoff all consume this exact blob without re-encoding
+    const handoffFile = new File([embeddedBlob], "nitro-e-482917.png", { type: "image/png" });
+    const blobBytes = new Uint8Array(await embeddedBlob.arrayBuffer());
+    const fileBytes = new Uint8Array(await handoffFile.arrayBuffer());
+    expect(fileBytes).toEqual(blobBytes);
+
+    const chunks = readPngTextChunks(blobBytes);
+    expect(chunks.parameters).toBe(
+      `a futuristic greenhouse inside a misty pine forest, photorealistic\nSteps: 6, Seed: 482917, Size: 512x512, Model: ${NITRO_HF_REPO}`
+    );
+
+    const miniMeta = buildGenerationPngMetadata({
+      prompt: "aurora corgi",
+      seed: 99,
+      width: 512,
+      height: 512,
+      modelUsed: "minit2i"
+    });
+    expect(miniMeta).toEqual({
+      prompt: "aurora corgi",
+      steps: MINIT2I_STEPS,
+      seed: 99,
+      width: 512,
+      height: 512,
+      model: MINIT2I_HF_REPO
+    });
+
+    const fallbackBlob = await embedGeneratedPngMetadata(
+      rawBlob,
+      {
+        prompt: "fallback test",
+        steps: 4,
+        seed: 1,
+        width: 512,
+        height: 512,
+        modelUsed: "minit2i"
+      },
+      async () => {
+        throw new Error("encode metadata failed");
+      }
+    );
+    expect(fallbackBlob).toBe(rawBlob);
   });
 });

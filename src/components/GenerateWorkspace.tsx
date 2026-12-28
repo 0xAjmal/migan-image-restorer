@@ -13,6 +13,25 @@ import {
   type GenerateHistoryItem,
   type VariationCount
 } from "../utils/generateHistory";
+import {
+  NITRO_SEED_MAX,
+  applyReuseHistoryItem,
+  createInitialSeedState,
+  embedGeneratedPngMetadata,
+  generateRandomSeed,
+  getFocusProgressMode,
+  getFocusReturnTooltip,
+  getGridModeLabel,
+  parseSeedDraft,
+  resolveRunSeed,
+  resolveSeedStateForRun,
+  resolveViewModeOnHistorySelect,
+  rollRandomSeed,
+  selectCanvasHeaderInfo,
+  toggleSeedMode,
+  updateSeedInput,
+  type GenerateSeedState
+} from "../utils/generateState";
 import { formatCacheSize } from "../utils/modelCache";
 import {
   DEFAULT_GENERATE_MODEL,
@@ -27,7 +46,6 @@ import {
   NITRO_ASSETS,
   NITRO_HF_REPO,
   NITRO_PROMPT_PRESETS,
-  NITRO_RESOLUTION,
   NITRO_SCHEDULER,
   NITRO_SEQ_LEN,
   NITRO_STEP_OPTIONS,
@@ -38,7 +56,6 @@ import {
 } from "../utils/nitroConfig";
 import { estimatePromptTokens } from "../utils/nitroLut";
 import { formatPrimaryShortcut } from "../utils/platform";
-import { embedPngParametersBlob } from "../utils/pngMetadata";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 
 export type GenerateHandoffTab = Extract<
@@ -152,22 +169,7 @@ interface ActiveBatchState {
   currentVariationIndex: number;
 }
 
-export const NITRO_SEED_MAX = 1_000_000;
-
-export function generateRandomSeed(randomFn: () => number = Math.random): number {
-  return Math.floor(randomFn() * NITRO_SEED_MAX);
-}
-
-export function resolveRunSeed(
-  currentSeed: number,
-  seedLocked: boolean,
-  randomFn: () => number = Math.random
-): number {
-  if (seedLocked && Number.isFinite(currentSeed)) {
-    return Math.max(0, Math.floor(currentSeed));
-  }
-  return generateRandomSeed(randomFn);
-}
+export { NITRO_SEED_MAX, generateRandomSeed, resolveRunSeed };
 
 export function shouldTriggerPromptSubmit(
   event: { key: string; ctrlKey: boolean; metaKey: boolean },
@@ -218,8 +220,10 @@ export function GenerateWorkspace({
   );
   const [model, setModel] = useState<GenerateModelId>(DEFAULT_GENERATE_MODEL);
   const [steps, setSteps] = useState<number>(NITRO_SCHEDULER.steps);
-  const [seed, setSeed] = useState<number>(() => initialSelected?.seed ?? generateRandomSeed());
-  const [seedLocked, setSeedLocked] = useState<boolean>(false);
+  const [seedState, setSeedState] = useState<GenerateSeedState>(() =>
+    createInitialSeedState(initialSelected?.seed)
+  );
+  const seedLocked = seedState.mode === "locked";
   const [variations, setVariations] = useState<VariationCount>(
     sanitizeVariationCount(initialVariations)
   );
@@ -397,66 +401,80 @@ export function GenerateWorkspace({
               ? Math.floor(resultSeed)
               : (batchSnapshot?.baseSeed ?? 42) + variationIndex;
 
+          const resolvedModelUsed: GenerateModelId =
+            modelUsed === "minit2i" ? "minit2i" : "nitro-e";
           pendingEncodingsRef.current += 1;
-          void rgbaToPngBlob(rgba, width, height).then(blob => {
-            pendingEncodingsRef.current = Math.max(0, pendingEncodingsRef.current - 1);
-            if (!mountedRef.current || requestId !== reqIdRef.current) {
-              return;
-            }
-            if (!blob) {
-              setErrorMsg("Failed to encode generated image.");
-              finishIfIdle();
-              return;
-            }
-
-            const objectUrl = URL.createObjectURL(blob);
-            objectUrlsRef.current.add(objectUrl);
-
-            const newItem: GenerateHistoryItem = {
-              id: `${batchId}-${variationIndex}-${recordedSeed}`,
-              batchId,
-              variationIndex,
-              variationTotal: sanitizeVariationCount(variationTotal),
-              prompt: promptSnapshot,
-              seed: recordedSeed,
-              steps: stepsSnapshot,
-              width,
-              height,
-              modelUsed: modelUsed === "minit2i" ? "minit2i" : "nitro-e",
-              engineUsed,
-              vaeEngineUsed: vaeEngineUsed ?? engineUsed,
-              ditMs: typeof ditMs === "number" ? ditMs : elapsedMs,
-              decodeMs: typeof decodeMs === "number" ? decodeMs : 0,
-              elapsedMs,
-              batchElapsedMs: typeof batchElapsedMs === "number" ? batchElapsedMs : undefined,
-              matchedTokens,
-              matchedWholeWords,
-              unmatchedWords: Array.isArray(unmatchedWords) ? unmatchedWords : [],
-              blob,
-              objectUrl,
-              createdAt: Date.now()
-            };
-
-            setHistory(prev => {
-              const { nextHistory, evicted } = appendGenerateHistory(
-                prev,
-                newItem,
-                MAX_GENERATE_HISTORY
-              );
-              for (const evictedItem of evicted) {
-                revokeUrl(evictedItem.objectUrl);
+          void rgbaToPngBlob(rgba, width, height)
+            .then(async rawBlob => {
+              if (!rawBlob) return null;
+              return embedGeneratedPngMetadata(rawBlob, {
+                prompt: promptSnapshot,
+                steps: stepsSnapshot,
+                seed: recordedSeed,
+                width,
+                height,
+                modelUsed: resolvedModelUsed
+              });
+            })
+            .then(blob => {
+              pendingEncodingsRef.current = Math.max(0, pendingEncodingsRef.current - 1);
+              if (!mountedRef.current || requestId !== reqIdRef.current) {
+                return;
               }
-              return nextHistory;
+              if (!blob) {
+                setErrorMsg("Failed to encode generated image.");
+                finishIfIdle();
+                return;
+              }
+
+              const objectUrl = URL.createObjectURL(blob);
+              objectUrlsRef.current.add(objectUrl);
+
+              const newItem: GenerateHistoryItem = {
+                id: `${batchId}-${variationIndex}-${recordedSeed}`,
+                batchId,
+                variationIndex,
+                variationTotal: sanitizeVariationCount(variationTotal),
+                prompt: promptSnapshot,
+                seed: recordedSeed,
+                steps: stepsSnapshot,
+                width,
+                height,
+                modelUsed: resolvedModelUsed,
+                engineUsed,
+                vaeEngineUsed: vaeEngineUsed ?? engineUsed,
+                ditMs: typeof ditMs === "number" ? ditMs : elapsedMs,
+                decodeMs: typeof decodeMs === "number" ? decodeMs : 0,
+                elapsedMs,
+                batchElapsedMs: typeof batchElapsedMs === "number" ? batchElapsedMs : undefined,
+                matchedTokens,
+                matchedWholeWords,
+                unmatchedWords: Array.isArray(unmatchedWords) ? unmatchedWords : [],
+                blob,
+                objectUrl,
+                createdAt: Date.now()
+              };
+
+              setHistory(prev => {
+                const { nextHistory, evicted } = appendGenerateHistory(
+                  prev,
+                  newItem,
+                  MAX_GENERATE_HISTORY
+                );
+                for (const evictedItem of evicted) {
+                  revokeUrl(evictedItem.objectUrl);
+                }
+                return nextHistory;
+              });
+
+              if (variationIndex === 0) {
+                setSelectedId(newItem.id);
+              } else {
+                setSelectedId(prev => prev ?? newItem.id);
+              }
+
+              finishIfIdle();
             });
-
-            if (variationIndex === 0) {
-              setSelectedId(newItem.id);
-            } else {
-              setSelectedId(prev => prev ?? newItem.id);
-            }
-
-            finishIfIdle();
-          });
         }
       };
       worker.onerror = err => {
@@ -500,10 +518,8 @@ export function GenerateWorkspace({
       return;
     }
     clearCopyFeedback();
-    const baseSeed = resolveRunSeed(seed, seedLocked);
-    if (!seedLocked) {
-      setSeed(baseSeed);
-    }
+    const { runSeed: baseSeed, nextState: nextSeedState } = resolveSeedStateForRun(seedState);
+    setSeedState(nextSeedState);
     const requestId = reqIdRef.current + 1;
     reqIdRef.current = requestId;
     pendingEncodingsRef.current = 0;
@@ -571,13 +587,11 @@ export function GenerateWorkspace({
   };
 
   const handleRandomSeed = () => {
-    setSeed(generateRandomSeed());
+    setSeedState(rollRandomSeed());
   };
 
   const handleSeedInputChange = (rawValue: string) => {
-    const parsed = Number(rawValue);
-    setSeed(Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0);
-    setSeedLocked(true);
+    setSeedState(updateSeedInput(rawValue));
   };
 
   const handleToggleStyle = (suffix: string) => {
@@ -586,19 +600,34 @@ export function GenerateWorkspace({
 
   const handleReusePromptAndSeed = () => {
     if (!selectedItem || running) return;
-    setPrompt(selectedItem.prompt);
-    setSeed(selectedItem.seed);
-    setSeedLocked(true);
-    if (typeof selectedItem.steps === "number") {
-      setSteps(selectedItem.steps);
-    }
+    const next = applyReuseHistoryItem(
+      {
+        prompt,
+        seedState,
+        steps,
+        model,
+        preRunOovWords
+      },
+      selectedItem
+    );
+    setPrompt(next.prompt);
+    setSeedState(next.seedState);
+    setSteps(next.steps);
+    setModel(next.model);
+    setPreRunOovWords(next.preRunOovWords);
   };
 
   const handleSelectHistoryItem = (item: GenerateHistoryItem) => {
     clearCopyFeedback();
     setSelectedId(item.id);
-    if (effectiveViewMode === "grid" && item.batchId !== activeBatchId) {
-      setViewMode("focus");
+    const nextViewMode = resolveViewModeOnHistorySelect({
+      currentViewMode: effectiveViewMode,
+      activeBatchId,
+      selectedItem: item,
+      history
+    });
+    if (nextViewMode !== viewMode) {
+      setViewMode(nextViewMode);
     }
   };
 
@@ -615,18 +644,10 @@ export function GenerateWorkspace({
     setSelectedId(nextSelectedId);
   };
 
-  const handleDownload = async () => {
+  const handleDownload = () => {
     if (!selectedItem) return;
     const isItemMiniT2i = selectedItem.modelUsed === "minit2i";
-    const exportBlob = await embedPngParametersBlob(selectedItem.blob, {
-      prompt: selectedItem.prompt,
-      steps: selectedItem.steps ?? (isItemMiniT2i ? MINIT2I_STEPS : NITRO_SCHEDULER.steps),
-      seed: selectedItem.seed,
-      width: selectedItem.width,
-      height: selectedItem.height,
-      model: isItemMiniT2i ? MINIT2I_HF_REPO : NITRO_HF_REPO
-    });
-    const url = URL.createObjectURL(exportBlob);
+    const url = URL.createObjectURL(selectedItem.blob);
     const a = document.createElement("a");
     a.href = url;
     a.download = `${isItemMiniT2i ? "minit2i" : "nitro-e"}-${selectedItem.seed}.png`;
@@ -676,6 +697,21 @@ export function GenerateWorkspace({
     isMultiVariationRun && activeBatch
       ? computeVariationSeeds(activeBatch.baseSeed, activeBatch.total)
       : [];
+  const headerInfo = useMemo(
+    () =>
+      selectCanvasHeaderInfo({
+        selectedItem,
+        running,
+        activeBatch,
+        inspectorModel: model,
+        inspectorSteps: steps
+      }),
+    [selectedItem, running, activeBatch, model, steps]
+  );
+  const gridLabel = getGridModeLabel(gridSlotCount);
+  const focusReturnTooltip = getFocusReturnTooltip(gridSlotCount);
+  const focusProgressMode = getFocusProgressMode(running, Boolean(selectedItem));
+  const fallbackBaseSeed = parseSeedDraft(seedState.seedInput) ?? 0;
 
   const batchSummaryText = useMemo(() => {
     if (!selectedItem) {
@@ -698,12 +734,9 @@ export function GenerateWorkspace({
       <div className="studio-main">
         <div className="canvas-frame">
           <div className="canvas-head">
-            <span>{isMiniT2i ? "GENERATE · MINIT2I 512PX" : "GENERATE · NITRO-E 512PX"}</span>
+            <span>{headerInfo.title}</span>
             <div className="head-right">
-              <span>
-                {NITRO_RESOLUTION} × {NITRO_RESOLUTION} ·{" "}
-                {isMiniT2i ? `${MINIT2I_STEPS} steps MeanFlow` : `${steps} steps`} · On-device
-              </span>
+              <span>{headerInfo.metaText}</span>
               {canShowGrid && (
                 <div
                   className="generate-view-toggle"
@@ -716,7 +749,7 @@ export function GenerateWorkspace({
                     aria-pressed={effectiveViewMode === "grid"}
                     onClick={() => setViewMode("grid")}
                   >
-                    {gridSlotCount === 2 ? "1×2 Grid" : "2×2 Grid"}
+                    {gridLabel}
                   </button>
                   <button
                     type="button"
@@ -768,7 +801,7 @@ export function GenerateWorkspace({
                     );
                   }
 
-                  const expectedSeed = gridExpectedSeeds[slotIdx] ?? seed + slotIdx;
+                  const expectedSeed = gridExpectedSeeds[slotIdx] ?? fallbackBaseSeed + slotIdx;
                   const isCurrentSlot =
                     isMultiVariationRun &&
                     activeBatch !== null &&
@@ -807,7 +840,7 @@ export function GenerateWorkspace({
                       type="button"
                       className="generate-focus-toggle-btn"
                       onClick={() => setViewMode("grid")}
-                      title="Click to return to 2x2 Grid"
+                      title={focusReturnTooltip}
                     >
                       <img
                         src={selectedItem.objectUrl}
@@ -843,8 +876,32 @@ export function GenerateWorkspace({
                   )
                 )}
 
-                {running && (
-                  <div className="generate-progress-overlay">
+                {focusProgressMode === "banner" && (
+                  <div
+                    className="generate-progress-banner"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <div className="generate-progress-text">
+                      {statusMessage ?? "Generating..."}
+                    </div>
+                    {progressPct !== null && (
+                      <div className="generate-progress-bar">
+                        <div
+                          className="generate-progress-fill"
+                          style={{ width: `${progressPct}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {focusProgressMode === "overlay" && (
+                  <div
+                    className="generate-progress-overlay"
+                    role="status"
+                    aria-live="polite"
+                  >
                     <div className="generate-progress-text">
                       {statusMessage ?? "Generating..."}
                     </div>
@@ -867,7 +924,7 @@ export function GenerateWorkspace({
                   void handleCopyImage();
                 }}
                 onDownload={() => {
-                  void handleDownload();
+                  handleDownload();
                 }}
                 copyState={copyState}
                 copyError={copyError}
@@ -1091,7 +1148,8 @@ export function GenerateWorkspace({
                 <input
                   id="nitro-seed-input"
                   type="number"
-                  value={seed}
+                  min={0}
+                  value={seedState.seedInput}
                   onChange={e => handleSeedInputChange(e.target.value)}
                   disabled={running}
                   className="gen-seed-input"
@@ -1101,7 +1159,7 @@ export function GenerateWorkspace({
                   className={`subtle small-btn gen-seed-lock-btn${seedLocked ? " active" : ""}`}
                   aria-pressed={seedLocked}
                   disabled={running}
-                  onClick={() => setSeedLocked(prev => !prev)}
+                  onClick={() => setSeedState(prev => toggleSeedMode(prev))}
                   title={
                     seedLocked
                       ? "Seed locked — click to auto-randomize each run"
