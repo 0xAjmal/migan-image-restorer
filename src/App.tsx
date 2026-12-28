@@ -185,12 +185,14 @@ import {
 } from "./utils/defectDetection";
 import { executeDefectDetection } from "./worker/defectDetectionClient";
 import {
+  applyMetadataOverrides,
   DEFAULT_METADATA_POLICY,
   compactMetadataForPersistence,
   extractImageMetadata,
   formatStudioFooterMetadataStatus,
   type ExtractedMetadata,
-  type MetadataPolicy
+  type MetadataPolicy,
+  type UserMetadataOverrides
 } from "./utils/imageMetadata";
 import {
   computeHealRoi,
@@ -1091,6 +1093,7 @@ export default function App() {
   const [imgInfo, setImgInfo] = useState("");
   const [sourceMetadata, setSourceMetadata] = useState<ExtractedMetadata | null>(null);
   const [metadataPolicy, setMetadataPolicy] = useState<MetadataPolicy>(DEFAULT_METADATA_POLICY);
+  const [stampAuthoredOnStripAll, setStampAuthoredOnStripAll] = useState(false);
   const [showMetadataInspector, setShowMetadataInspector] = useState(false);
   const metadataAnchorRef = useRef<HTMLDivElement>(null);
   const metadataTriggerRef = useRef<HTMLButtonElement>(null);
@@ -1992,6 +1995,22 @@ export default function App() {
       }, debounceMs);
     },
     [persistActiveSession]
+  );
+
+  const handleMetadataOverridesChange = useCallback(
+    (overrides: UserMetadataOverrides) => {
+      setSourceMetadata(prev => {
+        const format = prev?.sourceFormat ?? docRef.current?.original.format ?? "image/png";
+        const updated = applyMetadataOverrides(prev, overrides, format);
+        const compacted = updated ? compactMetadataForPersistence(updated) : null;
+        if (docRef.current) {
+          docRef.current.original.metadata = compacted ?? undefined;
+        }
+        return compacted;
+      });
+      scheduleAutosave(300);
+    },
+    [scheduleAutosave]
   );
 
   const setMaskBounds = useCallback((next: Rect | null) => {
@@ -14535,6 +14554,8 @@ export default function App() {
                             collapsible={false}
                             autoFocusClose
                             onClose={() => closeMetadataInspector(true)}
+                            onChangeOverrides={handleMetadataOverridesChange}
+                            stampAuthoredOnStripAll={stampAuthoredOnStripAll}
                           />
                         </div>
                       )}
@@ -20112,6 +20133,11 @@ export default function App() {
             metadata={workspace === "collage" ? null : sourceMetadata}
             metadataPolicy={metadataPolicy}
             onMetadataPolicyChange={setMetadataPolicy}
+            onMetadataOverridesChange={
+              workspace === "collage" ? undefined : handleMetadataOverridesChange
+            }
+            stampAuthoredOnStripAll={stampAuthoredOnStripAll}
+            onStampAuthoredOnStripAllChange={setStampAuthoredOnStripAll}
             onClose={() => {
               setShowExport(false);
               setCollageExportCanvas(prev => {

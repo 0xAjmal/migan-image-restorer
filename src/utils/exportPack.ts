@@ -297,6 +297,7 @@ export interface ExportImagePackOptions {
   dpi?: number;
   metadata?: ExtractedMetadata | null;
   metadataPolicy?: MetadataPolicy;
+  stampAuthoredOnStripAll?: boolean;
   signal?: AbortSignal;
   onProgress?: (progress: ExportPackProgress) => void;
 }
@@ -510,6 +511,7 @@ export async function exportImagePack(
     dpi,
     metadata,
     metadataPolicy,
+    stampAuthoredOnStripAll,
     signal,
     onProgress
   } = options;
@@ -579,6 +581,7 @@ export async function exportImagePack(
           ...(effectiveDpi !== undefined ? { dpi: effectiveDpi } : {}),
           ...(metadata !== undefined ? { metadata } : {}),
           ...(metadataPolicy !== undefined ? { metadataPolicy } : {}),
+          ...(stampAuthoredOnStripAll ? { stampAuthoredOnStripAll: true } : {}),
           signal
         },
         {

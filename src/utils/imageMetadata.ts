@@ -12,11 +12,23 @@ export interface PngTextChunk {
   type: "tEXt" | "iTXt";
 }
 
+export interface UserMetadataOverrides {
+  creator?: string;
+  copyright?: string;
+  caption?: string;
+  dateTaken?: string;
+  keywords?: string[];
+}
+
 export interface MetadataSummary {
   camera?: string;
   dateTaken?: string;
   colorProfile?: string;
   attribution?: string;
+  creator?: string;
+  copyright?: string;
+  caption?: string;
+  keywords?: string[];
   hasGps: boolean;
   hasExif: boolean;
   hasIptc: boolean;
@@ -33,6 +45,7 @@ export interface ExtractedMetadata {
   icc?: Uint8Array;
   iccName?: string;
   pngTextChunks?: PngTextChunk[];
+  overrides?: UserMetadataOverrides;
   summary: MetadataSummary;
   totalBytes: number;
   truncated?: boolean;
@@ -47,6 +60,7 @@ export interface SerializedExtractedMetadata {
   iccBase64?: string;
   iccName?: string;
   pngTextChunks?: PngTextChunk[];
+  overrides?: UserMetadataOverrides;
   summary: MetadataSummary;
   totalBytes: number;
   truncated?: boolean;
@@ -344,6 +358,7 @@ interface ParsedExifSummary {
   dateTaken?: string;
   artist?: string;
   copyright?: string;
+  description?: string;
   orientation?: number;
   colorSpace?: number;
   hasGps: boolean;
@@ -507,6 +522,9 @@ export function parseExifTiff(tiff: Uint8Array): ParsedExifSummary {
 
   for (const entry of ifd0.entries) {
     switch (entry.tag) {
+      case 0x010e:
+        result.description = readEntryAscii(entry);
+        break;
       case 0x010f:
         result.make = readEntryAscii(entry);
         break;
@@ -760,9 +778,183 @@ function serializeIfdTree(
   return out;
 }
 
+function encodeExifAsciiBytes(text: string): Uint8Array {
+  const encoded = textEncoder.encode(text);
+  const out = new Uint8Array(encoded.length + 1);
+  out.set(encoded, 0);
+  out[encoded.length] = 0; // NUL terminator
+  return out;
+}
+
+function formatDateForExif(input: string): string {
+  const trimmed = input.trim();
+  const fullMatch = /^(\d{4})[-:](\d{2})[-:](\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2}))?/.exec(trimmed);
+  if (fullMatch) {
+    const [, y, mo, d, h, mi, s] = fullMatch;
+    return `${y}:${mo}:${d} ${h}:${mi}:${s ?? "00"}`;
+  }
+  const dateOnlyMatch = /^(\d{4})[-:](\d{2})[-:](\d{2})$/.exec(trimmed);
+  if (dateOnlyMatch) {
+    const [, y, mo, d] = dateOnlyMatch;
+    return `${y}:${mo}:${d} 00:00:00`;
+  }
+  return trimmed;
+}
+
+function formatDateForXmp(input: string): string {
+  const trimmed = input.trim();
+  const fullMatch = /^(\d{4})[-:](\d{2})[-:](\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2}))?/.exec(trimmed);
+  if (fullMatch) {
+    const [, y, mo, d, h, mi, s] = fullMatch;
+    return `${y}-${mo}-${d}T${h}:${mi}:${s ?? "00"}`;
+  }
+  const dateOnlyMatch = /^(\d{4})[-:](\d{2})[-:](\d{2})$/.exec(trimmed);
+  if (dateOnlyMatch) {
+    const [, y, mo, d] = dateOnlyMatch;
+    return `${y}-${mo}-${d}`;
+  }
+  return trimmed;
+}
+
+function patchExifNodeWithOverrides(
+  rootEntries: BuiltIfdNode["entries"],
+  overrides: UserMetadataOverrides | undefined
+): void {
+  if (!overrides) return;
+
+  const replaceOrDeleteRootTag = (tag: number, value: string | undefined) => {
+    if (value === undefined) return;
+    for (let i = rootEntries.length - 1; i >= 0; i--) {
+      if (rootEntries[i].tag === tag) {
+        rootEntries.splice(i, 1);
+      }
+    }
+    const clean = value.trim();
+    if (clean) {
+      const bytes = encodeExifAsciiBytes(clean);
+      rootEntries.push({
+        kind: "data",
+        tag,
+        type: 2, // ASCII
+        count: bytes.length,
+        valueBytes: bytes
+      });
+    }
+  };
+
+  replaceOrDeleteRootTag(0x013b, overrides.creator); // Artist
+  replaceOrDeleteRootTag(0x8298, overrides.copyright); // Copyright
+  replaceOrDeleteRootTag(0x010e, overrides.caption); // ImageDescription
+
+  if (overrides.dateTaken !== undefined) {
+    const cleanDate = overrides.dateTaken.trim();
+    const exifDate = cleanDate ? formatDateForExif(cleanDate) : "";
+    replaceOrDeleteRootTag(0x0132, exifDate); // DateTime (IFD0)
+
+    const existingExifSubIfd = rootEntries.find(
+      (e): e is { kind: "subifd"; tag: number; child: BuiltIfdNode } =>
+        e.kind === "subifd" && e.tag === 0x8769
+    );
+
+    if (existingExifSubIfd) {
+      const childEntries = existingExifSubIfd.child.entries;
+      for (let i = childEntries.length - 1; i >= 0; i--) {
+        if (childEntries[i].tag === 0x9003) {
+          childEntries.splice(i, 1);
+        }
+      }
+      if (exifDate) {
+        const bytes = encodeExifAsciiBytes(exifDate);
+        childEntries.push({
+          kind: "data",
+          tag: 0x9003, // DateTimeOriginal
+          type: 2,
+          count: bytes.length,
+          valueBytes: bytes
+        });
+        childEntries.sort((a, b) => a.tag - b.tag);
+      }
+    } else if (exifDate) {
+      const bytes = encodeExifAsciiBytes(exifDate);
+      rootEntries.push({
+        kind: "subifd",
+        tag: 0x8769,
+        child: {
+          entries: [
+            {
+              kind: "data",
+              tag: 0x9003,
+              type: 2,
+              count: bytes.length,
+              valueBytes: bytes
+            }
+          ]
+        }
+      });
+    }
+  }
+}
+
+export function buildSynthesizedExifTiff(options: {
+  overrides?: UserMetadataOverrides;
+  dpi?: number;
+  resetOrientation?: boolean;
+}): Uint8Array | undefined {
+  const validDpi =
+    options.dpi !== undefined && Number.isFinite(options.dpi) && options.dpi > 0
+      ? Math.max(1, Math.min(65535, Math.round(options.dpi)))
+      : undefined;
+
+  const hasExifTags = Boolean(
+    options.overrides &&
+      ((options.overrides.creator && options.overrides.creator.trim()) ||
+        (options.overrides.copyright && options.overrides.copyright.trim()) ||
+        (options.overrides.caption && options.overrides.caption.trim()) ||
+        (options.overrides.dateTaken && options.overrides.dateTaken.trim()))
+  );
+
+  if (!hasExifTags && validDpi === undefined) {
+    return undefined;
+  }
+
+  const le = true;
+  const rootEntries: BuiltIfdNode["entries"] = [];
+
+  if (options.resetOrientation !== false) {
+    const val = new Uint8Array(2);
+    writeU16(val, 0, 1, le);
+    rootEntries.push({ kind: "data", tag: 0x0112, type: 3, count: 1, valueBytes: val });
+  }
+
+  if (validDpi !== undefined) {
+    const xRes = new Uint8Array(8);
+    writeU32(xRes, 0, validDpi, le);
+    writeU32(xRes, 4, 1, le);
+    rootEntries.push({ kind: "data", tag: 0x011a, type: 5, count: 1, valueBytes: xRes });
+
+    const yRes = new Uint8Array(8);
+    writeU32(yRes, 0, validDpi, le);
+    writeU32(yRes, 4, 1, le);
+    rootEntries.push({ kind: "data", tag: 0x011b, type: 5, count: 1, valueBytes: yRes });
+
+    const resUnit = new Uint8Array(2);
+    writeU16(resUnit, 0, 2, le);
+    rootEntries.push({ kind: "data", tag: 0x0128, type: 3, count: 1, valueBytes: resUnit });
+  }
+
+  patchExifNodeWithOverrides(rootEntries, options.overrides);
+  rootEntries.sort((a, b) => a.tag - b.tag);
+  return serializeIfdTree({ entries: rootEntries }, le, MAX_SERIALIZED_EXIF_BYTES);
+}
+
 export function sanitizeExifTiff(
   tiff: Uint8Array,
-  options: { stripGps: boolean; resetOrientation: boolean; dpi?: number }
+  options: {
+    stripGps: boolean;
+    resetOrientation: boolean;
+    dpi?: number;
+    overrides?: UserMetadataOverrides;
+  }
 ): Uint8Array {
   const header = readTiffHeader(tiff);
   if (!header) {
@@ -884,8 +1076,10 @@ export function sanitizeExifTiff(
     rootEntries.push({ kind: "data", tag: 0x0128, type: 3, count: 1, valueBytes: resUnit });
   }
 
+  patchExifNodeWithOverrides(rootEntries, options.overrides);
+
   rootEntries.sort((a, b) => a.tag - b.tag);
-  const maxOutputBytes = Math.min(Math.max(tiff.length * 2, 4096), MAX_SERIALIZED_EXIF_BYTES);
+  const maxOutputBytes = Math.min(Math.max(tiff.length * 2, 8192), MAX_SERIALIZED_EXIF_BYTES);
   return serializeIfdTree({ entries: rootEntries }, header.le, maxOutputBytes);
 }
 
@@ -1025,6 +1219,8 @@ interface ParsedXmpSummary {
   creator?: string;
   rights?: string;
   credit?: string;
+  description?: string;
+  keywords?: string[];
   dateTaken?: string;
   hasGps: boolean;
 }
@@ -1366,6 +1562,24 @@ function scanAndScrubXmpXml(xml: string, emitScrubbed: boolean): XmpScanResult {
   };
 }
 
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function escapeXmlText(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
 function parseXmpPacket(xmpBytes: Uint8Array): ParsedXmpSummary {
   const xml = textDecoderUtf8.decode(xmpBytes);
   const scan = scanAndScrubXmpXml(xml, false);
@@ -1374,15 +1588,36 @@ function parseXmpPacket(xmpBytes: Uint8Array): ParsedXmpSummary {
   };
 
   const creatorMatch = /<dc:creator[\s\S]*?<rdf:li[^>]*>([^<]+)<\/rdf:li>/i.exec(xml);
-  if (creatorMatch) result.creator = sanitizeCleanText(creatorMatch[1]);
+  if (creatorMatch) result.creator = sanitizeCleanText(decodeXmlEntities(creatorMatch[1]));
 
   const rightsMatch = /<dc:rights[\s\S]*?<rdf:li[^>]*>([^<]+)<\/rdf:li>/i.exec(xml);
-  if (rightsMatch) result.rights = sanitizeCleanText(rightsMatch[1]);
+  if (rightsMatch) result.rights = sanitizeCleanText(decodeXmlEntities(rightsMatch[1]));
+
+  const descMatch = /<dc:description[\s\S]*?<rdf:li[^>]*>([^<]+)<\/rdf:li>/i.exec(xml);
+  if (descMatch) result.description = sanitizeCleanText(decodeXmlEntities(descMatch[1]));
+
+  const subjectMatch = /<dc:subject\b[^>]*>([\s\S]*?)<\/dc:subject>/i.exec(xml);
+  if (subjectMatch) {
+    const liRe = /<rdf:li[^>]*>([^<]+)<\/rdf:li>/gi;
+    const kwList: string[] = [];
+    const seen = new Set<string>();
+    let m: RegExpExecArray | null;
+    while ((m = liRe.exec(subjectMatch[1])) !== null) {
+      const kw = sanitizeCleanText(decodeXmlEntities(m[1]));
+      if (kw && !seen.has(kw.toLowerCase())) {
+        seen.add(kw.toLowerCase());
+        kwList.push(kw);
+      }
+    }
+    if (kwList.length > 0) result.keywords = kwList;
+  }
 
   const creditMatch =
     /<photoshop:Credit[^>]*>([^<]+)<\/photoshop:Credit>/i.exec(xml) ??
     /photoshop:Credit\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(xml);
-  if (creditMatch) result.credit = sanitizeCleanText(creditMatch[1] ?? creditMatch[2] ?? "");
+  if (creditMatch) {
+    result.credit = sanitizeCleanText(decodeXmlEntities(creditMatch[1] ?? creditMatch[2] ?? ""));
+  }
 
   const dateMatch =
     /<[A-Za-z_][A-Za-z0-9_.-]*:DateTimeOriginal[^>]*>([^<]+)<\/[A-Za-z_][A-Za-z0-9_.-]*:DateTimeOriginal>/i.exec(
@@ -1392,7 +1627,7 @@ function parseXmpPacket(xmpBytes: Uint8Array): ParsedXmpSummary {
     /<xmp:CreateDate[^>]*>([^<]+)<\/xmp:CreateDate>/i.exec(xml) ??
     /xmp:CreateDate\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(xml);
   if (dateMatch) {
-    result.dateTaken = sanitizeCleanText(dateMatch[1] ?? dateMatch[2] ?? "")
+    result.dateTaken = sanitizeCleanText(decodeXmlEntities(dateMatch[1] ?? dateMatch[2] ?? ""))
       .replace("T", " ")
       .replace(/Z$/, "");
   }
@@ -1412,6 +1647,117 @@ export function scrubXmpGps(xmpBytes: Uint8Array): Uint8Array | undefined {
   return textEncoder.encode(scan.scrubbedXml);
 }
 
+function buildXmpOverrideFragments(overrides: UserMetadataOverrides): string {
+  const parts: string[] = [];
+  if (overrides.creator && overrides.creator.trim()) {
+    parts.push(
+      `<dc:creator><rdf:Seq><rdf:li>${escapeXmlText(overrides.creator.trim())}</rdf:li></rdf:Seq></dc:creator>`
+    );
+  }
+  if (overrides.copyright && overrides.copyright.trim()) {
+    parts.push(
+      `<dc:rights><rdf:Alt><rdf:li xml:lang="x-default">${escapeXmlText(overrides.copyright.trim())}</rdf:li></rdf:Alt></dc:rights>`
+    );
+  }
+  if (overrides.caption && overrides.caption.trim()) {
+    parts.push(
+      `<dc:description><rdf:Alt><rdf:li xml:lang="x-default">${escapeXmlText(overrides.caption.trim())}</rdf:li></rdf:Alt></dc:description>`
+    );
+  }
+  if (overrides.dateTaken && overrides.dateTaken.trim()) {
+    parts.push(
+      `<xmp:CreateDate>${escapeXmlText(formatDateForXmp(overrides.dateTaken.trim()))}</xmp:CreateDate>`
+    );
+  }
+  if (overrides.keywords && overrides.keywords.length > 0) {
+    const items = overrides.keywords
+      .map(k => k.trim())
+      .filter(Boolean)
+      .map(k => `<rdf:li>${escapeXmlText(k)}</rdf:li>`)
+      .join("");
+    if (items) {
+      parts.push(`<dc:subject><rdf:Bag>${items}</rdf:Bag></dc:subject>`);
+    }
+  }
+  return parts.join("");
+}
+
+export function buildSynthesizedXmpPacket(overrides: UserMetadataOverrides): Uint8Array | undefined {
+  const fragments = buildXmpOverrideFragments(overrides);
+  if (!fragments) return undefined;
+  const xml =
+    `<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>` +
+    `<x:xmpmeta xmlns:x="adobe:ns:meta/">` +
+    `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">` +
+    `<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/">` +
+    fragments +
+    `</rdf:Description>` +
+    `</rdf:RDF>` +
+    `</x:xmpmeta>` +
+    `<?xpacket end="w"?>`;
+  return textEncoder.encode(xml);
+}
+
+function patchXmpXmlWithOverrides(xml: string, overrides: UserMetadataOverrides): string | null {
+  let patched = xml;
+  if (overrides.creator !== undefined) {
+    patched = patched.replace(/<dc:creator\b[^>]*>[\s\S]*?<\/dc:creator>/gi, "");
+  }
+  if (overrides.copyright !== undefined) {
+    patched = patched.replace(/<dc:rights\b[^>]*>[\s\S]*?<\/dc:rights>/gi, "");
+  }
+  if (overrides.caption !== undefined) {
+    patched = patched.replace(/<dc:description\b[^>]*>[\s\S]*?<\/dc:description>/gi, "");
+  }
+  if (overrides.dateTaken !== undefined) {
+    patched = patched
+      .replace(/<xmp:CreateDate\b[^>]*>[\s\S]*?<\/xmp:CreateDate>/gi, "")
+      .replace(/\sxmp:CreateDate\s*=\s*(?:"[^"]*"|'[^']*')/gi, "");
+  }
+  if (overrides.keywords !== undefined) {
+    patched = patched.replace(/<dc:subject\b[^>]*>[\s\S]*?<\/dc:subject>/gi, "");
+  }
+
+  const fragments = buildXmpOverrideFragments(overrides);
+  if (!fragments) {
+    const check = scanAndScrubXmpXml(patched, false);
+    return check.valid ? patched : null;
+  }
+
+  // Ensure dc and xmp namespace declarations exist on the first rdf:Description
+  const descOpenRe = /<rdf:Description\b([^>]*?)(\/?)>/i;
+  const match = descOpenRe.exec(patched);
+  if (!match) return null;
+
+  let attrs = match[1];
+  const isSelfClosing = match[2] === "/";
+  if (!/xmlns:dc\s*=/i.test(attrs)) {
+    attrs += ' xmlns:dc="http://purl.org/dc/elements/1.1/"';
+  }
+  if (!/xmlns:xmp\s*=/i.test(attrs)) {
+    attrs += ' xmlns:xmp="http://ns.adobe.com/xap/1.0/"';
+  }
+
+  if (isSelfClosing) {
+    patched =
+      patched.slice(0, match.index) +
+      `<rdf:Description${attrs}>${fragments}</rdf:Description>` +
+      patched.slice(match.index + match[0].length);
+  } else {
+    const closeIdx = patched.indexOf("</rdf:Description>", match.index + match[0].length);
+    if (closeIdx === -1) return null;
+    patched =
+      patched.slice(0, match.index) +
+      `<rdf:Description${attrs}>` +
+      patched.slice(match.index + match[0].length, closeIdx) +
+      fragments +
+      patched.slice(closeIdx);
+  }
+
+  const check = scanAndScrubXmpXml(patched, false);
+  return check.valid ? patched : null;
+}
+
 // ============================================================================
 // PNG Text Chunk Allowlist & GPS / Raw Profile Detection
 // ============================================================================
@@ -1423,7 +1769,8 @@ const SAFE_PNG_TEXT_KEYWORDS = new Set([
   "title",
   "software",
   "creation time",
-  "comment"
+  "comment",
+  "keywords"
 ]);
 
 const PNG_TEXT_GPS_KEYWORD_RE =
@@ -1527,11 +1874,23 @@ function buildSummary(parts: {
     colorProfile = "Adobe RGB";
   }
 
-  // Attribution
+  // Attribution, Caption, Keywords
   const pngAuthor = parts.pngTextChunks?.find(c => c.keyword.toLowerCase() === "author")?.text;
   const pngCopyright = parts.pngTextChunks?.find(
     c => c.keyword.toLowerCase() === "copyright"
   )?.text;
+  const pngDescription = parts.pngTextChunks?.find(
+    c => c.keyword.toLowerCase() === "description"
+  )?.text;
+  const pngKeywordsRaw = parts.pngTextChunks?.find(
+    c => c.keyword.toLowerCase() === "keywords"
+  )?.text;
+  const pngKeywords = pngKeywordsRaw
+    ? pngKeywordsRaw
+        .split(",")
+        .map(k => sanitizeCleanText(k))
+        .filter(Boolean)
+    : undefined;
 
   const creator =
     iptcParsed?.byline || exifParsed?.artist || xmpParsed?.creator || pngAuthor || undefined;
@@ -1543,15 +1902,16 @@ function buildSummary(parts: {
     xmpParsed?.credit ||
     pngCopyright ||
     undefined;
+  const caption =
+    exifParsed?.description || xmpParsed?.description || pngDescription || undefined;
+  const keywords =
+    xmpParsed?.keywords && xmpParsed.keywords.length > 0
+      ? xmpParsed.keywords
+      : pngKeywords && pngKeywords.length > 0
+      ? pngKeywords
+      : undefined;
 
-  let attribution: string | undefined;
-  if (creator && rights) {
-    attribution = rights.toLowerCase().includes(creator.toLowerCase())
-      ? rights
-      : `${creator} · ${rights}`;
-  } else {
-    attribution = creator || rights || undefined;
-  }
+  const attribution = formatAttributionSummary(creator, rights);
 
   const hasPngTextGps = Boolean(parts.pngTextChunks?.some(pngTextChunkMayContainGps));
   const hasGps = Boolean(exifParsed?.hasGps || xmpParsed?.hasGps || hasPngTextGps);
@@ -1562,6 +1922,10 @@ function buildSummary(parts: {
       dateTaken,
       colorProfile,
       attribution,
+      creator,
+      copyright: rights,
+      caption,
+      keywords,
       hasGps,
       hasExif: Boolean(parts.exif && parts.exif.length > 0 && exifParsed?.valid),
       hasIptc: Boolean(parts.iptc && parts.iptc.length > 0),
@@ -1573,12 +1937,173 @@ function buildSummary(parts: {
   };
 }
 
+export function formatAttributionSummary(
+  creator?: string,
+  copyright?: string
+): string | undefined {
+  const c = creator?.trim();
+  const r = copyright?.trim();
+  if (c && r) {
+    return r.toLowerCase().includes(c.toLowerCase()) ? r : `${c} · ${r}`;
+  }
+  return c || r || undefined;
+}
+
+export function normalizeMetadataOverrides(
+  overrides?: UserMetadataOverrides | null
+): UserMetadataOverrides | undefined {
+  if (!overrides || typeof overrides !== "object") return undefined;
+  const normalized: UserMetadataOverrides = {};
+  let hasAnyKey = false;
+
+  if (typeof overrides.creator === "string") {
+    normalized.creator = overrides.creator.trim().slice(0, 256);
+    hasAnyKey = true;
+  }
+  if (typeof overrides.copyright === "string") {
+    normalized.copyright = overrides.copyright.trim().slice(0, 256);
+    hasAnyKey = true;
+  }
+  if (typeof overrides.caption === "string") {
+    normalized.caption = overrides.caption.trim().slice(0, 1024);
+    hasAnyKey = true;
+  }
+  if (typeof overrides.dateTaken === "string") {
+    normalized.dateTaken = overrides.dateTaken.trim().slice(0, 64);
+    hasAnyKey = true;
+  }
+  if (Array.isArray(overrides.keywords)) {
+    const seen = new Set<string>();
+    const kw: string[] = [];
+    for (const item of overrides.keywords) {
+      if (typeof item !== "string") continue;
+      const clean = item.trim().slice(0, 120);
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      kw.push(clean);
+      if (kw.length >= 64) break;
+    }
+    normalized.keywords = kw;
+    hasAnyKey = true;
+  }
+
+  return hasAnyKey ? normalized : undefined;
+}
+
+export function countAuthoredMetadataTags(overrides?: UserMetadataOverrides | null): number {
+  if (!overrides) return 0;
+  let count = 0;
+  if (overrides.creator && overrides.creator.trim()) count += 1;
+  if (overrides.copyright && overrides.copyright.trim()) count += 1;
+  if (overrides.caption && overrides.caption.trim()) count += 1;
+  if (overrides.dateTaken && overrides.dateTaken.trim()) count += 1;
+  if (overrides.keywords && overrides.keywords.some(k => k.trim().length > 0)) count += 1;
+  return count;
+}
+
+export function hasAuthoredMetadataOverrides(overrides?: UserMetadataOverrides | null): boolean {
+  return countAuthoredMetadataTags(overrides) > 0;
+}
+
+function computeOverridesBytes(overrides?: UserMetadataOverrides): number {
+  if (!overrides) return 0;
+  return textEncoder.encode(JSON.stringify(overrides)).byteLength;
+}
+
+export function applyMetadataOverrides(
+  metadata: ExtractedMetadata | null,
+  overrides: UserMetadataOverrides | undefined,
+  sourceFormat = "image/png"
+): ExtractedMetadata | null {
+  const normalized = normalizeMetadataOverrides(overrides);
+  const hasValues = hasAuthoredMetadataOverrides(normalized);
+
+  if (!metadata && !hasValues) {
+    return null;
+  }
+
+  const base: ExtractedMetadata = metadata ?? {
+    sourceFormat,
+    summary: {
+      hasGps: false,
+      hasExif: false,
+      hasIptc: false,
+      hasIcc: false,
+      hasXmp: false
+    },
+    totalBytes: 0
+  };
+
+  // Recompute base summary from raw source payloads so clearing an override restores source tags if present
+  const rebuiltBase = buildSummary({
+    exif: base.exif,
+    iptc: base.iptc,
+    xmp: base.xmp,
+    icc: base.icc,
+    iccName: base.iccName,
+    pngTextChunks: base.pngTextChunks
+  }).summary;
+
+  const effectiveCreator =
+    normalized?.creator !== undefined
+      ? normalized.creator || undefined
+      : rebuiltBase.creator;
+  const effectiveCopyright =
+    normalized?.copyright !== undefined
+      ? normalized.copyright || undefined
+      : rebuiltBase.copyright;
+  const effectiveCaption =
+    normalized?.caption !== undefined
+      ? normalized.caption || undefined
+      : rebuiltBase.caption;
+  const effectiveDateTaken =
+    normalized?.dateTaken !== undefined
+      ? normalized.dateTaken || undefined
+      : rebuiltBase.dateTaken;
+  const effectiveKeywords =
+    normalized?.keywords !== undefined
+      ? normalized.keywords.length > 0
+        ? normalized.keywords
+        : undefined
+      : rebuiltBase.keywords;
+
+  const nextSummary: MetadataSummary = {
+    ...rebuiltBase,
+    creator: effectiveCreator,
+    copyright: effectiveCopyright,
+    caption: effectiveCaption,
+    dateTaken: effectiveDateTaken,
+    keywords: effectiveKeywords,
+    attribution: formatAttributionSummary(effectiveCreator, effectiveCopyright)
+  };
+
+  const nextOverrides = normalized;
+  const totalBytes = computeTotalBytes({
+    exif: base.exif,
+    iptc: base.iptc,
+    xmp: base.xmp,
+    icc: base.icc,
+    pngTextChunks: base.pngTextChunks,
+    overrides: nextOverrides
+  });
+
+  return {
+    ...base,
+    overrides: nextOverrides,
+    summary: nextSummary,
+    totalBytes
+  };
+}
+
 function computeTotalBytes(meta: {
   exif?: Uint8Array;
   iptc?: Uint8Array;
   xmp?: Uint8Array;
   icc?: Uint8Array;
   pngTextChunks?: PngTextChunk[];
+  overrides?: UserMetadataOverrides;
 }): number {
   let total = 0;
   if (meta.exif) total += meta.exif.byteLength;
@@ -1589,6 +2114,9 @@ function computeTotalBytes(meta: {
     for (const c of meta.pngTextChunks) {
       total += c.keyword.length + c.text.length + 12;
     }
+  }
+  if (meta.overrides) {
+    total += computeOverridesBytes(meta.overrides);
   }
   return total;
 }
@@ -2070,9 +2598,10 @@ export function compactMetadataForPersistence(
   let xmp = meta.xmp;
   let icc = meta.icc;
   let pngTextChunks = meta.pngTextChunks ? [...meta.pngTextChunks] : undefined;
+  const overrides = normalizeMetadataOverrides(meta.overrides);
   let truncated = Boolean(meta.truncated);
 
-  let total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks });
+  let total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks, overrides });
 
   // Step 1: If over budget and EXIF is present, rebuild EXIF without IFD1 embedded thumbnail
   if (total > maxBytes && exif) {
@@ -2083,38 +2612,38 @@ export function compactMetadataForPersistence(
       });
       if (compactedExif.byteLength < exif.byteLength) {
         exif = compactedExif;
-        total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks });
+        total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks, overrides });
       }
     } catch {
       // Keep original if malformed
     }
   }
 
-  // Step 2: If still over budget, drop largest optional payloads in priority order
+  // Step 2: If still over budget, drop largest optional payloads in priority order (preserving user overrides)
   if (total > maxBytes && pngTextChunks) {
     pngTextChunks = undefined;
     truncated = true;
-    total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks });
+    total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks, overrides });
   }
   if (total > maxBytes && xmp) {
     xmp = undefined;
     truncated = true;
-    total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks });
+    total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks, overrides });
   }
   if (total > maxBytes && iptc) {
     iptc = undefined;
     truncated = true;
-    total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks });
+    total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks, overrides });
   }
   if (total > maxBytes && icc) {
     icc = undefined;
     truncated = true;
-    total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks });
+    total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks, overrides });
   }
   if (total > maxBytes && exif) {
     exif = undefined;
     truncated = true;
-    total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks });
+    total = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks, overrides });
   }
 
   return {
@@ -2124,6 +2653,7 @@ export function compactMetadataForPersistence(
     xmp,
     icc,
     pngTextChunks,
+    overrides,
     totalBytes: total,
     truncated: truncated || undefined
   };
@@ -2160,6 +2690,7 @@ export function serializeExtractedMetadata(
     iccBase64: compact.icc ? uint8ToBase64(compact.icc) : undefined,
     iccName: compact.iccName,
     pngTextChunks: compact.pngTextChunks,
+    overrides: compact.overrides,
     summary: { ...compact.summary },
     totalBytes: compact.totalBytes,
     truncated: compact.truncated,
@@ -2212,11 +2743,16 @@ export function deserializeExtractedMetadata(raw: unknown): ExtractedMetadata | 
     const iptc = typeof obj.iptcBase64 === "string" ? base64ToUint8(obj.iptcBase64) : undefined;
     const xmp = typeof obj.xmpBase64 === "string" ? base64ToUint8(obj.xmpBase64) : undefined;
     const icc = typeof obj.iccBase64 === "string" ? base64ToUint8(obj.iccBase64) : undefined;
+    const overrides = normalizeMetadataOverrides(obj.overrides);
 
-    const totalBytes = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks });
+    const totalBytes = computeTotalBytes({ exif, iptc, xmp, icc, pngTextChunks, overrides });
     if (totalBytes > maxMetadataBytes) {
       return undefined;
     }
+
+    const summaryKeywords = Array.isArray(obj.summary.keywords)
+      ? obj.summary.keywords.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
+      : undefined;
 
     return {
       sourceFormat: obj.sourceFormat,
@@ -2226,6 +2762,7 @@ export function deserializeExtractedMetadata(raw: unknown): ExtractedMetadata | 
       icc,
       iccName: typeof obj.iccName === "string" ? obj.iccName : undefined,
       pngTextChunks: pngTextChunks && pngTextChunks.length > 0 ? pngTextChunks : undefined,
+      overrides,
       summary: {
         camera: typeof obj.summary.camera === "string" ? obj.summary.camera : undefined,
         dateTaken: typeof obj.summary.dateTaken === "string" ? obj.summary.dateTaken : undefined,
@@ -2233,6 +2770,10 @@ export function deserializeExtractedMetadata(raw: unknown): ExtractedMetadata | 
           typeof obj.summary.colorProfile === "string" ? obj.summary.colorProfile : undefined,
         attribution:
           typeof obj.summary.attribution === "string" ? obj.summary.attribution : undefined,
+        creator: typeof obj.summary.creator === "string" ? obj.summary.creator : undefined,
+        copyright: typeof obj.summary.copyright === "string" ? obj.summary.copyright : undefined,
+        caption: typeof obj.summary.caption === "string" ? obj.summary.caption : undefined,
+        keywords: summaryKeywords && summaryKeywords.length > 0 ? summaryKeywords : undefined,
         hasGps: Boolean(obj.summary.hasGps),
         hasExif: Boolean(obj.summary.hasExif),
         hasIptc: Boolean(obj.summary.hasIptc),
@@ -2267,6 +2808,7 @@ interface PreparedPayloads {
 
 export interface InjectMetadataOptions {
   dpi?: number;
+  stampAuthoredOnStripAll?: boolean;
 }
 
 const JFIF_HEADER = new Uint8Array([0x4a, 0x46, 0x49, 0x46, 0x00]); // "JFIF\0"
@@ -2276,13 +2818,82 @@ function normalizeDpiOption(dpi?: number): number | undefined {
   return Math.max(1, Math.min(65535, Math.round(dpi)));
 }
 
+function mergeAuthoredPngTextChunks(
+  baseChunks: PngTextChunk[] | undefined,
+  overrides: UserMetadataOverrides | undefined
+): PngTextChunk[] | undefined {
+  if (!overrides) return baseChunks;
+
+  const authoredMap = new Map<string, { keyword: string; text: string }>();
+  const clearedKeywords = new Set<string>();
+
+  const register = (keyword: string, value: string | undefined) => {
+    if (value === undefined) return;
+    const lower = keyword.toLowerCase();
+    const clean = value.trim();
+    if (clean) {
+      authoredMap.set(lower, { keyword, text: clean });
+    } else {
+      clearedKeywords.add(lower);
+    }
+  };
+
+  register("Author", overrides.creator);
+  register("Copyright", overrides.copyright);
+  register("Description", overrides.caption);
+  register("Creation Time", overrides.dateTaken);
+  if (overrides.keywords !== undefined) {
+    const joined = overrides.keywords
+      .map(k => k.trim())
+      .filter(Boolean)
+      .join(", ");
+    register("Keywords", joined);
+  }
+
+  const merged: PngTextChunk[] = [];
+  if (baseChunks) {
+    for (const chunk of baseChunks) {
+      const lower = chunk.keyword.trim().toLowerCase();
+      if (authoredMap.has(lower) || clearedKeywords.has(lower)) {
+        continue;
+      }
+      merged.push(chunk);
+    }
+  }
+
+  for (const { keyword, text } of authoredMap.values()) {
+    merged.push({ keyword, text, type: "iTXt" });
+  }
+
+  return merged.length > 0 ? merged : undefined;
+}
+
 function preparePayloadsForPolicy(
   metadata: ExtractedMetadata,
   policy: MetadataPolicy,
-  dpi?: number
+  dpi?: number,
+  stampAuthoredOnStripAll?: boolean
 ): PreparedPayloads {
   const validDpi = normalizeDpiOption(dpi);
+  const overrides = normalizeMetadataOverrides(metadata.overrides);
+  const hasAuthored = hasAuthoredMetadataOverrides(overrides);
+
   if (policy === "strip_all") {
+    if (stampAuthoredOnStripAll && hasAuthored && overrides) {
+      const exif = buildSynthesizedExifTiff({
+        overrides,
+        dpi: validDpi,
+        resetOrientation: true
+      });
+      const xmp = buildSynthesizedXmpPacket(overrides);
+      const pngTextChunks = mergeAuthoredPngTextChunks(undefined, overrides);
+      return {
+        exif,
+        xmp,
+        pngTextChunks,
+        dpi: validDpi
+      };
+    }
     return validDpi !== undefined ? { dpi: validDpi } : {};
   }
 
@@ -2295,19 +2906,36 @@ function preparePayloadsForPolicy(
       exif = sanitizeExifTiff(metadata.exif, {
         stripGps,
         resetOrientation: true,
-        dpi: validDpi
+        dpi: validDpi,
+        overrides
       });
     } catch {
-      fallbackNotice =
-        "Source EXIF metadata was malformed and could not be re-injected; exported clean image.";
+      if (hasAuthored && overrides) {
+        exif = buildSynthesizedExifTiff({
+          overrides,
+          dpi: validDpi,
+          resetOrientation: true
+        });
+        fallbackNotice =
+          "Source EXIF metadata was malformed and replaced with clean authored metadata.";
+      } else {
+        fallbackNotice =
+          "Source EXIF metadata was malformed and could not be re-injected; exported clean image.";
+      }
     }
+  } else if (hasAuthored && overrides) {
+    exif = buildSynthesizedExifTiff({
+      overrides,
+      dpi: validDpi,
+      resetOrientation: true
+    });
   }
 
   let xmp: Uint8Array | undefined;
   if (metadata.xmp && metadata.xmp.length > 0) {
     if (stripGps) {
       xmp = scrubXmpGps(metadata.xmp);
-      if (!xmp && !fallbackNotice) {
+      if (!xmp && !fallbackNotice && !hasAuthored) {
         fallbackNotice =
           "Source XMP metadata was malformed or could not be safely scrubbed of GPS data and was omitted.";
       }
@@ -2316,9 +2944,23 @@ function preparePayloadsForPolicy(
     }
   }
 
-  const pngTextChunks = stripGps
+  if (overrides) {
+    if (xmp) {
+      const patchedXml = patchXmpXmlWithOverrides(textDecoderUtf8.decode(xmp), overrides);
+      if (patchedXml !== null) {
+        xmp = textEncoder.encode(patchedXml);
+      } else if (hasAuthored) {
+        xmp = buildSynthesizedXmpPacket(overrides);
+      }
+    } else if (hasAuthored) {
+      xmp = buildSynthesizedXmpPacket(overrides);
+    }
+  }
+
+  const basePngTextChunks = stripGps
     ? filterSafePngTextChunks(metadata.pngTextChunks)
     : metadata.pngTextChunks;
+  const pngTextChunks = mergeAuthoredPngTextChunks(basePngTextChunks, overrides);
 
   return {
     exif,
@@ -2577,11 +3219,19 @@ async function injectPngBytes(png: Uint8Array, prepared: PreparedPayloads): Prom
     for (const item of prepared.pngTextChunks) {
       const kw = textEncoder.encode(item.keyword.slice(0, 79));
       const txt = textEncoder.encode(item.text);
-      const data = new Uint8Array(kw.length + 1 + txt.length);
-      data.set(kw, 0);
-      data[kw.length] = 0;
-      data.set(txt, kw.length + 1);
-      chunks.push(buildPngChunk("tEXt", data));
+      if (item.type === "iTXt") {
+        const data = new Uint8Array(kw.length + 5 + txt.length);
+        data.set(kw, 0);
+        // \0, compFlag=0, compMethod=0, langTag="", \0, translatedKw="", \0
+        data.set(txt, kw.length + 5);
+        chunks.push(buildPngChunk("iTXt", data));
+      } else {
+        const data = new Uint8Array(kw.length + 1 + txt.length);
+        data.set(kw, 0);
+        data[kw.length] = 0;
+        data.set(txt, kw.length + 1);
+        chunks.push(buildPngChunk("tEXt", data));
+      }
     }
   } else if (prepared.iptc) {
     // Carry IPTC attribution into PNG tEXt chunks when exporting cross-format JPEG -> PNG
@@ -2756,13 +3406,22 @@ export function estimateMetadataOverheadBytes(
   metadata: ExtractedMetadata | null | undefined,
   format: ExportFormat,
   policy: MetadataPolicy,
-  dpi?: number
+  dpi?: number,
+  stampAuthoredOnStripAll?: boolean
 ): number {
   const validDpi = normalizeDpiOption(dpi);
-  if ((!metadata || policy === "strip_all") && validDpi === undefined) return 0;
+  const allowStripAllStamp = Boolean(
+    policy === "strip_all" &&
+      stampAuthoredOnStripAll &&
+      metadata &&
+      hasAuthoredMetadataOverrides(metadata.overrides)
+  );
+  if ((!metadata || (policy === "strip_all" && !allowStripAllStamp)) && validDpi === undefined) {
+    return 0;
+  }
   const prepared: PreparedPayloads =
-    metadata && policy !== "strip_all"
-      ? preparePayloadsForPolicy(metadata, policy, validDpi)
+    metadata && (policy !== "strip_all" || allowStripAllStamp)
+      ? preparePayloadsForPolicy(metadata, policy, validDpi, stampAuthoredOnStripAll)
       : { dpi: validDpi };
 
   if (format === "image/jpeg") {
@@ -2807,13 +3466,20 @@ export async function injectImageMetadata(
   options?: InjectMetadataOptions
 ): Promise<InjectMetadataResult> {
   const validDpi = normalizeDpiOption(options?.dpi);
-  if ((!metadata || policy === "strip_all") && validDpi === undefined) {
+  const stampAuthoredOnStripAll = Boolean(options?.stampAuthoredOnStripAll);
+  const allowStripAllStamp = Boolean(
+    policy === "strip_all" &&
+      stampAuthoredOnStripAll &&
+      metadata &&
+      hasAuthoredMetadataOverrides(metadata.overrides)
+  );
+  if ((!metadata || (policy === "strip_all" && !allowStripAllStamp)) && validDpi === undefined) {
     return { blob, injected: false };
   }
 
   const prepared: PreparedPayloads =
-    metadata && policy !== "strip_all"
-      ? preparePayloadsForPolicy(metadata, policy, validDpi)
+    metadata && (policy !== "strip_all" || allowStripAllStamp)
+      ? preparePayloadsForPolicy(metadata, policy, validDpi, stampAuthoredOnStripAll)
       : { dpi: validDpi };
 
   const hasAny = Boolean(
@@ -2897,13 +3563,35 @@ export function formatMetadataPolicyDescription(
 export function formatMetadataPolicyStatus(
   metadata: ExtractedMetadata | null | undefined,
   policy: MetadataPolicy,
-  format?: ExportFormat
+  format?: ExportFormat,
+  stampAuthoredOnStripAll?: boolean
 ): string {
   if (format === "image/avif") {
     return "AVIF output · clean pixels without embedded metadata.";
   }
+  const authoredCount = countAuthoredMetadataTags(metadata?.overrides);
+  const authoredLabel =
+    authoredCount === 1
+      ? "1 authored EXIF/XMP tag"
+      : `${authoredCount} authored EXIF/XMP tags`;
+
   if (policy === "strip_all") {
+    if (authoredCount > 0 && stampAuthoredOnStripAll) {
+      return `${authoredLabel} will be embedded · Source metadata stripped.`;
+    }
+    if (authoredCount > 0) {
+      return `Strip All active · ${authoredCount} authored ${authoredCount === 1 ? "tag" : "tags"} suppressed.`;
+    }
     return "Stripping all EXIF, IPTC, XMP & ICC metadata.";
+  }
+
+  if (authoredCount > 0) {
+    if (policy === "preserve_all") {
+      return metadata?.summary.hasGps
+        ? `${authoredLabel} will be embedded · Source EXIF & GPS preserved.`
+        : `${authoredLabel} will be embedded · Preserve All active.`;
+    }
+    return `${authoredLabel} will be embedded · GPS stripping active.`;
   }
 
   const summary = metadata?.summary;

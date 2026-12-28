@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  applyMetadataOverrides,
   compactMetadataForPersistence,
   computeCrc32,
+  countAuthoredMetadataTags,
   DEFAULT_METADATA_POLICY,
   deserializeExtractedMetadata,
   estimateMetadataOverheadBytes,
@@ -1475,5 +1477,252 @@ describe("imageMetadata pipeline", () => {
     const benignJpeg = wrapApp13InJpeg(wrapIimInApp13(benignIptc));
     const benignMeta = await extractImageMetadata(benignJpeg, "image/jpeg");
     expect(benignMeta?.summary.attribution).toBe("Test");
+  });
+
+  it("embeds authored tags into JPEG, PNG (iTXt), and WebP and round-trips through extractImageMetadata", async () => {
+    const overrides = {
+      creator: "Maya Lin Studio",
+      copyright: "© 2026 Maya Lin Studio",
+      caption: "Restored neon street scan",
+      dateTaken: "1998-06-14 15:30",
+      keywords: ["archival", "neon", "street"]
+    };
+
+    // Start from a scanned photo with NO source EXIF/XMP at all
+    const authoredMeta = applyMetadataOverrides(null, overrides, "image/png");
+    expect(authoredMeta).not.toBeNull();
+    expect(countAuthoredMetadataTags(authoredMeta?.overrides)).toBe(5);
+    expect(authoredMeta?.summary.creator).toBe("Maya Lin Studio");
+    expect(authoredMeta?.summary.copyright).toBe("© 2026 Maya Lin Studio");
+    expect(authoredMeta?.summary.caption).toBe("Restored neon street scan");
+    expect(authoredMeta?.summary.dateTaken).toBe("1998-06-14 15:30");
+    expect(authoredMeta?.summary.keywords).toEqual(["archival", "neon", "street"]);
+
+    const cases: Array<{ format: "image/jpeg" | "image/png" | "image/webp"; bytes: Uint8Array }> = [
+      { format: "image/jpeg", bytes: buildMinimalJpeg() },
+      { format: "image/png", bytes: buildMinimalPng() },
+      { format: "image/webp", bytes: buildMinimalWebp(320, 240) }
+    ];
+
+    for (const { format, bytes } of cases) {
+      const cleanBlob = new Blob([bytes.buffer as ArrayBuffer], { type: format });
+      const res = await injectImageMetadata(cleanBlob, format, authoredMeta, "strip_gps");
+      expect(res.injected).toBe(true);
+      expect(res.fallbackNotice).toBeUndefined();
+
+      const extracted = await extractImageMetadata(res.blob, format);
+      expect(extracted).not.toBeNull();
+      expect(extracted?.summary.creator).toBe("Maya Lin Studio");
+      expect(extracted?.summary.copyright).toBe("© 2026 Maya Lin Studio");
+      expect(extracted?.summary.caption).toBe("Restored neon street scan");
+      expect(extracted?.summary.dateTaken).toContain("1998-06-14 15:30");
+      expect(extracted?.summary.keywords).toEqual(["archival", "neon", "street"]);
+      expect(extracted?.summary.hasExif).toBe(true);
+      expect(extracted?.summary.hasXmp).toBe(true);
+      expect(extracted?.summary.hasGps).toBe(false);
+
+      if (format === "image/png") {
+        const itxtAuthor = extracted?.pngTextChunks?.find(
+          c => c.keyword === "Author" && c.type === "iTXt"
+        );
+        const itxtCopyright = extracted?.pngTextChunks?.find(
+          c => c.keyword === "Copyright" && c.type === "iTXt"
+        );
+        const itxtDesc = extracted?.pngTextChunks?.find(
+          c => c.keyword === "Description" && c.type === "iTXt"
+        );
+        const itxtKeywords = extracted?.pngTextChunks?.find(
+          c => c.keyword === "Keywords" && c.type === "iTXt"
+        );
+        expect(itxtAuthor?.text).toBe("Maya Lin Studio");
+        expect(itxtCopyright?.text).toBe("© 2026 Maya Lin Studio");
+        expect(itxtDesc?.text).toBe("Restored neon street scan");
+        expect(itxtKeywords?.text).toBe("archival, neon, street");
+      }
+    }
+  });
+
+  it("preserves untouched camera EXIF tags and ICC color profile while stripping GPS under strip_gps", async () => {
+    const sourceExif = buildSyntheticExifTiff({
+      make: "Fujifilm",
+      model: "X-T5",
+      dateTaken: "2024:05:10 09:15:00",
+      artist: "Original Artist",
+      includeGps: true
+    });
+    const sourceIcc = buildSyntheticIccProfile("Display P3");
+    const sourceXmp = enc.encode(
+      `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/"><exif:GPSLatitude>37,46.49N</exif:GPSLatitude></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>`
+    );
+
+    const baseMeta = applyMetadataOverrides(
+      {
+        sourceFormat: "image/jpeg",
+        exif: sourceExif,
+        icc: sourceIcc,
+        xmp: sourceXmp,
+        summary: {
+          camera: "Fujifilm X-T5",
+          dateTaken: "2024-05-10 09:15:00",
+          colorProfile: "Display P3 (ICC)",
+          attribution: "Original Artist",
+          hasGps: true,
+          hasExif: true,
+          hasIptc: false,
+          hasIcc: true,
+          hasXmp: true
+        },
+        totalBytes: sourceExif.byteLength + sourceIcc.byteLength + sourceXmp.byteLength
+      },
+      {
+        creator: "Updated Studio",
+        copyright: "© 2026 Updated Studio",
+        caption: "Edited caption"
+      }
+    );
+
+    const cleanJpeg = new Blob([buildMinimalJpeg().buffer as ArrayBuffer], { type: "image/jpeg" });
+    const res = await injectImageMetadata(cleanJpeg, "image/jpeg", baseMeta, "strip_gps");
+    expect(res.injected).toBe(true);
+
+    const extracted = await extractImageMetadata(res.blob, "image/jpeg");
+    expect(extracted?.summary.camera).toContain("Fujifilm X-T5");
+    expect(extracted?.summary.colorProfile).toContain("Display P3");
+    expect(extracted?.summary.hasGps).toBe(false);
+    expect(extracted?.summary.creator).toBe("Updated Studio");
+    expect(extracted?.summary.copyright).toBe("© 2026 Updated Studio");
+    expect(extracted?.summary.caption).toBe("Edited caption");
+    expect(extracted?.summary.dateTaken).toContain("2024-05-10 09:15");
+  });
+
+  it("falls back safely to clean synthesized EXIF and XMP when source EXIF is malformed", async () => {
+    const malformedExif = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04, 0x05]);
+    const meta = applyMetadataOverrides(
+      {
+        sourceFormat: "image/jpeg",
+        exif: malformedExif,
+        summary: {
+          hasGps: false,
+          hasExif: false,
+          hasIptc: false,
+          hasIcc: false,
+          hasXmp: false
+        },
+        totalBytes: malformedExif.byteLength,
+        malformed: true
+      },
+      {
+        creator: "Archive Lab",
+        copyright: "© 2026 Archive Lab",
+        caption: "Recovered scan"
+      }
+    );
+
+    const cleanJpeg = new Blob([buildMinimalJpeg().buffer as ArrayBuffer], { type: "image/jpeg" });
+    const res = await injectImageMetadata(cleanJpeg, "image/jpeg", meta, "strip_gps");
+    expect(res.injected).toBe(true);
+    expect(res.fallbackNotice).toContain("malformed");
+
+    const extracted = await extractImageMetadata(res.blob, "image/jpeg");
+    expect(extracted?.summary.creator).toBe("Archive Lab");
+    expect(extracted?.summary.copyright).toBe("© 2026 Archive Lab");
+    expect(extracted?.summary.caption).toBe("Recovered scan");
+    expect(extracted?.summary.hasExif).toBe(true);
+    expect(extracted?.summary.hasXmp).toBe(true);
+  });
+
+  it("suppresses authored tags on strip_all by default and stamps authored-only when stampAuthoredOnStripAll is true", async () => {
+    const sourceExif = buildSyntheticExifTiff({
+      make: "Nikon",
+      model: "Z8",
+      includeGps: true
+    });
+    const sourceIcc = buildSyntheticIccProfile("Adobe RGB");
+    const meta = applyMetadataOverrides(
+      {
+        sourceFormat: "image/jpeg",
+        exif: sourceExif,
+        icc: sourceIcc,
+        summary: {
+          camera: "Nikon Z8",
+          colorProfile: "Adobe RGB (ICC)",
+          hasGps: true,
+          hasExif: true,
+          hasIptc: false,
+          hasIcc: true,
+          hasXmp: false
+        },
+        totalBytes: sourceExif.byteLength + sourceIcc.byteLength
+      },
+      {
+        creator: "Privacy Studio",
+        copyright: "© 2026 Privacy Studio"
+      }
+    );
+
+    const cleanJpeg = new Blob([buildMinimalJpeg().buffer as ArrayBuffer], { type: "image/jpeg" });
+
+    // Default strip_all: strips everything including authored tags
+    const suppressed = await injectImageMetadata(cleanJpeg, "image/jpeg", meta, "strip_all");
+    expect(suppressed.injected).toBe(false);
+    expect(formatMetadataPolicyStatus(meta, "strip_all", "image/jpeg", false)).toContain("suppressed");
+
+    // Opt-in stampAuthoredOnStripAll: strips camera/ICC/GPS, stamps ONLY authored tags
+    const stamped = await injectImageMetadata(cleanJpeg, "image/jpeg", meta, "strip_all", {
+      stampAuthoredOnStripAll: true
+    });
+    expect(stamped.injected).toBe(true);
+    expect(formatMetadataPolicyStatus(meta, "strip_all", "image/jpeg", true)).toContain(
+      "Source metadata stripped"
+    );
+
+    const extracted = await extractImageMetadata(stamped.blob, "image/jpeg");
+    expect(extracted?.summary.camera).toBeUndefined();
+    expect(extracted?.summary.hasIcc).toBe(false);
+    expect(extracted?.summary.hasGps).toBe(false);
+    expect(extracted?.summary.creator).toBe("Privacy Studio");
+    expect(extracted?.summary.copyright).toBe("© 2026 Privacy Studio");
+  });
+
+  it("serializes and deserializes metadata overrides within the 256 KB project storage budget", () => {
+    const largeIcc = buildSyntheticIccProfile("Huge Profile", MAX_PERSISTED_METADATA_BYTES + 4096);
+    const meta = applyMetadataOverrides(
+      {
+        sourceFormat: "image/png",
+        icc: largeIcc,
+        summary: {
+          hasGps: false,
+          hasExif: false,
+          hasIptc: false,
+          hasIcc: true,
+          hasXmp: false
+        },
+        totalBytes: largeIcc.byteLength
+      },
+      {
+        creator: "Archivist",
+        copyright: "© 2026 Archive",
+        caption: "Preserved across compaction",
+        dateTaken: "1995-03-21 12:00",
+        keywords: ["film", "restored"]
+      }
+    )!;
+
+    const compacted = compactMetadataForPersistence(meta, MAX_PERSISTED_METADATA_BYTES);
+    expect(compacted.totalBytes).toBeLessThanOrEqual(MAX_PERSISTED_METADATA_BYTES);
+    expect(compacted.truncated).toBe(true);
+    expect(compacted.overrides?.creator).toBe("Archivist");
+
+    const serialized = serializeExtractedMetadata(meta);
+    const restored = deserializeExtractedMetadata(serialized);
+    expect(restored?.overrides).toEqual({
+      creator: "Archivist",
+      copyright: "© 2026 Archive",
+      caption: "Preserved across compaction",
+      dateTaken: "1995-03-21 12:00",
+      keywords: ["film", "restored"]
+    });
+    expect(restored?.summary.creator).toBe("Archivist");
+    expect(restored?.summary.keywords).toEqual(["film", "restored"]);
   });
 });

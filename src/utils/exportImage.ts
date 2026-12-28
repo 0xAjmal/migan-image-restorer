@@ -3,6 +3,7 @@ import { resizeCanvas, type ResizeMode } from "./imageOps";
 import {
   DEFAULT_METADATA_POLICY,
   estimateMetadataOverheadBytes,
+  hasAuthoredMetadataOverrides,
   injectImageMetadata,
   type ExtractedMetadata,
   type MetadataPolicy
@@ -231,7 +232,8 @@ export async function encodeCanvasWithTargetSize(
   effectiveBg = "transparent",
   metadata?: ExtractedMetadata | null,
   metadataPolicy: MetadataPolicy = DEFAULT_METADATA_POLICY,
-  avifSpeed?: AvifEncodingSpeed
+  avifSpeed?: AvifEncodingSpeed,
+  stampAuthoredOnStripAll?: boolean
 ): Promise<{ blob: Blob; width: number; height: number }> {
   let outCanvas = sourceCanvas;
   let ownsCanvas = false;
@@ -249,7 +251,13 @@ export async function encodeCanvasWithTargetSize(
       ? await encodeCanvas(outCanvas, format, initialQuality, encodeOpts)
       : await encodeCanvas(outCanvas, format, initialQuality);
     const targetBytes = targetKb > 0 ? targetKb * 1024 : 0;
-    const metadataOverheadBytes = estimateMetadataOverheadBytes(metadata, format, metadataPolicy);
+    const metadataOverheadBytes = estimateMetadataOverheadBytes(
+      metadata,
+      format,
+      metadataPolicy,
+      undefined,
+      stampAuthoredOnStripAll
+    );
 
     let finalBlob = initialBlob;
     let width = outCanvas.width;
@@ -287,8 +295,20 @@ export async function encodeCanvasWithTargetSize(
       height = fit.height;
     }
 
-    if (metadata && metadataPolicy !== "strip_all") {
-      const injected = await injectImageMetadata(finalBlob, format, metadata, metadataPolicy);
+    const allowStripAllStamp = Boolean(
+      metadataPolicy === "strip_all" &&
+        stampAuthoredOnStripAll &&
+        metadata &&
+        hasAuthoredMetadataOverrides(metadata.overrides)
+    );
+    if (metadata && (metadataPolicy !== "strip_all" || allowStripAllStamp)) {
+      const injected = await injectImageMetadata(
+        finalBlob,
+        format,
+        metadata,
+        metadataPolicy,
+        stampAuthoredOnStripAll ? { stampAuthoredOnStripAll: true } : undefined
+      );
       finalBlob = injected.blob;
     }
 

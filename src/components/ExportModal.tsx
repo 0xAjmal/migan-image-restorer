@@ -41,11 +41,13 @@ import {
   type ScaleMultiplier
 } from "../utils/exportPack";
 import {
+  countAuthoredMetadataTags,
   DEFAULT_METADATA_POLICY,
   formatMetadataPolicyDescription,
   formatMetadataPolicyStatus,
   type ExtractedMetadata,
-  type MetadataPolicy
+  type MetadataPolicy,
+  type UserMetadataOverrides
 } from "../utils/imageMetadata";
 import {
   areExportPrefsEqual,
@@ -98,6 +100,9 @@ interface ExportModalProps {
   metadata?: ExtractedMetadata | null;
   metadataPolicy?: MetadataPolicy;
   onMetadataPolicyChange?: (policy: MetadataPolicy) => void;
+  onMetadataOverridesChange?: (overrides: UserMetadataOverrides) => void;
+  stampAuthoredOnStripAll?: boolean;
+  onStampAuthoredOnStripAllChange?: (value: boolean) => void;
   onClose: () => void;
   onSaveProjectArchive?: () => Promise<void>;
 }
@@ -141,6 +146,9 @@ export function ExportModal({
   metadata = null,
   metadataPolicy: controlledMetadataPolicy,
   onMetadataPolicyChange,
+  onMetadataOverridesChange,
+  stampAuthoredOnStripAll: controlledStampAuthoredOnStripAll,
+  onStampAuthoredOnStripAllChange,
   onClose,
   onSaveProjectArchive
 }: ExportModalProps) {
@@ -190,6 +198,20 @@ export function ExportModal({
     setInternalMetadataPolicy(next);
     onMetadataPolicyChange?.(next);
   }
+  const [internalStampAuthoredOnStripAll, setInternalStampAuthoredOnStripAll] = useState(
+    Boolean(controlledStampAuthoredOnStripAll)
+  );
+  const stampAuthoredOnStripAll =
+    controlledStampAuthoredOnStripAll ?? internalStampAuthoredOnStripAll;
+  function handleStampAuthoredOnStripAllChange(next: boolean) {
+    setInternalStampAuthoredOnStripAll(next);
+    onStampAuthoredOnStripAllChange?.(next);
+  }
+  const authoredTagCount = countAuthoredMetadataTags(metadata?.overrides);
+  const overridesSignature = useMemo(
+    () => JSON.stringify(metadata?.overrides ?? null),
+    [metadata?.overrides]
+  );
   const [fileName, setFileName] = useState(defaultName.replace(/\.[^.]+$/, "") || "migan-export");
   const [estimate, setEstimate] = useState<string>("Calculating…");
   const [exporting, setExporting] = useState(false);
@@ -301,7 +323,9 @@ export function ExportModal({
         format === "image/avif" ? avifSpeed : "",
         parsedTargetKb,
         effectivePreviewDpi ?? null,
-        metadataPolicy
+        metadataPolicy,
+        overridesSignature,
+        stampAuthoredOnStripAll
       ]),
     [
       isCompareMode,
@@ -317,7 +341,9 @@ export function ExportModal({
       avifSpeed,
       parsedTargetKb,
       effectivePreviewDpi,
-      metadataPolicy
+      metadataPolicy,
+      overridesSignature,
+      stampAuthoredOnStripAll
     ]
   );
 
@@ -531,6 +557,7 @@ export function ExportModal({
             dpi: effectivePreviewDpi,
             metadata,
             metadataPolicy,
+            stampAuthoredOnStripAll,
             signal: controller.signal
           },
           { cache: exportCacheRef.current! }
@@ -566,6 +593,7 @@ export function ExportModal({
     effectivePreviewDpi,
     metadata,
     metadataPolicy,
+    stampAuthoredOnStripAll,
     settingsKey
   ]);
 
@@ -804,6 +832,7 @@ export function ExportModal({
         targetKb: parsedTargetKb,
         metadata,
         metadataPolicy,
+        stampAuthoredOnStripAll,
         signal: controller.signal,
         onProgress: progress => {
           if (isMountedRef.current && !controller.signal.aborted) {
@@ -870,7 +899,9 @@ export function ExportModal({
       format === "image/avif" ? avifSpeed : "",
       parsedTargetKb,
       effectivePreviewDpi ?? null,
-      metadataPolicy
+      metadataPolicy,
+      overridesSignature,
+      stampAuthoredOnStripAll
     ]);
     setExporting(true);
     try {
@@ -892,7 +923,8 @@ export function ExportModal({
             targetKb: parsedTargetKb,
             dpi: effectivePreviewDpi,
             metadata,
-            metadataPolicy
+            metadataPolicy,
+            stampAuthoredOnStripAll
           },
           { cache: exportCacheRef.current! }
         );
@@ -1102,6 +1134,9 @@ export function ExportModal({
               format={format}
               collapsible
               defaultOpen
+              onChangeOverrides={onMetadataOverridesChange}
+              stampAuthoredOnStripAll={stampAuthoredOnStripAll}
+              disabled={exporting}
             />
           </div>
 
@@ -1594,6 +1629,24 @@ export function ExportModal({
               <span className="field-hint">
                 {formatMetadataPolicyDescription(metadataPolicy, format)}
               </span>
+              {metadataPolicy === "strip_all" && authoredTagCount > 0 && format !== "image/avif" && (
+                <div className="metadata-strip-warning" role="status">
+                  <span>
+                    {stampAuthoredOnStripAll
+                      ? `Source EXIF, IPTC, XMP, ICC, and GPS will be stripped; ${authoredTagCount} authored ${authoredTagCount === 1 ? "tag" : "tags"} will be stamped.`
+                      : `Strip All suppresses ${authoredTagCount} authored ${authoredTagCount === 1 ? "tag" : "tags"} along with source metadata.`}
+                  </span>
+                  <label className="metadata-strip-optin">
+                    <input
+                      type="checkbox"
+                      checked={stampAuthoredOnStripAll}
+                      disabled={exporting}
+                      onChange={e => handleStampAuthoredOnStripAllChange(e.target.checked)}
+                    />
+                    <span>Stamp authored tags only (strip all source metadata)</span>
+                  </label>
+                </div>
+              )}
             </label>
 
             <label className="field full">Filename
@@ -1647,7 +1700,14 @@ export function ExportModal({
                   Output: <b>{outWidth} × {outHeight} px</b> ({physicalReadout} @ {dpi} DPI) · Est. size: <b>{estimate}</b>
                 </span>
               )}
-              <small>{formatMetadataPolicyStatus(metadata, metadataPolicy, format)}</small>
+              <small>
+                {formatMetadataPolicyStatus(
+                  metadata,
+                  metadataPolicy,
+                  format,
+                  stampAuthoredOnStripAll
+                )}
+              </small>
             </div>
             <div className="row-inputs">
               {exportMode === "pack" && exporting ? (

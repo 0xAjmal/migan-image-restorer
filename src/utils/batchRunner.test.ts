@@ -3222,3 +3222,105 @@ describe("inspectFilesForQueue", () => {
     }
   });
 });
+
+describe("Batch attribution presets and overrides", () => {
+  it("invalidates computeRecipeHash when attribution preset, overrides, or strip_all stamping changes", () => {
+    const baseHash = computeRecipeHash(DEFAULT_BATCH_RECIPE);
+    const withPreset = computeRecipeHash({
+      ...DEFAULT_BATCH_RECIPE,
+      export: {
+        ...DEFAULT_BATCH_RECIPE.export,
+        attributionPresetId: "attr-studio-1",
+        attributionOverrides: {
+          creator: "Maya Lin Studio",
+          copyright: "© 2026 Maya Lin Studio"
+        }
+      }
+    });
+    const withDifferentCopyright = computeRecipeHash({
+      ...DEFAULT_BATCH_RECIPE,
+      export: {
+        ...DEFAULT_BATCH_RECIPE.export,
+        attributionPresetId: "attr-studio-1",
+        attributionOverrides: {
+          creator: "Maya Lin Studio",
+          copyright: "© 2027 Maya Lin Studio"
+        }
+      }
+    });
+    const withStripStamp = computeRecipeHash({
+      ...DEFAULT_BATCH_RECIPE,
+      export: {
+        ...DEFAULT_BATCH_RECIPE.export,
+        metadataPolicy: "strip_all",
+        attributionOverrides: { creator: "Maya Lin Studio" },
+        stampAuthoredOnStripAll: true
+      }
+    });
+
+    expect(withPreset).not.toBe(baseHash);
+    expect(withDifferentCopyright).not.toBe(withPreset);
+    expect(withStripStamp).not.toBe(withPreset);
+  });
+
+  it("stamps batch attribution overrides onto every queued item passed to encodeOutput", async () => {
+    const receivedOverrides: Array<Record<string, unknown> | undefined> = [];
+    const items: BatchQueueItem[] = [
+      makeQueueItem("b1", "scan-01.png"),
+      makeQueueItem("b2", "scan-02.png")
+    ];
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      export: {
+        ...DEFAULT_BATCH_RECIPE.export,
+        format: "image/jpeg",
+        metadataPolicy: "strip_gps",
+        attributionPresetId: "attr-1",
+        attributionOverrides: {
+          creator: "Studio Archive",
+          copyright: "© 2026 Studio Archive",
+          keywords: ["batch", "restored"]
+        }
+      }
+    };
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => makeFakeCanvas(200, 150),
+      runEnhanceWorker: async () => {
+        throw new Error("unexpected enhance call");
+      },
+      encodeOutput: async (canvas, _r, metadata) => {
+        receivedOverrides.push(metadata?.overrides as Record<string, unknown> | undefined);
+        return {
+          blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/jpeg" }),
+          width: canvas.width,
+          height: canvas.height
+        };
+      }
+    });
+
+    const updates = new Map<string, BatchItemUpdate>();
+    const summary = await runner.run(
+      items,
+      recipe,
+      (id, patch) => updates.set(id, { ...(updates.get(id) ?? {}), ...patch }),
+      new AbortController().signal
+    );
+
+    expect(summary.completed).toBe(2);
+    expect(receivedOverrides).toEqual([
+      {
+        creator: "Studio Archive",
+        copyright: "© 2026 Studio Archive",
+        keywords: ["batch", "restored"]
+      },
+      {
+        creator: "Studio Archive",
+        copyright: "© 2026 Studio Archive",
+        keywords: ["batch", "restored"]
+      }
+    ]);
+    expect(updates.get("b1")?.appliedRecipeHash).toBe(computeRecipeHash(recipe));
+    expect(updates.get("b2")?.appliedRecipeHash).toBe(computeRecipeHash(recipe));
+  });
+});

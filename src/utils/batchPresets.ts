@@ -21,7 +21,13 @@ import {
 import { DEFAULT_CUTOUT_OUTLINE, DEFAULT_CUTOUT_TRIM } from "./cutout";
 import { type AvifEncodingSpeed } from "./avifEncoder";
 import { type ExportFormat } from "./exportImage";
-import { DEFAULT_METADATA_POLICY, type MetadataPolicy } from "./imageMetadata";
+import {
+  DEFAULT_METADATA_POLICY,
+  hasAuthoredMetadataOverrides,
+  normalizeMetadataOverrides,
+  type MetadataPolicy,
+  type UserMetadataOverrides
+} from "./imageMetadata";
 import { DEFAULT_ADJUSTMENTS, type ResizeMode } from "./imageOps";
 import { type EmbeddedLutPayload } from "./lut3d";
 import { ensureLutHydrated, type LutStorageOptions } from "./lutStorage";
@@ -400,6 +406,16 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
         DEFAULT_BATCH_RECIPE.export.customBg
       ),
       metadataPolicy,
+      ...(typeof expRaw.attributionPresetId === "string" && expRaw.attributionPresetId.trim()
+        ? { attributionPresetId: expRaw.attributionPresetId.trim().slice(0, 128) }
+        : {}),
+      ...(() => {
+        const norm = normalizeMetadataOverrides(
+          expRaw.attributionOverrides as UserMetadataOverrides | undefined
+        );
+        return norm && hasAuthoredMetadataOverrides(norm) ? { attributionOverrides: norm } : {};
+      })(),
+      ...(expRaw.stampAuthoredOnStripAll === true ? { stampAuthoredOnStripAll: true } : {}),
       ...(VALID_AVIF_SPEEDS.has(expRaw.avifSpeed as AvifEncodingSpeed)
         ? { avifSpeed: expRaw.avifSpeed as AvifEncodingSpeed }
         : {})

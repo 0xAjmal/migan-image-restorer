@@ -10,6 +10,7 @@ import {
 import {
   DEFAULT_METADATA_POLICY,
   estimateMetadataOverheadBytes,
+  hasAuthoredMetadataOverrides,
   injectImageMetadata,
   type ExtractedMetadata,
   type MetadataPolicy
@@ -30,6 +31,7 @@ export interface PrepareExportOptions {
   dpi?: number;
   metadata?: ExtractedMetadata | null;
   metadataPolicy?: MetadataPolicy;
+  stampAuthoredOnStripAll?: boolean;
   signal?: AbortSignal;
 }
 
@@ -78,6 +80,7 @@ export async function prepareExportBlob(
     dpi,
     metadata,
     metadataPolicy = DEFAULT_METADATA_POLICY,
+    stampAuthoredOnStripAll = false,
     signal
   } = options;
   throwIfAborted(signal);
@@ -96,7 +99,8 @@ export async function prepareExportBlob(
     metadata,
     format,
     metadataPolicy,
-    normalizedDpi
+    normalizedDpi,
+    stampAuthoredOnStripAll
   );
 
   const fittedCacheParams =
@@ -205,15 +209,30 @@ export async function prepareExportBlob(
   }
 
   let metadataNotice = "";
-  const shouldInject = Boolean((metadata && metadataPolicy !== "strip_all") || normalizedDpi);
+  const allowStripAllStamp = Boolean(
+    metadataPolicy === "strip_all" &&
+      stampAuthoredOnStripAll &&
+      metadata &&
+      hasAuthoredMetadataOverrides(metadata.overrides)
+  );
+  const shouldInject = Boolean(
+    (metadata && (metadataPolicy !== "strip_all" || allowStripAllStamp)) || normalizedDpi
+  );
   if (shouldInject) {
     throwIfAborted(signal);
+    const injectOpts =
+      normalizedDpi || stampAuthoredOnStripAll
+        ? {
+            ...(normalizedDpi ? { dpi: normalizedDpi } : {}),
+            ...(stampAuthoredOnStripAll ? { stampAuthoredOnStripAll: true } : {})
+          }
+        : undefined;
     const injected = await injectImageMetadata(
       blob,
       format,
       metadata,
       metadataPolicy,
-      normalizedDpi ? { dpi: normalizedDpi } : undefined
+      injectOpts
     );
     throwIfAborted(signal);
     blob = injected.blob;

@@ -24,7 +24,7 @@ import {
   SAFE_RASTER_MIME_TYPES,
   serializeProjectArchive
 } from "./projectArchive";
-import { MAX_PERSISTED_METADATA_BYTES } from "./imageMetadata";
+import { applyMetadataOverrides, MAX_PERSISTED_METADATA_BYTES } from "./imageMetadata";
 import { CRC_CHUNK_SIZE, crc32, createZipBlob, MAX_ZIP_ENTRIES, readZipBlobEntries, YIELD_BUDGET_MS } from "./zipPackager";
 
 function makeBytes(label: string): Uint8Array {
@@ -1828,6 +1828,68 @@ describe("projectArchive", () => {
         paddingSegments: manySegments
       });
       expect(await readImageBlobDimensions(new Blob([excessiveMarkersJpeg]))).toBeNull();
+    });
+
+    it("round-trips user-authored metadata overrides through .kroma archive export and import", async () => {
+      const metadataWithOverrides = applyMetadataOverrides(
+        null,
+        {
+          creator: "Maya Lin Studio",
+          copyright: "© 2026 Maya Lin Studio",
+          caption: "Restored archival print",
+          dateTaken: "1998-06-14 15:30",
+          keywords: ["archival", "print"]
+        },
+        "image/png"
+      )!;
+
+      const session: PersistedSession = {
+        schemaVersion: SESSION_SCHEMA_VERSION,
+        id: "proj-meta-overrides",
+        savedAt: 1700000000000,
+        workspace: "restore",
+        imgInfo: "100×100",
+        document: {
+          id: "proj-meta-overrides",
+          original: {
+            fileName: "scan.png",
+            width: 100,
+            height: 100,
+            format: "image/png",
+            metadata: metadataWithOverrides
+          },
+          working: { width: 100, height: 100 },
+          operations: [],
+          mask: {
+            commands: [],
+            commandIdx: -1
+          }
+        },
+        editStates: [
+          {
+            width: 100,
+            height: 100,
+            imageBlob: new Blob([makePngHeaderBytes(100, 100)], { type: "image/png" })
+          }
+        ],
+        editStateIdx: 0
+      };
+
+      const archiveBlob = await serializeProjectArchive(session);
+      const restored = await deserializeProjectArchive(archiveBlob);
+
+      expect(restored.document.original.metadata?.overrides).toEqual({
+        creator: "Maya Lin Studio",
+        copyright: "© 2026 Maya Lin Studio",
+        caption: "Restored archival print",
+        dateTaken: "1998-06-14 15:30",
+        keywords: ["archival", "print"]
+      });
+      expect(restored.document.original.metadata?.summary.creator).toBe("Maya Lin Studio");
+      expect(restored.document.original.metadata?.summary.copyright).toBe("© 2026 Maya Lin Studio");
+      expect(restored.document.original.metadata?.summary.caption).toBe("Restored archival print");
+      expect(restored.document.original.metadata?.summary.dateTaken).toBe("1998-06-14 15:30");
+      expect(restored.document.original.metadata?.summary.keywords).toEqual(["archival", "print"]);
     });
   });
 });

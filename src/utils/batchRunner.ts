@@ -15,10 +15,14 @@ import { encodeCanvasWithTargetSize, type ExportFormat } from "./exportImage";
 import { classifyImageFile, isSupportedImageFile, normalizeImageMimeType } from "./fileImport";
 import { decodeImageFile, getBatchDefaultImportOptions } from "./imageDecoder";
 import {
+  applyMetadataOverrides,
   DEFAULT_METADATA_POLICY,
   extractImageMetadata,
+  hasAuthoredMetadataOverrides,
+  normalizeMetadataOverrides,
   type ExtractedMetadata,
-  type MetadataPolicy
+  type MetadataPolicy,
+  type UserMetadataOverrides
 } from "./imageMetadata";
 import {
   applyCanvasAdjustments,
@@ -145,6 +149,9 @@ export interface BatchRecipe {
     bgMode: BatchBgMode;
     customBg: string;
     metadataPolicy: MetadataPolicy;
+    attributionPresetId?: string;
+    attributionOverrides?: UserMetadataOverrides;
+    stampAuthoredOnStripAll?: boolean;
     avifSpeed?: AvifEncodingSpeed;
   };
 }
@@ -420,7 +427,16 @@ export function computeRecipeHash(recipe: BatchRecipe): string {
         suffix: recipe.export.suffix,
         bgMode: recipe.export.bgMode,
         customBg: recipe.export.customBg,
-        metadataPolicy: recipe.export.metadataPolicy
+        metadataPolicy: recipe.export.metadataPolicy,
+        ...(recipe.export.attributionPresetId
+          ? { attributionPresetId: recipe.export.attributionPresetId }
+          : {}),
+        ...(hasAuthoredMetadataOverrides(recipe.export.attributionOverrides)
+          ? {
+              attributionOverrides: normalizeMetadataOverrides(recipe.export.attributionOverrides)
+            }
+          : {}),
+        ...(recipe.export.stampAuthoredOnStripAll ? { stampAuthoredOnStripAll: true } : {})
       }
     : recipe.export;
   const recipeForHash = {
@@ -1178,7 +1194,8 @@ export class BatchQueueRunner {
           effectiveBg,
           metadata,
           r.export.metadataPolicy,
-          r.export.avifSpeed
+          r.export.avifSpeed,
+          r.export.stampAuthoredOnStripAll
         ));
 
     const activeEnhancementSteps = recipe.enhancement.enabled
@@ -1496,6 +1513,14 @@ export class BatchQueueRunner {
             itemMetadata = null;
           }
           if (signal.aborted) throw new BatchCancelledError();
+        }
+        const batchOverrides = normalizeMetadataOverrides(recipe.export.attributionOverrides);
+        if (batchOverrides && hasAuthoredMetadataOverrides(batchOverrides)) {
+          itemMetadata = applyMetadataOverrides(
+            itemMetadata,
+            batchOverrides,
+            item.file?.type || recipe.export.format
+          );
         }
         const encoded = await encodeOutputFn(workingCanvas, recipe, itemMetadata);
         if (signal.aborted) throw new BatchCancelledError();

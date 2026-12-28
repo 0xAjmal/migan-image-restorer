@@ -50,10 +50,17 @@ import {
   releaseCanvas
 } from "../utils/comparisonExport";
 import {
+  countAuthoredMetadataTags,
   formatMetadataPolicyDescription,
   formatMetadataPolicyShortLabel,
-  type MetadataPolicy
+  type MetadataPolicy,
+  type UserMetadataOverrides
 } from "../utils/imageMetadata";
+import {
+  loadAttributionPresets,
+  subscribeAttributionPresets,
+  type AttributionPreset
+} from "../utils/attributionPresets";
 import {
   isTargetSizeSupported,
   isTransparencySupported,
@@ -313,6 +320,75 @@ export function BatchWorkspace({
 
   const targetSizeSupported = isTargetSizeSupported(recipe.export.format);
   const transparencySupported = isTransparencySupported(recipe.export.format);
+  const [attributionPresets, setAttributionPresets] = useState<AttributionPreset[]>(() =>
+    loadAttributionPresets()
+  );
+  const [batchKeywordsDraft, setBatchKeywordsDraft] = useState(() =>
+    (recipe.export.attributionOverrides?.keywords ?? []).join(", ")
+  );
+
+  useEffect(() => {
+    return subscribeAttributionPresets(() => {
+      setAttributionPresets(loadAttributionPresets());
+    });
+  }, []);
+
+  useEffect(() => {
+    const joined = (recipe.export.attributionOverrides?.keywords ?? []).join(", ");
+    const parsedDraft = batchKeywordsDraft
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
+    const currentKw = recipe.export.attributionOverrides?.keywords ?? [];
+    if (
+      parsedDraft.length !== currentKw.length ||
+      parsedDraft.some((val, idx) => val !== currentKw[idx])
+    ) {
+      setBatchKeywordsDraft(joined);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recipe.export.attributionOverrides?.keywords]);
+
+  const batchAuthoredCount = countAuthoredMetadataTags(recipe.export.attributionOverrides);
+
+  function updateBatchAttributionField(patch: Partial<UserMetadataOverrides>) {
+    const nextOverrides: UserMetadataOverrides = {
+      ...(recipe.export.attributionOverrides ?? {}),
+      ...patch
+    };
+    const hasAny = countAuthoredMetadataTags(nextOverrides) > 0;
+    updateRecipe("export", {
+      attributionPresetId: undefined,
+      attributionOverrides: hasAny ? nextOverrides : undefined
+    });
+  }
+
+  function handleSelectBatchAttributionPreset(presetId: string) {
+    if (!presetId) {
+      updateRecipe("export", {
+        attributionPresetId: undefined,
+        attributionOverrides: undefined
+      });
+      setBatchKeywordsDraft("");
+      return;
+    }
+    const preset = attributionPresets.find(p => p.id === presetId);
+    if (!preset) return;
+    const tags: UserMetadataOverrides = {
+      ...(preset.tags.creator ? { creator: preset.tags.creator } : {}),
+      ...(preset.tags.copyright ? { copyright: preset.tags.copyright } : {}),
+      ...(preset.tags.caption ? { caption: preset.tags.caption } : {}),
+      ...(preset.tags.dateTaken ? { dateTaken: preset.tags.dateTaken } : {}),
+      ...(preset.tags.keywords && preset.tags.keywords.length > 0
+        ? { keywords: [...preset.tags.keywords] }
+        : {})
+    };
+    setBatchKeywordsDraft((tags.keywords ?? []).join(", "));
+    updateRecipe("export", {
+      attributionPresetId: preset.id,
+      attributionOverrides: countAuthoredMetadataTags(tags) > 0 ? tags : undefined
+    });
+  }
   const activePresetName = useMemo(
     () => presets.find(p => p.id === activePresetId)?.name,
     [presets, activePresetId]
@@ -2930,7 +3006,157 @@ export function BatchWorkspace({
                       recipe.export.format
                     )}
                   </span>
+                  {recipe.export.metadataPolicy === "strip_all" &&
+                    batchAuthoredCount > 0 &&
+                    recipe.export.format !== "image/avif" && (
+                      <div className="metadata-strip-warning" role="status">
+                        <span>
+                          {recipe.export.stampAuthoredOnStripAll
+                            ? `Source metadata will be stripped; ${batchAuthoredCount} attribution ${batchAuthoredCount === 1 ? "tag" : "tags"} will be stamped on every output.`
+                            : `Strip All suppresses ${batchAuthoredCount} attribution ${batchAuthoredCount === 1 ? "tag" : "tags"} along with source metadata.`}
+                        </span>
+                        <label className="metadata-strip-optin">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(recipe.export.stampAuthoredOnStripAll)}
+                            disabled={running}
+                            onChange={e =>
+                              updateRecipe("export", {
+                                stampAuthoredOnStripAll: e.target.checked
+                              })
+                            }
+                          />
+                          <span>Stamp authored tags only (strip all source metadata)</span>
+                        </label>
+                      </div>
+                    )}
                 </label>
+
+                <div className="batch-attribution-box">
+                  <div className="batch-attribution-head">
+                    <span className="batch-attribution-title">Attribution preset &amp; tags</span>
+                    {batchAuthoredCount > 0 && (
+                      <span className="batch-attribution-badge">
+                        {batchAuthoredCount} {batchAuthoredCount === 1 ? "tag" : "tags"}
+                      </span>
+                    )}
+                  </div>
+                  <div className="metadata-preset-bar">
+                    <select
+                      aria-label="Batch attribution preset"
+                      className="metadata-preset-select"
+                      value={recipe.export.attributionPresetId ?? ""}
+                      disabled={running}
+                      onChange={e => handleSelectBatchAttributionPreset(e.target.value)}
+                    >
+                      <option value="">
+                        {attributionPresets.length > 0
+                          ? "None (keep per-image metadata)"
+                          : "No saved attribution presets"}
+                      </option>
+                      {attributionPresets.map(preset => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.name} (Preset)
+                        </option>
+                      ))}
+                    </select>
+                    {batchAuthoredCount > 0 && (
+                      <button
+                        type="button"
+                        className="subtle small-btn metadata-preset-btn"
+                        disabled={running}
+                        onClick={() => handleSelectBatchAttributionPreset("")}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <div className="metadata-edit-fields">
+                    <div className="metadata-edit-row">
+                      <label className="metadata-inspector-label" htmlFor="batch-attr-creator">
+                        Creator
+                      </label>
+                      <input
+                        id="batch-attr-creator"
+                        type="text"
+                        className="metadata-edit-input"
+                        placeholder="Studio or photographer"
+                        maxLength={256}
+                        disabled={running}
+                        value={recipe.export.attributionOverrides?.creator ?? ""}
+                        onChange={e => updateBatchAttributionField({ creator: e.target.value })}
+                      />
+                    </div>
+                    <div className="metadata-edit-row">
+                      <label className="metadata-inspector-label" htmlFor="batch-attr-copyright">
+                        Copyright
+                      </label>
+                      <input
+                        id="batch-attr-copyright"
+                        type="text"
+                        className="metadata-edit-input"
+                        placeholder="© 2026 Studio Name"
+                        maxLength={256}
+                        disabled={running}
+                        value={recipe.export.attributionOverrides?.copyright ?? ""}
+                        onChange={e => updateBatchAttributionField({ copyright: e.target.value })}
+                      />
+                    </div>
+                    <div className="metadata-edit-row">
+                      <label className="metadata-inspector-label" htmlFor="batch-attr-date">
+                        Date Taken
+                      </label>
+                      <input
+                        id="batch-attr-date"
+                        type="text"
+                        className="metadata-edit-input mono"
+                        placeholder="YYYY-MM-DD HH:MM"
+                        maxLength={64}
+                        disabled={running}
+                        value={recipe.export.attributionOverrides?.dateTaken ?? ""}
+                        onChange={e => updateBatchAttributionField({ dateTaken: e.target.value })}
+                      />
+                    </div>
+                    <div className="metadata-edit-row">
+                      <label className="metadata-inspector-label" htmlFor="batch-attr-caption">
+                        Caption
+                      </label>
+                      <input
+                        id="batch-attr-caption"
+                        type="text"
+                        className="metadata-edit-input"
+                        placeholder="Batch description or caption"
+                        maxLength={1024}
+                        disabled={running}
+                        value={recipe.export.attributionOverrides?.caption ?? ""}
+                        onChange={e => updateBatchAttributionField({ caption: e.target.value })}
+                      />
+                    </div>
+                    <div className="metadata-edit-row">
+                      <label className="metadata-inspector-label" htmlFor="batch-attr-keywords">
+                        Keywords
+                      </label>
+                      <input
+                        id="batch-attr-keywords"
+                        type="text"
+                        className="metadata-edit-input"
+                        placeholder="catalog, studio, restored"
+                        maxLength={512}
+                        disabled={running}
+                        value={batchKeywordsDraft}
+                        onChange={e => {
+                          const raw = e.target.value;
+                          setBatchKeywordsDraft(raw);
+                          const kw = raw
+                            .split(",")
+                            .map(s => s.trim())
+                            .filter(Boolean);
+                          updateBatchAttributionField({ keywords: kw });
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
 
                 <div className="batch-naming-builder">
                   <label className="field">
