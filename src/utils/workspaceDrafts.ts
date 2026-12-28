@@ -7,6 +7,7 @@ export type WorkspaceDraftKind =
   | "outpaint"
   | "crop"
   | "geometry"
+  | "warp"
   | "text"
   | "annotate"
   | "redact"
@@ -34,6 +35,7 @@ export interface WorkspaceDraftInspectionInput {
   cutoutActive: boolean;
   hasCropSelection: boolean;
   hasGeometryDraft?: boolean;
+  hasWarpDraft?: boolean;
   textActive: boolean;
   hasAnnotateDraft?: boolean;
   hasRedactDraft?: boolean;
@@ -134,6 +136,16 @@ export function inspectWorkspaceDraft(
       title: "Unapplied geometry transform",
       description:
         "You have unapplied straighten or perspective changes. Apply the transform or discard it before switching tabs.",
+      canApply: true
+    };
+  }
+
+  if (input.hasWarpDraft) {
+    return {
+      kind: "warp",
+      title: "Unapplied Warp & Liquify changes",
+      description:
+        "You have unapplied liquify or curved mesh warp edits. Apply the warp or discard it before switching tabs.",
       canApply: true
     };
   }

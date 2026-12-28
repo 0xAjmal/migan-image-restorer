@@ -127,6 +127,16 @@ describe("inspectWorkspaceDraft", () => {
     expect(inactiveRedactDraft).not.toBeNull();
     expect(inactiveRedactDraft?.kind).toBe("redact");
     expect(inactiveRedactDraft?.canApply).toBe(false);
+
+    const warpDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasWarpDraft: true
+      })
+    );
+    expect(warpDraft).not.toBeNull();
+    expect(warpDraft?.kind).toBe("warp");
+    expect(warpDraft?.canApply).toBe(true);
   });
 
   it("detects active Object Select draft with canApply gated on preview readiness", () => {

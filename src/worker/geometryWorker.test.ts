@@ -5,6 +5,12 @@ import {
   type Matrix3x3
 } from "../utils/perspective";
 import {
+  applyLiquifyBrushStamp,
+  createLiquifyField,
+  createPresetMeshPoints,
+  warpFieldRgba
+} from "../utils/warpLiquify";
+import {
   createGeometryWorkerHandler,
   MAX_GEOMETRY_OUTPUT_DIM,
   MAX_GEOMETRY_OUTPUT_PIXELS,
@@ -477,6 +483,136 @@ describe("geometryWorker cached source & projective warp protocol", () => {
       if (res.type === "error") {
         expect(res.code).toBe("INVALID_DIMENSIONS");
       }
+    }
+  });
+
+  it("handles warpField requests on preview and apply slots with buffer recycling and dimension guards", () => {
+    const responses: Array<{ msg: GeometryWorkerResponse; transfer?: Transferable[] }> = [];
+    const handler = createGeometryWorkerHandler((msg, transfer) => {
+      responses.push({ msg, transfer });
+    });
+
+    const previewW = 48;
+    const previewH = 36;
+    const previewRgba = makeTestRgba(previewW, previewH);
+    const applyW = 96;
+    const applyH = 72;
+    const applyRgba = makeTestRgba(applyW, applyH);
+
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      slot: "preview",
+      sourceKey: "preview:1:48x36",
+      imageRgba: previewRgba.slice().buffer,
+      width: previewW,
+      height: previewH
+    });
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      slot: "apply",
+      sourceKey: "apply:1:96x72",
+      imageRgba: applyRgba.slice().buffer,
+      width: applyW,
+      height: applyH
+    });
+
+    const mesh = { gridSize: 4 as const, points: createPresetMeshPoints(4, "arch") };
+    const liq = createLiquifyField(applyW, applyH, 32);
+    applyLiquifyBrushStamp(liq, {
+      brush: "push",
+      centerX: 0.5,
+      centerY: 0.5,
+      deltaX: 0.06,
+      deltaY: -0.04,
+      radiusPx: 20,
+      imageWidth: applyW,
+      imageHeight: applyH,
+      strength: 70,
+      density: 60
+    });
+
+    const recycle = new Uint8ClampedArray(previewW * previewH * 4);
+    recycle.fill(177);
+    const recycleRef = recycle.buffer;
+
+    dispatchMessage(handler, {
+      type: "warpField",
+      requestId: 701,
+      slot: "preview",
+      sourceKey: "preview:1:48x36",
+      outWidth: previewW,
+      outHeight: previewH,
+      mesh,
+      liquify: { width: liq.width, height: liq.height, field: liq.data.slice().buffer },
+      recycleBuffer: recycleRef
+    });
+
+    dispatchMessage(handler, {
+      type: "warpField",
+      requestId: 702,
+      slot: "apply",
+      sourceKey: "apply:1:96x72",
+      outWidth: applyW,
+      outHeight: applyH,
+      mesh,
+      liquify: { width: liq.width, height: liq.height, field: liq.data.slice().buffer }
+    });
+
+    // Oversized dimension guard
+    dispatchMessage(handler, {
+      type: "warpField",
+      requestId: 703,
+      slot: "apply",
+      sourceKey: "apply:1:96x72",
+      outWidth: MAX_GEOMETRY_OUTPUT_DIM + 1,
+      outHeight: 16,
+      mesh
+    });
+
+    // Source mismatch guard
+    dispatchMessage(handler, {
+      type: "warpField",
+      requestId: 704,
+      slot: "preview",
+      sourceKey: "preview:stale",
+      outWidth: previewW,
+      outHeight: previewH,
+      mesh
+    });
+
+    expect(responses).toHaveLength(4);
+
+    const expectedPreview = warpFieldRgba(previewRgba, previewW, previewH, previewW, previewH, {
+      mesh,
+      liquify: liq
+    });
+    const rPreview = responses[0].msg;
+    expect(rPreview.type).toBe("warpResult");
+    if (rPreview.type === "warpResult") {
+      expect(rPreview.rgba).toBe(recycleRef);
+      expect(new Uint8ClampedArray(rPreview.rgba)).toEqual(expectedPreview);
+    }
+
+    const expectedApply = warpFieldRgba(applyRgba, applyW, applyH, applyW, applyH, {
+      mesh,
+      liquify: liq
+    });
+    const rApply = responses[1].msg;
+    expect(rApply.type).toBe("warpResult");
+    if (rApply.type === "warpResult") {
+      expect(new Uint8ClampedArray(rApply.rgba)).toEqual(expectedApply);
+    }
+
+    const rInvalid = responses[2].msg;
+    expect(rInvalid.type).toBe("error");
+    if (rInvalid.type === "error") {
+      expect(rInvalid.code).toBe("INVALID_DIMENSIONS");
+    }
+
+    const rMismatch = responses[3].msg;
+    expect(rMismatch.type).toBe("error");
+    if (rMismatch.type === "error") {
+      expect(rMismatch.code).toBe("SOURCE_MISMATCH");
     }
   });
 });

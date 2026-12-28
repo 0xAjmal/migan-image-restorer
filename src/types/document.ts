@@ -31,6 +31,7 @@ export type EditOperation =
   | { id: string; kind: "overlay"; label: string; count: number }
   | { id: string; kind: "annotate"; label: string; count: number }
   | { id: string; kind: "redact"; label: string; count: number; mode: "pixelate" | "blur" | "blackout" }
+  | { id: string; kind: "warp"; label: string; mode: "liquify" | "mesh" | "combined" }
   | { id: string; kind: "snapshot"; label: string; snapshotId: string };
 
 export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout" | "generate" | "batch" | "collage";

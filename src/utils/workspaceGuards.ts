@@ -5,6 +5,7 @@ export type ActiveDraftKind =
   | "edit"
   | "crop"
   | "geometry"
+  | "warp"
   | "text"
   | "annotate"
   | "redact"
@@ -17,6 +18,7 @@ export interface DraftStateInput {
   hasEditAdjustments: boolean;
   hasCropDraft: boolean;
   hasGeometryDraft?: boolean;
+  hasWarpDraft?: boolean;
   hasTextDraft: boolean;
   hasAnnotateDraft?: boolean;
   hasRedactDraft?: boolean;
@@ -42,6 +44,7 @@ const DRAFT_LABELS: Record<ActiveDraftKind, string> = {
   edit: "Edit",
   crop: "Crop",
   geometry: "Rotate & Perspective",
+  warp: "Warp & Liquify",
   text: "Text",
   annotate: "Annotate",
   redact: "Redact",
@@ -56,6 +59,7 @@ export function getActiveDraftKinds(input: DraftStateInput): ActiveDraftKind[] {
   if (input.hasEditAdjustments) drafts.push("edit");
   if (input.hasCropDraft) drafts.push("crop");
   if (input.hasGeometryDraft) drafts.push("geometry");
+  if (input.hasWarpDraft) drafts.push("warp");
   if (input.hasTextDraft) drafts.push("text");
   if (input.hasAnnotateDraft) drafts.push("annotate");
   if (input.hasRedactDraft) drafts.push("redact");

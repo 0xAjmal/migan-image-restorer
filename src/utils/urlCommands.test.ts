@@ -38,6 +38,18 @@ describe("parseUrlCommand", () => {
       workspace: "edit",
       editSection: "redact"
     });
+    expect(parseUrlCommand("?go=warp", "")).toEqual({
+      workspace: "edit",
+      editSection: "warp"
+    });
+    expect(parseUrlCommand("", "#liquify")).toEqual({
+      workspace: "edit",
+      editSection: "warp"
+    });
+    expect(parseUrlCommand("?workspace=edit&section=warp", "")).toEqual({
+      workspace: "edit",
+      editSection: "warp"
+    });
     expect(parseUrlCommand("?go=home", "")).toEqual({ home: true, workspace: "restore" });
   });
 });

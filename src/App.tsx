@@ -378,6 +378,25 @@ import {
   type Quad,
   type WarpCanvasScratch
 } from "./utils/perspective";
+import {
+  applyLiquifyBrushStamp,
+  createDefaultMeshPoints,
+  createLiquifyField,
+  createPresetMeshPoints,
+  hitTestMeshHandle,
+  isLiquifyFieldModified,
+  isMeshModified,
+  resampleMeshPoints,
+  resetLiquifyField,
+  sampleMeshCurvePath,
+  warpFieldCanvas,
+  type LiquifyBrush,
+  type LiquifyField,
+  type WarpGridSize,
+  type WarpMeshPreset,
+  type WarpMeshSpec,
+  type WarpMode
+} from "./utils/warpLiquify";
 import type {
   GeometrySourceSlot,
   GeometryWorkerResponse
@@ -542,7 +561,7 @@ const DEFAULT_RETOUCH_SETTINGS: Record<RetouchTool, RetouchToolSettings> = {
   clone: { brush: 24, hardness: 75, opacity: 100, aligned: true, blendMode: "normal" },
   heal: { brush: 24, hardness: 65, opacity: 100, aligned: true, blendMode: "normal" }
 };
-type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
+type EditSection = "crop" | "resize" | "rotate" | "warp" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | "snapshot" | null;
@@ -1205,16 +1224,55 @@ export default function App() {
     height: number;
     rev: number;
   } | null>(null);
-  const pendingGeometryPreviewRef = useRef<{
-    sourceCanvas: HTMLCanvasElement;
-    sourceKey: string;
-    dstToSrc: Matrix3x3;
-    outWidth: number;
-    outHeight: number;
-    baseWidth: number;
-    baseHeight: number;
-    epoch: number;
-  } | null>(null);
+  const pendingGeometryPreviewRef = useRef<
+    | {
+        kind: "homography";
+        sourceCanvas: HTMLCanvasElement;
+        sourceKey: string;
+        dstToSrc: Matrix3x3;
+        outWidth: number;
+        outHeight: number;
+        baseWidth: number;
+        baseHeight: number;
+        epoch: number;
+      }
+    | {
+        kind: "warpField";
+        sourceCanvas: HTMLCanvasElement;
+        sourceKey: string;
+        outWidth: number;
+        outHeight: number;
+        baseWidth: number;
+        baseHeight: number;
+        mesh: WarpMeshSpec | null;
+        liquify: { width: number; height: number; field: ArrayBuffer } | null;
+        epoch: number;
+      }
+    | null
+  >(null);
+  const [warpMode, setWarpMode] = useState<WarpMode>("mesh");
+  const [liquifyBrush, setLiquifyBrush] = useState<LiquifyBrush>("push");
+  const [liquifySize, setLiquifySize] = useState(80);
+  const [liquifyStrength, setLiquifyStrength] = useState(50);
+  const [liquifyDensity, setLiquifyDensity] = useState(50);
+  const [warpGridSize, setWarpGridSize] = useState<WarpGridSize>(4);
+  const [warpPreset, setWarpPreset] = useState<WarpMeshPreset>("none");
+  const [warpShowGrid, setWarpShowGrid] = useState(true);
+  const [warpMeshPoints, setWarpMeshPoints] = useState<Point[]>(() => createDefaultMeshPoints(4));
+  const warpMeshPointsRef = useRef<Point[]>(warpMeshPoints);
+  const [warpActiveHandle, setWarpActiveHandle] = useState<number | null>(null);
+  const [warpHoveredHandle, setWarpHoveredHandle] = useState<number | null>(null);
+  const [warpCursor, setWarpCursor] = useState<string>("default");
+  const [warpError, setWarpError] = useState<string | null>(null);
+  const [liquifyModified, setLiquifyModified] = useState(false);
+  const [liquifyRevision, setLiquifyRevision] = useState(0);
+  const liquifyFieldRef = useRef<LiquifyField | null>(null);
+  const warpHoverPtRef = useRef<Point | null>(null);
+  const warpDragRef = useRef<
+    | { mode: "mesh"; handleIndex: number }
+    | { mode: "liquify"; lastPt: Point }
+    | null
+  >(null);
   const redactProxySourceRef = useRef<{
     docVersion: number;
     width: number;
@@ -2542,10 +2600,32 @@ export default function App() {
   }, []);
 
   // Reset uncommitted geometry state when document changes or leaving Edit workspace
+  const resetWarpDraft = useCallback((collapseSection = false) => {
+    warpDragRef.current = null;
+    warpHoverPtRef.current = null;
+    setWarpActiveHandle(null);
+    setWarpHoveredHandle(null);
+    setWarpError(null);
+    setWarpPreset("none");
+    const flat = createDefaultMeshPoints(warpGridSize);
+    warpMeshPointsRef.current = flat;
+    setWarpMeshPoints(flat);
+    if (liquifyFieldRef.current) {
+      resetLiquifyField(liquifyFieldRef.current);
+    }
+    setLiquifyModified(false);
+    setLiquifyRevision(v => v + 1);
+    if (collapseSection) {
+      setActiveEditSection(prev => (prev === "warp" ? null : prev));
+    }
+  }, [warpGridSize]);
+
   useEffect(() => {
     resetGeometryDraft(false);
+    resetWarpDraft(false);
+    liquifyFieldRef.current = null;
     geometryProxySourceRef.current = null;
-  }, [fileName, docVersion, resetGeometryDraft]);
+  }, [fileName, docVersion, resetGeometryDraft, resetWarpDraft]);
 
   const committedGeoCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? null;
   const hasModifiedDewarp =
@@ -2558,12 +2638,21 @@ export default function App() {
       Math.abs(verticalKeystone) > 1e-6 ||
       Math.abs(horizontalKeystone) > 1e-6 ||
       hasModifiedDewarp);
+  const hasMeshWarpDraft = Boolean(fileName) && isMeshModified(warpMeshPoints, warpGridSize);
+  const hasWarpDraft = Boolean(fileName) && (hasMeshWarpDraft || liquifyModified);
   const showGeometryOverlay =
     workspace === "edit" &&
     !showResult &&
     Boolean(fileName) &&
     !geometryShowBefore &&
     (hasGeometryDraft || dewarpEnabled || horizonMode);
+  const showWarpOverlay =
+    workspace === "edit" &&
+    activeEditSection === "warp" &&
+    !showResult &&
+    Boolean(fileName) &&
+    !cropMode &&
+    !editShowBefore;
 
   const getGeometryWorker = useCallback((): Worker => {
     if (!geometryWorkerRef.current) {
@@ -2695,6 +2784,109 @@ export default function App() {
     [getGeometryWorker, syncGeometryWorkerSource]
   );
 
+  const runGeometryWorkerWarpField = useCallback(
+    (
+      slot: GeometrySourceSlot,
+      sourceCanvas: HTMLCanvasElement,
+      sourceKey: string,
+      outWidth: number,
+      outHeight: number,
+      mesh: WarpMeshSpec | null,
+      liquify: { width: number; height: number; field: ArrayBuffer } | null,
+      requestId: number,
+      recycleBuffer?: ArrayBuffer | null,
+      retried = false
+    ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> => {
+      return new Promise((resolve, reject) => {
+        const worker = getGeometryWorker();
+        syncGeometryWorkerSource(worker, slot, sourceCanvas, sourceKey);
+        const onMessage = (event: MessageEvent<GeometryWorkerResponse>) => {
+          const msg = event.data;
+          if (msg.requestId !== requestId) return;
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          if (msg.type === "warpResult") {
+            resolve({ rgba: msg.rgba, width: msg.width, height: msg.height });
+          } else if (msg.type === "error") {
+            if (msg.code === "SOURCE_MISMATCH" && !retried) {
+              geometryWorkerSourceKeysRef.current[slot] = null;
+              const retryId = ++geometryReqIdRef.current;
+              if (slot === "preview" && geometryPreviewActiveReqIdRef.current === requestId) {
+                geometryPreviewActiveReqIdRef.current = retryId;
+              }
+              const retryLiquify =
+                liquifyFieldRef.current && isLiquifyFieldModified(liquifyFieldRef.current)
+                  ? {
+                      width: liquifyFieldRef.current.width,
+                      height: liquifyFieldRef.current.height,
+                      field: liquifyFieldRef.current.data.slice().buffer
+                    }
+                  : null;
+              runGeometryWorkerWarpField(
+                slot,
+                sourceCanvas,
+                sourceKey,
+                outWidth,
+                outHeight,
+                mesh,
+                retryLiquify,
+                retryId,
+                null,
+                true
+              ).then(resolve, reject);
+            } else {
+              reject(new Error(msg.message));
+            }
+          }
+        };
+        const onError = (err: ErrorEvent) => {
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+          reject(new Error(err.message || "Geometry worker error"));
+        };
+        worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", onError);
+
+        const outW = Math.max(1, Math.round(outWidth));
+        const outH = Math.max(1, Math.round(outHeight));
+        const expectedBytes = outW * outH * 4;
+        const canRecycle = Boolean(recycleBuffer && recycleBuffer.byteLength === expectedBytes);
+        const transfers: Transferable[] = [];
+        if (liquify) transfers.push(liquify.field);
+        if (canRecycle) transfers.push(recycleBuffer!);
+
+        const payload = canRecycle
+          ? {
+              type: "warpField" as const,
+              requestId,
+              slot,
+              sourceKey,
+              outWidth: outW,
+              outHeight: outH,
+              mesh,
+              liquify,
+              recycleBuffer: recycleBuffer!
+            }
+          : {
+              type: "warpField" as const,
+              requestId,
+              slot,
+              sourceKey,
+              outWidth: outW,
+              outHeight: outH,
+              mesh,
+              liquify
+            };
+        if (transfers.length > 0) {
+          worker.postMessage(payload, transfers);
+        } else {
+          worker.postMessage(payload);
+        }
+      });
+    },
+    [getGeometryWorker, syncGeometryWorkerSource]
+  );
+
   const drawGeometryResultToPreview = useCallback(
     (finalPreview: HTMLCanvasElement, baseWidth: number, baseHeight: number, activeGeo: boolean) => {
       const currentPreview = previewCanvas.current;
@@ -2766,16 +2958,29 @@ export default function App() {
     }
 
     try {
-      const res = await runGeometryWorkerWarp(
-        "preview",
-        job.sourceCanvas,
-        job.sourceKey,
-        job.dstToSrc,
-        job.outWidth,
-        job.outHeight,
-        requestId,
-        passedRecycle
-      );
+      const res =
+        job.kind === "homography"
+          ? await runGeometryWorkerWarp(
+              "preview",
+              job.sourceCanvas,
+              job.sourceKey,
+              job.dstToSrc,
+              job.outWidth,
+              job.outHeight,
+              requestId,
+              passedRecycle
+            )
+          : await runGeometryWorkerWarpField(
+              "preview",
+              job.sourceCanvas,
+              job.sourceKey,
+              job.outWidth,
+              job.outHeight,
+              job.mesh,
+              job.liquify,
+              requestId,
+              passedRecycle
+            );
       if (job.epoch !== geometryPreviewEpochRef.current) {
         geometryPreviewRecycleBufRef.current = res.rgba;
         return;
@@ -2792,7 +2997,12 @@ export default function App() {
         0
       );
       geometryPreviewRecycleBufRef.current = res.rgba;
-      drawGeometryResultToPreview(scratch.canvas, job.baseWidth, job.baseHeight, true);
+      drawGeometryResultToPreview(
+        scratch.canvas,
+        job.baseWidth,
+        job.baseHeight,
+        job.kind === "homography"
+      );
     } catch {
       // Ignore stale or transient worker preview errors
     } finally {
@@ -2801,7 +3011,7 @@ export default function App() {
         void flushPendingGeometryPreview();
       }
     }
-  }, [drawGeometryResultToPreview, getGeometryPreviewScratch, runGeometryWorkerWarp]);
+  }, [drawGeometryResultToPreview, getGeometryPreviewScratch, runGeometryWorkerWarp, runGeometryWorkerWarpField]);
 
   // Live preview of ALL Edit adjustments and Geometry transforms on a dedicated non-destructive preview canvas layer
   useEffect(() => {
@@ -2818,8 +3028,9 @@ export default function App() {
 
     const activeAdj = !isDefaultAdj(adj) && !editShowBefore;
     const activeGeo = hasGeometryDraft && !geometryShowBefore;
+    const activeWarp = hasWarpDraft && !editShowBefore;
 
-    if (!activeAdj && !activeGeo) {
+    if (!activeAdj && !activeGeo && !activeWarp) {
       clearEditPreviewCanvas();
       const stage = stageRef.current;
       const { width, height } = computePreviewProxyDimensions(
@@ -2965,6 +3176,7 @@ export default function App() {
 
         // Projective preview: coalesce in single-flight geometry worker
         pendingGeometryPreviewRef.current = {
+          kind: "homography",
           sourceCanvas: sourceForGeo,
           sourceKey: geoSourceKey,
           dstToSrc: composed.dstToSrc,
@@ -2972,6 +3184,59 @@ export default function App() {
           outHeight: composed.outHeight,
           baseWidth: currentState.canvas.width,
           baseHeight: currentState.canvas.height,
+          epoch: geometryPreviewEpochRef.current
+        };
+        void flushPendingGeometryPreview();
+        return;
+      }
+
+      if (activeWarp) {
+        const meshSpec: WarpMeshSpec | null = hasMeshWarpDraft
+          ? {
+              gridSize: warpGridSize,
+              points: warpMeshPointsRef.current.map(pt => ({ x: pt.x, y: pt.y }))
+            }
+          : null;
+        const liqField = liquifyFieldRef.current;
+        const hasLiq = Boolean(liqField && isLiquifyFieldModified(liqField));
+
+        if (typeof Worker === "undefined") {
+          geometryPreviewEpochRef.current += 1;
+          pendingGeometryPreviewRef.current = null;
+          const warpedPreview = warpFieldCanvas(
+            sourceForGeo,
+            {
+              mesh: meshSpec,
+              liquify: hasLiq ? liqField : null
+            },
+            sourceForGeo.width,
+            sourceForGeo.height
+          );
+          drawGeometryResultToPreview(
+            warpedPreview,
+            currentState.canvas.width,
+            currentState.canvas.height,
+            false
+          );
+          return;
+        }
+
+        pendingGeometryPreviewRef.current = {
+          kind: "warpField",
+          sourceCanvas: sourceForGeo,
+          sourceKey: geoSourceKey,
+          outWidth: sourceForGeo.width,
+          outHeight: sourceForGeo.height,
+          baseWidth: currentState.canvas.width,
+          baseHeight: currentState.canvas.height,
+          mesh: meshSpec,
+          liquify: hasLiq
+            ? {
+                width: liqField!.width,
+                height: liqField!.height,
+                field: liqField!.data.slice().buffer
+              }
+            : null,
           epoch: geometryPreviewEpochRef.current
         };
         void flushPendingGeometryPreview();
@@ -3004,6 +3269,11 @@ export default function App() {
     dewarpEnabled,
     dewarpQuad,
     edgeFill,
+    hasWarpDraft,
+    hasMeshWarpDraft,
+    warpGridSize,
+    warpMeshPoints,
+    liquifyRevision,
     workspace,
     showResult,
     fileName,
@@ -4732,6 +5002,9 @@ export default function App() {
     if (hasGeometryDraft || dewarpEnabled || horizonMode) {
       resetGeometryDraft(false);
     }
+    if (hasWarpDraft) {
+      resetWarpDraft(false);
+    }
     if (textActive) {
       setTextActive(false);
     }
@@ -4786,6 +5059,9 @@ export default function App() {
     }
     if (hasGeometryDraft) {
       void applyGeometry();
+    }
+    if (hasWarpDraft) {
+      void applyWarp();
     }
     if (textActive && textInput.trim().length > 0) {
       applyText();
@@ -6198,6 +6474,93 @@ export default function App() {
     ctx.restore();
   }
 
+  function drawWarpOverlay(
+    ctx: CanvasRenderingContext2D,
+    cw: number,
+    ch: number,
+    renderedScale: number = getOverlayRenderedScale()
+  ) {
+    const invScale = 1 / Math.max(0.01, renderedScale);
+    ctx.save();
+
+    if (warpMode === "mesh" && warpShowGrid) {
+      const pts = warpMeshPointsRef.current;
+      const n = warpGridSize + 1;
+      if (pts.length === n * n) {
+        // Curved spline grid lines
+        ctx.strokeStyle = "rgba(220, 255, 238, 0.78)";
+        ctx.lineWidth = Math.max(1.0, 1.25 * invScale);
+        for (let row = 0; row <= warpGridSize; row++) {
+          const curve = sampleMeshCurvePath(pts, warpGridSize, "row", row, 28);
+          ctx.beginPath();
+          for (let i = 0; i < curve.length; i++) {
+            const x = curve[i].x * cw;
+            const y = curve[i].y * ch;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+        }
+        for (let col = 0; col <= warpGridSize; col++) {
+          const curve = sampleMeshCurvePath(pts, warpGridSize, "col", col, 28);
+          ctx.beginPath();
+          for (let i = 0; i < curve.length; i++) {
+            const x = curve[i].x * cw;
+            const y = curve[i].y * ch;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+        }
+
+        // Control point handles at every grid intersection
+        const baseR = Math.max(3.5, 4.5 * invScale);
+        const strokeW = Math.max(1.2, 1.8 * invScale);
+        for (let i = 0; i < pts.length; i++) {
+          const hx = pts[i].x * cw;
+          const hy = pts[i].y * ch;
+          const isActive = warpActiveHandle === i;
+          const isHovered = warpHoveredHandle === i;
+          if (isActive || isHovered) {
+            ctx.beginPath();
+            ctx.arc(hx, hy, baseR * 1.9, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(74, 222, 128, 0.28)";
+            ctx.fill();
+            ctx.lineWidth = Math.max(1, 1.2 * invScale);
+            ctx.strokeStyle = "#4ade80";
+            ctx.stroke();
+          }
+          ctx.beginPath();
+          ctx.arc(hx, hy, isActive ? baseR * 1.15 : baseR, 0, Math.PI * 2);
+          ctx.fillStyle = isActive ? "#4ade80" : "#0c1512";
+          ctx.fill();
+          ctx.lineWidth = strokeW;
+          ctx.strokeStyle = isActive ? "#ffffff" : "#7ce3b3";
+          ctx.stroke();
+        }
+      }
+    } else if (warpMode === "liquify" && warpHoverPtRef.current) {
+      const pt = warpHoverPtRef.current;
+      const r = Math.max(4, liquifySize / 2);
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+      ctx.strokeStyle = "#7ce3b3";
+      ctx.lineWidth = Math.max(1.2, 1.6 * invScale);
+      ctx.stroke();
+
+      const innerR = r * (0.25 + (liquifyDensity / 100) * 0.55);
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, innerR, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(124, 227, 179, 0.45)";
+      ctx.setLineDash([4 * invScale, 4 * invScale]);
+      ctx.lineWidth = Math.max(0.8, 1 * invScale);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    ctx.restore();
+  }
+
   const undoEditMaskRef = useRef<() => void>(() => {});
   const redoEditMaskRef = useRef<() => void>(() => {});
 
@@ -6602,7 +6965,9 @@ export default function App() {
     const ctx = overlay.getContext("2d");
     if (!ctx) return;
     ctx.clearRect(0, 0, overlay.width, overlay.height);
-    if (showGeometryOverlay) {
+    if (showWarpOverlay) {
+      drawWarpOverlay(ctx, overlay.width, overlay.height);
+    } else if (showGeometryOverlay) {
       drawGeometryOverlay(ctx, overlay.width, overlay.height);
     } else if (showEditMaskOverlay) {
       paintEditMaskOverlay();
@@ -6613,7 +6978,15 @@ export default function App() {
     showResult,
     fileName,
     cropMode,
-    activeEditSection,
+    showWarpOverlay,
+    warpMode,
+    warpShowGrid,
+    warpGridSize,
+    warpMeshPoints,
+    warpActiveHandle,
+    warpHoveredHandle,
+    liquifySize,
+    liquifyDensity,
     showGeometryOverlay,
     showEditMaskOverlay,
     editMaskShowOverlay,
@@ -6791,6 +7164,13 @@ export default function App() {
   const canOverlay = workspace === "edit" && activeEditSection === "overlay" && !showResult && Boolean(fileName);
   const canAnnotate = workspace === "edit" && activeEditSection === "annotate" && !showResult && Boolean(fileName);
   const canRedact = workspace === "edit" && activeEditSection === "redact" && !showResult && Boolean(fileName);
+  const canWarp =
+    workspace === "edit" &&
+    activeEditSection === "warp" &&
+    !showResult &&
+    Boolean(fileName) &&
+    !cropMode &&
+    !editShowBefore;
   const canGeometry =
     workspace === "edit" &&
     !showResult &&
@@ -6799,6 +7179,7 @@ export default function App() {
     !canOverlay &&
     !canAnnotate &&
     !canRedact &&
+    !canWarp &&
     (dewarpEnabled || horizonMode);
   const canInteractiveEdit = canCrop || canOverlay || canAnnotate || canRedact;
   const isHandPan =
@@ -8612,7 +8993,7 @@ export default function App() {
       }
       return;
     }
-    if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout)) {
+    if (spaceDown || e.button === 1 || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canWarp && !canTransformCutout)) {
       return;
     }
 
@@ -8883,6 +9264,47 @@ export default function App() {
       return;
     }
 
+    if (canWarp && maskCanvas.current) {
+      const cw = Math.max(1, maskCanvas.current.width);
+      const ch = Math.max(1, maskCanvas.current.height);
+      if (warpMode === "mesh") {
+        const hitIdx = hitTestMeshHandle(p, warpMeshPointsRef.current, cw, ch, getOverlayRenderedScale());
+        if (hitIdx >= 0) {
+          warpDragRef.current = { mode: "mesh", handleIndex: hitIdx };
+          setWarpActiveHandle(hitIdx);
+          setWarpCursor("grabbing");
+        } else {
+          drawingRef.current = false;
+        }
+      } else {
+        if (!liquifyFieldRef.current) {
+          liquifyFieldRef.current = createLiquifyField(cw, ch);
+        }
+        warpDragRef.current = { mode: "liquify", lastPt: p };
+        warpHoverPtRef.current = p;
+        setWarpCursor("crosshair");
+        if (liquifyBrush !== "push") {
+          const changed = applyLiquifyBrushStamp(liquifyFieldRef.current, {
+            brush: liquifyBrush,
+            centerX: p.x / cw,
+            centerY: p.y / ch,
+            deltaX: 0,
+            deltaY: 0,
+            radiusPx: liquifySize / 2,
+            imageWidth: cw,
+            imageHeight: ch,
+            strength: liquifyStrength,
+            density: liquifyDensity
+          });
+          if (changed) {
+            setLiquifyModified(isLiquifyFieldModified(liquifyFieldRef.current));
+            setLiquifyRevision(v => v + 1);
+          }
+        }
+      }
+      return;
+    }
+
     if (canGeometry) {
       if (horizonMode) {
         geometryDragRef.current = { mode: "horizon", start: p };
@@ -9086,7 +9508,29 @@ export default function App() {
       return;
     }
     if (!drawingRef.current || !maskCanvas.current) {
-      if (canGeometry && !spaceDown && maskCanvas.current) {
+      if (canWarp && !spaceDown && maskCanvas.current) {
+        const p = pointerPosition(e);
+        const cw = Math.max(1, maskCanvas.current.width);
+        const ch = Math.max(1, maskCanvas.current.height);
+        if (warpMode === "mesh") {
+          const hitIdx = hitTestMeshHandle(p, warpMeshPointsRef.current, cw, ch, getOverlayRenderedScale());
+          const nextHovered = hitIdx >= 0 ? hitIdx : null;
+          setWarpHoveredHandle(prev => (prev === nextHovered ? prev : nextHovered));
+          const nextCursor = hitIdx >= 0 ? "grab" : "default";
+          setWarpCursor(prev => (prev === nextCursor ? prev : nextCursor));
+        } else {
+          warpHoverPtRef.current = p;
+          setWarpCursor(prev => (prev === "crosshair" ? prev : "crosshair"));
+          const overlay = overlayCanvas.current;
+          if (overlay) {
+            const octx = overlay.getContext("2d");
+            if (octx) {
+              octx.clearRect(0, 0, overlay.width, overlay.height);
+              drawWarpOverlay(octx, overlay.width, overlay.height);
+            }
+          }
+        }
+      } else if (canGeometry && !spaceDown && maskCanvas.current) {
         const p = pointerPosition(e);
         if (horizonMode) {
           setGeometryCursor(prev => (prev === "crosshair" ? prev : "crosshair"));
@@ -9456,6 +9900,64 @@ export default function App() {
       return;
     }
 
+    if (canWarp && maskCanvas.current) {
+      const drag = warpDragRef.current;
+      const cw = Math.max(1, maskCanvas.current.width);
+      const ch = Math.max(1, maskCanvas.current.height);
+      if (drag?.mode === "mesh") {
+        const clampedU = Math.max(-0.35, Math.min(1.35, p.x / cw));
+        const clampedV = Math.max(-0.35, Math.min(1.35, p.y / ch));
+        const nextPts = warpMeshPointsRef.current.slice();
+        nextPts[drag.handleIndex] = { x: clampedU, y: clampedV };
+        warpMeshPointsRef.current = nextPts;
+        setWarpMeshPoints(nextPts);
+        setWarpPreset("none");
+      } else if (drag?.mode === "liquify" && liquifyFieldRef.current) {
+        const last = drag.lastPt;
+        const dist = Math.hypot(p.x - last.x, p.y - last.y);
+        const stepSize = Math.max(3, liquifySize * 0.12);
+        const steps = Math.max(1, Math.min(24, Math.ceil(dist / stepSize)));
+        let anyChanged = false;
+        const stepDx = (p.x - last.x) / steps / cw;
+        const stepDy = (p.y - last.y) / steps / ch;
+        for (let s = 1; s <= steps; s++) {
+          const sx = last.x + ((p.x - last.x) * s) / steps;
+          const sy = last.y + ((p.y - last.y) * s) / steps;
+          if (
+            applyLiquifyBrushStamp(liquifyFieldRef.current, {
+              brush: liquifyBrush,
+              centerX: sx / cw,
+              centerY: sy / ch,
+              deltaX: stepDx,
+              deltaY: stepDy,
+              radiusPx: liquifySize / 2,
+              imageWidth: cw,
+              imageHeight: ch,
+              strength: liquifyStrength,
+              density: liquifyDensity
+            })
+          ) {
+            anyChanged = true;
+          }
+        }
+        drag.lastPt = p;
+        warpHoverPtRef.current = p;
+        const overlay = overlayCanvas.current;
+        if (overlay) {
+          const octx = overlay.getContext("2d");
+          if (octx) {
+            octx.clearRect(0, 0, overlay.width, overlay.height);
+            drawWarpOverlay(octx, overlay.width, overlay.height);
+          }
+        }
+        if (anyChanged) {
+          setLiquifyModified(isLiquifyFieldModified(liquifyFieldRef.current));
+          setLiquifyRevision(v => v + 1);
+        }
+      }
+      return;
+    }
+
     if (canGeometry) {
       const drag = geometryDragRef.current;
       const cw = maskCanvas.current.width;
@@ -9772,6 +10274,22 @@ export default function App() {
     }
 
     const mctx = maskCanvas.current.getContext("2d")!;
+
+    if (canWarp && maskCanvas.current) {
+      const drag = warpDragRef.current;
+      warpDragRef.current = null;
+      if (drag?.mode === "mesh") {
+        setWarpActiveHandle(null);
+        const cw = Math.max(1, maskCanvas.current.width);
+        const ch = Math.max(1, maskCanvas.current.height);
+        const hitIdx = hitTestMeshHandle(p, warpMeshPointsRef.current, cw, ch, getOverlayRenderedScale());
+        setWarpHoveredHandle(hitIdx >= 0 ? hitIdx : null);
+        setWarpCursor(hitIdx >= 0 ? "grab" : "default");
+      } else if (drag?.mode === "liquify") {
+        setWarpCursor("crosshair");
+      }
+      return;
+    }
 
     if (canGeometry) {
       const drag = geometryDragRef.current;
@@ -10108,6 +10626,7 @@ export default function App() {
       cutoutActive,
       hasCropSelection: cropRect !== null,
       hasGeometryDraft,
+      hasWarpDraft,
       textActive,
       hasAnnotateDraft: annotateItems.length > 0,
       hasRedactDraft: redactRegions.length > 0,
@@ -10149,6 +10668,8 @@ export default function App() {
       applyCrop();
     } else if (draft.kind === "geometry") {
       void applyGeometry();
+    } else if (draft.kind === "warp") {
+      void applyWarp();
     } else if (draft.kind === "text") {
       applyText();
     } else if (draft.kind === "annotate") {
@@ -10689,6 +11210,110 @@ export default function App() {
       kind: "crop",
       label: opLabel,
       crop: { x: 0, y: 0, w: warped.width, h: warped.height }
+    });
+    setMessage(`Applied ${opLabel} (${warped.width} × ${warped.height} px).`);
+    return true;
+  }
+
+  async function applyWarp(): Promise<boolean> {
+    const base = getCommittedCanvas();
+    if (!base || !hasWarpDraft || busy) return false;
+
+    const meshSpec: WarpMeshSpec | null = hasMeshWarpDraft
+      ? {
+          gridSize: warpGridSize,
+          points: warpMeshPointsRef.current.map(pt => ({ x: pt.x, y: pt.y }))
+        }
+      : null;
+    const liqField = liquifyFieldRef.current;
+    const hasLiq = Boolean(liqField && isLiquifyFieldModified(liqField));
+
+    if (!meshSpec && !hasLiq) return false;
+
+    cancelPreviewFrame();
+    clearEditPreviewCanvas();
+
+    const activeDocId = docIdRef.current;
+    const runCancelEpoch = cancelEpochRef.current;
+    let warped: HTMLCanvasElement;
+    let setBusyForWarp = false;
+
+    if (typeof Worker === "undefined") {
+      warped = warpFieldCanvas(
+        base,
+        {
+          mesh: meshSpec,
+          liquify: hasLiq ? liqField : null
+        },
+        base.width,
+        base.height
+      );
+    } else {
+      setBusyForWarp = true;
+      setBusy(true);
+      setStatus("loading");
+      setProgress(null);
+      setMessage("Applying Warp & Liquify…");
+      try {
+        const applyKey = `apply:${sourceImageVersionRef.current}:${base.width}x${base.height}`;
+        const reqId = ++geometryReqIdRef.current;
+        const res = await runGeometryWorkerWarpField(
+          "apply",
+          base,
+          applyKey,
+          base.width,
+          base.height,
+          meshSpec,
+          hasLiq
+            ? {
+                width: liqField!.width,
+                height: liqField!.height,
+                field: liqField!.data.slice().buffer
+              }
+            : null,
+          reqId
+        );
+        if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) {
+          setBusy(false);
+          setStatus("idle");
+          return false;
+        }
+        warped = document.createElement("canvas");
+        warped.width = res.width;
+        warped.height = res.height;
+        warped.getContext("2d", { willReadFrequently: true })!.putImageData(
+          new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+          0,
+          0
+        );
+      } catch (err) {
+        setBusy(false);
+        setStatus("idle");
+        setWarpError(err instanceof Error ? err.message : "Failed to apply Warp & Liquify.");
+        return false;
+      }
+    }
+
+    if (setBusyForWarp) {
+      setBusy(false);
+      setStatus("idle");
+    }
+
+    const opMode: "liquify" | "mesh" | "combined" =
+      meshSpec && hasLiq ? "combined" : meshSpec ? "mesh" : "liquify";
+    const opLabel =
+      opMode === "combined"
+        ? "Warp & Liquify"
+        : opMode === "mesh"
+          ? `Mesh Warp (${warpGridSize}×${warpGridSize})`
+          : "Liquify";
+
+    resetWarpDraft(false);
+    pushDocumentState(warped, {
+      id: String(Date.now()),
+      kind: "warp",
+      label: opLabel,
+      mode: opMode
     });
     setMessage(`Applied ${opLabel} (${warped.width} × ${warped.height} px).`);
     return true;
@@ -13471,6 +14096,7 @@ export default function App() {
         hasEditAdjustments: !isDefaultAdj(adj),
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
+        hasWarpDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
         hasAnnotateDraft: annotateItems.length > 0,
         hasRedactDraft: redactRegions.length > 0,
@@ -13478,7 +14104,7 @@ export default function App() {
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive
       }),
-    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, overlayItems.length, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
+    [fileName, adj, cropMode, cropRect, hasGeometryDraft, hasWarpDraft, textActive, textInput, annotateItems, redactRegions, overlayItems.length, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
   );
 
   const hasUnsavedChanges = useMemo(
@@ -13488,6 +14114,7 @@ export default function App() {
         hasEditAdjustments: !isDefaultAdj(adj),
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
+        hasWarpDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
         hasAnnotateDraft: annotateItems.length > 0,
         hasRedactDraft: redactRegions.length > 0,
@@ -13506,6 +14133,7 @@ export default function App() {
       cropMode,
       cropRect,
       hasGeometryDraft,
+      hasWarpDraft,
       textActive,
       textInput,
       annotateItems,
@@ -13526,12 +14154,14 @@ export default function App() {
 
   const hasPendingEditAdjustments = Boolean(fileName) && !isDefaultAdj(adj);
   const hasGeometryPreview = workspace === "edit" && !showResult && hasGeometryDraft && !geometryShowBefore;
+  const hasWarpPreview = workspace === "edit" && !showResult && hasWarpDraft && !editShowBefore;
   const hasActiveRedactRegions = redactRegions.some(r => r.active);
   const hasActiveOverlayPreview = canOverlay && overlayItems.length > 0;
   const hasActiveRedactPreview = canRedact && hasActiveRedactRegions;
   const hasEditPreview =
     (workspace === "edit" && !showResult && (hasPendingEditAdjustments || hasActiveOverlayPreview || hasActiveRedactPreview) && !editShowBefore) ||
-    hasGeometryPreview;
+    hasGeometryPreview ||
+    hasWarpPreview;
   const hasLiveEditOutput =
     hasEditPreview ||
     (workspace === "edit" && !showResult && !editShowBefore && (hasActiveRedactRegions || annotateItems.length > 0));
@@ -13565,6 +14195,24 @@ export default function App() {
         );
       }
     }
+    if (hasWarpPreview) {
+      const meshSpec: WarpMeshSpec | null = hasMeshWarpDraft
+        ? {
+            gridSize: warpGridSize,
+            points: warpMeshPointsRef.current.map(pt => ({ x: pt.x, y: pt.y }))
+          }
+        : null;
+      const liqField = liquifyFieldRef.current;
+      const hasLiq = Boolean(liqField && isLiquifyFieldModified(liqField));
+      if (meshSpec || hasLiq) {
+        output = warpFieldCanvas(
+          output,
+          { mesh: meshSpec, liquify: hasLiq ? liqField : null },
+          output.width,
+          output.height
+        );
+      }
+    }
     if (editShowBefore) return output;
     return compositeAnnotateAndRedactOnCanvas(output, {
       redactRegions,
@@ -13576,6 +14224,11 @@ export default function App() {
     hasPendingEditAdjustments,
     editShowBefore,
     hasGeometryPreview,
+    hasWarpPreview,
+    hasMeshWarpDraft,
+    warpGridSize,
+    warpMeshPoints,
+    liquifyRevision,
     adj,
     hasEditMask,
     editMaskVersion,
@@ -15292,7 +15945,7 @@ export default function App() {
                           ? "crosshair"
                           : isFacePickerOverlayActive && !spaceDown && !isHandPan && hoveredFaceId !== null
                             ? "pointer"
-                            : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout)
+                            : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canWarp && !canTransformCutout)
                               ? undefined
                               : canCrop
                                 ? cropCursor
@@ -15304,8 +15957,10 @@ export default function App() {
                                       ? redactCursor
                                       : canTransformCutout
                                         ? cutoutTransformCursor
-                                        : canGeometry
-                                          ? geometryCursor
+                                        : canWarp
+                                          ? warpCursor
+                                          : canGeometry
+                                            ? geometryCursor
                                           : canEditMask && (editMaskTool === "linear" || editMaskTool === "radial")
                                             ? editMaskCursor
                                             : canOutpaint
@@ -15326,6 +15981,15 @@ export default function App() {
                     onPointerLeave={() => {
                       handleOverlayPointerLeave();
                       if (canCrop && !drawingRef.current) setCropCursor("crosshair");
+                      if (canWarp && !drawingRef.current) {
+                        warpHoverPtRef.current = null;
+                        setWarpHoveredHandle(null);
+                        setWarpCursor("default");
+                        if (warpMode === "liquify" && overlayCanvas.current) {
+                          const octx = overlayCanvas.current.getContext("2d");
+                          octx?.clearRect(0, 0, overlayCanvas.current.width, overlayCanvas.current.height);
+                        }
+                      }
                       if (isRetouchTool && !drawingRef.current) {
                         retouchHoverPtRef.current = null;
                         renderRetouchOverlay(null);
@@ -16874,6 +17538,228 @@ export default function App() {
                             className="primary small-btn"
                             disabled={!fileName || busy || !hasGeometryDraft || Boolean(geometryError)}
                             onClick={() => { void applyGeometry(); }}
+                          >
+                            Apply
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.warp = el; }}>
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "warp"}
+                    onClick={() => toggleEditSection("warp")}
+                  >
+                    <span className="insp-title">
+                      Warp &amp; Liquify
+                      {hasWarpDraft && <span className="edit-unsaved-dot" style={{ display: "inline-block", marginLeft: 6 }} aria-hidden="true" />}
+                    </span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "warp" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "warp" && (
+                    <div className="accordion-body">
+                      <div className="seg-toggle" role="group" aria-label="Warp mode">
+                        <button
+                          type="button"
+                          className={warpMode === "liquify" ? "active" : ""}
+                          aria-pressed={warpMode === "liquify"}
+                          disabled={!fileName || busy}
+                          onClick={() => setWarpMode("liquify")}
+                        >
+                          Liquify
+                        </button>
+                        <button
+                          type="button"
+                          className={warpMode === "mesh" ? "active" : ""}
+                          aria-pressed={warpMode === "mesh"}
+                          disabled={!fileName || busy}
+                          onClick={() => setWarpMode("mesh")}
+                        >
+                          Mesh Warp
+                        </button>
+                      </div>
+
+                      {warpMode === "mesh" ? (
+                        <>
+                          <div className="warp-row">
+                            <span className="warp-row-label">Grid</span>
+                            <div className="seg-toggle seg-toggle-3 warp-grid-toggle" role="group" aria-label="Mesh grid size">
+                              {([3, 4, 5] as const).map(size => (
+                                <button
+                                  key={size}
+                                  type="button"
+                                  className={warpGridSize === size ? "active" : ""}
+                                  aria-pressed={warpGridSize === size}
+                                  disabled={!fileName || busy}
+                                  onClick={() => {
+                                    if (size === warpGridSize) return;
+                                    const resampled = resampleMeshPoints(warpMeshPointsRef.current, warpGridSize, size);
+                                    warpMeshPointsRef.current = resampled;
+                                    setWarpGridSize(size);
+                                    setWarpMeshPoints(resampled);
+                                    setWarpActiveHandle(null);
+                                    setWarpHoveredHandle(null);
+                                  }}
+                                >
+                                  {size}x{size}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="warp-row">
+                            <span className="warp-row-label">Preset</span>
+                            <div className="warp-preset-pills" role="group" aria-label="Mesh warp preset">
+                              {([
+                                { id: "none", label: "None" },
+                                { id: "arch", label: "Arch" },
+                                { id: "bulge", label: "Bulge" }
+                              ] as const).map(preset => (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  className={`warp-preset-pill ${warpPreset === preset.id ? "active" : ""}`}
+                                  aria-pressed={warpPreset === preset.id}
+                                  disabled={!fileName || busy}
+                                  onClick={() => {
+                                    const nextPts = createPresetMeshPoints(warpGridSize, preset.id);
+                                    warpMeshPointsRef.current = nextPts;
+                                    setWarpPreset(preset.id);
+                                    setWarpMeshPoints(nextPts);
+                                    setWarpError(null);
+                                  }}
+                                >
+                                  {preset.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <label className="check-inline">
+                            <input
+                              type="checkbox"
+                              checked={warpShowGrid}
+                              disabled={!fileName || busy}
+                              onChange={e => setWarpShowGrid(e.target.checked)}
+                            />
+                            <span>Show Grid</span>
+                          </label>
+                          <div className="hint-text">Drag grid points to bend curves</div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="seg-toggle seg-toggle-4" role="group" aria-label="Liquify brush">
+                            {([
+                              { id: "push", label: "Push" },
+                              { id: "bloat", label: "Bloat" },
+                              { id: "pucker", label: "Pucker" },
+                              { id: "reconstruct", label: "Reconstruct" }
+                            ] as const).map(b => (
+                              <button
+                                key={b.id}
+                                type="button"
+                                className={liquifyBrush === b.id ? "active" : ""}
+                                aria-pressed={liquifyBrush === b.id}
+                                disabled={!fileName || busy}
+                                onClick={() => setLiquifyBrush(b.id)}
+                              >
+                                {b.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          <label className="slider-field">
+                            <span>
+                              Size
+                              <b>{liquifySize}px</b>
+                            </span>
+                            <input
+                              id="liquify-size-slider"
+                              type="range"
+                              min={16}
+                              max={320}
+                              step={2}
+                              value={liquifySize}
+                              disabled={!fileName || busy}
+                              onChange={e => setLiquifySize(Number(e.target.value))}
+                            />
+                          </label>
+
+                          <label className="slider-field">
+                            <span>
+                              Strength
+                              <b>{liquifyStrength}%</b>
+                            </span>
+                            <input
+                              id="liquify-strength-slider"
+                              type="range"
+                              min={1}
+                              max={100}
+                              step={1}
+                              value={liquifyStrength}
+                              disabled={!fileName || busy}
+                              onChange={e => setLiquifyStrength(Number(e.target.value))}
+                            />
+                          </label>
+
+                          <label className="slider-field">
+                            <span>
+                              Density
+                              <b>{liquifyDensity}%</b>
+                            </span>
+                            <input
+                              id="liquify-density-slider"
+                              type="range"
+                              min={1}
+                              max={100}
+                              step={1}
+                              value={liquifyDensity}
+                              disabled={!fileName || busy}
+                              onChange={e => setLiquifyDensity(Number(e.target.value))}
+                            />
+                          </label>
+
+                          <div className="hint-text">
+                            {liquifyBrush === "reconstruct"
+                              ? "Brush over warped areas to restore original pixels"
+                              : "Drag on canvas to reshape local image details"}
+                          </div>
+                        </>
+                      )}
+
+                      {warpError && (
+                        <div className="geo-error-note" role="alert">
+                          {warpError}
+                        </div>
+                      )}
+
+                      <div className="geo-action-bar">
+                        <button
+                          type="button"
+                          className="warp-reset-link small-btn"
+                          disabled={!fileName || busy || !hasWarpDraft}
+                          onClick={() => resetWarpDraft(false)}
+                        >
+                          Reset
+                        </button>
+                        <div className="geo-action-right">
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            disabled={!fileName || busy}
+                            onClick={() => resetWarpDraft(true)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            className="primary small-btn"
+                            disabled={!fileName || busy || !hasWarpDraft}
+                            onClick={() => { void applyWarp(); }}
                           >
                             Apply
                           </button>
