@@ -8,6 +8,10 @@ import {
   type ExportFormat
 } from "./exportImage";
 import {
+  formatTargetSizeSupportedFormatsList,
+  isTargetSizeSupported
+} from "./exportValidation";
+import {
   DEFAULT_METADATA_POLICY,
   estimateMetadataOverheadBytes,
   injectImageMetadata,
@@ -100,7 +104,7 @@ export async function prepareExportBlob(
   );
 
   const fittedCacheParams =
-    cache && targetBytes > 0 && format !== "image/png"
+    cache && targetBytes > 0 && isTargetSizeSupported(format)
       ? {
           sourceCanvas,
           width,
@@ -155,7 +159,7 @@ export async function prepareExportBlob(
   let fitStatus: "none" | "fitted" | "exceeded" | "png_unsupported" = "none";
 
   if (targetBytes > 0 && blob.size + metadataOverheadBytes > targetBytes) {
-    if (format === "image/png") {
+    if (!isTargetSizeSupported(format)) {
       fitStatus = "png_unsupported";
     } else {
       const fit = await fitCanvasToTargetSize({
@@ -223,7 +227,7 @@ export async function prepareExportBlob(
   }
 
   if (fitStatus === "png_unsupported") {
-    note = `PNG is ${formatBytes(blob.size)} (lossless PNG cannot target file size; switch to JPEG or WebP for automatic size fitting).`;
+    note = `PNG is ${formatBytes(blob.size)} (lossless PNG cannot target file size; switch to ${formatTargetSizeSupportedFormatsList()} for automatic size fitting).`;
   } else if (fitStatus === "fitted" && effectiveQuality !== null) {
     note = `Fitted to ${formatBytes(blob.size)} (${outWidth} × ${outHeight}) at ${effectiveQuality}% quality.`;
   } else if (fitStatus === "exceeded") {
