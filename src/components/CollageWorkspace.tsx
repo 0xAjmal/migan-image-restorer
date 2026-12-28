@@ -4,6 +4,9 @@ import {
   COLLAGE_MAX_IMAGES,
   COLLAGE_PRESETS,
   computeCollageCanvasDimensions,
+  findFittingCollagePreset,
+  getCollageActiveSlotCapacity,
+  getCollagePresetMeta,
   hitTestCollageCell,
   renderCollagePreviewToCanvas,
   type CollageAspectRatioId,
@@ -191,6 +194,10 @@ export function CollageWorkspace({
 
   const selectedItem = selectedIndex >= 0 && selectedIndex < items.length ? items[selectedIndex] : null;
   const previewDims = computeCollageCanvasDimensions(options.aspectRatio, 2400);
+  const activePresetMeta = getCollagePresetMeta(options.preset);
+  const activeSlotCapacity = getCollageActiveSlotCapacity(options, items.length);
+  const overflowCount = Math.max(0, items.length - activeSlotCapacity);
+  const fittingPreset = overflowCount > 0 ? findFittingCollagePreset(items.length, options.preset) : null;
 
   return (
     <div
@@ -255,7 +262,7 @@ export function CollageWorkspace({
             >
               <strong>Drop 2 to 16 images here, or click to browse</strong>
               <span>
-                Assemble grids, hero strips, or contact sheets locally in your browser · PNG, JPG, WEBP
+                Assemble grids, hero strips, or contact sheets locally in your browser · PNG, JPG, WEBP, BMP, RAW, TIFF, SVG
               </span>
               <button
                 type="button"
@@ -303,12 +310,36 @@ export function CollageWorkspace({
                 </button>
               </div>
             </div>
+            {overflowCount > 0 && (
+              <div className="collage-tray-overflow-notice" role="status">
+                <span>
+                  {overflowCount} {overflowCount === 1 ? "photo is" : "photos are"} outside the{" "}
+                  {activePresetMeta.label} ({activeSlotCapacity}-slot) limit and hidden from export.
+                </span>
+                {fittingPreset && (
+                  <button
+                    type="button"
+                    className="subtle small-btn collage-tray-switch-btn"
+                    onClick={() => onOptionsChange({ preset: fittingPreset.id })}
+                  >
+                    Switch to {fittingPreset.label}
+                  </button>
+                )}
+              </div>
+            )}
             <div className="collage-tray-list">
-              {items.map((item, idx) => (
+              {items.map((item, idx) => {
+                const isOverflow = idx >= activeSlotCapacity;
+                return (
                 <div
                   key={item.id}
                   draggable
-                  className={`collage-tray-item${idx === selectedIndex ? " active" : ""}${dragSourceIdx === idx ? " dragging" : ""}`}
+                  className={`collage-tray-item${idx === selectedIndex ? " active" : ""}${dragSourceIdx === idx ? " dragging" : ""}${isOverflow ? " overflow" : ""}`}
+                  title={
+                    isOverflow
+                      ? `${item.name} — hidden from export (outside ${activePresetMeta.label} ${activeSlotCapacity}-slot limit)`
+                      : item.name
+                  }
                   onClick={() => setSelectedIndex(idx)}
                   onDragStart={e => {
                     setDragSourceIdx(idx);
@@ -333,6 +364,9 @@ export function CollageWorkspace({
                   onDragEnd={() => setDragSourceIdx(null)}
                 >
                   <img src={item.thumbUrl} alt={item.name} className="collage-tray-thumb" draggable={false} />
+                  {isOverflow && (
+                    <span className="collage-tray-overflow-badge">Hidden</span>
+                  )}
                   <span className="collage-tray-index">{idx + 1}</span>
                   <button
                     type="button"
@@ -347,7 +381,8 @@ export function CollageWorkspace({
                     ×
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
