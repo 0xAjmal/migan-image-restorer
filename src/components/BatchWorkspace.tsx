@@ -43,6 +43,11 @@ import {
   formatBytes,
   type ExportFormat
 } from "../utils/exportImage";
+import type {
+  PdfMarginMm,
+  PdfOrientation,
+  PdfPageSize
+} from "../utils/pdfPackager";
 import {
   clampSplitPercent,
   composeComparisonCanvas,
@@ -105,6 +110,13 @@ export function handleBatchClearConfirmKeyDown(
   return false;
 }
 
+export interface BatchPdfDeckOptions {
+  pageSize: PdfPageSize;
+  orientation: PdfOrientation;
+  marginMm: PdfMarginMm;
+  showCaptions: boolean;
+}
+
 interface BatchWorkspaceProps {
   items: BatchQueueItem[];
   recipe: BatchRecipe;
@@ -116,6 +128,8 @@ interface BatchWorkspaceProps {
   running: boolean;
   busy?: boolean;
   zipping: boolean;
+  pdfExporting?: boolean;
+  pdfProgressLabel?: string | null;
   progressPct: number | null;
   etaLabel: string | null;
   onAddFiles: (files: FileList | File[]) => void;
@@ -139,6 +153,7 @@ interface BatchWorkspaceProps {
   onRunBatch: () => void;
   onCancelBatch: () => void;
   onDownloadZip: () => void;
+  onExportPdf?: (options: BatchPdfDeckOptions) => void;
   onOpenFilePicker: () => void;
   initialShowExportControls?: boolean;
 }
@@ -174,7 +189,14 @@ function formatLabel(format: ExportFormat, quality: number): string {
   if (format === "image/png") return "PNG (Lossless)";
   if (format === "image/jpeg") return `JPEG (${quality}%)`;
   if (format === "image/avif") return `AVIF (${quality}%)`;
+  if (format === "application/pdf") return "PDF (Print)";
   return `WebP (${quality}%)`;
+}
+
+function pdfPageSizeLabel(pageSize: PdfPageSize): string {
+  if (pageSize === "letter") return "US Letter";
+  if (pageSize === "fit") return "Fit to Image";
+  return "A4";
 }
 
 function bgModeLabel(bgMode: BatchBgMode): string {
@@ -215,6 +237,8 @@ export function BatchWorkspace({
   running,
   busy = false,
   zipping,
+  pdfExporting = false,
+  pdfProgressLabel = null,
   progressPct,
   etaLabel,
   onAddFiles,
@@ -238,6 +262,7 @@ export function BatchWorkspace({
   onRunBatch,
   onCancelBatch,
   onDownloadZip,
+  onExportPdf,
   onOpenFilePicker,
   initialShowExportControls = false
 }: BatchWorkspaceProps) {
@@ -246,6 +271,11 @@ export function BatchWorkspace({
   const [showTransformControls, setShowTransformControls] = useState(false);
   const [showWatermarkControls, setShowWatermarkControls] = useState(false);
   const [showExportControls, setShowExportControls] = useState(initialShowExportControls);
+  const [showPdfDeckControls, setShowPdfDeckControls] = useState(true);
+  const [pdfPageSize, setPdfPageSize] = useState<PdfPageSize>("a4");
+  const [pdfOrientation, setPdfOrientation] = useState<PdfOrientation>("auto");
+  const [pdfMarginMm, setPdfMarginMm] = useState<PdfMarginMm>(10);
+  const [pdfShowCaptions, setPdfShowCaptions] = useState(true);
   const namingTemplateInputRef = useRef<HTMLInputElement | null>(null);
   const [expandedStepId, setExpandedStepId] = useState<string | null>(
     recipe.enhancement.steps[0]?.id ?? null
@@ -3021,6 +3051,112 @@ export function BatchWorkspace({
               </div>
             )}
           </div>
+
+          {/* Collapsible PDF Proof Deck Configuration Card */}
+          <div className="insp-section batch-card batch-pdf-card">
+            <div className="batch-card-head">
+              <span className="insp-title">PDF Proof Deck</span>
+              <div className="batch-pdf-head-right">
+                {includedCompletedCount > 0 && includedOutdatedCount === 0 && (
+                  <span className="batch-pdf-ready-badge">Ready</span>
+                )}
+                <button
+                  type="button"
+                  className="link-btn"
+                  aria-expanded={showPdfDeckControls}
+                  onClick={() => setShowPdfDeckControls(prev => !prev)}
+                >
+                  {showPdfDeckControls ? "Done" : "Edit"}
+                </button>
+              </div>
+            </div>
+
+            {showPdfDeckControls ? (
+              <div className="batch-pdf-controls">
+                <label className="field">
+                  Page Size
+                  <select
+                    aria-label="PDF deck page size"
+                    value={pdfPageSize}
+                    disabled={running || pdfExporting}
+                    onChange={e => setPdfPageSize(e.target.value as PdfPageSize)}
+                  >
+                    <option value="a4">A4 (210 × 297 mm)</option>
+                    <option value="letter">US Letter (8.5 × 11 in)</option>
+                    <option value="fit">Fit to Image</option>
+                  </select>
+                </label>
+
+                <div className="field">
+                  <span>Orientation</span>
+                  <div
+                    className="seg-toggle seg-toggle-3"
+                    role="group"
+                    aria-label="PDF deck orientation"
+                  >
+                    {(["auto", "portrait", "landscape"] as const).map(opt => (
+                      <button
+                        key={opt}
+                        type="button"
+                        className={pdfOrientation === opt ? "active" : undefined}
+                        aria-pressed={pdfOrientation === opt}
+                        disabled={running || pdfExporting}
+                        onClick={() => setPdfOrientation(opt)}
+                      >
+                        {opt === "auto" ? "Auto" : opt === "portrait" ? "Portrait" : "Landscape"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="field">
+                  Margins
+                  <select
+                    aria-label="PDF deck margins"
+                    value={String(pdfMarginMm)}
+                    disabled={running || pdfExporting}
+                    onChange={e => setPdfMarginMm(Number(e.target.value) as PdfMarginMm)}
+                  >
+                    <option value="0">0 mm</option>
+                    <option value="10">10 mm</option>
+                    <option value="15">15 mm</option>
+                  </select>
+                </label>
+
+                <div className="batch-pdf-caption-row">
+                  <span>Filename captions</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={pdfShowCaptions}
+                    aria-label="Toggle filename captions"
+                    className={`batch-switch${pdfShowCaptions ? " on" : ""}`}
+                    disabled={running || pdfExporting}
+                    onClick={() => setPdfShowCaptions(prev => !prev)}
+                  >
+                    <span className="batch-switch-knob" />
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="batch-kv-list">
+                <div className="batch-kv">
+                  <span>Page</span>
+                  <b>
+                    {pdfPageSizeLabel(pdfPageSize)} · {pdfOrientation === "auto" ? "Auto" : pdfOrientation === "portrait" ? "Portrait" : "Landscape"}
+                  </b>
+                </div>
+                <div className="batch-kv">
+                  <span>Margins</span>
+                  <b>{pdfMarginMm} mm</b>
+                </div>
+                <div className="batch-kv">
+                  <span>Captions</span>
+                  <b>{pdfShowCaptions ? "On" : "Off"}</b>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Sticky Bottom Batch Actions */}
@@ -3043,18 +3179,44 @@ export function BatchWorkspace({
                 : `Run selected (${runCount})`}
             </button>
           )}
-          <button
-            type="button"
-            className={`${allReadyForZip ? "primary" : "subtle"} full-btn`}
-            onClick={onDownloadZip}
-            disabled={includedCompletedCount === 0 || includedOutdatedCount > 0 || zipping || running}
-          >
-            {zipping
-              ? "Building ZIP…"
-              : includedOutdatedCount > 0
-              ? "Download ZIP (re-run outdated first)"
-              : `Download ZIP (${includedCompletedCount} selected)`}
-          </button>
+          <div className="batch-export-row">
+            <button
+              type="button"
+              className="subtle"
+              onClick={onDownloadZip}
+              disabled={includedCompletedCount === 0 || includedOutdatedCount > 0 || zipping || pdfExporting || running}
+            >
+              {zipping
+                ? "Building ZIP…"
+                : includedOutdatedCount > 0
+                ? "Download ZIP (re-run outdated first)"
+                : `Download ZIP (${includedCompletedCount} selected)`}
+            </button>
+            <button
+              type="button"
+              className={allReadyForZip ? "primary" : "subtle"}
+              onClick={() =>
+                onExportPdf?.({
+                  pageSize: pdfPageSize,
+                  orientation: pdfOrientation,
+                  marginMm: pdfMarginMm,
+                  showCaptions: pdfShowCaptions
+                })
+              }
+              disabled={
+                !onExportPdf ||
+                includedCompletedCount === 0 ||
+                includedOutdatedCount > 0 ||
+                zipping ||
+                pdfExporting ||
+                running
+              }
+            >
+              {pdfExporting
+                ? pdfProgressLabel || "Building PDF…"
+                : `Export PDF (${includedCompletedCount})`}
+            </button>
+          </div>
         </div>
       </aside>
     </div>

@@ -1454,7 +1454,16 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-zip-preview{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:8px;background:var(--surface-panel);border:1px solid var(--border-decorative)}
 .batch-zip-preview-label{font-size:10px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--text-muted)}
 .batch-zip-preview-path{font:11px 'DM Mono',monospace;color:var(--accent-primary);word-break:break-all;line-height:1.45}
-.batch-actions{padding:8px 0 0;border-top:1px solid var(--border-decorative-subtle)}
+.batch-actions{padding:8px 0 0;border-top:1px solid var(--border-decorative-subtle);display:flex;flex-direction:column;gap:8px}
+.batch-export-row{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.batch-export-row button{width:100%;min-width:0;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-left:6px;padding-right:6px}
+.batch-pdf-card{display:flex;flex-direction:column;gap:10px}
+.batch-pdf-head-right{display:inline-flex;align-items:center;gap:8px}
+.batch-pdf-ready-badge{font:600 10px 'DM Mono',monospace;letter-spacing:.06em;text-transform:uppercase;color:var(--accent-primary)}
+.batch-pdf-controls{display:flex;flex-direction:column;gap:10px}
+.batch-pdf-caption-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:2px;font-size:11.5px;color:var(--text-primary)}
+.pdf-options-panel{grid-column:1 / -1;display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:10px;border-radius:10px;background:var(--surface-panel);border:1px solid var(--border-decorative)}
+.pdf-orientation-field{grid-column:1 / -1}
 .batch-cancel-btn{border-color:var(--status-error-border);color:var(--status-error-text)}
 @media(max-width:960px){.batch-body{grid-template-columns:1fr}.batch-stage{min-height:360px;max-height:none}.batch-inspector{max-height:none}}
 .cutout-backdrop-grid{display:flex;gap:3px}

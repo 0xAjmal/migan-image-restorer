@@ -506,6 +506,8 @@ import {
   serializeProjectArchive
 } from "./utils/projectArchive";
 import { createZipBlob, extractLeafFilename } from "./utils/zipPackager";
+import { createPdfBlobFromBlobs } from "./utils/pdfPackager";
+import type { BatchPdfDeckOptions } from "./components/BatchWorkspace";
 import {
   computeActualPixelsZoom,
   shouldPreserveViewportOnLoad,
@@ -1056,6 +1058,8 @@ export default function App() {
   const [activeBatchPresetId, setActiveBatchPresetId] = useState<string>("");
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchZipping, setBatchZipping] = useState(false);
+  const [batchPdfExporting, setBatchPdfExporting] = useState(false);
+  const [batchPdfProgress, setBatchPdfProgress] = useState<string | null>(null);
   const [addingToBatch, setAddingToBatch] = useState(false);
   const [batchRemoveUndo, setBatchRemoveUndo] = useState<{
     id: number;
@@ -12474,6 +12478,71 @@ export default function App() {
     }
   }
 
+  async function downloadBatchPdf(pdfOptions: BatchPdfDeckOptions) {
+    const currentHash = computeRecipeHash(batchRecipe);
+    const { hasOutdatedIncluded, readyItems: ready } = getBatchZipExportPlan(
+      batchItemsRef.current,
+      currentHash
+    );
+    if (hasOutdatedIncluded) {
+      setStatus("error");
+      setMessage("Recipe changed since the last run. Re-run outdated selected items before exporting PDF.");
+      return;
+    }
+    if (ready.length === 0 || batchPdfExporting || batchZipping) return;
+    setBatchPdfExporting(true);
+    setBatchPdfProgress(`Building PDF (1/${ready.length})…`);
+    try {
+      const activePresetName = allBatchPresets.find(p => p.id === activeBatchPresetId)?.name;
+      const resolvedNames = resolveBatchOutputNames(
+        batchItemsRef.current,
+        ready,
+        batchRecipe,
+        { presetName: activePresetName }
+      );
+      const effectiveBg =
+        batchRecipe.export.bgMode === "black"
+          ? "#000000"
+          : batchRecipe.export.bgMode === "custom"
+          ? batchRecipe.export.customBg || "#ffffff"
+          : "#ffffff";
+
+      const pdfBlob = await createPdfBlobFromBlobs(
+        ready.map(item => ({
+          blob: item.outputBlob,
+          caption: extractLeafFilename(resolvedNames.get(item.id) || item.outputName || item.name)
+        })),
+        {
+          pageSize: pdfOptions.pageSize,
+          orientation: pdfOptions.orientation,
+          marginMm: pdfOptions.marginMm,
+          showCaptions: pdfOptions.showCaptions,
+          bgColor: effectiveBg,
+          onProgress: ({ current, total }) => {
+            setBatchPdfProgress(`Building PDF (${current}/${total})…`);
+          }
+        }
+      );
+
+      const url = URL.createObjectURL(pdfBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `kroma-batch-${ready.length}.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setStatus("ready");
+      setMessage(
+        `Exported PDF proof deck with ${ready.length} ${ready.length === 1 ? "page" : "pages"} (${formatBytes(pdfBlob.size)}).`
+      );
+    } catch (err) {
+      setStatus("error");
+      setMessage(`PDF export failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBatchPdfExporting(false);
+      setBatchPdfProgress(null);
+    }
+  }
+
   function showComparison(
     beforeCanvas: HTMLCanvasElement,
     afterCanvas: HTMLCanvasElement,
@@ -15001,6 +15070,8 @@ export default function App() {
             running={batchRunning}
             busy={busy}
             zipping={batchZipping}
+            pdfExporting={batchPdfExporting}
+            pdfProgressLabel={batchPdfProgress}
             progressPct={batchTelemetry?.progressPct ?? null}
             etaLabel={formatBatchEta(batchTelemetry?.etaMs ?? null)}
             onAddFiles={files => { void addBatchFiles(files); }}
@@ -15026,6 +15097,7 @@ export default function App() {
             onRunBatch={runBatch}
             onCancelBatch={cancelBatch}
             onDownloadZip={() => { void downloadBatchZip(); }}
+            onExportPdf={opts => { void downloadBatchPdf(opts); }}
             onOpenFilePicker={() => batchFileRef.current?.click()}
           />
         )}

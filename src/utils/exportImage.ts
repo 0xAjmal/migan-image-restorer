@@ -1,5 +1,6 @@
 import { encodeAvifCanvas, type AvifEncodingSpeed } from "./avifEncoder";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
+import { createPdfBlobFromCanvas, type PdfCanvasOptions } from "./pdfPackager";
 import {
   DEFAULT_METADATA_POLICY,
   estimateMetadataOverheadBytes,
@@ -8,10 +9,16 @@ import {
   type MetadataPolicy
 } from "./imageMetadata";
 
-export type ExportFormat = "image/png" | "image/jpeg" | "image/webp" | "image/avif";
+export type ExportFormat =
+  | "image/png"
+  | "image/jpeg"
+  | "image/webp"
+  | "image/avif"
+  | "application/pdf";
 
 export interface EncodeCanvasOptions {
   avifSpeed?: AvifEncodingSpeed;
+  pdf?: PdfCanvasOptions;
   signal?: AbortSignal;
 }
 
@@ -19,6 +26,7 @@ export function extensionForFormat(format: ExportFormat): string {
   if (format === "image/jpeg") return "jpg";
   if (format === "image/webp") return "webp";
   if (format === "image/avif") return "avif";
+  if (format === "application/pdf") return "pdf";
   return "png";
 }
 
@@ -38,6 +46,12 @@ export function encodeCanvas(
     return encodeAvifCanvas(canvas, quality, {
       speed: options?.avifSpeed,
       signal: options?.signal
+    });
+  }
+  if (format === "application/pdf") {
+    return createPdfBlobFromCanvas(canvas, {
+      quality,
+      ...options?.pdf
     });
   }
   return new Promise((resolve, reject) => {
@@ -114,7 +128,12 @@ export async function fitCanvasToTargetSize(
   const overhead = Math.max(0, options.metadataOverheadBytes ?? 0);
   const effectiveTargetBytes = Math.max(0, targetBytes - overhead);
 
-  if (targetBytes <= 0 || initialBlob.size <= effectiveTargetBytes || format === "image/png") {
+  if (
+    targetBytes <= 0 ||
+    initialBlob.size <= effectiveTargetBytes ||
+    format === "image/png" ||
+    format === "application/pdf"
+  ) {
     return {
       blob: initialBlob,
       width: initialCanvas.width,

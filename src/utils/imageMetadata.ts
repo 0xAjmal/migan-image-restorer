@@ -2885,6 +2885,9 @@ export function formatMetadataPolicyDescription(
   if (format === "image/avif") {
     return "AVIF exports clean pixels without re-injected EXIF or IPTC metadata.";
   }
+  if (format === "application/pdf") {
+    return "PDF exports clean print document pages without re-injected EXIF or IPTC metadata.";
+  }
   if (policy === "preserve_all") {
     return "Preserves all source EXIF, IPTC, XMP, ICC profile, and GPS coordinates for JPEG, PNG, and WebP.";
   }
@@ -2901,6 +2904,9 @@ export function formatMetadataPolicyStatus(
 ): string {
   if (format === "image/avif") {
     return "AVIF output · clean pixels without embedded metadata.";
+  }
+  if (format === "application/pdf") {
+    return "PDF document · print-ready page without embedded EXIF metadata.";
   }
   if (policy === "strip_all") {
     return "Stripping all EXIF, IPTC, XMP & ICC metadata.";

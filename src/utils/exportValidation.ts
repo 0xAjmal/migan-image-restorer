@@ -247,11 +247,11 @@ export function matchPresetSelection(
 }
 
 export function isTargetSizeSupported(format: ExportFormat): boolean {
-  return format !== "image/png";
+  return format !== "image/png" && format !== "application/pdf";
 }
 
 export function isTransparencySupported(format: ExportFormat): boolean {
-  return format !== "image/jpeg";
+  return format !== "image/jpeg" && format !== "application/pdf";
 }
 
 export function normalizeExportOptionsForFormat<T extends ExportBgMode>(

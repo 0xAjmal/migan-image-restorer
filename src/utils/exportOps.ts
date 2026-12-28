@@ -1,6 +1,7 @@
 import type { AvifEncodingSpeed } from "./avifEncoder";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
 import type { ExportCache } from "./exportCache";
+import type { PdfCanvasOptions } from "./pdfPackager";
 import {
   encodeCanvas,
   fitCanvasToTargetSize,
@@ -26,6 +27,7 @@ export interface PrepareExportOptions {
   format: ExportFormat;
   quality: number;
   avifSpeed?: AvifEncodingSpeed;
+  pdfOptions?: PdfCanvasOptions;
   targetKb?: number;
   dpi?: number;
   metadata?: ExtractedMetadata | null;
@@ -74,6 +76,7 @@ export async function prepareExportBlob(
     format,
     quality,
     avifSpeed,
+    pdfOptions,
     targetKb = 0,
     dpi,
     metadata,
@@ -99,8 +102,17 @@ export async function prepareExportBlob(
     normalizedDpi
   );
 
+  const resolvedPdfOptions: PdfCanvasOptions | undefined =
+    format === "application/pdf"
+      ? {
+          ...pdfOptions,
+          dpi: pdfOptions?.dpi ?? normalizedDpi,
+          bgColor: pdfOptions?.bgColor ?? bgColor
+        }
+      : undefined;
+
   const fittedCacheParams =
-    cache && targetBytes > 0 && format !== "image/png"
+    cache && targetBytes > 0 && format !== "image/png" && format !== "application/pdf"
       ? {
           sourceCanvas,
           width,
@@ -135,7 +147,8 @@ export async function prepareExportBlob(
       effectiveBg: bgColor,
       format,
       quality: clampedQuality,
-      avifSpeed
+      avifSpeed,
+      pdfOptions: resolvedPdfOptions
     };
     outCanvas = cache.getPreparedCanvas(cacheParams);
     blob = await cache.getEncodedBlob(cacheParams);
@@ -145,6 +158,8 @@ export async function prepareExportBlob(
     blob =
       format === "image/avif"
         ? await encode(outCanvas, format, encodeQuality, { avifSpeed, signal })
+        : format === "application/pdf"
+        ? await encode(outCanvas, format, encodeQuality, { pdf: resolvedPdfOptions, signal })
         : await encode(outCanvas, format, encodeQuality);
   }
   throwIfAborted(signal);
@@ -154,7 +169,7 @@ export async function prepareExportBlob(
   let note = "";
   let fitStatus: "none" | "fitted" | "exceeded" | "png_unsupported" = "none";
 
-  if (targetBytes > 0 && blob.size + metadataOverheadBytes > targetBytes) {
+  if (targetBytes > 0 && blob.size + metadataOverheadBytes > targetBytes && format !== "application/pdf") {
     if (format === "image/png") {
       fitStatus = "png_unsupported";
     } else {
@@ -205,7 +220,9 @@ export async function prepareExportBlob(
   }
 
   let metadataNotice = "";
-  const shouldInject = Boolean((metadata && metadataPolicy !== "strip_all") || normalizedDpi);
+  const shouldInject =
+    format !== "application/pdf" &&
+    Boolean((metadata && metadataPolicy !== "strip_all") || normalizedDpi);
   if (shouldInject) {
     throwIfAborted(signal);
     const injected = await injectImageMetadata(

@@ -25,6 +25,12 @@ import {
   type ExportFormat,
   type PrepareExportResult
 } from "../utils/exportOps";
+import type {
+  PdfCanvasOptions,
+  PdfMarginMm,
+  PdfOrientation,
+  PdfPageSize
+} from "../utils/pdfPackager";
 import {
   buildPresetVariant,
   buildScaleVariant,
@@ -114,6 +120,7 @@ function formatLabel(format: ExportFormat): string {
   if (format === "image/jpeg") return "JPEG";
   if (format === "image/webp") return "WebP";
   if (format === "image/avif") return "AVIF";
+  if (format === "application/pdf") return "PDF";
   return "PNG";
 }
 
@@ -179,6 +186,9 @@ export function ExportModal({
   const [avifBackend, setAvifBackend] = useState<AvifEncoderBackend | null>(() =>
     getCachedAvifEncoderBackend()
   );
+  const [pdfPageSize, setPdfPageSize] = useState<PdfPageSize>("a4");
+  const [pdfOrientation, setPdfOrientation] = useState<PdfOrientation>("auto");
+  const [pdfMarginMm, setPdfMarginMm] = useState<PdfMarginMm>(0);
   const [bgMode, setBgMode] = useState<ExportBgMode>(initialPrefs.bgMode);
   const [customBg, setCustomBg] = useState(initialPrefs.customBg);
   const [targetKb, setTargetKb] = useState<ExportTargetKb>(initialPrefs.targetKb);
@@ -230,7 +240,7 @@ export function ExportModal({
   const targetSizeSupported = isTargetSizeSupported(format);
   const transparencySupported = isTransparencySupported(format);
   const effectiveBg =
-    format === "image/jpeg" && bgMode === "transparent"
+    (format === "image/jpeg" || format === "application/pdf") && bgMode === "transparent"
       ? "#ffffff"
       : bgMode === "transparent"
       ? "transparent"
@@ -240,6 +250,19 @@ export function ExportModal({
       ? "#000000"
       : customBg;
   const parsedTargetKb = targetSizeSupported && Number(targetKb) > 0 ? Number(targetKb) : 0;
+  const activePdfOptions: PdfCanvasOptions | undefined = useMemo(
+    () =>
+      format === "application/pdf"
+        ? {
+            pageSize: pdfPageSize,
+            orientation: pdfOrientation,
+            marginMm: pdfMarginMm,
+            dpi,
+            bgColor: effectiveBg
+          }
+        : undefined,
+    [format, pdfPageSize, pdfOrientation, pdfMarginMm, dpi, effectiveBg]
+  );
 
   const packVariants = useMemo<ExportPackVariant[]>(() => {
     const presetIdSet = new Set(selectedPresetIds);
@@ -299,6 +322,9 @@ export function ExportModal({
         format,
         quality,
         format === "image/avif" ? avifSpeed : "",
+        format === "application/pdf" ? pdfPageSize : "",
+        format === "application/pdf" ? pdfOrientation : "",
+        format === "application/pdf" ? pdfMarginMm : 0,
         parsedTargetKb,
         effectivePreviewDpi ?? null,
         metadataPolicy
@@ -315,6 +341,9 @@ export function ExportModal({
       format,
       quality,
       avifSpeed,
+      pdfPageSize,
+      pdfOrientation,
+      pdfMarginMm,
       parsedTargetKb,
       effectivePreviewDpi,
       metadataPolicy
@@ -444,8 +473,13 @@ export function ExportModal({
     }
   }, [activeSourceCanvas, selectedPreset, comparePending, unit, dpi]);
 
-  function applyPreparedResult(key: string, canvasRef: HTMLCanvasElement, result: PrepareExportResult) {
-    const nextUrl = URL.createObjectURL(result.blob);
+  function applyPreparedResult(
+    key: string,
+    canvasRef: HTMLCanvasElement,
+    result: PrepareExportResult,
+    previewBlobOverride?: Blob
+  ) {
+    const nextUrl = URL.createObjectURL(previewBlobOverride ?? result.blob);
     if (previewUrlRef.current) {
       URL.revokeObjectURL(previewUrlRef.current);
     }
@@ -527,6 +561,7 @@ export function ExportModal({
             format,
             quality,
             avifSpeed: format === "image/avif" ? avifSpeed : undefined,
+            pdfOptions: activePdfOptions,
             targetKb: parsedTargetKb,
             dpi: effectivePreviewDpi,
             metadata,
@@ -536,7 +571,21 @@ export function ExportModal({
           { cache: exportCacheRef.current! }
         );
         if (controller.signal.aborted) return;
-        applyPreparedResult(settingsKey, activeSourceCanvas, result);
+        let previewBlobOverride: Blob | undefined;
+        if (format === "application/pdf") {
+          const previewCanvas = exportCacheRef.current!.getPreparedCanvas({
+            sourceCanvas: activeSourceCanvas,
+            width: previewWidth,
+            height: previewHeight,
+            resizeMode,
+            effectiveBg
+          });
+          previewBlobOverride = await new Promise<Blob | undefined>(resolve => {
+            previewCanvas.toBlob(b => resolve(b ?? undefined), "image/jpeg", Math.max(0.5, quality / 100));
+          });
+          if (controller.signal.aborted) return;
+        }
+        applyPreparedResult(settingsKey, activeSourceCanvas, result, previewBlobOverride);
       } catch (error) {
         if (controller.signal.aborted || isAbortError(error)) return;
         cachedExportRef.current = null;
@@ -562,6 +611,7 @@ export function ExportModal({
     format,
     quality,
     avifSpeed,
+    activePdfOptions,
     parsedTargetKb,
     effectivePreviewDpi,
     metadata,
@@ -686,6 +736,13 @@ export function ExportModal({
       setHeightDraft(formatDimensionValue(p.physicalHeight, p.unit));
       if (p.recommendedResizeMode) {
         setResizeMode(p.recommendedResizeMode);
+      }
+      if (p.id === "print-a4") {
+        setPdfPageSize("a4");
+      } else if (p.id === "print-letter") {
+        setPdfPageSize("letter");
+      } else {
+        setPdfPageSize("fit");
       }
       return;
     }
@@ -868,6 +925,9 @@ export function ExportModal({
       format,
       quality,
       format === "image/avif" ? avifSpeed : "",
+      format === "application/pdf" ? pdfPageSize : "",
+      format === "application/pdf" ? pdfOrientation : "",
+      format === "application/pdf" ? pdfMarginMm : 0,
       parsedTargetKb,
       effectivePreviewDpi ?? null,
       metadataPolicy
@@ -889,6 +949,7 @@ export function ExportModal({
             format,
             quality,
             avifSpeed: format === "image/avif" ? avifSpeed : undefined,
+            pdfOptions: activePdfOptions,
             targetKb: parsedTargetKb,
             dpi: effectivePreviewDpi,
             metadata,
@@ -897,7 +958,20 @@ export function ExportModal({
           { cache: exportCacheRef.current! }
         );
         if (isMountedRef.current) {
-          applyPreparedResult(exportKey, activeSourceCanvas, result);
+          let previewBlobOverride: Blob | undefined;
+          if (format === "application/pdf") {
+            const previewCanvas = exportCacheRef.current!.getPreparedCanvas({
+              sourceCanvas: activeSourceCanvas,
+              width: exportWidth,
+              height: exportHeight,
+              resizeMode,
+              effectiveBg
+            });
+            previewBlobOverride = await new Promise<Blob | undefined>(resolve => {
+              previewCanvas.toBlob(b => resolve(b ?? undefined), "image/jpeg", Math.max(0.5, quality / 100));
+            });
+          }
+          applyPreparedResult(exportKey, activeSourceCanvas, result, previewBlobOverride);
         }
       }
 
@@ -1340,13 +1414,66 @@ export function ExportModal({
                     <option value="image/jpeg">JPEG (Smallest photos)</option>
                     <option value="image/webp">WebP (Modern · Alpha)</option>
                     <option value="image/avif">AVIF (Smallest · Alpha)</option>
+                    <option value="application/pdf">PDF (Print Document)</option>
                   </select>
                   {showWebpPrintHint && (
                     <span className="field-hint">
-                      WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs.
+                      WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG, PNG, or PDF for print labs.
                     </span>
                   )}
                 </label>
+
+                {format === "application/pdf" && (
+                  <div className="pdf-options-panel">
+                    <label className="field">Page Size
+                      <select
+                        aria-label="PDF page size"
+                        value={pdfPageSize}
+                        disabled={exporting}
+                        onChange={e => setPdfPageSize(e.target.value as PdfPageSize)}
+                      >
+                        <option value="a4">A4 (210 × 297 mm)</option>
+                        <option value="letter">US Letter (8.5 × 11 in)</option>
+                        <option value="fit">Fit to Image</option>
+                      </select>
+                    </label>
+
+                    <label className="field">Margins
+                      <select
+                        aria-label="PDF margins"
+                        value={String(pdfMarginMm)}
+                        disabled={exporting}
+                        onChange={e => setPdfMarginMm(Number(e.target.value) as PdfMarginMm)}
+                      >
+                        <option value="0">0 mm</option>
+                        <option value="10">10 mm</option>
+                        <option value="15">15 mm</option>
+                      </select>
+                    </label>
+
+                    <div className="field pdf-orientation-field">
+                      <span>Orientation</span>
+                      <div
+                        className="seg-toggle seg-toggle-3"
+                        role="group"
+                        aria-label="PDF orientation"
+                      >
+                        {(["auto", "portrait", "landscape"] as const).map(opt => (
+                          <button
+                            key={opt}
+                            type="button"
+                            className={pdfOrientation === opt ? "active" : undefined}
+                            aria-pressed={pdfOrientation === opt}
+                            disabled={exporting}
+                            onClick={() => setPdfOrientation(opt)}
+                          >
+                            {opt === "auto" ? "Auto" : opt === "portrait" ? "Portrait" : "Landscape"}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 <div className="modal-dims-block">
                   <div className="modal-dims-header">
@@ -1458,6 +1585,7 @@ export function ExportModal({
                   <option value="image/jpeg">JPEG (Smallest photos)</option>
                   <option value="image/webp">WebP (Modern · Alpha)</option>
                   <option value="image/avif">AVIF (Smallest · Alpha)</option>
+                  <option value="application/pdf">PDF (Print Document)</option>
                 </select>
                 {showWebpPrintHint && (
                   <span className="field-hint">
@@ -1553,7 +1681,9 @@ export function ExportModal({
               </select>
               {!targetSizeSupported && (
                 <span className="field-hint">
-                  Lossless PNG does not support size limits. Switch to JPEG or WebP.
+                  {format === "application/pdf"
+                    ? "PDF documents do not support target file size limits."
+                    : "Lossless PNG does not support size limits. Switch to JPEG or WebP."}
                 </span>
               )}
             </label>
@@ -1569,7 +1699,9 @@ export function ExportModal({
               </select>
               {!transparencySupported && (
                 <span className="field-hint">
-                  JPEG does not support transparency. Transparent areas use a solid fill.
+                  {format === "application/pdf"
+                    ? "PDF pages flatten transparent areas against the selected background color."
+                    : "JPEG does not support transparency. Transparent areas use a solid fill."}
                 </span>
               )}
             </label>

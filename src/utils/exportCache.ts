@@ -1,5 +1,6 @@
 import type { AvifEncodingSpeed } from "./avifEncoder";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
+import type { PdfCanvasOptions } from "./pdfPackager";
 import { encodeCanvas, type EncodeCanvasOptions, type ExportFormat } from "./exportImage";
 
 export { encodeCanvas, type ExportFormat };
@@ -16,6 +17,7 @@ export interface EncodeExportParams extends PrepareCanvasParams {
   format: ExportFormat;
   quality: number;
   avifSpeed?: AvifEncodingSpeed;
+  pdfOptions?: PdfCanvasOptions;
 }
 
 export interface FittedExportParams extends EncodeExportParams {
@@ -77,7 +79,22 @@ interface EncodedBlobEntry extends PreparedCanvasKey {
   format: ExportFormat;
   effectiveQuality: number | undefined;
   effectiveAvifSpeed: AvifEncodingSpeed | undefined;
+  pdfKey: string;
   promise: Promise<Blob>;
+}
+
+function serializePdfOptionsKey(format: ExportFormat, pdfOptions?: PdfCanvasOptions): string {
+  if (format !== "application/pdf") return "";
+  return JSON.stringify([
+    pdfOptions?.pageSize ?? "a4",
+    pdfOptions?.orientation ?? "auto",
+    pdfOptions?.marginMm ?? 0,
+    pdfOptions?.dpi ?? null,
+    pdfOptions?.bgColor ?? "",
+    pdfOptions?.encoding ?? "auto",
+    pdfOptions?.showCaptions ?? false,
+    pdfOptions?.caption ?? ""
+  ]);
 }
 
 function normalizeCanvasKey(params: PrepareCanvasParams): PreparedCanvasKey {
@@ -160,13 +177,15 @@ export function createExportCache(deps: ExportCacheDeps = {}): ExportCache {
     const effectiveQuality = params.format === "image/png" ? undefined : params.quality / 100;
     const effectiveAvifSpeed =
       params.format === "image/avif" ? (params.avifSpeed ?? "balanced") : undefined;
+    const pdfKey = serializePdfOptionsKey(params.format, params.pdfOptions);
 
     if (
       blobEntry &&
       sameCanvasKey(blobEntry, key) &&
       blobEntry.format === params.format &&
       blobEntry.effectiveQuality === effectiveQuality &&
-      blobEntry.effectiveAvifSpeed === effectiveAvifSpeed
+      blobEntry.effectiveAvifSpeed === effectiveAvifSpeed &&
+      blobEntry.pdfKey === pdfKey
     ) {
       return blobEntry.promise;
     }
@@ -176,6 +195,8 @@ export function createExportCache(deps: ExportCacheDeps = {}): ExportCache {
     try {
       promise = effectiveAvifSpeed
         ? encode(canvas, params.format, effectiveQuality, { avifSpeed: effectiveAvifSpeed })
+        : params.format === "application/pdf"
+        ? encode(canvas, params.format, effectiveQuality, { pdf: params.pdfOptions })
         : encode(canvas, params.format, effectiveQuality);
     } catch (err) {
       return Promise.reject(err);
@@ -186,6 +207,7 @@ export function createExportCache(deps: ExportCacheDeps = {}): ExportCache {
       format: params.format,
       effectiveQuality,
       effectiveAvifSpeed,
+      pdfKey,
       promise
     };
     blobEntry = entry;
