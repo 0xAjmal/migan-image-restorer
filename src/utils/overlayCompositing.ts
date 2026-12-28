@@ -444,3 +444,117 @@ export async function compositeOverlaysSequentially(
 
   return out;
 }
+
+export interface LiveEditExportMaterializeOptions {
+  baseCanvas: HTMLCanvasElement;
+  buildBaseLayer: () => HTMLCanvasElement | null;
+  items: readonly OverlayItem[];
+  loadOverlaySource: (
+    item: OverlayItem
+  ) => Promise<{ source: CanvasImageSource; tempCanvas?: HTMLCanvasElement | null } | null>;
+  shouldCancel?: () => boolean;
+}
+
+export interface MaterializedEditExportResult {
+  canvas: HTMLCanvasElement;
+  owned: boolean;
+}
+
+/**
+ * Materializes a full-resolution live Edit canvas by running the synchronous
+ * Color & Tone / Geometry / Redact / Annotate base layer builder and then
+ * sequentially compositing any staged overlays at full resolution.
+ * Releases intermediate canvases and aborts cleanly if `shouldCancel` triggers.
+ */
+export async function materializeLiveEditExportCanvas(
+  options: LiveEditExportMaterializeOptions
+): Promise<MaterializedEditExportResult | null> {
+  const { baseCanvas, buildBaseLayer, items, loadOverlaySource, shouldCancel } = options;
+  if (shouldCancel?.()) return null;
+
+  const baseLayer = buildBaseLayer();
+  if (!baseLayer) return null;
+  const baseLayerOwned = baseLayer !== baseCanvas;
+
+  if (shouldCancel?.()) {
+    if (baseLayerOwned) releaseCanvas(baseLayer);
+    return null;
+  }
+
+  if (items.length === 0) {
+    return { canvas: baseLayer, owned: baseLayerOwned };
+  }
+
+  try {
+    const composited = await compositeOverlaysSequentially(baseLayer, items, async item => {
+      if (shouldCancel?.()) return null;
+      const loaded = await loadOverlaySource(item);
+      if (!loaded) return null;
+      if (shouldCancel?.()) {
+        if (loaded.tempCanvas) releaseCanvas(loaded.tempCanvas);
+        return null;
+      }
+      return loaded;
+    });
+    if (shouldCancel?.()) {
+      releaseCanvas(composited);
+      return null;
+    }
+    return { canvas: composited, owned: true };
+  } finally {
+    if (baseLayerOwned) {
+      releaseCanvas(baseLayer);
+    }
+  }
+}
+
+export interface OverlayImportOutcome {
+  status: "ready" | "error";
+  message: string;
+}
+
+/**
+ * Resolves the workspace status and user-facing summary message after importing
+ * one or more foreground overlay files, ensuring partial failures recover status
+ * back to "ready" while reporting skipped files.
+ */
+export function resolveOverlayImportOutcome(
+  addedCount: number,
+  failedNames: readonly string[],
+  lastErrorMessage?: string | null
+): OverlayImportOutcome {
+  if (addedCount > 0) {
+    const layerWord = addedCount === 1 ? "overlay" : "overlays";
+    if (failedNames.length === 0) {
+      return {
+        status: "ready",
+        message: `Added ${addedCount} foreground ${layerWord}. Drag handles to position, then click Apply Overlay.`
+      };
+    }
+    if (failedNames.length === 1) {
+      return {
+        status: "ready",
+        message: `Added ${addedCount} foreground ${layerWord}; skipped "${failedNames[0]}" (could not decode).`
+      };
+    }
+    return {
+      status: "ready",
+      message: `Added ${addedCount} foreground ${layerWord}; skipped ${failedNames.length} unreadable files.`
+    };
+  }
+
+  if (failedNames.length > 1) {
+    return {
+      status: "error",
+      message: `Could not decode ${failedNames.length} overlay files.`
+    };
+  }
+  return {
+    status: "error",
+    message:
+      lastErrorMessage ||
+      (failedNames.length === 1
+        ? `Could not decode overlay "${failedNames[0]}".`
+        : "Could not decode overlay image.")
+  };
+}

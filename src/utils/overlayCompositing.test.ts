@@ -7,11 +7,13 @@ import {
   createInitialOverlayPlacement,
   hitTestOverlay,
   mapBlendModeToCompositeOp,
+  materializeLiveEditExportCanvas,
   moveOverlayItem,
   normalizeRotationDeg,
   renderOverlaysToContext,
   reorderOverlayItem,
   resizeOverlayItem,
+  resolveOverlayImportOutcome,
   rotateOverlayItem,
   type OverlayItem
 } from "./overlayCompositing";
@@ -172,5 +174,167 @@ describe("overlayCompositing", () => {
     expect(ctx.rotate).toHaveBeenCalledTimes(1);
     expect(ctx.save).toHaveBeenCalledTimes(2);
     expect(ctx.restore).toHaveBeenCalledTimes(2);
+  });
+
+  it("materializes unified live Edit export canvas with sequential overlay decoding, proxy fallback, and intermediate cleanup", async () => {
+    const drawLog: CanvasImageSource[] = [];
+    const createdCanvases: Array<{ width: number; height: number; getContext: () => unknown }> = [];
+    const origDocument = globalThis.document;
+    const makeFakeCanvas = (width: number, height: number) => {
+      const ctx = {
+        globalAlpha: 1,
+        globalCompositeOperation: "source-over" as GlobalCompositeOperation,
+        save: vi.fn(),
+        restore: vi.fn(),
+        translate: vi.fn(),
+        rotate: vi.fn(),
+        scale: vi.fn(),
+        drawImage: vi.fn((src: CanvasImageSource) => {
+          drawLog.push(src);
+        })
+      };
+      const canvas = {
+        width,
+        height,
+        getContext: vi.fn(() => ctx)
+      };
+      return canvas;
+    };
+
+    (globalThis as unknown as { document: { createElement: (tag: string) => unknown } }).document = {
+      createElement: (tag: string) => {
+        if (tag !== "canvas") throw new Error(`Unexpected tag: ${tag}`);
+        const c = makeFakeCanvas(0, 0);
+        createdCanvases.push(c);
+        return c;
+      }
+    };
+
+    try {
+      const baseCanvas = makeFakeCanvas(800, 600) as unknown as HTMLCanvasElement;
+      const adjustedIntermediate = makeFakeCanvas(800, 600) as unknown as HTMLCanvasElement;
+      const fullResTemp1 = makeFakeCanvas(1600, 800) as unknown as HTMLCanvasElement;
+      const proxyFallback2 = makeFakeCanvas(512, 256) as unknown as HTMLCanvasElement;
+
+      const items = [
+        makeOverlay({ id: "ov-full", opacity: 100, blendMode: "normal" }),
+        makeOverlay({ id: "ov-proxy", opacity: 75, blendMode: "multiply" })
+      ];
+
+      const loadOrder: string[] = [];
+      const result = await materializeLiveEditExportCanvas({
+        baseCanvas,
+        buildBaseLayer: () => adjustedIntermediate,
+        items,
+        loadOverlaySource: async item => {
+          loadOrder.push(item.id);
+          if (item.id === "ov-full") {
+            return { source: fullResTemp1, tempCanvas: fullResTemp1 };
+          }
+          // Simulate proxyCanvas fallback when full-res decode fails
+          return { source: proxyFallback2, tempCanvas: null };
+        }
+      });
+
+      expect(result).not.toBeNull();
+      expect(result?.owned).toBe(true);
+      expect(result?.canvas).toBe(createdCanvases[0]);
+      expect(loadOrder).toEqual(["ov-full", "ov-proxy"]);
+      // Base layer drawn first, then overlay 1 (full-res), then overlay 2 (proxy fallback)
+      expect(drawLog).toEqual([adjustedIntermediate, fullResTemp1, proxyFallback2]);
+      // Sequential temp canvas and intermediate Color & Tone/Geometry/Redact canvas released
+      expect(fullResTemp1.width).toBe(0);
+      expect(fullResTemp1.height).toBe(0);
+      expect(adjustedIntermediate.width).toBe(0);
+      expect(adjustedIntermediate.height).toBe(0);
+      // Proxy canvas must NOT be released by export
+      expect(proxyFallback2.width).toBe(512);
+      expect(proxyFallback2.height).toBe(256);
+    } finally {
+      (globalThis as unknown as { document: typeof origDocument }).document = origDocument;
+    }
+  });
+
+  it("aborts stale live export materialization on cancellation and releases temporary canvases", async () => {
+    const createdCanvases: Array<{ width: number; height: number }> = [];
+    const origDocument = globalThis.document;
+    const makeFakeCanvas = (width: number, height: number) => ({
+      width,
+      height,
+      getContext: vi.fn(() => ({
+        globalAlpha: 1,
+        globalCompositeOperation: "source-over" as GlobalCompositeOperation,
+        save: vi.fn(),
+        restore: vi.fn(),
+        translate: vi.fn(),
+        rotate: vi.fn(),
+        scale: vi.fn(),
+        drawImage: vi.fn()
+      }))
+    });
+
+    (globalThis as unknown as { document: { createElement: (tag: string) => unknown } }).document = {
+      createElement: () => {
+        const c = makeFakeCanvas(0, 0);
+        createdCanvases.push(c);
+        return c;
+      }
+    };
+
+    try {
+      const baseCanvas = makeFakeCanvas(400, 300) as unknown as HTMLCanvasElement;
+      const intermediate = makeFakeCanvas(400, 300) as unknown as HTMLCanvasElement;
+      const decoded1 = makeFakeCanvas(800, 600) as unknown as HTMLCanvasElement;
+      let cancelled = false;
+      const loadSpy = vi.fn(async (item: OverlayItem) => {
+        if (item.id === "ov-1") {
+          cancelled = true; // Simulate modal close / overlay edit mid-decode
+          return { source: decoded1, tempCanvas: decoded1 };
+        }
+        return null;
+      });
+
+      const result = await materializeLiveEditExportCanvas({
+        baseCanvas,
+        buildBaseLayer: () => intermediate,
+        items: [makeOverlay({ id: "ov-1" }), makeOverlay({ id: "ov-2" })],
+        loadOverlaySource: loadSpy,
+        shouldCancel: () => cancelled
+      });
+
+      expect(result).toBeNull();
+      // Second overlay should never be decoded once cancelled
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+      // All temporary canvases (decoded layer, output canvas, intermediate) released
+      expect(decoded1.width).toBe(0);
+      expect(createdCanvases[0].width).toBe(0);
+      expect(intermediate.width).toBe(0);
+    } finally {
+      (globalThis as unknown as { document: typeof origDocument }).document = origDocument;
+    }
+  });
+
+  it("resolves overlay import outcomes cleanly across full success, partial failure, and total failure", () => {
+    const allOk = resolveOverlayImportOutcome(2, []);
+    expect(allOk.status).toBe("ready");
+    expect(allOk.message).toContain("Added 2 foreground overlays");
+
+    const oneBadOneGood = resolveOverlayImportOutcome(1, ["corrupt.png"], "Decode failed");
+    expect(oneBadOneGood.status).toBe("ready");
+    expect(oneBadOneGood.message).toContain("Added 1 foreground overlay");
+    expect(oneBadOneGood.message).toContain('skipped "corrupt.png"');
+
+    const twoBadOneGood = resolveOverlayImportOutcome(2, ["bad1.png", "bad2.png"]);
+    expect(twoBadOneGood.status).toBe("ready");
+    expect(twoBadOneGood.message).toContain("Added 2 foreground overlays");
+    expect(twoBadOneGood.message).toContain("skipped 2 unreadable files");
+
+    const allBadSingle = resolveOverlayImportOutcome(0, ["broken.png"], "Invalid PNG header");
+    expect(allBadSingle.status).toBe("error");
+    expect(allBadSingle.message).toBe("Invalid PNG header");
+
+    const allBadMulti = resolveOverlayImportOutcome(0, ["a.png", "b.png"]);
+    expect(allBadMulti.status).toBe("error");
+    expect(allBadMulti.message).toContain("Could not decode 2 overlay files");
   });
 });

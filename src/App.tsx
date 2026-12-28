@@ -149,12 +149,15 @@ import {
   computeOverlayProxyDimensions,
   createInitialOverlayPlacement,
   hitTestOverlay,
+  materializeLiveEditExportCanvas as materializeLiveEditExportWithOverlays,
   moveOverlayItem,
   renderOverlaySelectionHandles,
   renderOverlaysToContext,
   reorderOverlayItem,
   resizeOverlayItem,
+  resolveOverlayImportOutcome,
   rotateOverlayItem,
+  type MaterializedEditExportResult,
   type OverlayBlendMode,
   type OverlayHandle,
   type OverlayItem
@@ -288,6 +291,8 @@ import {
   type FaceRestoreTarget
 } from "./utils/faceRestore";
 import {
+  discardEditDraftStages,
+  executeApplyAndSwitch,
   getWorkspaceReadyMessage,
   getWorkspaceTabLabel,
   inspectWorkspaceDraft,
@@ -1315,6 +1320,16 @@ export default function App() {
     | { mode: "rotate"; id: string; startPoint: Point; origItem: OverlayItem }
     | null
   >(null);
+  const [liveEditExportCanvas, setLiveEditExportCanvas] = useState<HTMLCanvasElement | null>(null);
+  const liveEditExportCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  liveEditExportCanvasRef.current = liveEditExportCanvas;
+  const liveEditExportReqIdRef = useRef(0);
+  const materializeLiveEditExportCanvasRef = useRef<
+    (shouldCancel?: () => boolean) => Promise<MaterializedEditExportResult | null>
+  >(async () => null);
+  const editPreOverlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editPreOverlayMetaRef = useRef<{ baseWidth: number; baseHeight: number; activeGeo: boolean } | null>(null);
+  const redactPreviewScratchRef = useRef<HTMLCanvasElement | null>(null);
 
   // Collage workspace states
   const [collageItems, setCollageItems] = useState<CollageWorkspaceItem[]>([]);
@@ -1369,7 +1384,13 @@ export default function App() {
   // Edit Redact states
   const [redactTool, setRedactTool] = useState<RedactTool>("box");
   const [redactStyle, setRedactStyle] = useState<RedactStyle>("pixelate");
+  const redactStyleRef = useRef<RedactStyle>(redactStyle);
+  redactStyleRef.current = redactStyle;
   const [redactStrength, setRedactStrength] = useState(18);
+  const redactStrengthRef = useRef<number>(redactStrength);
+  redactStrengthRef.current = redactStrength;
+  const editShowBeforeRef = useRef<boolean>(editShowBefore);
+  editShowBeforeRef.current = editShowBefore;
   const [redactBrushSize, setRedactBrushSize] = useState(32);
   const [redactRegions, setRedactRegions] = useState<RedactionRegion[]>([]);
   const redactRegionsRef = useRef<RedactionRegion[]>([]);
@@ -1772,6 +1793,7 @@ export default function App() {
   const clearEditPreviewCanvas = useCallback(() => {
     geometryPreviewEpochRef.current += 1;
     pendingGeometryPreviewRef.current = null;
+    editPreOverlayMetaRef.current = null;
     const preview = previewCanvas.current;
     if (!preview) return;
     const ctx = preview.getContext("2d");
@@ -2361,6 +2383,11 @@ export default function App() {
         URL.revokeObjectURL(asset.thumbUrl);
       }
       overlayAssetsRef.current.clear();
+      liveEditExportReqIdRef.current += 1;
+      setLiveEditExportCanvas(prev => {
+        if (prev) releaseCanvas(prev);
+        return null;
+      });
       annotateItemsRef.current = [];
       setAnnotateItems([]);
       annotateSelectedIdRef.current = null;
@@ -2703,6 +2730,77 @@ export default function App() {
         currentPreview.width = baseWidth;
         currentPreview.height = baseHeight;
       }
+
+      // Layer 4: Apply active redactions on the proxy-resolution preview before overlays
+      let preOverlaySource = finalPreview;
+      const activeRedactRegions = editShowBeforeRef.current
+        ? []
+        : redactRegionsRef.current.filter(r => r.active);
+      if (activeRedactRegions.length > 0 && finalPreview.width > 0 && finalPreview.height > 0) {
+        const srcCtx = finalPreview.getContext("2d", { willReadFrequently: true });
+        if (srcCtx) {
+          const proxyW = finalPreview.width;
+          const proxyH = finalPreview.height;
+          let scratch = redactPreviewScratchRef.current;
+          if (!scratch) {
+            scratch = document.createElement("canvas");
+            redactPreviewScratchRef.current = scratch;
+          }
+          if (scratch.width !== proxyW || scratch.height !== proxyH) {
+            scratch.width = proxyW;
+            scratch.height = proxyH;
+          }
+          const scratchCtx = scratch.getContext("2d", { willReadFrequently: true });
+          if (scratchCtx) {
+            const scaleX = proxyW / Math.max(1, baseWidth);
+            const scaleY = proxyH / Math.max(1, baseHeight);
+            const proxyScale = Math.min(scaleX, scaleY);
+            const scaledRegions = scaleRedactionRegionsForProxy(
+              activeRedactRegions,
+              scaleX,
+              scaleY,
+              proxyW,
+              proxyH
+            );
+            const scaledStrength = scaleRedactStrengthForProxy(
+              redactStyleRef.current,
+              redactStrengthRef.current,
+              proxyScale
+            );
+            const srcRgba = srcCtx.getImageData(0, 0, proxyW, proxyH).data;
+            const redacted = applyRedactionsToRgba(
+              srcRgba,
+              proxyW,
+              proxyH,
+              scaledRegions,
+              redactStyleRef.current,
+              scaledStrength
+            );
+            scratchCtx.putImageData(new ImageData(redacted, proxyW, proxyH), 0, 0);
+            preOverlaySource = scratch;
+          }
+        }
+      }
+
+      // Cache the pre-overlay composite so 60fps overlay dragging does not recompute Color & Tone / Geometry / Redact
+      let preCache = editPreOverlayCanvasRef.current;
+      if (!preCache) {
+        preCache = document.createElement("canvas");
+        editPreOverlayCanvasRef.current = preCache;
+      }
+      if (preCache.width !== preOverlaySource.width || preCache.height !== preOverlaySource.height) {
+        preCache.width = preOverlaySource.width;
+        preCache.height = preOverlaySource.height;
+      }
+      const cacheCtx = preCache.getContext("2d");
+      if (cacheCtx) {
+        cacheCtx.clearRect(0, 0, preCache.width, preCache.height);
+        cacheCtx.drawImage(preOverlaySource, 0, 0);
+        editPreOverlayMetaRef.current = { baseWidth, baseHeight, activeGeo };
+      } else {
+        editPreOverlayMetaRef.current = null;
+      }
+
       const pCtx = currentPreview.getContext("2d", { willReadFrequently: true })!;
       pCtx.imageSmoothingEnabled = true;
       pCtx.imageSmoothingQuality = "high";
@@ -2711,19 +2809,19 @@ export default function App() {
       if (activeGeo) {
         // Aspect-fit centered inside previewCanvas so non-uniform inscribed crops and expanded boxes never distort
         const fitScale = Math.min(
-          currentPreview.width / Math.max(1, finalPreview.width),
-          currentPreview.height / Math.max(1, finalPreview.height)
+          currentPreview.width / Math.max(1, preOverlaySource.width),
+          currentPreview.height / Math.max(1, preOverlaySource.height)
         );
-        const drawW = finalPreview.width * fitScale;
-        const drawH = finalPreview.height * fitScale;
+        const drawW = preOverlaySource.width * fitScale;
+        const drawH = preOverlaySource.height * fitScale;
         const drawX = (currentPreview.width - drawW) / 2;
         const drawY = (currentPreview.height - drawH) / 2;
         pCtx.drawImage(
-          finalPreview,
+          preOverlaySource,
           0,
           0,
-          finalPreview.width,
-          finalPreview.height,
+          preOverlaySource.width,
+          preOverlaySource.height,
           drawX,
           drawY,
           drawW,
@@ -2731,15 +2829,24 @@ export default function App() {
         );
       } else {
         pCtx.drawImage(
-          finalPreview,
+          preOverlaySource,
           0,
           0,
-          finalPreview.width,
-          finalPreview.height,
+          preOverlaySource.width,
+          preOverlaySource.height,
           0,
           0,
           currentPreview.width,
           currentPreview.height
+        );
+      }
+
+      // Layer 5: Staged Image Overlays composited on top regardless of activeEditSection
+      if (!editShowBeforeRef.current && overlayItemsRef.current.length > 0) {
+        renderOverlaysToContext(
+          pCtx,
+          overlayItemsRef.current,
+          item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null
         );
       }
     },
@@ -2803,7 +2910,7 @@ export default function App() {
     }
   }, [drawGeometryResultToPreview, getGeometryPreviewScratch, runGeometryWorkerWarp]);
 
-  // Live preview of ALL Edit adjustments and Geometry transforms on a dedicated non-destructive preview canvas layer
+  // Unified deterministic Edit preview pass: Committed Base -> Color & Tone -> Geometry -> Redact -> Staged Image Overlays
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) {
       cancelPreviewFrame();
@@ -2818,8 +2925,10 @@ export default function App() {
 
     const activeAdj = !isDefaultAdj(adj) && !editShowBefore;
     const activeGeo = hasGeometryDraft && !geometryShowBefore;
+    const activeRedact = !editShowBefore && redactRegions.some(r => r.active);
+    const activeOverlay = !editShowBefore && overlayItems.length > 0;
 
-    if (!activeAdj && !activeGeo) {
+    if (!activeAdj && !activeGeo && !activeRedact && !activeOverlay) {
       clearEditPreviewCanvas();
       const stage = stageRef.current;
       const { width, height } = computePreviewProxyDimensions(
@@ -2852,6 +2961,39 @@ export default function App() {
         stage?.clientHeight,
         window.devicePixelRatio || 1
       );
+
+      if (!activeAdj && !activeGeo && !activeRedact && activeOverlay) {
+        geometryPreviewEpochRef.current += 1;
+        pendingGeometryPreviewRef.current = null;
+        editPreOverlayMetaRef.current = null;
+        if (!previewCtxRef.current) {
+          previewCtxRef.current = createPreviewAdjustmentContext();
+        }
+        previewCtxRef.current.syncSource(currentState.canvas, width, height);
+        const baseBuf = previewCtxRef.current.baseBuffer;
+        setHistogram(baseBuf ? computeHistogram(baseBuf) : null);
+
+        if (
+          currentPreview.width !== currentState.canvas.width ||
+          currentPreview.height !== currentState.canvas.height
+        ) {
+          currentPreview.width = currentState.canvas.width;
+          currentPreview.height = currentState.canvas.height;
+        }
+        const pCtx = currentPreview.getContext("2d", { willReadFrequently: true });
+        if (pCtx) {
+          pCtx.imageSmoothingEnabled = true;
+          pCtx.imageSmoothingQuality = "high";
+          pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
+          pCtx.drawImage(currentState.canvas, 0, 0);
+          renderOverlaysToContext(
+            pCtx,
+            overlayItemsRef.current,
+            item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null
+          );
+        }
+        return;
+      }
 
       let sourceForGeo: HTMLCanvasElement | null = null;
       let geoSourceKey = `preview:${docVersion}:${width}x${height}`;
@@ -3010,12 +3152,21 @@ export default function App() {
     docVersion,
     maskVersion,
     lutCacheVersion,
+    redactRegions,
+    redactStyle,
+    redactStrength,
+    overlayItems,
     cancelPreviewFrame,
     clearEditPreviewCanvas,
     drawGeometryResultToPreview,
     flushPendingGeometryPreview,
     getGeometryPreviewScratch
   ]);
+
+  // Cancel any in-flight live export materialization whenever staged overlays change
+  useEffect(() => {
+    liveEditExportReqIdRef.current += 1;
+  }, [overlayItems]);
 
   // Hydrate persistent IndexedDB 3D LUT library into synchronous memory cache on startup
   useEffect(() => {
@@ -3565,6 +3716,25 @@ export default function App() {
       geometryWorkerRef.current = null;
       beforeCanvasRef.current = null;
       setResultCanvas(null);
+      liveEditExportReqIdRef.current += 1;
+      if (liveEditExportCanvasRef.current) {
+        releaseCanvas(liveEditExportCanvasRef.current);
+        liveEditExportCanvasRef.current = null;
+      }
+      if (editPreOverlayCanvasRef.current) {
+        releaseCanvas(editPreOverlayCanvasRef.current);
+        editPreOverlayCanvasRef.current = null;
+      }
+      editPreOverlayMetaRef.current = null;
+      if (redactPreviewScratchRef.current) {
+        releaseCanvas(redactPreviewScratchRef.current);
+        redactPreviewScratchRef.current = null;
+      }
+      for (const asset of overlayAssetsRef.current.values()) {
+        releaseCanvas(asset.proxyCanvas);
+        URL.revokeObjectURL(asset.thumbUrl);
+      }
+      overlayAssetsRef.current.clear();
       for (const item of batchItemsRef.current) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.outputThumbnailUrl) URL.revokeObjectURL(item.outputThumbnailUrl);
@@ -3600,6 +3770,36 @@ export default function App() {
     if (workspace === "edit" && !showResult && hasGeometryDraft && !geometryShowBefore && edgeFill === "ai-fill") {
       setMessage("AI Fill corner inpainting requires clicking Apply in Rotate & Perspective first; direct export leaves exposed corners transparent.");
     }
+    if (workspace === "edit" && !showResult && !editShowBeforeRef.current && overlayItemsRef.current.length > 0) {
+      const reqId = ++liveEditExportReqIdRef.current;
+      void (async () => {
+        try {
+          const result = await materializeLiveEditExportCanvasRef.current(
+            () => liveEditExportReqIdRef.current !== reqId
+          );
+          if (liveEditExportReqIdRef.current !== reqId) {
+            if (result?.owned) releaseCanvas(result.canvas);
+            return;
+          }
+          if (!result) return;
+          setLiveEditExportCanvas(prev => {
+            if (prev && prev !== result.canvas) releaseCanvas(prev);
+            return result.canvas;
+          });
+          setShowExport(true);
+        } catch (error) {
+          if (liveEditExportReqIdRef.current !== reqId) return;
+          setStatus("error");
+          setMessage(error instanceof Error ? error.message : "Could not prepare full-resolution overlay export.");
+        }
+      })();
+      return;
+    }
+    liveEditExportReqIdRef.current += 1;
+    setLiveEditExportCanvas(prev => {
+      if (prev) releaseCanvas(prev);
+      return null;
+    });
     setShowExport(true);
   }, [
     workspace,
@@ -5069,12 +5269,28 @@ export default function App() {
     return imageCanvas.current;
   }
 
+  async function getActiveStudioCanvasAsync(): Promise<MaterializedEditExportResult | null> {
+    if (workspace === "edit" && !showResult && !editShowBeforeRef.current && overlayItemsRef.current.length > 0) {
+      return materializeLiveEditExportCanvasRef.current();
+    }
+    const targetCanvas = getActiveStudioCanvas();
+    if (!targetCanvas) return null;
+    const base = docStatesRef.current[docStateIdxRef.current]?.canvas;
+    const owned =
+      targetCanvas !== base &&
+      targetCanvas !== imageCanvas.current &&
+      targetCanvas !== resultCanvasRef.current &&
+      targetCanvas !== cutoutPreviewCanvasRef.current;
+    return { canvas: targetCanvas, owned };
+  }
+
   async function copyActiveImage(sourceLabel?: string) {
     if (busy || !fileName) return;
-    const targetCanvas = getActiveStudioCanvas();
-    if (!targetCanvas) return;
+    let materialized: MaterializedEditExportResult | null = null;
     try {
-      await writeCanvasToClipboard(targetCanvas);
+      materialized = await getActiveStudioCanvasAsync();
+      if (!materialized) return;
+      await writeCanvasToClipboard(materialized.canvas);
       setStatus("ready");
       setMessage(sourceLabel ? `${sourceLabel} copied to clipboard as PNG.` : "Copied image to clipboard as PNG.");
       if (copyConfirmTimerRef.current !== null) {
@@ -5088,16 +5304,21 @@ export default function App() {
     } catch (error) {
       setStatus("error");
       setMessage(getClipboardErrorMessage(error, "Could not copy image to clipboard. Use Export to save a file."));
+    } finally {
+      if (materialized?.owned) {
+        releaseCanvas(materialized.canvas);
+      }
     }
   }
 
   async function handleAddStudioToBatch() {
     if (busy || batchRunning || addingToBatch || !fileName) return;
-    const targetCanvas = getActiveStudioCanvas();
-    if (!targetCanvas || targetCanvas.width === 0 || targetCanvas.height === 0) return;
     setAddingToBatch(true);
+    let materialized: MaterializedEditExportResult | null = null;
     try {
-      const blob = await canvasToBlob(targetCanvas, "image/png");
+      materialized = await getActiveStudioCanvasAsync();
+      if (!materialized || materialized.canvas.width === 0 || materialized.canvas.height === 0) return;
+      const blob = await canvasToBlob(materialized.canvas, "image/png");
       const batchFile = new File([blob], buildStudioBatchFilename(fileName), {
         type: "image/png"
       });
@@ -5110,6 +5331,9 @@ export default function App() {
           : "Could not add the current Studio image to the batch queue."
       );
     } finally {
+      if (materialized?.owned) {
+        releaseCanvas(materialized.canvas);
+      }
       setAddingToBatch(false);
     }
   }
@@ -5127,6 +5351,8 @@ export default function App() {
     }
 
     const added: OverlayItem[] = [];
+    const failedNames: string[] = [];
+    let lastErrorMessage: string | null = null;
     for (const file of files) {
       let decoded: HTMLCanvasElement | null = null;
       try {
@@ -5173,8 +5399,8 @@ export default function App() {
         });
       } catch (err) {
         if (decoded) releaseCanvas(decoded);
-        setStatus("error");
-        setMessage(err instanceof Error ? err.message : `Could not decode overlay "${file.name}".`);
+        failedNames.push(file.name || "overlay");
+        lastErrorMessage = err instanceof Error ? err.message : `Could not decode overlay "${file.name}".`;
       }
     }
 
@@ -5185,8 +5411,11 @@ export default function App() {
       setOverlayItems(next);
       overlaySelectedIdRef.current = newestId;
       setOverlaySelectedId(newestId);
-      setMessage(`Added ${added.length} foreground ${added.length === 1 ? "overlay" : "overlays"}. Drag handles to position, then click Apply Overlay.`);
     }
+
+    const outcome = resolveOverlayImportOutcome(added.length, failedNames, lastErrorMessage);
+    setStatus(outcome.status);
+    setMessage(outcome.message);
   }
 
   const addOverlayFilesRef = useRef(addOverlayFiles);
@@ -5238,6 +5467,11 @@ export default function App() {
 
   function cancelOverlayStage() {
     overlayDragRef.current = null;
+    liveEditExportReqIdRef.current += 1;
+    setLiveEditExportCanvas(prev => {
+      if (prev) releaseCanvas(prev);
+      return null;
+    });
     for (const asset of overlayAssetsRef.current.values()) {
       releaseCanvas(asset.proxyCanvas);
       URL.revokeObjectURL(asset.thumbUrl);
@@ -5247,7 +5481,7 @@ export default function App() {
     setOverlayItems([]);
     overlaySelectedIdRef.current = null;
     setOverlaySelectedId(null);
-    if (isDefaultAdj(adj)) {
+    if (isDefaultAdj(adj) && !hasGeometryDraft && !redactRegionsRef.current.some(r => r.active)) {
       clearEditPreviewCanvas();
     }
     const overlay = overlayCanvas.current;
@@ -7285,38 +7519,67 @@ export default function App() {
     deleteRedaction: deleteSelectedRedaction
   };
 
-  const renderImageOverlayStage = useCallback((items: readonly OverlayItem[], selectedId: string | null) => {
-    const pCanvas = previewCanvas.current;
-    const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
-    if (pCanvas && base && base.width > 0 && base.height > 0) {
-      if (items.length > 0) {
-        if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
-          pCanvas.width = base.width;
-          pCanvas.height = base.height;
+  const renderImageOverlayStage = useCallback(
+    (items: readonly OverlayItem[], selectedId: string | null, options?: { paintPreview?: boolean }) => {
+      if (options?.paintPreview && !editShowBeforeRef.current) {
+        const pCanvas = previewCanvas.current;
+        const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+        if (pCanvas && base && base.width > 0 && base.height > 0 && items.length > 0) {
+          if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
+            pCanvas.width = base.width;
+            pCanvas.height = base.height;
+          }
+          const pctx = pCanvas.getContext("2d");
+          if (pctx) {
+            pctx.imageSmoothingEnabled = true;
+            pctx.imageSmoothingQuality = "high";
+            pctx.clearRect(0, 0, pCanvas.width, pCanvas.height);
+            const preCache = editPreOverlayCanvasRef.current;
+            const preMeta = editPreOverlayMetaRef.current;
+            if (
+              preCache &&
+              preMeta &&
+              preMeta.baseWidth === base.width &&
+              preMeta.baseHeight === base.height &&
+              preCache.width > 0 &&
+              preCache.height > 0
+            ) {
+              if (preMeta.activeGeo) {
+                const fitScale = Math.min(
+                  pCanvas.width / Math.max(1, preCache.width),
+                  pCanvas.height / Math.max(1, preCache.height)
+                );
+                const drawW = preCache.width * fitScale;
+                const drawH = preCache.height * fitScale;
+                const drawX = (pCanvas.width - drawW) / 2;
+                const drawY = (pCanvas.height - drawH) / 2;
+                pctx.drawImage(preCache, 0, 0, preCache.width, preCache.height, drawX, drawY, drawW, drawH);
+              } else {
+                pctx.drawImage(preCache, 0, 0, preCache.width, preCache.height, 0, 0, pCanvas.width, pCanvas.height);
+              }
+            } else {
+              pctx.drawImage(base, 0, 0);
+            }
+            renderOverlaysToContext(pctx, items, item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null);
+          }
         }
-        const pctx = pCanvas.getContext("2d");
-        if (pctx) {
-          pctx.clearRect(0, 0, pCanvas.width, pCanvas.height);
-          pctx.drawImage(base, 0, 0);
-          renderOverlaysToContext(pctx, items, item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null);
-        }
-      } else if (isDefaultAdj(adj)) {
-        pCanvas.getContext("2d")?.clearRect(0, 0, pCanvas.width, pCanvas.height);
       }
-    }
 
-    const overlay = overlayCanvas.current;
-    if (!overlay) return;
-    const octx = overlay.getContext("2d");
-    if (!octx) return;
-    octx.clearRect(0, 0, overlay.width, overlay.height);
-    if (selectedId) {
-      const sel = items.find(i => i.id === selectedId);
-      if (sel) {
-        renderOverlaySelectionHandles(octx, sel, getOverlayRenderedScale());
+      if (!canOverlay) return;
+      const overlay = overlayCanvas.current;
+      if (!overlay) return;
+      const octx = overlay.getContext("2d");
+      if (!octx) return;
+      octx.clearRect(0, 0, overlay.width, overlay.height);
+      if (selectedId) {
+        const sel = items.find(i => i.id === selectedId);
+        if (sel) {
+          renderOverlaySelectionHandles(octx, sel, getOverlayRenderedScale());
+        }
       }
-    }
-  }, [adj, getOverlayRenderedScale]);
+    },
+    [canOverlay, getOverlayRenderedScale]
+  );
 
   useEffect(() => {
     if (canOverlay) {
@@ -7342,86 +7605,6 @@ export default function App() {
     renderAnnotateOverlay,
     renderRedactOverlayCanvas
   ]);
-
-  useEffect(() => {
-    if (!canRedact) return;
-    const activeRegions = redactRegions.filter(r => r.active);
-    const pCanvas = previewCanvas.current;
-    const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
-    if (!pCanvas || !base || base.width <= 0 || base.height <= 0) return;
-    if (activeRegions.length === 0) {
-      if (isDefaultAdj(adjRef.current)) {
-        const pctx = pCanvas.getContext("2d");
-        pctx?.clearRect(0, 0, pCanvas.width, pCanvas.height);
-      }
-      return;
-    }
-    const raf = requestAnimationFrame(() => {
-      const stage = stageRef.current;
-      const { width: proxyW, height: proxyH } = computePreviewProxyDimensions(
-        base.width,
-        base.height,
-        stage?.clientWidth,
-        stage?.clientHeight,
-        window.devicePixelRatio || 1
-      );
-
-      let cached = redactProxySourceRef.current;
-      if (
-        !cached ||
-        cached.docVersion !== docVersion ||
-        cached.width !== proxyW ||
-        cached.height !== proxyH
-      ) {
-        const proxyCanvas = document.createElement("canvas");
-        proxyCanvas.width = proxyW;
-        proxyCanvas.height = proxyH;
-        const proxyCtx = proxyCanvas.getContext("2d", { willReadFrequently: true });
-        if (!proxyCtx) return;
-        proxyCtx.imageSmoothingEnabled = true;
-        proxyCtx.imageSmoothingQuality = "high";
-        proxyCtx.drawImage(base, 0, 0, proxyW, proxyH);
-        const sourceRgba = proxyCtx.getImageData(0, 0, proxyW, proxyH).data;
-        cached = {
-          docVersion,
-          width: proxyW,
-          height: proxyH,
-          sourceRgba,
-          outputCanvas: proxyCanvas,
-          outputCtx: proxyCtx
-        };
-        redactProxySourceRef.current = cached;
-      }
-
-      const scaleX = proxyW / base.width;
-      const scaleY = proxyH / base.height;
-      const proxyScale = Math.min(scaleX, scaleY);
-      const scaledRegions = scaleRedactionRegionsForProxy(activeRegions, scaleX, scaleY, proxyW, proxyH);
-      const scaledStrength = scaleRedactStrengthForProxy(redactStyle, redactStrength, proxyScale);
-
-      const redacted = applyRedactionsToRgba(
-        cached.sourceRgba,
-        proxyW,
-        proxyH,
-        scaledRegions,
-        redactStyle,
-        scaledStrength
-      );
-      cached.outputCtx.putImageData(new ImageData(redacted, proxyW, proxyH), 0, 0);
-
-      if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
-        pCanvas.width = base.width;
-        pCanvas.height = base.height;
-      }
-      const pctx = pCanvas.getContext("2d");
-      if (!pctx) return;
-      pctx.imageSmoothingEnabled = true;
-      pctx.imageSmoothingQuality = "high";
-      pctx.clearRect(0, 0, pCanvas.width, pCanvas.height);
-      pctx.drawImage(cached.outputCanvas, 0, 0, proxyW, proxyH, 0, 0, pCanvas.width, pCanvas.height);
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [canRedact, redactRegions, redactStyle, redactStrength, docVersion]);
 
   cancelAccidentalStrokeRef.current = () => {
     drawingRef.current = false;
@@ -9519,7 +9702,7 @@ export default function App() {
       }
       const next = overlayItemsRef.current.map(i => (i.id === drag.id ? updated : i));
       overlayItemsRef.current = next;
-      renderImageOverlayStage(next, drag.id);
+      renderImageOverlayStage(next, drag.id, { paintPreview: true });
       return;
     }
 
@@ -10139,28 +10322,24 @@ export default function App() {
     switchWorkspace(targetTab);
   }
 
-  function handleApplyAndSwitch() {
+  async function handleApplyAndSwitch() {
     if (!pendingSwitch) return;
     const { targetTab, draft } = pendingSwitch;
     setPendingSwitch(null);
-    if (draft.kind === "comparison" || draft.kind === "cutout") {
-      useResultAsInput();
-    } else if (draft.kind === "crop") {
-      applyCrop();
-    } else if (draft.kind === "geometry") {
-      void applyGeometry();
-    } else if (draft.kind === "text") {
-      applyText();
-    } else if (draft.kind === "annotate") {
-      applyAnnotations();
-    } else if (draft.kind === "redact") {
-      applyRedactions();
-    } else if (draft.kind === "overlay") {
-      void applyOverlays();
-    } else if (draft.kind === "segment") {
-      applySegmentMask();
-    }
-    switchWorkspace(targetTab, { skipDraftCleanup: true });
+    await executeApplyAndSwitch(
+      draft.kind,
+      {
+        applyComparisonOrCutout: useResultAsInput,
+        applyCrop,
+        applyGeometry,
+        applyText,
+        applyAnnotate: applyAnnotations,
+        applyRedact: applyRedactions,
+        applyOverlay: applyOverlays,
+        applySegment: applySegmentMask
+      },
+      () => switchWorkspace(targetTab, { skipDraftCleanup: true })
+    );
   }
 
   function performWorkspaceSwitch(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
@@ -10172,6 +10351,11 @@ export default function App() {
 
     cancelPreviewFrame();
     clearEditPreviewCanvas();
+    liveEditExportReqIdRef.current += 1;
+    setLiveEditExportCanvas(prev => {
+      if (prev) releaseCanvas(prev);
+      return null;
+    });
 
     if (!options?.skipDraftCleanup) {
       if (workspace === "expand" && nextTab !== "expand") {
@@ -10221,12 +10405,14 @@ export default function App() {
       clearDustDraft(true);
     }
     if (!options?.skipDraftCleanup && workspace === "edit" && nextTab !== "edit") {
-      if (annotateItemsRef.current.length > 0) {
-        resetAnnotateStage();
-      }
-      if (redactRegionsRef.current.length > 0) {
-        resetRedactStage();
-      }
+      discardEditDraftStages({
+        hasAnnotate: annotateItemsRef.current.length > 0,
+        resetAnnotate: resetAnnotateStage,
+        hasRedact: redactRegionsRef.current.length > 0,
+        resetRedact: resetRedactStage,
+        hasOverlay: overlayItemsRef.current.length > 0 || overlayAssetsRef.current.size > 0,
+        cancelOverlay: cancelOverlayStage
+      });
     }
 
     setTextActive(false);
@@ -10786,10 +10972,10 @@ export default function App() {
     setMessage(`Frame applied (${out.width} × ${out.height} px).`);
   }
 
-  async function applyOverlays() {
+  async function applyOverlays(): Promise<boolean> {
     const base = getCommittedCanvas();
     const items = overlayItemsRef.current;
-    if (!base || items.length === 0 || overlayApplying) return;
+    if (!base || items.length === 0 || overlayApplying) return false;
     setOverlayApplying(true);
     try {
       const out = await compositeOverlaysSequentially(base, items, async item => {
@@ -10803,6 +10989,7 @@ export default function App() {
         }
       });
       const count = items.length;
+      liveEditExportReqIdRef.current += 1;
       clearEditPreviewCanvas();
       for (const asset of overlayAssetsRef.current.values()) {
         releaseCanvas(asset.proxyCanvas);
@@ -10825,9 +11012,11 @@ export default function App() {
         { preserveViewport: true }
       );
       setMessage(`Committed ${count} foreground ${count === 1 ? "overlay" : "overlays"} to Edit History.`);
+      return true;
     } catch (error) {
       setStatus("error");
       setMessage(error instanceof Error ? error.message : "Could not apply image overlays.");
+      return false;
     } finally {
       setOverlayApplying(false);
     }
@@ -13527,14 +13716,19 @@ export default function App() {
   const hasPendingEditAdjustments = Boolean(fileName) && !isDefaultAdj(adj);
   const hasGeometryPreview = workspace === "edit" && !showResult && hasGeometryDraft && !geometryShowBefore;
   const hasActiveRedactRegions = redactRegions.some(r => r.active);
-  const hasActiveOverlayPreview = canOverlay && overlayItems.length > 0;
-  const hasActiveRedactPreview = canRedact && hasActiveRedactRegions;
+  const hasActiveOverlayPreview =
+    workspace === "edit" && !showResult && !editShowBefore && overlayItems.length > 0;
+  const hasActiveRedactPreview =
+    workspace === "edit" && !showResult && !editShowBefore && hasActiveRedactRegions;
   const hasEditPreview =
     (workspace === "edit" && !showResult && (hasPendingEditAdjustments || hasActiveOverlayPreview || hasActiveRedactPreview) && !editShowBefore) ||
     hasGeometryPreview;
   const hasLiveEditOutput =
     hasEditPreview ||
-    (workspace === "edit" && !showResult && !editShowBefore && (hasActiveRedactRegions || annotateItems.length > 0));
+    (workspace === "edit" &&
+      !showResult &&
+      !editShowBefore &&
+      (hasActiveRedactRegions || annotateItems.length > 0 || overlayItems.length > 0));
 
   const buildLiveEditExportCanvas = useCallback((): HTMLCanvasElement | null => {
     const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
@@ -13557,21 +13751,27 @@ export default function App() {
         edgeFill
       });
       if (composed.valid) {
-        output = warpPerspectiveCanvas(
+        const warped = warpPerspectiveCanvas(
           output,
           composed.dstToSrc,
           composed.outWidth,
           composed.outHeight
         );
+        if (output !== base) releaseCanvas(output);
+        output = warped;
       }
     }
     if (editShowBefore) return output;
-    return compositeAnnotateAndRedactOnCanvas(output, {
+    const withAnnotateRedact = compositeAnnotateAndRedactOnCanvas(output, {
       redactRegions,
       redactStyle,
       redactStrength,
       annotateItems
     });
+    if (withAnnotateRedact !== output && output !== base) {
+      releaseCanvas(output);
+    }
+    return withAnnotateRedact;
   }, [
     hasPendingEditAdjustments,
     editShowBefore,
@@ -13591,6 +13791,32 @@ export default function App() {
     annotateItems
   ]);
 
+  const materializeLiveEditExportCanvas = useCallback(
+    async (shouldCancel?: () => boolean): Promise<MaterializedEditExportResult | null> => {
+      const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+      if (!base) return null;
+      const items = editShowBeforeRef.current ? [] : overlayItemsRef.current;
+      return materializeLiveEditExportWithOverlays({
+        baseCanvas: base,
+        buildBaseLayer: buildLiveEditExportCanvas,
+        items,
+        shouldCancel,
+        loadOverlaySource: async item => {
+          const asset = overlayAssetsRef.current.get(item.id);
+          if (!asset) return null;
+          try {
+            const fullDecoded = await decodeBlobToCanvas(asset.file);
+            return { source: fullDecoded, tempCanvas: fullDecoded };
+          } catch {
+            return { source: asset.proxyCanvas, tempCanvas: null };
+          }
+        }
+      });
+    },
+    [buildLiveEditExportCanvas]
+  );
+  materializeLiveEditExportCanvasRef.current = materializeLiveEditExportCanvas;
+
   const exportSource = useMemo(() => {
     if (workspace === "collage" && collageExportCanvas) {
       return collageExportCanvas;
@@ -13600,6 +13826,9 @@ export default function App() {
     }
     if (showResult && resultCanvasRef.current) {
       return resultCanvasRef.current;
+    }
+    if (workspace === "edit" && showExport && liveEditExportCanvas) {
+      return liveEditExportCanvas;
     }
     if (showExport && hasLiveEditOutput) {
       return buildLiveEditExportCanvas();
@@ -13611,6 +13840,7 @@ export default function App() {
     cutoutActive,
     showResult,
     showExport,
+    liveEditExportCanvas,
     hasLiveEditOutput,
     docVersion,
     maskVersion,
@@ -20114,6 +20344,11 @@ export default function App() {
             onMetadataPolicyChange={setMetadataPolicy}
             onClose={() => {
               setShowExport(false);
+              liveEditExportReqIdRef.current += 1;
+              setLiveEditExportCanvas(prev => {
+                if (prev) releaseCanvas(prev);
+                return null;
+              });
               setCollageExportCanvas(prev => {
                 if (prev) releaseCanvas(prev);
                 return null;
@@ -20150,7 +20385,9 @@ export default function App() {
           targetTab={pendingSwitch.targetTab}
           onStay={handleStayOnWorkspace}
           onDiscardAndSwitch={handleDiscardAndSwitch}
-          onApplyAndSwitch={handleApplyAndSwitch}
+          onApplyAndSwitch={() => {
+            void handleApplyAndSwitch();
+          }}
         />
       )}
 
