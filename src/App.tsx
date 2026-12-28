@@ -15049,7 +15049,7 @@ export default function App() {
 
         {workspace === "generate" && (
           <GenerateWorkspace
-            defaultEngine={engine}
+            engine={engine}
             onHandoffToWorkspace={(file, targetTab) => {
               if (openImage(file, false, targetTab)) {
                 applyWorkspaceHandoffTarget(targetTab);

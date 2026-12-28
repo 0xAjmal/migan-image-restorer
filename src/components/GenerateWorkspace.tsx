@@ -39,6 +39,7 @@ import {
 import { estimatePromptTokens } from "../utils/nitroLut";
 import { formatPrimaryShortcut } from "../utils/platform";
 import { embedPngParametersBlob } from "../utils/pngMetadata";
+import { GENERATE_COPY, RUNTIME_COPY, formatGenerateRuntimeStatus } from "../utils/uiCopy";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 
 export type GenerateHandoffTab = Extract<
@@ -135,10 +136,11 @@ export function GenerateHandoffDock({
 }
 
 interface GenerateWorkspaceProps {
-  defaultEngine: InferenceEngine;
+  engine: InferenceEngine;
   onHandoffToWorkspace: (file: File, targetTab: GenerateHandoffTab) => void;
   initialHistory?: GenerateHistoryItem[];
   initialVariations?: VariationCount;
+  initialShowTechnicalDetails?: boolean;
 }
 
 interface ActiveBatchState {
@@ -203,10 +205,11 @@ function rgbaToPngBlob(
 }
 
 export function GenerateWorkspace({
-  defaultEngine,
+  engine,
   onHandoffToWorkspace,
   initialHistory = [],
-  initialVariations = 1
+  initialVariations = 1,
+  initialShowTechnicalDetails = false
 }: GenerateWorkspaceProps) {
   const initialSelected = initialHistory[0] ?? null;
   const initialBatchItems = initialSelected
@@ -223,7 +226,9 @@ export function GenerateWorkspace({
   const [variations, setVariations] = useState<VariationCount>(
     sanitizeVariationCount(initialVariations)
   );
-  const [engine, setEngine] = useState<InferenceEngine>(defaultEngine);
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState<boolean>(
+    initialShowTechnicalDetails
+  );
   const [running, setRunning] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [progressPct, setProgressPct] = useState<number | null>(null);
@@ -465,7 +470,7 @@ export function GenerateWorkspace({
         setRunning(false);
         setStatusMessage(null);
         setProgressPct(null);
-        setErrorMsg(err.message || "Nitro-E worker error.");
+        setErrorMsg(err.message || GENERATE_COPY.workerErrorFallback);
       };
       workerRef.current = worker;
     }
@@ -528,10 +533,8 @@ export function GenerateWorkspace({
     setProgressPct(null);
     setStatusMessage(
       variations > 1
-        ? `Starting ${variations} variations (Seeds ${baseSeed}–${baseSeed + variations - 1})...`
-        : isMiniT2i
-          ? "Starting MiniT2I-B-16-MF generator..."
-          : "Starting Nitro-E generator..."
+        ? `Starting ${variations} variations...`
+        : GENERATE_COPY.progress.preparingModel
     );
 
     ensureWorker().postMessage({
@@ -677,32 +680,46 @@ export function GenerateWorkspace({
       ? computeVariationSeeds(activeBatch.baseSeed, activeBatch.total)
       : [];
 
+  const runtimeStatusText = useMemo(() => formatGenerateRuntimeStatus(engine), [engine]);
+
   const batchSummaryText = useMemo(() => {
     if (!selectedItem) {
       return isMiniT2i
-        ? `First run downloads ${formatCacheSize(MINIT2I_TOTAL_BYTES)} from ${MINIT2I_HF_REPO} (SHA-256 verified)`
-        : `First run downloads ${formatCacheSize(NITRO_TOTAL_BYTES)} from ${NITRO_HF_REPO} (SHA-256 verified)`;
+        ? GENERATE_COPY.firstRunDownloadDefault
+        : GENERATE_COPY.firstRunDownloadBackup;
     }
-    const baseStats =
-      selectedItem.modelUsed === "minit2i"
-        ? `Active: Seed ${selectedItem.seed} · Total: ${(selectedItem.elapsedMs / 1000).toFixed(2)}s (${selectedItem.engineUsed.toUpperCase()}) · FLAN-T5-Large · ${selectedItem.matchedTokens} tokens`
-        : `Active: Seed ${selectedItem.seed} · DiT: ${(selectedItem.ditMs / 1000).toFixed(1)}s (${selectedItem.engineUsed.toUpperCase()}) · Decode: ${(selectedItem.decodeMs / 1000).toFixed(1)}s (${selectedItem.vaeEngineUsed.toUpperCase()}) · ${selectedItem.matchedTokens} LUT tokens (${selectedItem.matchedWholeWords} whole-word)`;
+    const baseStats = `Active: Seed ${selectedItem.seed} · ${(selectedItem.elapsedMs / 1000).toFixed(1)}s`;
     if (batchItems.length > 1) {
       return `${batchItems.length} variations · ${baseStats}`;
     }
     return baseStats;
   }, [selectedItem, batchItems.length, isMiniT2i]);
 
+  const technicalRunStats = useMemo(() => {
+    if (!selectedItem) return null;
+    const baseStats =
+      selectedItem.modelUsed === "minit2i"
+        ? `Seed ${selectedItem.seed} · Total: ${(selectedItem.elapsedMs / 1000).toFixed(2)}s (${selectedItem.engineUsed.toUpperCase()}) · FLAN-T5-Large · ${selectedItem.matchedTokens} tokens`
+        : `Seed ${selectedItem.seed} · DiT: ${(selectedItem.ditMs / 1000).toFixed(1)}s (${selectedItem.engineUsed.toUpperCase()}) · Decode: ${(selectedItem.decodeMs / 1000).toFixed(1)}s (${selectedItem.vaeEngineUsed.toUpperCase()}) · ${selectedItem.matchedTokens} LUT tokens (${selectedItem.matchedWholeWords} whole-word)`;
+    if (batchItems.length > 1) {
+      return `${batchItems.length} variations · ${baseStats}`;
+    }
+    return baseStats;
+  }, [selectedItem, batchItems.length]);
+
   return (
     <div className="studio-body" role="main" aria-label="Text-to-Image Generator">
       <div className="studio-main">
         <div className="canvas-frame">
           <div className="canvas-head">
-            <span>{isMiniT2i ? "GENERATE · MINIT2I 512PX" : "GENERATE · NITRO-E 512PX"}</span>
+            <span>{GENERATE_COPY.canvasHeaderTitle}</span>
             <div className="head-right">
               <span>
                 {NITRO_RESOLUTION} × {NITRO_RESOLUTION} ·{" "}
-                {isMiniT2i ? `${MINIT2I_STEPS} steps MeanFlow` : `${steps} steps`} · On-device
+                {isMiniT2i
+                  ? GENERATE_COPY.modelDefaultName
+                  : `${GENERATE_COPY.modelBackupName} · ${steps} steps`}{" "}
+                · {GENERATE_COPY.canvasHeaderOnDevice}
               </span>
               {canShowGrid && (
                 <div
@@ -830,14 +847,12 @@ export function GenerateWorkspace({
                   !running && (
                     <div className="generate-empty-state">
                       <div className="generate-empty-title">
-                        {isMiniT2i
-                          ? "On-device MiniT2I Generator"
-                          : "On-device Nitro-E Generator"}
+                        {GENERATE_COPY.emptyStateTitle}
                       </div>
                       <div>
                         {isMiniT2i
-                          ? "Generates 512×512 images locally in a single 4-step MeanFlow graph with a real FLAN-T5-Large text encoder (~314 MB, MIT, no VAE)."
-                          : "Generates 512×512 images locally using a 4-step DiT (Q4) and compact 10.5 MB BoPTW lookup table instead of the 2.4 GB text encoder."}
+                          ? GENERATE_COPY.emptyStateDescriptionDefault
+                          : GENERATE_COPY.emptyStateDescriptionBackup}
                       </div>
                     </div>
                   )
@@ -934,10 +949,15 @@ export function GenerateWorkspace({
           )}
 
           <div className="canvas-foot">
-            <span>{batchSummaryText}</span>
+            <span className="generate-foot-summary">
+              <span>{runtimeStatusText}</span>
+              <span className="generate-foot-divider" aria-hidden="true">|</span>
+              <span>{batchSummaryText}</span>
+            </span>
             {selectedItem && selectedItem.unmatchedWords.length > 0 && (
               <span className="generate-oov-warning">
-                Skipped OOV: {selectedItem.unmatchedWords.slice(0, 6).join(", ")}
+                {GENERATE_COPY.unrecognizedWordsPrefix}{" "}
+                {selectedItem.unmatchedWords.slice(0, 6).join(", ")}
               </span>
             )}
           </div>
@@ -973,7 +993,7 @@ export function GenerateWorkspace({
             )}
             {!isMiniT2i && preRunOovWords.length > 0 && (
               <div className="gen-prompt-warning" role="status">
-                Skipped OOV: {preRunOovWords.slice(0, 6).join(", ")}
+                {GENERATE_COPY.unrecognizedWordsPrefix} {preRunOovWords.slice(0, 6).join(", ")}
               </div>
             )}
             <div className="tool-pills tool-pills-2">
@@ -1027,22 +1047,8 @@ export function GenerateWorkspace({
                 }}
                 disabled={running}
               >
-                <option value="minit2i">MiniT2I-B-16-MF (Default · ~314 MB)</option>
-                <option value="nitro-e">Nitro-E 512px (Backup · ~605 MB)</option>
-              </select>
-            </label>
-            <label className="slider-field">
-              <span>Execution Engine</span>
-              <select
-                className="gen-engine-select"
-                value={engine}
-                onChange={e => setEngine(e.target.value as InferenceEngine)}
-                disabled={running}
-              >
-                <option value="webgpu">
-                  {isMiniT2i ? "WebGPU (recommended)" : "WebGPU (DiT + MP16 decoder)"}
-                </option>
-                <option value="wasm">WASM (CPU fallback)</option>
+                <option value="minit2i">{GENERATE_COPY.modelDefaultOption}</option>
+                <option value="nitro-e">{GENERATE_COPY.modelBackupOption}</option>
               </select>
             </label>
             <div className="slider-field">
@@ -1148,35 +1154,76 @@ export function GenerateWorkspace({
                   : "Auto-randomizes each run. Lock to reuse seed."}
               </div>
             </div>
-            <div style={{ fontSize: "11px", color: "var(--text-muted)", lineHeight: 1.4 }}>
-              {isMiniT2i
-                ? "Fixed 4-step MeanFlow · FLAN-T5-Large · guidance 12 · MIT license."
-                : "Nitro-E is CFG-distilled (guidance_scale = 0), so negative prompts have no effect."}
-            </div>
-          </div>
-
-          <div className="insp-section">
-            <div className="insp-title">MODEL BUNDLE</div>
-            <div className="generate-bundle-list">
-              {isMiniT2i ? (
-                <>
-                  <div>• {MINIT2I_ASSETS.graph.label}</div>
-                  <div>• {MINIT2I_ASSETS.weights.label}</div>
-                  <div>• {MINIT2I_ASSETS.vocab.label}</div>
-                  <div className="generate-bundle-cache">
-                    Cached locally: {formatCacheSize(MINIT2I_TOTAL_BYTES)}
+            <div className="generate-tech-section">
+              <button
+                type="button"
+                className="models-tech-toggle"
+                aria-expanded={showTechnicalDetails}
+                onClick={() => setShowTechnicalDetails(v => !v)}
+              >
+                <svg
+                  className={`models-tech-chevron ${showTechnicalDetails ? "open" : ""}`}
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <polyline points="9 18 15 12 9 6" />
+                </svg>
+                <span>{RUNTIME_COPY.technicalDetailsToggle}</span>
+              </button>
+              {showTechnicalDetails && (
+                <div className="models-tech-panel generate-tech-panel">
+                  <div className="generate-tech-note">
+                    {isMiniT2i
+                      ? "Fixed 4-step MeanFlow · FLAN-T5-Large · guidance 12 · MIT license."
+                      : "Nitro-E is CFG-distilled (guidance_scale = 0), so negative prompts have no effect."}
                   </div>
-                </>
-              ) : (
-                <>
-                  <div>• {NITRO_ASSETS.dit.label}</div>
-                  <div>• {NITRO_ASSETS.vae.label}</div>
-                  <div>• {NITRO_ASSETS.lutBin.label}</div>
-                  <div>• {NITRO_ASSETS.tokenizer.label}</div>
-                  <div className="generate-bundle-cache">
-                    Cached locally: {formatCacheSize(NITRO_TOTAL_BYTES)}
+                  <div className="models-tech-row">
+                    <span>Repository</span>
+                    <code>{isMiniT2i ? MINIT2I_HF_REPO : NITRO_HF_REPO}</code>
                   </div>
-                </>
+                  <div className="models-tech-row">
+                    <span>Engine key</span>
+                    <code>{engine}</code>
+                  </div>
+                  <div className="generate-tech-group">
+                    <div className="generate-tech-label">MODEL BUNDLE</div>
+                    <div className="generate-bundle-list">
+                      {isMiniT2i ? (
+                        <>
+                          <div>• {MINIT2I_ASSETS.graph.label}</div>
+                          <div>• {MINIT2I_ASSETS.weights.label}</div>
+                          <div>• {MINIT2I_ASSETS.vocab.label}</div>
+                          <div className="generate-bundle-cache">
+                            Cached locally: {formatCacheSize(MINIT2I_TOTAL_BYTES)} (SHA-256 verified)
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div>• {NITRO_ASSETS.dit.label}</div>
+                          <div>• {NITRO_ASSETS.vae.label}</div>
+                          <div>• {NITRO_ASSETS.lutBin.label}</div>
+                          <div>• {NITRO_ASSETS.tokenizer.label}</div>
+                          <div className="generate-bundle-cache">
+                            Cached locally: {formatCacheSize(NITRO_TOTAL_BYTES)} (SHA-256 verified)
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {technicalRunStats && (
+                    <div className="generate-tech-group">
+                      <div className="generate-tech-label">RUN TIMINGS</div>
+                      <div className="generate-tech-note">{technicalRunStats}</div>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           </div>

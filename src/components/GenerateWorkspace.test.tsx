@@ -52,7 +52,7 @@ function makeBatchHistory(count: 1 | 2 | 4, batchId = "batch-1", baseSeed = 42):
 describe("GenerateWorkspace", () => {
   it("renders Variations (1, 2, 4) selector, prompt presets, style chips, live token counter, seed lock, and shortcut badge", () => {
     const html = renderToStaticMarkup(
-      <GenerateWorkspace defaultEngine="wasm" onHandoffToWorkspace={() => {}} />
+      <GenerateWorkspace engine="wasm" onHandoffToWorkspace={() => {}} />
     );
 
     expect(html).toContain("GENERATION SETTINGS");
@@ -65,8 +65,13 @@ describe("GenerateWorkspace", () => {
 
     expect(html).toContain("10 / 256 tokens");
     expect(html).toContain('aria-label="Generation model"');
-    expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB)");
-    expect(html).toContain("Nitro-E 512px (Backup · ~605 MB)");
+    expect(html).toContain("Fast Local Model (Default · ~314 MB)");
+    expect(html).toContain("Alternate Local Model (Backup · ~605 MB)");
+    expect(html).not.toContain("Execution Engine");
+    expect(html).toContain("Processing locally · CPU");
+    expect(html).toContain("First run downloads ~314 MB and caches locally.");
+    expect(html).toContain("Technical details");
+    expect(html).toContain('aria-expanded="false"');
     expect(html).toContain("Pine Greenhouse");
     expect(html).toContain("Sunset Lighthouse");
     expect(html).toContain("Lavender Teacup");
@@ -96,7 +101,7 @@ describe("GenerateWorkspace", () => {
     const history = makeBatchHistory(4, "batch-4", 42);
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         initialHistory={history}
         initialVariations={4}
@@ -125,7 +130,7 @@ describe("GenerateWorkspace", () => {
     const history = makeBatchHistory(1, "batch-1", 77);
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
         initialHistory={history}
         initialVariations={1}
@@ -320,7 +325,7 @@ describe("GenerateWorkspace initial layout", () => {
   it("keeps inspector actions focused on Generate 512×512 without duplicate Open in Editor or Download PNG buttons", () => {
     const html = renderToStaticMarkup(
       <GenerateWorkspace
-        defaultEngine="wasm"
+        engine="wasm"
         onHandoffToWorkspace={() => {}}
       />
     );
@@ -329,5 +334,71 @@ describe("GenerateWorkspace initial layout", () => {
     expect(html).not.toContain("Open in Editor");
     expect(html).not.toContain("Download PNG");
     expect(html).not.toContain('role="toolbar"');
+  });
+
+  it("reflects live GPU/CPU studio engine in footer and omits ML jargon from default view", () => {
+    const gpuHtml = renderToStaticMarkup(
+      <GenerateWorkspace engine="webgpu" onHandoffToWorkspace={() => {}} />
+    );
+
+    expect(gpuHtml).toContain("GENERATE · 512×512");
+    expect(gpuHtml).toContain("Fast Local Model · On-device");
+    expect(gpuHtml).toContain("On-device Image Generator");
+    expect(gpuHtml).toContain("Processing locally · GPU");
+    expect(gpuHtml).not.toContain("Execution Engine");
+
+    const forbiddenDefaultTerms = [
+      "MeanFlow",
+      "FLAN-T5-Large",
+      "DiT (Q4)",
+      "BoPTW",
+      "CFG-distilled",
+      "LUT tokens",
+      "Skipped OOV",
+      "flat/NaN",
+      "cfahlgren1/",
+      "ajmalpy575/"
+    ];
+    for (const term of forbiddenDefaultTerms) {
+      expect(gpuHtml).not.toContain(term);
+    }
+  });
+
+  it("uses plain-language unrecognized words warning instead of Skipped OOV", () => {
+    const history = makeBatchHistory(1, "batch-oov", 99);
+    history[0].unmatchedWords = ["zyxwvut", "qwerty"];
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        engine="webgpu"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={history}
+      />
+    );
+
+    expect(html).toContain("Some words are not recognized by this model: zyxwvut, qwerty");
+    expect(html).not.toContain("Skipped OOV");
+    expect(html).not.toContain("LUT tokens");
+  });
+
+  it("reveals model bundle, architecture metadata, repo slug, and run timings when Technical details is expanded", () => {
+    const history = makeBatchHistory(1, "batch-tech", 77);
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        engine="webgpu"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={history}
+        initialShowTechnicalDetails={true}
+      />
+    );
+
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain("MODEL BUNDLE");
+    expect(html).toContain("MeanFlow");
+    expect(html).toContain("FLAN-T5-Large");
+    expect(html).toContain("cfahlgren1/MiniT2I-B-16-MF-compact-webgpu-int8");
+    expect(html).toContain("Engine key");
+    expect(html).toContain("<code>webgpu</code>");
+    expect(html).toContain("RUN TIMINGS");
+    expect(html).toContain("LUT tokens");
   });
 });

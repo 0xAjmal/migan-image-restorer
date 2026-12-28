@@ -7,6 +7,8 @@ import {
   ENHANCE_MODE_COPY,
   ENHANCE_MODE_ORDER,
   ERROR_ACTION_COPY,
+  GENERATE_COPY,
+  formatGenerateRuntimeStatus,
   formatRestoreFailureMessage,
   getEnhanceModeDescription,
   getEnhanceModeLabel,
@@ -19,11 +21,24 @@ const FORBIDDEN_DEFAULT_JARGON = [
   /ClearReality/i,
   /\bORMBG\b/i,
   /\bWASM\b/i,
+  /\bWebGPU\b/i,
   /ROI budget/i,
   /SHA-256/i,
   /migan-model-v2/i,
   /CPU, No Grain/i,
-  /CPU, Non-AI/i
+  /CPU, Non-AI/i,
+  /MeanFlow/i,
+  /FLAN-T5/i,
+  /DiT\s*\(Q4\)/i,
+  /\bBoPTW\b/i,
+  /CFG-distilled/i,
+  /LUT tokens/i,
+  /Skipped OOV/i,
+  /flat\/NaN/i,
+  /MiniT2I/i,
+  /Nitro-E/i,
+  /cfahlgren1\//i,
+  /ajmalpy575\//i
 ];
 
 describe("uiCopy centralized plain-language registry", () => {
@@ -67,15 +82,38 @@ describe("uiCopy centralized plain-language registry", () => {
     expect(ERROR_ACTION_COPY.use1024LimitAndRetry).toBe("Use 1024px limit & Retry");
   });
 
+  it("uses plain-language Generate workspace copy and runtime status formatting", () => {
+    expect(GENERATE_COPY.canvasHeaderTitle).toBe("GENERATE · 512×512");
+    expect(GENERATE_COPY.emptyStateTitle).toBe("On-device Image Generator");
+    expect(GENERATE_COPY.modelDefaultOption).toBe("Fast Local Model (Default · ~314 MB)");
+    expect(GENERATE_COPY.modelBackupOption).toBe("Alternate Local Model (Backup · ~605 MB)");
+    expect(GENERATE_COPY.unrecognizedWordsPrefix).toBe(
+      "Some words are not recognized by this model:"
+    );
+    expect(formatGenerateRuntimeStatus("webgpu")).toBe("Processing locally · GPU");
+    expect(formatGenerateRuntimeStatus("wasm")).toBe("Processing locally · CPU");
+    expect(GENERATE_COPY.progress.preparingModel).toBe("Preparing model...");
+    expect(GENERATE_COPY.progress.understandingPrompt).toBe("Understanding prompt...");
+    expect(GENERATE_COPY.progress.generatingImage).toBe("Generating image...");
+    expect(GENERATE_COPY.progress.finishingImage).toBe("Finishing image...");
+    expect(GENERATE_COPY.progress.switchingToCpu).toBe("Switching to CPU for compatibility...");
+  });
+
   it("excludes legacy branding and ML/runtime jargon from all default visible copy", () => {
+    const generateVisibleStrings = Object.values(GENERATE_COPY).flatMap(value =>
+      typeof value === "string" ? [value] : Object.values(value)
+    );
     const visibleStrings: string[] = [
       APP_BRAND_NAME,
       APP_BRAND_UPPERCASE,
       APP_FOOTER_COPY,
       BATCH_CUTOUT_SUMMARY,
       formatRestoreFailureMessage(),
+      formatGenerateRuntimeStatus("webgpu"),
+      formatGenerateRuntimeStatus("wasm"),
       ...Object.values(RUNTIME_COPY),
       ...Object.values(ERROR_ACTION_COPY),
+      ...generateVisibleStrings,
       ...ENHANCE_MODE_ORDER.flatMap(mode => [
         getEnhanceModeLabel(mode),
         getEnhanceModeDescription(mode)

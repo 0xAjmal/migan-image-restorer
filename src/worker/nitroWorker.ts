@@ -41,6 +41,7 @@ import {
 } from "../utils/minit2iConfig";
 import { T5Tokenizer, type T5VocabEntry } from "../utils/t5Tokenizer";
 import { verifyIntegrity } from "../utils/sha256";
+import { GENERATE_COPY } from "../utils/uiCopy";
 
 type NitroRequest =
   | {
@@ -234,7 +235,7 @@ async function fetchAndCacheAsset(
     }
   }
 
-  postProgress(requestId, "downloading", `Downloading ${asset.label}...`, 0);
+  postProgress(requestId, "downloading", GENERATE_COPY.progress.downloadingModel, 0);
   const res = await fetch(asset.url, { mode: "cors", credentials: "omit" });
   if (!res.ok) {
     throw new Error(`Failed to download ${asset.label} (HTTP ${res.status})`);
@@ -255,7 +256,9 @@ async function fetchAndCacheAsset(
       postProgress(
         requestId,
         "downloading",
-        `Downloading ${asset.label}${pct !== null ? ` (${pct}%)` : ""}`,
+        pct !== null
+          ? `Downloading model files (${pct}%)...`
+          : GENERATE_COPY.progress.downloadingModel,
         pct
       );
     }
@@ -421,7 +424,7 @@ async function ensureMiniT2iSession(
   postProgress(
     requestId,
     "loading",
-    `Loading MiniT2I-B-16-MF (${targetEngine.toUpperCase()})...`,
+    GENERATE_COPY.progress.preparingModel,
     null
   );
 
@@ -468,7 +471,7 @@ async function handleMiniT2iGenerate(
   const activeEngine = await ensureMiniT2iSession(requestId, engine);
   if (isCancelled(requestId)) return;
 
-  postProgress(requestId, "encoding", "Tokenizing prompt with FLAN-T5...", null);
+  postProgress(requestId, "encoding", GENERATE_COPY.progress.understandingPrompt, null);
   const encoded = minit2iTokenizer!.encodePadded(prompt, MINIT2I_PROMPT_LENGTH);
 
   for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++) {
@@ -481,7 +484,7 @@ async function handleMiniT2iGenerate(
     postProgress(
       requestId,
       "sampling",
-      `${prefix}Generating 512×512 (4-step MeanFlow, ${activeEngine.toUpperCase()})...`,
+      `${prefix}${GENERATE_COPY.progress.generatingImage}`,
       pct,
       1,
       1,
@@ -568,7 +571,7 @@ async function ensureSessions(
       ditEngine = null;
     }
     const ditBuf = await fetchAndCacheAsset(NITRO_ASSETS.dit, requestId);
-    postProgress(requestId, "loading", `Loading Nitro-E DiT (${targetEngine.toUpperCase()})...`, null);
+    postProgress(requestId, "loading", GENERATE_COPY.progress.preparingModel, null);
     const created = await createSessionWithFallback(ditBuf, targetEngine, "Nitro-E DiT");
     if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
       ditWebGpuFailed = true;
@@ -590,7 +593,7 @@ async function ensureSessions(
     postProgress(
       requestId,
       "loading",
-      `Loading DC-AE MP16 Decoder (${effectiveEngine.toUpperCase()})...`,
+      GENERATE_COPY.progress.preparingModel,
       null
     );
     const created = await createSessionWithFallback(vaeBuf, effectiveEngine, "DC-AE MP16 Decoder");
@@ -616,7 +619,7 @@ async function handleGenerate(
   await ensureLutAssets(requestId);
   if (isCancelled(requestId)) return;
 
-  postProgress(requestId, "encoding", "Encoding prompt with compact LUT...", null);
+  postProgress(requestId, "encoding", GENERATE_COPY.progress.understandingPrompt, null);
   const encoded = encodePromptFromLut(
     prompt,
     cachedLut!,
