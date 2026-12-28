@@ -1,11 +1,15 @@
 import { useEffect, useId, useRef } from "react";
 import type { WorkspaceTab } from "../types/document";
-import { getWorkspaceTabLabel, type ActiveWorkspaceDraft } from "../utils/workspaceDrafts";
+import {
+  getWorkspaceTabLabel,
+  type ActiveWorkspaceDraft,
+  type PendingDraftAction
+} from "../utils/workspaceDrafts";
 
 interface DraftSwitchModalProps {
   draft: ActiveWorkspaceDraft;
   currentTab: WorkspaceTab;
-  targetTab: WorkspaceTab;
+  action: PendingDraftAction;
   onStay: () => void;
   onDiscardAndSwitch: () => void;
   onApplyAndSwitch: () => void;
@@ -17,7 +21,7 @@ const FOCUSABLE_SELECTOR =
 export function DraftSwitchModal({
   draft,
   currentTab,
-  targetTab,
+  action,
   onStay,
   onDiscardAndSwitch,
   onApplyAndSwitch
@@ -30,7 +34,22 @@ export function DraftSwitchModal({
   const stayBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const currentTabLabel = getWorkspaceTabLabel(currentTab);
-  const targetTabLabel = getWorkspaceTabLabel(targetTab);
+  const targetTabLabel =
+    action.kind === "switch-tab" ? getWorkspaceTabLabel(action.targetTab) : null;
+  const cancelLabel =
+    action.kind === "switch-tab" ? `Stay on ${currentTabLabel}` : "Cancel";
+  const discardLabel =
+    action.kind === "switch-tab"
+      ? "Discard & switch"
+      : action.kind === "snapshot-compare"
+      ? "Discard & compare"
+      : "Discard & restore";
+  const applyLabel =
+    action.kind === "switch-tab"
+      ? "Apply & switch"
+      : action.kind === "snapshot-compare"
+      ? "Apply & compare"
+      : "Apply & restore";
 
   useEffect(() => {
     const previouslyFocused =
@@ -133,8 +152,20 @@ export function DraftSwitchModal({
             {draft.description}
           </p>
           <p className="draft-modal-meta">
-            Switching from <strong>{currentTabLabel}</strong> to{" "}
-            <strong>{targetTabLabel}</strong>.
+            {action.kind === "switch-tab" ? (
+              <>
+                Switching from <strong>{currentTabLabel}</strong> to{" "}
+                <strong>{targetTabLabel}</strong>.
+              </>
+            ) : action.kind === "snapshot-compare" ? (
+              <>
+                Comparing checkpoint <strong>{action.snapshotName}</strong>.
+              </>
+            ) : (
+              <>
+                Restoring checkpoint <strong>{action.snapshotName}</strong>.
+              </>
+            )}
           </p>
         </div>
 
@@ -146,7 +177,7 @@ export function DraftSwitchModal({
               className="subtle"
               onClick={onStay}
             >
-              Stay on {currentTabLabel}
+              {cancelLabel}
             </button>
             <div className="draft-modal-primary-actions">
               <button
@@ -155,7 +186,7 @@ export function DraftSwitchModal({
                 className="danger-btn"
                 onClick={onDiscardAndSwitch}
               >
-                Discard &amp; switch
+                {discardLabel}
               </button>
               {draft.canApply && (
                 <button
@@ -164,7 +195,7 @@ export function DraftSwitchModal({
                   className="primary"
                   onClick={onApplyAndSwitch}
                 >
-                  Apply &amp; switch
+                  {applyLabel}
                 </button>
               )}
             </div>

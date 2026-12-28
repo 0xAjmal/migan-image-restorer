@@ -291,7 +291,10 @@ import {
   getWorkspaceReadyMessage,
   getWorkspaceTabLabel,
   inspectWorkspaceDraft,
-  type ActiveWorkspaceDraft
+  resolveComparisonExportTarget,
+  type ActiveWorkspaceDraft,
+  type DraftGuardContext,
+  type PendingDraftAction
 } from "./utils/workspaceDrafts";
 import {
   computeHasUnsavedChanges,
@@ -1594,7 +1597,7 @@ export default function App() {
   const snapshotAfterCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [discardedBranchTip, setDiscardedBranchTip] = useState<DiscardedBranchTip | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<{
-    targetTab: WorkspaceTab;
+    action: PendingDraftAction;
     draft: ActiveWorkspaceDraft;
   } | null>(null);
   const [compareLayout, setCompareLayout] = useState<CompareLayout>("slider");
@@ -5060,8 +5063,18 @@ export default function App() {
     if (workspace === "cutout" && cutoutActive) {
       return materializeFullResCutout(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
     }
-    if (showResult && resultCanvasRef.current) {
+    const target = resolveComparisonExportTarget({
+      showResult,
+      comparisonSource,
+      snapshotAfterTarget: snapshotCompare?.afterTarget ?? null,
+      hasResultCanvas: Boolean(resultCanvasRef.current),
+      hasSnapshotAfterCanvas: Boolean(snapshotAfterCanvasRef.current)
+    });
+    if (target === "result") {
       return resultCanvasRef.current;
+    }
+    if (target === "snapshot-after") {
+      return snapshotAfterCanvasRef.current;
     }
     if (hasLiveEditOutput) {
       return buildLiveEditExportCanvas();
@@ -10086,7 +10099,7 @@ export default function App() {
   cycleCropGuideRef.current = handleCycleCropOverlayGuide;
   toggleCropGuideRef.current = handleToggleCropOverlayGuide;
 
-  function getActiveWorkspaceDraft(): ActiveWorkspaceDraft | null {
+  function getActiveWorkspaceDraft(context: DraftGuardContext = "switch"): ActiveWorkspaceDraft | null {
     const committed = docStatesRef.current[docStateIdxRef.current];
     const base = imageCanvas.current;
     const outpaintCanvasModified = Boolean(
@@ -10098,8 +10111,8 @@ export default function App() {
     return inspectWorkspaceDraft({
       workspace,
       hasImage: Boolean(fileName),
-      showResult: (showResult || showResultRef.current) && comparisonSource !== "snapshot",
-      comparisonSource: comparisonSource === "snapshot" ? null : comparisonSource,
+      showResult: (showResult || showResultRef.current) && comparisonSourceRef.current !== "snapshot",
+      comparisonSource: comparisonSourceRef.current === "snapshot" ? null : comparisonSourceRef.current,
       expandLeft,
       expandRight,
       expandTop,
@@ -10114,15 +10127,18 @@ export default function App() {
       canApplyRedactDraft: redactRegions.some(r => r.active),
       overlayCount: overlayItems.length,
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
-      canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy
+      canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy,
+      hasColorAdjustments: Boolean(fileName) && !isDefaultAdj(adj),
+      hasEditMask,
+      context
     });
   }
 
   function requestWorkspaceSwitch(nextTab: WorkspaceTab) {
     if (nextTab === workspace) return;
-    const activeDraft = getActiveWorkspaceDraft();
+    const activeDraft = getActiveWorkspaceDraft("switch");
     if (activeDraft) {
-      setPendingSwitch({ targetTab: nextTab, draft: activeDraft });
+      setPendingSwitch({ action: { kind: "switch-tab", targetTab: nextTab }, draft: activeDraft });
       return;
     }
     switchWorkspace(nextTab);
@@ -10134,21 +10150,48 @@ export default function App() {
 
   function handleDiscardAndSwitch() {
     if (!pendingSwitch) return;
-    const { targetTab } = pendingSwitch;
+    const { action, draft } = pendingSwitch;
     setPendingSwitch(null);
-    switchWorkspace(targetTab);
+    if (draft.kind === "adjustments") {
+      cancelPreviewFrame();
+      clearEditPreviewCanvas();
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setEditShowBefore(false);
+      setEyedropperTarget(null);
+      setEditMaskTool(null);
+    } else if (draft.kind === "editMask") {
+      clearEditMask();
+    }
+    if (action.kind === "switch-tab") {
+      performWorkspaceSwitch(action.targetTab);
+      return;
+    }
+    if (action.kind === "snapshot-compare") {
+      if ((showResultRef.current || showResult) && comparisonSourceRef.current !== "snapshot") {
+        showResultRef.current = false;
+        setShowResult(false);
+        setComparisonSource(null);
+        setHoldingOriginal(false);
+        beforeCanvasRef.current = null;
+        setResultCanvas(null);
+        setCompareRevision(0);
+      }
+      void performSnapshotCompare(action.beforeId, action.afterTarget);
+      return;
+    }
+    void performRestoreSnapshot(action.snapshotId);
   }
 
-  function handleApplyAndSwitch() {
+  async function handleApplyAndSwitch() {
     if (!pendingSwitch) return;
-    const { targetTab, draft } = pendingSwitch;
+    const { action, draft } = pendingSwitch;
     setPendingSwitch(null);
     if (draft.kind === "comparison" || draft.kind === "cutout") {
       useResultAsInput();
     } else if (draft.kind === "crop") {
       applyCrop();
     } else if (draft.kind === "geometry") {
-      void applyGeometry();
+      await applyGeometry();
     } else if (draft.kind === "text") {
       applyText();
     } else if (draft.kind === "annotate") {
@@ -10156,11 +10199,21 @@ export default function App() {
     } else if (draft.kind === "redact") {
       applyRedactions();
     } else if (draft.kind === "overlay") {
-      void applyOverlays();
+      await applyOverlays();
     } else if (draft.kind === "segment") {
       applySegmentMask();
+    } else if (draft.kind === "adjustments") {
+      applyAdjustments();
     }
-    switchWorkspace(targetTab, { skipDraftCleanup: true });
+    if (action.kind === "switch-tab") {
+      performWorkspaceSwitch(action.targetTab, { skipDraftCleanup: true });
+      return;
+    }
+    if (action.kind === "snapshot-compare") {
+      void performSnapshotCompare(action.beforeId, action.afterTarget);
+      return;
+    }
+    void performRestoreSnapshot(action.snapshotId);
   }
 
   function performWorkspaceSwitch(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
@@ -10200,13 +10253,22 @@ export default function App() {
       }
     }
 
-    if (showResultRef.current || showResult) {
+    if (
+      showResultRef.current ||
+      showResult ||
+      snapshotCompare ||
+      snapshotBeforeCanvasRef.current ||
+      snapshotAfterCanvasRef.current
+    ) {
       showResultRef.current = false;
       setShowResult(false);
       setComparisonSource(null);
       setHoldingOriginal(false);
       beforeCanvasRef.current = null;
       setResultCanvas(null);
+      snapshotBeforeCanvasRef.current = null;
+      snapshotAfterCanvasRef.current = null;
+      setSnapshotCompare(null);
       setCompareRevision(0);
       const base = imageCanvas.current;
       if (base && base.width > 0 && base.height > 0) {
@@ -13598,8 +13660,18 @@ export default function App() {
     if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
       return cutoutPreviewCanvasRef.current;
     }
-    if (showResult && resultCanvasRef.current) {
+    const target = resolveComparisonExportTarget({
+      showResult,
+      comparisonSource,
+      snapshotAfterTarget: snapshotCompare?.afterTarget ?? null,
+      hasResultCanvas: Boolean(resultCanvasRef.current),
+      hasSnapshotAfterCanvas: Boolean(snapshotAfterCanvasRef.current)
+    });
+    if (target === "result") {
       return resultCanvasRef.current;
+    }
+    if (target === "snapshot-after") {
+      return snapshotAfterCanvasRef.current;
     }
     if (showExport && hasLiveEditOutput) {
       return buildLiveEditExportCanvas();
@@ -13610,6 +13682,9 @@ export default function App() {
     collageExportCanvas,
     cutoutActive,
     showResult,
+    comparisonSource,
+    snapshotCompare,
+    compareRevision,
     showExport,
     hasLiveEditOutput,
     docVersion,
@@ -13689,19 +13764,130 @@ export default function App() {
     [scheduleAutosave]
   );
 
-  const handleCreateSnapshot = useCallback(
-    async (options: { name: string; pinned: boolean; note?: string }) => {
-      const currentEntry = docStatesRef.current[docStateIdxRef.current];
-      const sourceCanvas = currentEntry?.canvas ?? imageCanvas.current;
-      if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return;
-      await createSnapshotFromCanvas(sourceCanvas, {
-        ...options,
-        crop: currentEntry?.crop,
-        opLabel: currentEntry?.op?.label
-      });
-    },
-    [createSnapshotFromCanvas]
-  );
+  const snapshotUncommittedPreview = useMemo(() => {
+    if (!fileName) {
+      return { hasUncommittedPreview: false, label: "", canApplyBeforeSave: false };
+    }
+    const labels: string[] = [];
+    let canApply = false;
+    const hasAiPreview =
+      (showResult || showResultRef.current) && comparisonSource !== "snapshot";
+    if (hasAiPreview) {
+      const sourceLabel =
+        comparisonSource === "enhance"
+          ? "Enhance preview"
+          : comparisonSource === "expand"
+          ? "Outpaint preview"
+          : comparisonSource === "restore"
+          ? "Restore preview"
+          : comparisonSource === "cutout"
+          ? "Cutout preview"
+          : "AI preview";
+      labels.push(sourceLabel);
+      canApply = true;
+    }
+    if (workspace === "cutout" && cutoutActive) {
+      labels.push("Cutout matte");
+      canApply = true;
+    }
+    if (hasPendingEditAdjustments) {
+      labels.push("Color & Tone");
+      canApply = true;
+    }
+    if (hasEditMask) {
+      labels.push("Local Mask");
+    }
+    if (hasGeometryDraft) {
+      labels.push("Geometry");
+      canApply = true;
+    }
+    if (overlayItems.length > 0) {
+      labels.push("Overlays");
+      canApply = true;
+    }
+    if (textActive) {
+      labels.push("Text");
+      canApply = true;
+    }
+    if (annotateItems.length > 0) {
+      labels.push("Annotations");
+      canApply = true;
+    }
+    if (hasActiveRedactRegions) {
+      labels.push("Redactions");
+      canApply = true;
+    }
+    if (cropRect !== null) {
+      labels.push("Crop");
+      canApply = true;
+    }
+    return {
+      hasUncommittedPreview: labels.length > 0,
+      label: labels.join(", "),
+      canApplyBeforeSave: canApply
+    };
+  }, [
+    fileName,
+    showResult,
+    comparisonSource,
+    workspace,
+    cutoutActive,
+    hasPendingEditAdjustments,
+    hasEditMask,
+    hasGeometryDraft,
+    overlayItems.length,
+    textActive,
+    annotateItems.length,
+    hasActiveRedactRegions,
+    cropRect
+  ]);
+
+  const handleCreateSnapshot = async (options: {
+    name: string;
+    pinned: boolean;
+    note?: string;
+    applyLiveEditsFirst?: boolean;
+  }) => {
+    if (options.applyLiveEditsFirst) {
+      if ((showResult || showResultRef.current) && comparisonSourceRef.current !== "snapshot") {
+        useResultAsInput();
+      } else if (workspace === "cutout" && cutoutActive) {
+        useResultAsInput();
+      } else {
+        if (fileName && !isDefaultAdj(adj)) {
+          applyAdjustments();
+        }
+        if (hasGeometryDraft) {
+          await applyGeometry();
+        }
+        if (overlayItems.length > 0) {
+          await applyOverlays();
+        }
+        if (textActive) {
+          applyText();
+        }
+        if (annotateItems.length > 0) {
+          applyAnnotations();
+        }
+        if (redactRegions.some(r => r.active)) {
+          applyRedactions();
+        }
+        if (cropRect !== null) {
+          applyCrop();
+        }
+      }
+    }
+    const currentEntry = docStatesRef.current[docStateIdxRef.current];
+    const sourceCanvas = currentEntry?.canvas ?? imageCanvas.current;
+    if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return;
+    await createSnapshotFromCanvas(sourceCanvas, {
+      name: options.name,
+      pinned: options.pinned,
+      note: options.note,
+      crop: currentEntry?.crop,
+      opLabel: currentEntry?.op?.label
+    });
+  };
 
   const handleSaveDiscardedBranch = useCallback(async () => {
     const tip = discardedBranchTip;
@@ -13780,7 +13966,7 @@ export default function App() {
     [exitSnapshotCompare, scheduleAutosave, snapshotCompare]
   );
 
-  const startSnapshotCompare = useCallback(
+  const performSnapshotCompare = useCallback(
     async (beforeId: string, afterTarget: "current" | string = "current") => {
       const beforeSnap = snapshotsRef.current.find(s => s.id === beforeId);
       if (!beforeSnap) return;
@@ -13829,33 +14015,109 @@ export default function App() {
     []
   );
 
-  const handleRestoreSnapshot = useCallback(
-    async (id: string) => {
-      const snap = snapshotsRef.current.find(s => s.id === id);
-      if (!snap) return;
-      try {
-        const restoredCanvas = await blobToCanvas(snap.imageBlob, MAX_SOURCE_PIXELS);
-        if (comparisonSourceRef.current === "snapshot") {
-          exitSnapshotCompare();
-        }
+  const startSnapshotCompare = async (
+    beforeId: string,
+    afterTarget: "current" | string = "current"
+  ) => {
+    const beforeSnap = snapshotsRef.current.find(s => s.id === beforeId);
+    if (!beforeSnap) return;
+    if ((showResult || showResultRef.current) && comparisonSourceRef.current !== "snapshot") {
+      const draft = inspectWorkspaceDraft({
+        workspace,
+        hasImage: Boolean(fileName),
+        showResult: true,
+        comparisonSource: comparisonSourceRef.current,
+        expandLeft: 0,
+        expandRight: 0,
+        expandTop: 0,
+        expandBottom: 0,
+        cutoutActive: false,
+        hasCropSelection: false,
+        textActive: false,
+        context: "compare"
+      });
+      if (draft) {
         setSnapshotsOpen(false);
-        pushDocumentState(
-          restoredCanvas,
-          { id: String(Date.now()), kind: "snapshot", label: `Restore: ${snap.name}`, snapshotId: snap.id },
-          snap.crop,
-          undefined,
-          { preserveViewport: true }
-        );
-        setMessage(`Restored checkpoint "${snap.name}" onto working canvas.`);
-      } catch (err) {
-        setStatus("error");
-        setMessage(
-          err instanceof Error ? err.message : "Could not restore checkpoint."
-        );
+        setPendingSwitch({
+          action: {
+            kind: "snapshot-compare",
+            beforeId,
+            afterTarget,
+            snapshotName: beforeSnap.name
+          },
+          draft
+        });
+        return;
       }
-    },
-    [exitSnapshotCompare, pushDocumentState]
-  );
+    }
+    await performSnapshotCompare(beforeId, afterTarget);
+  };
+
+  const performRestoreSnapshot = async (id: string) => {
+    const snap = snapshotsRef.current.find(s => s.id === id);
+    if (!snap) return;
+    try {
+      const restoredCanvas = await blobToCanvas(snap.imageBlob, MAX_SOURCE_PIXELS);
+      if (comparisonSourceRef.current === "snapshot") {
+        exitSnapshotCompare();
+      } else if (showResultRef.current || showResult) {
+        showResultRef.current = false;
+        setShowResult(false);
+        setComparisonSource(null);
+        setHoldingOriginal(false);
+        beforeCanvasRef.current = null;
+        setResultCanvas(null);
+        setCompareRevision(0);
+      }
+      cancelPreviewFrame();
+      clearEditPreviewCanvas();
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setEditShowBefore(false);
+      setEyedropperTarget(null);
+      setEditMaskTool(null);
+      setTextActive(false);
+      resetGeometryDraft(false);
+      if (annotateItemsRef.current.length > 0) {
+        resetAnnotateStage();
+      }
+      if (redactRegionsRef.current.length > 0) {
+        resetRedactStage();
+      }
+      setSnapshotsOpen(false);
+      pushDocumentState(
+        restoredCanvas,
+        { id: String(Date.now()), kind: "snapshot", label: `Restore: ${snap.name}`, snapshotId: snap.id },
+        snap.crop,
+        undefined,
+        { preserveViewport: true }
+      );
+      setMessage(`Restored checkpoint "${snap.name}" onto working canvas.`);
+    } catch (err) {
+      setStatus("error");
+      setMessage(
+        err instanceof Error ? err.message : "Could not restore checkpoint."
+      );
+    }
+  };
+
+  const handleRestoreSnapshot = async (id: string) => {
+    const snap = snapshotsRef.current.find(s => s.id === id);
+    if (!snap) return;
+    const activeDraft = getActiveWorkspaceDraft("restore");
+    if (activeDraft) {
+      setSnapshotsOpen(false);
+      setPendingSwitch({
+        action: {
+          kind: "snapshot-restore",
+          snapshotId: id,
+          snapshotName: snap.name
+        },
+        draft: activeDraft
+      });
+      return;
+    }
+    await performRestoreSnapshot(id);
+  };
 
   const comparisonLabel =
     comparisonSource === "snapshot" && snapshotCompare
@@ -13877,6 +14139,11 @@ export default function App() {
     }
     showResultRef.current = false;
     setShowResult(false);
+    setComparisonSource(null);
+    setHoldingOriginal(false);
+    beforeCanvasRef.current = null;
+    setResultCanvas(null);
+    setCompareRevision(0);
     const base = imageCanvas.current;
     if (base && base.width > 0 && base.height > 0) {
       setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
@@ -14606,6 +14873,9 @@ export default function App() {
                       ? snapshotCompare.afterTarget
                       : null
                   }
+                  hasUncommittedPreview={snapshotUncommittedPreview.hasUncommittedPreview}
+                  uncommittedPreviewLabel={snapshotUncommittedPreview.label}
+                  canApplyBeforeSave={snapshotUncommittedPreview.canApplyBeforeSave}
                   open={snapshotsOpen}
                   onOpenChange={setSnapshotsOpen}
                   onCreateSnapshot={handleCreateSnapshot}
@@ -20147,10 +20417,12 @@ export default function App() {
         <DraftSwitchModal
           draft={pendingSwitch.draft}
           currentTab={workspace}
-          targetTab={pendingSwitch.targetTab}
+          action={pendingSwitch.action}
           onStay={handleStayOnWorkspace}
           onDiscardAndSwitch={handleDiscardAndSwitch}
-          onApplyAndSwitch={handleApplyAndSwitch}
+          onApplyAndSwitch={() => {
+            void handleApplyAndSwitch();
+          }}
         />
       )}
 
