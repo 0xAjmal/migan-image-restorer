@@ -3807,6 +3807,73 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   border: 1px solid var(--border-decorative);
 }
 
+.import-segmented-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.import-heic-thumbs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.import-heic-thumb-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 5px;
+  border-radius: 8px;
+  border: 1px solid var(--border-decorative);
+  background: var(--surface-canvas);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.import-heic-thumb-btn:hover {
+  border-color: var(--border-control);
+  color: var(--text-primary);
+}
+
+.import-heic-thumb-btn.active {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+
+.import-heic-thumb-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.import-heic-thumb-img {
+  width: 100%;
+  height: 40px;
+  object-fit: cover;
+  border-radius: 4px;
+  display: block;
+}
+
+.import-heic-thumb-fallback {
+  width: 100%;
+  height: 40px;
+  border-radius: 4px;
+  background: var(--surface-card);
+  color: var(--text-muted);
+  font-family: 'DM Mono', monospace;
+  font-size: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.import-heic-thumb-label {
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
 .import-seg-btn {
   padding: 6px 8px;
   border-radius: 6px;

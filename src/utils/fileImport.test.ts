@@ -39,6 +39,10 @@ describe("image file detection and MIME fallback", () => {
     expect(isSupportedImageFile(makeFile("photo.raf", ""))).toBe(true);
     expect(isSupportedImageFile(makeFile("photo.pef", ""))).toBe(true);
     expect(isSupportedImageFile(makeFile("photo.srw", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("IMG_4821.HEIC", ""))).toBe(true);
+    expect(isSupportedImageFile(makeFile("IMG_4822.heic", "image/heic"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("burst.heif", "image/heif"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("sequence.bin", "image/heic-sequence"))).toBe(true);
     expect(isSupportedImageFile(makeFile("notes.txt", ""))).toBe(false);
     expect(isSupportedImageFile(makeFile("archive.kroma", ""))).toBe(false);
     expect(isSupportedImageFile(makeFile("favicon.ico", "image/x-icon"))).toBe(false);
@@ -60,9 +64,21 @@ describe("image file detection and MIME fallback", () => {
     expect(classifyImageFile(makeFile("spoofed.png", "image/svg+xml"))).toBe("svg");
     expect(classifyImageFile(makeFile("spoofed.png", "IMAGE/SVG+XML; charset=utf-8"))).toBe("svg");
     expect(isNativeRasterFile(makeFile("logo.svg", "image/svg+xml"))).toBe(false);
+
+    // HEIC / HEIF classification via extension and MIME
+    expect(classifyImageFile(makeFile("IMG_4821.HEIC", ""))).toBe("heic");
+    expect(classifyImageFile(makeFile("IMG_4821.heic", "image/heic"))).toBe("heic");
+    expect(classifyImageFile(makeFile("burst.heif", "image/heif"))).toBe("heic");
+    expect(classifyImageFile(makeFile("burst.heic", "application/octet-stream"))).toBe("heic");
+    expect(classifyImageFile(makeFile("stream.bin", "image/heif-sequence"))).toBe("heic");
+    expect(isNativeRasterFile(makeFile("IMG_4821.heic", "image/heic"))).toBe(false);
   });
 
-  it("includes TIFF, SVG, and Camera RAW extensions in SUPPORTED_RASTER_IMAGE_ACCEPT", () => {
+  it("includes HEIC, HEIF, TIFF, SVG, and Camera RAW extensions in SUPPORTED_RASTER_IMAGE_ACCEPT", () => {
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain("image/heic");
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain("image/heif");
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain(".heic");
+    expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain(".heif");
     expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain("image/tiff");
     expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain(".tiff");
     expect(SUPPORTED_RASTER_IMAGE_ACCEPT).toContain("image/svg+xml");
@@ -97,6 +113,12 @@ describe("image file detection and MIME fallback", () => {
 
     expect(resolveImageMimeType(makeFile("custom.bin", "image/avif; charset=binary"))).toBe("image/avif");
     expect(resolveImageFormatLabel(makeFile("custom.bin", "image/avif"))).toBe("AVIF");
+
+    expect(resolveImageMimeType(makeFile("IMG_4821.HEIC", ""))).toBe("image/heic");
+    expect(resolveImageFormatLabel(makeFile("IMG_4821.HEIC", ""))).toBe("HEIC");
+
+    expect(resolveImageMimeType(makeFile("burst.heif", ""))).toBe("image/heif");
+    expect(resolveImageFormatLabel(makeFile("burst.heif", ""))).toBe("HEIF");
   });
 
   it("accepts all allowlisted raster MIME types including with MIME parameters", () => {
@@ -145,15 +167,17 @@ describe("routeDroppedFiles", () => {
     });
   });
 
-  it("routes mixed RAW, TIFF, SVG, PNG, and JPG drops into batch without rejecting valid files", () => {
+  it("routes mixed HEIC, RAW, TIFF, SVG, PNG, and JPG drops into batch without rejecting valid files", () => {
     const a = makeFile("a.png", "image/png");
     const b = makeFile("b.jpg", "");
     const c = makeFile("scan.tiff", "image/tiff");
     const d = makeFile("logo.svg", "image/svg+xml");
     const e = makeFile("shot.arw", "");
-    expect(routeDroppedFiles([a, b, c, d, e], { busy: false, batchRunning: false })).toEqual({
+    const f = makeFile("IMG_4821.HEIC", "image/heic");
+    const g = makeFile("burst.heif", "");
+    expect(routeDroppedFiles([a, b, c, d, e, f, g], { busy: false, batchRunning: false })).toEqual({
       action: "open-batch",
-      files: [a, b, c, d, e],
+      files: [a, b, c, d, e, f, g],
       skippedCount: 0
     });
   });
@@ -179,11 +203,8 @@ describe("routeDroppedFiles", () => {
 });
 
 describe("getUnsupportedFormatGuidance", () => {
-  it("returns format-specific conversion guidance for still-unsupported HEIC, HEIF, and PSD files", () => {
+  it("returns format-specific conversion guidance for still-unsupported PSD files", () => {
     const cases: Array<[File, RegExp]> = [
-      [makeFile("IMG_1234.HEIC", ""), /HEIC.*PNG, JPG, or WebP/i],
-      [makeFile("photo.bin", "image/heic"), /HEIC.*PNG, JPG, or WebP/i],
-      [makeFile("burst.heif", "image/heif"), /HEIF.*PNG, JPG, or WebP/i],
       [makeFile("mockup.psd", "image/vnd.adobe.photoshop"), /PSD.*PNG, JPG, or WebP/i],
       [makeFile("poster.psd", ""), /PSD.*PNG, JPG, or WebP/i]
     ];
@@ -193,10 +214,13 @@ describe("getUnsupportedFormatGuidance", () => {
     }
   });
 
-  it("returns null for supported formats (including RAW, TIFF, SVG) and unrelated files", () => {
+  it("returns null for supported formats (including HEIC, HEIF, RAW, TIFF, SVG) and unrelated files", () => {
     expect(getUnsupportedFormatGuidance(makeFile("photo.png", "image/png"))).toBeNull();
     expect(getUnsupportedFormatGuidance(makeFile("photo.jpg", "image/jpeg"))).toBeNull();
     expect(getUnsupportedFormatGuidance(makeFile("photo.webp", "image/webp"))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("IMG_1234.HEIC", ""))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("photo.bin", "image/heic"))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("burst.heif", "image/heif"))).toBeNull();
     expect(getUnsupportedFormatGuidance(makeFile("scan.tiff", "image/tiff"))).toBeNull();
     expect(getUnsupportedFormatGuidance(makeFile("logo.svg", "image/svg+xml"))).toBeNull();
     expect(getUnsupportedFormatGuidance(makeFile("shot.ARW", ""))).toBeNull();

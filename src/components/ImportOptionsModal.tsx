@@ -1,10 +1,16 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { MAX_SOURCE_PIXELS } from "../types/document";
-import { getCameraRawLabel, type ImageImportKind } from "../utils/fileImport";
+import {
+  getCameraRawLabel,
+  resolveImageFormatLabel,
+  type ImageImportKind
+} from "../utils/fileImport";
 import {
   inspectImageForImport,
   renderImagePreviewUrl,
   resolveSvgTargetDimensions,
+  type HeicColorSpace,
+  type HeicHdrToneMapMode,
   type ImageImportOptions,
   type ImportInspectionResult,
   type RawColorSpace,
@@ -38,6 +44,31 @@ const SVG_BG_OPTIONS: ReadonlyArray<{ value: SvgBackgroundMode; label: string }>
   { value: "custom", label: "Custom" }
 ];
 
+const HEIC_TONE_MAP_OPTIONS: ReadonlyArray<{ value: HeicHdrToneMapMode; label: string }> = [
+  { value: "auto-sdr", label: "Auto SDR" },
+  { value: "preserve-highlights", label: "Preserve Highlights" }
+];
+
+function rgbaBufferToDataUrl(rgbaBuffer: ArrayBuffer, width: number, height: number): string | null {
+  if (typeof document === "undefined" || width <= 0 || height <= 0) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    canvas.width = 0;
+    canvas.height = 0;
+    return null;
+  }
+  const imageData = ctx.createImageData(width, height);
+  imageData.data.set(new Uint8ClampedArray(rgbaBuffer));
+  ctx.putImageData(imageData, 0, 0);
+  const url = canvas.toDataURL("image/jpeg", 0.78);
+  canvas.width = 0;
+  canvas.height = 0;
+  return url;
+}
+
 function formatEv(ev: number): string {
   const sign = ev > 0 ? "+" : "";
   return `${sign}${ev.toFixed(2)} EV`;
@@ -67,6 +98,12 @@ export function ImportOptionsModal({
 
   // TIFF options
   const [pageIndex, setPageIndex] = useState<number>(0);
+
+  // HEIC / HEIF options
+  const [heicFrameIndex, setHeicFrameIndex] = useState<number>(0);
+  const [heicToneMap, setHeicToneMap] = useState<HeicHdrToneMapMode>("auto-sdr");
+  const [heicColorSpace, setHeicColorSpace] = useState<HeicColorSpace>("display-p3");
+  const [heicThumbUrls, setHeicThumbUrls] = useState<Record<number, string>>({});
 
   // SVG options
   const [svgScale, setSvgScale] = useState<number>(2);
@@ -128,11 +165,36 @@ export function ImportOptionsModal({
     setInspection(null);
     setInspectError(null);
     setPageIndex(0);
+    setHeicFrameIndex(0);
+    setHeicToneMap("auto-sdr");
+    setHeicThumbUrls({});
 
     inspectImageForImport(file, controller.signal)
       .then(info => {
         if (controller.signal.aborted) return;
         setInspection(info);
+        if (info.kind === "heic") {
+          setHeicFrameIndex(info.primaryFrameIndex ?? 0);
+          if (info.colorSpace) {
+            setHeicColorSpace(info.colorSpace);
+          }
+          if (info.frames && info.frames.length > 1) {
+            const thumbs: Record<number, string> = {};
+            for (const frame of info.frames) {
+              if (frame.thumbnailRgba && frame.thumbnailWidth && frame.thumbnailHeight) {
+                const url = rgbaBufferToDataUrl(
+                  frame.thumbnailRgba,
+                  frame.thumbnailWidth,
+                  frame.thumbnailHeight
+                );
+                if (url) {
+                  thumbs[frame.index] = url;
+                }
+              }
+            }
+            setHeicThumbUrls(thumbs);
+          }
+        }
         if (info.kind === "svg") {
           const defaultScale = Math.max(info.width, info.height) <= 1024 ? 2 : 1;
           setSvgScale(defaultScale);
@@ -181,6 +243,14 @@ export function ImportOptionsModal({
             ? { whiteBalance, exposureEv, colorSpace, halfSize: true }
             : undefined,
         tiff: kind === "tiff" ? { pageIndex } : undefined,
+        heic:
+          kind === "heic"
+            ? {
+                imageIndex: heicFrameIndex,
+                hdrToneMap: heicToneMap,
+                colorSpace: heicColorSpace
+              }
+            : undefined,
         svg:
           kind === "svg"
             ? {
@@ -225,6 +295,9 @@ export function ImportOptionsModal({
     exposureEv,
     colorSpace,
     pageIndex,
+    heicFrameIndex,
+    heicToneMap,
+    heicColorSpace,
     parsedSvgWidth,
     parsedSvgHeight,
     svgScale,
@@ -291,6 +364,16 @@ export function ImportOptionsModal({
       });
       return;
     }
+    if (kind === "heic") {
+      onConfirm({
+        heic: {
+          imageIndex: heicFrameIndex,
+          hdrToneMap: heicToneMap,
+          colorSpace: heicColorSpace
+        }
+      });
+      return;
+    }
     onConfirm({
       svg: {
         width: parsedSvgWidth,
@@ -307,10 +390,25 @@ export function ImportOptionsModal({
       ? "Import Camera RAW"
       : kind === "tiff"
         ? "Import TIFF Image"
-        : "Import SVG Vector";
+        : kind === "heic"
+          ? "Import HEIC / HEIF Image"
+          : "Import SVG Vector";
 
   const activeTiffPage =
     kind === "tiff" && inspection?.pages ? inspection.pages[pageIndex] ?? inspection.pages[0] : null;
+
+  const activeHeicFrame =
+    kind === "heic" && inspection?.frames
+      ? inspection.frames[heicFrameIndex] ?? inspection.frames[0]
+      : null;
+
+  const heicFormatLabel = kind === "heic" ? resolveImageFormatLabel(file) : "HEIC";
+
+  const heicUsingNative =
+    kind === "heic" &&
+    inspection?.decoderBackend === "native" &&
+    heicFrameIndex === 0 &&
+    heicToneMap === "auto-sdr";
 
   const subtitle = useMemo(() => {
     const parts: string[] = [file.name];
@@ -330,6 +428,17 @@ export function ImportOptionsModal({
       } else if (activeTiffPage?.bitsPerSample) {
         parts.push(`${activeTiffPage.bitsPerSample}-bit`);
       }
+    } else if (kind === "heic") {
+      parts.push(heicFormatLabel);
+      const w = activeHeicFrame?.width ?? inspection?.width;
+      const h = activeHeicFrame?.height ?? inspection?.height;
+      if (w && h) {
+        parts.push(`${w} × ${h}`);
+      }
+      if (inspection?.frameCount && inspection.frameCount > 1) {
+        parts.push(`${inspection.frameCount} frames`);
+      }
+      parts.push(`${activeHeicFrame?.bitDepth ?? inspection?.bitDepth ?? 8}-bit`);
     } else {
       parts.push("SVG");
       if (inspection?.width && inspection?.height) {
@@ -337,7 +446,7 @@ export function ImportOptionsModal({
       }
     }
     return parts.join(" · ");
-  }, [file, kind, inspection, activeTiffPage]);
+  }, [file, kind, inspection, activeTiffPage, activeHeicFrame, heicFormatLabel]);
 
   const halfW = inspection?.width ? Math.max(1, Math.floor(inspection.width / 2)) : 0;
   const halfH = inspection?.height ? Math.max(1, Math.floor(inspection.height / 2)) : 0;
@@ -347,7 +456,9 @@ export function ImportOptionsModal({
       ? inspection?.strippedSvgCount
         ? `Sanitized locally · ${inspection.strippedSvgCount} unsafe ${inspection.strippedSvgCount === 1 ? "item" : "items"} stripped`
         : "Sanitized & rasterized locally · Scripts stripped"
-      : "Decoded locally in Web Worker · EXIF & ICC preserved";
+      : heicUsingNative
+        ? "Decoded natively in browser · EXIF & ICC preserved"
+        : "Decoded locally in Web Worker · EXIF & ICC preserved";
 
   const hasFatalError = Boolean(inspectError);
 
@@ -519,6 +630,124 @@ export function ImportOptionsModal({
                     </div>
                   </div>
                 )}
+              </>
+            )}
+
+            {kind === "heic" && (
+              <>
+                <div className="import-field">
+                  <label className="import-field-label" htmlFor="import-heic-frame">
+                    Image Frame
+                  </label>
+                  {inspection?.frames && inspection.frames.length > 1 ? (
+                    <>
+                      <select
+                        id="import-heic-frame"
+                        className="import-select"
+                        value={heicFrameIndex}
+                        onChange={e => setHeicFrameIndex(Number(e.target.value))}
+                      >
+                        {inspection.frames.map(frame => (
+                          <option key={frame.index} value={frame.index}>
+                            Frame {frame.index + 1} of {inspection.frames!.length}
+                            {frame.isPrimary ? " (Primary)" : ""} — {frame.width} × {frame.height}
+                          </option>
+                        ))}
+                      </select>
+                      <div
+                        className="import-heic-thumbs"
+                        role="group"
+                        aria-label="HEIC frame thumbnails"
+                      >
+                        {inspection.frames.slice(0, 6).map(frame => {
+                          const thumbUrl = heicThumbUrls[frame.index];
+                          const isSelected = heicFrameIndex === frame.index;
+                          return (
+                            <button
+                              key={frame.index}
+                              type="button"
+                              className={`import-heic-thumb-btn${isSelected ? " active" : ""}`}
+                              aria-pressed={isSelected}
+                              onClick={() => setHeicFrameIndex(frame.index)}
+                            >
+                              {thumbUrl ? (
+                                <img
+                                  src={thumbUrl}
+                                  alt={`Frame ${frame.index + 1} thumbnail`}
+                                  className="import-heic-thumb-img"
+                                />
+                              ) : (
+                                <span className="import-heic-thumb-fallback">
+                                  {frame.width}×{frame.height}
+                                </span>
+                              )}
+                              <span className="import-heic-thumb-label">
+                                Frame {frame.index + 1}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="import-info-box">
+                      Single-frame {heicFormatLabel}
+                      {activeHeicFrame
+                        ? ` · ${activeHeicFrame.width} × ${activeHeicFrame.height}`
+                        : inspection?.width && inspection?.height
+                          ? ` · ${inspection.width} × ${inspection.height}`
+                          : ""}
+                    </div>
+                  )}
+                </div>
+
+                <div className="import-field">
+                  <span className="import-field-label">HDR Tone Mapping</span>
+                  <div
+                    className="import-segmented import-segmented-2"
+                    role="group"
+                    aria-label="HDR Tone Mapping"
+                  >
+                    {HEIC_TONE_MAP_OPTIONS.map(opt => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`import-seg-btn${heicToneMap === opt.value ? " active" : ""}`}
+                        aria-pressed={heicToneMap === opt.value}
+                        onClick={() => setHeicToneMap(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="import-field">
+                  <label className="import-field-label" htmlFor="import-heic-colorspace">
+                    Color Space
+                  </label>
+                  <select
+                    id="import-heic-colorspace"
+                    className="import-select"
+                    value={heicColorSpace}
+                    onChange={e => setHeicColorSpace(e.target.value as HeicColorSpace)}
+                  >
+                    <option value="display-p3">Display P3</option>
+                    <option value="srgb">sRGB IEC61966-2.1</option>
+                    <option value="rec2020">Rec. 2020</option>
+                  </select>
+                </div>
+
+                <div className="import-info-grid">
+                  <div className="import-info-item">
+                    <span>Bit Depth</span>
+                    <strong>{activeHeicFrame?.bitDepth ?? inspection?.bitDepth ?? 8}-bit</strong>
+                  </div>
+                  <div className="import-info-item">
+                    <span>Decoder</span>
+                    <strong>{heicUsingNative ? "Native Fast Path" : "Web Worker (WASM)"}</strong>
+                  </div>
+                </div>
               </>
             )}
 

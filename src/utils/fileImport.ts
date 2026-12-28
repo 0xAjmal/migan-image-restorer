@@ -1,12 +1,13 @@
 import { MAX_SOURCE_PIXELS } from "../types/document";
 
 export const SUPPORTED_NATIVE_RASTER_EXTENSION_RE = /\.(png|jpe?g|webp|bmp|gif|avif)$/i;
+export const SUPPORTED_HEIC_EXTENSION_RE = /\.(heic|heif)$/i;
 export const SUPPORTED_TIFF_EXTENSION_RE = /\.tiff?$/i;
 export const SUPPORTED_SVG_EXTENSION_RE = /\.svg$/i;
 export const SUPPORTED_RAW_EXTENSION_RE = /\.(cr2|cr3|nef|nrw|arw|srf|sr2|dng|orf|rw2|raf|pef|srw|raw)$/i;
 
 export const SUPPORTED_IMAGE_EXTENSION_RE =
-  /\.(png|jpe?g|webp|bmp|gif|avif|tiff?|svg|cr2|cr3|nef|nrw|arw|srf|sr2|dng|orf|rw2|raf|pef|srw|raw)$/i;
+  /\.(png|jpe?g|webp|bmp|gif|avif|heic|heif|tiff?|svg|cr2|cr3|nef|nrw|arw|srf|sr2|dng|orf|rw2|raf|pef|srw|raw)$/i;
 
 export const SUPPORTED_NATIVE_RASTER_MIME_TYPES = [
   "image/png",
@@ -15,6 +16,13 @@ export const SUPPORTED_NATIVE_RASTER_MIME_TYPES = [
   "image/bmp",
   "image/gif",
   "image/avif"
+] as const;
+
+export const SUPPORTED_HEIC_MIME_TYPES = [
+  "image/heic",
+  "image/heif",
+  "image/heic-sequence",
+  "image/heif-sequence"
 ] as const;
 
 export const SUPPORTED_TIFF_MIME_TYPES = [
@@ -46,6 +54,7 @@ export const SUPPORTED_RAW_MIME_TYPES = [
 
 export const SUPPORTED_RASTER_IMAGE_MIME_TYPES = [
   ...SUPPORTED_NATIVE_RASTER_MIME_TYPES,
+  ...SUPPORTED_HEIC_MIME_TYPES,
   ...SUPPORTED_TIFF_MIME_TYPES,
   ...SUPPORTED_SVG_MIME_TYPES,
   ...SUPPORTED_RAW_MIME_TYPES
@@ -74,6 +83,10 @@ const SUPPORTED_RAW_EXTENSION_ACCEPT = Object.keys(RAW_EXTENSION_LABELS).map(ext
 
 export const SUPPORTED_RASTER_IMAGE_ACCEPT = [
   ...SUPPORTED_NATIVE_RASTER_MIME_TYPES,
+  "image/heic",
+  "image/heif",
+  ".heic",
+  ".heif",
   "image/tiff",
   ".tif",
   ".tiff",
@@ -85,6 +98,7 @@ export const SUPPORTED_RASTER_IMAGE_ACCEPT = [
 const SUPPORTED_NATIVE_RASTER_MIME_SET: ReadonlySet<string> = new Set(
   SUPPORTED_NATIVE_RASTER_MIME_TYPES
 );
+const SUPPORTED_HEIC_MIME_SET: ReadonlySet<string> = new Set(SUPPORTED_HEIC_MIME_TYPES);
 const SUPPORTED_TIFF_MIME_SET: ReadonlySet<string> = new Set(SUPPORTED_TIFF_MIME_TYPES);
 const SUPPORTED_SVG_MIME_SET: ReadonlySet<string> = new Set(SUPPORTED_SVG_MIME_TYPES);
 const SUPPORTED_RAW_MIME_SET: ReadonlySet<string> = new Set(SUPPORTED_RAW_MIME_TYPES);
@@ -92,7 +106,7 @@ const SUPPORTED_RASTER_IMAGE_MIME_SET: ReadonlySet<string> = new Set(
   SUPPORTED_RASTER_IMAGE_MIME_TYPES
 );
 
-export type ImageImportKind = "native" | "raw" | "tiff" | "svg";
+export type ImageImportKind = "native" | "raw" | "tiff" | "svg" | "heic";
 
 export interface FileLike {
   name: string;
@@ -137,6 +151,9 @@ export function classifyImageFile(file: FileLike): ImageImportKind | null {
       }
       return "tiff";
     }
+    if (SUPPORTED_HEIC_MIME_SET.has(normalizedMime)) {
+      return "heic";
+    }
     if (SUPPORTED_NATIVE_RASTER_MIME_SET.has(normalizedMime)) {
       return "native";
     }
@@ -144,6 +161,7 @@ export function classifyImageFile(file: FileLike): ImageImportKind | null {
   }
 
   if (ext === "svg") return "svg";
+  if (ext === "heic" || ext === "heif") return "heic";
   if (ext === "tif" || ext === "tiff") return "tiff";
   if (ext && ext in RAW_EXTENSION_LABELS) return "raw";
   if (SUPPORTED_NATIVE_RASTER_EXTENSION_RE.test(file.name)) return "native";
@@ -158,12 +176,6 @@ function detectUnsupportedFormatName(file: FileLike): string | null {
   const mime = normalizeImageMimeType(file.type);
   const ext = getFileExtension(file.name);
 
-  if (ext === "heic" || mime === "image/heic" || mime === "image/heic-sequence") {
-    return "HEIC";
-  }
-  if (ext === "heif" || mime === "image/heif" || mime === "image/heif-sequence") {
-    return "HEIF";
-  }
   if (
     ext === "psd" ||
     ext === "psb" ||
@@ -233,6 +245,12 @@ export function resolveImageMimeType(file: FileLike): string {
   const ext = getFileExtension(file.name);
 
   if (kind === "svg") return "image/svg+xml";
+  if (kind === "heic") {
+    if (normalized.length > 0 && SUPPORTED_HEIC_MIME_SET.has(normalized)) {
+      return normalized;
+    }
+    return ext === "heif" ? "image/heif" : "image/heic";
+  }
   if (kind === "tiff") return "image/tiff";
   if (kind === "raw") {
     if (normalized.length > 0 && isRawMimeType(normalized)) {
@@ -296,6 +314,13 @@ export function resolveImageMimeType(file: FileLike): string {
 export function resolveImageFormatLabel(file: FileLike): string {
   const kind = classifyImageFile(file);
   if (kind === "svg") return "SVG";
+  if (kind === "heic") {
+    const ext = getFileExtension(file.name);
+    const normalized = normalizeImageMimeType(file.type);
+    return ext === "heif" || normalized === "image/heif" || normalized === "image/heif-sequence"
+      ? "HEIF"
+      : "HEIC";
+  }
   if (kind === "tiff") return "TIFF";
   if (kind === "raw") {
     const ext = getFileExtension(file.name);
@@ -347,7 +372,7 @@ export function routeDroppedFiles(
     return {
       action: "unsupported",
       message:
-        "Please drop supported image files (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG) or a .kroma project archive."
+        "Please drop supported image files (PNG, JPG, WebP, BMP, HEIC, RAW, TIFF, or SVG) or a .kroma project archive."
     };
   }
 

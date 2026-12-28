@@ -1,9 +1,12 @@
 import UTIF from "utif2";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MAX_SOURCE_PIXELS } from "../types/document";
+import { decodeHeicBuffer, inspectHeicBuffer } from "../worker/heicDecoderClient";
+import { parseHeifContainerMetadata } from "../worker/heicDecoderWorker";
 import { buildLibRawSettings, DEFAULT_RAW_DEVELOP_OPTIONS } from "../worker/rawDecoderClient";
 import { decodeTiffBuffer, inspectTiffBuffer } from "../worker/tiffDecoderClient";
 import {
+  canDecodeHeicNatively,
   decodeImageFile,
   getBatchDefaultImportOptions,
   resolveSvgTargetDimensions
@@ -57,7 +60,7 @@ describe("imageDecoder options and routing", () => {
     expect(clamped.width * clamped.height).toBeLessThanOrEqual(MAX_SOURCE_PIXELS);
   });
 
-  it("returns automatic batch defaults for RAW, TIFF, and SVG", () => {
+  it("returns automatic batch defaults for RAW, TIFF, HEIC, and SVG", () => {
     expect(getBatchDefaultImportOptions("raw")).toEqual({
       raw: {
         whiteBalance: "camera",
@@ -67,12 +70,15 @@ describe("imageDecoder options and routing", () => {
       }
     });
     expect(getBatchDefaultImportOptions("tiff")).toEqual({ tiff: { pageIndex: 0 } });
+    expect(getBatchDefaultImportOptions("heic")).toEqual({
+      heic: { imageIndex: 0, hdrToneMap: "auto-sdr" }
+    });
     expect(getBatchDefaultImportOptions("svg")).toEqual({
       svg: { scale: 2, background: "transparent" }
     });
   });
 
-  it("honors pre-aborted AbortSignal across decodeImageFile and TIFF client", async () => {
+  it("honors pre-aborted AbortSignal across decodeImageFile, HEIC client, and TIFF client", async () => {
     const controller = new AbortController();
     controller.abort();
 
@@ -88,6 +94,20 @@ describe("imageDecoder options and routing", () => {
       name: "AbortError"
     });
 
+    const heicFile = new File([new Uint8Array([0, 0, 0, 12, 0x66, 0x74, 0x79, 0x70])], "IMG_4821.HEIC", {
+      type: "image/heic"
+    });
+    await expect(decodeImageFile(heicFile, { signal: controller.signal })).rejects.toMatchObject({
+      name: "AbortError"
+    });
+    const heicBuf = new Uint8Array([0, 0, 0, 12, 0x66, 0x74, 0x79, 0x70]).buffer;
+    await expect(inspectHeicBuffer(heicBuf, controller.signal)).rejects.toMatchObject({
+      name: "AbortError"
+    });
+    await expect(
+      decodeHeicBuffer(heicBuf, { signal: controller.signal })
+    ).rejects.toMatchObject({ name: "AbortError" });
+
     const tiffBuf = UTIF.encodeImage(new Uint8Array(4 * 4 * 4).fill(255), 4, 4);
     await expect(inspectTiffBuffer(tiffBuf, controller.signal)).rejects.toMatchObject({
       name: "AbortError"
@@ -95,6 +115,90 @@ describe("imageDecoder options and routing", () => {
     await expect(
       decodeTiffBuffer(tiffBuf, { signal: controller.signal })
     ).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("terminates the HEIC worker cleanly when aborted mid-decode", async () => {
+    const terminateSpy = vi.fn();
+    const postMessageSpy = vi.fn();
+
+    class MockWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((err: ErrorEvent) => void) | null = null;
+      postMessage = postMessageSpy;
+      terminate = terminateSpy;
+    }
+
+    vi.stubGlobal("Worker", MockWorker);
+    try {
+      const controller = new AbortController();
+      const heicBuf = new Uint8Array(16).buffer;
+      const promise = decodeHeicBuffer(heicBuf, { signal: controller.signal });
+      expect(postMessageSpy).toHaveBeenCalledTimes(1);
+      controller.abort();
+      await expect(promise).rejects.toMatchObject({ name: "AbortError" });
+      expect(terminateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("parses HEIF ISOBMFF bit depth and Display P3 / HDR color signaling", () => {
+    // Build minimal meta -> iprp -> ipco -> [pixi (10-bit), colr (nclx Display P3 + HLG)]
+    const makeBox = (type: string, body: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(8 + body.length);
+      const view = new DataView(out.buffer);
+      view.setUint32(0, out.length, false);
+      for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+      out.set(body, 8);
+      return out;
+    };
+
+    const pixiBody = new Uint8Array([0, 0, 0, 0, 3, 10, 10, 10]);
+    const colrBody = new Uint8Array([
+      "n".charCodeAt(0),
+      "c".charCodeAt(0),
+      "l".charCodeAt(0),
+      "x".charCodeAt(0),
+      0,
+      12, // primaries: Display P3
+      0,
+      18, // transfer: HLG (HDR)
+      0,
+      1, // matrix
+      0x80 // full range
+    ]);
+    const pixiBox = makeBox("pixi", pixiBody);
+    const colrBox = makeBox("colr", colrBody);
+    const ipcoBody = new Uint8Array(pixiBox.length + colrBox.length);
+    ipcoBody.set(pixiBox, 0);
+    ipcoBody.set(colrBox, pixiBox.length);
+    const ipcoBox = makeBox("ipco", ipcoBody);
+    const iprpBox = makeBox("iprp", ipcoBox);
+    const metaBody = new Uint8Array(4 + iprpBox.length);
+    metaBody.set(iprpBox, 4); // 4-byte FullBox header
+    const metaBox = makeBox("meta", metaBody);
+
+    const parsed = parseHeifContainerMetadata(metaBox);
+    expect(parsed.bitDepth).toBe(10);
+    expect(parsed.colorSpace).toBe("display-p3");
+    expect(parsed.colorSpaceLabel).toBe("Display P3");
+    expect(parsed.isHdr).toBe(true);
+  });
+
+  it("probes native ImageDecoder support cleanly when available or unavailable", async () => {
+    vi.stubGlobal("ImageDecoder", undefined);
+    expect(await canDecodeHeicNatively("image/heic")).toBe(false);
+
+    class MockImageDecoder {
+      static isTypeSupported = vi.fn().mockResolvedValue(true);
+    }
+    vi.stubGlobal("ImageDecoder", MockImageDecoder);
+    expect(await canDecodeHeicNatively("image/heic")).toBe(true);
+    expect(MockImageDecoder.isTypeSupported).toHaveBeenCalledWith("image/heic");
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it("encodes and decodes TIFF pixel data cleanly via utif2", () => {

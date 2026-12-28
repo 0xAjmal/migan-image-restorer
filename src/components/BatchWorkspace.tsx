@@ -61,8 +61,8 @@ import {
   parseDimensionDraft
 } from "../utils/exportValidation";
 import { findMatchingPresetId, sanitizeAdjustments, type ColorPreset } from "../utils/colorPresets";
-import { isNativeRasterFile, isSupportedImageFile } from "../utils/fileImport";
-import { renderImagePreviewUrl } from "../utils/imageDecoder";
+import { classifyImageFile, isNativeRasterFile, isSupportedImageFile } from "../utils/fileImport";
+import { getBatchDefaultImportOptions, renderImagePreviewUrl } from "../utils/imageDecoder";
 import {
   BATCH_CUTOUT_SUMMARY,
   ENHANCE_MODE_ORDER,
@@ -484,7 +484,9 @@ export function BatchWorkspace({
     let activeUrl: string | null = null;
     setPreviewBeforeUrl(null);
 
+    const previewKind = classifyImageFile(previewItem.file) ?? "native";
     void renderImagePreviewUrl(previewItem.file, {
+      ...getBatchDefaultImportOptions(previewKind),
       signal: controller.signal,
       maxDim: 1600
     })

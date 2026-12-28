@@ -6,8 +6,23 @@ import {
 } from "./fileImport";
 import type { RawColorSpace, RawDevelopOptions, RawWhiteBalanceMode } from "../worker/rawDecoderClient";
 import type { TiffPageSummary } from "../worker/tiffDecoderClient";
+import type {
+  HeicColorSpace,
+  HeicDecoderBackend,
+  HeicFrameSummary,
+  HeicHdrToneMapMode
+} from "../worker/heicDecoderClient";
 
-export type { RawColorSpace, RawDevelopOptions, RawWhiteBalanceMode, TiffPageSummary };
+export type {
+  HeicColorSpace,
+  HeicDecoderBackend,
+  HeicFrameSummary,
+  HeicHdrToneMapMode,
+  RawColorSpace,
+  RawDevelopOptions,
+  RawWhiteBalanceMode,
+  TiffPageSummary
+};
 
 export type SvgBackgroundMode = "transparent" | "white" | "black" | "custom";
 
@@ -23,10 +38,17 @@ export interface TiffImportOptions {
   pageIndex?: number;
 }
 
+export interface HeicImportOptions {
+  imageIndex?: number;
+  hdrToneMap?: HeicHdrToneMapMode;
+  colorSpace?: HeicColorSpace;
+}
+
 export interface ImageImportOptions {
   raw?: Partial<RawDevelopOptions>;
   tiff?: TiffImportOptions;
   svg?: SvgImportOptions;
+  heic?: HeicImportOptions;
 }
 
 export interface DecodeImageOptions extends ImageImportOptions {
@@ -46,7 +68,11 @@ export interface DecodedImageResult {
   sourceHeight: number;
   kind: ImageImportKind;
   pageCount?: number;
+  frameCount?: number;
   bitDepth?: number;
+  colorSpace?: string;
+  isHdr?: boolean;
+  decoderBackend?: HeicDecoderBackend;
 }
 
 export class OversizedImageError extends Error {
@@ -72,6 +98,13 @@ export interface ImportInspectionResult {
   bitDepth?: number;
   pageCount?: number;
   pages?: TiffPageSummary[];
+  frameCount?: number;
+  primaryFrameIndex?: number;
+  frames?: HeicFrameSummary[];
+  colorSpace?: HeicColorSpace;
+  colorSpaceLabel?: string;
+  isHdr?: boolean;
+  decoderBackend?: HeicDecoderBackend;
   sanitizedSvg?: string;
   strippedSvgCount?: number;
   cameraMake?: string;
@@ -393,6 +426,217 @@ async function decodeRawBlob(
   }
 }
 
+interface NativeImageDecoderLike {
+  decode(options?: { frameIndex?: number }): Promise<{
+    image: CanvasImageSource & {
+      displayWidth?: number;
+      displayHeight?: number;
+      codedWidth?: number;
+      codedHeight?: number;
+      close?: () => void;
+    };
+  }>;
+  close?: () => void;
+}
+
+interface NativeImageDecoderCtor {
+  new (init: { data: BufferSource; type: string; preferAnimation?: boolean }): NativeImageDecoderLike;
+  isTypeSupported(type: string): Promise<boolean>;
+}
+
+function getNativeImageDecoderCtor(): NativeImageDecoderCtor | null {
+  const ctor = (globalThis as { ImageDecoder?: NativeImageDecoderCtor }).ImageDecoder;
+  return typeof ctor === "function" && typeof ctor.isTypeSupported === "function" ? ctor : null;
+}
+
+/**
+ * Probes whether the current browser advertises native HEIC/HEIF decoding via ImageDecoder.
+ */
+export async function canDecodeHeicNatively(mimeType = "image/heic"): Promise<boolean> {
+  const ImageDecoderCtor = getNativeImageDecoderCtor();
+  if (!ImageDecoderCtor) return false;
+  try {
+    return await ImageDecoderCtor.isTypeSupported(mimeType);
+  } catch {
+    return false;
+  }
+}
+
+function drawSourceToCanvas(
+  source: CanvasImageSource,
+  sourceWidth: number,
+  sourceHeight: number,
+  options: DecodeImageOptions
+): HTMLCanvasElement {
+  if (options.maxPixels && sourceWidth * sourceHeight > options.maxPixels && !options.maxDim) {
+    throw new OversizedImageError(sourceWidth, sourceHeight, options.maxPixels);
+  }
+
+  let outW = sourceWidth;
+  let outH = sourceHeight;
+  if (options.maxDim && options.maxDim > 0 && Math.max(sourceWidth, sourceHeight) > options.maxDim) {
+    const scale = options.maxDim / Math.max(sourceWidth, sourceHeight);
+    outW = Math.max(1, Math.round(sourceWidth * scale));
+    outH = Math.max(1, Math.round(sourceHeight * scale));
+  }
+
+  const canvas = document.createElement("canvas");
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) {
+    releaseTempCanvas(canvas);
+    throw new Error("Could not initialize 2D canvas context.");
+  }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(source, 0, 0, outW, outH);
+  return canvas;
+}
+
+async function tryDecodeHeicNative(
+  blob: Blob,
+  options: DecodeImageOptions
+): Promise<DecodedImageResult | null> {
+  const { signal } = options;
+  if (signal?.aborted) throw createAbortError();
+
+  // Only attempt native fast path for primary frame with default Auto SDR tone mapping
+  const requestedIndex = options.heic?.imageIndex ?? 0;
+  const requestedToneMap = options.heic?.hdrToneMap ?? "auto-sdr";
+  if (requestedIndex !== 0 || requestedToneMap !== "auto-sdr") {
+    return null;
+  }
+
+  const mime =
+    blob.type && blob.type.toLowerCase().includes("heif") ? "image/heif" : "image/heic";
+
+  // 1. Try WebCodecs ImageDecoder when browser reports HEIC/HEIF support
+  const ImageDecoderCtor = getNativeImageDecoderCtor();
+  if (ImageDecoderCtor) {
+    try {
+      const supported = await ImageDecoderCtor.isTypeSupported(mime);
+      if (signal?.aborted) throw createAbortError();
+      if (supported) {
+        const buffer = await blob.arrayBuffer();
+        if (signal?.aborted) throw createAbortError();
+        const decoder = new ImageDecoderCtor({ data: buffer, type: mime });
+        try {
+          const { image } = await decoder.decode({ frameIndex: 0 });
+          try {
+            if (signal?.aborted) throw createAbortError();
+            const sourceWidth = image.displayWidth || image.codedWidth || 0;
+            const sourceHeight = image.displayHeight || image.codedHeight || 0;
+            if (sourceWidth > 0 && sourceHeight > 0) {
+              const canvas = drawSourceToCanvas(image, sourceWidth, sourceHeight, options);
+              return {
+                canvas,
+                width: canvas.width,
+                height: canvas.height,
+                sourceWidth,
+                sourceHeight,
+                kind: "heic",
+                decoderBackend: "native"
+              };
+            }
+          } finally {
+            image.close?.();
+          }
+        } finally {
+          decoder.close?.();
+        }
+      }
+    } catch (err) {
+      if (err instanceof OversizedImageError || (err instanceof Error && err.name === "AbortError")) {
+        throw err;
+      }
+      // Native ImageDecoder failed — fall through to createImageBitmap / WASM worker
+    }
+  }
+
+  // 2. Try createImageBitmap fast path (e.g. Safari/WebKit with native HEIC codec)
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" });
+      try {
+        if (signal?.aborted) throw createAbortError();
+        const sourceWidth = bitmap.width;
+        const sourceHeight = bitmap.height;
+        if (sourceWidth > 0 && sourceHeight > 0) {
+          const canvas = drawSourceToCanvas(bitmap, sourceWidth, sourceHeight, options);
+          return {
+            canvas,
+            width: canvas.width,
+            height: canvas.height,
+            sourceWidth,
+            sourceHeight,
+            kind: "heic",
+            decoderBackend: "native"
+          };
+        }
+      } finally {
+        if (typeof bitmap.close === "function") {
+          bitmap.close();
+        }
+      }
+    } catch (err) {
+      if (err instanceof OversizedImageError || (err instanceof Error && err.name === "AbortError")) {
+        throw err;
+      }
+      // Browser does not support native HEIC bitmap decoding — fall back to WASM worker
+    }
+  }
+
+  return null;
+}
+
+async function decodeHeicBlob(
+  blob: Blob,
+  options: DecodeImageOptions
+): Promise<DecodedImageResult> {
+  if (options.signal?.aborted) throw createAbortError();
+
+  const nativeResult = await tryDecodeHeicNative(blob, options);
+  if (nativeResult) {
+    return nativeResult;
+  }
+  if (options.signal?.aborted) throw createAbortError();
+
+  const { decodeHeicBuffer, HeicOversizedError } = await import("../worker/heicDecoderClient");
+  const buffer = await blob.arrayBuffer();
+  if (options.signal?.aborted) throw createAbortError();
+
+  try {
+    const decoded = await decodeHeicBuffer(buffer, {
+      imageIndex: options.heic?.imageIndex ?? 0,
+      hdrToneMap: options.heic?.hdrToneMap ?? "auto-sdr",
+      colorSpace: options.heic?.colorSpace,
+      maxPixels: options.maxPixels,
+      maxDim: options.maxDim,
+      signal: options.signal
+    });
+    const canvas = rgbaToCanvas(decoded.rgba, decoded.width, decoded.height);
+    return {
+      canvas,
+      width: decoded.width,
+      height: decoded.height,
+      sourceWidth: decoded.sourceWidth,
+      sourceHeight: decoded.sourceHeight,
+      kind: "heic",
+      frameCount: decoded.frameCount,
+      bitDepth: decoded.bitDepth,
+      colorSpace: decoded.colorSpaceLabel,
+      isHdr: decoded.isHdr,
+      decoderBackend: "worker-wasm"
+    };
+  } catch (err) {
+    if (err instanceof HeicOversizedError && options.maxPixels) {
+      throw new OversizedImageError(err.sourceWidth, err.sourceHeight, options.maxPixels);
+    }
+    throw err;
+  }
+}
+
 function detectBlobImportKind(blob: Blob, fileName?: string): ImageImportKind {
   const name = fileName ?? (blob instanceof File ? blob.name : "");
   const kind = classifyImageFile({ name, type: blob.type });
@@ -419,6 +663,9 @@ export function getBatchDefaultImportOptions(kind: ImageImportKind): ImageImport
   if (kind === "tiff") {
     return { tiff: { pageIndex: 0 } };
   }
+  if (kind === "heic") {
+    return { heic: { imageIndex: 0, hdrToneMap: "auto-sdr" } };
+  }
   if (kind === "svg") {
     return { svg: { scale: 2, background: "transparent" } };
   }
@@ -427,7 +674,7 @@ export function getBatchDefaultImportOptions(kind: ImageImportKind): ImageImport
 
 /**
  * Unified image decoder routing standard web rasters to native browser decoding
- * and routing Camera RAW, TIFF, and SVG to lazy-loaded format-specific decoders.
+ * and routing HEIC/HEIF, Camera RAW, TIFF, and SVG to lazy-loaded format-specific decoders.
  */
 export async function decodeImageFile(
   fileOrBlob: File | Blob,
@@ -438,6 +685,8 @@ export async function decodeImageFile(
   switch (kind) {
     case "svg":
       return decodeSvgBlob(fileOrBlob, options);
+    case "heic":
+      return decodeHeicBlob(fileOrBlob, options);
     case "tiff":
       return decodeTiffBlob(fileOrBlob, options);
     case "raw":
@@ -486,6 +735,30 @@ export async function inspectImageForImport(
       bitDepth: first?.bitsPerSample ?? 8,
       pageCount: info.pageCount,
       pages: info.pages
+    };
+  }
+
+  if (kind === "heic") {
+    const { inspectHeicBuffer } = await import("../worker/heicDecoderClient");
+    const buffer = await file.arrayBuffer();
+    if (signal?.aborted) throw createAbortError();
+    const [info, nativeSupported] = await Promise.all([
+      inspectHeicBuffer(buffer, signal),
+      canDecodeHeicNatively(file.type || "image/heic")
+    ]);
+    const primaryFrame = info.frames[info.primaryIndex] ?? info.frames[0];
+    return {
+      kind: "heic",
+      width: primaryFrame?.width ?? 0,
+      height: primaryFrame?.height ?? 0,
+      bitDepth: info.bitDepth,
+      frameCount: info.frameCount,
+      primaryFrameIndex: info.primaryIndex,
+      frames: info.frames,
+      colorSpace: info.colorSpace,
+      colorSpaceLabel: info.colorSpaceLabel,
+      isHdr: info.isHdr,
+      decoderBackend: info.frameCount === 1 && nativeSupported ? "native" : "worker-wasm"
     };
   }
 

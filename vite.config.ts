@@ -35,7 +35,9 @@ function collectFilesRecursive(baseDir: string, subDir: string): string[] {
       !entry.name.endsWith(".map") &&
       !entry.name.includes("avif_enc") &&
       !entry.name.includes("avifEncoderWorker") &&
-      !entry.name.includes("libraw")
+      !entry.name.includes("libraw") &&
+      !entry.name.includes("libheif") &&
+      !entry.name.includes("heicDecoderWorker")
     ) {
       results.push(rel);
     }
@@ -101,6 +103,6 @@ export default defineConfig({
   },
   worker: { format: "es" },
   optimizeDeps: {
-    exclude: ["onnxruntime-web", "libraw-wasm", "@jsquash/avif"]
+    exclude: ["onnxruntime-web", "libraw-wasm", "@jsquash/avif", "libheif-js"]
   }
 });
