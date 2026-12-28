@@ -330,4 +330,52 @@ describe("GenerateWorkspace initial layout", () => {
     expect(html).not.toContain("Download PNG");
     expect(html).not.toContain('role="toolbar"');
   });
+
+  it("renders Save Prompt, Saved/Examples tabs, Import/Export, custom styles, and history Save to Library controls", () => {
+    const history = makeBatchHistory(1, "batch-lib", 77);
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={history}
+        initialLibrary={{
+          prompts: [
+            {
+              id: "prompt-1",
+              title: "Misty Greenhouse",
+              prompt: "a futuristic greenhouse inside a misty pine forest, photorealistic",
+              tags: ["nature"],
+              starred: true,
+              seed: 77,
+              seedLocked: true,
+              createdAt: 1000,
+              updatedAt: 2000
+            }
+          ],
+          styles: [
+            {
+              id: "style-1",
+              label: "35mm Film",
+              suffix: "35mm film grain",
+              createdAt: 1000,
+              updatedAt: 1000
+            }
+          ]
+        }}
+      />
+    );
+
+    expect(html).toContain(">Save Prompt</button>");
+    expect(html).toContain(">Saved (1)</button>");
+    expect(html).toContain(">Examples</button>");
+    expect(html).toContain(">Import</button>");
+    expect(html).toContain(">Export</button>");
+    expect(html).toContain('placeholder="Search prompts or #tags..."');
+    expect(html).toContain("Misty Greenhouse");
+    expect(html).toContain("#nature");
+    expect(html).toContain("35mm Film");
+    expect(html).toContain("+ Custom Style");
+    expect(html).toContain("Saved in Library");
+    expect(html).toContain('aria-label="Seed 77 saved to library"');
+  });
 });

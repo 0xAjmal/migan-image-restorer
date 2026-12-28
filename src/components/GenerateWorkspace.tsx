@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+  type KeyboardEvent
+} from "react";
 import type { WorkspaceTab } from "../types/document";
 import type { InferenceEngine } from "../types/inference";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
@@ -13,6 +21,27 @@ import {
   type GenerateHistoryItem,
   type VariationCount
 } from "../utils/generateHistory";
+import {
+  collectSavedPromptTags,
+  createCustomStyle,
+  createSavedPrompt,
+  deleteCustomStyle,
+  deleteSavedPrompt,
+  derivePromptTitle,
+  exportGeneratePresetsBundle,
+  filterSavedPrompts,
+  findMatchingSavedPrompt,
+  importGeneratePresetsBundle,
+  loadGenerateLibrary,
+  parseTagsInput,
+  saveGenerateLibrary,
+  toggleSavedPromptStar,
+  updateCustomStyle,
+  updateSavedPrompt,
+  type CustomStylePreset,
+  type GeneratePresetLibrary,
+  type SavedPromptPreset
+} from "../utils/generatePresets";
 import { formatCacheSize } from "../utils/modelCache";
 import {
   DEFAULT_GENERATE_MODEL,
@@ -139,6 +168,7 @@ interface GenerateWorkspaceProps {
   onHandoffToWorkspace: (file: File, targetTab: GenerateHandoffTab) => void;
   initialHistory?: GenerateHistoryItem[];
   initialVariations?: VariationCount;
+  initialLibrary?: GeneratePresetLibrary;
 }
 
 interface ActiveBatchState {
@@ -206,7 +236,8 @@ export function GenerateWorkspace({
   defaultEngine,
   onHandoffToWorkspace,
   initialHistory = [],
-  initialVariations = 1
+  initialVariations = 1,
+  initialLibrary
 }: GenerateWorkspaceProps) {
   const initialSelected = initialHistory[0] ?? null;
   const initialBatchItems = initialSelected
@@ -237,6 +268,34 @@ export function GenerateWorkspace({
   const [preRunOovWords, setPreRunOovWords] = useState<string[]>([]);
   const [copyState, setCopyState] = useState<CopyFeedbackState>("idle");
   const [copyError, setCopyError] = useState<string | null>(null);
+
+  const [library, setLibrary] = useState<GeneratePresetLibrary>(
+    () => initialLibrary ?? loadGenerateLibrary()
+  );
+  const [presetTab, setPresetTab] = useState<"saved" | "examples">(() =>
+    library.prompts.length > 0 ? "saved" : "examples"
+  );
+  const [libraryQuery, setLibraryQuery] = useState<string>("");
+  const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [libraryNotice, setLibraryNotice] = useState<{
+    kind: "info" | "error";
+    text: string;
+  } | null>(null);
+
+  const [promptFormOpen, setPromptFormOpen] = useState<boolean>(false);
+  const [editingPromptId, setEditingPromptId] = useState<string | null>(null);
+  const [promptFormTitle, setPromptFormTitle] = useState<string>("");
+  const [promptFormText, setPromptFormText] = useState<string>("");
+  const [promptFormTags, setPromptFormTags] = useState<string>("");
+  const [promptFormIncludeSeed, setPromptFormIncludeSeed] = useState<boolean>(false);
+  const [promptFormSeed, setPromptFormSeed] = useState<number | undefined>(undefined);
+
+  const [styleFormOpen, setStyleFormOpen] = useState<boolean>(false);
+  const [editingStyleId, setEditingStyleId] = useState<string | null>(null);
+  const [styleFormLabel, setStyleFormLabel] = useState<string>("");
+  const [styleFormSuffix, setStyleFormSuffix] = useState<string>("");
+
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
@@ -584,6 +643,264 @@ export function GenerateWorkspace({
     setPrompt(prev => toggleStyleInPrompt(prev, suffix));
   };
 
+  const persistLibrary = (next: GeneratePresetLibrary, successNotice?: string) => {
+    setLibrary(next);
+    const saved = saveGenerateLibrary(next);
+    if (!saved) {
+      setLibraryNotice({
+        kind: "error",
+        text: "Could not save library to browser storage (quota or storage restricted)."
+      });
+    } else if (successNotice) {
+      setLibraryNotice({ kind: "info", text: successNotice });
+    } else {
+      setLibraryNotice(null);
+    }
+  };
+
+  const availableTags = useMemo(
+    () => collectSavedPromptTags(library.prompts),
+    [library.prompts]
+  );
+
+  const effectiveActiveTag =
+    activeTag && availableTags.includes(activeTag) ? activeTag : null;
+
+  const filteredSavedPrompts = useMemo(
+    () => filterSavedPrompts(library.prompts, libraryQuery, effectiveActiveTag),
+    [library.prompts, libraryQuery, effectiveActiveTag]
+  );
+
+  const handleOpenSavePromptForm = () => {
+    if (promptFormOpen && editingPromptId === null) {
+      setPromptFormOpen(false);
+      return;
+    }
+    setEditingPromptId(null);
+    setPromptFormTitle(derivePromptTitle(prompt));
+    setPromptFormText(prompt);
+    setPromptFormTags("");
+    setPromptFormIncludeSeed(seedLocked);
+    setPromptFormSeed(seed);
+    setPromptFormOpen(true);
+    setLibraryNotice(null);
+  };
+
+  const handleOpenEditPromptForm = (item: SavedPromptPreset) => {
+    setEditingPromptId(item.id);
+    setPromptFormTitle(item.title);
+    setPromptFormText(item.prompt);
+    setPromptFormTags(item.tags.map(t => `#${t}`).join(", "));
+    setPromptFormIncludeSeed(item.seed !== undefined && Boolean(item.seedLocked));
+    setPromptFormSeed(item.seed ?? seed);
+    setPromptFormOpen(true);
+    setLibraryNotice(null);
+  };
+
+  const handleClosePromptForm = () => {
+    setPromptFormOpen(false);
+    setEditingPromptId(null);
+  };
+
+  const handleSubmitPromptForm = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmedPrompt = promptFormText.trim();
+    if (!trimmedPrompt) {
+      setLibraryNotice({ kind: "error", text: "Prompt text cannot be empty." });
+      return;
+    }
+    const tags = parseTagsInput(promptFormTags);
+    const seedValue = promptFormIncludeSeed ? (promptFormSeed ?? seed) : undefined;
+
+    if (editingPromptId) {
+      const nextPrompts = updateSavedPrompt(library.prompts, editingPromptId, {
+        title: promptFormTitle,
+        prompt: trimmedPrompt,
+        tags,
+        seed: seedValue,
+        seedLocked: promptFormIncludeSeed
+      });
+      persistLibrary({ ...library, prompts: nextPrompts }, "Updated saved prompt.");
+      handleClosePromptForm();
+      return;
+    }
+
+    const created = createSavedPrompt({
+      title: promptFormTitle,
+      prompt: trimmedPrompt,
+      tags,
+      seed: seedValue,
+      seedLocked: promptFormIncludeSeed
+    });
+    persistLibrary(
+      { ...library, prompts: [created, ...library.prompts] },
+      `Saved "${created.title}" to library.`
+    );
+    setPresetTab("saved");
+    handleClosePromptForm();
+  };
+
+  const handleApplySavedPrompt = (item: SavedPromptPreset) => {
+    setPrompt(item.prompt);
+    if (item.seed !== undefined && item.seedLocked) {
+      setSeed(item.seed);
+      setSeedLocked(true);
+    }
+  };
+
+  const handleToggleSavedPromptStar = (id: string) => {
+    const nextPrompts = toggleSavedPromptStar(library.prompts, id);
+    persistLibrary({ ...library, prompts: nextPrompts });
+  };
+
+  const handleDeleteSavedPrompt = (id: string) => {
+    const nextPrompts = deleteSavedPrompt(library.prompts, id);
+    if (editingPromptId === id) {
+      handleClosePromptForm();
+    }
+    persistLibrary({ ...library, prompts: nextPrompts });
+  };
+
+  const handlePromoteHistoryItem = (item: GenerateHistoryItem) => {
+    const existing = findMatchingSavedPrompt(library.prompts, item.prompt, item.seed);
+    if (existing) {
+      if (!existing.starred) {
+        const nextPrompts = updateSavedPrompt(library.prompts, existing.id, { starred: true });
+        persistLibrary({ ...library, prompts: nextPrompts }, `Starred Seed ${item.seed} in library.`);
+      } else {
+        setLibraryNotice({ kind: "info", text: `Seed ${item.seed} is already saved in library.` });
+      }
+      setPresetTab("saved");
+      return;
+    }
+
+    const created = createSavedPrompt({
+      title: derivePromptTitle(item.prompt),
+      prompt: item.prompt,
+      seed: item.seed,
+      seedLocked: true,
+      starred: true
+    });
+    persistLibrary(
+      { ...library, prompts: [created, ...library.prompts] },
+      `Saved Seed ${item.seed} to library.`
+    );
+    setPresetTab("saved");
+  };
+
+  const handleOpenAddStyleForm = () => {
+    if (styleFormOpen && editingStyleId === null) {
+      setStyleFormOpen(false);
+      return;
+    }
+    setEditingStyleId(null);
+    setStyleFormLabel("");
+    setStyleFormSuffix("");
+    setStyleFormOpen(true);
+    setLibraryNotice(null);
+  };
+
+  const handleOpenEditStyleForm = (style: CustomStylePreset) => {
+    setEditingStyleId(style.id);
+    setStyleFormLabel(style.label);
+    setStyleFormSuffix(style.suffix);
+    setStyleFormOpen(true);
+    setLibraryNotice(null);
+  };
+
+  const handleCloseStyleForm = () => {
+    setStyleFormOpen(false);
+    setEditingStyleId(null);
+    setStyleFormLabel("");
+    setStyleFormSuffix("");
+  };
+
+  const handleSubmitStyleForm = (e: FormEvent) => {
+    e.preventDefault();
+    const cleanLabel = styleFormLabel.trim();
+    const cleanSuffix = styleFormSuffix.trim();
+    if (!cleanLabel || !cleanSuffix) {
+      setLibraryNotice({
+        kind: "error",
+        text: "Custom style requires both a label and a prompt suffix."
+      });
+      return;
+    }
+
+    if (editingStyleId) {
+      const nextStyles = updateCustomStyle(library.styles, editingStyleId, {
+        label: cleanLabel,
+        suffix: cleanSuffix
+      });
+      persistLibrary({ ...library, styles: nextStyles }, `Updated style "${cleanLabel}".`);
+      handleCloseStyleForm();
+      return;
+    }
+
+    const created = createCustomStyle(cleanLabel, cleanSuffix);
+    persistLibrary(
+      { ...library, styles: [...library.styles, created] },
+      `Added custom style "${created.label}".`
+    );
+    handleCloseStyleForm();
+  };
+
+  const handleDeleteCustomStyle = (id: string) => {
+    const nextStyles = deleteCustomStyle(library.styles, id);
+    if (editingStyleId === id) {
+      handleCloseStyleForm();
+    }
+    persistLibrary({ ...library, styles: nextStyles });
+  };
+
+  const handleExportLibrary = () => {
+    if (library.prompts.length === 0 && library.styles.length === 0) {
+      setLibraryNotice({
+        kind: "info",
+        text: "Nothing to export yet. Save a prompt or custom style first."
+      });
+      return;
+    }
+    const bundle = exportGeneratePresetsBundle(library);
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "kroma-prompt-library.json";
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setLibraryNotice({
+      kind: "info",
+      text: `Exported ${library.prompts.length} prompt(s) and ${library.styles.length} style(s).`
+    });
+  };
+
+  const handleImportLibraryFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const result = importGeneratePresetsBundle(text, library);
+      const summaryParts: string[] = [];
+      if (result.importedPromptCount > 0) {
+        summaryParts.push(`${result.importedPromptCount} prompt(s)`);
+      }
+      if (result.importedStyleCount > 0) {
+        summaryParts.push(`${result.importedStyleCount} style(s)`);
+      }
+      persistLibrary(result.library, `Imported ${summaryParts.join(" and ")}.`);
+      if (result.importedPromptCount > 0) {
+        setPresetTab("saved");
+      }
+    } catch (err) {
+      setLibraryNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Could not import prompt library JSON."
+      });
+    }
+  };
+
   const handleReusePromptAndSeed = () => {
     if (!selectedItem || running) return;
     setPrompt(selectedItem.prompt);
@@ -885,22 +1202,47 @@ export function GenerateWorkspace({
                 <span className="generate-history-title">
                   SESSION HISTORY ({history.length})
                 </span>
-                <button
-                  type="button"
-                  className="generate-history-reuse"
-                  disabled={running || !selectedItem}
-                  onClick={handleReusePromptAndSeed}
-                >
-                  Reuse Prompt &amp; Seed
-                </button>
+                <div className="generate-history-actions">
+                  <button
+                    type="button"
+                    className={`generate-history-save${
+                      selectedItem &&
+                      findMatchingSavedPrompt(library.prompts, selectedItem.prompt, selectedItem.seed)
+                        ? " is-saved"
+                        : ""
+                    }`}
+                    disabled={running || !selectedItem}
+                    onClick={() => {
+                      if (selectedItem) {
+                        handlePromoteHistoryItem(selectedItem);
+                      }
+                    }}
+                  >
+                    {selectedItem &&
+                    findMatchingSavedPrompt(library.prompts, selectedItem.prompt, selectedItem.seed)
+                      ? "Saved in Library"
+                      : "Save to Library"}
+                  </button>
+                  <button
+                    type="button"
+                    className="generate-history-reuse"
+                    disabled={running || !selectedItem}
+                    onClick={handleReusePromptAndSeed}
+                  >
+                    Reuse Prompt &amp; Seed
+                  </button>
+                </div>
               </div>
               <div className="generate-history-list" role="list">
                 {history.map(item => {
                   const isSelected = selectedItem?.id === item.id;
+                  const isSaved = Boolean(
+                    findMatchingSavedPrompt(library.prompts, item.prompt, item.seed)
+                  );
                   return (
                     <div
                       key={item.id}
-                      className={`generate-history-item${isSelected ? " active" : ""}`}
+                      className={`generate-history-item${isSelected ? " active" : ""}${isSaved ? " is-saved" : ""}`}
                       role="listitem"
                     >
                       <button
@@ -916,6 +1258,34 @@ export function GenerateWorkspace({
                           alt={`Seed ${item.seed}`}
                           className="generate-history-thumb-img"
                         />
+                      </button>
+                      <button
+                        type="button"
+                        className={`generate-history-star${isSaved ? " active" : ""}`}
+                        aria-pressed={isSaved}
+                        aria-label={
+                          isSaved
+                            ? `Seed ${item.seed} saved to library`
+                            : `Save Seed ${item.seed} to library`
+                        }
+                        title={
+                          isSaved
+                            ? `Saved in library (Seed ${item.seed})`
+                            : `Save Seed ${item.seed} prompt to library`
+                        }
+                        onClick={() => handlePromoteHistoryItem(item)}
+                      >
+                        <svg
+                          width="10"
+                          height="10"
+                          viewBox="0 0 20 20"
+                          fill={isSaved ? "currentColor" : "none"}
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          aria-hidden="true"
+                        >
+                          <path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
+                        </svg>
                       </button>
                       <button
                         type="button"
@@ -949,12 +1319,23 @@ export function GenerateWorkspace({
           <div className="insp-section">
             <div className="gen-prompt-header">
               <div className="insp-title">PROMPT</div>
-              <span
-                className={`gen-token-counter${tokenEstimate.truncated ? " gen-token-counter--warn" : ""}`}
-                aria-live="polite"
-              >
-                {tokenEstimate.count} / {tokenEstimate.maxTokens} tokens
-              </span>
+              <div className="gen-prompt-header-right">
+                <span
+                  className={`gen-token-counter${tokenEstimate.truncated ? " gen-token-counter--warn" : ""}`}
+                  aria-live="polite"
+                >
+                  {tokenEstimate.count} / {tokenEstimate.maxTokens} tokens
+                </span>
+                <button
+                  type="button"
+                  className="gen-save-prompt-btn"
+                  disabled={running}
+                  aria-expanded={promptFormOpen && editingPromptId === null}
+                  onClick={handleOpenSavePromptForm}
+                >
+                  Save Prompt
+                </button>
+              </div>
             </div>
             <textarea
               aria-label="Generation prompt"
@@ -966,6 +1347,59 @@ export function GenerateWorkspace({
               placeholder="Describe the image to generate..."
               disabled={running}
             />
+            {promptFormOpen && (
+              <form className="gen-inline-form" onSubmit={handleSubmitPromptForm}>
+                <div className="gen-inline-form-title">
+                  {editingPromptId ? "Edit Saved Prompt" : "Save Prompt to Library"}
+                </div>
+                <input
+                  type="text"
+                  className="gen-inline-input"
+                  aria-label="Prompt title"
+                  placeholder="Title (e.g. Misty Greenhouse)"
+                  value={promptFormTitle}
+                  onChange={e => setPromptFormTitle(e.target.value)}
+                  maxLength={64}
+                />
+                {editingPromptId && (
+                  <textarea
+                    className="gen-inline-textarea"
+                    aria-label="Saved prompt text"
+                    rows={2}
+                    value={promptFormText}
+                    onChange={e => setPromptFormText(e.target.value)}
+                  />
+                )}
+                <input
+                  type="text"
+                  className="gen-inline-input"
+                  aria-label="Prompt tags"
+                  placeholder="Tags (e.g. #nature, portrait)"
+                  value={promptFormTags}
+                  onChange={e => setPromptFormTags(e.target.value)}
+                />
+                <label className="gen-inline-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={promptFormIncludeSeed}
+                    onChange={e => setPromptFormIncludeSeed(e.target.checked)}
+                  />
+                  <span>Lock seed ({promptFormSeed ?? seed}) with this prompt</span>
+                </label>
+                <div className="gen-inline-actions">
+                  <button type="submit" className="primary small-btn">
+                    {editingPromptId ? "Update" : "Save"}
+                  </button>
+                  <button
+                    type="button"
+                    className="subtle small-btn"
+                    onClick={handleClosePromptForm}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
             {tokenEstimate.truncated && (
               <div className="gen-prompt-warning" role="status">
                 Prompt exceeds {tokenEstimate.maxTokens} tokens; trailing tokens will be truncated.
@@ -976,20 +1410,251 @@ export function GenerateWorkspace({
                 Skipped OOV: {preRunOovWords.slice(0, 6).join(", ")}
               </div>
             )}
-            <div className="tool-pills tool-pills-2">
-              {NITRO_PROMPT_PRESETS.map(preset => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className="subtle small-btn gen-preset-btn"
-                  disabled={running}
-                  onClick={() => setPrompt(preset.prompt)}
-                  title={preset.prompt}
+
+            <div className="gen-library-panel" data-testid="gen-prompt-library">
+              <div className="gen-library-bar">
+                <div className="gen-library-tabs" role="tablist" aria-label="Prompt library views">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={presetTab === "saved"}
+                    className={`gen-library-tab${presetTab === "saved" ? " active" : ""}`}
+                    onClick={() => setPresetTab("saved")}
+                  >
+                    Saved ({library.prompts.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={presetTab === "examples"}
+                    className={`gen-library-tab${presetTab === "examples" ? " active" : ""}`}
+                    onClick={() => setPresetTab("examples")}
+                  >
+                    Examples
+                  </button>
+                </div>
+                <div className="gen-library-io">
+                  <button
+                    type="button"
+                    className="gen-library-io-btn"
+                    disabled={running}
+                    onClick={() => importInputRef.current?.click()}
+                  >
+                    Import
+                  </button>
+                  <button
+                    type="button"
+                    className="gen-library-io-btn"
+                    disabled={running}
+                    onClick={handleExportLibrary}
+                  >
+                    Export
+                  </button>
+                  <input
+                    ref={importInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    className="sr-only"
+                    aria-label="Import prompt library JSON"
+                    onChange={e => {
+                      void handleImportLibraryFile(e);
+                    }}
+                  />
+                </div>
+              </div>
+
+              {libraryNotice && (
+                <div
+                  className={`gen-library-notice${libraryNotice.kind === "error" ? " is-error" : ""}`}
+                  role={libraryNotice.kind === "error" ? "alert" : "status"}
                 >
-                  {preset.label}
-                </button>
-              ))}
+                  <span>{libraryNotice.text}</span>
+                  <button
+                    type="button"
+                    className="gen-library-notice-close"
+                    aria-label="Dismiss notice"
+                    onClick={() => setLibraryNotice(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+
+              {presetTab === "saved" ? (
+                <div className="gen-saved-section">
+                  <div className="gen-library-search-wrap">
+                    <svg
+                      className="gen-library-search-icon"
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="11" cy="11" r="7.5" />
+                      <path d="M21 21l-4.35-4.35" />
+                    </svg>
+                    <input
+                      type="search"
+                      className="gen-library-search"
+                      aria-label="Search saved prompts or tags"
+                      placeholder="Search prompts or #tags..."
+                      value={libraryQuery}
+                      onChange={e => setLibraryQuery(e.target.value)}
+                    />
+                  </div>
+                  {availableTags.length > 0 && (
+                    <div
+                      className="gen-library-tags"
+                      role="group"
+                      aria-label="Filter prompts by tag"
+                    >
+                      <button
+                        type="button"
+                        className={`gen-tag-pill${effectiveActiveTag === null ? " active" : ""}`}
+                        aria-pressed={effectiveActiveTag === null}
+                        onClick={() => setActiveTag(null)}
+                      >
+                        All
+                      </button>
+                      {availableTags.map(tag => (
+                        <button
+                          key={tag}
+                          type="button"
+                          className={`gen-tag-pill${effectiveActiveTag === tag ? " active" : ""}`}
+                          aria-pressed={effectiveActiveTag === tag}
+                          onClick={() => setActiveTag(prev => (prev === tag ? null : tag))}
+                        >
+                          #{tag}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {filteredSavedPrompts.length > 0 ? (
+                    <div className="gen-saved-list" role="list" aria-label="Saved prompts">
+                      {filteredSavedPrompts.map(item => (
+                        <div key={item.id} className="gen-saved-item" role="listitem">
+                          <button
+                            type="button"
+                            className="gen-saved-item-main"
+                            disabled={running}
+                            onClick={() => handleApplySavedPrompt(item)}
+                            title={item.prompt}
+                          >
+                            <div className="gen-saved-item-top">
+                              <span className="gen-saved-item-title">{item.title}</span>
+                              {item.tags.slice(0, 2).map(tag => (
+                                <span key={tag} className="gen-saved-tag">
+                                  #{tag}
+                                </span>
+                              ))}
+                              {item.seed !== undefined && item.seedLocked && (
+                                <span className="gen-saved-seed">#{item.seed}</span>
+                              )}
+                            </div>
+                            <span className="gen-saved-item-preview">{item.prompt}</span>
+                          </button>
+                          <div className="gen-saved-item-actions">
+                            <button
+                              type="button"
+                              className={`gen-saved-action-btn${item.starred ? " is-starred" : ""}`}
+                              aria-pressed={item.starred}
+                              aria-label={
+                                item.starred
+                                  ? `Unstar ${item.title}`
+                                  : `Star ${item.title}`
+                              }
+                              title={item.starred ? "Starred" : "Star"}
+                              onClick={() => handleToggleSavedPromptStar(item.id)}
+                            >
+                              <svg
+                                width="13"
+                                height="13"
+                                viewBox="0 0 20 20"
+                                fill={item.starred ? "currentColor" : "none"}
+                                stroke="currentColor"
+                                strokeWidth="1.7"
+                                aria-hidden="true"
+                              >
+                                <path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
+                              </svg>
+                            </button>
+                            <button
+                              type="button"
+                              className="gen-saved-action-btn"
+                              aria-label={`Edit ${item.title}`}
+                              title="Edit"
+                              onClick={() => handleOpenEditPromptForm(item)}
+                            >
+                              <svg
+                                width="12"
+                                height="12"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <path d="M15.232 5.232l3.536 3.536M9 13l6.586-6.586a2 2 0 112.828 2.828L11.828 15.828a2 2 0 01-1.414.586H8v-2.414a2 2 0 01.586-1.414z" />
+                              </svg>
+                            </button>
+                            <button
+                              type="button"
+                              className="gen-saved-action-btn is-danger"
+                              aria-label={`Delete ${item.title}`}
+                              title="Delete"
+                              onClick={() => handleDeleteSavedPrompt(item.id)}
+                            >
+                              <svg
+                                width="12"
+                                height="12"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <path d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6M9 7V4a1 1 0 011-1h4a1 1 0 011 1v3m-7 0h8" />
+                              </svg>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="gen-library-empty">
+                      {library.prompts.length === 0
+                        ? "No saved prompts yet. Click Save Prompt or star a session result."
+                        : "No saved prompts match your filter."}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="tool-pills tool-pills-2">
+                  {NITRO_PROMPT_PRESETS.map(preset => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className="subtle small-btn gen-preset-btn"
+                      disabled={running}
+                      onClick={() => setPrompt(preset.prompt)}
+                      title={preset.prompt}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
+
             <div className="gen-styles-group">
               <div className="gen-styles-label">STYLES</div>
               <div className="gen-style-chips" role="group" aria-label="Prompt styles">
@@ -1008,7 +1673,105 @@ export function GenerateWorkspace({
                     </button>
                   );
                 })}
+                {library.styles.map(style => {
+                  const active = hasStyleInPrompt(prompt, style.suffix);
+                  return (
+                    <div
+                      key={style.id}
+                      className={`gen-style-chip-custom${active ? " active" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="gen-style-chip-custom-toggle"
+                        aria-pressed={active}
+                        disabled={running}
+                        title={`Toggle "${style.suffix}"`}
+                        onClick={() => handleToggleStyle(style.suffix)}
+                      >
+                        {style.label}
+                      </button>
+                      <button
+                        type="button"
+                        className="gen-style-chip-custom-edit"
+                        disabled={running}
+                        aria-label={`Edit style ${style.label}`}
+                        title={`Edit ${style.label}`}
+                        onClick={() => handleOpenEditStyleForm(style)}
+                      >
+                        <svg
+                          width="10"
+                          height="10"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M15.232 5.232l3.536 3.536M9 13l6.586-6.586a2 2 0 112.828 2.828L11.828 15.828a2 2 0 01-1.414.586H8v-2.414a2 2 0 01.586-1.414z" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="gen-style-chip-custom-remove"
+                        disabled={running}
+                        aria-label={`Delete style ${style.label}`}
+                        title={`Delete ${style.label}`}
+                        onClick={() => handleDeleteCustomStyle(style.id)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  className="gen-style-add-btn"
+                  disabled={running}
+                  aria-expanded={styleFormOpen && editingStyleId === null}
+                  onClick={handleOpenAddStyleForm}
+                >
+                  + Custom Style
+                </button>
               </div>
+              {styleFormOpen && (
+                <form className="gen-inline-form" onSubmit={handleSubmitStyleForm}>
+                  <div className="gen-inline-form-title">
+                    {editingStyleId ? "Edit Custom Style" : "Add Custom Style"}
+                  </div>
+                  <input
+                    type="text"
+                    className="gen-inline-input"
+                    aria-label="Style label"
+                    placeholder="Label (e.g. 35mm Film)"
+                    value={styleFormLabel}
+                    onChange={e => setStyleFormLabel(e.target.value)}
+                    maxLength={32}
+                  />
+                  <input
+                    type="text"
+                    className="gen-inline-input"
+                    aria-label="Style suffix"
+                    placeholder="Prompt suffix (e.g. 35mm film grain, analog)"
+                    value={styleFormSuffix}
+                    onChange={e => setStyleFormSuffix(e.target.value)}
+                    maxLength={120}
+                  />
+                  <div className="gen-inline-actions">
+                    <button type="submit" className="primary small-btn">
+                      {editingStyleId ? "Update Style" : "Add Style"}
+                    </button>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      onClick={handleCloseStyleForm}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           </div>
 
