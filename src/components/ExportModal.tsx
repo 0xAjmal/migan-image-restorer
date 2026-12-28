@@ -14,8 +14,29 @@ import {
   composeComparisonCanvas,
   decodeBlobToCanvas,
   releaseCanvas,
+  renderSplitComparisonFrame,
   type ComparisonLayout
 } from "../utils/comparisonExport";
+import {
+  ANIMATED_DURATIONS,
+  ANIMATED_FRAME_RATES,
+  ANIMATED_HOLD_OPTIONS,
+  DEFAULT_GIF_FPS,
+  DEFAULT_VIDEO_FPS,
+  computeAnimatedDimensions,
+  computeRevealSplitPct,
+  exportAnimatedReveal,
+  formatTimecode,
+  getDefaultAnimatedFormat,
+  probeAnimatedFormatCapabilities,
+  type AnimatedDurationSec,
+  type AnimatedFrameRate,
+  type AnimatedHoldSec,
+  type AnimatedResolutionPreset,
+  type AnimatedRevealFormat,
+  type AnimatedRevealProgress,
+  type SweepDirection
+} from "../utils/animatedRevealExport";
 import { type ResizeMode } from "../utils/imageOps";
 import { createExportCache, type ExportCache } from "../utils/exportCache";
 import { extensionForFormat } from "../utils/exportImage";
@@ -83,7 +104,7 @@ import { MetadataInspector } from "./MetadataInspector";
 
 export type { ExportFormat };
 
-type ExportMode = "single" | "pack";
+type ExportMode = "single" | "pack" | "animated";
 
 export type ExportOutputMode = "result" | "compare";
 
@@ -210,18 +231,65 @@ export function ExportModal({
   );
   const [packProgress, setPackProgress] = useState<ExportPackProgress | null>(null);
 
+  // Animated reveal state
+  const animatedCapabilities = useMemo(() => probeAnimatedFormatCapabilities(), []);
+  const [animatedFormat, setAnimatedFormat] = useState<AnimatedRevealFormat>(() =>
+    getDefaultAnimatedFormat(animatedCapabilities)
+  );
+  const [sweepDirection, setSweepDirection] = useState<SweepDirection>("left-to-right");
+  const [animatedDuration, setAnimatedDuration] = useState<AnimatedDurationSec>(3);
+  const [animatedHold, setAnimatedHold] = useState<AnimatedHoldSec>(0.5);
+  const [animatedResolution, setAnimatedResolution] = useState<AnimatedResolutionPreset>(() =>
+    getDefaultAnimatedFormat(animatedCapabilities) === "image/gif" ? "720p" : "1080p"
+  );
+  const [animatedFps, setAnimatedFps] = useState<AnimatedFrameRate>(() =>
+    getDefaultAnimatedFormat(animatedCapabilities) === "image/gif" ? DEFAULT_GIF_FPS : DEFAULT_VIDEO_FPS
+  );
+  const [revealFileName, setRevealFileName] = useState(
+    () => `${defaultName.replace(/\.[^.]+$/, "") || "migan-export"}-reveal`
+  );
+  const [revealPlaying, setRevealPlaying] = useState(true);
+  const [revealProgress, setRevealProgress] = useState(0.5);
+  const [animatedProgress, setAnimatedProgress] = useState<AnimatedRevealProgress | null>(null);
+
   const previewUrlRef = useRef<string | null>(null);
   const lastPersistedPrefsRef = useRef<ExportPrefs>(initialPrefs);
   const cachedExportRef = useRef<CachedExport | null>(null);
   const packAbortControllerRef = useRef<AbortController | null>(null);
+  const animatedAbortControllerRef = useRef<AbortController | null>(null);
+  const revealCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const isMountedRef = useRef(true);
   const lastEditedAxisRef = useRef<"width" | "height" | null>(null);
   const decodedOriginalRef = useRef<{ blob: Blob; canvas: HTMLCanvasElement } | null>(null);
   const comparisonCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const isCompareMode = exportMode === "single" && canCompare && outputMode === "compare";
+  const isAnimatedMode = exportMode === "animated" && canCompare;
+  const needsOriginalDecode = isCompareMode || isAnimatedMode;
   const activeSourceCanvas = isCompareMode && comparisonCanvas ? comparisonCanvas : sourceCanvas;
   const comparePending = isCompareMode && !comparisonCanvas;
+  const animatedPending = isAnimatedMode && !originalCanvas;
+
+  const animatedDims = useMemo(
+    () =>
+      computeAnimatedDimensions(
+        sourceCanvas.width,
+        sourceCanvas.height,
+        animatedResolution,
+        animatedFormat
+      ),
+    [sourceCanvas.width, sourceCanvas.height, animatedResolution, animatedFormat]
+  );
+
+  const previewCanvasDims = useMemo(() => {
+    const maxPreviewSide = 720;
+    const longest = Math.max(animatedDims.width, animatedDims.height);
+    const scale = longest > maxPreviewSide ? maxPreviewSide / longest : 1;
+    return {
+      width: Math.max(2, Math.round(animatedDims.width * scale)),
+      height: Math.max(2, Math.round(animatedDims.height * scale))
+    };
+  }, [animatedDims.width, animatedDims.height]);
 
   const aspect = useMemo(
     () => activeSourceCanvas.width / Math.max(1, activeSourceCanvas.height),
@@ -337,6 +405,7 @@ export function ExportModal({
 
   const handleClose = useCallback(() => {
     packAbortControllerRef.current?.abort();
+    animatedAbortControllerRef.current?.abort();
     onClose();
   }, [onClose]);
 
@@ -346,6 +415,8 @@ export function ExportModal({
       isMountedRef.current = false;
       packAbortControllerRef.current?.abort();
       packAbortControllerRef.current = null;
+      animatedAbortControllerRef.current?.abort();
+      animatedAbortControllerRef.current = null;
       if (previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current);
         previewUrlRef.current = null;
@@ -362,9 +433,9 @@ export function ExportModal({
     };
   }, []);
 
-  // Lazily decode originalBlob only when comparison mode is activated.
+  // Lazily decode originalBlob only when comparison or animated reveal mode is activated.
   useEffect(() => {
-    if (!isCompareMode || !originalBlob) {
+    if (!needsOriginalDecode || !originalBlob) {
       setDecodingOriginal(false);
       setCompareDecodeError(false);
       return;
@@ -404,7 +475,7 @@ export function ExportModal({
     return () => {
       controller.abort();
     };
-  }, [isCompareMode, originalBlob]);
+  }, [needsOriginalDecode, originalBlob]);
 
   // Composite comparison canvas whenever comparison settings change.
   useEffect(() => {
@@ -503,6 +574,7 @@ export function ExportModal({
   }, [format]);
 
   useEffect(() => {
+    if (isAnimatedMode) return;
     if (comparePending) {
       setPreviewUpdating(!compareDecodeError);
       if (compareDecodeError) {
@@ -552,6 +624,7 @@ export function ExportModal({
       clearTimeout(timer);
     };
   }, [
+    isAnimatedMode,
     activeSourceCanvas,
     comparePending,
     compareDecodeError,
@@ -567,6 +640,71 @@ export function ExportModal({
     metadata,
     metadataPolicy,
     settingsKey
+  ]);
+
+  // Drive live animated reveal playback loop
+  useEffect(() => {
+    if (!isAnimatedMode || !originalCanvas || !revealPlaying || exporting) {
+      return;
+    }
+    let rafId = 0;
+    let lastTime = performance.now();
+    const durationMs = animatedDuration * 1000;
+
+    const tick = (now: number) => {
+      const dt = Math.max(0, Math.min(100, now - lastTime));
+      lastTime = now;
+      setRevealProgress(prev => {
+        const next = prev + dt / durationMs;
+        return next >= 1 ? next - Math.floor(next) : next;
+      });
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isAnimatedMode, originalCanvas, revealPlaying, exporting, animatedDuration]);
+
+  // Render current animated reveal preview frame onto the live canvas
+  useEffect(() => {
+    if (!isAnimatedMode || !originalCanvas) return;
+    const canvas = revealCanvasRef.current;
+    if (!canvas) return;
+    if (canvas.width !== previewCanvasDims.width || canvas.height !== previewCanvasDims.height) {
+      canvas.width = previewCanvasDims.width;
+      canvas.height = previewCanvasDims.height;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const splitPctNow = computeRevealSplitPct(
+      revealProgress,
+      sweepDirection,
+      animatedDuration,
+      animatedHold
+    );
+    renderSplitComparisonFrame(
+      ctx,
+      originalCanvas,
+      sourceCanvas,
+      previewCanvasDims.width,
+      previewCanvasDims.height,
+      {
+        splitPct: splitPctNow,
+        showLabels,
+        bgColor: "#0f1419"
+      }
+    );
+  }, [
+    isAnimatedMode,
+    originalCanvas,
+    sourceCanvas,
+    previewCanvasDims.width,
+    previewCanvasDims.height,
+    revealProgress,
+    sweepDirection,
+    animatedDuration,
+    animatedHold,
+    showLabels
   ]);
 
   function formatDraftForPx(px: number, targetUnit: DimensionUnit, targetDpi: number): string {
@@ -752,6 +890,22 @@ export function ExportModal({
     packAbortControllerRef.current?.abort();
   }
 
+  function handleCancelAnimated() {
+    animatedAbortControllerRef.current?.abort();
+  }
+
+  function handleAnimatedFormatChange(nextFormat: AnimatedRevealFormat) {
+    setAnimatedFormat(nextFormat);
+    if (nextFormat === "image/gif") {
+      if (animatedResolution === "original" || animatedResolution === "1080p") {
+        setAnimatedResolution("720p");
+      }
+      setAnimatedFps(DEFAULT_GIF_FPS);
+    } else if (animatedFormat === "image/gif" && animatedFps === DEFAULT_GIF_FPS) {
+      setAnimatedFps(DEFAULT_VIDEO_FPS);
+    }
+  }
+
   function handleFormatChange(nextFormat: ExportFormat) {
     const normalized = normalizeExportOptionsForFormat(nextFormat, { targetKb, bgMode });
     setFormat(nextFormat);
@@ -849,7 +1003,93 @@ export function ExportModal({
     }
   }
 
+  async function handleAnimatedExport() {
+    if (!originalCanvas) return;
+
+    const controller = new AbortController();
+    animatedAbortControllerRef.current = controller;
+    setRevealPlaying(false);
+    setExporting(true);
+    setAnimatedProgress({
+      phase: animatedFormat === "image/gif" ? "encoding" : "capturing",
+      currentFrame: 0,
+      totalFrames: Math.max(2, Math.round(animatedDuration * animatedFps)),
+      progress: 0
+    });
+    setNote("");
+    setNoteTone("info");
+
+    try {
+      const result = await exportAnimatedReveal({
+        beforeCanvas: originalCanvas,
+        afterCanvas: sourceCanvas,
+        options: {
+          format: animatedFormat,
+          direction: sweepDirection,
+          durationSec: animatedDuration,
+          holdEndSec: animatedHold,
+          resolution: animatedResolution,
+          fps: animatedFps,
+          showLabels,
+          bgColor: "#0f1419"
+        },
+        capabilities: animatedCapabilities,
+        signal: controller.signal,
+        onProgress: progress => {
+          if (isMountedRef.current && !controller.signal.aborted) {
+            setAnimatedProgress(progress);
+          }
+        }
+      });
+
+      if (controller.signal.aborted) return;
+
+      const url = URL.createObjectURL(result.blob);
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${revealFileName.trim() || "migan-export-reveal"}.${result.extension}`;
+        a.click();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+
+      if (isMountedRef.current) {
+        setNoteTone("info");
+        setNote(
+          `Exported ${result.width} × ${result.height} ${result.extension.toUpperCase()} (${formatBytes(result.blob.size)}).`
+        );
+      }
+    } catch (error) {
+      if (controller.signal.aborted || isAbortError(error)) {
+        if (isMountedRef.current) {
+          setNoteTone("info");
+          setNote("Animated reveal export canceled.");
+        }
+      } else if (isMountedRef.current) {
+        setNoteTone("error");
+        setNote(
+          error instanceof Error
+            ? error.message
+            : "Could not export animated reveal. Try Animated GIF or a lower resolution."
+        );
+      }
+    } finally {
+      if (animatedAbortControllerRef.current === controller) {
+        animatedAbortControllerRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setExporting(false);
+        setAnimatedProgress(null);
+      }
+    }
+  }
+
   async function handleExport() {
+    if (exportMode === "animated") {
+      await handleAnimatedExport();
+      return;
+    }
     if (exportMode === "pack") {
       await handlePackExport();
       return;
@@ -1038,8 +1278,34 @@ export function ExportModal({
   const isPrintPackActive =
     selectedScales.length === 0 && sameIdSet(selectedPresetIds, PRINT_PACK_PRESET_IDS);
 
+  const activeAnimatedSupport =
+    animatedFormat === "video/webm"
+      ? animatedCapabilities.webm
+      : animatedFormat === "video/mp4"
+      ? animatedCapabilities.mp4
+      : animatedCapabilities.gif;
+
+  const animatedFooterFormatLabel =
+    animatedFormat === "video/webm"
+      ? "WebM Video"
+      : animatedFormat === "video/mp4"
+      ? "MP4 Video"
+      : "Animated GIF";
+
+  const animatedPct = animatedProgress ? Math.round(animatedProgress.progress * 100) : 0;
+
   const primaryButtonLabel =
-    exportMode === "pack"
+    exportMode === "animated"
+      ? exporting
+        ? animatedProgress?.phase === "finalizing"
+          ? "Finalizing…"
+          : animatedFormat === "image/gif"
+          ? `Encoding… ${animatedPct}%`
+          : `Recording… ${animatedPct}%`
+        : animatedFormat === "image/gif"
+        ? "↓ Download GIF"
+        : "↓ Download video"
+      : exportMode === "pack"
       ? exporting
         ? packProgress?.phase === "packaging"
           ? "Packaging ZIP…"
@@ -1069,44 +1335,115 @@ export function ExportModal({
 
         <div className="modal-body">
           <div className="modal-preview">
-            <div className="preview-stage">
-              {previewUrl && !decodingOriginal ? (
-                <img
-                  src={previewUrl}
-                  alt={`Live export preview (${outWidth} × ${outHeight} px)`}
-                  className={`preview-img${previewUpdating ? " updating" : ""}`}
-                />
-              ) : (
-                <div className="preview-empty">
+            {isAnimatedMode ? (
+              <>
+                <div className="preview-stage">
+                  {originalCanvas && !decodingOriginal && !compareDecodeError ? (
+                    <canvas
+                      ref={revealCanvasRef}
+                      className="preview-img reveal-preview-canvas"
+                      aria-label={`Animated reveal preview (${animatedDims.width} × ${animatedDims.height} px)`}
+                    />
+                  ) : (
+                    <div className="preview-empty">
+                      {compareDecodeError
+                        ? "Preview unavailable"
+                        : "Decoding original…"}
+                    </div>
+                  )}
+                </div>
+
+                <div className="reveal-playback-bar">
+                  <button
+                    type="button"
+                    className="reveal-play-btn"
+                    disabled={exporting || animatedPending || compareDecodeError}
+                    aria-label={revealPlaying ? "Pause preview" : "Play preview"}
+                    onClick={() => setRevealPlaying(prev => !prev)}
+                  >
+                    {revealPlaying ? (
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
+                        <rect x="3" y="2.5" width="3.5" height="11" rx="1" />
+                        <rect x="9.5" y="2.5" width="3.5" height="11" rx="1" />
+                      </svg>
+                    ) : (
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
+                        <path d="M4 2.5l9.5 5.5L4 13.5V2.5z" />
+                      </svg>
+                    )}
+                  </button>
+                  <input
+                    type="range"
+                    className="reveal-scrubber"
+                    aria-label="Reveal timeline position"
+                    min={0}
+                    max={1000}
+                    value={Math.round(revealProgress * 1000)}
+                    disabled={exporting || animatedPending || compareDecodeError}
+                    onChange={e => {
+                      setRevealPlaying(false);
+                      setRevealProgress(Number(e.target.value) / 1000);
+                    }}
+                  />
+                  <span className="reveal-timecode">
+                    {formatTimecode(revealProgress * animatedDuration)} / {formatTimecode(animatedDuration)}
+                  </span>
+                </div>
+
+                <div className="preview-caption">
+                  {compareDecodeError
+                    ? "Preview unavailable"
+                    : decodingOriginal
+                    ? "Decoding original image for animated reveal…"
+                    : `Live reveal preview · ${animatedDims.width} × ${animatedDims.height} px · ${animatedFps} fps · ${activeAnimatedSupport.shortLabel}`}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="preview-stage">
+                  {previewUrl && !decodingOriginal ? (
+                    <img
+                      src={previewUrl}
+                      alt={`Live export preview (${outWidth} × ${outHeight} px)`}
+                      className={`preview-img${previewUpdating ? " updating" : ""}`}
+                    />
+                  ) : (
+                    <div className="preview-empty">
+                      {previewError
+                        ? "Preview unavailable"
+                        : decodingOriginal
+                        ? "Decoding original…"
+                        : "Rendering preview…"}
+                    </div>
+                  )}
+                </div>
+                <div className="preview-caption">
                   {previewError
                     ? "Preview unavailable"
                     : decodingOriginal
-                    ? "Decoding original…"
-                    : "Rendering preview…"}
+                    ? "Decoding original image for comparison…"
+                    : previewResult
+                    ? `Live preview${previewVariantPrefix} · ${outWidth} × ${outHeight} px${previewPhysicalSegment} · ${formatLabel(format)}${captionQuality} · ${formatBytes(previewResult.blob.size)}${previewUpdating ? " · Updating…" : ""}`
+                    : "Generating live preview…"}
                 </div>
-              )}
-            </div>
-            <div className="preview-caption">
-              {previewError
-                ? "Preview unavailable"
-                : decodingOriginal
-                ? "Decoding original image for comparison…"
-                : previewResult
-                ? `Live preview${previewVariantPrefix} · ${outWidth} × ${outHeight} px${previewPhysicalSegment} · ${formatLabel(format)}${captionQuality} · ${formatBytes(previewResult.blob.size)}${previewUpdating ? " · Updating…" : ""}`
-                : "Generating live preview…"}
-            </div>
-            <MetadataInspector
-              metadata={metadata}
-              policy={metadataPolicy}
-              dpi={exportMode === "pack" ? packVariantDpi : dpi}
-              format={format}
-              collapsible
-              defaultOpen
-            />
+                <MetadataInspector
+                  metadata={metadata}
+                  policy={metadataPolicy}
+                  dpi={exportMode === "pack" ? packVariantDpi : dpi}
+                  format={format}
+                  collapsible
+                  defaultOpen
+                />
+              </>
+            )}
           </div>
 
           <div className="modal-grid">
-            <div className="seg-toggle export-mode-toggle" role="group" aria-label="Export mode">
+            <div
+              className={`seg-toggle${canCompare ? " seg-toggle-3" : ""} export-mode-toggle`}
+              role="group"
+              aria-label="Export mode"
+            >
               <button
                 type="button"
                 className={exportMode === "single" ? "active" : undefined}
@@ -1125,6 +1462,17 @@ export function ExportModal({
               >
                 Multi-size pack
               </button>
+              {canCompare && (
+                <button
+                  type="button"
+                  className={exportMode === "animated" ? "active" : undefined}
+                  aria-pressed={exportMode === "animated"}
+                  disabled={exporting}
+                  onClick={() => setExportMode("animated")}
+                >
+                  Animated reveal
+                </button>
+              )}
             </div>
 
             {exportMode === "single" && canCompare && (
@@ -1210,6 +1558,180 @@ export function ExportModal({
               </div>
             )}
 
+            {isAnimatedMode ? (
+              <>
+                <div className="field full">
+                  <span>Format</span>
+                  <div className="seg-toggle seg-toggle-3" role="group" aria-label="Animated format">
+                    <button
+                      type="button"
+                      className={animatedFormat === "video/webm" ? "active" : undefined}
+                      aria-pressed={animatedFormat === "video/webm"}
+                      disabled={exporting || !animatedCapabilities.webm.supported}
+                      title={
+                        animatedCapabilities.webm.supported
+                          ? animatedCapabilities.webm.label
+                          : "WebM video recording is not supported in this browser"
+                      }
+                      onClick={() => handleAnimatedFormatChange("video/webm")}
+                    >
+                      {animatedCapabilities.webm.label}
+                    </button>
+                    <button
+                      type="button"
+                      className={animatedFormat === "video/mp4" ? "active" : undefined}
+                      aria-pressed={animatedFormat === "video/mp4"}
+                      disabled={exporting || !animatedCapabilities.mp4.supported}
+                      title={
+                        animatedCapabilities.mp4.supported
+                          ? animatedCapabilities.mp4.label
+                          : "MP4 video recording is not supported in this browser"
+                      }
+                      onClick={() => handleAnimatedFormatChange("video/mp4")}
+                    >
+                      {animatedCapabilities.mp4.label}
+                    </button>
+                    <button
+                      type="button"
+                      className={animatedFormat === "image/gif" ? "active" : undefined}
+                      aria-pressed={animatedFormat === "image/gif"}
+                      disabled={exporting}
+                      onClick={() => handleAnimatedFormatChange("image/gif")}
+                    >
+                      {animatedCapabilities.gif.label}
+                    </button>
+                  </div>
+                  {animatedCapabilities.videoUnavailableReason && (
+                    <span className="field-hint reveal-unavailable-note" role="note">
+                      {animatedCapabilities.videoUnavailableReason}
+                    </span>
+                  )}
+                  {!animatedCapabilities.videoUnavailableReason && animatedFormat === "image/gif" && (
+                    <span className="field-hint">
+                      Animated GIF runs locally in a background worker and is capped at 720px for fast encoding.
+                    </span>
+                  )}
+                </div>
+
+                <div className="field full">
+                  <span>Sweep direction</span>
+                  <div className="seg-toggle seg-toggle-3" role="group" aria-label="Sweep direction">
+                    <button
+                      type="button"
+                      className={sweepDirection === "left-to-right" ? "active" : undefined}
+                      aria-pressed={sweepDirection === "left-to-right"}
+                      disabled={exporting}
+                      onClick={() => setSweepDirection("left-to-right")}
+                    >
+                      Left to right
+                    </button>
+                    <button
+                      type="button"
+                      className={sweepDirection === "right-to-left" ? "active" : undefined}
+                      aria-pressed={sweepDirection === "right-to-left"}
+                      disabled={exporting}
+                      onClick={() => setSweepDirection("right-to-left")}
+                    >
+                      Right to left
+                    </button>
+                    <button
+                      type="button"
+                      className={sweepDirection === "back-and-forth" ? "active" : undefined}
+                      aria-pressed={sweepDirection === "back-and-forth"}
+                      disabled={exporting}
+                      onClick={() => setSweepDirection("back-and-forth")}
+                    >
+                      Back and forth
+                    </button>
+                  </div>
+                </div>
+
+                <label className="field">Duration
+                  <select
+                    aria-label="Duration"
+                    value={String(animatedDuration)}
+                    disabled={exporting}
+                    onChange={e => setAnimatedDuration(Number(e.target.value) as AnimatedDurationSec)}
+                  >
+                    {ANIMATED_DURATIONS.map(sec => (
+                      <option key={sec} value={String(sec)}>
+                        {sec} seconds
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="field">Hold ends
+                  <select
+                    aria-label="Hold ends"
+                    value={String(animatedHold)}
+                    disabled={exporting}
+                    onChange={e => setAnimatedHold(Number(e.target.value) as AnimatedHoldSec)}
+                  >
+                    {ANIMATED_HOLD_OPTIONS.map(sec => (
+                      <option key={sec} value={String(sec)}>
+                        {sec === 0 ? "No hold (0s)" : sec === 1 ? "1 second" : `${sec} seconds`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="field">Resolution
+                  <select
+                    aria-label="Resolution"
+                    value={animatedResolution}
+                    disabled={exporting}
+                    onChange={e => setAnimatedResolution(e.target.value as AnimatedResolutionPreset)}
+                  >
+                    {animatedFormat !== "image/gif" && (
+                      <>
+                        <option value="original">Original (max 1920px)</option>
+                        <option value="1080p">1080p (HD)</option>
+                      </>
+                    )}
+                    <option value="720p">
+                      {animatedFormat === "image/gif" ? "720p (Max GIF)" : "720p"}
+                    </option>
+                    <option value="480p">480p (Compact)</option>
+                  </select>
+                </label>
+
+                <label className="field">Frame rate
+                  <select
+                    aria-label="Frame rate"
+                    value={String(animatedFps)}
+                    disabled={exporting}
+                    onChange={e => setAnimatedFps(Number(e.target.value) as AnimatedFrameRate)}
+                  >
+                    {ANIMATED_FRAME_RATES.map(fps => (
+                      <option key={fps} value={String(fps)}>
+                        {fps} fps{animatedFormat === "image/gif" && fps === DEFAULT_GIF_FPS ? " (Recommended)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="check-pill reveal-labels-toggle">
+                  <input
+                    type="checkbox"
+                    checked={showLabels}
+                    disabled={exporting}
+                    onChange={e => setShowLabels(e.target.checked)}
+                  />
+                  Show BEFORE / AFTER labels
+                </label>
+
+                <label className="field full">Filename
+                  <input
+                    type="text"
+                    value={revealFileName}
+                    disabled={exporting}
+                    onChange={e => setRevealFileName(e.target.value)}
+                  />
+                </label>
+              </>
+            ) : (
+              <>
             {exportMode === "pack" ? (
               <div className="pack-controls">
                 <div className="pack-toolbar">
@@ -1599,6 +2121,8 @@ export function ExportModal({
             <label className="field full">Filename
               <input type="text" value={fileName} disabled={exporting} onChange={e => setFileName(e.target.value)} />
             </label>
+              </>
+            )}
           </div>
         </div>
 
@@ -1624,7 +2148,31 @@ export function ExportModal({
           </div>
           <div className="modal-foot-row">
             <div className="est-meta">
-              {exportMode === "pack" ? (
+              {isAnimatedMode ? (
+                exporting && animatedProgress ? (
+                  <div className="reveal-export-progress">
+                    <span>
+                      <b>
+                        {animatedProgress.phase === "finalizing"
+                          ? `Finalizing ${activeAnimatedSupport.shortLabel}…`
+                          : animatedFormat === "image/gif"
+                          ? `Encoding GIF… ${animatedPct}%`
+                          : `Recording ${activeAnimatedSupport.shortLabel}… ${animatedPct}%`}
+                      </b>
+                      {animatedProgress.totalFrames > 0
+                        ? ` · Frame ${animatedProgress.currentFrame} of ${animatedProgress.totalFrames}`
+                        : ""}
+                    </span>
+                    <div className="progress-track reveal-progress-track" role="progressbar" aria-valuenow={animatedPct} aria-valuemin={0} aria-valuemax={100}>
+                      <div className="progress-fill" style={{ width: `${animatedPct}%` }} />
+                    </div>
+                  </div>
+                ) : (
+                  <span>
+                    Output: <b>{animatedDims.width} × {animatedDims.height} px</b> · {animatedDuration.toFixed(1)}s @ {animatedFps} fps · {animatedFooterFormatLabel}
+                  </span>
+                )
+              ) : exportMode === "pack" ? (
                 exporting && packProgress ? (
                   <span>
                     <b>
@@ -1647,11 +2195,17 @@ export function ExportModal({
                   Output: <b>{outWidth} × {outHeight} px</b> ({physicalReadout} @ {dpi} DPI) · Est. size: <b>{estimate}</b>
                 </span>
               )}
-              <small>{formatMetadataPolicyStatus(metadata, metadataPolicy, format)}</small>
+              {!isAnimatedMode && (
+                <small>{formatMetadataPolicyStatus(metadata, metadataPolicy, format)}</small>
+              )}
             </div>
             <div className="row-inputs">
-              {exportMode === "pack" && exporting ? (
-                <button type="button" className="subtle" onClick={handleCancelPack}>
+              {(exportMode === "pack" || isAnimatedMode) && exporting ? (
+                <button
+                  type="button"
+                  className="subtle"
+                  onClick={isAnimatedMode ? handleCancelAnimated : handleCancelPack}
+                >
                   Cancel
                 </button>
               ) : (
@@ -1666,21 +2220,30 @@ export function ExportModal({
                       {savingArchive ? "Saving…" : "Save project (.kroma)"}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="subtle"
-                    onClick={handleCopyPng}
-                    disabled={exporting || copying || savingArchive}
-                  >
-                    {copying ? "Copying…" : "Copy PNG"}
-                  </button>
+                  {!isAnimatedMode && (
+                    <button
+                      type="button"
+                      className="subtle"
+                      onClick={handleCopyPng}
+                      disabled={exporting || copying || savingArchive}
+                    >
+                      {copying ? "Copying…" : "Copy PNG"}
+                    </button>
+                  )}
                 </>
               )}
               <button
                 type="button"
                 className="primary"
                 onClick={handleExport}
-                disabled={exporting || copying || savingArchive || (exportMode === "pack" && packCount === 0) || (exportMode === "single" && comparePending)}
+                disabled={
+                  exporting ||
+                  copying ||
+                  savingArchive ||
+                  (exportMode === "pack" && packCount === 0) ||
+                  (exportMode === "single" && comparePending) ||
+                  (isAnimatedMode && (animatedPending || compareDecodeError))
+                }
               >
                 {primaryButtonLabel}
               </button>

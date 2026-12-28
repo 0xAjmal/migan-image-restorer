@@ -6,7 +6,8 @@ import {
   composeComparisonCanvas,
   computeAspectSafeRect,
   computeComparisonDimensions,
-  releaseCanvas
+  releaseCanvas,
+  renderSplitComparisonFrame
 } from "./comparisonExport";
 import { MAX_DIMENSION } from "./exportValidation";
 
@@ -219,6 +220,35 @@ describe("composeComparisonCanvas", () => {
     expect(calls.fillText).toHaveBeenCalledTimes(2);
     // Background fill + 2 divider strokes (shadow + crisp line)
     expect(calls.fillRect.mock.calls.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("renders animated split frames at 0% and 100% without a divider line", () => {
+    const { ctx, calls } = setupMockCanvas();
+    const before = makeCanvas(800, 600);
+    const after = makeCanvas(800, 600);
+
+    renderSplitComparisonFrame(ctx as unknown as CanvasRenderingContext2D, before, after, 800, 600, {
+      splitPct: 0,
+      showLabels: false,
+      bgColor: "#0f1419"
+    });
+    expect(calls.drawImage).toHaveBeenCalledTimes(1);
+    expect(calls.drawImage).toHaveBeenCalledWith(after, 0, 0, 800, 600, 0, 0, 800, 600);
+    // Only background fillRect (no divider)
+    expect(calls.fillRect).toHaveBeenCalledTimes(1);
+
+    calls.drawImage.mockClear();
+    calls.fillRect.mockClear();
+
+    renderSplitComparisonFrame(ctx as unknown as CanvasRenderingContext2D, before, after, 800, 600, {
+      splitPct: 100,
+      showLabels: true,
+      bgColor: "#0f1419"
+    });
+    expect(calls.drawImage).toHaveBeenCalledTimes(1);
+    expect(calls.drawImage).toHaveBeenCalledWith(before, 0, 0, 800, 600, 0, 0, 800, 600);
+    expect(calls.fillRect).toHaveBeenCalledTimes(1);
+    expect(calls.fillText).toHaveBeenCalledTimes(2);
   });
 });
 

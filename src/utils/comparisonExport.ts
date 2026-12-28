@@ -276,6 +276,83 @@ function drawAspectSafeImage(
   );
 }
 
+export interface SplitComparisonFrameOptions {
+  splitPct?: number;
+  showLabels?: boolean;
+  beforeLabel?: string;
+  afterLabel?: string;
+  bgColor?: string;
+  alignMode?: ComparisonAlignMode;
+}
+
+export function renderSplitComparisonFrame(
+  ctx: CanvasRenderingContext2D,
+  beforeCanvas: HTMLCanvasElement,
+  afterCanvas: HTMLCanvasElement,
+  width: number,
+  height: number,
+  options: SplitComparisonFrameOptions = {}
+): void {
+  const {
+    splitPct = DEFAULT_SPLIT_PCT,
+    showLabels = true,
+    beforeLabel = "BEFORE",
+    afterLabel = "AFTER",
+    bgColor = "#0f1419",
+    alignMode = "contain"
+  } = options;
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+
+  if (bgColor && bgColor !== "transparent") {
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, width, height);
+  } else if (typeof ctx.clearRect === "function") {
+    ctx.clearRect(0, 0, width, height);
+  }
+
+  const safeSplitPct = Number.isFinite(splitPct) ? Math.max(0, Math.min(100, splitPct)) : DEFAULT_SPLIT_PCT;
+  const splitX = Math.round((width * safeSplitPct) / 100);
+
+  if (splitX > 0) {
+    // Left half: BEFORE
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, splitX, height);
+    ctx.clip();
+    drawAspectSafeImage(ctx, beforeCanvas, 0, 0, width, height, alignMode);
+    ctx.restore();
+  }
+
+  if (splitX < width) {
+    // Right half: AFTER
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(splitX, 0, width - splitX, height);
+    ctx.clip();
+    drawAspectSafeImage(ctx, afterCanvas, 0, 0, width, height, alignMode);
+    ctx.restore();
+  }
+
+  // Crisp vertical divider line when both sides are visible
+  if (splitX > 0 && splitX < width) {
+    const minSide = Math.max(1, Math.min(width, height));
+    const lineWidth = Math.max(2, Math.min(8, Math.round(minSide * 0.004)));
+    ctx.save();
+    ctx.fillStyle = "rgba(11, 15, 21, 0.55)";
+    ctx.fillRect(splitX - Math.ceil(lineWidth / 2) - 1, 0, lineWidth + 2, height);
+    ctx.fillStyle = "#e9edf5";
+    ctx.fillRect(splitX - Math.floor(lineWidth / 2), 0, lineWidth, height);
+    ctx.restore();
+  }
+
+  if (showLabels) {
+    drawComparisonBadge(ctx, beforeLabel, 0, 0, width, height, "top-left", "before");
+    drawComparisonBadge(ctx, afterLabel, 0, 0, width, height, "top-right", "after");
+  }
+}
+
 export function composeComparisonCanvas(
   beforeCanvas: HTMLCanvasElement,
   afterCanvas: HTMLCanvasElement,
@@ -311,6 +388,18 @@ export function composeComparisonCanvas(
     throw new Error("Could not create 2D canvas context for comparison export.");
   }
 
+  if (layout === "split") {
+    renderSplitComparisonFrame(ctx, beforeCanvas, afterCanvas, dims.width, dims.height, {
+      splitPct: clampSplitPercent(splitPct),
+      showLabels,
+      beforeLabel,
+      afterLabel,
+      bgColor,
+      alignMode
+    });
+    return out;
+  }
+
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
 
@@ -331,53 +420,15 @@ export function composeComparisonCanvas(
     return out;
   }
 
-  if (layout === "stacked") {
-    const bottomY = dims.panelHeight + dims.gap;
-    drawAspectSafeImage(ctx, beforeCanvas, 0, 0, dims.panelWidth, dims.panelHeight, alignMode);
-    drawAspectSafeImage(ctx, afterCanvas, 0, bottomY, dims.panelWidth, dims.panelHeight, alignMode);
-
-    if (showLabels) {
-      drawComparisonBadge(ctx, beforeLabel, 0, 0, dims.panelWidth, dims.panelHeight, "top-left", "before");
-      drawComparisonBadge(ctx, afterLabel, 0, bottomY, dims.panelWidth, dims.panelHeight, "top-right", "after");
-    }
-    return out;
-  }
-
-  // Split divider layout
-  const clampedSplit = clampSplitPercent(splitPct);
-  const splitX = Math.round((dims.width * clampedSplit) / 100);
-
-  // Left half: BEFORE
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(0, 0, splitX, dims.height);
-  ctx.clip();
-  drawAspectSafeImage(ctx, beforeCanvas, 0, 0, dims.width, dims.height, alignMode);
-  ctx.restore();
-
-  // Right half: AFTER
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(splitX, 0, dims.width - splitX, dims.height);
-  ctx.clip();
-  drawAspectSafeImage(ctx, afterCanvas, 0, 0, dims.width, dims.height, alignMode);
-  ctx.restore();
-
-  // Crisp vertical divider line
-  const minSide = Math.max(1, Math.min(dims.width, dims.height));
-  const lineWidth = Math.max(2, Math.min(8, Math.round(minSide * 0.004)));
-  ctx.save();
-  ctx.fillStyle = "rgba(11, 15, 21, 0.55)";
-  ctx.fillRect(splitX - Math.ceil(lineWidth / 2) - 1, 0, lineWidth + 2, dims.height);
-  ctx.fillStyle = "#e9edf5";
-  ctx.fillRect(splitX - Math.floor(lineWidth / 2), 0, lineWidth, dims.height);
-  ctx.restore();
+  // Stacked (vertical)
+  const bottomY = dims.panelHeight + dims.gap;
+  drawAspectSafeImage(ctx, beforeCanvas, 0, 0, dims.panelWidth, dims.panelHeight, alignMode);
+  drawAspectSafeImage(ctx, afterCanvas, 0, bottomY, dims.panelWidth, dims.panelHeight, alignMode);
 
   if (showLabels) {
-    drawComparisonBadge(ctx, beforeLabel, 0, 0, dims.width, dims.height, "top-left", "before");
-    drawComparisonBadge(ctx, afterLabel, 0, 0, dims.width, dims.height, "top-right", "after");
+    drawComparisonBadge(ctx, beforeLabel, 0, 0, dims.panelWidth, dims.panelHeight, "top-left", "before");
+    drawComparisonBadge(ctx, afterLabel, 0, bottomY, dims.panelWidth, dims.panelHeight, "top-right", "after");
   }
-
   return out;
 }
 
