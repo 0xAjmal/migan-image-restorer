@@ -121,6 +121,16 @@ export const MIGAN_MODEL: ModelAsset = {
   label: MODEL_CATALOG.migan.label
 };
 
+export const LAMA_INPUT_SIZE = 512;
+
+export const LAMA_MODEL: ModelAsset = {
+  localFile: MODEL_CATALOG.lama.localFile,
+  url: MODEL_CATALOG.lama.url,
+  sha256: MODEL_CATALOG.lama.sha256,
+  maxBytes: MODEL_CATALOG.lama.maxBytes,
+  label: MODEL_CATALOG.lama.label
+};
+
 interface EnhanceModelSpec extends ModelAsset {
   scale: 1 | 2 | 4;
   tile: number;
@@ -230,6 +240,7 @@ interface InpaintRequest {
   requestId: number;
   ortPath: string;
   engine: Engine;
+  modelKey?: "migan" | "lama";
   width: number;
   height: number;
   imageRgba: ArrayBuffer;
@@ -839,13 +850,191 @@ async function runWithWasmFallback<T>(
   }
 }
 
-async function handleInpaint(msg: InpaintRequest, onEngineResolved?: (engine: Engine) => void) {
+function buildLamaInputTensor(
+  imageData: Uint8ClampedArray,
+  maskData: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  dstSize: number
+): Float32Array {
+  const plane = dstSize * dstSize;
+  const out = new Float32Array(4 * plane);
+  const scaleX = srcW / dstSize;
+  const scaleY = srcH / dstSize;
+
+  for (let y = 0; y < dstSize; y++) {
+    const sy = Math.min(srcH - 1, Math.max(0, (y + 0.5) * scaleY - 0.5));
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(srcH - 1, y0 + 1);
+    const wy = sy - y0;
+    const my = Math.min(srcH - 1, Math.floor((y + 0.5) * scaleY));
+
+    for (let x = 0; x < dstSize; x++) {
+      const sx = Math.min(srcW - 1, Math.max(0, (x + 0.5) * scaleX - 0.5));
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(srcW - 1, x0 + 1);
+      const wx = sx - x0;
+      const mx = Math.min(srcW - 1, Math.floor((x + 0.5) * scaleX));
+
+      const isHole = maskData[(my * srcW + mx) * 4] < 128 ? 1.0 : 0.0;
+      const dstIdx = y * dstSize + x;
+      out[3 * plane + dstIdx] = isHole;
+      if (isHole > 0.5) {
+        // LaMa expects masked region RGB zeroed out
+        continue;
+      }
+
+      const i00 = (y0 * srcW + x0) * 4;
+      const i10 = (y0 * srcW + x1) * 4;
+      const i01 = (y1 * srcW + x0) * 4;
+      const i11 = (y1 * srcW + x1) * 4;
+      const w00 = (1 - wx) * (1 - wy);
+      const w10 = wx * (1 - wy);
+      const w01 = (1 - wx) * wy;
+      const w11 = wx * wy;
+      const inv255 = 1 / 255;
+
+      out[dstIdx] = (imageData[i00] * w00 + imageData[i10] * w10 + imageData[i01] * w01 + imageData[i11] * w11) * inv255;
+      out[plane + dstIdx] = (imageData[i00 + 1] * w00 + imageData[i10 + 1] * w10 + imageData[i01 + 1] * w01 + imageData[i11 + 1] * w11) * inv255;
+      out[2 * plane + dstIdx] = (imageData[i00 + 2] * w00 + imageData[i10 + 2] * w10 + imageData[i01 + 2] * w01 + imageData[i11 + 2] * w11) * inv255;
+    }
+  }
+  return out;
+}
+
+function lamaOutputToRgba(
+  chw: Float32Array,
+  srcSize: number,
+  dstW: number,
+  dstH: number
+): Uint8ClampedArray {
+  const srcPlane = srcSize * srcSize;
+  const out = new Uint8ClampedArray(dstW * dstH * 4);
+  const scaleX = srcSize / dstW;
+  const scaleY = srcSize / dstH;
+
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(srcSize - 1, Math.max(0, (y + 0.5) * scaleY - 0.5));
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(srcSize - 1, y0 + 1);
+    const wy = sy - y0;
+
+    for (let x = 0; x < dstW; x++) {
+      const sx = Math.min(srcSize - 1, Math.max(0, (x + 0.5) * scaleX - 0.5));
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(srcSize - 1, x0 + 1);
+      const wx = sx - x0;
+
+      const i00 = y0 * srcSize + x0;
+      const i10 = y0 * srcSize + x1;
+      const i01 = y1 * srcSize + x0;
+      const i11 = y1 * srcSize + x1;
+      const w00 = (1 - wx) * (1 - wy);
+      const w10 = wx * (1 - wy);
+      const w01 = (1 - wx) * wy;
+      const w11 = wx * wy;
+      const dst = (y * dstW + x) * 4;
+
+      for (let c = 0; c < 3; c++) {
+        const off = c * srcPlane;
+        const v = chw[off + i00] * w00 + chw[off + i10] * w10 + chw[off + i01] * w01 + chw[off + i11] * w11;
+        const safe = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+        out[dst + c] = Math.round(safe * 255);
+      }
+      out[dst + 3] = 255;
+    }
+  }
+  return out;
+}
+
+async function handleLamaInpaint(msg: InpaintRequest, onEngineResolved?: (engine: Engine) => void) {
   const { width: w, height: h, requestId } = msg;
   const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
   const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
   throwIfCancelled(requestId);
-  const { session, effectiveEngine } = await getSession(requestId, msg.ortPath, msg.engine, MIGAN_MODEL, sessionCreateTimeoutMs);
-  onEngineResolved?.(effectiveEngine);
+  const { session: initialSession, effectiveEngine: initialEngine } = await getSession(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    LAMA_MODEL,
+    sessionCreateTimeoutMs
+  );
+  onEngineResolved?.(initialEngine);
+  throwIfCancelled(requestId);
+
+  const imageData = new Uint8ClampedArray(msg.imageRgba);
+  const maskData = new Uint8ClampedArray(msg.maskRgba);
+  const inputData = buildLamaInputTensor(imageData, maskData, w, h, LAMA_INPUT_SIZE);
+  const inputTensor = new ort.Tensor("float32", inputData, [1, 4, LAMA_INPUT_SIZE, LAMA_INPUT_SIZE]);
+  let outTensor: ort.Tensor | undefined;
+
+  self.postMessage({
+    type: "status",
+    requestId,
+    message: `Running LaMa HQ (${initialEngine.toUpperCase()}) on ${w.toLocaleString()} × ${h.toLocaleString()} region…`
+  });
+
+  try {
+    const { output, session: activeSession } = await runWithWasmFallback(
+      {
+        requestId,
+        ortPath: msg.ortPath,
+        asset: LAMA_MODEL,
+        session: initialSession,
+        effectiveEngine: initialEngine,
+        failureLabel: "WebGPU LaMa outpaint failed",
+        sessionCreateTimeoutMs,
+        onEngineResolved,
+        skipOnCancelOrTimeout: true
+      },
+      async (activeSess, activeEng) => {
+        throwIfCancelled(requestId);
+        const inputName = activeSess.inputNames.includes("input") ? "input" : activeSess.inputNames[0];
+        return runWithTimeout(
+          activeSess.run({ [inputName]: inputTensor }),
+          inferenceTimeoutMs,
+          `LaMa HQ inference (${activeEng.toUpperCase()})`
+        );
+      }
+    );
+    throwIfCancelled(requestId);
+    const outputName = activeSession.outputNames.includes("output") ? "output" : activeSession.outputNames[0];
+    outTensor = output[outputName];
+    if (
+      !outTensor ||
+      outTensor.type !== "float32" ||
+      outTensor.dims.length !== 4 ||
+      outTensor.dims[1] !== 3 ||
+      outTensor.dims[2] !== LAMA_INPUT_SIZE ||
+      outTensor.dims[3] !== LAMA_INPUT_SIZE
+    ) {
+      throw new Error(
+        `Unexpected LaMa output shape: ${outTensor?.type ?? "none"} [${outTensor?.dims?.join(", ") ?? "none"}]`
+      );
+    }
+
+    const outRgba = lamaOutputToRgba(outTensor.data as Float32Array, LAMA_INPUT_SIZE, w, h);
+    throwIfCancelled(requestId);
+    self.postMessage(
+      { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h },
+      { transfer: [outRgba.buffer] }
+    );
+  } finally {
+    inputTensor.dispose();
+    outTensor?.dispose();
+  }
+}
+
+async function handleInpaint(msg: InpaintRequest, onEngineResolved?: (engine: Engine) => void) {
+  if (msg.modelKey === "lama") {
+    return handleLamaInpaint(msg, onEngineResolved);
+  }
+  const { width: w, height: h, requestId } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+  throwIfCancelled(requestId);
+  const { session: initialSession, effectiveEngine: initialEngine } = await getSession(requestId, msg.ortPath, msg.engine, MIGAN_MODEL, sessionCreateTimeoutMs);
+  onEngineResolved?.(initialEngine);
   throwIfCancelled(requestId);
 
   const pixels = w * h;
@@ -865,7 +1054,7 @@ async function handleInpaint(msg: InpaintRequest, onEngineResolved?: (engine: En
   self.postMessage({
     type: "status",
     requestId,
-    message: `Running MI-GAN (${effectiveEngine.toUpperCase()}) on ${w.toLocaleString()} × ${h.toLocaleString()} ROI…`
+    message: `Running MI-GAN (${initialEngine.toUpperCase()}) on ${w.toLocaleString()} × ${h.toLocaleString()} ROI…`
   });
 
   const imgTensor = new ort.Tensor("uint8", rgb, [1, 3, h, w]);
@@ -874,16 +1063,41 @@ async function handleInpaint(msg: InpaintRequest, onEngineResolved?: (engine: En
 
   try {
     throwIfCancelled(requestId);
-    const output = await runWithTimeout(
-      session.run({ image: imgTensor, mask: maskTensor }),
-      inferenceTimeoutMs,
-      `MI-GAN inference (${effectiveEngine.toUpperCase()})`
+    const { output, session: activeSession } = await runWithWasmFallback(
+      {
+        requestId,
+        ortPath: msg.ortPath,
+        asset: MIGAN_MODEL,
+        session: initialSession,
+        effectiveEngine: initialEngine,
+        failureLabel: "WebGPU MI-GAN inference failed",
+        sessionCreateTimeoutMs,
+        onEngineResolved,
+        skipOnCancelOrTimeout: true
+      },
+      async (activeSess, activeEng) => {
+        throwIfCancelled(requestId);
+        return runWithTimeout(
+          activeSess.run({ image: imgTensor, mask: maskTensor }),
+          inferenceTimeoutMs,
+          `MI-GAN inference (${activeEng.toUpperCase()})`
+        );
+      }
     );
     throwIfCancelled(requestId);
-    const outputName = session.outputNames.includes("result") ? "result" : session.outputNames[0];
+    const outputName = activeSession.outputNames.includes("result") ? "result" : activeSession.outputNames[0];
     outTensor = output[outputName];
-    if (!outTensor || outTensor.dims.length !== 4 || outTensor.dims[1] !== 3 || outTensor.dims[2] !== h || outTensor.dims[3] !== w) {
-      throw new Error(`Unexpected MI-GAN output shape: [${outTensor?.dims?.join(", ") ?? "none"}]`);
+    if (
+      !outTensor ||
+      outTensor.type !== "uint8" ||
+      outTensor.dims.length !== 4 ||
+      outTensor.dims[1] !== 3 ||
+      outTensor.dims[2] !== h ||
+      outTensor.dims[3] !== w
+    ) {
+      throw new Error(
+        `Unexpected MI-GAN output shape: ${outTensor?.type ?? "none"} [${outTensor?.dims?.join(", ") ?? "none"}]`
+      );
     }
 
     const data = outTensor.data as Uint8Array;
@@ -892,7 +1106,7 @@ async function handleInpaint(msg: InpaintRequest, onEngineResolved?: (engine: En
       outRgba[p * 4] = data[p];
       outRgba[p * 4 + 1] = data[pixels + p];
       outRgba[p * 4 + 2] = data[2 * pixels + p];
-      outRgba[p * 4 + 3] = imageData[p * 4 + 3];
+      outRgba[p * 4 + 3] = mask[p] === 0 ? 255 : imageData[p * 4 + 3];
     }
 
     throwIfCancelled(requestId);
@@ -2333,7 +2547,7 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
 
   if (msg.type === "run") {
     operation = "restore";
-    modelKey = "migan";
+    modelKey = msg.modelKey === "lama" ? "lama" : "migan";
     activeEngine = msg.engine;
   } else if (msg.type === "enhance") {
     operation = "enhance";
