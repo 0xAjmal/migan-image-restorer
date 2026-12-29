@@ -3,6 +3,7 @@ import manifest from "./manifest.json";
 
 const REQUIRED_MODELS = [
   "migan",
+  "lama",
   "span2x",
   "span4x",
   "cutout",
