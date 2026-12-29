@@ -4,6 +4,7 @@ export const MODEL_CACHE_NAME = "migan-model-v2";
 
 export type ModelKey =
   | "migan"
+  | "lama"
   | "span2x"
   | "span4x"
   | "cutout"
@@ -78,16 +79,29 @@ const NITRO_E_BUNDLE_MAX_BYTES = NITRO_E_BUNDLE_ASSETS.reduce((sum, asset) => su
 export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   migan: {
     key: "migan",
-    description: "Removes brushed objects and fills outpaint borders",
-    name: "Object Removal & Fill",
-    displayName: "Object Removal & Fill",
-    taskSummary: "Removes objects and fills expanded edges",
+    description: "Fast removal for small brushed objects and spots",
+    name: "Fast Object Removal",
+    displayName: "Fast Object Removal",
+    taskSummary: "Removes small objects quickly in the browser",
     technicalName: "MI-GAN",
-    approxSize: "~28 MB",
-    label: "Object Removal (MI-GAN) (~28 MB)",
+    approxSize: "~27 MB",
+    label: "Object Removal (MI-GAN) (~27 MB)",
     ...modelManifest.migan,
     maxBytes: 28_079_181,
-    assets: singleAsset(modelManifest.migan, 28_079_181, "Object Removal (MI-GAN) (~28 MB)")
+    assets: singleAsset(modelManifest.migan, 28_079_181, "Object Removal (MI-GAN) (~27 MB)")
+  },
+  lama: {
+    key: "lama",
+    description: "Seamless canvas expansion and large-area structural fill",
+    name: "HQ Outpaint & Large Fill",
+    displayName: "HQ Outpaint & Large Fill",
+    taskSummary: "Extends image borders and fills large areas seamlessly",
+    technicalName: "LaMa 512 FP16",
+    approxSize: "~102 MB",
+    label: "HQ Outpaint & Fill (~102 MB)",
+    ...modelManifest.lama,
+    maxBytes: 106_559_381,
+    assets: singleAsset(modelManifest.lama, 106_559_381, "HQ Outpaint & Fill (~102 MB)")
   },
   span2x: {
     key: "span2x",
@@ -107,13 +121,13 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     description: "Quadruples image resolution with AI detail",
     name: "4× AI Upscaler",
     displayName: "4× AI Upscaler",
-    taskSummary: "Quadruples resolution for clean enlargements",
-    technicalName: "4x ClearReality SPAN",
+    taskSummary: "Quadruples resolution for clean photo enlargements",
+    technicalName: "4x PurePhoto SPAN",
     approxSize: "~1.6 MB",
     label: "4x Upscale (~1.6 MB)",
     ...modelManifest.span4x,
-    maxBytes: 1_718_947,
-    assets: singleAsset(modelManifest.span4x, 1_718_947, "4x Upscale (~1.6 MB)")
+    maxBytes: 1_721_421,
+    assets: singleAsset(modelManifest.span4x, 1_721_421, "4x Upscale (~1.6 MB)")
   },
   cutout: {
     key: "cutout",
@@ -160,12 +174,12 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     name: "Face Restoration",
     displayName: "Face Restoration",
     taskSummary: "Sharpens and restores blurry portrait faces",
-    technicalName: "CodeFormer Face Restorer",
-    approxSize: "~180 MB",
-    label: "Face Restoration (~180 MB)",
+    technicalName: "GFPGAN v1.4 W8",
+    approxSize: "~84 MB",
+    label: "Face Restoration (~84 MB)",
     ...modelManifest.faceRestore,
-    maxBytes: 188_577_164,
-    assets: singleAsset(modelManifest.faceRestore, 188_577_164, "Face Restoration (~180 MB)")
+    maxBytes: 87_610_198,
+    assets: singleAsset(modelManifest.faceRestore, 87_610_198, "Face Restoration (~84 MB)")
   },
   samEncoder: {
     key: "samEncoder",
@@ -198,26 +212,26 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     name: "AI Photo Colorizer",
     displayName: "AI Photo Colorizer",
     taskSummary: "Adds natural color to monochrome or faded photos",
-    technicalName: "DDColor Tiny",
+    technicalName: "DDColor Tiny INT8",
     description: "Adds natural color to monochrome or faded photos",
-    approxSize: "~129 MB",
-    label: "DDColor Tiny Colorizer (~129 MB)",
+    approxSize: "~64 MB",
+    label: "DDColor Tiny Colorizer INT8 (~64 MB)",
     ...modelManifest.colorize,
-    maxBytes: 135_602_344,
-    assets: singleAsset(modelManifest.colorize, 135_602_344, "DDColor Tiny Colorizer (~129 MB)")
+    maxBytes: 67_144_383,
+    assets: singleAsset(modelManifest.colorize, 67_144_383, "DDColor Tiny Colorizer INT8 (~64 MB)")
   },
   depth: {
     key: "depth",
     name: "Depth Estimation",
     displayName: "Depth Estimation",
     taskSummary: "Estimates scene depth for progressive lens blur",
-    technicalName: "Depth Anything V2 Small",
+    technicalName: "Depth Anything V2 Small Q4F16",
     description: "Estimates scene depth for progressive lens blur",
-    approxSize: "~26 MB",
-    label: "Depth Estimation (~26 MB)",
+    approxSize: "~18 MB",
+    label: "Depth Estimation (~18 MB)",
     ...modelManifest.depth,
-    maxBytes: 27_258_801,
-    assets: singleAsset(modelManifest.depth, 27_258_801, "Depth Estimation (~26 MB)")
+    maxBytes: 19_126_267,
+    assets: singleAsset(modelManifest.depth, 19_126_267, "Depth Estimation (~18 MB)")
   },
   minit2i: {
     key: "minit2i",
@@ -253,6 +267,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
 
 export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.migan,
+  MODEL_CATALOG.lama,
   MODEL_CATALOG.span2x,
   MODEL_CATALOG.span4x,
   MODEL_CATALOG.cutout,
