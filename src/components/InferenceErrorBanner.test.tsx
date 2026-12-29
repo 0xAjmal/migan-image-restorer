@@ -29,7 +29,7 @@ describe("InferenceErrorBanner plain-language recovery copy", () => {
     });
 
     expect(html).toContain("Graphics memory limit reached");
-    expect(html).toContain("Object Removal &amp; Fill (~28 MB)");
+    expect(html).toContain("Fast Object Removal (~27 MB)");
     expect(html).toContain("Switch to CPU mode &amp; Retry");
     expect(html).toContain("Use 1024px limit &amp; Retry");
     expect(html).toContain("Technical details");
