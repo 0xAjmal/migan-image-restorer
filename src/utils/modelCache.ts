@@ -4,6 +4,7 @@ export const MODEL_CACHE_NAME = "migan-model-v2";
 
 export type ModelKey =
   | "migan"
+  | "lama"
   | "span2x"
   | "span4x"
   | "cutout"
@@ -35,15 +36,27 @@ export interface ModelCatalogEntry {
 export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   migan: {
     key: "migan",
-    description: "Removes brushed objects and fills outpaint borders",
-    name: "Object Removal & Fill",
-    displayName: "Object Removal & Fill",
-    taskSummary: "Removes objects and fills expanded edges",
+    description: "Fast removal for small brushed objects and spots",
+    name: "Fast Object Removal",
+    displayName: "Fast Object Removal",
+    taskSummary: "Removes small objects quickly in the browser",
     technicalName: "MI-GAN",
-    approxSize: "~28 MB",
-    label: "Object Removal (MI-GAN) (~28 MB)",
+    approxSize: "~27 MB",
+    label: "Object Removal (MI-GAN) (~27 MB)",
     ...modelManifest.migan,
     maxBytes: 28_079_181
+  },
+  lama: {
+    key: "lama",
+    description: "Seamless canvas expansion and large-area structural fill",
+    name: "HQ Outpaint & Large Fill",
+    displayName: "HQ Outpaint & Large Fill",
+    taskSummary: "Extends image borders and fills large areas seamlessly",
+    technicalName: "LaMa 512 FP16",
+    approxSize: "~102 MB",
+    label: "HQ Outpaint & Fill (~102 MB)",
+    ...modelManifest.lama,
+    maxBytes: 106_559_381
   },
   span2x: {
     key: "span2x",
@@ -62,12 +75,12 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     description: "Quadruples image resolution with AI detail",
     name: "4× AI Upscaler",
     displayName: "4× AI Upscaler",
-    taskSummary: "Quadruples resolution for clean enlargements",
-    technicalName: "4x ClearReality SPAN",
+    taskSummary: "Quadruples resolution for clean photo enlargements",
+    technicalName: "4x PurePhoto SPAN",
     approxSize: "~1.6 MB",
     label: "4x Upscale (~1.6 MB)",
     ...modelManifest.span4x,
-    maxBytes: 1_718_947
+    maxBytes: 1_721_421
   },
   cutout: {
     key: "cutout",
@@ -111,11 +124,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     name: "Face Restoration",
     displayName: "Face Restoration",
     taskSummary: "Sharpens and restores blurry portrait faces",
-    technicalName: "CodeFormer Face Restorer",
-    approxSize: "~180 MB",
-    label: "Face Restoration (~180 MB)",
+    technicalName: "GFPGAN v1.4 W8",
+    approxSize: "~84 MB",
+    label: "Face Restoration (~84 MB)",
     ...modelManifest.faceRestore,
-    maxBytes: 188_577_164
+    maxBytes: 87_610_198
   },
   samEncoder: {
     key: "samEncoder",
@@ -146,24 +159,24 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     name: "AI Photo Colorizer",
     displayName: "AI Photo Colorizer",
     taskSummary: "Adds natural color to monochrome or faded photos",
-    technicalName: "DDColor Tiny",
+    technicalName: "DDColor Tiny INT8",
     description: "Adds natural color to monochrome or faded photos",
-    approxSize: "~129 MB",
-    label: "DDColor Tiny Colorizer (~129 MB)",
+    approxSize: "~64 MB",
+    label: "DDColor Tiny Colorizer INT8 (~64 MB)",
     ...modelManifest.colorize,
-    maxBytes: 135_602_344
+    maxBytes: 67_144_383
   },
   depth: {
     key: "depth",
     name: "Depth Estimation",
     displayName: "Depth Estimation",
     taskSummary: "Estimates scene depth for progressive lens blur",
-    technicalName: "Depth Anything V2 Small",
+    technicalName: "Depth Anything V2 Small Q4F16",
     description: "Estimates scene depth for progressive lens blur",
-    approxSize: "~26 MB",
-    label: "Depth Estimation (~26 MB)",
+    approxSize: "~18 MB",
+    label: "Depth Estimation (~18 MB)",
     ...modelManifest.depth,
-    maxBytes: 27_258_801
+    maxBytes: 19_126_267
   },
   nitroDit: {
     key: "nitroDit",
@@ -193,6 +206,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
 
 export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.migan,
+  MODEL_CATALOG.lama,
   MODEL_CATALOG.span2x,
   MODEL_CATALOG.span4x,
   MODEL_CATALOG.cutout,

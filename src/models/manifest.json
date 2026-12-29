@@ -4,15 +4,20 @@
     "url": "https://huggingface.co/edgetools/migan/resolve/9d6739f43236827151267aa44b71b930de5edf19/migan_pipeline_v2.onnx",
     "sha256": "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b"
   },
+  "lama": {
+    "localFile": "lama_512_fp16.onnx",
+    "url": "https://huggingface.co/g-ronimo/lama/resolve/7be723c92809c3b52f1bc11c1c403081b5243656/lama_512_fp16.onnx",
+    "sha256": "1fa042eaf30a6660b9190f0a1512d27bdceff90fab172af295303cdf2905e516"
+  },
   "span2x": {
     "localFile": "2x-spanx2-ch48.onnx",
     "url": "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/2x-spanx2-ch48.onnx",
     "sha256": "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a"
   },
   "span4x": {
-    "localFile": "4x-ClearRealityV1-fp32-opset17.onnx",
-    "url": "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx",
-    "sha256": "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce"
+    "localFile": "4xPurePhoto-Span.onnx",
+    "url": "https://huggingface.co/notaneimu/onnx-image-models/resolve/f7bf1c91e94ef516900f68456528fa781e2e7174/4xPurePhoto-Span.onnx",
+    "sha256": "9fb885d13aa928ac4d28b6b9bd25d0ffafb3c149c52d64889c49222553b6ccb1"
   },
   "cutout": {
     "localFile": "ormbg_quantized.onnx",
@@ -30,9 +35,9 @@
     "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
   },
   "faceRestore": {
-    "localFile": "CodeFormerFP16.onnx",
-    "url": "https://huggingface.co/Oil3/faster_codeformer_onnx/resolve/bdc482f87050fd09e5ce80f3c12dab6d4057b846/CodeFormerFP16.onnx",
-    "sha256": "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f"
+    "localFile": "gfpgan_1.4_w8.onnx",
+    "url": "https://huggingface.co/Lakes0001/ai-photo-models/resolve/146d56739c00758484d0f76a0c8b779cc6bfc74e/gfpgan_1.4_w8.onnx",
+    "sha256": "96e10f03a7447d005c056dbaad8af3ae5d9a6e4f41e5727609cf30fa0ea90068"
   },
   "samEncoder": {
     "localFile": "mobilesam_vision_encoder_quantized.onnx",
@@ -45,14 +50,14 @@
     "sha256": "05fa144303cc63c9074234b1fadf78d18c3b64e1092852ec18b73f6801ce782c"
   },
   "colorize": {
-    "localFile": "ddcolor_tiny.onnx",
-    "url": "https://huggingface.co/animateoldphotosai/ddcolor-tiny-onnx/resolve/cf914c7c2c213a270e3a7f723cb827cec941c296/model.onnx",
-    "sha256": "5ca87ea29b3ee557ee8aaf33cddb75f9c2f924d7ad09a592136ac70a0265d5d7"
+    "localFile": "ddcolor_tiny_512_int8.onnx",
+    "url": "https://huggingface.co/robertwt7/bg-remover-models/resolve/f426d007365e6ec26a793a9c6a6564f0b9b0c0c8/onnx/ddcolor_tiny_512_int8.onnx",
+    "sha256": "310fd4ae13d196daaa929b0ef03f09265e7cc9b75da38dade3fdf5366ac99b9d"
   },
   "depth": {
-    "localFile": "depth_anything_v2_small_quantized.onnx",
-    "url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_quantized.onnx",
-    "sha256": "fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d"
+    "localFile": "depth_anything_v2_small_q4f16.onnx",
+    "url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_q4f16.onnx",
+    "sha256": "eca72971aea64216d767c70c534160de53b5435b588d362bac6dbd5a73f9bf1e"
   },
   "nitroDit": {
     "localFile": "nitro_e_dit_q4.onnx",
