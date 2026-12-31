@@ -43,7 +43,7 @@ describe("createSerialCommandQueue", () => {
 });
 
 describe("createNitroWorkerMessageHandler", () => {
-  it("serializes generate, validatePrompt, and clearSessions while handling cancel immediately", async () => {
+  it("serializes generate and validatePrompt while handling cancel immediately", async () => {
     const enqueue = createSerialCommandQueue();
     const events: string[] = [];
     let releaseFirst!: () => void;
@@ -64,10 +64,6 @@ describe("createNitroWorkerMessageHandler", () => {
         events.push(`mark:${id}`);
         latestGenerate = id;
       },
-      clearSessions: async () => {
-        events.push("clear:start");
-        events.push("clear:end");
-      },
       validatePrompt: async id => {
         events.push(`validate:${id}`);
       },
@@ -84,9 +80,6 @@ describe("createNitroWorkerMessageHandler", () => {
       data: { type: "generate", requestId: 1, prompt: "a", seed: 1, engine: "webgpu" }
     } as MessageEvent);
     handler({
-      data: { type: "clearSessions" }
-    } as MessageEvent);
-    handler({
       data: { type: "validatePrompt", requestId: 9, prompt: "b" }
     } as MessageEvent);
     handler({
@@ -98,7 +91,7 @@ describe("createNitroWorkerMessageHandler", () => {
 
     await Promise.resolve();
     expect(events).toContain("cancel:1");
-    expect(events).not.toContain("clear:start");
+    expect(events).not.toContain("validate:9");
 
     releaseFirst();
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -109,8 +102,6 @@ describe("createNitroWorkerMessageHandler", () => {
       "cancel:1",
       "gen:1:start",
       "gen:1:end(cancelled=true)",
-      "clear:start",
-      "clear:end",
       "validate:9",
       "gen:2:start",
       "gen:2:end(cancelled=false)"

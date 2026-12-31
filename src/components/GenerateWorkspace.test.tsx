@@ -4,8 +4,6 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { GenerateHistoryItem } from "../utils/generateHistory";
 import {
-  NITRO_EXAMPLE_PROMPTS,
-  NITRO_PROMPT_PRESETS,
   NITRO_STYLE_PRESETS,
   hasStyleInPrompt,
   toggleStyleInPrompt
@@ -160,11 +158,6 @@ describe("GenerateWorkspace", () => {
     const miniLoopIdx = miniSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
     expect(miniEncodeIdx).toBeGreaterThan(-1);
     expect(miniLoopIdx).toBeGreaterThan(miniEncodeIdx);
-  });
-
-  it("preserves NITRO_EXAMPLE_PROMPTS as a string array matching NITRO_PROMPT_PRESETS", () => {
-    expect(NITRO_EXAMPLE_PROMPTS).toHaveLength(NITRO_PROMPT_PRESETS.length);
-    expect(NITRO_EXAMPLE_PROMPTS).toEqual(NITRO_PROMPT_PRESETS.map(p => p.prompt));
   });
 
   it("auto-randomizes seed when unlocked and reuses seed when locked", () => {

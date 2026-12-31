@@ -54,8 +54,7 @@ type NitroRequest =
       variations?: VariationCount;
     }
   | { type: "validatePrompt"; requestId: number; prompt: string; model?: GenerateModelId }
-  | { type: "cancel"; requestId: number }
-  | { type: "clearSessions" };
+  | { type: "cancel"; requestId: number };
 
 type NitroStage = "downloading" | "loading" | "encoding" | "sampling" | "decoding";
 
@@ -72,7 +71,6 @@ function configureOrt(): void {
 let latestGenerateRequestId = 0;
 const cancelledRequestIds = new Set<number>();
 const verifiedUrlsInSession = new Set<string>();
-let commandQueue: Promise<void> = Promise.resolve();
 
 export function createSerialCommandQueue() {
   let tail: Promise<void> = Promise.resolve();
@@ -836,7 +834,6 @@ export interface NitroWorkerRuntime {
   enqueue: (task: () => Promise<void>) => Promise<void>;
   cancel: (requestId: number) => void;
   markLatestGenerate: (requestId: number) => void;
-  clearSessions: () => Promise<void>;
   validatePrompt: (requestId: number, prompt: string, model?: GenerateModelId) => Promise<void>;
   generate: (msg: Extract<NitroRequest, { type: "generate" }>) => Promise<void>;
 }
@@ -848,11 +845,6 @@ export function createNitroWorkerMessageHandler(runtime: NitroWorkerRuntime) {
 
     if (msg.type === "cancel") {
       runtime.cancel(msg.requestId);
-      return;
-    }
-
-    if (msg.type === "clearSessions") {
-      void runtime.enqueue(() => runtime.clearSessions());
       return;
     }
 
@@ -870,10 +862,7 @@ export function createNitroWorkerMessageHandler(runtime: NitroWorkerRuntime) {
 
 if (typeof self !== "undefined" && typeof self.postMessage === "function") {
   self.onmessage = createNitroWorkerMessageHandler({
-    enqueue: (task) => {
-      commandQueue = enqueueCommand(task);
-      return commandQueue;
-    },
+    enqueue: (task) => enqueueCommand(task),
     cancel: (requestId) => {
       cancelledRequestIds.add(requestId);
       if (latestGenerateRequestId === requestId) {
@@ -882,10 +871,6 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
     },
     markLatestGenerate: (requestId) => {
       latestGenerateRequestId = requestId;
-    },
-    clearSessions: async () => {
-      await releaseNitroSessions();
-      await releaseMiniT2iSession();
     },
     validatePrompt: async (requestId, prompt, model = DEFAULT_GENERATE_MODEL) => {
       if (model === "minit2i") {

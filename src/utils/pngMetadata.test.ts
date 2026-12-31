@@ -4,7 +4,6 @@ import {
   embedPngParametersBlob,
   embedPngTextChunks,
   formatAutomatic1111Parameters,
-  readPngTextChunks,
   sanitizePngTextKeyword,
   sanitizePngTextValue
 } from "./pngMetadata";
@@ -60,6 +59,58 @@ function listChunkTypes(png: Uint8Array): Array<{ type: string; crcValid: boolea
     if (type === "IEND") break;
   }
   return chunks;
+}
+
+const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function readPngTextChunks(pngBytes: Uint8Array): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (pngBytes.length < PNG_SIGNATURE.length) return result;
+  for (let i = 0; i < PNG_SIGNATURE.length; i++) {
+    if (pngBytes[i] !== PNG_SIGNATURE[i]) return result;
+  }
+
+  const view = new DataView(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength);
+  let offset = PNG_SIGNATURE.length;
+
+  while (offset + 12 <= pngBytes.length) {
+    const length = view.getUint32(offset, false);
+    if (length > 0x7fffffff || offset + 12 + length > pngBytes.length) break;
+
+    const type =
+      String.fromCharCode(pngBytes[offset + 4]) +
+      String.fromCharCode(pngBytes[offset + 5]) +
+      String.fromCharCode(pngBytes[offset + 6]) +
+      String.fromCharCode(pngBytes[offset + 7]);
+
+    if (type === "tEXt") {
+      const dataStart = offset + 8;
+      const dataEnd = dataStart + length;
+      let nulIdx = -1;
+      for (let i = dataStart; i < dataEnd; i++) {
+        if (pngBytes[i] === 0x00) {
+          nulIdx = i;
+          break;
+        }
+      }
+      if (nulIdx > dataStart) {
+        let key = "";
+        for (let i = dataStart; i < nulIdx; i++) {
+          key += String.fromCharCode(pngBytes[i]);
+        }
+        let val = "";
+        for (let i = nulIdx + 1; i < dataEnd; i++) {
+          val += String.fromCharCode(pngBytes[i]);
+        }
+        result[key] = val;
+      }
+    }
+
+    if (type === "IEND") break;
+    offset += 12 + length;
+  }
+
+  return result;
 }
 
 describe("pngMetadata", () => {

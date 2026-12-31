@@ -162,56 +162,6 @@ export function embedPngTextChunks(
   return output;
 }
 
-/**
- * Reads all `tEXt` chunks from a PNG buffer into a keyword -> value map.
- */
-export function readPngTextChunks(pngBytes: Uint8Array): Record<string, string> {
-  const result: Record<string, string> = {};
-  if (!isValidPngSignature(pngBytes)) return result;
-
-  const view = new DataView(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength);
-  let offset = PNG_SIGNATURE.length;
-
-  while (offset + 12 <= pngBytes.length) {
-    const length = view.getUint32(offset, false);
-    if (length > 0x7fffffff || offset + 12 + length > pngBytes.length) break;
-
-    const type =
-      String.fromCharCode(pngBytes[offset + 4]) +
-      String.fromCharCode(pngBytes[offset + 5]) +
-      String.fromCharCode(pngBytes[offset + 6]) +
-      String.fromCharCode(pngBytes[offset + 7]);
-
-    if (type === "tEXt") {
-      const dataStart = offset + 8;
-      const dataEnd = dataStart + length;
-      let nulIdx = -1;
-      for (let i = dataStart; i < dataEnd; i++) {
-        if (pngBytes[i] === 0x00) {
-          nulIdx = i;
-          break;
-        }
-      }
-      if (nulIdx > dataStart) {
-        let key = "";
-        for (let i = dataStart; i < nulIdx; i++) {
-          key += String.fromCharCode(pngBytes[i]);
-        }
-        let val = "";
-        for (let i = nulIdx + 1; i < dataEnd; i++) {
-          val += String.fromCharCode(pngBytes[i]);
-        }
-        result[key] = val;
-      }
-    }
-
-    if (type === "IEND") break;
-    offset += 12 + length;
-  }
-
-  return result;
-}
-
 export interface GenerationPngMetadata {
   prompt: string;
   steps: number;

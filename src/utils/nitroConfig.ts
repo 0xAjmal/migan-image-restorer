@@ -5,7 +5,6 @@ export const NITRO_HF_COMMIT = "5da8018b5f4c22e293233167b015279e63bb3ea3";
 
 export const NITRO_RESOLUTION = 512;
 export const NITRO_LATENT_SHAPE = [1, 32, 16, 16] as const;
-export const NITRO_PROMPT_EMBED_SHAPE = [1, 128, 2048] as const;
 export const NITRO_SEQ_LEN = 128;
 export const NITRO_HIDDEN_DIM = 2048;
 
@@ -17,9 +16,6 @@ export const NITRO_SCHEDULER = {
   sigmas: [1.0, 0.667, 0.334, 0.001, 0.0] as readonly number[],
   guidanceScale: 0.0
 } as const;
-
-export const NITRO_DIT_INPUTS = ["hidden_states", "timestep", "encoder_hidden_states"] as const;
-export const NITRO_VAE_INPUTS = ["latents"] as const;
 
 export interface NitroBinaryAsset {
   localFile: string;
@@ -128,10 +124,6 @@ export const NITRO_PROMPT_PRESETS: readonly NitroPromptPreset[] = [
     prompt: "a fluffy corgi sitting on snowy hills under glowing green northern lights"
   }
 ] as const;
-
-export const NITRO_EXAMPLE_PROMPTS: readonly string[] = NITRO_PROMPT_PRESETS.map(
-  preset => preset.prompt
-);
 
 export const NITRO_STYLE_PRESETS: readonly NitroStylePreset[] = [
   { id: "photorealistic", label: "Photorealistic", suffix: "photorealistic" },
