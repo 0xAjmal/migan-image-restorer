@@ -33,6 +33,7 @@ jobs:
       - run: npm run audit
       - run: npm test
       - run: npm run check:css
+      - run: npm run check:target-size
       - run: npm run check:contrast
       - run: npm run build
       - name: Run benchmark smoke check (Node 22)
