@@ -69,10 +69,65 @@ function configureOrt(): void {
   ortConfigured = true;
 }
 
+export interface VerifiedAssetEntry {
+  sha256: string;
+  byteLength: number;
+}
+
 let latestGenerateRequestId = 0;
 const cancelledRequestIds = new Set<number>();
-const verifiedUrlsInSession = new Set<string>();
+const activeBatchControllers = new Map<number, Set<AbortController>>();
+const verifiedUrlsInSession = new Map<string, VerifiedAssetEntry>();
 let commandQueue: Promise<void> = Promise.resolve();
+
+export function clearVerifiedSessionCacheForTesting(): void {
+  verifiedUrlsInSession.clear();
+}
+
+export function getVerifiedSessionEntryForTesting(url: string): VerifiedAssetEntry | undefined {
+  return verifiedUrlsInSession.get(url);
+}
+
+export async function resetWorkerStateForTesting(activeRequestId = 1): Promise<void> {
+  verifiedUrlsInSession.clear();
+  cancelledRequestIds.clear();
+  activeBatchControllers.clear();
+  latestGenerateRequestId = activeRequestId;
+  cachedLut = null;
+  cachedVocab = null;
+  cachedTokVocab = null;
+  minit2iTokenizer = null;
+  minit2iWebGpuFailed = false;
+  ditWebGpuFailed = false;
+  await releaseNitroSessions();
+  await releaseMiniT2iSession();
+}
+
+function registerBatchController(requestId: number, controller: AbortController): void {
+  let set = activeBatchControllers.get(requestId);
+  if (!set) {
+    set = new Set<AbortController>();
+    activeBatchControllers.set(requestId, set);
+  }
+  set.add(controller);
+}
+
+function unregisterBatchController(requestId: number, controller: AbortController): void {
+  const set = activeBatchControllers.get(requestId);
+  if (!set) return;
+  set.delete(controller);
+  if (set.size === 0) {
+    activeBatchControllers.delete(requestId);
+  }
+}
+
+function abortActiveBatches(requestId: number): void {
+  const set = activeBatchControllers.get(requestId);
+  if (!set) return;
+  for (const controller of set) {
+    controller.abort();
+  }
+}
 
 export function createSerialCommandQueue() {
   let tail: Promise<void> = Promise.resolve();
@@ -104,6 +159,7 @@ function isCancelled(requestId: number): boolean {
 
 function clearCancelledId(requestId: number): void {
   cancelledRequestIds.delete(requestId);
+  activeBatchControllers.delete(requestId);
 }
 
 function postProgress(
@@ -130,6 +186,162 @@ function postProgress(
   });
 }
 
+export interface DownloadProgressTracker {
+  registerAsset(assetKey: string, label: string, expectedBytes: number): void;
+  updateAssetTotal(assetKey: string, expectedBytes: number): void;
+  updateAssetLoaded(assetKey: string, loadedBytes: number): void;
+  completeAsset(assetKey: string, finalBytes: number): void;
+}
+
+export interface DownloadProgressTrackerOptions {
+  emit: (message: string, pct: number | null) => void;
+  now?: () => number;
+  unknownLengthThrottleMs?: number;
+}
+
+const DEFAULT_UNKNOWN_LENGTH_THROTTLE_MS = 100;
+
+/**
+ * Aggregates download progress across concurrent asset streams for a load phase
+ * and throttles progress notifications to at most one emission per integer
+ * percentage step (<= 101 messages for 0..100%), or once per 100 ms when total
+ * byte length is unknown.
+ */
+export function createDownloadProgressTracker(
+  options: DownloadProgressTrackerOptions
+): DownloadProgressTracker {
+  const now = options.now ?? (() => performance.now());
+  const throttleMs = options.unknownLengthThrottleMs ?? DEFAULT_UNKNOWN_LENGTH_THROTTLE_MS;
+
+  const assets = new Map<string, { label: string; loaded: number; expected: number }>();
+  let lastEmittedPct: number | null = null;
+  let lastUnknownEmitAt: number | null = null;
+
+  const formatMessage = (activeLabel: string, pct: number | null): string => {
+    const base =
+      assets.size <= 1 ? `Downloading ${activeLabel}` : `Downloading model assets`;
+    if (pct === null) {
+      return `${base}...`;
+    }
+    return `${base} (${pct}%)`;
+  };
+
+  const maybeEmit = (activeLabel: string, forceInitial = false): void => {
+    let totalLoaded = 0;
+    let totalExpected = 0;
+    let allTotalsKnown = assets.size > 0;
+
+    for (const entry of assets.values()) {
+      totalLoaded += entry.loaded;
+      if (entry.expected > 0) {
+        totalExpected += entry.expected;
+      } else {
+        allTotalsKnown = false;
+      }
+    }
+
+    if (allTotalsKnown && totalExpected > 0) {
+      const pct = Math.min(100, Math.max(0, Math.round((totalLoaded / totalExpected) * 100)));
+      if (lastEmittedPct === null) {
+        lastEmittedPct = pct;
+        options.emit(formatMessage(activeLabel, pct), pct);
+      } else if (pct > lastEmittedPct) {
+        lastEmittedPct = pct;
+        options.emit(formatMessage(activeLabel, pct), pct);
+      }
+      return;
+    }
+
+    const currentTime = now();
+    if (
+      forceInitial ||
+      lastUnknownEmitAt === null ||
+      currentTime - lastUnknownEmitAt >= throttleMs
+    ) {
+      lastUnknownEmitAt = currentTime;
+      options.emit(formatMessage(activeLabel, null), null);
+    }
+  };
+
+  return {
+    registerAsset(assetKey: string, label: string, expectedBytes: number): void {
+      const safeExpected =
+        Number.isFinite(expectedBytes) && expectedBytes > 0 ? expectedBytes : 0;
+      const wasEmpty = assets.size === 0;
+      assets.set(assetKey, { label, loaded: 0, expected: safeExpected });
+      if (wasEmpty) {
+        maybeEmit(label, true);
+      }
+    },
+
+    updateAssetTotal(assetKey: string, expectedBytes: number): void {
+      const entry = assets.get(assetKey);
+      if (!entry) return;
+      if (Number.isFinite(expectedBytes) && expectedBytes > 0) {
+        entry.expected = expectedBytes;
+      }
+    },
+
+    updateAssetLoaded(assetKey: string, loadedBytes: number): void {
+      const entry = assets.get(assetKey);
+      if (!entry) return;
+      if (loadedBytes > entry.loaded) {
+        entry.loaded = loadedBytes;
+      }
+      maybeEmit(entry.label);
+    },
+
+    completeAsset(assetKey: string, finalBytes: number): void {
+      const entry = assets.get(assetKey);
+      if (!entry) return;
+      if (finalBytes > 0) {
+        entry.loaded = finalBytes;
+        entry.expected = finalBytes;
+      }
+      maybeEmit(entry.label);
+    }
+  };
+}
+
+/**
+ * Runs a batch of concurrent async tasks with a shared AbortController so that
+ * an AbortError, cancellation, or failure in any task cancels all sibling tasks
+ * cleanly before rethrowing.
+ */
+export async function runConcurrentBatch<T extends readonly unknown[]>(
+  requestId: number | null,
+  runTasks: (signal: AbortSignal) => { [K in keyof T]: Promise<T[K]> }
+): Promise<T> {
+  const controller = new AbortController();
+  if (requestId !== null) {
+    registerBatchController(requestId, controller);
+  }
+  try {
+    const rawPromises = runTasks(controller.signal);
+    const wrappedPromises = rawPromises.map((promise) =>
+      promise.catch((err) => {
+        if (!controller.signal.aborted) {
+          controller.abort();
+        }
+        throw err;
+      })
+    );
+    try {
+      return (await Promise.all(wrappedPromises)) as unknown as T;
+    } catch (firstErr) {
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+      await Promise.allSettled(wrappedPromises);
+      throw firstErr;
+    }
+  } finally {
+    if (requestId !== null) {
+      unregisterBatchController(requestId, controller);
+    }
+  }
+}
+
 /**
  * Reads a streaming Fetch Response into a single contiguous Uint8Array while
  * minimizing transient peak memory.
@@ -143,13 +355,35 @@ export async function readStreamedResponseBytes(
   expectedLength: number,
   maxPreallocBytes: number,
   shouldAbort: () => boolean,
-  onProgress?: (loaded: number, total: number) => void
+  onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<Uint8Array<ArrayBuffer>> {
+  const isAborted = (): boolean => shouldAbort() || Boolean(signal?.aborted);
+
   if (!res.body) {
-    return new Uint8Array(await res.arrayBuffer());
+    if (isAborted()) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (isAborted()) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    onProgress?.(bytes.byteLength, expectedLength);
+    return bytes;
   }
 
   const reader = res.body.getReader();
+  const onSignalAbort = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal) {
+    if (signal.aborted) {
+      await reader.cancel().catch(() => undefined);
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    signal.addEventListener("abort", onSignalAbort, { once: true });
+  }
+
   const canPrealloc =
     Number.isFinite(expectedLength) &&
     expectedLength > 0 &&
@@ -161,31 +395,43 @@ export async function readStreamedResponseBytes(
   const overflowChunks: Uint8Array[] = [];
   let loaded = 0;
 
-  while (true) {
-    if (shouldAbort()) {
-      await reader.cancel().catch(() => undefined);
-      prealloc = null;
-      overflowChunks.length = 0;
-      throw new DOMException("Generation cancelled", "AbortError");
-    }
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value || value.byteLength === 0) continue;
-
-    if (prealloc && loaded + value.byteLength <= prealloc.byteLength) {
-      prealloc.set(value, loaded);
-    } else {
-      if (prealloc) {
-        if (loaded > 0) {
-          overflowChunks.push(prealloc.subarray(0, loaded));
-        }
+  try {
+    while (true) {
+      if (isAborted()) {
+        await reader.cancel().catch(() => undefined);
         prealloc = null;
+        overflowChunks.length = 0;
+        throw new DOMException("Generation cancelled", "AbortError");
       }
-      overflowChunks.push(value);
-    }
+      const { done, value } = await reader.read();
+      if (isAborted()) {
+        await reader.cancel().catch(() => undefined);
+        prealloc = null;
+        overflowChunks.length = 0;
+        throw new DOMException("Generation cancelled", "AbortError");
+      }
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
 
-    loaded += value.byteLength;
-    onProgress?.(loaded, expectedLength);
+      if (prealloc && loaded + value.byteLength <= prealloc.byteLength) {
+        prealloc.set(value, loaded);
+      } else {
+        if (prealloc) {
+          if (loaded > 0) {
+            overflowChunks.push(prealloc.subarray(0, loaded));
+          }
+          prealloc = null;
+        }
+        overflowChunks.push(value);
+      }
+
+      loaded += value.byteLength;
+      onProgress?.(loaded, expectedLength);
+    }
+  } finally {
+    if (signal) {
+      signal.removeEventListener("abort", onSignalAbort);
+    }
   }
 
   if (prealloc) {
@@ -204,23 +450,54 @@ export async function readStreamedResponseBytes(
   return out;
 }
 
-async function fetchAndCacheAsset(
+export interface FetchAndCacheAssetOptions {
+  allowSessionVerifiedSkip?: boolean;
+  progressTracker?: DownloadProgressTracker;
+  signal?: AbortSignal;
+  shouldAbort?: () => boolean;
+}
+
+export async function fetchAndCacheAsset(
   asset: NitroBinaryAsset,
   requestId: number,
-  options?: { allowSessionVerifiedSkip?: boolean }
+  options?: FetchAndCacheAssetOptions
 ): Promise<ArrayBuffer> {
+  const expectedSha256 = asset.sha256.toLowerCase();
+  const checkAbort = (): boolean =>
+    Boolean(options?.signal?.aborted) ||
+    (options?.shouldAbort ? options.shouldAbort() : isCancelled(requestId));
+
+  if (checkAbort()) {
+    throw new DOMException("Generation cancelled", "AbortError");
+  }
+
   if (typeof caches !== "undefined") {
     try {
       const cache = await caches.open(MODEL_CACHE_NAME);
       const hit = await cache.match(asset.url);
       if (hit) {
         const buf = await hit.arrayBuffer();
-        if (options?.allowSessionVerifiedSkip && verifiedUrlsInSession.has(asset.url)) {
+        const verified = verifiedUrlsInSession.get(asset.url);
+        if (
+          options?.allowSessionVerifiedSkip &&
+          verified &&
+          verified.sha256 === expectedSha256 &&
+          verified.byteLength === buf.byteLength
+        ) {
           return buf;
+        }
+        if (
+          verified &&
+          (verified.sha256 !== expectedSha256 || verified.byteLength !== buf.byteLength)
+        ) {
+          verifiedUrlsInSession.delete(asset.url);
         }
         try {
           await verifyIntegrity(new Uint8Array(buf), asset.sha256, asset.label);
-          verifiedUrlsInSession.add(asset.url);
+          verifiedUrlsInSession.set(asset.url, {
+            sha256: expectedSha256,
+            byteLength: buf.byteLength
+          });
           return buf;
         } catch {
           verifiedUrlsInSession.delete(asset.url);
@@ -234,8 +511,26 @@ async function fetchAndCacheAsset(
     }
   }
 
-  postProgress(requestId, "downloading", `Downloading ${asset.label}...`, 0);
-  const res = await fetch(asset.url, { mode: "cors", credentials: "omit" });
+  if (checkAbort()) {
+    throw new DOMException("Generation cancelled", "AbortError");
+  }
+
+  const tracker =
+    options?.progressTracker ??
+    createDownloadProgressTracker({
+      emit: (message, pct) => {
+        if (!checkAbort()) {
+          postProgress(requestId, "downloading", message, pct);
+        }
+      }
+    });
+
+  tracker.registerAsset(asset.url, asset.label, asset.maxBytes);
+  const res = await fetch(asset.url, {
+    mode: "cors",
+    credentials: "omit",
+    signal: options?.signal
+  });
   if (!res.ok) {
     throw new Error(`Failed to download ${asset.label} (HTTP ${res.status})`);
   }
@@ -243,26 +538,27 @@ async function fetchAndCacheAsset(
   const contentLenHeader = res.headers.get("Content-Length");
   const parsedLen = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : 0;
   const totalBytes = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : asset.maxBytes;
+  tracker.updateAssetTotal(asset.url, totalBytes);
   const maxPreallocBytes = Math.max(asset.maxBytes * 2, 16 * 1024 * 1024);
 
   const bytes = await readStreamedResponseBytes(
     res,
     Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : 0,
     maxPreallocBytes,
-    () => isCancelled(requestId),
+    checkAbort,
     (loaded) => {
-      const pct = totalBytes > 0 ? Math.min(100, Math.round((loaded / totalBytes) * 100)) : null;
-      postProgress(
-        requestId,
-        "downloading",
-        `Downloading ${asset.label}${pct !== null ? ` (${pct}%)` : ""}`,
-        pct
-      );
-    }
+      tracker.updateAssetLoaded(asset.url, loaded);
+    },
+    options?.signal
   );
 
+  tracker.completeAsset(asset.url, bytes.byteLength);
+
   await verifyIntegrity(bytes, asset.sha256, asset.label);
-  verifiedUrlsInSession.add(asset.url);
+  verifiedUrlsInSession.set(asset.url, {
+    sha256: expectedSha256,
+    byteLength: bytes.byteLength
+  });
 
   if (typeof caches !== "undefined") {
     try {
@@ -306,7 +602,10 @@ async function loadCachedVocabsOnly(): Promise<boolean> {
         const buf = await vocabHit.arrayBuffer();
         try {
           await verifyIntegrity(new Uint8Array(buf), NITRO_ASSETS.lutVocab.sha256, NITRO_ASSETS.lutVocab.label);
-          verifiedUrlsInSession.add(NITRO_ASSETS.lutVocab.url);
+          verifiedUrlsInSession.set(NITRO_ASSETS.lutVocab.url, {
+            sha256: NITRO_ASSETS.lutVocab.sha256.toLowerCase(),
+            byteLength: buf.byteLength
+          });
           cachedVocab = JSON.parse(decoder.decode(buf)) as NitroLutVocab;
         } catch {
           verifiedUrlsInSession.delete(NITRO_ASSETS.lutVocab.url);
@@ -320,7 +619,10 @@ async function loadCachedVocabsOnly(): Promise<boolean> {
         const buf = await tokHit.arrayBuffer();
         try {
           await verifyIntegrity(new Uint8Array(buf), NITRO_ASSETS.tokenizer.sha256, NITRO_ASSETS.tokenizer.label);
-          verifiedUrlsInSession.add(NITRO_ASSETS.tokenizer.url);
+          verifiedUrlsInSession.set(NITRO_ASSETS.tokenizer.url, {
+            sha256: NITRO_ASSETS.tokenizer.sha256.toLowerCase(),
+            byteLength: buf.byteLength
+          });
           cachedTokVocab = extractTokenizerVocab(JSON.parse(decoder.decode(buf)));
         } catch {
           verifiedUrlsInSession.delete(NITRO_ASSETS.tokenizer.url);
@@ -334,19 +636,65 @@ async function loadCachedVocabsOnly(): Promise<boolean> {
   return Boolean(cachedVocab);
 }
 
-async function ensureLutAssets(requestId: number): Promise<void> {
+export async function ensureLutAssets(
+  requestId: number,
+  options?: {
+    progressTracker?: DownloadProgressTracker;
+    signal?: AbortSignal;
+  }
+): Promise<void> {
   const decoder = new TextDecoder("utf-8");
-  if (!cachedVocab) {
-    const vocabBuf = await fetchAndCacheAsset(NITRO_ASSETS.lutVocab, requestId);
-    cachedVocab = JSON.parse(decoder.decode(vocabBuf)) as NitroLutVocab;
-  }
-  if (!cachedTokVocab) {
-    const tokBuf = await fetchAndCacheAsset(NITRO_ASSETS.tokenizer, requestId);
-    cachedTokVocab = extractTokenizerVocab(JSON.parse(decoder.decode(tokBuf)));
-  }
-  if (!cachedLut) {
-    const lutBuf = await fetchAndCacheAsset(NITRO_ASSETS.lutBin, requestId);
-    cachedLut = parseNel1Lut(lutBuf);
+  const needVocab = !cachedVocab;
+  const needTok = !cachedTokVocab;
+  const needLut = !cachedLut;
+  if (!needVocab && !needTok && !needLut) return;
+
+  const progressTracker =
+    options?.progressTracker ??
+    createDownloadProgressTracker({
+      emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+    });
+
+  const loadAll = async (signal: AbortSignal): Promise<void> => {
+    const [vocabBuf, tokBuf, lutBuf] = await Promise.all([
+      needVocab
+        ? fetchAndCacheAsset(NITRO_ASSETS.lutVocab, requestId, {
+            allowSessionVerifiedSkip: true,
+            progressTracker,
+            signal
+          })
+        : Promise.resolve<ArrayBuffer | null>(null),
+      needTok
+        ? fetchAndCacheAsset(NITRO_ASSETS.tokenizer, requestId, {
+            allowSessionVerifiedSkip: true,
+            progressTracker,
+            signal
+          })
+        : Promise.resolve<ArrayBuffer | null>(null),
+      needLut
+        ? fetchAndCacheAsset(NITRO_ASSETS.lutBin, requestId, {
+            allowSessionVerifiedSkip: true,
+            progressTracker,
+            signal
+          })
+        : Promise.resolve<ArrayBuffer | null>(null)
+    ]);
+
+    if (vocabBuf) {
+      cachedVocab = JSON.parse(decoder.decode(vocabBuf)) as NitroLutVocab;
+    }
+    if (tokBuf) {
+      cachedTokVocab = extractTokenizerVocab(JSON.parse(decoder.decode(tokBuf)));
+    }
+    if (lutBuf) {
+      cachedLut = parseNel1Lut(lutBuf);
+    }
+  };
+
+  if (options?.signal) {
+    await loadAll(options.signal);
+  } else {
+    await runConcurrentBatch(requestId, (signal) => [loadAll(signal)]);
   }
 }
 
@@ -396,28 +744,64 @@ async function releaseMiniT2iSession(): Promise<void> {
   minit2iEngine = null;
 }
 
-async function ensureMiniT2iSession(
+export async function ensureMiniT2iSession(
   requestId: number,
   preferredEngine: InferenceEngine
 ): Promise<InferenceEngine> {
-  if (!minit2iTokenizer) {
-    const vocabBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.vocab, requestId);
-    const vocab = JSON.parse(new TextDecoder("utf-8").decode(vocabBuf)) as T5VocabEntry[];
-    minit2iTokenizer = new T5Tokenizer(vocab);
-  }
-
   const targetEngine: InferenceEngine =
     preferredEngine === "webgpu" && minit2iWebGpuFailed ? "wasm" : preferredEngine;
 
   if (minit2iSession && minit2iEngine === targetEngine) {
+    if (!minit2iTokenizer) {
+      const vocabBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.vocab, requestId, {
+        allowSessionVerifiedSkip: true
+      });
+      const vocab = JSON.parse(new TextDecoder("utf-8").decode(vocabBuf)) as T5VocabEntry[];
+      minit2iTokenizer = new T5Tokenizer(vocab);
+    }
     return minit2iEngine;
   }
 
   await releaseNitroSessions();
   await releaseMiniT2iSession();
 
-  const graphBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.graph, requestId);
-  const weightsBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.weights, requestId);
+  const progressTracker = createDownloadProgressTracker({
+    emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+  });
+
+  const [vocabBuf, graphBuf, weightsBuf] = await runConcurrentBatch(
+    requestId,
+    (signal) =>
+      [
+        !minit2iTokenizer
+          ? fetchAndCacheAsset(MINIT2I_ASSETS.vocab, requestId, {
+              allowSessionVerifiedSkip: true,
+              progressTracker,
+              signal
+            })
+          : Promise.resolve<ArrayBuffer | null>(null),
+        fetchAndCacheAsset(MINIT2I_ASSETS.graph, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker,
+          signal
+        }),
+        fetchAndCacheAsset(MINIT2I_ASSETS.weights, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker,
+          signal
+        })
+      ] as const
+  );
+
+  if (vocabBuf) {
+    const vocab = JSON.parse(new TextDecoder("utf-8").decode(vocabBuf)) as T5VocabEntry[];
+    minit2iTokenizer = new T5Tokenizer(vocab);
+  }
+
+  if (isCancelled(requestId)) {
+    throw new DOMException("Generation cancelled", "AbortError");
+  }
+
   postProgress(
     requestId,
     "loading",
@@ -552,14 +936,16 @@ async function handleMiniT2iGenerate(
   });
 }
 
-async function ensureSessions(
+export async function ensureSessions(
   requestId: number,
-  preferredEngine: InferenceEngine
+  preferredEngine: InferenceEngine,
+  prefetchedDitBuf?: ArrayBuffer | null
 ): Promise<InferenceEngine> {
   await releaseMiniT2iSession();
   const targetEngine: InferenceEngine =
     preferredEngine === "webgpu" && ditWebGpuFailed ? "wasm" : preferredEngine;
   let effectiveEngine: InferenceEngine = targetEngine;
+  let prefetchedVaeBuf: ArrayBuffer | null = null;
 
   if (!ditSession || ditEngine !== targetEngine) {
     if (ditSession) {
@@ -567,15 +953,72 @@ async function ensureSessions(
       ditSession = null;
       ditEngine = null;
     }
-    const ditBuf = await fetchAndCacheAsset(NITRO_ASSETS.dit, requestId);
+    const ditBuf =
+      prefetchedDitBuf ??
+      (await fetchAndCacheAsset(NITRO_ASSETS.dit, requestId, {
+        allowSessionVerifiedSkip: true
+      }));
     postProgress(requestId, "loading", `Loading Nitro-E DiT (${targetEngine.toUpperCase()})...`, null);
-    const created = await createSessionWithFallback(ditBuf, targetEngine, "Nitro-E DiT");
-    if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
-      ditWebGpuFailed = true;
+
+    const shouldPrefetchVae = !vaeSession || vaeEngine !== targetEngine;
+    if (shouldPrefetchVae) {
+      const vaeProgressTracker = createDownloadProgressTracker({
+        emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+      });
+      let createdDit: { session: ort.InferenceSession; actualEngine: InferenceEngine } | null = null;
+      let vaeBuf: ArrayBuffer;
+      try {
+        const [created, fetchedVaeBuf] = await runConcurrentBatch(
+          requestId,
+          (signal) =>
+            [
+              createSessionWithFallback(ditBuf, targetEngine, "Nitro-E DiT").then((res) => {
+                createdDit = res;
+                return res;
+              }),
+              fetchAndCacheAsset(NITRO_ASSETS.vae, requestId, {
+                allowSessionVerifiedSkip: true,
+                progressTracker: vaeProgressTracker,
+                signal
+              })
+            ] as const
+        );
+        createdDit = created;
+        vaeBuf = fetchedVaeBuf;
+      } catch (err) {
+        if (createdDit) {
+          const orphan = createdDit as {
+            session: ort.InferenceSession;
+            actualEngine: InferenceEngine;
+          };
+          if (isCancelled(requestId)) {
+            await orphan.session.release().catch(() => undefined);
+          } else {
+            if (targetEngine === "webgpu" && orphan.actualEngine === "wasm") {
+              ditWebGpuFailed = true;
+            }
+            ditSession = orphan.session;
+            ditEngine = orphan.actualEngine;
+          }
+        }
+        throw err;
+      }
+      if (targetEngine === "webgpu" && createdDit.actualEngine === "wasm") {
+        ditWebGpuFailed = true;
+      }
+      ditSession = createdDit.session;
+      ditEngine = createdDit.actualEngine;
+      effectiveEngine = createdDit.actualEngine;
+      prefetchedVaeBuf = vaeBuf;
+    } else {
+      const created = await createSessionWithFallback(ditBuf, targetEngine, "Nitro-E DiT");
+      if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+        ditWebGpuFailed = true;
+      }
+      ditSession = created.session;
+      ditEngine = created.actualEngine;
+      effectiveEngine = created.actualEngine;
     }
-    ditSession = created.session;
-    ditEngine = created.actualEngine;
-    effectiveEngine = created.actualEngine;
   } else if (ditEngine) {
     effectiveEngine = ditEngine;
   }
@@ -586,7 +1029,11 @@ async function ensureSessions(
       vaeSession = null;
       vaeEngine = null;
     }
-    const vaeBuf = await fetchAndCacheAsset(NITRO_ASSETS.vae, requestId);
+    const vaeBuf =
+      prefetchedVaeBuf ??
+      (await fetchAndCacheAsset(NITRO_ASSETS.vae, requestId, {
+        allowSessionVerifiedSkip: true
+      }));
     postProgress(
       requestId,
       "loading",
@@ -613,7 +1060,34 @@ async function handleGenerate(
   const variationTotal = sanitizeVariationCount(variations);
   const variationSeeds = computeVariationSeeds(seed, variationTotal);
 
-  await ensureLutAssets(requestId);
+  await releaseMiniT2iSession();
+  const targetEngine: InferenceEngine =
+    engine === "webgpu" && ditWebGpuFailed ? "wasm" : engine;
+  const needsDit = !ditSession || ditEngine !== targetEngine;
+  if (needsDit && ditSession) {
+    await ditSession.release().catch(() => undefined);
+    ditSession = null;
+    ditEngine = null;
+  }
+
+  const phase1ProgressTracker = createDownloadProgressTracker({
+    emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+  });
+
+  const [, prefetchedDitBuf] = await runConcurrentBatch(
+    requestId,
+    (signal) =>
+      [
+        ensureLutAssets(requestId, { progressTracker: phase1ProgressTracker, signal }),
+        needsDit
+          ? fetchAndCacheAsset(NITRO_ASSETS.dit, requestId, {
+              allowSessionVerifiedSkip: true,
+              progressTracker: phase1ProgressTracker,
+              signal
+            })
+          : Promise.resolve<ArrayBuffer | null>(null)
+      ] as const
+  );
   if (isCancelled(requestId)) return;
 
   postProgress(requestId, "encoding", "Encoding prompt with compact LUT...", null);
@@ -625,7 +1099,7 @@ async function handleGenerate(
     NITRO_SEQ_LEN
   );
 
-  const activeEngine = await ensureSessions(requestId, engine);
+  const activeEngine = await ensureSessions(requestId, engine, prefetchedDitBuf);
   if (isCancelled(requestId)) return;
 
   const [b, c, h, w] = NITRO_LATENT_SHAPE;
@@ -876,11 +1350,15 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
     },
     cancel: (requestId) => {
       cancelledRequestIds.add(requestId);
+      abortActiveBatches(requestId);
       if (latestGenerateRequestId === requestId) {
         latestGenerateRequestId = 0;
       }
     },
     markLatestGenerate: (requestId) => {
+      if (latestGenerateRequestId !== 0 && latestGenerateRequestId !== requestId) {
+        abortActiveBatches(latestGenerateRequestId);
+      }
       latestGenerateRequestId = requestId;
     },
     clearSessions: async () => {
