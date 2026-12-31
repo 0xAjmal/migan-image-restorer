@@ -1,3 +1,4 @@
+import { createAbortError } from "../utils/abortError";
 import type { AvifWorkerEncodeRequest, AvifWorkerEncodeResponse } from "./avifEncoderWorker";
 
 interface QueuedAvifJob {
@@ -17,15 +18,6 @@ let workerInstance: Worker | null = null;
 let nextRequestId = 1;
 let activeJob: QueuedAvifJob | null = null;
 const pendingQueue: QueuedAvifJob[] = [];
-
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
-}
 
 function cleanupJobListener(job: QueuedAvifJob): void {
   if (job.signal && job.onAbort) {
