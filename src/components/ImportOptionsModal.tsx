@@ -2,11 +2,12 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { MAX_SOURCE_PIXELS } from "../types/document";
 import { getCameraRawLabel, type ImageImportKind } from "../utils/fileImport";
 import {
-  inspectImageForImport,
-  renderImagePreviewUrl,
+  createImportSession,
   resolveSvgTargetDimensions,
   type ImageImportOptions,
   type ImportInspectionResult,
+  type ImportSession,
+  type PreviewFrameResult,
   type RawColorSpace,
   type RawWhiteBalanceMode,
   type SvgBackgroundMode
@@ -52,10 +53,12 @@ export function ImportOptionsModal({
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const openBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const [session, setSession] = useState<ImportSession | null>(null);
   const [inspection, setInspection] = useState<ImportInspectionResult | null>(null);
   const [inspectError, setInspectError] = useState<string | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [hasPreview, setHasPreview] = useState<boolean>(false);
   const [previewLoading, setPreviewLoading] = useState<boolean>(true);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
@@ -122,14 +125,31 @@ export function ImportOptionsModal({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [onCancel]);
 
-  // Step 1: Inspect file metadata / pages / SVG viewBox
+  // Open one persistent import session per file and release it on unmount / file change
   useEffect(() => {
+    const nextSession = createImportSession(file, kind);
+    setSession(nextSession);
+    setHasPreview(false);
+    return () => {
+      nextSession.close();
+      const canvas = previewCanvasRef.current;
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    };
+  }, [file, kind]);
+
+  // Step 1: Inspect file metadata / pages / SVG viewBox via the active session
+  useEffect(() => {
+    if (!session) return;
     const controller = new AbortController();
     setInspection(null);
     setInspectError(null);
     setPageIndex(0);
 
-    inspectImageForImport(file, controller.signal)
+    session
+      .inspect(controller.signal)
       .then(info => {
         if (controller.signal.aborted) return;
         setInspection(info);
@@ -152,7 +172,7 @@ export function ImportOptionsModal({
       });
 
     return () => controller.abort();
-  }, [file]);
+  }, [session, file]);
 
   const parsedSvgWidth = useMemo(() => {
     const n = Number(svgWidthDraft);
@@ -164,45 +184,74 @@ export function ImportOptionsModal({
     return Number.isFinite(n) && n >= 1 ? Math.round(n) : undefined;
   }, [svgHeightDraft]);
 
-  // Step 2: Render live local preview when options change (debounced slightly for RAW slider)
+  // Step 2: Render live local preview directly to canvas when options change
   useEffect(() => {
+    if (!session) return;
     const controller = new AbortController();
-    let activeUrl: string | null = null;
     setPreviewLoading(true);
     setPreviewError(null);
 
+    const drawPreviewFrame = (frame: PreviewFrameResult) => {
+      try {
+        const canvas = previewCanvasRef.current;
+        if (!canvas) return;
+        canvas.width = frame.width;
+        canvas.height = frame.height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          throw new Error("Could not initialize preview canvas context.");
+        }
+        if (frame.rgba) {
+          const imageData = ctx.createImageData(frame.width, frame.height);
+          imageData.data.set(frame.rgba);
+          ctx.putImageData(imageData, 0, 0);
+        } else if (frame.canvas) {
+          ctx.clearRect(0, 0, frame.width, frame.height);
+          ctx.drawImage(frame.canvas, 0, 0, frame.width, frame.height);
+        }
+        setHasPreview(true);
+        setPreviewLoading(false);
+      } finally {
+        if (frame.canvas) {
+          frame.canvas.width = 0;
+          frame.canvas.height = 0;
+        }
+      }
+    };
+
     const delayMs = kind === "raw" ? 160 : 40;
     const timer = window.setTimeout(() => {
-      renderImagePreviewUrl(file, {
-        signal: controller.signal,
-        maxDim: 960,
-        raw:
-          kind === "raw"
-            ? { whiteBalance, exposureEv, colorSpace, halfSize: true }
-            : undefined,
-        tiff: kind === "tiff" ? { pageIndex } : undefined,
-        svg:
-          kind === "svg"
-            ? {
-                width: parsedSvgWidth,
-                height: parsedSvgHeight,
-                scale: svgScale,
-                background: svgBackground,
-                customBg: svgCustomBg
-              }
-            : undefined
-      })
-        .then(url => {
+      session
+        .renderPreview(
+          {
+            maxDim: 960,
+            raw:
+              kind === "raw"
+                ? { whiteBalance, exposureEv, colorSpace, halfSize: true }
+                : undefined,
+            tiff: kind === "tiff" ? { pageIndex } : undefined,
+            svg:
+              kind === "svg"
+                ? {
+                    width: parsedSvgWidth,
+                    height: parsedSvgHeight,
+                    scale: svgScale,
+                    background: svgBackground,
+                    customBg: svgCustomBg
+                  }
+                : undefined
+          },
+          controller.signal
+        )
+        .then(frame => {
           if (controller.signal.aborted) {
-            URL.revokeObjectURL(url);
+            if (frame.canvas) {
+              frame.canvas.width = 0;
+              frame.canvas.height = 0;
+            }
             return;
           }
-          activeUrl = url;
-          setPreviewUrl(prev => {
-            if (prev) URL.revokeObjectURL(prev);
-            return url;
-          });
-          setPreviewLoading(false);
+          drawPreviewFrame(frame);
         })
         .catch(err => {
           if (controller.signal.aborted || isAbortError(err)) return;
@@ -214,12 +263,9 @@ export function ImportOptionsModal({
     return () => {
       window.clearTimeout(timer);
       controller.abort();
-      if (activeUrl) {
-        URL.revokeObjectURL(activeUrl);
-      }
     };
   }, [
-    file,
+    session,
     kind,
     whiteBalance,
     exposureEv,
@@ -231,16 +277,6 @@ export function ImportOptionsModal({
     svgBackground,
     svgCustomBg
   ]);
-
-  // Revoke final previewUrl on unmount
-  useEffect(() => {
-    return () => {
-      setPreviewUrl(prev => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
-    };
-  }, []);
 
   function handleSelectSvgScale(scale: number) {
     setSvgScale(scale);
@@ -383,13 +419,15 @@ export function ImportOptionsModal({
         <div className="import-modal-body">
           <div className="import-modal-preview-col">
             <div className="import-modal-preview-frame">
-              {previewUrl ? (
-                <img
-                  src={previewUrl}
-                  alt={`${file.name} import preview`}
-                  className={`import-modal-preview-img${previewLoading ? " loading" : ""}`}
-                />
-              ) : (
+              <canvas
+                ref={previewCanvasRef}
+                role="img"
+                aria-label={`${file.name} import preview`}
+                className={`import-modal-preview-img${previewLoading ? " loading" : ""}`}
+                hidden={!hasPreview}
+                style={hasPreview ? undefined : { display: "none" }}
+              />
+              {!hasPreview && (
                 <div className="import-modal-preview-placeholder">
                   {previewError || inspectError ? (
                     <span className="import-modal-error-text">{previewError || inspectError}</span>
@@ -398,7 +436,7 @@ export function ImportOptionsModal({
                   )}
                 </div>
               )}
-              {previewLoading && previewUrl && (
+              {previewLoading && hasPreview && (
                 <div className="import-modal-preview-badge" role="status">
                   Updating…
                 </div>
