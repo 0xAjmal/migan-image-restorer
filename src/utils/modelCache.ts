@@ -30,6 +30,7 @@ export interface ModelCatalogEntry {
   localFile: string;
   url: string;
   sha256: string;
+  remoteOnly?: boolean;
   maxBytes: number;
 }
 

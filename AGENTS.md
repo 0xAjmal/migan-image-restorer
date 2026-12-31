@@ -38,6 +38,9 @@ Run these commands locally before opening or updating a pull request:
   ```
   Runs `scripts/benchmark-perf.mjs --smoke` and `scripts/benchmark-preview.mjs --smoke` on Node 22 using the shared `scripts/ts-loader.mjs` resolver hook with reduced single-pass inputs and deterministic functional invariants (skipping wall-clock thresholds).
 
+- **GitHub Pages `dist/` size budget** (mandatory `main` deploy CI gate in `.github/workflows/deploy.yml`):
+  After `npm run fetch-models` and `npm run build`, the `build` job verifies that the uncompressed `dist/` directory is at most `950,000,000` bytes (950 MB, leaving a 50 MB margin below GitHub Pages' 1 GB limit). Models marked `"remoteOnly": true` in `src/models/manifest.json` (such as `nitroDit` and `nitroVae`) are skipped by `scripts/fetch-models.mjs` and fetched directly from Hugging Face at runtime.
+
 - **Performance & latency benchmarks** (local verification, non-blocking in CI):
   ```bash
   npm run benchmark
