@@ -16,6 +16,7 @@ import {
   type ModelDownloadProgress
 } from "./components/ModelCachePopover";
 import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer";
+import { AccessibleSelectableRow } from "./components/AccessibleSelectableRow";
 import { SrOnly } from "./components/SrOnly";
 import { resolveReturnFocusTarget } from "./utils/focusTrap";
 import { usePopoverDismiss } from "./utils/usePopoverDismiss";
@@ -145,16 +146,23 @@ import {
 } from "./utils/collageLayout";
 import {
   OVERLAY_BLEND_MODES,
+  centerOverlayItem,
   compositeOverlaysSequentially,
   computeOverlayProxyDimensions,
   createInitialOverlayPlacement,
+  getOverlayBounds,
+  getOverlayScalePercent,
+  getOverlayScaleRange,
   hitTestOverlay,
   moveOverlayItem,
   renderOverlaySelectionHandles,
   renderOverlaysToContext,
   reorderOverlayItem,
+  resetOverlaySize,
   resizeOverlayItem,
   rotateOverlayItem,
+  scaleOverlayItem,
+  setOverlayPosition,
   type OverlayBlendMode,
   type OverlayHandle,
   type OverlayItem
@@ -431,6 +439,7 @@ import {
   resolveBeforeAfterShortcut,
   resolveBrushShortcut,
   resolveHelpShortcut,
+  resolveOverlayKeyboardAction,
   resolveToolShortcut,
   resolveUndoRedoAction,
   resolveZoomShortcut,
@@ -1303,6 +1312,7 @@ export default function App() {
   const overlayItemsRef = useRef<OverlayItem[]>([]);
   const [overlaySelectedId, setOverlaySelectedId] = useState<string | null>(null);
   const overlaySelectedIdRef = useRef<string | null>(null);
+  const [overlayAnnouncement, setOverlayAnnouncement] = useState("");
   const [overlayCursor, setOverlayCursor] = useState("default");
   const [overlayApplying, setOverlayApplying] = useState(false);
   const overlayFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -3779,6 +3789,30 @@ export default function App() {
           return;
         }
       }
+      const inActiveOverlay =
+        workspace === "edit" &&
+        activeEditSection === "overlay" &&
+        Boolean(fileName) &&
+        !(busy || batchRunning) &&
+        !showExport &&
+        !showProjectsDrawer &&
+        !(showResult || showResultRef.current) &&
+        !textActive &&
+        Boolean(overlaySelectedIdRef.current);
+      if (inActiveOverlay) {
+        const overlayAction = resolveOverlayKeyboardAction(e, activeEl);
+        if (overlayAction) {
+          e.preventDefault();
+          if (overlayAction.type === "nudge") {
+            overlayKeyActionsRef.current.nudge(overlayAction.dx, overlayAction.dy);
+          } else if (overlayAction.type === "scale") {
+            overlayKeyActionsRef.current.scaleByDelta(overlayAction.deltaPercent);
+          } else if (overlayAction.type === "delete") {
+            overlayKeyActionsRef.current.removeSelected();
+          }
+          return;
+        }
+      }
       if (
         (e.key === "Delete" || e.key === "Backspace") &&
         !e.ctrlKey &&
@@ -5203,6 +5237,40 @@ export default function App() {
     }
   }
 
+  function getOverlayCanvasDimensions(): { width: number; height: number } {
+    const base = getCommittedCanvas();
+    const width = Math.max(1, base?.width || maskCanvas.current?.width || 1);
+    const height = Math.max(1, base?.height || maskCanvas.current?.height || 1);
+    return { width, height };
+  }
+
+  function selectOverlayItem(item: OverlayItem) {
+    overlaySelectedIdRef.current = item.id;
+    setOverlaySelectedId(item.id);
+    setOverlayAnnouncement(`Selected overlay ${item.name}.`);
+  }
+
+  function transformSelectedOverlay(
+    updater: (item: OverlayItem, canvasW: number, canvasH: number) => OverlayItem,
+    announcement?: (updated: OverlayItem) => string
+  ) {
+    const selId = overlaySelectedIdRef.current;
+    if (!selId) return;
+    const { width: canvasW, height: canvasH } = getOverlayCanvasDimensions();
+    let updatedItem: OverlayItem | null = null;
+    const next = overlayItemsRef.current.map(item => {
+      if (item.id !== selId) return item;
+      updatedItem = updater(item, canvasW, canvasH);
+      return updatedItem;
+    });
+    if (!updatedItem) return;
+    overlayItemsRef.current = next;
+    setOverlayItems(next);
+    if (announcement) {
+      setOverlayAnnouncement(announcement(updatedItem));
+    }
+  }
+
   function updateSelectedOverlay(patch: Partial<OverlayItem>) {
     const selId = overlaySelectedIdRef.current;
     if (!selId) return;
@@ -5214,6 +5282,7 @@ export default function App() {
   }
 
   function removeOverlayItem(id: string) {
+    const target = overlayItemsRef.current.find(i => i.id === id);
     const asset = overlayAssetsRef.current.get(id);
     if (asset) {
       releaseCanvas(asset.proxyCanvas);
@@ -5228,13 +5297,50 @@ export default function App() {
       overlaySelectedIdRef.current = fallback;
       setOverlaySelectedId(fallback);
     }
+    if (target) {
+      setOverlayAnnouncement(`Removed overlay ${target.name}.`);
+    }
   }
 
   function moveOverlayZOrder(id: string, direction: "up" | "down") {
+    const target = overlayItemsRef.current.find(i => i.id === id);
     const next = reorderOverlayItem(overlayItemsRef.current, id, direction);
     overlayItemsRef.current = next;
     setOverlayItems(next);
+    if (target) {
+      setOverlayAnnouncement(
+        direction === "up"
+          ? `Brought ${target.name} forward.`
+          : `Sent ${target.name} backward.`
+      );
+    }
   }
+
+  const overlayKeyActionsRef = useRef({
+    nudge: (_dx: number, _dy: number) => {},
+    scaleByDelta: (_deltaPercent: number) => {},
+    removeSelected: () => {}
+  });
+  overlayKeyActionsRef.current = {
+    nudge: (dx, dy) => {
+      transformSelectedOverlay(
+        (item, cw, ch) => moveOverlayItem(item, dx, dy, cw, ch),
+        updated => `Moved ${updated.name} to X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px.`
+      );
+    },
+    scaleByDelta: deltaPercent => {
+      transformSelectedOverlay(
+        (item, cw, ch) => scaleOverlayItem(item, getOverlayScalePercent(item) + deltaPercent, cw, ch),
+        updated => `Scaled ${updated.name} to ${getOverlayScalePercent(updated)}%.`
+      );
+    },
+    removeSelected: () => {
+      const selId = overlaySelectedIdRef.current;
+      if (selId) {
+        removeOverlayItem(selId);
+      }
+    }
+  };
 
   function cancelOverlayStage() {
     overlayDragRef.current = null;
@@ -17694,14 +17800,47 @@ export default function App() {
                               const thumb = overlayAssetsRef.current.get(item.id)?.thumbUrl;
                               const isSelected = item.id === overlaySelectedId;
                               return (
-                                <div
+                                <AccessibleSelectableRow
                                   key={item.id}
-                                  role="listitem"
-                                  className={`overlay-layer-row${isSelected ? " active" : ""}`}
-                                  onClick={() => {
-                                    overlaySelectedIdRef.current = item.id;
-                                    setOverlaySelectedId(item.id);
-                                  }}
+                                  selected={isSelected}
+                                  onSelect={() => selectOverlayItem(item)}
+                                  selectTitle={`Select overlay ${item.name}`}
+                                  className="overlay-layer-row"
+                                  selectButtonClassName="overlay-layer-select"
+                                  actionsClassName="overlay-layer-actions"
+                                  actions={
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="subtle icon-btn"
+                                        title="Bring forward"
+                                        aria-label={`Bring ${item.name} forward`}
+                                        disabled={actualIdx >= overlayItems.length - 1}
+                                        onClick={() => moveOverlayZOrder(item.id, "up")}
+                                      >
+                                        ↑
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="subtle icon-btn"
+                                        title="Send backward"
+                                        aria-label={`Send ${item.name} backward`}
+                                        disabled={actualIdx <= 0}
+                                        onClick={() => moveOverlayZOrder(item.id, "down")}
+                                      >
+                                        ↓
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="subtle icon-btn"
+                                        title={`Remove ${item.name}`}
+                                        aria-label={`Remove ${item.name}`}
+                                        onClick={() => removeOverlayItem(item.id)}
+                                      >
+                                        ×
+                                      </button>
+                                    </>
+                                  }
                                 >
                                   {thumb && (
                                     <img src={thumb} alt="" className="overlay-layer-thumb" aria-hidden="true" />
@@ -17709,47 +17848,7 @@ export default function App() {
                                   <span className="overlay-layer-name" title={item.name}>
                                     {item.name}
                                   </span>
-                                  <div className="overlay-layer-actions">
-                                    <button
-                                      type="button"
-                                      className="subtle icon-btn"
-                                      title="Bring forward"
-                                      aria-label={`Bring ${item.name} forward`}
-                                      disabled={actualIdx >= overlayItems.length - 1}
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        moveOverlayZOrder(item.id, "up");
-                                      }}
-                                    >
-                                      ↑
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="subtle icon-btn"
-                                      title="Send backward"
-                                      aria-label={`Send ${item.name} backward`}
-                                      disabled={actualIdx <= 0}
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        moveOverlayZOrder(item.id, "down");
-                                      }}
-                                    >
-                                      ↓
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="subtle icon-btn"
-                                      title={`Remove ${item.name}`}
-                                      aria-label={`Remove ${item.name}`}
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        removeOverlayItem(item.id);
-                                      }}
-                                    >
-                                      ×
-                                    </button>
-                                  </div>
-                                </div>
+                                </AccessibleSelectableRow>
                               );
                             })}
                           </div>
@@ -17759,62 +17858,151 @@ export default function App() {
                           </p>
                         )}
 
-                        {selectedOverlay && (
-                          <>
-                            <div className="adj-sliders-col">
-                              <label className="slider-field">
-                                <span>Opacity <b>{Math.round(selectedOverlay.opacity)}%</b></span>
-                                <input
-                                  type="range"
-                                  min={0}
-                                  max={100}
-                                  value={Math.round(selectedOverlay.opacity)}
-                                  onChange={e => updateSelectedOverlay({ opacity: Number(e.target.value) })}
-                                />
-                              </label>
-                              <label className="slider-field">
-                                <span>Rotation <b>{Math.round(selectedOverlay.rotationDeg)}°</b></span>
-                                <input
-                                  type="range"
-                                  min={-180}
-                                  max={180}
-                                  value={Math.round(selectedOverlay.rotationDeg)}
-                                  onChange={e => updateSelectedOverlay({ rotationDeg: Number(e.target.value) })}
-                                />
-                              </label>
-                            </div>
+                        {selectedOverlay && (() => {
+                          const { width: canvasW, height: canvasH } = getOverlayCanvasDimensions();
+                          const bounds = getOverlayBounds(selectedOverlay, canvasW, canvasH);
+                          const scalePct = getOverlayScalePercent(selectedOverlay);
+                          const scaleRange = getOverlayScaleRange(selectedOverlay, canvasW, canvasH);
+                          const clampedScale = Math.max(scaleRange.min, Math.min(scaleRange.max, scalePct));
+                          return (
+                            <>
+                              <div className="adj-sliders-col">
+                                <label className="slider-field">
+                                  <span>Position X <b>{Math.round(selectedOverlay.x)} px</b></span>
+                                  <input
+                                    type="range"
+                                    min={bounds.minX}
+                                    max={bounds.maxX}
+                                    value={Math.round(selectedOverlay.x)}
+                                    onChange={e => {
+                                      const nextX = Number(e.target.value);
+                                      transformSelectedOverlay(
+                                        (item, cw, ch) => setOverlayPosition(item, nextX, item.y, cw, ch),
+                                        updated => `Moved ${updated.name} to X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px.`
+                                      );
+                                    }}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Position Y <b>{Math.round(selectedOverlay.y)} px</b></span>
+                                  <input
+                                    type="range"
+                                    min={bounds.minY}
+                                    max={bounds.maxY}
+                                    value={Math.round(selectedOverlay.y)}
+                                    onChange={e => {
+                                      const nextY = Number(e.target.value);
+                                      transformSelectedOverlay(
+                                        (item, cw, ch) => setOverlayPosition(item, item.x, nextY, cw, ch),
+                                        updated => `Moved ${updated.name} to X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px.`
+                                      );
+                                    }}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Scale <b>{scalePct}%</b></span>
+                                  <input
+                                    type="range"
+                                    min={scaleRange.min}
+                                    max={scaleRange.max}
+                                    value={clampedScale}
+                                    onChange={e => {
+                                      const nextScale = Number(e.target.value);
+                                      transformSelectedOverlay(
+                                        (item, cw, ch) => scaleOverlayItem(item, nextScale, cw, ch),
+                                        updated => `Scaled ${updated.name} to ${getOverlayScalePercent(updated)}%.`
+                                      );
+                                    }}
+                                  />
+                                </label>
+                              </div>
 
-                            <div className="row-inputs overlay-blend-row">
-                              <label className="engine-select overlay-blend-field">
-                                Blend mode
-                                <select
-                                  value={selectedOverlay.blendMode}
-                                  onChange={e => updateSelectedOverlay({ blendMode: e.target.value as OverlayBlendMode })}
+                              <div className="row-inputs overlay-quick-actions">
+                                <button
+                                  type="button"
+                                  className="subtle small-btn"
+                                  onClick={() =>
+                                    transformSelectedOverlay(
+                                      (item, cw, ch) => centerOverlayItem(item, cw, ch),
+                                      updated => `Centered ${updated.name} at X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px.`
+                                    )
+                                  }
                                 >
-                                  {OVERLAY_BLEND_MODES.map(m => (
-                                    <option key={m.id} value={m.id}>{m.label}</option>
-                                  ))}
-                                </select>
-                              </label>
-                              <button
-                                type="button"
-                                className={`subtle small-btn${selectedOverlay.flipH ? " active" : ""}`}
-                                aria-pressed={selectedOverlay.flipH}
-                                onClick={() => updateSelectedOverlay({ flipH: !selectedOverlay.flipH })}
-                              >
-                                Flip H
-                              </button>
-                              <button
-                                type="button"
-                                className={`subtle small-btn${selectedOverlay.flipV ? " active" : ""}`}
-                                aria-pressed={selectedOverlay.flipV}
-                                onClick={() => updateSelectedOverlay({ flipV: !selectedOverlay.flipV })}
-                              >
-                                Flip V
-                              </button>
-                            </div>
-                          </>
-                        )}
+                                  Center
+                                </button>
+                                <button
+                                  type="button"
+                                  className="subtle small-btn"
+                                  onClick={() =>
+                                    transformSelectedOverlay(
+                                      (item, cw, ch) => resetOverlaySize(item, cw, ch),
+                                      updated => `Reset ${updated.name} size to ${getOverlayScalePercent(updated)}%.`
+                                    )
+                                  }
+                                >
+                                  Reset Size
+                                </button>
+                              </div>
+
+                              <div className="adj-sliders-col">
+                                <label className="slider-field">
+                                  <span>Opacity <b>{Math.round(selectedOverlay.opacity)}%</b></span>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={100}
+                                    value={Math.round(selectedOverlay.opacity)}
+                                    onChange={e => updateSelectedOverlay({ opacity: Number(e.target.value) })}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Rotation <b>{Math.round(selectedOverlay.rotationDeg)}°</b></span>
+                                  <input
+                                    type="range"
+                                    min={-180}
+                                    max={180}
+                                    value={Math.round(selectedOverlay.rotationDeg)}
+                                    onChange={e => updateSelectedOverlay({ rotationDeg: Number(e.target.value) })}
+                                  />
+                                </label>
+                              </div>
+
+                              <div className="row-inputs overlay-blend-row">
+                                <label className="engine-select overlay-blend-field">
+                                  Blend mode
+                                  <select
+                                    value={selectedOverlay.blendMode}
+                                    onChange={e => updateSelectedOverlay({ blendMode: e.target.value as OverlayBlendMode })}
+                                  >
+                                    {OVERLAY_BLEND_MODES.map(m => (
+                                      <option key={m.id} value={m.id}>{m.label}</option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <button
+                                  type="button"
+                                  className={`subtle small-btn${selectedOverlay.flipH ? " active" : ""}`}
+                                  aria-pressed={selectedOverlay.flipH}
+                                  onClick={() => updateSelectedOverlay({ flipH: !selectedOverlay.flipH })}
+                                >
+                                  Flip H
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`subtle small-btn${selectedOverlay.flipV ? " active" : ""}`}
+                                  aria-pressed={selectedOverlay.flipV}
+                                  onClick={() => updateSelectedOverlay({ flipV: !selectedOverlay.flipV })}
+                                >
+                                  Flip V
+                                </button>
+                              </div>
+                            </>
+                          );
+                        })()}
+
+                        <div role="status" aria-live="polite" aria-atomic="true">
+                          <SrOnly>{overlayAnnouncement}</SrOnly>
+                        </div>
 
                         <div className="row-inputs overlay-footer-row">
                           <button

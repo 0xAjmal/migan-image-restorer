@@ -2,17 +2,24 @@ import { describe, expect, it, vi } from "vitest";
 import { MAX_SOURCE_PIXELS } from "../types/document";
 import {
   MIN_OVERLAY_SIZE,
+  centerOverlayItem,
   computeOverlayMetrics,
   computeOverlayProxyDimensions,
   createInitialOverlayPlacement,
+  getOverlayBounds,
+  getOverlayScalePercent,
+  getOverlayScaleRange,
   hitTestOverlay,
   mapBlendModeToCompositeOp,
   moveOverlayItem,
   normalizeRotationDeg,
   renderOverlaysToContext,
   reorderOverlayItem,
+  resetOverlaySize,
   resizeOverlayItem,
   rotateOverlayItem,
+  scaleOverlayItem,
+  setOverlayPosition,
   type OverlayItem
 } from "./overlayCompositing";
 
@@ -172,5 +179,53 @@ describe("overlayCompositing", () => {
     expect(ctx.rotate).toHaveBeenCalledTimes(1);
     expect(ctx.save).toHaveBeenCalledTimes(2);
     expect(ctx.restore).toHaveBeenCalledTimes(2);
+  });
+
+  it("sets position with clamping, scales preserving aspect ratio, centers, and resets size", () => {
+    const orig = makeOverlay({
+      x: 400,
+      y: 300,
+      width: 200,
+      height: 100,
+      naturalWidth: 400,
+      naturalHeight: 200
+    });
+
+    expect(getOverlayScalePercent(orig)).toBe(50);
+
+    const bounds = getOverlayBounds(orig, 1000, 800);
+    expect(bounds.minX).toBeLessThan(0);
+    expect(bounds.maxX).toBeGreaterThan(1000);
+
+    const positioned = setOverlayPosition(orig, 120, 90, 1000, 800);
+    expect(positioned.x).toBe(120);
+    expect(positioned.y).toBe(90);
+
+    const clampedPos = setOverlayPosition(orig, -9999, 9999, 1000, 800);
+    expect(clampedPos.x).toBeGreaterThanOrEqual(bounds.minX);
+    expect(clampedPos.y).toBeLessThanOrEqual(bounds.maxY);
+
+    const scaledUp = scaleOverlayItem(orig, 100, 1000, 800);
+    expect(scaledUp.width).toBe(400);
+    expect(scaledUp.height).toBe(200);
+    expect(scaledUp.width / scaledUp.height).toBeCloseTo(2, 2);
+
+    const scaledMin = scaleOverlayItem(orig, 1, 1000, 800);
+    expect(scaledMin.width).toBeGreaterThanOrEqual(MIN_OVERLAY_SIZE);
+    expect(scaledMin.height).toBeGreaterThanOrEqual(MIN_OVERLAY_SIZE);
+    expect(scaledMin.width / scaledMin.height).toBeCloseTo(2, 2);
+
+    const range = getOverlayScaleRange(orig, 1000, 800);
+    expect(range.min).toBeGreaterThanOrEqual(1);
+    expect(range.max).toBeGreaterThanOrEqual(range.min);
+
+    const centered = centerOverlayItem(positioned, 1000, 800);
+    expect(centered.x).toBe(500);
+    expect(centered.y).toBe(400);
+
+    const reset = resetOverlaySize(scaledUp, 1000, 800);
+    const initial = createInitialOverlayPlacement(400, 200, 1000, 800, 0);
+    expect(reset.width).toBe(initial.width);
+    expect(reset.height).toBe(initial.height);
   });
 });

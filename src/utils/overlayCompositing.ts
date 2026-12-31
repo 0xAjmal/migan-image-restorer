@@ -244,6 +244,133 @@ export function moveOverlayItem(
   };
 }
 
+export function getOverlayBounds(
+  item: Pick<OverlayItem, "width" | "height">,
+  canvasW: number,
+  canvasH: number
+): { minX: number; maxX: number; minY: number; maxY: number } {
+  const safeW = Math.max(1, canvasW);
+  const safeH = Math.max(1, canvasH);
+  const pad = Math.max(24, Math.min(item.width, item.height) * 0.25);
+  const minX = Math.round(-item.width / 2 + pad);
+  const maxX = Math.round(safeW + item.width / 2 - pad);
+  const minY = Math.round(-item.height / 2 + pad);
+  const maxY = Math.round(safeH + item.height / 2 - pad);
+  return {
+    minX: Math.min(minX, maxX),
+    maxX: Math.max(minX, maxX),
+    minY: Math.min(minY, maxY),
+    maxY: Math.max(minY, maxY)
+  };
+}
+
+export function setOverlayPosition(
+  item: OverlayItem,
+  nextX: number,
+  nextY: number,
+  canvasW: number,
+  canvasH: number
+): OverlayItem {
+  const safeX = Number.isFinite(nextX) ? nextX : item.x;
+  const safeY = Number.isFinite(nextY) ? nextY : item.y;
+  return moveOverlayItem(item, safeX - item.x, safeY - item.y, canvasW, canvasH);
+}
+
+export function getOverlayScalePercent(
+  item: Pick<OverlayItem, "width" | "naturalWidth">
+): number {
+  const safeNatW = Math.max(1, item.naturalWidth);
+  return Math.max(1, Math.round((item.width / safeNatW) * 100));
+}
+
+export function getOverlayScaleRange(
+  item: Pick<OverlayItem, "naturalWidth" | "naturalHeight">,
+  canvasW: number,
+  canvasH: number
+): { min: number; max: number } {
+  const safeNatW = Math.max(1, item.naturalWidth);
+  const safeNatH = Math.max(1, item.naturalHeight);
+  const maxW = Math.max(canvasW * 2, safeNatW * 2, MIN_OVERLAY_SIZE);
+  const maxH = Math.max(canvasH * 2, safeNatH * 2, MIN_OVERLAY_SIZE);
+  const minScale = Math.max(MIN_OVERLAY_SIZE / safeNatW, MIN_OVERLAY_SIZE / safeNatH);
+  const maxScale = Math.min(maxW / safeNatW, maxH / safeNatH);
+  const min = Math.max(1, Math.ceil(minScale * 100));
+  const max = Math.max(min, Math.min(400, Math.floor(maxScale * 100)));
+  return { min, max };
+}
+
+/**
+ * Scales an overlay to a target percentage of its natural dimensions while
+ * preserving the natural aspect ratio, clamping to MIN_OVERLAY_SIZE and
+ * canvas/natural upper bounds, and keeping its center within canvas bounds.
+ */
+export function scaleOverlayItem(
+  item: OverlayItem,
+  scalePercent: number,
+  canvasW: number,
+  canvasH: number
+): OverlayItem {
+  const safeNatW = Math.max(1, item.naturalWidth);
+  const safeNatH = Math.max(1, item.naturalHeight);
+  const aspect = Math.max(0.05, safeNatW / safeNatH);
+  const maxW = Math.max(canvasW * 2, safeNatW * 2, MIN_OVERLAY_SIZE);
+  const maxH = Math.max(canvasH * 2, safeNatH * 2, MIN_OVERLAY_SIZE);
+  const factor = Number.isFinite(scalePercent) ? Math.max(0.01, scalePercent / 100) : 1;
+
+  let nextW = Math.max(MIN_OVERLAY_SIZE, safeNatW * factor);
+  let nextH = nextW / aspect;
+
+  if (nextH < MIN_OVERLAY_SIZE) {
+    nextH = MIN_OVERLAY_SIZE;
+    nextW = nextH * aspect;
+  }
+  if (nextW > maxW) {
+    nextW = maxW;
+    nextH = nextW / aspect;
+  }
+  if (nextH > maxH) {
+    nextH = maxH;
+    nextW = nextH * aspect;
+  }
+
+  const resized: OverlayItem = {
+    ...item,
+    width: Math.max(MIN_OVERLAY_SIZE, Math.round(nextW)),
+    height: Math.max(MIN_OVERLAY_SIZE, Math.round(nextH))
+  };
+  return moveOverlayItem(resized, 0, 0, canvasW, canvasH);
+}
+
+export function centerOverlayItem(
+  item: OverlayItem,
+  canvasW: number,
+  canvasH: number
+): OverlayItem {
+  const safeW = Math.max(1, canvasW);
+  const safeH = Math.max(1, canvasH);
+  return setOverlayPosition(item, Math.round(safeW / 2), Math.round(safeH / 2), safeW, safeH);
+}
+
+export function resetOverlaySize(
+  item: OverlayItem,
+  canvasW: number,
+  canvasH: number
+): OverlayItem {
+  const placement = createInitialOverlayPlacement(
+    item.naturalWidth,
+    item.naturalHeight,
+    canvasW,
+    canvasH,
+    0
+  );
+  const resized: OverlayItem = {
+    ...item,
+    width: placement.width,
+    height: placement.height
+  };
+  return moveOverlayItem(resized, 0, 0, canvasW, canvasH);
+}
+
 /**
  * Resizes an overlay from one of its four corners in rotated local space,
  * keeping the opposite corner anchored and preserving the natural aspect ratio.

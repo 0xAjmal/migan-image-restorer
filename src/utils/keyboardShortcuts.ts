@@ -441,3 +441,47 @@ export function canTriggerExportShortcut(ctx: ExportShortcutContext): boolean {
   }
   return true;
 }
+
+export type OverlayKeyboardAction =
+  | { type: "nudge"; dx: number; dy: number }
+  | { type: "scale"; deltaPercent: number }
+  | { type: "delete" };
+
+export const OVERLAY_SCALE_STEP_PERCENT = 5;
+
+/**
+ * Resolves keyboard shortcuts for the currently selected staged Image Overlay:
+ * - Arrow keys: nudge by 1 px (Shift + Arrow: 10 px)
+ * - `+` / `=` / NumpadAdd: scale up by 5%
+ * - `-` / `_` / NumpadSubtract: scale down by 5%
+ * - `Delete` / `Backspace`: remove selected overlay
+ *
+ * Guarded by `isEditableTarget(activeElement)` and modifier keys so inputs
+ * and range sliders are never hijacked.
+ */
+export function resolveOverlayKeyboardAction(
+  e: KeyEventLike,
+  activeElement?: Element | null
+): OverlayKeyboardAction | null {
+  if (isEditableTarget(activeElement)) return null;
+  if (hasShortcutModifier(e)) return null;
+
+  const step = e.shiftKey ? 10 : 1;
+  if (e.key === "ArrowLeft") return { type: "nudge", dx: -step, dy: 0 };
+  if (e.key === "ArrowRight") return { type: "nudge", dx: step, dy: 0 };
+  if (e.key === "ArrowUp") return { type: "nudge", dx: 0, dy: -step };
+  if (e.key === "ArrowDown") return { type: "nudge", dx: 0, dy: step };
+
+  if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") {
+    return { type: "scale", deltaPercent: OVERLAY_SCALE_STEP_PERCENT };
+  }
+  if (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract") {
+    return { type: "scale", deltaPercent: -OVERLAY_SCALE_STEP_PERCENT };
+  }
+
+  if (e.key === "Delete" || e.key === "Backspace") {
+    return { type: "delete" };
+  }
+
+  return null;
+}
