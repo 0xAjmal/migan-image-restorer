@@ -449,7 +449,12 @@ import {
   MODEL_CATALOG,
   type ModelKey
 } from "./utils/modelCache";
-import type { SegmentPromptPoint } from "./utils/segmentMask";
+import {
+  SAM_MASK_SIZE,
+  shouldTriggerSegmentHoverDecode,
+  type SegmentPreviewOverlay,
+  type SegmentPromptPoint
+} from "./utils/segmentMask";
 import {
   drawLinearGradientOverlay,
   drawRadialGradientOverlay,
@@ -947,12 +952,24 @@ export default function App() {
     docId: number;
   } | null>(null);
   const segmentPointsRef = useRef<SegmentPromptPoint[]>([]);
-  const segmentPreviewPatchRef = useRef<MaskPatch | null>(null);
+  const segmentPreviewPatchRef = useRef<SegmentPreviewOverlay | null>(null);
+  const segmentHoverPreviewRef = useRef<SegmentPreviewOverlay | null>(null);
+  const segmentHoverLastPtRef = useRef<Point | null>(null);
   const segmentEmbeddingVersionRef = useRef<number | null>(null);
   const segmentAutoEncodeVersionRef = useRef<number | null>(null);
   const segmentHoverInFlightRef = useRef(false);
   const segmentHoverPendingRef = useRef<Point | null>(null);
-  const segmentHoverResultRef = useRef<{ x: number; y: number; patch: MaskPatch | null } | null>(null);
+  const segmentHoverResultRef = useRef<{ x: number; y: number; preview: SegmentPreviewOverlay | null } | null>(null);
+  const segmentMaterializePromiseRef = useRef<{
+    decodeId: number;
+    imageVersion: number;
+    promise: Promise<MaskPatch | null>;
+  } | null>(null);
+  const segmentApplyingRef = useRef(false);
+  const segmentPreviewCanvasCacheRef = useRef<{
+    patch: MaskPatch;
+    canvas: HTMLCanvasElement;
+  } | null>(null);
   const dustPreMaskRef = useRef<HTMLCanvasElement | null>(null);
   const dustPreBoundsRef = useRef<Rect | null>(null);
   const dustPreviewPatchRef = useRef<MaskPatch | null>(null);
@@ -1124,7 +1141,7 @@ export default function App() {
   const [morphRadius, setMorphRadius] = useState(2);
   const [segmentPromptMode, setSegmentPromptMode] = useState<"include" | "exclude">("include");
   const [segmentPoints, setSegmentPoints] = useState<SegmentPromptPoint[]>([]);
-  const [segmentPreviewPatch, setSegmentPreviewPatch] = useState<MaskPatch | null>(null);
+  const [segmentPreviewPatch, setSegmentPreviewPatch] = useState<SegmentPreviewOverlay | null>(null);
   const [segmentEmbeddingCached, setSegmentEmbeddingCached] = useState(false);
   const [dustPolarity, setDustPolarity] = useState<DefectPolarity>("both");
   const [dustSensitivity, setDustSensitivity] = useState(62);
@@ -1797,6 +1814,12 @@ export default function App() {
     segmentEmbeddingVersionRef.current = null;
     segmentPointsRef.current = [];
     segmentPreviewPatchRef.current = null;
+    segmentHoverPreviewRef.current = null;
+    segmentHoverPendingRef.current = null;
+    segmentHoverResultRef.current = null;
+    segmentHoverLastPtRef.current = null;
+    segmentMaterializePromiseRef.current = null;
+    segmentPreviewCanvasCacheRef.current = null;
     setSegmentEmbeddingCached(false);
     setSegmentPoints([]);
     setSegmentPreviewPatch(null);
@@ -2157,6 +2180,12 @@ export default function App() {
   const clearSegmentDraft = useCallback(() => {
     segmentPointsRef.current = [];
     segmentPreviewPatchRef.current = null;
+    segmentHoverPreviewRef.current = null;
+    segmentHoverPendingRef.current = null;
+    segmentHoverResultRef.current = null;
+    segmentHoverLastPtRef.current = null;
+    segmentMaterializePromiseRef.current = null;
+    segmentPreviewCanvasCacheRef.current = null;
     setSegmentPoints([]);
     setSegmentPreviewPatch(null);
     paintOverlay(null);
@@ -3692,7 +3721,7 @@ export default function App() {
           tool === "object" &&
           !busy &&
           !showResult &&
-          (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)
+          (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current || segmentHoverPreviewRef.current)
         ) {
           e.preventDefault();
           clearSegmentDraft();
@@ -3937,7 +3966,7 @@ export default function App() {
           const nextTool = resolveToolShortcut(e, singleKeyShortcutMode);
           if (nextTool) {
             e.preventDefault();
-            if (nextTool !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+            if (nextTool !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current || segmentHoverPreviewRef.current)) {
               clearSegmentDraft();
             }
             if (nextTool !== "dustScratch" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
@@ -5527,48 +5556,66 @@ export default function App() {
     ctx.restore();
   }
 
+  function getOrRasterizeSegmentPreviewCanvas(patch: MaskPatch): HTMLCanvasElement | null {
+    const cached = segmentPreviewCanvasCacheRef.current;
+    if (cached && cached.patch === patch) {
+      return cached.canvas;
+    }
+    const { rect, data } = patch;
+    if (rect.w <= 0 || rect.h <= 0) {
+      segmentPreviewCanvasCacheRef.current = null;
+      return null;
+    }
+    const off = document.createElement("canvas");
+    off.width = rect.w;
+    off.height = rect.h;
+    const octx = off.getContext("2d");
+    if (!octx) return null;
+    const img = octx.createImageData(rect.w, rect.h);
+    const w = rect.w;
+    const h = rect.h;
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const idx = row + x;
+        if (data[idx] === 0) continue;
+        const isEdge =
+          x === 0 ||
+          y === 0 ||
+          x === w - 1 ||
+          y === h - 1 ||
+          data[idx - 1] === 0 ||
+          data[idx + 1] === 0 ||
+          data[idx - w] === 0 ||
+          data[idx + w] === 0;
+        const off4 = idx * 4;
+        img.data[off4] = 112;
+        img.data[off4 + 1] = 223;
+        img.data[off4 + 2] = 185;
+        img.data[off4 + 3] = isEdge ? 235 : 102;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    segmentPreviewCanvasCacheRef.current = { patch, canvas: off };
+    return off;
+  }
+
   function drawSegmentPreview(
     ctx: CanvasRenderingContext2D,
     cw: number,
     ch: number,
-    patch: MaskPatch | null,
+    preview: SegmentPreviewOverlay | null,
     points: readonly SegmentPromptPoint[],
     renderedScale: number = getOverlayRenderedScale()
   ) {
-    if (patch && patch.rect.w > 0 && patch.rect.h > 0) {
-      const { rect, data } = patch;
-      const off = document.createElement("canvas");
-      off.width = rect.w;
-      off.height = rect.h;
-      const octx = off.getContext("2d");
-      if (octx) {
-        const img = octx.createImageData(rect.w, rect.h);
-        const w = rect.w;
-        const h = rect.h;
-        for (let y = 0; y < h; y++) {
-          const row = y * w;
-          for (let x = 0; x < w; x++) {
-            const idx = row + x;
-            if (data[idx] === 0) continue;
-            const isEdge =
-              x === 0 ||
-              y === 0 ||
-              x === w - 1 ||
-              y === h - 1 ||
-              data[idx - 1] === 0 ||
-              data[idx + 1] === 0 ||
-              data[idx - w] === 0 ||
-              data[idx + w] === 0;
-            const off4 = idx * 4;
-            img.data[off4] = 112;
-            img.data[off4 + 1] = 223;
-            img.data[off4 + 2] = 185;
-            img.data[off4 + 3] = isEdge ? 235 : 102;
-          }
-        }
-        octx.putImageData(img, 0, 0);
-        ctx.drawImage(off, rect.x, rect.y);
+    if (preview && preview.patch.rect.w > 0 && preview.patch.rect.h > 0) {
+      const off = getOrRasterizeSegmentPreviewCanvas(preview.patch);
+      if (off) {
+        const { destRect } = preview;
+        ctx.drawImage(off, destRect.x, destRect.y, destRect.w, destRect.h);
       }
+    } else {
+      segmentPreviewCanvasCacheRef.current = null;
     }
 
     if (points.length === 0) return;
@@ -5606,12 +5653,14 @@ export default function App() {
   useEffect(() => {
     if (workspace !== "restore" || showResult || !fileName) return;
     if (tool !== "object") return;
-    if (segmentPoints.length === 0 && !segmentPreviewPatch) {
+    const activePreview = segmentPreviewPatch ?? segmentHoverPreviewRef.current;
+    if (segmentPoints.length === 0 && !activePreview) {
+      segmentPreviewCanvasCacheRef.current = null;
       paintOverlay(null);
       return;
     }
     paintOverlay(null, (ctx, cw, ch) => {
-      drawSegmentPreview(ctx, cw, ch, segmentPreviewPatch, segmentPoints);
+      drawSegmentPreview(ctx, cw, ch, activePreview, segmentPoints);
     });
   }, [workspace, showResult, fileName, tool, segmentPoints, segmentPreviewPatch, zoom, showMask, paintOverlay]);
 
@@ -7517,7 +7566,10 @@ export default function App() {
     } else if (workspace === "restore" && !showResult) {
       setPickingRetouchSource(false);
       const hasActiveSegmentDraft =
-        tool === "object" && (segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current));
+        tool === "object" &&
+        (segmentPointsRef.current.length > 0 ||
+          Boolean(segmentPreviewPatchRef.current) ||
+          Boolean(segmentHoverPreviewRef.current));
       if (!hasActiveSegmentDraft) {
         paintOverlay(null);
       }
@@ -8628,16 +8680,21 @@ export default function App() {
       if (
         label === 1 &&
         segmentPointsRef.current.length === 0 &&
-        hoverSnap?.patch &&
+        hoverSnap?.preview &&
         Math.hypot(p.x - hoverSnap.x, p.y - hoverSnap.y) <= 6
       ) {
         segmentHoverPendingRef.current = null;
         segmentHoverResultRef.current = null;
+        segmentHoverPreviewRef.current = null;
+        segmentHoverLastPtRef.current = null;
         const lockedPoints: SegmentPromptPoint[] = [{ x: p.x, y: p.y, label: 1 }];
         segmentPointsRef.current = lockedPoints;
         setSegmentPoints(lockedPoints);
-        segmentPreviewPatchRef.current = hoverSnap.patch;
-        setSegmentPreviewPatch(hoverSnap.patch);
+        segmentPreviewPatchRef.current = hoverSnap.preview;
+        setSegmentPreviewPatch(hoverSnap.preview);
+        if (hoverSnap.preview.isPreview) {
+          void startSegmentMaterialize(hoverSnap.preview);
+        }
         setStatus("ready");
         setMessage("Object selected · Click ✦ Restore to remove, or click to refine.");
         return;
@@ -9171,7 +9228,12 @@ export default function App() {
         segmentPointsRef.current.length === 0 &&
         segmentEmbeddingVersionRef.current === sourceImageVersionRef.current
       ) {
-        runSegmentHoverPreview(pointerPosition(e));
+        const pt = pointerPosition(e);
+        const baseW = imageCanvas.current?.width ?? 0;
+        const baseH = imageCanvas.current?.height ?? 0;
+        if (shouldTriggerSegmentHoverDecode(pt, segmentHoverLastPtRef.current, baseW, baseH)) {
+          runSegmentHoverPreview(pt);
+        }
       } else if (isFacePickerOverlayActive && !spaceDown && !isHandPan) {
         const p = pointerPosition(e);
         const hitIdx = hitTestDetectedFace(
@@ -10158,7 +10220,10 @@ export default function App() {
     } else if (draft.kind === "overlay") {
       void applyOverlays();
     } else if (draft.kind === "segment") {
-      applySegmentMask();
+      void applySegmentMask().then(() => {
+        switchWorkspace(targetTab, { skipDraftCleanup: true });
+      });
+      return;
     }
     switchWorkspace(targetTab, { skipDraftCleanup: true });
   }
@@ -10214,7 +10279,7 @@ export default function App() {
       }
     }
 
-    if (workspace === "restore" && nextTab !== "restore" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+    if (workspace === "restore" && nextTab !== "restore" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current || segmentHoverPreviewRef.current)) {
       clearSegmentDraft();
     }
     if (workspace === "restore" && nextTab !== "restore" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
@@ -11525,7 +11590,15 @@ export default function App() {
 
   function runSegmentDecodeTask(
     payload: Record<string, unknown>
-  ): Promise<{ imageVersion: number; patch: MaskPatch | null; iouScore: number; engine: Engine }> {
+  ): Promise<{
+    imageVersion: number;
+    patch: MaskPatch | null;
+    destRect: Rect | null;
+    isPreview: boolean;
+    decodeId: number;
+    iouScore: number;
+    engine: Engine;
+  }> {
     return runInferenceTask(payload, [], undefined, {
       defaultDownloadLabel: MODEL_CATALOG.samDecoder.displayName,
       handleTileProgress: false,
@@ -11535,14 +11608,75 @@ export default function App() {
         const patch: MaskPatch | null = rawPatch
           ? { rect: rawPatch.rect, data: new Uint8Array(rawPatch.data) }
           : null;
+        const rawDestRect = msg.destRect as Rect | null | undefined;
         return {
           imageVersion: Number(msg.imageVersion),
           patch,
+          destRect: rawDestRect ?? (patch ? patch.rect : null),
+          isPreview: Boolean(msg.isPreview),
+          decodeId: Number(msg.decodeId) || 0,
           iouScore: Number(msg.iouScore) || 0,
           engine: msg.engine as Engine
         };
       }
     });
+  }
+
+  function startSegmentMaterialize(preview: SegmentPreviewOverlay): Promise<MaskPatch | null> {
+    if (!preview.isPreview) {
+      return Promise.resolve(preview.patch);
+    }
+    const imageVersion = preview.imageVersion ?? sourceImageVersionRef.current;
+    const decodeId = preview.decodeId ?? 0;
+    const existing = segmentMaterializePromiseRef.current;
+    if (existing && existing.decodeId === decodeId && existing.imageVersion === imageVersion) {
+      return existing.promise;
+    }
+    const promise = runSegmentDecodeTask({
+      type: "segmentMaterialize",
+      imageVersion,
+      decodeId: decodeId > 0 ? decodeId : undefined
+    })
+      .then(decoded => {
+        if (
+          decoded.patch &&
+          sourceImageVersionRef.current === imageVersion &&
+          segmentPreviewPatchRef.current?.decodeId === decodeId
+        ) {
+          segmentPreviewPatchRef.current = {
+            ...segmentPreviewPatchRef.current,
+            patch: decoded.patch,
+            destRect: decoded.patch.rect,
+            isPreview: false
+          };
+        }
+        return decoded.patch;
+      })
+      .catch(async () => {
+        // Fallback: if worker logit cache was evicted by a concurrent hover, decode at full resolution.
+        if (
+          sourceImageVersionRef.current !== imageVersion ||
+          segmentPointsRef.current.length === 0
+        ) {
+          return null;
+        }
+        try {
+          const ortPath = new URL("ort/", window.location.href).href;
+          const decoded = await runSegmentDecodeTask({
+            type: "segmentDecode",
+            ortPath,
+            engine,
+            imageVersion,
+            points: segmentPointsRef.current
+          });
+          return decoded.patch;
+        } catch {
+          return null;
+        }
+      });
+
+    segmentMaterializePromiseRef.current = { decodeId, imageVersion, promise };
+    return promise;
   }
 
   async function ensureSegmentEncoded(overrides?: { engine?: Engine }) {
@@ -11623,6 +11757,7 @@ export default function App() {
       return;
     }
 
+    segmentHoverLastPtRef.current = pt;
     segmentHoverInFlightRef.current = true;
     const ortPath = new URL("ort/", window.location.href).href;
     void runSegmentDecodeTask({
@@ -11630,7 +11765,9 @@ export default function App() {
       ortPath,
       engine,
       imageVersion,
-      points: [{ x: pt.x, y: pt.y, label: 1 }]
+      points: [{ x: pt.x, y: pt.y, label: 1 }],
+      previewMode: true,
+      maxDecodeDim: SAM_MASK_SIZE
     })
       .then(decoded => {
         if (
@@ -11640,9 +11777,25 @@ export default function App() {
           segmentPointsRef.current.length === 0 &&
           sourceImageVersionRef.current === imageVersion
         ) {
-          segmentHoverResultRef.current = { x: pt.x, y: pt.y, patch: decoded.patch };
-          segmentPreviewPatchRef.current = decoded.patch;
-          setSegmentPreviewPatch(decoded.patch);
+          const preview: SegmentPreviewOverlay | null = decoded.patch
+            ? {
+                patch: decoded.patch,
+                destRect: decoded.destRect ?? decoded.patch.rect,
+                isPreview: decoded.isPreview,
+                decodeId: decoded.decodeId,
+                imageVersion: decoded.imageVersion
+              }
+            : null;
+          segmentHoverResultRef.current = { x: pt.x, y: pt.y, preview };
+          segmentHoverPreviewRef.current = preview;
+          if (preview) {
+            paintOverlay(null, (ctx, cw, ch) => {
+              drawSegmentPreview(ctx, cw, ch, preview, segmentPointsRef.current);
+            });
+          } else {
+            segmentPreviewCanvasCacheRef.current = null;
+            paintOverlay(null);
+          }
         }
       })
       .catch(() => {
@@ -11660,7 +11813,11 @@ export default function App() {
           !showResult &&
           !busyRef.current
         ) {
-          runSegmentHoverPreview(pending);
+          const baseW = imageCanvas.current?.width ?? 0;
+          const baseH = imageCanvas.current?.height ?? 0;
+          if (shouldTriggerSegmentHoverDecode(pending, segmentHoverLastPtRef.current, baseW, baseH)) {
+            runSegmentHoverPreview(pending);
+          }
         }
       });
   }
@@ -11694,6 +11851,9 @@ export default function App() {
 
     segmentHoverPendingRef.current = null;
     segmentHoverResultRef.current = null;
+    segmentHoverPreviewRef.current = null;
+    segmentHoverLastPtRef.current = null;
+    segmentMaterializePromiseRef.current = null;
     segmentPointsRef.current = nextPoints;
     setSegmentPoints(nextPoints);
 
@@ -11748,8 +11908,17 @@ export default function App() {
       });
       if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
 
-      segmentPreviewPatchRef.current = decoded.patch;
-      setSegmentPreviewPatch(decoded.patch);
+      const nextPreview: SegmentPreviewOverlay | null = decoded.patch
+        ? {
+            patch: decoded.patch,
+            destRect: decoded.destRect ?? decoded.patch.rect,
+            isPreview: false,
+            decodeId: decoded.decodeId,
+            imageVersion: decoded.imageVersion
+          }
+        : null;
+      segmentPreviewPatchRef.current = nextPreview;
+      setSegmentPreviewPatch(nextPreview);
       setModelCacheRefreshToken(t => t + 1);
       setStatus("ready");
       if (decoded.patch) {
@@ -11816,33 +11985,44 @@ export default function App() {
     );
   }
 
-  function applySegmentMask() {
-    const patch = segmentPreviewPatchRef.current;
+  async function applySegmentMask(): Promise<boolean> {
+    const preview = segmentPreviewPatchRef.current;
     const mask = maskCanvas.current;
-    if (!patch || !mask || busy) return;
-    const mctx = mask.getContext("2d", { willReadFrequently: true });
-    if (!mctx) return;
-    const applied = applyMaskPatchToCanvas(mctx, mask.width, mask.height, patch, selectionMode);
-    if (applied) {
-      if (selectionMode === "add") {
-        const merged = mergeBounds(maskBoundsRef.current, applied);
-        maskBoundsRef.current = merged;
-        setMaskBounds(merged);
-      } else {
-        recomputeBoundsFromMask();
+    if (!preview || !mask || busyRef.current || segmentApplyingRef.current) return false;
+    segmentApplyingRef.current = true;
+    try {
+      const fullPatch = preview.isPreview ? await startSegmentMaterialize(preview) : preview.patch;
+      if (!fullPatch || !maskCanvas.current) return false;
+      const mctx = maskCanvas.current.getContext("2d", { willReadFrequently: true });
+      if (!mctx) return false;
+      const applied = applyMaskPatchToCanvas(
+        mctx,
+        maskCanvas.current.width,
+        maskCanvas.current.height,
+        fullPatch,
+        selectionMode
+      );
+      if (applied) {
+        if (selectionMode === "add") {
+          const merged = mergeBounds(maskBoundsRef.current, applied);
+          maskBoundsRef.current = merged;
+          setMaskBounds(merged);
+        } else {
+          recomputeBoundsFromMask();
+        }
+        pushCommand({ kind: "patch", rect: fullPatch.rect, data: fullPatch.data, mode: selectionMode });
       }
-      pushCommand({ kind: "patch", rect: patch.rect, data: patch.data, mode: selectionMode });
+      clearSegmentDraft();
+      setStatus("ready");
+      setMessage(
+        selectionMode === "add"
+          ? "Applied object mask to selection · Ready for Restore or refinement."
+          : "Subtracted object mask from selection."
+      );
+      return true;
+    } finally {
+      segmentApplyingRef.current = false;
     }
-    segmentHoverPendingRef.current = null;
-    segmentHoverResultRef.current = null;
-    clearSegmentDraft();
-    paintOverlay(null);
-    setStatus("ready");
-    setMessage(
-      selectionMode === "add"
-        ? "Applied object mask to selection · Ready for Restore or refinement."
-        : "Subtracted object mask from selection."
-    );
   }
 
   async function addBatchFiles(fileList: FileList | File[], extraSkippedCount = 0) {
@@ -12532,7 +12712,7 @@ export default function App() {
       applyDustPreviewMask();
     }
     if (segmentPreviewPatchRef.current) {
-      applySegmentMask();
+      await applySegmentMask();
     }
 
     const activeEngine = overrides?.engine ?? engine;
@@ -15365,8 +15545,14 @@ export default function App() {
                       if (tool === "object" && segmentPointsRef.current.length === 0) {
                         segmentHoverPendingRef.current = null;
                         segmentHoverResultRef.current = null;
-                        segmentPreviewPatchRef.current = null;
-                        setSegmentPreviewPatch(null);
+                        segmentHoverPreviewRef.current = null;
+                        segmentHoverLastPtRef.current = null;
+                        segmentPreviewCanvasCacheRef.current = null;
+                        if (segmentPreviewPatchRef.current) {
+                          segmentPreviewPatchRef.current = null;
+                          setSegmentPreviewPatch(null);
+                        }
+                        paintOverlay(null);
                       }
                     }}
                   />
@@ -15692,7 +15878,7 @@ export default function App() {
                     <button
                       type="button"
                       className="segment-pill-btn"
-                      onClick={applySegmentMask}
+                      onClick={() => void applySegmentMask()}
                       disabled={busy || !segmentPreviewPatch}
                       title="Keep this object in the repair mask so you can select more areas"
                     >
@@ -15873,7 +16059,7 @@ export default function App() {
                           aria-label={meta.fullName}
                           aria-pressed={tool === meta.id}
                           onClick={() => {
-                            if (meta.id !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current)) {
+                            if (meta.id !== "object" && (segmentPointsRef.current.length > 0 || segmentPreviewPatchRef.current || segmentHoverPreviewRef.current)) {
                               clearSegmentDraft();
                             }
                             if (meta.id !== "dustScratch" && (dustPreMaskRef.current || dustPreviewPatchRef.current)) {
