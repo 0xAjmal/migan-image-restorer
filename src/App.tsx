@@ -282,7 +282,11 @@ import {
 } from "./utils/cutout";
 import { formatBytes } from "./utils/exportImage";
 import {
-  faceOverlapsMask,
+  computeAlignedFaceBounds,
+  doesAlignedFaceOverlapMask,
+  estimateSimilarityTransform,
+  FACE_RESTORE_INPUT_SIZE,
+  FFHQ_TEMPLATE_512,
   hitTestDetectedFace,
   type DetectedFace,
   type FaceRestoreTarget
@@ -5738,9 +5742,54 @@ export default function App() {
     if (!mask || mask.width <= 0 || mask.height <= 0) return excluded;
     const mctx = mask.getContext("2d", { willReadFrequently: true });
     if (!mctx) return excluded;
-    const maskRgba = mctx.getImageData(0, 0, mask.width, mask.height).data;
+
+    const rawMaskBounds = maskBoundsRef.current;
+    const maskRegion = rawMaskBounds
+      ? clampRect(rawMaskBounds, mask.width, mask.height)
+      : { x: 0, y: 0, w: mask.width, h: mask.height };
+    if (!maskRegion) {
+      for (const item of detectedFaces) {
+        excluded.add(item.id);
+      }
+      return excluded;
+    }
+
+    const maskX0 = maskRegion.x;
+    const maskY0 = maskRegion.y;
+    const maskX1 = maskRegion.x + maskRegion.w - 1;
+    const maskY1 = maskRegion.y + maskRegion.h - 1;
+
     for (const item of detectedFaces) {
-      if (!faceOverlapsMask(item.face, maskRgba, mask.width, mask.height)) {
+      const srcToAligned = estimateSimilarityTransform(
+        item.face.landmarks,
+        FFHQ_TEMPLATE_512,
+        item.face,
+        FACE_RESTORE_INPUT_SIZE
+      );
+      const faceBounds = computeAlignedFaceBounds(
+        srcToAligned,
+        mask.width,
+        mask.height,
+        FACE_RESTORE_INPUT_SIZE
+      );
+      if (!faceBounds) {
+        excluded.add(item.id);
+        continue;
+      }
+
+      const rx = Math.max(faceBounds.x0, maskX0);
+      const ry = Math.max(faceBounds.y0, maskY0);
+      const rx1 = Math.min(faceBounds.x1, maskX1);
+      const ry1 = Math.min(faceBounds.y1, maskY1);
+      if (rx > rx1 || ry > ry1) {
+        excluded.add(item.id);
+        continue;
+      }
+
+      const rw = rx1 - rx + 1;
+      const rh = ry1 - ry + 1;
+      const maskRgba = mctx.getImageData(rx, ry, rw, rh).data;
+      if (!doesAlignedFaceOverlapMask(srcToAligned, maskRgba, rw, rh, FACE_RESTORE_INPUT_SIZE, rx, ry)) {
         excluded.add(item.id);
       }
     }
