@@ -901,6 +901,84 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(miganSession.release).not.toHaveBeenCalled();
   });
 
+  it("streams tileProgress during lensBlur and cancels cleanly mid-render", async () => {
+    await loadWorker({ webgpuAvailable: false });
+
+    const w = 64;
+    const h = 48;
+    const src = new Uint8ClampedArray(w * h * 4);
+    const depth = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        src[idx] = (x * 4) & 255;
+        src[idx + 1] = (y * 5) & 255;
+        src[idx + 2] = 180;
+        src[idx + 3] = 255;
+        depth[y * w + x] = x < 32 ? 0.1 : 0.9;
+      }
+    }
+
+    // Complete run emits multiple tileProgress events and a final result
+    await workerSelf.onmessage!({
+      data: {
+        type: "lensBlur",
+        requestId: 601,
+        width: w,
+        height: h,
+        imageRgba: src.slice().buffer,
+        depthMap: depth.slice().buffer,
+        depthWidth: w,
+        depthHeight: h,
+        aperturePct: 80,
+        focusDepthPct: 10,
+        focusRangePct: 15,
+        bokehBoostPct: 40,
+        rowsPerChunk: 12
+      }
+    } as MessageEvent);
+
+    const progressMsgs = postedMessages.filter(m => m.requestId === 601 && m.type === "tileProgress");
+    expect(progressMsgs.length).toBeGreaterThanOrEqual(4);
+    expect(progressMsgs[progressMsgs.length - 1]).toMatchObject({ current: h, total: h });
+    const resultMsg = postedMessages.find(m => m.requestId === 601 && m.type === "result");
+    expect(resultMsg).toBeDefined();
+    expect(resultMsg?.width).toBe(w);
+    expect(resultMsg?.height).toBe(h);
+
+    // Mid-render cancel stops without posting a result
+    let cancelledOnce = false;
+    workerSelf.postMessage.mockImplementation((msg: Record<string, unknown>) => {
+      postedMessages.push(msg);
+      if (msg.type === "tileProgress" && msg.requestId === 602 && !cancelledOnce) {
+        cancelledOnce = true;
+        void workerSelf.onmessage!({ data: { type: "cancel", requestId: 602 } } as MessageEvent);
+      }
+    });
+
+    await workerSelf.onmessage!({
+      data: {
+        type: "lensBlur",
+        requestId: 602,
+        width: w,
+        height: h,
+        imageRgba: src.slice().buffer,
+        depthMap: depth.slice().buffer,
+        depthWidth: w,
+        depthHeight: h,
+        aperturePct: 80,
+        focusDepthPct: 10,
+        focusRangePct: 15,
+        bokehBoostPct: 40,
+        rowsPerChunk: 8
+      }
+    } as MessageEvent);
+
+    expect(postedMessages.some(m => m.requestId === 602 && m.type === "tileProgress")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 602 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 602 && m.type === "result")).toBe(false);
+  });
+
   it("handles heal requests on CPU without loading ONNX sessions", async () => {
     await loadWorker({ webgpuAvailable: true });
     const w = 24;
