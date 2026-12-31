@@ -1251,7 +1251,6 @@ export default function App() {
   const [editLinearGradient, setEditLinearGradient] = useState<LinearGradientSpec | null>(null);
   const [editRadialGradient, setEditRadialGradient] = useState<RadialGradientSpec | null>(null);
   const [editMaskCursor, setEditMaskCursor] = useState<string>("crosshair");
-  const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
   const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
   const hasUncommittedAdj = changedAdjCount > 0;
@@ -3640,11 +3639,6 @@ export default function App() {
           setPendingCardinalTransform(null);
           return;
         }
-        if (pendingWorkspaceTab) {
-          e.preventDefault();
-          setPendingWorkspaceTab(null);
-          return;
-        }
         if (textActive) {
           e.preventDefault();
           setTextActive(false);
@@ -3719,8 +3713,7 @@ export default function App() {
             showExport,
             showProjectsDrawer,
             textActive,
-            pendingSwitch: Boolean(pendingSwitch),
-            pendingWorkspaceTab: Boolean(pendingWorkspaceTab || pendingCardinalTransform)
+            pendingSwitch: Boolean(pendingSwitch || pendingCardinalTransform)
           })
         ) {
           openExportModal();
@@ -4034,7 +4027,6 @@ export default function App() {
     fileName,
     textActive,
     showExport,
-    pendingWorkspaceTab,
     pendingCardinalTransform,
     pendingSwitch,
     showProjectsDrawer,
@@ -10114,7 +10106,9 @@ export default function App() {
       canApplyRedactDraft: redactRegions.some(r => r.active),
       overlayCount: overlayItems.length,
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
-      canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy
+      canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy,
+      hasColorAdjustments: !isDefaultAdj(adj),
+      modifiedAdjustmentCount: changedAdjCount
     });
   }
 
@@ -10134,8 +10128,12 @@ export default function App() {
 
   function handleDiscardAndSwitch() {
     if (!pendingSwitch) return;
-    const { targetTab } = pendingSwitch;
+    const { targetTab, draft } = pendingSwitch;
     setPendingSwitch(null);
+    if (draft.kind === "color") {
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setEditShowBefore(false);
+    }
     switchWorkspace(targetTab);
   }
 
@@ -10159,6 +10157,10 @@ export default function App() {
       void applyOverlays();
     } else if (draft.kind === "segment") {
       applySegmentMask();
+    } else if (draft.kind === "color") {
+      if (!applyAdjustments()) {
+        return;
+      }
     }
     switchWorkspace(targetTab, { skipDraftCleanup: true });
   }
@@ -10255,11 +10257,6 @@ export default function App() {
 
   function switchWorkspace(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
     if (nextTab === workspace) return;
-
-    if (workspace === "edit" && nextTab !== "edit" && fileName && !isDefaultAdj(adj)) {
-      setPendingWorkspaceTab(nextTab);
-      return;
-    }
 
     performWorkspaceSwitch(nextTab, options);
   }
@@ -19827,76 +19824,6 @@ export default function App() {
 
       <footer>{APP_FOOTER_COPY} {formatStudioFooterMetadataStatus(metadataPolicy)}</footer>
 
-      {pendingWorkspaceTab && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setPendingWorkspaceTab(null)}
-        >
-          <div
-            className="modal-card confirm-modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="uncommitted-edit-title"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <strong id="uncommitted-edit-title">Uncommitted Color & Tone edits</strong>
-              <button
-                type="button"
-                className="subtle small-btn"
-                onClick={() => setPendingWorkspaceTab(null)}
-                aria-label="Close dialog"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="confirm-modal-body">
-              <p>
-                You have {changedAdjCount === 1 ? "1 uncommitted color adjustment" : `${changedAdjCount} uncommitted color adjustments`}. Apply or discard before switching to{" "}
-                {getWorkspaceTabLabel(pendingWorkspaceTab)}?
-              </p>
-            </div>
-            <div className="modal-foot">
-              <div className="confirm-modal-actions">
-                <button
-                  type="button"
-                  className="subtle small-btn"
-                  onClick={() => setPendingWorkspaceTab(null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="subtle small-btn danger-link"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    setAdj(DEFAULT_ADJUSTMENTS);
-                    setEditShowBefore(false);
-                    setPendingWorkspaceTab(null);
-                    performWorkspaceSwitch(target);
-                  }}
-                >
-                  Discard
-                </button>
-                <button
-                  type="button"
-                  className="primary small-btn"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    const applied = applyAdjustments();
-                    setPendingWorkspaceTab(null);
-                    if (applied) {
-                      performWorkspaceSwitch(target);
-                    }
-                  }}
-                >
-                  Apply & switch
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
       {pendingCardinalTransform && (
         <div
           className="modal-backdrop"
