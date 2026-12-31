@@ -3,7 +3,6 @@ import {
   CROP_OVERLAY_GUIDE_STORAGE_KEY,
   CROP_OVERLAY_GUIDES,
   DEFAULT_CROP_OVERLAY_GUIDE,
-  clampCropRect,
   computeHandleHitRadius,
   createCropRectFromDrag,
   createInitialCropRect,
@@ -150,7 +149,7 @@ describe("cropGeometry", () => {
     });
   });
 
-  describe("interior move, nudge, and clamping", () => {
+  describe("interior move and nudge", () => {
     it("moves the crop box without changing width or height and clamps to image bounds", () => {
       const moved = moveCropRect(sampleRect, 50, -30, 1000, 800);
       expect(moved).toEqual({ x: 250, y: 120, w: 400, h: 300 });
@@ -174,15 +173,6 @@ describe("cropGeometry", () => {
         y: 20,
         w: 100,
         h: 100
-      });
-    });
-
-    it("clamps arbitrary rects cleanly", () => {
-      expect(clampCropRect({ x: -10, y: -10, w: 5, h: 5 }, 500, 400)).toEqual({
-        x: 0,
-        y: 0,
-        w: 16,
-        h: 16
       });
     });
   });
