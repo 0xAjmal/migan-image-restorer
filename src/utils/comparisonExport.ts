@@ -1,3 +1,4 @@
+import { MAX_SOURCE_PIXELS } from "../types/document";
 import { MAX_DIMENSION, MIN_DIMENSION, clampDimension } from "./exportValidation";
 import { classifyImageFile } from "./fileImport";
 import { decodeImageFile, getBatchDefaultImportOptions } from "./imageDecoder";
@@ -403,6 +404,7 @@ export async function decodeBlobToCanvas(
   if (kind && kind !== "native") {
     const decoded = await decodeImageFile(blob, {
       ...getBatchDefaultImportOptions(kind),
+      maxPixels: MAX_SOURCE_PIXELS,
       signal
     });
     return decoded.canvas;

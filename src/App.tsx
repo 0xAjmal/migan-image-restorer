@@ -48,6 +48,7 @@ import {
   MAX_EDIT_STATES,
   MAX_MASK_COMMANDS,
   MAX_PROJECT_SNAPSHOTS,
+  MAX_RESIZE_DECODE_PIXELS,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
@@ -4431,6 +4432,7 @@ export default function App() {
     try {
       const decoded = await decodeImageFile(pending.file, {
         ...pending.importOptions,
+        maxPixels: MAX_RESIZE_DECODE_PIXELS,
         maxDim: Math.max(pending.targetWidth, pending.targetHeight)
       });
 
@@ -4474,10 +4476,14 @@ export default function App() {
       });
       setPendingOversizedImage(null);
       openImage(resizedFile, true);
-    } catch {
+    } catch (err) {
       if (docIdRef.current === startDocId) {
         setStatus("error");
-        setMessage("Could not resize this image in the browser. Try resizing it externally before opening.");
+        setMessage(
+          err instanceof OversizedImageError
+            ? `${err.message} Try resizing it externally before opening.`
+            : "Could not resize this image in the browser. Try resizing it externally before opening."
+        );
       }
     } finally {
       setResizingOversized(false);

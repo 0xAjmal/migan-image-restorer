@@ -1,4 +1,8 @@
 import type { LibRawSettings } from "libraw-wasm";
+import { MAX_SOURCE_PIXELS } from "../types/document";
+
+export const DEFAULT_MAX_RAW_PIXELS = MAX_SOURCE_PIXELS;
+export const MAX_RAW_SENSOR_PIXELS = MAX_SOURCE_PIXELS * 4;
 
 export type RawWhiteBalanceMode = "camera" | "auto" | "daylight";
 export type RawColorSpace = "srgb" | "display-p3" | "adobe-rgb";
@@ -174,15 +178,24 @@ export async function decodeRawBuffer(
     const fullW = Number(meta?.width) || 0;
     const fullH = Number(meta?.height) || 0;
     const bitDepth = 14;
+    const effectiveMaxPixels =
+      typeof options.maxPixels === "number" &&
+      Number.isFinite(options.maxPixels) &&
+      options.maxPixels > 0
+        ? options.maxPixels
+        : DEFAULT_MAX_RAW_PIXELS;
 
-    if (
-      options.maxPixels &&
-      !develop.halfSize &&
-      fullW > 0 &&
-      fullH > 0 &&
-      fullW * fullH > options.maxPixels
-    ) {
-      throw new RawOversizedError(fullW, fullH, bitDepth);
+    if (fullW > 0 && fullH > 0) {
+      const fullPixels = fullW * fullH;
+      if (fullPixels > MAX_RAW_SENSOR_PIXELS) {
+        throw new RawOversizedError(fullW, fullH, bitDepth);
+      }
+      const effectivePixels = develop.halfSize
+        ? Math.ceil(fullW / 2) * Math.ceil(fullH / 2)
+        : fullPixels;
+      if (effectivePixels > effectiveMaxPixels) {
+        throw new RawOversizedError(fullW, fullH, bitDepth);
+      }
     }
 
     const img = await raw.imageData();
@@ -196,7 +209,7 @@ export async function decodeRawBuffer(
     const sourceWidth = fullW > 0 ? fullW : img.width;
     const sourceHeight = fullH > 0 ? fullH : img.height;
 
-    if (options.maxPixels && img.width * img.height > options.maxPixels) {
+    if (img.width * img.height > effectiveMaxPixels) {
       throw new RawOversizedError(img.width, img.height, bitDepth);
     }
 

@@ -1,3 +1,4 @@
+import { MAX_SOURCE_PIXELS } from "../types/document";
 import { WorkerInferenceError, type WorkerErrorPayload } from "../types/inference";
 import { applySharpenAndGrain } from "./compositing";
 import {
@@ -635,6 +636,7 @@ export async function inspectFileForQueue(
     const decoded = await decodeImageFile(file, {
       ...defaults,
       raw: kind === "raw" ? { ...defaults.raw, halfSize: true } : defaults.raw,
+      maxPixels: MAX_SOURCE_PIXELS,
       maxDim,
       signal
     });

@@ -332,10 +332,17 @@ async function decodeTiffBlob(
   const buffer = await blob.arrayBuffer();
   if (options.signal?.aborted) throw createAbortError();
 
+  const effectiveMaxPixels =
+    typeof options.maxPixels === "number" &&
+    Number.isFinite(options.maxPixels) &&
+    options.maxPixels > 0
+      ? options.maxPixels
+      : MAX_SOURCE_PIXELS;
+
   try {
     const decoded = await decodeTiffBuffer(buffer, {
       pageIndex: options.tiff?.pageIndex ?? 0,
-      maxPixels: options.maxPixels,
+      maxPixels: effectiveMaxPixels,
       maxDim: options.maxDim,
       signal: options.signal
     });
@@ -351,8 +358,8 @@ async function decodeTiffBlob(
       bitDepth: decoded.bitsPerSample
     };
   } catch (err) {
-    if (err instanceof TiffOversizedError && options.maxPixels) {
-      throw new OversizedImageError(err.sourceWidth, err.sourceHeight, options.maxPixels);
+    if (err instanceof TiffOversizedError) {
+      throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
     }
     throw err;
   }
@@ -368,10 +375,17 @@ async function decodeRawBlob(
   const buffer = await blob.arrayBuffer();
   if (options.signal?.aborted) throw createAbortError();
 
+  const effectiveMaxPixels =
+    typeof options.maxPixels === "number" &&
+    Number.isFinite(options.maxPixels) &&
+    options.maxPixels > 0
+      ? options.maxPixels
+      : MAX_SOURCE_PIXELS;
+
   try {
     const decoded = await decodeRawBuffer(buffer, {
       develop: options.raw,
-      maxPixels: options.maxDim ? undefined : options.maxPixels,
+      maxPixels: effectiveMaxPixels,
       signal: options.signal
     });
     const fullCanvas = rgbaToCanvas(decoded.rgba, decoded.width, decoded.height);
@@ -386,8 +400,8 @@ async function decodeRawBlob(
       bitDepth: decoded.bitDepth
     };
   } catch (err) {
-    if (err instanceof RawOversizedError && options.maxPixels) {
-      throw new OversizedImageError(err.sourceWidth, err.sourceHeight, options.maxPixels);
+    if (err instanceof RawOversizedError) {
+      throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
     }
     throw err;
   }
@@ -520,6 +534,7 @@ export async function renderImagePreviewUrl(
   const decodeOpts: DecodeImageOptions = {
     maxDim: 1200,
     ...options,
+    maxPixels: options.maxPixels ?? MAX_SOURCE_PIXELS,
     raw:
       kind === "raw"
         ? {
