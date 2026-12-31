@@ -2861,7 +2861,6 @@ export function BatchWorkspace({
                 <label className="field">
                   Background / Alpha
                   <select
-                    aria-label="Background fill"
                     value={recipe.export.bgMode}
                     disabled={running}
                     onChange={e => updateRecipe("export", { bgMode: e.target.value as BatchBgMode })}
@@ -2971,10 +2970,9 @@ export function BatchWorkspace({
 
                   <div className="batch-seq-grid">
                     <label className="field">
-                      Start at
+                      Start at<SrOnly> sequence number</SrOnly>
                       <input
                         type="number"
-                        aria-label="Sequence start"
                         min={0}
                         max={999999}
                         step={1}
