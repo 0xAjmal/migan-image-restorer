@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_AVIF_SPEED,
-  detectAvifEncoderBackend,
-  getCachedAvifEncoderBackend,
-  type AvifEncoderBackend,
   type AvifEncodingSpeed
 } from "../utils/avifEncoder";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
@@ -42,7 +39,6 @@ import {
 } from "../utils/exportPack";
 import {
   DEFAULT_METADATA_POLICY,
-  formatMetadataPolicyDescription,
   formatMetadataPolicyStatus,
   type ExtractedMetadata,
   type MetadataPolicy
@@ -66,7 +62,6 @@ import {
   formatDimensionValue,
   formatPhysicalDimensions,
   isTargetSizeSupported,
-  isTransparencySupported,
   MAX_DPI,
   MIN_DPI,
   normalizeExportOptionsForFormat,
@@ -79,6 +74,11 @@ import {
   type PresetSelection
 } from "../utils/exportValidation";
 import { isAbortError } from "../worker/requestController";
+import {
+  ExportFormatField,
+  ExportOptionsFields,
+  useAvifEncoderBackend
+} from "./ExportOptionsFields";
 import { MetadataInspector } from "./MetadataInspector";
 
 export type { ExportFormat };
@@ -176,9 +176,7 @@ export function ExportModal({
   const [resizeMode, setResizeMode] = useState<ResizeMode>(initialPrefs.resizeMode);
   const [quality, setQuality] = useState(initialPrefs.quality);
   const [avifSpeed, setAvifSpeed] = useState<AvifEncodingSpeed>(DEFAULT_AVIF_SPEED);
-  const [avifBackend, setAvifBackend] = useState<AvifEncoderBackend | null>(() =>
-    getCachedAvifEncoderBackend()
-  );
+  const avifBackend = useAvifEncoderBackend(format);
   const [bgMode, setBgMode] = useState<ExportBgMode>(initialPrefs.bgMode);
   const [customBg, setCustomBg] = useState(initialPrefs.customBg);
   const [targetKb, setTargetKb] = useState<ExportTargetKb>(initialPrefs.targetKb);
@@ -228,7 +226,6 @@ export function ExportModal({
     [activeSourceCanvas]
   );
   const targetSizeSupported = isTargetSizeSupported(format);
-  const transparencySupported = isTransparencySupported(format);
   const effectiveBg =
     format === "image/jpeg" && bgMode === "transparent"
       ? "#ffffff"
@@ -482,25 +479,6 @@ export function ExportModal({
       cache?.clear();
     };
   }, []);
-
-  // Lazily probe native AVIF canvas support only when AVIF format is selected.
-  useEffect(() => {
-    if (format !== "image/avif") return;
-    const cached = getCachedAvifEncoderBackend();
-    if (cached) {
-      setAvifBackend(cached);
-      return;
-    }
-    let cancelled = false;
-    detectAvifEncoderBackend().then(backend => {
-      if (!cancelled && isMountedRef.current) {
-        setAvifBackend(backend);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [format]);
 
   useEffect(() => {
     if (comparePending) {
@@ -1334,19 +1312,12 @@ export function ExportModal({
                   </select>
                 </label>
 
-                <label className="field">Format
-                  <select value={format} onChange={e => handleFormatChange(e.target.value as ExportFormat)}>
-                    <option value="image/png">PNG (Lossless · Alpha)</option>
-                    <option value="image/jpeg">JPEG (Smallest photos)</option>
-                    <option value="image/webp">WebP (Modern · Alpha)</option>
-                    <option value="image/avif">AVIF (Smallest · Alpha)</option>
-                  </select>
-                  {showWebpPrintHint && (
-                    <span className="field-hint">
-                      WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs.
-                    </span>
-                  )}
-                </label>
+                <ExportFormatField
+                  format={format}
+                  disabled={exporting}
+                  showWebpPrintHint={showWebpPrintHint}
+                  onChange={handleFormatChange}
+                />
 
                 <div className="modal-dims-block">
                   <div className="modal-dims-header">
@@ -1452,19 +1423,12 @@ export function ExportModal({
             )}
 
             {exportMode === "pack" && (
-              <label className="field">Format
-                <select value={format} disabled={exporting} onChange={e => handleFormatChange(e.target.value as ExportFormat)}>
-                  <option value="image/png">PNG (Lossless · Alpha)</option>
-                  <option value="image/jpeg">JPEG (Smallest photos)</option>
-                  <option value="image/webp">WebP (Modern · Alpha)</option>
-                  <option value="image/avif">AVIF (Smallest · Alpha)</option>
-                </select>
-                {showWebpPrintHint && (
-                  <span className="field-hint">
-                    WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs.
-                  </span>
-                )}
-              </label>
+              <ExportFormatField
+                format={format}
+                disabled={exporting}
+                showWebpPrintHint={showWebpPrintHint}
+                onChange={handleFormatChange}
+              />
             )}
 
             <label className="field">Resize mode
@@ -1495,106 +1459,24 @@ export function ExportModal({
               </div>
             )}
 
-            {format !== "image/png" && (
-              <label className="field full">Quality ({quality}%)
-                <input type="range" min={10} max={100} value={quality} disabled={exporting} onChange={e => setQuality(Number(e.target.value))} />
-              </label>
-            )}
-
-            {format === "image/avif" && (
-              <div className="avif-encoder-panel">
-                {avifBackend === "wasm" && (
-                  <div className="avif-speed-row">
-                    <span className="avif-speed-label">Encoding speed</span>
-                    <div
-                      className="seg-toggle seg-toggle-3 avif-speed-toggle"
-                      role="group"
-                      aria-label="Encoding speed"
-                    >
-                      {(["fast", "balanced", "smallest"] as const).map(speedOption => (
-                        <button
-                          key={speedOption}
-                          type="button"
-                          className={avifSpeed === speedOption ? "active" : undefined}
-                          aria-pressed={avifSpeed === speedOption}
-                          disabled={exporting}
-                          onClick={() => setAvifSpeed(speedOption)}
-                        >
-                          {speedOption === "fast"
-                            ? "Fast"
-                            : speedOption === "balanced"
-                            ? "Balanced"
-                            : "Smallest"}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                <span className="field-hint">
-                  {avifBackend === "wasm"
-                    ? "On-device WASM encoder · runs in background worker"
-                    : avifBackend === "native"
-                    ? "Native browser encoder"
-                    : "Detecting AVIF encoder…"}
-                </span>
-              </div>
-            )}
-
-            <label className={`field${!targetSizeSupported ? " field-disabled" : ""}`}>Target file size (KB, optional)
-              <select
-                value={targetSizeSupported ? targetKb : ""}
-                disabled={!targetSizeSupported || exporting}
-                onChange={e => setTargetKb(e.target.value as ExportTargetKb)}
-              >
-                <option value="">No limit</option>
-                <option value="500">Under 500 KB</option>
-                <option value="1024">Under 1 MB</option>
-                <option value="2048">Under 2 MB</option>
-              </select>
-              {!targetSizeSupported && (
-                <span className="field-hint">
-                  Lossless PNG does not support size limits. Switch to JPEG or WebP.
-                </span>
-              )}
-            </label>
-
-            <label className="field">Background / Alpha
-              <select value={bgMode} disabled={exporting} onChange={e => setBgMode(e.target.value as ExportBgMode)}>
-                <option value="transparent" disabled={!transparencySupported}>
-                  {sourceHasTransparency ? "Preserve transparency" : "Keep rendered backdrop"}
-                </option>
-                <option value="white">White</option>
-                <option value="black">Black</option>
-                <option value="custom">Custom color</option>
-              </select>
-              {!transparencySupported && (
-                <span className="field-hint">
-                  JPEG does not support transparency. Transparent areas use a solid fill.
-                </span>
-              )}
-            </label>
-
-            {bgMode === "custom" && (
-              <label className="field">Custom color
-                <input type="color" value={customBg} disabled={exporting} onChange={e => setCustomBg(e.target.value)} />
-              </label>
-            )}
-
-            <label className="field full">Metadata policy
-              <select
-                aria-label="Metadata policy"
-                value={metadataPolicy}
-                disabled={exporting}
-                onChange={e => handleMetadataPolicyChange(e.target.value as MetadataPolicy)}
-              >
-                <option value="strip_gps">Strip GPS / Preserve Safe</option>
-                <option value="preserve_all">Preserve All Metadata</option>
-                <option value="strip_all">Strip All Metadata</option>
-              </select>
-              <span className="field-hint">
-                {formatMetadataPolicyDescription(metadataPolicy, format)}
-              </span>
-            </label>
+            <ExportOptionsFields
+              format={format}
+              quality={quality}
+              onQualityChange={setQuality}
+              avifSpeed={avifSpeed}
+              onAvifSpeedChange={setAvifSpeed}
+              avifBackend={avifBackend}
+              targetKb={targetKb}
+              onTargetKbChange={setTargetKb}
+              bgMode={bgMode}
+              onBgModeChange={setBgMode}
+              customBg={customBg}
+              onCustomBgChange={setCustomBg}
+              metadataPolicy={metadataPolicy}
+              onMetadataPolicyChange={handleMetadataPolicyChange}
+              disabled={exporting}
+              sourceHasTransparency={sourceHasTransparency}
+            />
 
             <label className="field full">Filename
               <input type="text" value={fileName} disabled={exporting} onChange={e => setFileName(e.target.value)} />
