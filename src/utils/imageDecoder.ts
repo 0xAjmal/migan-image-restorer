@@ -265,7 +265,9 @@ async function decodeSvgBlob(
 ): Promise<DecodedImageResult> {
   if (options.signal?.aborted) throw createAbortError();
 
-  const { sanitizeSvgMarkup, prepareSvgForRasterization } = await import("./svgSanitizer");
+  const { assertSvgByteSizeWithinLimit, sanitizeSvgMarkup, prepareSvgForRasterization } =
+    await import("./svgSanitizer");
+  assertSvgByteSizeWithinLimit(blob.size);
   const rawText = await blob.text();
   if (options.signal?.aborted) throw createAbortError();
 
@@ -460,7 +462,8 @@ export async function inspectImageForImport(
   const kind = classifyImageFile(file);
 
   if (kind === "svg") {
-    const { sanitizeSvgMarkup } = await import("./svgSanitizer");
+    const { assertSvgByteSizeWithinLimit, sanitizeSvgMarkup } = await import("./svgSanitizer");
+    assertSvgByteSizeWithinLimit(file.size);
     const rawText = await file.text();
     if (signal?.aborted) throw createAbortError();
     const sanitized = sanitizeSvgMarkup(rawText);
