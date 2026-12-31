@@ -64,6 +64,18 @@ import {
   type WorkspaceTab
 } from "./types/document";
 import {
+  beginHistoryStep,
+  buildLazyDocEditStates,
+  createHistoryNavState,
+  decodeActiveArchiveBlobs,
+  decodeActiveSessionBlobs,
+  hydrateDocEditState,
+  invalidateHistoryNav,
+  isHistoryNavRequestCurrent,
+  serializeDocEditStates,
+  type DocEditState
+} from "./utils/editStateHistory";
+import {
   applyRedactionsToRgba,
   compositeAnnotateAndRedactOnCanvas,
   computeBrushBounds,
@@ -553,7 +565,10 @@ interface SnapshotCompareState {
   afterLabel: string;
 }
 interface DiscardedBranchTip {
-  canvas: HTMLCanvasElement;
+  canvas: HTMLCanvasElement | null;
+  blob?: Blob;
+  width: number;
+  height: number;
   crop?: Rect;
   op?: EditOperation;
   redoCount: number;
@@ -873,22 +888,9 @@ export default function App() {
   const batchUndoIdRef = useRef<number>(0);
 
   const docRef = useRef<ImageDocument | null>(null);
-  const docStatesRef = useRef<
-    {
-      canvas: HTMLCanvasElement;
-      crop?: Rect;
-      op?: EditOperation;
-      blob?: Blob;
-      thumbBlob?: Blob;
-      maskHistory?: {
-        commands: MaskCommand[];
-        commandIdx: number;
-        checkpointMask: HTMLCanvasElement | null;
-        checkpointBlob?: Blob;
-      };
-    }[]
-  >([]);
+  const docStatesRef = useRef<DocEditState[]>([]);
   const docStateIdxRef = useRef<number>(-1);
+  const historyNavRef = useRef(createHistoryNavState());
   const checkpointMaskRef = useRef<HTMLCanvasElement | null>(null);
   const checkpointBlobCacheRef = useRef(createVersionedCanvasBlobCache());
   const checkpointBoundsRef = useRef<Rect | null | undefined>(null);
@@ -1862,23 +1864,14 @@ export default function App() {
     }
 
     try {
-      const persistedStates: PersistedEditState[] = [];
-      for (const entry of states) {
-        if (seq !== autosaveSeqRef.current) return;
-        if (!entry.blob) {
-          entry.blob = await canvasToBlob(entry.canvas, "image/png");
-        }
-        persistedStates.push({
-          imageBlob: entry.blob,
-          width: entry.canvas.width,
-          height: entry.canvas.height,
-          crop: entry.crop,
-          op: entry.op
-        });
-      }
+      const persistedStates: PersistedEditState[] | null = await serializeDocEditStates(states, {
+        encodeCanvas: canvasToBlob,
+        isCancelled: () => seq !== autosaveSeqRef.current
+      });
+      if (!persistedStates || seq !== autosaveSeqRef.current) return;
 
       const activeEntry = states[stateIdx];
-      if (!activeEntry.thumbBlob) {
+      if (!activeEntry.thumbBlob && activeEntry.canvas) {
         activeEntry.thumbBlob = await createThumbnailBlob(activeEntry.canvas, 96);
       }
 
@@ -2414,6 +2407,7 @@ export default function App() {
       snap.height = source.height;
       snap.getContext("2d")!.drawImage(source, 0, 0);
 
+      invalidateHistoryNav(historyNavRef.current);
       const redoCount = docStatesRef.current.length - 1 - docStateIdxRef.current;
       if (redoCount >= 2 && snapshotsRef.current.length < MAX_PROJECT_SNAPSHOTS) {
         const redoTip = docStatesRef.current[docStatesRef.current.length - 1];
@@ -2424,6 +2418,19 @@ export default function App() {
           tipClone.getContext("2d")!.drawImage(redoTip.canvas, 0, 0);
           setDiscardedBranchTip({
             canvas: tipClone,
+            blob: redoTip.blob,
+            width: tipClone.width,
+            height: tipClone.height,
+            crop: redoTip.crop,
+            op: redoTip.op,
+            redoCount
+          });
+        } else if (redoTip?.blob && redoTip.width > 0 && redoTip.height > 0) {
+          setDiscardedBranchTip({
+            canvas: null,
+            blob: redoTip.blob,
+            width: redoTip.width,
+            height: redoTip.height,
             crop: redoTip.crop,
             op: redoTip.op,
             redoCount
@@ -2432,7 +2439,7 @@ export default function App() {
       }
 
       const next = docStatesRef.current.slice(0, docStateIdxRef.current + 1);
-      next.push({ canvas: snap, crop, op });
+      next.push({ canvas: snap, width: snap.width, height: snap.height, crop, op });
       if (next.length > MAX_EDIT_STATES) next.shift();
       docStatesRef.current = next;
       docStateIdxRef.current = next.length - 1;
@@ -2445,31 +2452,85 @@ export default function App() {
     [loadWorkingCanvas, saveActiveMaskHistory, scheduleAutosave]
   );
 
+  const navigateEditHistory = useCallback(
+    async (delta: -1 | 1) => {
+      if (busy) return;
+      const req = beginHistoryStep(
+        historyNavRef.current,
+        docStatesRef.current,
+        docStateIdxRef.current,
+        docIdRef.current,
+        delta
+      );
+      if (!req) return;
+
+      const applyState = (canvas: HTMLCanvasElement) => {
+        saveActiveMaskHistory();
+        docStateIdxRef.current = req.targetIdx;
+        loadWorkingCanvas(canvas, req.targetState.crop, undefined, {
+          preserveViewport: true,
+          maskHistory: req.targetState.maskHistory
+        });
+        scheduleAutosave(250);
+        setMessage(
+          delta < 0
+            ? `Reverted to ${req.targetState.op?.label ?? "original image"}.`
+            : `Reapplied ${req.targetState.op?.label ?? "edit"}.`
+        );
+      };
+
+      if (req.targetState.canvas) {
+        applyState(req.targetState.canvas);
+        return;
+      }
+
+      try {
+        const decodedCanvas = await hydrateDocEditState(
+          req.targetState,
+          blobToCanvas,
+          MAX_SOURCE_PIXELS
+        );
+        if (
+          !isHistoryNavRequestCurrent(
+            historyNavRef.current,
+            req,
+            docIdRef.current,
+            docStatesRef.current
+          )
+        ) {
+          return;
+        }
+        historyNavRef.current.pendingIdx = null;
+        applyState(decodedCanvas);
+      } catch (err) {
+        if (
+          isHistoryNavRequestCurrent(
+            historyNavRef.current,
+            req,
+            docIdRef.current,
+            docStatesRef.current
+          )
+        ) {
+          historyNavRef.current.pendingIdx = null;
+          setStatus("error");
+          setMessage(
+            err instanceof ImagePixelLimitError
+              ? err.message
+              : "Could not decode edit history state; its stored image data may be corrupted."
+          );
+        }
+      }
+    },
+    [busy, loadWorkingCanvas, saveActiveMaskHistory, scheduleAutosave]
+  );
+
   const undoEdit = useCallback(() => {
-    if (busy || docStateIdxRef.current <= 0) return;
-    saveActiveMaskHistory();
-    docStateIdxRef.current -= 1;
-    const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop, undefined, {
-      preserveViewport: true,
-      maskHistory: state.maskHistory
-    });
-    scheduleAutosave(250);
-    setMessage(`Reverted to ${state.op?.label ?? "original image"}.`);
-  }, [busy, loadWorkingCanvas, saveActiveMaskHistory, scheduleAutosave]);
+    void navigateEditHistory(-1);
+  }, [navigateEditHistory]);
 
   const redoEdit = useCallback(() => {
-    if (busy || docStateIdxRef.current >= docStatesRef.current.length - 1) return;
-    saveActiveMaskHistory();
-    docStateIdxRef.current += 1;
-    const state = docStatesRef.current[docStateIdxRef.current];
-    loadWorkingCanvas(state.canvas, state.crop, undefined, {
-      preserveViewport: true,
-      maskHistory: state.maskHistory
-    });
-    scheduleAutosave(250);
-    setMessage(`Reapplied ${state.op?.label ?? "edit"}.`);
-  }, [busy, loadWorkingCanvas, saveActiveMaskHistory, scheduleAutosave]);
+    void navigateEditHistory(1);
+  }, [navigateEditHistory]);
 
   useEffect(() => {
     const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
@@ -2495,7 +2556,7 @@ export default function App() {
     }
     const state = docStatesRef.current[docStateIdxRef.current];
     const stage = stageRef.current;
-    if (state) {
+    if (state?.canvas) {
       const { width, height } = computePreviewProxyDimensions(
         state.canvas.width,
         state.canvas.height,
@@ -2812,7 +2873,7 @@ export default function App() {
     }
     const state = docStatesRef.current[docStateIdxRef.current];
     const previewEl = previewCanvas.current;
-    if (!state || !previewEl) return;
+    if (!state?.canvas || !previewEl) return;
 
     cancelPreviewFrame();
 
@@ -2842,7 +2903,7 @@ export default function App() {
       previewRafRef.current = null;
       const currentState = docStatesRef.current[docStateIdxRef.current];
       const currentPreview = previewCanvas.current;
-      if (!currentState || !currentPreview) return;
+      if (!currentState?.canvas || !currentPreview) return;
 
       const stage = stageRef.current;
       const { width, height } = computePreviewProxyDimensions(
@@ -3064,7 +3125,7 @@ export default function App() {
       if (restoreBase) {
         const state = docStatesRef.current[docStateIdxRef.current];
         const base = imageCanvas.current;
-        if (state && base) {
+        if (state?.canvas && base) {
           base.width = state.canvas.width;
           base.height = state.canvas.height;
           const ctx = base.getContext("2d", { willReadFrequently: true })!;
@@ -4380,6 +4441,7 @@ export default function App() {
         setSnapshots([]);
         setSnapshotsOpen(false);
         setDiscardedBranchTip(null);
+        invalidateHistoryNav(historyNavRef.current);
         docStatesRef.current = [];
         docStateIdxRef.current = -1;
         pushDocumentState(docCanvas);
@@ -4535,7 +4597,7 @@ export default function App() {
   async function restorePersistedSession(
     session: PersistedSession,
     decoded: {
-      canvases: HTMLCanvasElement[];
+      activeCanvas: HTMLCanvasElement;
       checkpoint: HTMLCanvasElement | null;
       result: HTMLCanvasElement | null;
     },
@@ -4543,6 +4605,7 @@ export default function App() {
   ) {
     docIdRef.current += 1;
     cancelEpochRef.current += 1;
+    invalidateHistoryNav(historyNavRef.current);
     requestControllerRef.current?.cancel("Loaded saved project.");
     disposePreviewContext();
     beforeCanvasRef.current = null;
@@ -4551,14 +4614,10 @@ export default function App() {
     showResultRef.current = false;
     setShowResult(false);
 
-    const restoredStates = session.editStates.map((s, idx) => ({
-      canvas: decoded.canvases[idx],
-      crop: s.crop,
-      op: s.op,
-      blob: s.imageBlob,
-      thumbBlob: idx === session.editStateIdx ? session.thumbnailBlob : undefined
-    }));
-    const clampedStateIdx = Math.max(0, Math.min(session.editStateIdx, restoredStates.length - 1));
+    const { states: restoredStates, activeIdx: clampedStateIdx } = buildLazyDocEditStates(
+      session,
+      decoded.activeCanvas
+    );
     const activeState = restoredStates[clampedStateIdx];
 
     docStatesRef.current = restoredStates;
@@ -4589,7 +4648,7 @@ export default function App() {
     closeMetadataInspector(false);
     setActiveProjectId(session.id);
 
-    loadWorkingCanvas(activeState.canvas, activeState.crop);
+    loadWorkingCanvas(decoded.activeCanvas, activeState.crop);
 
     setCheckpointMask(
       decoded.checkpoint,
@@ -4687,19 +4746,14 @@ export default function App() {
         setMessage("Saved project could not be found in local storage.");
         return;
       }
-      const canvases: HTMLCanvasElement[] = [];
-      for (const state of session.editStates) {
-        canvases.push(await blobToCanvas(state.imageBlob, MAX_SOURCE_PIXELS));
-      }
-      const checkpoint = session.document.mask.checkpointBlob
-        ? await blobToCanvas(session.document.mask.checkpointBlob, MAX_SOURCE_PIXELS)
-        : null;
-      const result = session.result
-        ? await blobToCanvas(session.result.blob, MAX_SOURCE_PIXELS)
-        : null;
+      const { activeCanvas, checkpoint, result } = await decodeActiveSessionBlobs(
+        session,
+        blobToCanvas,
+        MAX_SOURCE_PIXELS
+      );
       await restorePersistedSession(
         session,
-        { canvases, checkpoint, result },
+        { activeCanvas, checkpoint, result },
         `Opened project ${session.document.original.fileName}.`
       );
       setShowProjectsDrawer(false);
@@ -4751,7 +4805,7 @@ export default function App() {
       setExpandTop(0);
       setExpandBottom(0);
       const committed = docStatesRef.current[docStateIdxRef.current];
-      if (committed) {
+      if (committed?.canvas) {
         loadWorkingCanvas(committed.canvas, committed.crop);
       }
     }
@@ -4768,7 +4822,7 @@ export default function App() {
     }
     if (!isDefaultAdj(adj)) {
       const state = docStatesRef.current[docStateIdxRef.current];
-      if (state) {
+      if (state?.canvas) {
         cancelPreviewFrame();
         clearEditPreviewCanvas();
         const mask = hasEditMask && editMaskBoundsRef.current ? editMaskCanvasRef.current : null;
@@ -4934,69 +4988,27 @@ export default function App() {
     if (!file || importingArchive) return;
     setImportingArchive(true);
     try {
-      // Validate and decode completely BEFORE touching the active project
+      // Validate headers/pixel budgets in deserializeProjectArchive and decode only
+      // the active edit state plus auxiliary blobs concurrently BEFORE touching the active project.
       const session = await deserializeProjectArchive(file, MAX_SOURCE_PIXELS);
-
-      let totalDecodedPixels = 0;
-      const decodeArchiveBlob = async (blob: Blob, label: string): Promise<HTMLCanvasElement> => {
-        let canvas: HTMLCanvasElement;
-        try {
-          canvas = await blobToCanvas(blob, MAX_SOURCE_PIXELS);
-        } catch (err) {
-          if (err instanceof ImagePixelLimitError) {
-            throw new ProjectArchiveError(`Cannot import .kroma archive: ${label} ${err.message}`);
-          }
-          throw err;
+      const { activeCanvas, checkpoint, result, thumbnailBlob } = await decodeActiveArchiveBlobs(
+        session,
+        {
+          decodeBlob: blobToCanvas,
+          encodeThumbnail: createThumbnailBlob,
+          maxPixels: MAX_SOURCE_PIXELS,
+          maxTotalPixels: MAX_ARCHIVE_TOTAL_PIXELS
         }
-        const pixels = canvas.width * canvas.height;
-        if (pixels > MAX_SOURCE_PIXELS) {
-          throw new ProjectArchiveError(
-            `Cannot import .kroma archive: ${label} (${canvas.width.toLocaleString()} × ${canvas.height.toLocaleString()}) exceeds the ${(MAX_SOURCE_PIXELS / 1e6).toFixed(0)} MP limit.`
-          );
-        }
-        totalDecodedPixels += pixels;
-        if (totalDecodedPixels > MAX_ARCHIVE_TOTAL_PIXELS) {
-          throw new ProjectArchiveError(
-            `Cannot import .kroma archive: total decoded image pixels exceed the ${(MAX_ARCHIVE_TOTAL_PIXELS / 1e6).toFixed(0)} MP archive memory limit.`
-          );
-        }
-        return canvas;
-      };
-
-      const canvases: HTMLCanvasElement[] = [];
-      for (let i = 0; i < session.editStates.length; i++) {
-        canvases.push(await decodeArchiveBlob(session.editStates[i].imageBlob, `edit state ${i}`));
-      }
-      const checkpoint = session.document.mask.checkpointBlob
-        ? await decodeArchiveBlob(session.document.mask.checkpointBlob, "mask checkpoint")
-        : null;
-      const result = session.result
-        ? await decodeArchiveBlob(session.result.blob, "result image")
-        : null;
+      );
 
       // Now safe to flush the current project and switch to the imported project
       await flushActiveSession();
 
-      // Decode and re-encode imported thumbnail so untrusted bytes are never persisted verbatim;
-      // fall back to generating a fresh thumbnail from the active canvas if missing or undecodable.
-      if (session.thumbnailBlob) {
-        try {
-          const thumbCanvas = await blobToCanvas(session.thumbnailBlob, MAX_SOURCE_PIXELS);
-          session.thumbnailBlob = await createThumbnailBlob(thumbCanvas, 96);
-        } catch {
-          session.thumbnailBlob = undefined;
-        }
-      }
-      if (!session.thumbnailBlob) {
-        const activeCanvas = canvases[Math.max(0, Math.min(session.editStateIdx, canvases.length - 1))];
-        if (activeCanvas) {
-          session.thumbnailBlob = await createThumbnailBlob(activeCanvas, 96);
-        }
-      }
+      session.thumbnailBlob = thumbnailBlob;
 
       await restorePersistedSession(
         session,
-        { canvases, checkpoint, result },
+        { activeCanvas, checkpoint, result },
         `Imported project ${session.document.original.fileName} from ${file.name}.`
       );
       setShowProjectsDrawer(false);
@@ -10050,14 +10062,43 @@ export default function App() {
     setMessage(`Cropped to ${cropRect.w.toLocaleString()} × ${cropRect.h.toLocaleString()} px.`);
   }
 
-  function resetCrop() {
-    if (docStatesRef.current.length === 0) return;
-    saveActiveMaskHistory();
+  async function resetCrop() {
+    if (busy || docStatesRef.current.length === 0) return;
     const preCropIdx = findPreCropStateIndex(docStatesRef.current, docStateIdxRef.current);
     if (preCropIdx < 0) return;
     const preCropState = docStatesRef.current[preCropIdx];
+    if (!preCropState) return;
+
+    const navEpoch = invalidateHistoryNav(historyNavRef.current);
+    const navDocId = docIdRef.current;
+
+    let preCropCanvas = preCropState.canvas;
+    if (!preCropCanvas) {
+      try {
+        preCropCanvas = await hydrateDocEditState(preCropState, blobToCanvas, MAX_SOURCE_PIXELS);
+      } catch (err) {
+        if (navEpoch === historyNavRef.current.epoch && navDocId === docIdRef.current) {
+          setStatus("error");
+          setMessage(
+            err instanceof ImagePixelLimitError
+              ? err.message
+              : "Could not decode pre-crop image state; its stored image data may be corrupted."
+          );
+        }
+        return;
+      }
+      if (
+        navEpoch !== historyNavRef.current.epoch ||
+        navDocId !== docIdRef.current ||
+        docStatesRef.current[preCropIdx] !== preCropState
+      ) {
+        return;
+      }
+    }
+
+    saveActiveMaskHistory();
     pushDocumentState(
-      preCropState.canvas,
+      preCropCanvas,
       { id: String(Date.now()), kind: "restore", label: "Reset crop", regions: 0 },
       preCropState.crop
     );
@@ -10093,7 +10134,8 @@ export default function App() {
       workspace === "expand" &&
         committed &&
         base &&
-        (base.width !== committed.canvas.width || base.height !== committed.canvas.height)
+        (base.width !== (committed.canvas?.width ?? committed.width) ||
+          base.height !== (committed.canvas?.height ?? committed.height))
     );
     return inspectWorkspaceDraft({
       workspace,
@@ -10183,13 +10225,18 @@ export default function App() {
         const base = imageCanvas.current;
         const hasOutpaintDraft =
           expandLeft + expandRight + expandTop + expandBottom > 0 ||
-          Boolean(committed && base && (base.width !== committed.canvas.width || base.height !== committed.canvas.height));
+          Boolean(
+            committed &&
+              base &&
+              (base.width !== (committed.canvas?.width ?? committed.width) ||
+                base.height !== (committed.canvas?.height ?? committed.height))
+          );
         if (hasOutpaintDraft) {
           setExpandLeft(0);
           setExpandRight(0);
           setExpandTop(0);
           setExpandBottom(0);
-          if (committed) {
+          if (committed?.canvas) {
             loadWorkingCanvas(committed.canvas, committed.crop);
           }
         }
@@ -10704,7 +10751,7 @@ export default function App() {
 
   function handleAutoTone() {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
+    if (!state?.canvas) return;
     const stage = stageRef.current;
     const { width, height } = computePreviewProxyDimensions(
       state.canvas.width,
@@ -10734,7 +10781,7 @@ export default function App() {
 
   function applyAdjustments(): boolean {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return false;
+    if (!state?.canvas) return false;
     cancelPreviewFrame();
     clearEditPreviewCanvas();
     const activeEditMask =
@@ -10960,7 +11007,7 @@ export default function App() {
   const previewOutpaint = useCallback(
     (l: number, r: number, t: number, b: number): boolean => {
       const state = docStatesRef.current[docStateIdxRef.current];
-      if (!state) return false;
+      if (!state?.canvas) return false;
       const src = state.canvas;
       const left = Math.max(0, Math.round(Number.isFinite(l) ? l : 0));
       const right = Math.max(0, Math.round(Number.isFinite(r) ? r : 0));
@@ -10990,7 +11037,7 @@ export default function App() {
 
   function updateOutpaintBorderInput(side: keyof OutpaintBorders, rawValue: number) {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
+    if (!state?.canvas) return;
     const src = state.canvas;
     const requested = Math.max(0, Math.round(Number.isFinite(rawValue) ? rawValue : 0));
     const next: OutpaintBorders = {
@@ -11029,7 +11076,7 @@ export default function App() {
 
   function applyOutpaintRatio(targetRatio: number, label: string) {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
+    if (!state?.canvas) return;
     const src = state.canvas;
     const curRatio = src.width / Math.max(1, src.height);
     let addW = 0;
@@ -11055,7 +11102,7 @@ export default function App() {
 
   function applyUniformExpand(px: number) {
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (state) {
+    if (state?.canvas) {
       const src = state.canvas;
       if ((src.width + px * 2) * (src.height + px * 2) > MAX_SOURCE_PIXELS) {
         setStatus("error");
@@ -11091,7 +11138,7 @@ export default function App() {
       return;
     }
     const state = docStatesRef.current[docStateIdxRef.current];
-    if (!state) return;
+    if (!state?.canvas) return;
     const src = state.canvas;
     const startBorders: OutpaintBorders = {
       left: expandLeft,
@@ -13736,7 +13783,22 @@ export default function App() {
     if (!tip) return;
     setDiscardedBranchTip(null);
     const defaultName = tip.op?.label ? `Branch · ${tip.op.label}` : `Saved branch (${tip.redoCount} steps)`;
-    await createSnapshotFromCanvas(tip.canvas, {
+    let tipCanvas = tip.canvas;
+    if (!tipCanvas && tip.blob) {
+      try {
+        tipCanvas = await blobToCanvas(tip.blob, MAX_SOURCE_PIXELS);
+      } catch (err) {
+        setStatus("error");
+        setMessage(
+          err instanceof ImagePixelLimitError
+            ? err.message
+            : "Could not decode discarded branch image; its stored image data may be corrupted."
+        );
+        return;
+      }
+    }
+    if (!tipCanvas) return;
+    await createSnapshotFromCanvas(tipCanvas, {
       name: defaultName,
       pinned: true,
       crop: tip.crop,
@@ -13925,6 +13987,7 @@ export default function App() {
     }
     disposePreviewContext();
     disposeCutoutPreviewContext();
+    invalidateHistoryNav(historyNavRef.current);
     docRef.current = null;
     docStatesRef.current = [];
     docStateIdxRef.current = -1;
@@ -15219,7 +15282,7 @@ export default function App() {
                   {dimensions && (
                     <span>
                       {canOutpaint && outpaintDraftBorders && docStatesRef.current[docStateIdxRef.current]
-                        ? `${(docStatesRef.current[docStateIdxRef.current].canvas.width + outpaintDraftBorders.left + outpaintDraftBorders.right).toLocaleString()} × ${(docStatesRef.current[docStateIdxRef.current].canvas.height + outpaintDraftBorders.top + outpaintDraftBorders.bottom).toLocaleString()}`
+                        ? `${((docStatesRef.current[docStateIdxRef.current].canvas?.width ?? docStatesRef.current[docStateIdxRef.current].width) + outpaintDraftBorders.left + outpaintDraftBorders.right).toLocaleString()} × ${((docStatesRef.current[docStateIdxRef.current].canvas?.height ?? docStatesRef.current[docStateIdxRef.current].height) + outpaintDraftBorders.top + outpaintDraftBorders.bottom).toLocaleString()}`
                         : workspace === "cutout" && cutoutActive && !showResult
                           ? `${getActiveCutoutCanvasDimensions().w.toLocaleString()} × ${getActiveCutoutCanvasDimensions().h.toLocaleString()}`
                           : dimensions}
@@ -15373,8 +15436,8 @@ export default function App() {
                   {canOutpaint && (() => {
                     const committed = docStatesRef.current[docStateIdxRef.current];
                     if (!committed) return null;
-                    const srcW = committed.canvas.width;
-                    const srcH = committed.canvas.height;
+                    const srcW = committed.canvas?.width ?? committed.width;
+                    const srcH = committed.canvas?.height ?? committed.height;
                     const baseBorders: OutpaintBorders = {
                       left: expandLeft,
                       right: expandRight,
