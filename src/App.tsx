@@ -19,6 +19,15 @@ import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer
 import { SrOnly } from "./components/SrOnly";
 import { resolveReturnFocusTarget } from "./utils/focusTrap";
 import { usePopoverDismiss } from "./utils/usePopoverDismiss";
+import { useTabList } from "./utils/useTabList";
+
+const CUTOUT_MODE_TABS = ["transform", "brush"] as const;
+const CUTOUT_CANVAS_CATEGORY_TABS = [
+  { id: "marketplace", label: "Marketplace" },
+  { id: "social", label: "Social" },
+  { id: "standard", label: "Standard" },
+  { id: "custom", label: "Custom" }
+] as const;
 
 const ImportOptionsModal = lazy(() => import("./components/ImportOptionsModal"));
 import {
@@ -13653,6 +13662,20 @@ export default function App() {
     workspace === "cutout" && cutoutActive ? cutoutIsTransparent : true;
 
   const cutoutControlsDisabled = !fileName || !cutoutActive || busy;
+  const cutoutModeTabList = useTabList({
+    idPrefix: "cutout-mode",
+    tabs: CUTOUT_MODE_TABS,
+    activeId: cutoutInteractionMode,
+    onSelect: setCutoutInteractionMode,
+    disabled: cutoutControlsDisabled
+  });
+  const cutoutCanvasTabList = useTabList({
+    idPrefix: "cutout-canvas",
+    tabs: CUTOUT_CANVAS_CATEGORY_TABS,
+    activeId: cutoutCanvasCategory,
+    onSelect: setCutoutCanvasCategory,
+    disabled: cutoutControlsDisabled
+  });
 
   const anyBusy = busy || batchRunning || prefetchingModel;
   const batchTotalBytes = batchItems.reduce((sum, i) => sum + i.fileSize, 0);
@@ -14635,6 +14658,7 @@ export default function App() {
                       : null
                   }
                   open={snapshotsOpen}
+                  fallbackTriggerRef={mobileToolbarTriggerRef}
                   onOpenChange={setSnapshotsOpen}
                   onCreateSnapshot={handleCreateSnapshot}
                   onRenameSnapshot={handleRenameSnapshot}
@@ -15737,6 +15761,7 @@ export default function App() {
                     <button
                       type="button"
                       className={compareLayout === "slider" ? "active" : ""}
+                      aria-pressed={compareLayout === "slider"}
                       onClick={() => setCompareLayout("slider")}
                     >
                       Split
@@ -15744,6 +15769,7 @@ export default function App() {
                     <button
                       type="button"
                       className={compareLayout === "side" ? "active" : ""}
+                      aria-pressed={compareLayout === "side"}
                       onClick={() => setCompareLayout("side")}
                     >
                       Side by side
@@ -18861,30 +18887,28 @@ export default function App() {
                   <>
                 <div
                   className="cutout-mode-toggle"
-                  role="tablist"
+                  {...cutoutModeTabList.tabListProps}
                   aria-label="Cutout canvas interaction mode"
                 >
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={cutoutInteractionMode === "transform"}
+                    {...cutoutModeTabList.getTabProps("transform")}
                     className={`cutout-mode-btn ${cutoutInteractionMode === "transform" ? "active" : ""}`}
-                    onClick={() => setCutoutInteractionMode("transform")}
-                    disabled={cutoutControlsDisabled}
                   >
                     Transform
                   </button>
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={cutoutInteractionMode === "brush"}
+                    {...cutoutModeTabList.getTabProps("brush")}
                     className={`cutout-mode-btn ${cutoutInteractionMode === "brush" ? "active" : ""}`}
-                    onClick={() => setCutoutInteractionMode("brush")}
-                    disabled={cutoutControlsDisabled}
                   >
                     Touch-up Brush
                   </button>
                 </div>
+                <div
+                  className="cutout-mode-panel-wrap"
+                  {...cutoutModeTabList.getPanelProps(cutoutInteractionMode)}
+                >
                 <div
                   className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
@@ -18892,25 +18916,15 @@ export default function App() {
                   <div className="insp-title">Canvas Size</div>
                   <div
                     className="cutout-canvas-tabs"
-                    role="tablist"
+                    {...cutoutCanvasTabList.tabListProps}
                     aria-label="Canvas size preset category"
                   >
-                    {(
-                      [
-                        { id: "marketplace", label: "Marketplace" },
-                        { id: "social", label: "Social" },
-                        { id: "standard", label: "Standard" },
-                        { id: "custom", label: "Custom" }
-                      ] as const
-                    ).map(tab => (
+                    {CUTOUT_CANVAS_CATEGORY_TABS.map(tab => (
                       <button
                         key={tab.id}
                         type="button"
-                        role="tab"
-                        aria-selected={cutoutCanvasCategory === tab.id}
+                        {...cutoutCanvasTabList.getTabProps(tab.id)}
                         className={`cutout-canvas-tab ${cutoutCanvasCategory === tab.id ? "active" : ""}`}
-                        onClick={() => setCutoutCanvasCategory(tab.id)}
-                        disabled={cutoutControlsDisabled}
                       >
                         {tab.label}
                       </button>
@@ -18930,7 +18944,10 @@ export default function App() {
                     return (
                       <>
                         {cutoutCanvasCategory !== "custom" && (
-                          <div className="cutout-canvas-grid" role="group" aria-label="Canvas size presets">
+                          <div
+                            className="cutout-canvas-grid"
+                            {...cutoutCanvasTabList.getPanelProps(cutoutCanvasCategory)}
+                          >
                             <button
                               type="button"
                               className={`cutout-canvas-preset ${cutoutActive && cutoutCanvasPresetId === "original" ? "active" : ""}`}
@@ -18986,7 +19003,10 @@ export default function App() {
                           </div>
                         )}
                         {cutoutCanvasCategory === "custom" && (
-                          <div className="cutout-canvas-grid" role="group" aria-label="Custom canvas quick reset">
+                          <div
+                            className="cutout-canvas-grid"
+                            {...cutoutCanvasTabList.getPanelProps("custom")}
+                          >
                             <button
                               type="button"
                               className={`cutout-canvas-preset ${cutoutActive && cutoutCanvasPresetId === "original" ? "active" : ""}`}
@@ -19778,6 +19798,7 @@ export default function App() {
                       Background mask
                     </button>
                   </div>
+                </div>
                 </div>
                   </>
                 )}
