@@ -905,7 +905,7 @@ export function GenerateWorkspace({
                       <div>
                         {isMiniT2i
                           ? "Generates 512×512 images locally in a single 4-step MeanFlow graph with a real FLAN-T5-Large text encoder (~314 MB, MIT, no VAE)."
-                          : "Higher-quality 4-step CFG-free generator using GPTQ 4-bit Qwen3.5-0.8B, 0.39B hybrid DiT, and TAEF2 FP16 decoder (~656 MB, English-only, non-commercial CC BY-NC 4.0)."}
+                          : "Higher-quality 4-step CFG-free generator using GPTQ 4-bit Qwen3.5-0.8B, 0.39B hybrid DiT, and TAEF2 FP16 decoder (~727 MB, English-only, non-commercial CC BY-NC 4.0)."}
                       </div>
                     </div>
                   )
@@ -1090,7 +1090,7 @@ export function GenerateWorkspace({
                 disabled={running}
               >
                 <option value="minit2i">MiniT2I-B-16-MF (Default · ~314 MB · MIT)</option>
-                <option value="dreamlite2">DreamLite2-mobile v2 (HQ Backup · ~656 MB · NC)</option>
+                <option value="dreamlite2">DreamLite2-mobile (HQ Backup · ~727 MB · NC)</option>
               </select>
             </label>
             <label className="slider-field">

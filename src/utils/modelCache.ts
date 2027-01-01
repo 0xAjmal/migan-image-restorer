@@ -253,7 +253,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     name: "DreamLite2 Generator (Backup)",
     displayName: "DreamLite2 Generator (Backup)",
     taskSummary: "Higher-quality 4-step text-to-image diffusion bundle (Non-Commercial CC BY-NC 4.0)",
-    technicalName: "DreamLite2-mobile v2 (Qwen3.5-0.8B + 0.39B DiT + TAEF2)",
+    technicalName: "DreamLite2-mobile (Qwen3.5-0.8B + 0.39B DiT + TAEF2)",
     description: "Backup 4-step CFG-free text-to-image generator bundle (CC BY-NC 4.0)",
     approxSize: `~${formatCacheSize(DREAMLITE2_BUNDLE_MAX_BYTES)}`,
     label: `DreamLite2 Generator (~${formatCacheSize(DREAMLITE2_BUNDLE_MAX_BYTES)})`,
