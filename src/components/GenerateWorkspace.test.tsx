@@ -4,12 +4,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { GenerateHistoryItem } from "../utils/generateHistory";
 import {
-  NITRO_EXAMPLE_PROMPTS,
-  NITRO_PROMPT_PRESETS,
-  NITRO_STYLE_PRESETS,
+  GENERATE_STYLE_PRESETS,
   hasStyleInPrompt,
   toggleStyleInPrompt
-} from "../utils/nitroConfig";
+} from "../utils/dreamlite2Config";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import {
   GENERATE_HANDOFF_ACTIONS,
@@ -66,7 +64,7 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("10 / 256 tokens");
     expect(html).toContain('aria-label="Generation model"');
     expect(html).toContain("Fast Local Model (Default · ~314 MB)");
-    expect(html).toContain("Alternate Local Model (Backup · ~605 MB)");
+    expect(html).toContain("Alternate Local Model (Backup · ~656 MB)");
     expect(html).not.toContain("Execution Engine");
     expect(html).toContain("Processing locally · CPU");
     expect(html).toContain("First run downloads ~314 MB and caches locally.");
@@ -143,33 +141,32 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("Active: Seed 77");
   });
 
-  it("encodes prompt embeddings once outside the variation loop in nitroWorker.ts", () => {
+  it("encodes prompt embeddings once outside the variation loop in generateWorker.ts", () => {
     const workerSrc = readFileSync(
-      resolve(__dirname, "../worker/nitroWorker.ts"),
+      resolve(__dirname, "../worker/generateWorker.ts"),
       "utf8"
     );
-    const handleGenSrc = workerSrc.slice(workerSrc.indexOf("async function handleGenerate("));
-    const encodeIdx = handleGenSrc.indexOf("encodePromptFromLut(");
-    const loopIdx = handleGenSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
-    const embedIdx = handleGenSrc.indexOf("const embedTensor = new ort.Tensor(");
+    const dl2Src = workerSrc.slice(
+      workerSrc.indexOf("async function handleDreamLite2Generate("),
+      workerSrc.indexOf("export interface GenerateWorkerRuntime")
+    );
+    const encodeIdx = dl2Src.indexOf("dl2Tokenizer!.encodePadded(");
+    const loopIdx = dl2Src.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
+    const embedIdx = dl2Src.indexOf("const encHiddenTensor = new ort.Tensor(");
 
     expect(encodeIdx).toBeGreaterThan(-1);
     expect(embedIdx).toBeGreaterThan(encodeIdx);
     expect(loopIdx).toBeGreaterThan(embedIdx);
+    expect(workerSrc).toContain('graphOptimizationLevel: "basic"');
 
     const miniSrc = workerSrc.slice(
       workerSrc.indexOf("async function handleMiniT2iGenerate("),
-      workerSrc.indexOf("async function ensureSessions(")
+      workerSrc.indexOf("async function ensureDl2Sessions(")
     );
     const miniEncodeIdx = miniSrc.indexOf("minit2iTokenizer!.encodePadded(");
     const miniLoopIdx = miniSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
     expect(miniEncodeIdx).toBeGreaterThan(-1);
     expect(miniLoopIdx).toBeGreaterThan(miniEncodeIdx);
-  });
-
-  it("preserves NITRO_EXAMPLE_PROMPTS as a string array matching NITRO_PROMPT_PRESETS", () => {
-    expect(NITRO_EXAMPLE_PROMPTS).toHaveLength(NITRO_PROMPT_PRESETS.length);
-    expect(NITRO_EXAMPLE_PROMPTS).toEqual(NITRO_PROMPT_PRESETS.map(p => p.prompt));
   });
 
   it("auto-randomizes seed when unlocked and reuses seed when locked", () => {
@@ -205,7 +202,7 @@ describe("GenerateWorkspace", () => {
   });
 
   it("toggles style chips cleanly on and off", () => {
-    expect(NITRO_STYLE_PRESETS.map(s => s.label)).toEqual([
+    expect(GENERATE_STYLE_PRESETS.map(s => s.label)).toEqual([
       "Photorealistic",
       "Watercolor",
       "Minimalist",
@@ -353,6 +350,11 @@ describe("GenerateWorkspace initial layout", () => {
       "DiT (Q4)",
       "BoPTW",
       "CFG-distilled",
+      "CFG-free",
+      "DreamLite2",
+      "Qwen3.5",
+      "TAEF2",
+      "GPTQ",
       "LUT tokens",
       "Skipped OOV",
       "flat/NaN",
@@ -399,6 +401,6 @@ describe("GenerateWorkspace initial layout", () => {
     expect(html).toContain("Engine key");
     expect(html).toContain("<code>webgpu</code>");
     expect(html).toContain("RUN TIMINGS");
-    expect(html).toContain("LUT tokens");
+    expect(html).toContain("Seed 77 · Total: 1.52s (WASM) · FLAN-T5-Large · 11 tokens");
   });
 });
