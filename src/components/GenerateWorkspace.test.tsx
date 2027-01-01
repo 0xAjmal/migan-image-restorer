@@ -6,13 +6,11 @@ import type { GenerateHistoryItem } from "../utils/generateHistory";
 import { MINIT2I_ASSETS } from "../utils/minit2iConfig";
 import { MODEL_CACHE_NAME } from "../utils/modelCache";
 import {
-  NITRO_ASSETS,
-  NITRO_EXAMPLE_PROMPTS,
-  NITRO_PROMPT_PRESETS,
-  NITRO_STYLE_PRESETS,
+  DL2_ASSETS,
+  GENERATE_STYLE_PRESETS,
   hasStyleInPrompt,
   toggleStyleInPrompt
-} from "../utils/nitroConfig";
+} from "../utils/dreamlite2Config";
 import { RUNTIME_COPY } from "../utils/uiCopy";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import {
@@ -72,8 +70,8 @@ describe("GenerateWorkspace", () => {
 
     expect(html).toContain("10 / 256 tokens");
     expect(html).toContain('aria-label="Generation model"');
-    expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB)");
-    expect(html).toContain("Nitro-E 512px (Backup · ~605 MB)");
+    expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB · MIT)");
+    expect(html).toContain("DreamLite2-mobile v2 (HQ Backup · ~656 MB · NC)");
     expect(html).toContain("Pine Greenhouse");
     expect(html).toContain("Sunset Lighthouse");
     expect(html).toContain("Lavender Teacup");
@@ -145,33 +143,32 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("Active: Seed 77");
   });
 
-  it("encodes prompt embeddings once outside the variation loop in nitroWorker.ts", () => {
+  it("encodes prompt embeddings once outside the variation loop in generateWorker.ts", () => {
     const workerSrc = readFileSync(
-      resolve(__dirname, "../worker/nitroWorker.ts"),
+      resolve(__dirname, "../worker/generateWorker.ts"),
       "utf8"
     );
-    const handleGenSrc = workerSrc.slice(workerSrc.indexOf("async function handleGenerate("));
-    const encodeIdx = handleGenSrc.indexOf("encodePromptFromLut(");
-    const loopIdx = handleGenSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
-    const embedIdx = handleGenSrc.indexOf("const embedTensor = new ort.Tensor(");
+    const dl2Src = workerSrc.slice(
+      workerSrc.indexOf("async function handleDreamLite2Generate("),
+      workerSrc.indexOf("export interface GenerateWorkerRuntime")
+    );
+    const encodeIdx = dl2Src.indexOf("dl2Tokenizer!.encodePadded(");
+    const loopIdx = dl2Src.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
+    const embedIdx = dl2Src.indexOf("const encHiddenTensor = new ort.Tensor(");
 
     expect(encodeIdx).toBeGreaterThan(-1);
     expect(embedIdx).toBeGreaterThan(encodeIdx);
     expect(loopIdx).toBeGreaterThan(embedIdx);
+    expect(workerSrc).toContain('graphOptimizationLevel: "basic"');
 
     const miniSrc = workerSrc.slice(
       workerSrc.indexOf("async function handleMiniT2iGenerate("),
-      workerSrc.indexOf("async function ensureSessions(")
+      workerSrc.indexOf("async function ensureDl2Sessions(")
     );
     const miniEncodeIdx = miniSrc.indexOf("minit2iTokenizer!.encodePadded(");
     const miniLoopIdx = miniSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
     expect(miniEncodeIdx).toBeGreaterThan(-1);
     expect(miniLoopIdx).toBeGreaterThan(miniEncodeIdx);
-  });
-
-  it("preserves NITRO_EXAMPLE_PROMPTS as a string array matching NITRO_PROMPT_PRESETS", () => {
-    expect(NITRO_EXAMPLE_PROMPTS).toHaveLength(NITRO_PROMPT_PRESETS.length);
-    expect(NITRO_EXAMPLE_PROMPTS).toEqual(NITRO_PROMPT_PRESETS.map(p => p.prompt));
   });
 
   it("auto-randomizes seed when unlocked and reuses seed when locked", () => {
@@ -207,7 +204,7 @@ describe("GenerateWorkspace", () => {
   });
 
   it("toggles style chips cleanly on and off", () => {
-    expect(NITRO_STYLE_PRESETS.map(s => s.label)).toEqual([
+    expect(GENERATE_STYLE_PRESETS.map(s => s.label)).toEqual([
       "Photorealistic",
       "Watercolor",
       "Minimalist",
@@ -379,7 +376,7 @@ describe("GenerateWorkspace error recovery and WebGPU capability checks", () => 
         initialError={{
           code: "webgpu_oom",
           operation: "generate",
-          modelKey: "nitroDit",
+          modelKey: "dl2Transformer",
           engine: "webgpu",
           rawMessage: "GPUDevice lost: out of memory"
         }}
@@ -420,18 +417,18 @@ describe("GenerateWorkspace error recovery and WebGPU capability checks", () => 
   });
 
   it("normalizes structured worker error payloads via buildGenerateInferenceError", () => {
-    const nitroErr = buildGenerateInferenceError({
+    const dl2Err = buildGenerateInferenceError({
       code: "webgpu_oom",
       engine: "webgpu",
-      model: "nitro-e",
+      model: "dreamlite2",
       message: "GPUDevice lost",
       fallbackEngine: "wasm",
       fallbackModel: "minit2i"
     });
-    expect(nitroErr).toEqual({
+    expect(dl2Err).toEqual({
       code: "webgpu_oom",
       operation: "generate",
-      modelKey: "nitroDit",
+      modelKey: "dl2Transformer",
       engine: "webgpu",
       rawMessage: "GPUDevice lost"
     });
@@ -469,8 +466,8 @@ describe("GenerateWorkspace error recovery and WebGPU capability checks", () => 
     expect(deleted).toEqual(Object.values(MINIT2I_ASSETS).map(a => a.url));
 
     deleted.length = 0;
-    await clearGenerateModelCache("nitro-e");
-    expect(deleted).toEqual(Object.values(NITRO_ASSETS).map(a => a.url));
+    await clearGenerateModelCache("dreamlite2");
+    expect(deleted).toEqual(Object.values(DL2_ASSETS).map(a => a.url));
 
     // When CacheStorage is unavailable, clearGenerateModelCache resolves cleanly without throwing.
     vi.stubGlobal("caches", undefined);
@@ -502,7 +499,7 @@ describe("GenerateWorkspace error recovery and WebGPU capability checks", () => 
     });
 
     const handlers = createGenerateRecoveryHandlers({
-      getModel: () => "nitro-e",
+      getModel: () => "dreamlite2",
       isBusy: () => false,
       isMounted: () => true,
       setEngine,
@@ -516,7 +513,7 @@ describe("GenerateWorkspace error recovery and WebGPU capability checks", () => 
     await handlers.onClearCacheAndRetry();
     handlers.onDismiss();
 
-    expect(deleted).toEqual(Object.values(NITRO_ASSETS).map(a => a.url));
+    expect(deleted).toEqual(Object.values(DL2_ASSETS).map(a => a.url));
     expect(events).toEqual([
       "start:current",
       "setEngine:wasm",

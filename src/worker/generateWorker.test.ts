@@ -1,20 +1,21 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as ort from "onnxruntime-web";
-import type { NitroBinaryAsset } from "../utils/nitroConfig";
+import type { BinaryAsset } from "../utils/dreamlite2Config";
 import { MINIT2I_ASSETS } from "../utils/minit2iConfig";
 import {
-  cancelNitroRequest,
-  classifyNitroWorkerError,
-  createDefaultNitroWorkerRuntime,
-  createNitroWorkerMessageHandler,
+  cancelGenerateRequest,
+  classifyGenerateWorkerError,
+  createDefaultGenerateWorkerRuntime,
+  createGenerateWorkerMessageHandler,
   createSerialCommandQueue,
   ensureMiniT2iSession,
   fetchAndCacheAsset,
   getWebGpuFallbackFlags,
-  markLatestNitroGenerate,
+  markLatestGenerateRequest,
   readStreamedResponseBytes,
-  resetNitroWorkerStateForTests
-} from "./nitroWorker";
+  resetGenerateWorkerStateForTests,
+  runWithWebGpuFallback
+} from "./generateWorker";
 
 function makeStreamResponse(chunks: Uint8Array[], headers?: Record<string, string>): Response {
   const stream = new ReadableStream<Uint8Array>({
@@ -53,7 +54,7 @@ describe("createSerialCommandQueue", () => {
   });
 });
 
-describe("createNitroWorkerMessageHandler", () => {
+describe("createGenerateWorkerMessageHandler", () => {
   it("serializes generate, validatePrompt, and clearSessions while handling cancel immediately", async () => {
     const enqueue = createSerialCommandQueue();
     const events: string[] = [];
@@ -64,7 +65,7 @@ describe("createNitroWorkerMessageHandler", () => {
     let latestGenerate = 0;
     const cancelled = new Set<number>();
 
-    const handler = createNitroWorkerMessageHandler({
+    const handler = createGenerateWorkerMessageHandler({
       enqueue,
       cancel: id => {
         events.push(`cancel:${id}`);
@@ -92,7 +93,7 @@ describe("createNitroWorkerMessageHandler", () => {
     });
 
     handler({
-      data: { type: "generate", requestId: 1, prompt: "a", seed: 1, engine: "webgpu" }
+      data: { type: "generate", requestId: 1, prompt: "a", seed: 1, engine: "webgpu", model: "dreamlite2" }
     } as MessageEvent);
     handler({
       data: { type: "clearSessions" }
@@ -101,7 +102,7 @@ describe("createNitroWorkerMessageHandler", () => {
       data: { type: "validatePrompt", requestId: 9, prompt: "b" }
     } as MessageEvent);
     handler({
-      data: { type: "generate", requestId: 2, prompt: "c", seed: 2, engine: "webgpu" }
+      data: { type: "generate", requestId: 2, prompt: "c", seed: 2, engine: "webgpu", model: "minit2i" }
     } as MessageEvent);
     handler({
       data: { type: "cancel", requestId: 1 }
@@ -178,34 +179,34 @@ describe("readStreamedResponseBytes", () => {
   });
 });
 
-describe("classifyNitroWorkerError", () => {
+describe("classifyGenerateWorkerError", () => {
   it("classifies download_timeout, integrity_mismatch, network_error, webgpu_oom, and inference_error", () => {
     expect(
-      classifyNitroWorkerError(new Error("Download timed out for MiniT2I Graph after 120000ms"), "webgpu")
+      classifyGenerateWorkerError(new Error("Download timed out for MiniT2I Graph after 120000ms"), "webgpu")
     ).toBe("download_timeout");
     expect(
-      classifyNitroWorkerError(new Error("Integrity check failed for Nitro-E DiT (SHA-256 mismatch)"), "wasm")
+      classifyGenerateWorkerError(new Error("Integrity check failed for DreamLite2 DiT (SHA-256 mismatch)"), "wasm")
     ).toBe("integrity_mismatch");
     expect(
-      classifyNitroWorkerError(new Error("Failed to download Nitro-E DiT (HTTP 503)"), "webgpu")
+      classifyGenerateWorkerError(new Error("Failed to download DreamLite2 DiT (HTTP 503)"), "webgpu")
     ).toBe("network_error");
     expect(
-      classifyNitroWorkerError(new Error("TypeError: Failed to fetch"), "wasm")
+      classifyGenerateWorkerError(new Error("TypeError: Failed to fetch"), "wasm")
     ).toBe("network_error");
     expect(
-      classifyNitroWorkerError(new Error("GPUDevice lost: out of memory"), "webgpu")
+      classifyGenerateWorkerError(new Error("GPUDevice lost: out of memory"), "webgpu")
     ).toBe("webgpu_oom");
     expect(
-      classifyNitroWorkerError(new Error("GPUDevice lost: out of memory"), "wasm")
+      classifyGenerateWorkerError(new Error("GPUDevice lost: out of memory"), "wasm")
     ).toBe("inference_error");
     expect(
-      classifyNitroWorkerError(new Error("Unexpected tensor shape"), "webgpu")
+      classifyGenerateWorkerError(new Error("Unexpected tensor shape"), "webgpu")
     ).toBe("inference_error");
   });
 });
 
 describe("fetchAndCacheAsset abort and timeout handling", () => {
-  const testAsset: NitroBinaryAsset = {
+  const testAsset: BinaryAsset = {
     localFile: "test.bin",
     url: "https://example.com/test.bin",
     sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -214,7 +215,7 @@ describe("fetchAndCacheAsset abort and timeout handling", () => {
   };
 
   afterEach(() => {
-    resetNitroWorkerStateForTests();
+    resetGenerateWorkerStateForTests();
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -234,13 +235,13 @@ describe("fetchAndCacheAsset abort and timeout handling", () => {
       })
     );
 
-    markLatestNitroGenerate(101);
+    markLatestGenerateRequest(101);
     const promise = fetchAndCacheAsset(testAsset, 101, { timeoutMs: 30_000 });
     await Promise.resolve();
     expect(capturedSignal).toBeDefined();
     expect(capturedSignal?.aborted).toBe(false);
 
-    cancelNitroRequest(101);
+    cancelGenerateRequest(101);
     expect(capturedSignal?.aborted).toBe(true);
     await expect(promise).rejects.toMatchObject({ name: "AbortError" });
   });
@@ -258,7 +259,7 @@ describe("fetchAndCacheAsset abort and timeout handling", () => {
       })
     );
 
-    markLatestNitroGenerate(102);
+    markLatestGenerateRequest(102);
     const promise = fetchAndCacheAsset(testAsset, 102, { timeoutMs: 500 });
     const caughtPromise = promise.catch(err => err);
     await vi.advanceTimersByTimeAsync(500);
@@ -266,13 +267,13 @@ describe("fetchAndCacheAsset abort and timeout handling", () => {
     const err = await caughtPromise;
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toContain("Download timed out for Test Model (~1 KB) after 500ms");
-    expect(classifyNitroWorkerError(err, "webgpu")).toBe("download_timeout");
+    expect(classifyGenerateWorkerError(err, "webgpu")).toBe("download_timeout");
   });
 });
 
-describe("nitroWorker structured error payloads and WebGPU fallback reset", () => {
+describe("generateWorker structured error payloads and WebGPU fallback reset", () => {
   afterEach(() => {
-    resetNitroWorkerStateForTests();
+    resetGenerateWorkerStateForTests();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -289,7 +290,7 @@ describe("nitroWorker structured error payloads and WebGPU fallback reset", () =
       vi.fn(async () => new Response("Service Unavailable", { status: 503 }))
     );
 
-    const runtime = createDefaultNitroWorkerRuntime();
+    const runtime = createDefaultGenerateWorkerRuntime();
     runtime.markLatestGenerate(201);
     await runtime.generate({
       type: "generate",
@@ -353,7 +354,6 @@ describe("nitroWorker structured error payloads and WebGPU fallback reset", () =
       }
     });
 
-    // Provide valid cached assets matching SHA-256? Instead, stub caches + crypto.subtle.digest to pass integrity cleanly.
     const vocabBytes = new TextEncoder().encode(JSON.stringify([["<pad>", 0], ["</s>", 0], ["<unk>", 0]]));
     const dummyBytes = new Uint8Array([1, 2, 3, 4]);
     const cacheMap = new Map<string, ArrayBuffer>([
@@ -409,7 +409,7 @@ describe("nitroWorker structured error payloads and WebGPU fallback reset", () =
       } as unknown as ort.InferenceSession;
     });
 
-    markLatestNitroGenerate(301);
+    markLatestGenerateRequest(301);
     const engine1 = await ensureMiniT2iSession(301, "webgpu");
     expect(engine1).toBe("wasm");
     expect(getWebGpuFallbackFlags().minit2i).toBe(true);
@@ -418,16 +418,113 @@ describe("nitroWorker structured error payloads and WebGPU fallback reset", () =
     );
 
     // Choosing WebGPU again on a later run must retry WebGPU instead of staying permanently latched to WASM.
-    markLatestNitroGenerate(302);
+    markLatestGenerateRequest(302);
     const engine2 = await ensureMiniT2iSession(302, "webgpu");
     expect(engine2).toBe("webgpu");
     expect(webGpuCalls).toBe(2);
     expect(getWebGpuFallbackFlags().minit2i).toBe(false);
 
     // clearSessions also resets fallback flags cleanly.
-    const runtime = createDefaultNitroWorkerRuntime();
+    const runtime = createDefaultGenerateWorkerRuntime();
     await runtime.clearSessions();
-    expect(getWebGpuFallbackFlags()).toEqual({ minit2i: false, dit: false });
+    expect(getWebGpuFallbackFlags()).toEqual({
+      minit2i: false,
+      dl2Te: false,
+      dl2Dit: false,
+      dl2Vae: false
+    });
     expect(createSpy).toHaveBeenCalled();
+  });
+});
+
+describe("runWithWebGpuFallback", () => {
+  it("returns primary WebGPU result without invoking fallback on success", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    const runWasmRetry = vi.fn(async () => "wasm-val");
+
+    const out = await runWithWebGpuFallback({
+      activeEngine: "webgpu",
+      shouldAbort: () => false,
+      runPrimary: async () => "gpu-val",
+      onFallback,
+      runWasmRetry
+    });
+
+    expect(out).toEqual({ result: "gpu-val", engineUsed: "webgpu" });
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(runWasmRetry).not.toHaveBeenCalled();
+  });
+
+  it("rebuilds and retries once on WASM when WebGPU fails at runtime", async () => {
+    const order: string[] = [];
+    const out = await runWithWebGpuFallback({
+      activeEngine: "webgpu",
+      shouldAbort: () => false,
+      runPrimary: async () => {
+        order.push("primary");
+        throw new Error('[WebGPU] Kernel "[MatMulNBits]" failed. Error: cannot convert shape');
+      },
+      onFallback: async () => {
+        order.push("fallback");
+      },
+      runWasmRetry: async () => {
+        order.push("retry");
+        return 42;
+      }
+    });
+
+    expect(out).toEqual({ result: 42, engineUsed: "wasm" });
+    expect(order).toEqual(["primary", "fallback", "retry"]);
+  });
+
+  it("does not retry when already running on WASM", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    const runWasmRetry = vi.fn(async () => "never");
+
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "wasm",
+        shouldAbort: () => false,
+        runPrimary: async () => {
+          throw new Error("wasm boom");
+        },
+        onFallback,
+        runWasmRetry
+      })
+    ).rejects.toThrow("wasm boom");
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(runWasmRetry).not.toHaveBeenCalled();
+  });
+
+  it("rethrows primary error without retrying when cancelled", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "webgpu",
+        shouldAbort: () => true,
+        runPrimary: async () => {
+          throw new Error("cancelled gpu");
+        },
+        onFallback,
+        runWasmRetry: async () => "never"
+      })
+    ).rejects.toThrow("cancelled gpu");
+    expect(onFallback).not.toHaveBeenCalled();
+  });
+
+  it("propagates error when the WASM retry also fails", async () => {
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "webgpu",
+        shouldAbort: () => false,
+        runPrimary: async () => {
+          throw new Error("gpu fail");
+        },
+        onFallback: async () => undefined,
+        runWasmRetry: async () => {
+          throw new Error("wasm fail");
+        }
+      })
+    ).rejects.toThrow("wasm fail");
   });
 });
