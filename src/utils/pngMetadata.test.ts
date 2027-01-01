@@ -79,7 +79,7 @@ describe("pngMetadata", () => {
       seed: 482917,
       width: 512,
       height: 512,
-      model: "ajmalpy575/nitro-e-512-webgpu-onnx"
+      model: "ajmalpy575/dreamlite2-mobile-webgpu-onnx"
     });
 
     const embedded = embedPngTextChunks(png, {
@@ -125,7 +125,7 @@ describe("pngMetadata", () => {
       seed: 12345,
       width: 512,
       height: 512,
-      model: "ajmalpy575/nitro-e-512-webgpu-onnx"
+      model: "ajmalpy575/dreamlite2-mobile-webgpu-onnx"
     });
 
     const bytes = new Uint8Array(await withMeta.arrayBuffer());

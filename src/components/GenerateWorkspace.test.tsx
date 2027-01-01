@@ -5,13 +5,11 @@ import { describe, expect, it } from "vitest";
 import type { GenerateHistoryItem } from "../utils/generateHistory";
 import { MINIT2I_HF_REPO } from "../utils/minit2iConfig";
 import {
-  NITRO_EXAMPLE_PROMPTS,
-  NITRO_HF_REPO,
-  NITRO_PROMPT_PRESETS,
-  NITRO_STYLE_PRESETS,
+  DL2_HF_REPO,
+  GENERATE_STYLE_PRESETS,
   hasStyleInPrompt,
   toggleStyleInPrompt
-} from "../utils/nitroConfig";
+} from "../utils/dreamlite2Config";
 import {
   crc32,
   embedPngTextChunks,
@@ -105,8 +103,8 @@ describe("GenerateWorkspace", () => {
 
     expect(html).toContain("10 / 256 tokens");
     expect(html).toContain('aria-label="Generation model"');
-    expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB)");
-    expect(html).toContain("Nitro-E 512px (Backup · ~605 MB)");
+    expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB · MIT)");
+    expect(html).toContain("DreamLite2-mobile v2 (HQ Backup · ~656 MB · NC)");
     expect(html).toContain("Pine Greenhouse");
     expect(html).toContain("Sunset Lighthouse");
     expect(html).toContain("Lavender Teacup");
@@ -178,33 +176,32 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("Active: Seed 77");
   });
 
-  it("encodes prompt embeddings once outside the variation loop in nitroWorker.ts", () => {
+  it("encodes prompt embeddings once outside the variation loop in generateWorker.ts", () => {
     const workerSrc = readFileSync(
-      resolve(__dirname, "../worker/nitroWorker.ts"),
+      resolve(__dirname, "../worker/generateWorker.ts"),
       "utf8"
     );
-    const handleGenSrc = workerSrc.slice(workerSrc.indexOf("async function handleGenerate("));
-    const encodeIdx = handleGenSrc.indexOf("encodePromptFromLut(");
-    const loopIdx = handleGenSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
-    const embedIdx = handleGenSrc.indexOf("const embedTensor = new ort.Tensor(");
+    const dl2Src = workerSrc.slice(
+      workerSrc.indexOf("async function handleDreamLite2Generate("),
+      workerSrc.indexOf("export interface GenerateWorkerRuntime")
+    );
+    const encodeIdx = dl2Src.indexOf("dl2Tokenizer!.encodePadded(");
+    const loopIdx = dl2Src.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
+    const embedIdx = dl2Src.indexOf("const encHiddenTensor = new ort.Tensor(");
 
     expect(encodeIdx).toBeGreaterThan(-1);
     expect(embedIdx).toBeGreaterThan(encodeIdx);
     expect(loopIdx).toBeGreaterThan(embedIdx);
+    expect(workerSrc).toContain('graphOptimizationLevel: "basic"');
 
     const miniSrc = workerSrc.slice(
       workerSrc.indexOf("async function handleMiniT2iGenerate("),
-      workerSrc.indexOf("async function ensureSessions(")
+      workerSrc.indexOf("async function ensureDl2Sessions(")
     );
     const miniEncodeIdx = miniSrc.indexOf("minit2iTokenizer!.encodePadded(");
     const miniLoopIdx = miniSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
     expect(miniEncodeIdx).toBeGreaterThan(-1);
     expect(miniLoopIdx).toBeGreaterThan(miniEncodeIdx);
-  });
-
-  it("preserves NITRO_EXAMPLE_PROMPTS as a string array matching NITRO_PROMPT_PRESETS", () => {
-    expect(NITRO_EXAMPLE_PROMPTS).toHaveLength(NITRO_PROMPT_PRESETS.length);
-    expect(NITRO_EXAMPLE_PROMPTS).toEqual(NITRO_PROMPT_PRESETS.map(p => p.prompt));
   });
 
   it("auto-randomizes seed when unlocked and reuses seed when locked", () => {
@@ -240,7 +237,7 @@ describe("GenerateWorkspace", () => {
   });
 
   it("toggles style chips cleanly on and off", () => {
-    expect(NITRO_STYLE_PRESETS.map(s => s.label)).toEqual([
+    expect(GENERATE_STYLE_PRESETS.map(s => s.label)).toEqual([
       "Photorealistic",
       "Watercolor",
       "Minimalist",
@@ -392,7 +389,7 @@ describe("GenerateWorkspace PNG parameter import and history reuse", () => {
       })
     });
 
-    const result = importPngParametersFromBytes(png, "minit2i-482910.png", "nitro-e");
+    const result = importPngParametersFromBytes(png, "minit2i-482910.png", "dreamlite2");
     expect(result.kind).toBe("imported");
     if (result.kind !== "imported") return;
 
@@ -410,28 +407,34 @@ describe("GenerateWorkspace PNG parameter import and history reuse", () => {
     });
   });
 
-  it("restores prompt, locked seed, supported steps, and Nitro-E model from a Kroma Studio Nitro-E PNG", () => {
+  it("restores prompt, locked seed, supported steps, and DreamLite2 model from a Kroma Studio DreamLite2 PNG", () => {
     const png = embedPngTextChunks(buildMinimalPng(), {
       parameters: formatAutomatic1111Parameters({
         prompt: "a ceramic teacup beside fresh lavender",
-        steps: 6,
+        steps: 4,
         seed: 12345,
         width: 512,
         height: 512,
-        model: NITRO_HF_REPO
+        model: DL2_HF_REPO
       })
     });
 
-    const result = importPngParametersFromBytes(png, "nitro-e-12345.png", "minit2i");
+    const result = importPngParametersFromBytes(png, "dreamlite2-12345.png", "minit2i");
     expect(result.kind).toBe("imported");
     if (result.kind !== "imported") return;
 
     expect(result.prompt).toBe("a ceramic teacup beside fresh lavender");
     expect(result.seed).toBe(12345);
     expect(result.seedLocked).toBe(true);
-    expect(result.steps).toBe(6);
-    expect(result.model).toBe("nitro-e");
+    expect(result.steps).toBe(4);
+    expect(result.model).toBe("dreamlite2");
     expect(result.skippedFields).toEqual([]);
+    expect(result.banner).toEqual({
+      tone: "success",
+      fileName: "dreamlite2-12345.png",
+      summary: "Prompt, Seed 12345 (locked), 4 steps, DreamLite2-mobile v2",
+      skipped: undefined
+    });
   });
 
   it("imports prompt and locked seed from an external Automatic1111 PNG while keeping current model and reporting skipped fields", () => {
@@ -458,16 +461,16 @@ describe("GenerateWorkspace PNG parameter import and history reuse", () => {
     expect(result.banner.skipped).toContain("steps (20)");
   });
 
-  it("imports supported Nitro-E steps from an external Automatic1111 PNG when Nitro-E is active", () => {
+  it("imports supported 4 steps from an external Automatic1111 PNG when DreamLite2 is active", () => {
     const png = embedPngTextChunks(buildMinimalPng(), {
-      parameters: "neon alley in rain\nSteps: 8, Seed: 777, Model: sd_xl_base_1.0"
+      parameters: "neon alley in rain\nSteps: 4, Seed: 777, Model: sd_xl_base_1.0"
     });
 
-    const result = importPngParametersFromBytes(png, "sdxl.png", "nitro-e");
+    const result = importPngParametersFromBytes(png, "sdxl.png", "dreamlite2");
     expect(result.kind).toBe("imported");
     if (result.kind !== "imported") return;
 
-    expect(result.steps).toBe(8);
+    expect(result.steps).toBe(4);
     expect(result.model).toBeUndefined();
     expect(result.skippedFields).toEqual(["model (sd_xl_base_1.0)"]);
   });
@@ -492,15 +495,15 @@ describe("GenerateWorkspace PNG parameter import and history reuse", () => {
 
   it("restores modelUsed alongside prompt, locked seed, and steps in resolveReuseHistoryItem", () => {
     const [item] = makeBatchHistory(1, "batch-reuse", 555);
-    item.modelUsed = "nitro-e";
-    item.steps = 8;
+    item.modelUsed = "dreamlite2";
+    item.steps = 4;
 
     expect(resolveReuseHistoryItem(item)).toEqual({
       prompt: item.prompt,
       seed: 555,
       seedLocked: true,
-      model: "nitro-e",
-      steps: 8
+      model: "dreamlite2",
+      steps: 4
     });
 
     item.modelUsed = "minit2i";

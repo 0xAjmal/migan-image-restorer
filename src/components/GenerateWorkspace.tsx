@@ -32,19 +32,19 @@ import {
   type GenerateModelId
 } from "../utils/minit2iConfig";
 import {
-  NITRO_ASSETS,
-  NITRO_HF_REPO,
-  NITRO_PROMPT_PRESETS,
-  NITRO_RESOLUTION,
-  NITRO_SCHEDULER,
-  NITRO_SEQ_LEN,
-  NITRO_STEP_OPTIONS,
-  NITRO_STYLE_PRESETS,
-  NITRO_TOTAL_BYTES,
+  DL2_ASSETS,
+  DL2_HF_REPO,
+  DL2_LICENSE,
+  DL2_MAX_PROMPT_TOKENS,
+  DL2_RESOLUTION,
+  DL2_SCHEDULER,
+  DL2_TOTAL_BYTES,
+  GENERATE_PROMPT_PRESETS,
+  GENERATE_STYLE_PRESETS,
+  estimatePromptTokens,
   hasStyleInPrompt,
   toggleStyleInPrompt
-} from "../utils/nitroConfig";
-import { estimatePromptTokens } from "../utils/nitroLut";
+} from "../utils/dreamlite2Config";
 import { formatPrimaryShortcut } from "../utils/platform";
 import {
   embedPngParametersBlob,
@@ -165,10 +165,10 @@ interface ActiveBatchState {
   currentVariationIndex: number;
 }
 
-export const NITRO_SEED_MAX = 1_000_000;
+export const GENERATE_SEED_MAX = 1_000_000;
 
 export function generateRandomSeed(randomFn: () => number = Math.random): number {
-  return Math.floor(randomFn() * NITRO_SEED_MAX);
+  return Math.floor(randomFn() * GENERATE_SEED_MAX);
 }
 
 export function resolveRunSeed(
@@ -223,14 +223,10 @@ export function resolveModelFromMetadata(
   if (normalized === MINIT2I_HF_REPO.toLowerCase()) {
     return { modelId: "minit2i", label: "MiniT2I-B-16-MF" };
   }
-  if (normalized === NITRO_HF_REPO.toLowerCase()) {
-    return { modelId: "nitro-e", label: "Nitro-E 512px" };
+  if (normalized === DL2_HF_REPO.toLowerCase()) {
+    return { modelId: "dreamlite2", label: "DreamLite2-mobile v2" };
   }
   return null;
-}
-
-function isSupportedNitroSteps(value: number): value is (typeof NITRO_STEP_OPTIONS)[number] {
-  return (NITRO_STEP_OPTIONS as readonly number[]).includes(value);
 }
 
 /**
@@ -300,17 +296,11 @@ export function importPngParametersFromBytes(
   const resolvedModel = resolveModelFromMetadata(parsed.model);
   const effectiveModel: GenerateModelId = resolvedModel ? resolvedModel.modelId : currentModel;
 
+  const supportedSteps = effectiveModel === "minit2i" ? MINIT2I_STEPS : DL2_SCHEDULER.steps;
   if (typeof parsed.steps === "number" && Number.isFinite(parsed.steps) && parsed.steps > 0) {
-    if (effectiveModel === "minit2i") {
-      if (parsed.steps === MINIT2I_STEPS) {
-        nextSteps = MINIT2I_STEPS;
-        importedFields.push(`${MINIT2I_STEPS} steps`);
-      } else {
-        skippedFields.push(`steps (${parsed.steps})`);
-      }
-    } else if (isSupportedNitroSteps(parsed.steps)) {
-      nextSteps = parsed.steps;
-      importedFields.push(`${parsed.steps} steps`);
+    if (parsed.steps === supportedSteps) {
+      nextSteps = supportedSteps;
+      importedFields.push(`${supportedSteps} steps`);
     } else {
       skippedFields.push(`steps (${parsed.steps})`);
     }
@@ -371,7 +361,7 @@ export function resolveReuseHistoryItem(item: GenerateHistoryItem): {
     seed: item.seed,
     seedLocked: true,
     model:
-      item.modelUsed === "minit2i" || item.modelUsed === "nitro-e"
+      item.modelUsed === "minit2i" || item.modelUsed === "dreamlite2"
         ? item.modelUsed
         : undefined,
     steps: typeof item.steps === "number" ? item.steps : undefined
@@ -422,10 +412,9 @@ export function GenerateWorkspace({
     : [];
 
   const [prompt, setPrompt] = useState<string>(
-    initialSelected?.prompt ?? NITRO_PROMPT_PRESETS[0].prompt
+    initialSelected?.prompt ?? GENERATE_PROMPT_PRESETS[0].prompt
   );
   const [model, setModel] = useState<GenerateModelId>(DEFAULT_GENERATE_MODEL);
-  const [steps, setSteps] = useState<number>(NITRO_SCHEDULER.steps);
   const [seed, setSeed] = useState<number>(() => initialSelected?.seed ?? generateRandomSeed());
   const [seedLocked, setSeedLocked] = useState<boolean>(false);
   const [variations, setVariations] = useState<VariationCount>(
@@ -442,7 +431,6 @@ export function GenerateWorkspace({
     initialBatchItems.length > 1 ? "grid" : "focus"
   );
   const [activeBatch, setActiveBatch] = useState<ActiveBatchState | null>(null);
-  const [preRunOovWords, setPreRunOovWords] = useState<string[]>([]);
   const [copyState, setCopyState] = useState<CopyFeedbackState>("idle");
   const [copyError, setCopyError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState<boolean>(false);
@@ -450,7 +438,6 @@ export function GenerateWorkspace({
 
   const workerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
-  const validateReqIdRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const pendingEncodingsRef = useRef<number>(0);
@@ -479,7 +466,7 @@ export function GenerateWorkspace({
   };
 
   const isMiniT2i = model === "minit2i";
-  const maxPromptTokens = isMiniT2i ? MINIT2I_PROMPT_LENGTH : NITRO_SEQ_LEN;
+  const maxPromptTokens = isMiniT2i ? MINIT2I_PROMPT_LENGTH : DL2_MAX_PROMPT_TOKENS;
   const tokenEstimate = useMemo(() => estimatePromptTokens(prompt, maxPromptTokens), [prompt, maxPromptTokens]);
   const submitShortcutLabel = useMemo(() => formatPrimaryShortcut("Enter"), []);
 
@@ -529,7 +516,7 @@ export function GenerateWorkspace({
 
   const ensureWorker = (): Worker => {
     if (!workerRef.current) {
-      const worker = new Worker(new URL("../worker/nitroWorker.ts", import.meta.url), {
+      const worker = new Worker(new URL("../worker/generateWorker.ts", import.meta.url), {
         type: "module"
       });
       worker.onmessage = (event: MessageEvent) => {
@@ -537,12 +524,6 @@ export function GenerateWorkspace({
         if (!msg || typeof msg !== "object") return;
 
         if (msg.type === "promptValidation") {
-          if (msg.requestId !== validateReqIdRef.current) return;
-          if (msg.available && Array.isArray(msg.unmatchedWords)) {
-            setPreRunOovWords(msg.unmatchedWords);
-          } else {
-            setPreRunOovWords([]);
-          }
           return;
         }
 
@@ -582,7 +563,7 @@ export function GenerateWorkspace({
         if (msg.type === "result") {
           const {
             requestId,
-            modelUsed = "nitro-e",
+            modelUsed = "minit2i",
             variationIndex = 0,
             variationTotal = 1,
             seed: resultSeed,
@@ -603,7 +584,7 @@ export function GenerateWorkspace({
           const batchSnapshot = activeBatchRef.current;
           const batchId = batchSnapshot?.id ?? `batch-${requestId}`;
           const promptSnapshot = batchSnapshot?.prompt ?? prompt.trim();
-          const stepsSnapshot = batchSnapshot?.steps ?? NITRO_SCHEDULER.steps;
+          const stepsSnapshot = batchSnapshot?.steps ?? DL2_SCHEDULER.steps;
           const recordedSeed =
             typeof resultSeed === "number" && Number.isFinite(resultSeed)
               ? Math.floor(resultSeed)
@@ -634,7 +615,7 @@ export function GenerateWorkspace({
               steps: stepsSnapshot,
               width,
               height,
-              modelUsed: modelUsed === "minit2i" ? "minit2i" : "nitro-e",
+              modelUsed: modelUsed === "dreamlite2" ? "dreamlite2" : "minit2i",
               engineUsed,
               vaeEngineUsed: vaeEngineUsed ?? engineUsed,
               ditMs: typeof ditMs === "number" ? ditMs : elapsedMs,
@@ -677,32 +658,12 @@ export function GenerateWorkspace({
         setRunning(false);
         setStatusMessage(null);
         setProgressPct(null);
-        setErrorMsg(err.message || "Nitro-E worker error.");
+        setErrorMsg(err.message || "Image generator worker error.");
       };
       workerRef.current = worker;
     }
     return workerRef.current;
   };
-
-  useEffect(() => {
-    if (running || typeof Worker === "undefined") return;
-    const trimmed = prompt.trim();
-    if (!trimmed || isMiniT2i) {
-      setPreRunOovWords([]);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      const requestId = validateReqIdRef.current + 1;
-      validateReqIdRef.current = requestId;
-      ensureWorker().postMessage({
-        type: "validatePrompt",
-        requestId,
-        prompt: trimmed,
-        model
-      });
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [prompt, running, model, isMiniT2i]);
 
   const handleGenerate = () => {
     if (running) return;
@@ -721,7 +682,7 @@ export function GenerateWorkspace({
     pendingEncodingsRef.current = 0;
     doneReceivedRef.current = false;
 
-    const activeSteps = isMiniT2i ? MINIT2I_STEPS : steps;
+    const activeSteps = isMiniT2i ? MINIT2I_STEPS : DL2_SCHEDULER.steps;
     const batch: ActiveBatchState = {
       id: `batch-${Date.now()}-${requestId}`,
       requestId,
@@ -743,7 +704,7 @@ export function GenerateWorkspace({
         ? `Starting ${variations} variations (Seeds ${baseSeed}–${baseSeed + variations - 1})...`
         : isMiniT2i
           ? "Starting MiniT2I-B-16-MF generator..."
-          : "Starting Nitro-E generator..."
+          : "Starting DreamLite2-mobile generator..."
     );
 
     ensureWorker().postMessage({
@@ -804,10 +765,6 @@ export function GenerateWorkspace({
     setSeedLocked(restored.seedLocked);
     if (restored.model) {
       setModel(restored.model);
-      setPreRunOovWords([]);
-    }
-    if (typeof restored.steps === "number") {
-      setSteps(restored.steps);
     }
   };
 
@@ -827,10 +784,6 @@ export function GenerateWorkspace({
         }
         if (result.model !== undefined) {
           setModel(result.model);
-          setPreRunOovWords([]);
-        }
-        if (result.steps !== undefined) {
-          setSteps(result.steps);
         }
         setErrorMsg(null);
       }
@@ -924,26 +877,26 @@ export function GenerateWorkspace({
 
   const handleDownload = async () => {
     if (!selectedItem) return;
-    const isItemMiniT2i = selectedItem.modelUsed === "minit2i";
+    const isItemDl2 = selectedItem.modelUsed === "dreamlite2";
     const exportBlob = await embedPngParametersBlob(selectedItem.blob, {
       prompt: selectedItem.prompt,
-      steps: selectedItem.steps ?? (isItemMiniT2i ? MINIT2I_STEPS : NITRO_SCHEDULER.steps),
+      steps: selectedItem.steps ?? (isItemDl2 ? DL2_SCHEDULER.steps : MINIT2I_STEPS),
       seed: selectedItem.seed,
       width: selectedItem.width,
       height: selectedItem.height,
-      model: isItemMiniT2i ? MINIT2I_HF_REPO : NITRO_HF_REPO
+      model: isItemDl2 ? DL2_HF_REPO : MINIT2I_HF_REPO
     });
     const url = URL.createObjectURL(exportBlob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${isItemMiniT2i ? "minit2i" : "nitro-e"}-${selectedItem.seed}.png`;
+    a.download = `${isItemDl2 ? "dreamlite2" : "minit2i"}-${selectedItem.seed}.png`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleHandoff = (targetTab: GenerateHandoffTab) => {
     if (!selectedItem) return;
-    const prefix = selectedItem.modelUsed === "minit2i" ? "minit2i" : "nitro-e";
+    const prefix = selectedItem.modelUsed === "dreamlite2" ? "dreamlite2" : "minit2i";
     const file = new File([selectedItem.blob], `${prefix}-${selectedItem.seed}.png`, {
       type: "image/png"
     });
@@ -988,12 +941,12 @@ export function GenerateWorkspace({
     if (!selectedItem) {
       return isMiniT2i
         ? `First run downloads ${formatCacheSize(MINIT2I_TOTAL_BYTES)} from ${MINIT2I_HF_REPO} (SHA-256 verified)`
-        : `First run downloads ${formatCacheSize(NITRO_TOTAL_BYTES)} from ${NITRO_HF_REPO} (SHA-256 verified)`;
+        : `First run downloads ${formatCacheSize(DL2_TOTAL_BYTES)} from ${DL2_HF_REPO} (SHA-256 verified · ${DL2_LICENSE})`;
     }
     const baseStats =
-      selectedItem.modelUsed === "minit2i"
-        ? `Active: Seed ${selectedItem.seed} · Total: ${(selectedItem.elapsedMs / 1000).toFixed(2)}s (${selectedItem.engineUsed.toUpperCase()}) · FLAN-T5-Large · ${selectedItem.matchedTokens} tokens`
-        : `Active: Seed ${selectedItem.seed} · DiT: ${(selectedItem.ditMs / 1000).toFixed(1)}s (${selectedItem.engineUsed.toUpperCase()}) · Decode: ${(selectedItem.decodeMs / 1000).toFixed(1)}s (${selectedItem.vaeEngineUsed.toUpperCase()}) · ${selectedItem.matchedTokens} LUT tokens (${selectedItem.matchedWholeWords} whole-word)`;
+      selectedItem.modelUsed === "dreamlite2"
+        ? `Active: Seed ${selectedItem.seed} · DiT: ${(selectedItem.ditMs / 1000).toFixed(1)}s (${selectedItem.engineUsed.toUpperCase()}) · Decode: ${(selectedItem.decodeMs / 1000).toFixed(1)}s (${selectedItem.vaeEngineUsed.toUpperCase()}) · Qwen3.5-0.8B · ${selectedItem.matchedTokens} tokens`
+        : `Active: Seed ${selectedItem.seed} · Total: ${(selectedItem.elapsedMs / 1000).toFixed(2)}s (${selectedItem.engineUsed.toUpperCase()}) · FLAN-T5-Large · ${selectedItem.matchedTokens} tokens`;
     if (batchItems.length > 1) {
       return `${batchItems.length} variations · ${baseStats}`;
     }
@@ -1005,11 +958,11 @@ export function GenerateWorkspace({
       <div className="studio-main">
         <div className="canvas-frame">
           <div className="canvas-head">
-            <span>{isMiniT2i ? "GENERATE · MINIT2I 512PX" : "GENERATE · NITRO-E 512PX"}</span>
+            <span>{isMiniT2i ? "GENERATE · MINIT2I 512PX" : "GENERATE · DREAMLITE2 512PX"}</span>
             <div className="head-right">
               <span>
-                {NITRO_RESOLUTION} × {NITRO_RESOLUTION} ·{" "}
-                {isMiniT2i ? `${MINIT2I_STEPS} steps MeanFlow` : `${steps} steps`} · On-device
+                {DL2_RESOLUTION} × {DL2_RESOLUTION} ·{" "}
+                {isMiniT2i ? `${MINIT2I_STEPS} steps MeanFlow` : `${DL2_SCHEDULER.steps} steps CFG-free`} · On-device
               </span>
               {canShowGrid && (
                 <div
@@ -1222,12 +1175,12 @@ export function GenerateWorkspace({
                       <div className="generate-empty-title">
                         {isMiniT2i
                           ? "On-device MiniT2I Generator"
-                          : "On-device Nitro-E Generator"}
+                          : "On-device DreamLite2-mobile Generator"}
                       </div>
                       <div>
                         {isMiniT2i
                           ? "Generates 512×512 images locally in a single 4-step MeanFlow graph with a real FLAN-T5-Large text encoder (~314 MB, MIT, no VAE)."
-                          : "Generates 512×512 images locally using a 4-step DiT (Q4) and compact 10.5 MB BoPTW lookup table instead of the 2.4 GB text encoder."}
+                          : "Higher-quality 4-step CFG-free generator using GPTQ 4-bit Qwen3.5-0.8B, 0.39B hybrid DiT, and TAEF2 FP16 decoder (~656 MB, English-only, non-commercial CC BY-NC 4.0)."}
                       </div>
                       <div className="generate-empty-drop-hint">
                         <p className="generate-empty-drop-text">
@@ -1402,13 +1355,8 @@ export function GenerateWorkspace({
                 Prompt exceeds {tokenEstimate.maxTokens} tokens; trailing tokens will be truncated.
               </div>
             )}
-            {!isMiniT2i && preRunOovWords.length > 0 && (
-              <div className="gen-prompt-warning" role="status">
-                Skipped OOV: {preRunOovWords.slice(0, 6).join(", ")}
-              </div>
-            )}
             <div className="tool-pills tool-pills-2">
-              {NITRO_PROMPT_PRESETS.map(preset => (
+              {GENERATE_PROMPT_PRESETS.map(preset => (
                 <button
                   key={preset.id}
                   type="button"
@@ -1424,7 +1372,7 @@ export function GenerateWorkspace({
             <div className="gen-styles-group">
               <div className="gen-styles-label">STYLES</div>
               <div className="gen-style-chips" role="group" aria-label="Prompt styles">
-                {NITRO_STYLE_PRESETS.map(style => {
+                {GENERATE_STYLE_PRESETS.map(style => {
                   const active = hasStyleInPrompt(prompt, style.suffix);
                   return (
                     <button
@@ -1454,12 +1402,11 @@ export function GenerateWorkspace({
                 onChange={e => {
                   const next = e.target.value as GenerateModelId;
                   setModel(next);
-                  setPreRunOovWords([]);
                 }}
                 disabled={running}
               >
-                <option value="minit2i">MiniT2I-B-16-MF (Default · ~314 MB)</option>
-                <option value="nitro-e">Nitro-E 512px (Backup · ~605 MB)</option>
+                <option value="minit2i">MiniT2I-B-16-MF (Default · ~314 MB · MIT)</option>
+                <option value="dreamlite2">DreamLite2-mobile v2 (HQ Backup · ~656 MB · NC)</option>
               </select>
             </label>
             <label className="slider-field">
@@ -1471,7 +1418,7 @@ export function GenerateWorkspace({
                 disabled={running}
               >
                 <option value="webgpu">
-                  {isMiniT2i ? "WebGPU (recommended)" : "WebGPU (DiT + MP16 decoder)"}
+                  {isMiniT2i ? "WebGPU (recommended)" : "WebGPU (Qwen3.5 + DiT + TAEF2)"}
                 </option>
                 <option value="wasm">WASM (CPU fallback)</option>
               </select>
@@ -1497,30 +1444,11 @@ export function GenerateWorkspace({
                 ))}
               </div>
             </div>
-            {!isMiniT2i && (
-              <div className="slider-field">
-                <span>Sampling Steps ({steps})</span>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "6px" }}>
-                  {NITRO_STEP_OPTIONS.map(opt => (
-                    <button
-                      key={opt}
-                      type="button"
-                      className={steps === opt ? "primary small-btn" : "subtle small-btn"}
-                      aria-pressed={steps === opt}
-                      disabled={running}
-                      onClick={() => setSteps(opt)}
-                    >
-                      {opt} steps
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
             <div className="slider-field">
-              <label htmlFor="nitro-seed-input">Seed</label>
+              <label htmlFor="generate-seed-input">Seed</label>
               <div className="gen-seed-row">
                 <input
-                  id="nitro-seed-input"
+                  id="generate-seed-input"
                   type="number"
                   value={seed}
                   onChange={e => handleSeedInputChange(e.target.value)}
@@ -1582,7 +1510,7 @@ export function GenerateWorkspace({
             <div style={{ fontSize: "11px", color: "var(--text-muted)", lineHeight: 1.4 }}>
               {isMiniT2i
                 ? "Fixed 4-step MeanFlow · FLAN-T5-Large · guidance 12 · MIT license."
-                : "Nitro-E is CFG-distilled (guidance_scale = 0), so negative prompts have no effect."}
+                : "Fixed 4-step CFG-free · GPTQ Q4 Qwen3.5-0.8B + 0.39B DiT · Non-commercial (CC BY-NC 4.0) · English only."}
             </div>
           </div>
 
@@ -1600,12 +1528,12 @@ export function GenerateWorkspace({
                 </>
               ) : (
                 <>
-                  <div>• {NITRO_ASSETS.dit.label}</div>
-                  <div>• {NITRO_ASSETS.vae.label}</div>
-                  <div>• {NITRO_ASSETS.lutBin.label}</div>
-                  <div>• {NITRO_ASSETS.tokenizer.label}</div>
+                  <div>• {DL2_ASSETS.textEncoderWeights.label}</div>
+                  <div>• {DL2_ASSETS.transformerWeights.label}</div>
+                  <div>• {DL2_ASSETS.vaeDecoder.label}</div>
+                  <div>• {DL2_ASSETS.tokenizer.label}</div>
                   <div className="generate-bundle-cache">
-                    Cached locally: {formatCacheSize(NITRO_TOTAL_BYTES)}
+                    Cached locally: {formatCacheSize(DL2_TOTAL_BYTES)}
                   </div>
                 </>
               )}
