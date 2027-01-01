@@ -64,7 +64,7 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("10 / 256 tokens");
     expect(html).toContain('aria-label="Generation model"');
     expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB · MIT)");
-    expect(html).toContain("DreamLite2-mobile v2 (HQ Backup · ~656 MB · NC)");
+    expect(html).toContain("DreamLite2-mobile (HQ Backup · ~727 MB · NC)");
     expect(html).toContain("Pine Greenhouse");
     expect(html).toContain("Sunset Lighthouse");
     expect(html).toContain("Lavender Teacup");

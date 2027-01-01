@@ -189,7 +189,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~5.9 MB",
     label: "DreamLite2 Text Encoder Graph (~5.9 MB)",
     ...modelManifest.dl2TextEncoder,
-    maxBytes: 5_911_621
+    maxBytes: 5_916_245
   },
   dl2Transformer: {
     key: "dl2Transformer",
@@ -201,7 +201,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     approxSize: "~2.1 MB",
     label: "DreamLite2 DiT Graph (~2.1 MB)",
     ...modelManifest.dl2Transformer,
-    maxBytes: 2_062_928
+    maxBytes: 2_062_974
   },
   dl2VaeDecoder: {
     key: "dl2VaeDecoder",
