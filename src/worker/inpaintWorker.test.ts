@@ -2713,7 +2713,7 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
     });
 
     vi.spyOn(crypto.subtle, "digest").mockImplementation(async () => {
-      return hexToBytes(MODEL_CATALOG.nitroDit.sha256).buffer;
+      return hexToBytes(MODEL_CATALOG.dl2TextEncoder.sha256).buffer;
     });
 
     const requestedUrls: string[] = [];
@@ -2748,17 +2748,17 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
         type: "prefetchModel",
         requestId: 102,
         ortPath: "https://example.test/ort/",
-        modelKey: "nitroDit"
+        modelKey: "dl2TextEncoder"
       }
     } as MessageEvent);
 
-    expect(requestedUrls).toEqual([MODEL_CATALOG.nitroDit.url]);
+    expect(requestedUrls).toEqual([MODEL_CATALOG.dl2TextEncoder.url]);
     expect(cachePut).toHaveBeenCalledTimes(1);
-    expect(cachePut.mock.calls[0][0]).toBe(MODEL_CATALOG.nitroDit.url);
+    expect(cachePut.mock.calls[0][0]).toBe(MODEL_CATALOG.dl2TextEncoder.url);
     expect(posted).toContainEqual({
       type: "modelPrefetched",
       requestId: 102,
-      modelKey: "nitroDit",
+      modelKey: "dl2TextEncoder",
       sizeBytes: payload.byteLength
     });
   });

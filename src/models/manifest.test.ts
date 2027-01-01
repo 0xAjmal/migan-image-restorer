@@ -14,8 +14,9 @@ const REQUIRED_MODELS = [
   "samDecoder",
   "colorize",
   "depth",
-  "nitroDit",
-  "nitroVae"
+  "dl2TextEncoder",
+  "dl2Transformer",
+  "dl2VaeDecoder"
 ] as const;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
@@ -47,7 +48,8 @@ describe("model manifest", () => {
       }
     }
 
-    expect(manifest.nitroDit.remoteOnly).toBe(true);
-    expect(manifest.nitroVae.remoteOnly).toBe(true);
+    expect(manifest.dl2TextEncoder.remoteOnly).toBe(true);
+    expect(manifest.dl2Transformer.remoteOnly).toBe(true);
+    expect(manifest.dl2VaeDecoder.remoteOnly).toBe(true);
   });
 });
