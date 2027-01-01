@@ -93,7 +93,9 @@ export async function resetWorkerStateForTesting(activeRequestId = 1): Promise<v
   minit2iTokenizer = null;
   minit2iWebGpuFailed = false;
   dl2Tokenizer = null;
-  dl2WebGpuFailed = false;
+  dl2TeWebGpuFailed = false;
+  dl2DitWebGpuFailed = false;
+  dl2VaeWebGpuFailed = false;
   await releaseDl2Sessions();
   await releaseMiniT2iSession();
 }
@@ -147,7 +149,34 @@ let dl2DitSession: ort.InferenceSession | null = null;
 let dl2DitEngine: InferenceEngine | null = null;
 let dl2VaeSession: ort.InferenceSession | null = null;
 let dl2VaeEngine: InferenceEngine | null = null;
-let dl2WebGpuFailed = false;
+let dl2TeWebGpuFailed = false;
+let dl2DitWebGpuFailed = false;
+let dl2VaeWebGpuFailed = false;
+
+/**
+ * Runs a stage operation on the active engine; if it fails at runtime on WebGPU
+ * (and is not cancelled), rebuilds only that stage on WASM and retries once.
+ */
+export async function runWithWebGpuFallback<T>(params: {
+  activeEngine: InferenceEngine;
+  shouldAbort: () => boolean;
+  runPrimary: () => Promise<T>;
+  onFallback: () => Promise<void>;
+  runWasmRetry: () => Promise<T>;
+}): Promise<{ result: T; engineUsed: InferenceEngine }> {
+  try {
+    return { result: await params.runPrimary(), engineUsed: params.activeEngine };
+  } catch (err) {
+    if (params.activeEngine !== "webgpu" || params.shouldAbort()) {
+      throw err;
+    }
+    await params.onFallback();
+    if (params.shouldAbort()) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    return { result: await params.runWasmRetry(), engineUsed: "wasm" };
+  }
+}
 
 function isCancelled(requestId: number): boolean {
   return cancelledRequestIds.has(requestId) || latestGenerateRequestId !== requestId;
@@ -834,236 +863,330 @@ async function handleMiniT2iGenerate(
   });
 }
 
+async function loadDl2TeSession(
+  requestId: number,
+  targetEngine: InferenceEngine,
+  options?: { loadTokenizer?: boolean }
+): Promise<InferenceEngine> {
+  if (dl2TeSession) {
+    await dl2TeSession.release().catch(() => undefined);
+    dl2TeSession = null;
+    dl2TeEngine = null;
+  }
+
+  const teProgressTracker = createDownloadProgressTracker({
+    emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+  });
+
+  const [tokBuf, teGraph, teWeights] = await runConcurrentBatch(
+    requestId,
+    (signal) =>
+      [
+        options?.loadTokenizer && !dl2Tokenizer
+          ? fetchAndCacheAsset(DL2_ASSETS.tokenizer, requestId, {
+              allowSessionVerifiedSkip: true,
+              progressTracker: teProgressTracker,
+              signal
+            })
+          : Promise.resolve<ArrayBuffer | null>(null),
+        fetchAndCacheAsset(DL2_ASSETS.textEncoderGraph, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker: teProgressTracker,
+          signal
+        }),
+        fetchAndCacheAsset(DL2_ASSETS.textEncoderWeights, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker: teProgressTracker,
+          signal
+        })
+      ] as const
+  );
+
+  if (tokBuf) {
+    const tokJson = JSON.parse(new TextDecoder("utf-8").decode(tokBuf)) as QwenTokenizerJson;
+    dl2Tokenizer = new QwenBpeTokenizer(tokJson);
+  }
+
+  if (isCancelled(requestId)) {
+    throw new DOMException("Generation cancelled", "AbortError");
+  }
+
+  postProgress(
+    requestId,
+    "loading",
+    `Loading Qwen3.5-0.8B text encoder (${targetEngine.toUpperCase()})...`,
+    null
+  );
+  const created = await createSessionWithFallback(
+    teGraph,
+    targetEngine,
+    "DreamLite2 Text Encoder",
+    {
+      externalData: { path: "text_encoder.onnx.data", data: teWeights },
+      graphOptimizationLevel: "all"
+    }
+  );
+  if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+    dl2TeWebGpuFailed = true;
+  }
+  dl2TeSession = created.session;
+  dl2TeEngine = created.actualEngine;
+  return created.actualEngine;
+}
+
+async function loadDl2DitSession(
+  requestId: number,
+  targetEngine: InferenceEngine,
+  options?: { prefetchVae?: boolean }
+): Promise<{ actualEngine: InferenceEngine; prefetchedVaeBuf: ArrayBuffer | null }> {
+  if (dl2DitSession) {
+    await dl2DitSession.release().catch(() => undefined);
+    dl2DitSession = null;
+    dl2DitEngine = null;
+  }
+
+  const ditProgressTracker = createDownloadProgressTracker({
+    emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+  });
+
+  const [ditGraph, ditWeights] = await runConcurrentBatch(
+    requestId,
+    (signal) =>
+      [
+        fetchAndCacheAsset(DL2_ASSETS.transformerGraph, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker: ditProgressTracker,
+          signal
+        }),
+        fetchAndCacheAsset(DL2_ASSETS.transformerWeights, requestId, {
+          allowSessionVerifiedSkip: true,
+          progressTracker: ditProgressTracker,
+          signal
+        })
+      ] as const
+  );
+
+  if (isCancelled(requestId)) {
+    throw new DOMException("Generation cancelled", "AbortError");
+  }
+
+  postProgress(
+    requestId,
+    "loading",
+    `Loading DreamLite2 DiT (${targetEngine.toUpperCase()})...`,
+    null
+  );
+
+  if (options?.prefetchVae) {
+    const vaeProgressTracker = createDownloadProgressTracker({
+      emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+    });
+    let createdDit: { session: ort.InferenceSession; actualEngine: InferenceEngine } | null = null;
+    let vaeBuf: ArrayBuffer;
+    try {
+      // Use "basic" optimization level to avoid ORT SimplifiedLayerNormFusion bug on this graph.
+      const [created, fetchedVaeBuf] = await runConcurrentBatch(
+        requestId,
+        (signal) =>
+          [
+            createSessionWithFallback(ditGraph, targetEngine, "DreamLite2 DiT", {
+              externalData: { path: "transformer.onnx.data", data: ditWeights },
+              graphOptimizationLevel: "basic"
+            }).then((res) => {
+              createdDit = res;
+              return res;
+            }),
+            fetchAndCacheAsset(DL2_ASSETS.vaeDecoder, requestId, {
+              allowSessionVerifiedSkip: true,
+              progressTracker: vaeProgressTracker,
+              signal
+            })
+          ] as const
+      );
+      createdDit = created;
+      vaeBuf = fetchedVaeBuf;
+    } catch (err) {
+      if (createdDit) {
+        const orphan = createdDit as {
+          session: ort.InferenceSession;
+          actualEngine: InferenceEngine;
+        };
+        if (isCancelled(requestId)) {
+          await orphan.session.release().catch(() => undefined);
+        } else {
+          if (targetEngine === "webgpu" && orphan.actualEngine === "wasm") {
+            dl2DitWebGpuFailed = true;
+          }
+          dl2DitSession = orphan.session;
+          dl2DitEngine = orphan.actualEngine;
+        }
+      }
+      throw err;
+    }
+    if (targetEngine === "webgpu" && createdDit.actualEngine === "wasm") {
+      dl2DitWebGpuFailed = true;
+    }
+    dl2DitSession = createdDit.session;
+    dl2DitEngine = createdDit.actualEngine;
+    return { actualEngine: createdDit.actualEngine, prefetchedVaeBuf: vaeBuf };
+  }
+
+  // Use "basic" optimization level to avoid ORT SimplifiedLayerNormFusion bug on this graph.
+  const created = await createSessionWithFallback(ditGraph, targetEngine, "DreamLite2 DiT", {
+    externalData: { path: "transformer.onnx.data", data: ditWeights },
+    graphOptimizationLevel: "basic"
+  });
+  if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+    dl2DitWebGpuFailed = true;
+  }
+  dl2DitSession = created.session;
+  dl2DitEngine = created.actualEngine;
+  return { actualEngine: created.actualEngine, prefetchedVaeBuf: null };
+}
+
+async function loadDl2VaeSession(
+  requestId: number,
+  targetEngine: InferenceEngine,
+  allowSessionVerifiedSkip = true,
+  prefetchedVaeBuf: ArrayBuffer | null = null
+): Promise<InferenceEngine> {
+  if (dl2VaeSession) {
+    await dl2VaeSession.release().catch(() => undefined);
+    dl2VaeSession = null;
+    dl2VaeEngine = null;
+  }
+  const vaeBuf =
+    prefetchedVaeBuf ??
+    (await fetchAndCacheAsset(DL2_ASSETS.vaeDecoder, requestId, {
+      allowSessionVerifiedSkip
+    }));
+  postProgress(
+    requestId,
+    "loading",
+    `Loading TAEF2 FP16 decoder (${targetEngine.toUpperCase()})...`,
+    null
+  );
+  const created = await createSessionWithFallback(
+    vaeBuf,
+    targetEngine,
+    "TAEF2 FP16 Decoder",
+    { graphOptimizationLevel: "all" }
+  );
+  if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+    dl2VaeWebGpuFailed = true;
+  }
+  dl2VaeSession = created.session;
+  dl2VaeEngine = created.actualEngine;
+  return created.actualEngine;
+}
+
 export async function ensureDl2Sessions(
   requestId: number,
   preferredEngine: InferenceEngine
 ): Promise<InferenceEngine> {
   await releaseMiniT2iSession();
 
-  const targetEngine: InferenceEngine =
-    preferredEngine === "webgpu" && dl2WebGpuFailed ? "wasm" : preferredEngine;
-  let effectiveEngine: InferenceEngine = targetEngine;
+  const teTarget: InferenceEngine =
+    preferredEngine === "webgpu" && dl2TeWebGpuFailed ? "wasm" : preferredEngine;
+  if (!dl2TeSession || dl2TeEngine !== teTarget) {
+    await loadDl2TeSession(requestId, teTarget, { loadTokenizer: true });
+  } else if (!dl2Tokenizer) {
+    const tokBuf = await fetchAndCacheAsset(DL2_ASSETS.tokenizer, requestId, {
+      allowSessionVerifiedSkip: true
+    });
+    const tokJson = JSON.parse(new TextDecoder("utf-8").decode(tokBuf)) as QwenTokenizerJson;
+    dl2Tokenizer = new QwenBpeTokenizer(tokJson);
+  }
+
+  const ditTarget: InferenceEngine =
+    preferredEngine === "webgpu" && dl2DitWebGpuFailed ? "wasm" : preferredEngine;
+  const vaeTarget: InferenceEngine =
+    preferredEngine === "webgpu" && dl2VaeWebGpuFailed ? "wasm" : preferredEngine;
+
   let prefetchedVaeBuf: ArrayBuffer | null = null;
-
-  if (!dl2TeSession || dl2TeEngine !== targetEngine) {
-    if (dl2TeSession) {
-      await dl2TeSession.release().catch(() => undefined);
-      dl2TeSession = null;
-      dl2TeEngine = null;
-    }
-
-    const teProgressTracker = createDownloadProgressTracker({
-      emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+  if (!dl2DitSession || dl2DitEngine !== ditTarget) {
+    const shouldPrefetchVae = !dl2VaeSession || dl2VaeEngine !== vaeTarget;
+    const ditResult = await loadDl2DitSession(requestId, ditTarget, {
+      prefetchVae: shouldPrefetchVae
     });
-
-    const [tokBuf, teGraph, teWeights] = await runConcurrentBatch(
-      requestId,
-      (signal) =>
-        [
-          !dl2Tokenizer
-            ? fetchAndCacheAsset(DL2_ASSETS.tokenizer, requestId, {
-                allowSessionVerifiedSkip: true,
-                progressTracker: teProgressTracker,
-                signal
-              })
-            : Promise.resolve<ArrayBuffer | null>(null),
-          fetchAndCacheAsset(DL2_ASSETS.textEncoderGraph, requestId, {
-            allowSessionVerifiedSkip: true,
-            progressTracker: teProgressTracker,
-            signal
-          }),
-          fetchAndCacheAsset(DL2_ASSETS.textEncoderWeights, requestId, {
-            allowSessionVerifiedSkip: true,
-            progressTracker: teProgressTracker,
-            signal
-          })
-        ] as const
-    );
-
-    if (tokBuf) {
-      const tokJson = JSON.parse(new TextDecoder("utf-8").decode(tokBuf)) as QwenTokenizerJson;
-      dl2Tokenizer = new QwenBpeTokenizer(tokJson);
-    }
-
-    if (isCancelled(requestId)) {
-      throw new DOMException("Generation cancelled", "AbortError");
-    }
-
-    postProgress(
-      requestId,
-      "loading",
-      `Loading Qwen3.5-0.8B text encoder (${targetEngine.toUpperCase()})...`,
-      null
-    );
-    const created = await createSessionWithFallback(
-      teGraph,
-      targetEngine,
-      "DreamLite2 Text Encoder",
-      {
-        externalData: { path: "text_encoder.onnx.data", data: teWeights },
-        graphOptimizationLevel: "all"
-      }
-    );
-    if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
-      dl2WebGpuFailed = true;
-    }
-    dl2TeSession = created.session;
-    dl2TeEngine = created.actualEngine;
-    effectiveEngine = created.actualEngine;
-  } else {
-    if (!dl2Tokenizer) {
-      const tokBuf = await fetchAndCacheAsset(DL2_ASSETS.tokenizer, requestId, {
-        allowSessionVerifiedSkip: true
-      });
-      const tokJson = JSON.parse(new TextDecoder("utf-8").decode(tokBuf)) as QwenTokenizerJson;
-      dl2Tokenizer = new QwenBpeTokenizer(tokJson);
-    }
-    if (dl2TeEngine) {
-      effectiveEngine = dl2TeEngine;
-    }
+    prefetchedVaeBuf = ditResult.prefetchedVaeBuf;
   }
 
-  if (!dl2DitSession || dl2DitEngine !== effectiveEngine) {
-    if (dl2DitSession) {
-      await dl2DitSession.release().catch(() => undefined);
-      dl2DitSession = null;
-      dl2DitEngine = null;
-    }
+  if (!dl2VaeSession || dl2VaeEngine !== vaeTarget) {
+    await loadDl2VaeSession(requestId, vaeTarget, true, prefetchedVaeBuf);
+  }
 
-    const ditProgressTracker = createDownloadProgressTracker({
-      emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
+  return dl2DitEngine ?? ditTarget;
+}
+
+async function runDl2TextEncoder(
+  encoded: { ids: BigInt64Array; mask: BigInt64Array; tokenCount: number }
+): Promise<ReturnType<typeof sliceAndPadDl2Embeddings>> {
+  const idsTensor = new ort.Tensor("int64", encoded.ids, [1, DL2_TE_SEQ_LEN]);
+  const maskTensor = new ort.Tensor("int64", encoded.mask, [1, DL2_TE_SEQ_LEN]);
+  let hsTensor: ort.Tensor | undefined;
+  try {
+    const teOut = await dl2TeSession!.run({
+      input_ids: idsTensor,
+      attention_mask: maskTensor
     });
-
-    const [ditGraph, ditWeights] = await runConcurrentBatch(
-      requestId,
-      (signal) =>
-        [
-          fetchAndCacheAsset(DL2_ASSETS.transformerGraph, requestId, {
-            allowSessionVerifiedSkip: true,
-            progressTracker: ditProgressTracker,
-            signal
-          }),
-          fetchAndCacheAsset(DL2_ASSETS.transformerWeights, requestId, {
-            allowSessionVerifiedSkip: true,
-            progressTracker: ditProgressTracker,
-            signal
-          })
-        ] as const
+    hsTensor = teOut.last_hidden_state ?? teOut[dl2TeSession!.outputNames[0]];
+    const hsData = (await hsTensor.getData()) as Float32Array;
+    return sliceAndPadDl2Embeddings(
+      hsData,
+      encoded.tokenCount,
+      DL2_TE_SEQ_LEN,
+      DL2_DIT_SEQ_LEN,
+      DL2_HIDDEN_DIM,
+      DL2_DROP_INDEX
     );
-
-    if (isCancelled(requestId)) {
-      throw new DOMException("Generation cancelled", "AbortError");
-    }
-
-    postProgress(
-      requestId,
-      "loading",
-      `Loading DreamLite2 DiT (${effectiveEngine.toUpperCase()})...`,
-      null
-    );
-
-    const shouldPrefetchVae = !dl2VaeSession || dl2VaeEngine !== effectiveEngine;
-    if (shouldPrefetchVae) {
-      const vaeProgressTracker = createDownloadProgressTracker({
-        emit: (message, pct) => postProgress(requestId, "downloading", message, pct)
-      });
-      let createdDit: { session: ort.InferenceSession; actualEngine: InferenceEngine } | null = null;
-      let vaeBuf: ArrayBuffer;
-      try {
-        // Use "basic" optimization level to avoid ORT SimplifiedLayerNormFusion bug on this graph.
-        const [created, fetchedVaeBuf] = await runConcurrentBatch(
-          requestId,
-          (signal) =>
-            [
-              createSessionWithFallback(ditGraph, effectiveEngine, "DreamLite2 DiT", {
-                externalData: { path: "transformer.onnx.data", data: ditWeights },
-                graphOptimizationLevel: "basic"
-              }).then((res) => {
-                createdDit = res;
-                return res;
-              }),
-              fetchAndCacheAsset(DL2_ASSETS.vaeDecoder, requestId, {
-                allowSessionVerifiedSkip: true,
-                progressTracker: vaeProgressTracker,
-                signal
-              })
-            ] as const
-        );
-        createdDit = created;
-        vaeBuf = fetchedVaeBuf;
-      } catch (err) {
-        if (createdDit) {
-          const orphan = createdDit as {
-            session: ort.InferenceSession;
-            actualEngine: InferenceEngine;
-          };
-          if (isCancelled(requestId)) {
-            await orphan.session.release().catch(() => undefined);
-          } else {
-            if (effectiveEngine === "webgpu" && orphan.actualEngine === "wasm") {
-              dl2WebGpuFailed = true;
-            }
-            dl2DitSession = orphan.session;
-            dl2DitEngine = orphan.actualEngine;
-          }
-        }
-        throw err;
-      }
-      if (effectiveEngine === "webgpu" && createdDit.actualEngine === "wasm") {
-        dl2WebGpuFailed = true;
-      }
-      dl2DitSession = createdDit.session;
-      dl2DitEngine = createdDit.actualEngine;
-      effectiveEngine = createdDit.actualEngine;
-      prefetchedVaeBuf = vaeBuf;
-    } else {
-      // Use "basic" optimization level to avoid ORT SimplifiedLayerNormFusion bug on this graph.
-      const created = await createSessionWithFallback(
-        ditGraph,
-        effectiveEngine,
-        "DreamLite2 DiT",
-        {
-          externalData: { path: "transformer.onnx.data", data: ditWeights },
-          graphOptimizationLevel: "basic"
-        }
-      );
-      if (effectiveEngine === "webgpu" && created.actualEngine === "wasm") {
-        dl2WebGpuFailed = true;
-      }
-      dl2DitSession = created.session;
-      dl2DitEngine = created.actualEngine;
-      effectiveEngine = created.actualEngine;
-    }
+  } finally {
+    idsTensor.dispose();
+    maskTensor.dispose();
+    hsTensor?.dispose();
   }
+}
 
-  if (!dl2VaeSession || dl2VaeEngine !== effectiveEngine) {
-    if (dl2VaeSession) {
-      await dl2VaeSession.release().catch(() => undefined);
-      dl2VaeSession = null;
-      dl2VaeEngine = null;
-    }
-    const vaeBuf =
-      prefetchedVaeBuf ??
-      (await fetchAndCacheAsset(DL2_ASSETS.vaeDecoder, requestId, {
-        allowSessionVerifiedSkip: true
-      }));
-    postProgress(
-      requestId,
-      "loading",
-      `Loading TAEF2 FP16 decoder (${effectiveEngine.toUpperCase()})...`,
-      null
-    );
-    const created = await createSessionWithFallback(
-      vaeBuf,
-      effectiveEngine,
-      "TAEF2 FP16 Decoder",
-      { graphOptimizationLevel: "all" }
-    );
-    dl2VaeSession = created.session;
-    dl2VaeEngine = created.actualEngine;
+async function runDl2DitStep(
+  latents: Float32Array,
+  tVal: number,
+  encHiddenTensor: ort.Tensor,
+  encMaskTensor: ort.Tensor
+): Promise<Float32Array> {
+  const [b, c, h, w] = DL2_LATENT_SHAPE;
+  const latentTensor = new ort.Tensor("float32", latents, [b, c, h, w]);
+  const timestepTensor = new ort.Tensor("float32", new Float32Array([tVal]), [1]);
+  let outTensor: ort.Tensor | undefined;
+  try {
+    const outputs = await dl2DitSession!.run({
+      hidden_states: latentTensor,
+      encoder_hidden_states: encHiddenTensor,
+      timestep: timestepTensor,
+      encoder_attention_mask: encMaskTensor
+    });
+    outTensor = outputs.velocity ?? outputs[dl2DitSession!.outputNames[0]];
+    const velocity = (await outTensor.getData()) as Float32Array;
+    return velocity.slice();
+  } finally {
+    latentTensor.dispose();
+    timestepTensor.dispose();
+    outTensor?.dispose();
   }
+}
 
-  return effectiveEngine;
+async function runDl2VaeDecode(latents: Float32Array): Promise<Float32Array> {
+  const [b, c, h, w] = DL2_LATENT_SHAPE;
+  const decodeInput = new ort.Tensor("float32", latents, [b, c, h, w]);
+  let decodedTensor: ort.Tensor | undefined;
+  try {
+    const outputs = await dl2VaeSession!.run({ latents: decodeInput });
+    decodedTensor = outputs.image ?? outputs[dl2VaeSession!.outputNames[0]];
+    const rawImage = (await decodedTensor.getData()) as Float32Array;
+    return rawImage.slice();
+  } finally {
+    decodeInput.dispose();
+    decodedTensor?.dispose();
+  }
 }
 
 async function handleDreamLite2Generate(
@@ -1089,31 +1212,22 @@ async function handleDreamLite2Generate(
 
   const rendered = DL2_T2I_TEMPLATE.replace("{}", prompt);
   const encoded = dl2Tokenizer!.encodePadded(rendered, DL2_TE_SEQ_LEN, DL2_PAD_TOKEN_ID);
-
-  const idsTensor = new ort.Tensor("int64", encoded.ids, [1, DL2_TE_SEQ_LEN]);
-  const maskTensor = new ort.Tensor("int64", encoded.mask, [1, DL2_TE_SEQ_LEN]);
-  let hsTensor: ort.Tensor | undefined;
-  let sliced: ReturnType<typeof sliceAndPadDl2Embeddings>;
-  try {
-    const teOut = await dl2TeSession!.run({
-      input_ids: idsTensor,
-      attention_mask: maskTensor
-    });
-    hsTensor = teOut.last_hidden_state ?? teOut[dl2TeSession!.outputNames[0]];
-    const hsData = (await hsTensor.getData()) as Float32Array;
-    sliced = sliceAndPadDl2Embeddings(
-      hsData,
-      encoded.tokenCount,
-      DL2_TE_SEQ_LEN,
-      DL2_DIT_SEQ_LEN,
-      DL2_HIDDEN_DIM,
-      DL2_DROP_INDEX
-    );
-  } finally {
-    idsTensor.dispose();
-    maskTensor.dispose();
-    hsTensor?.dispose();
-  }
+  const { result: sliced } = await runWithWebGpuFallback({
+    activeEngine: dl2TeEngine ?? activeEngine,
+    shouldAbort: () => isCancelled(requestId),
+    runPrimary: () => runDl2TextEncoder(encoded),
+    onFallback: async () => {
+      dl2TeWebGpuFailed = true;
+      postProgress(
+        requestId,
+        "encoding",
+        "WebGPU failed in text encoder — retrying on WASM...",
+        null
+      );
+      await loadDl2TeSession(requestId, "wasm");
+    },
+    runWasmRetry: () => runDl2TextEncoder(encoded)
+  });
 
   if (isCancelled(requestId)) return;
 
@@ -1165,24 +1279,33 @@ async function handleDreamLite2Generate(
           variationTotal
         );
 
-        const latentTensor = new ort.Tensor("float32", latents, [b, c, h, w]);
-        const timestepTensor = new ort.Tensor("float32", new Float32Array([tVal]), [1]);
-        let outTensor: ort.Tensor | undefined;
-        try {
-          const outputs = await dl2DitSession!.run({
-            hidden_states: latentTensor,
-            encoder_hidden_states: encHiddenTensor,
-            timestep: timestepTensor,
-            encoder_attention_mask: encMaskTensor
-          });
-          outTensor = outputs.velocity ?? outputs[dl2DitSession!.outputNames[0]];
-          const velocity = (await outTensor.getData()) as Float32Array;
-          applyFlowMatchEulerStep(latents, velocity, sigma, sigmaNext);
-        } finally {
-          latentTensor.dispose();
-          timestepTensor.dispose();
-          outTensor?.dispose();
-        }
+        const { result: velocity } = await runWithWebGpuFallback({
+          activeEngine: dl2DitEngine ?? activeEngine,
+          shouldAbort: () => isCancelled(requestId),
+          runPrimary: () => runDl2DitStep(latents, tVal, encHiddenTensor, encMaskTensor),
+          onFallback: async () => {
+            dl2DitWebGpuFailed = true;
+            postProgress(
+              requestId,
+              "sampling",
+              "WebGPU failed in DiT — retrying step on WASM...",
+              computeVariationProgressPct({
+                variationIndex,
+                variationTotal,
+                stage: "sampling",
+                step,
+                totalSteps
+              }),
+              step + 1,
+              totalSteps,
+              variationIndex,
+              variationTotal
+            );
+            await loadDl2DitSession(requestId, "wasm");
+          },
+          runWasmRetry: () => runDl2DitStep(latents, tVal, encHiddenTensor, encMaskTensor)
+        });
+        applyFlowMatchEulerStep(latents, velocity, sigma, sigmaNext);
       }
       const ditMs = Math.round(performance.now() - ditStartedAt);
 
@@ -1210,15 +1333,12 @@ async function handleDreamLite2Generate(
       );
 
       const decodeStartedAt = performance.now();
-      const decodeInput = new ort.Tensor("float32", latents, [b, c, h, w]);
-      let decodedTensor: ort.Tensor | undefined;
-      let rgba: Uint8ClampedArray;
-      try {
-        const outputs = await dl2VaeSession!.run({ latents: decodeInput });
-        decodedTensor = outputs.image ?? outputs[dl2VaeSession!.outputNames[0]];
-        let rawImage = (await decodedTensor.getData()) as Float32Array;
-
-        if (decodeEngine === "webgpu" && isDegenerateImage(rawImage)) {
+      const vaeRun = await runWithWebGpuFallback({
+        activeEngine: decodeEngine,
+        shouldAbort: () => isCancelled(requestId),
+        runPrimary: () => runDl2VaeDecode(latents),
+        onFallback: async () => {
+          dl2VaeWebGpuFailed = true;
           postProgress(
             requestId,
             "decoding",
@@ -1239,34 +1359,40 @@ async function handleDreamLite2Generate(
             variationIndex,
             variationTotal
           );
-          decodedTensor.dispose();
-          decodedTensor = undefined;
-          await dl2VaeSession?.release().catch(() => undefined);
-          dl2VaeSession = null;
-          dl2VaeEngine = null;
-          const vaeBuf = await fetchAndCacheAsset(DL2_ASSETS.vaeDecoder, requestId, {
-            allowSessionVerifiedSkip: true
-          });
-          const created = await createSessionWithFallback(
-            vaeBuf,
-            "wasm",
-            "TAEF2 FP16 Decoder",
-            { graphOptimizationLevel: "all" }
-          );
-          dl2VaeSession = created.session;
-          dl2VaeEngine = created.actualEngine;
-          decodeEngine = created.actualEngine;
+          await loadDl2VaeSession(requestId, "wasm", true);
+        },
+        runWasmRetry: () => runDl2VaeDecode(latents)
+      });
+      let rawImage = vaeRun.result;
+      decodeEngine = vaeRun.engineUsed;
 
-          const retryOut = await dl2VaeSession.run({ latents: decodeInput });
-          decodedTensor = retryOut.image ?? retryOut[dl2VaeSession.outputNames[0]];
-          rawImage = (await decodedTensor.getData()) as Float32Array;
-        }
-
-        rgba = chwToRgba(rawImage, DL2_RESOLUTION, DL2_RESOLUTION);
-      } finally {
-        decodeInput.dispose();
-        decodedTensor?.dispose();
+      if (decodeEngine === "webgpu" && isDegenerateImage(rawImage)) {
+        postProgress(
+          requestId,
+          "decoding",
+          formatVariationProgressMessage({
+            variationIndex,
+            variationTotal,
+            stage: "decoding-retry",
+            engineLabel: "WASM"
+          }),
+          computeVariationProgressPct({
+            variationIndex,
+            variationTotal,
+            stage: "decoding",
+            totalSteps
+          }),
+          totalSteps,
+          totalSteps,
+          variationIndex,
+          variationTotal
+        );
+        dl2VaeWebGpuFailed = true;
+        decodeEngine = await loadDl2VaeSession(requestId, "wasm", true);
+        rawImage = await runDl2VaeDecode(latents);
       }
+
+      const rgba = chwToRgba(rawImage, DL2_RESOLUTION, DL2_RESOLUTION);
       const decodeMs = Math.round(performance.now() - decodeStartedAt);
 
       if (isCancelled(requestId)) return;

@@ -14,7 +14,8 @@ import {
   getVerifiedSessionEntryForTesting,
   readStreamedResponseBytes,
   resetWorkerStateForTesting,
-  runConcurrentBatch
+  runConcurrentBatch,
+  runWithWebGpuFallback
 } from "./generateWorker";
 
 function makeStreamResponse(chunks: Uint8Array[], headers?: Record<string, string>): Response {
@@ -713,5 +714,97 @@ describe("parallel MiniT2I and pipelined DreamLite2 asset loading", () => {
     // 4. Switch back to DreamLite2 (releases MiniT2I, re-reads TE/DiT/VAE from CacheStorage): 0 new hashes!
     await ensureDl2Sessions(1, "wasm");
     expect(verifySpy).toHaveBeenCalledTimes(9);
+  });
+});
+
+describe("runWithWebGpuFallback", () => {
+  it("returns primary WebGPU result without invoking fallback on success", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    const runWasmRetry = vi.fn(async () => "wasm-val");
+
+    const out = await runWithWebGpuFallback({
+      activeEngine: "webgpu",
+      shouldAbort: () => false,
+      runPrimary: async () => "gpu-val",
+      onFallback,
+      runWasmRetry
+    });
+
+    expect(out).toEqual({ result: "gpu-val", engineUsed: "webgpu" });
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(runWasmRetry).not.toHaveBeenCalled();
+  });
+
+  it("rebuilds and retries once on WASM when WebGPU fails at runtime", async () => {
+    const order: string[] = [];
+    const out = await runWithWebGpuFallback({
+      activeEngine: "webgpu",
+      shouldAbort: () => false,
+      runPrimary: async () => {
+        order.push("primary");
+        throw new Error('[WebGPU] Kernel "[MatMulNBits]" failed. Error: cannot convert shape');
+      },
+      onFallback: async () => {
+        order.push("fallback");
+      },
+      runWasmRetry: async () => {
+        order.push("retry");
+        return 42;
+      }
+    });
+
+    expect(out).toEqual({ result: 42, engineUsed: "wasm" });
+    expect(order).toEqual(["primary", "fallback", "retry"]);
+  });
+
+  it("does not retry when already running on WASM", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    const runWasmRetry = vi.fn(async () => "never");
+
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "wasm",
+        shouldAbort: () => false,
+        runPrimary: async () => {
+          throw new Error("wasm boom");
+        },
+        onFallback,
+        runWasmRetry
+      })
+    ).rejects.toThrow("wasm boom");
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(runWasmRetry).not.toHaveBeenCalled();
+  });
+
+  it("rethrows primary error without retrying when cancelled", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "webgpu",
+        shouldAbort: () => true,
+        runPrimary: async () => {
+          throw new Error("cancelled gpu");
+        },
+        onFallback,
+        runWasmRetry: async () => "never"
+      })
+    ).rejects.toThrow("cancelled gpu");
+    expect(onFallback).not.toHaveBeenCalled();
+  });
+
+  it("propagates error when the WASM retry also fails", async () => {
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "webgpu",
+        shouldAbort: () => false,
+        runPrimary: async () => {
+          throw new Error("gpu fail");
+        },
+        onFallback: async () => undefined,
+        runWasmRetry: async () => {
+          throw new Error("wasm fail");
+        }
+      })
+    ).rejects.toThrow("wasm fail");
   });
 });
