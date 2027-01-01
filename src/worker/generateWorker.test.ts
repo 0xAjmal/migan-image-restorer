@@ -1,22 +1,21 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
 import * as ort from "onnxruntime-web";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DL2_ASSETS, type BinaryAsset } from "../utils/dreamlite2Config";
+import { MINIT2I_ASSETS } from "../utils/minit2iConfig";
+import * as sha256Module from "../utils/sha256";
 import {
   clearVerifiedSessionCacheForTesting,
   createDownloadProgressTracker,
-  createNitroWorkerMessageHandler,
+  createGenerateWorkerMessageHandler,
   createSerialCommandQueue,
-  ensureLutAssets,
+  ensureDl2Sessions,
   ensureMiniT2iSession,
-  ensureSessions,
   fetchAndCacheAsset,
   getVerifiedSessionEntryForTesting,
   readStreamedResponseBytes,
   resetWorkerStateForTesting,
   runConcurrentBatch
-} from "./nitroWorker";
-import * as sha256Module from "../utils/sha256";
-import { MINIT2I_ASSETS } from "../utils/minit2iConfig";
-import { NITRO_ASSETS, type NitroBinaryAsset } from "../utils/nitroConfig";
+} from "./generateWorker";
 
 function makeStreamResponse(chunks: Uint8Array[], headers?: Record<string, string>): Response {
   const stream = new ReadableStream<Uint8Array>({
@@ -55,7 +54,7 @@ describe("createSerialCommandQueue", () => {
   });
 });
 
-describe("createNitroWorkerMessageHandler", () => {
+describe("createGenerateWorkerMessageHandler", () => {
   it("serializes generate, validatePrompt, and clearSessions while handling cancel immediately", async () => {
     const enqueue = createSerialCommandQueue();
     const events: string[] = [];
@@ -66,7 +65,7 @@ describe("createNitroWorkerMessageHandler", () => {
     let latestGenerate = 0;
     const cancelled = new Set<number>();
 
-    const handler = createNitroWorkerMessageHandler({
+    const handler = createGenerateWorkerMessageHandler({
       enqueue,
       cancel: id => {
         events.push(`cancel:${id}`);
@@ -94,7 +93,7 @@ describe("createNitroWorkerMessageHandler", () => {
     });
 
     handler({
-      data: { type: "generate", requestId: 1, prompt: "a", seed: 1, engine: "webgpu" }
+      data: { type: "generate", requestId: 1, prompt: "a", seed: 1, engine: "webgpu", model: "dreamlite2" }
     } as MessageEvent);
     handler({
       data: { type: "clearSessions" }
@@ -103,7 +102,7 @@ describe("createNitroWorkerMessageHandler", () => {
       data: { type: "validatePrompt", requestId: 9, prompt: "b" }
     } as MessageEvent);
     handler({
-      data: { type: "generate", requestId: 2, prompt: "c", seed: 2, engine: "webgpu" }
+      data: { type: "generate", requestId: 2, prompt: "c", seed: 2, engine: "webgpu", model: "minit2i" }
     } as MessageEvent);
     handler({
       data: { type: "cancel", requestId: 1 }
@@ -210,21 +209,12 @@ function createInMemoryCacheStorage() {
   return { store, cacheObj, cacheStorage };
 }
 
-function buildMinimalNel1Lut(): Uint8Array {
-  // NEL1 layout: magic(4)="NEL1", K(u32)=1, D(u32)=4, R(u32)=1
-  // expectedBytes = 16 + D*2 + R*D*2 + K*2 + K*R = 16 + 8 + 8 + 2 + 1 = 35
-  const k = 1;
-  const d = 4;
-  const r = 1;
-  const buf = new ArrayBuffer(16 + d * 2 + r * d * 2 + k * 2 + k * r);
-  const view = new DataView(buf);
-  const u8 = new Uint8Array(buf);
-  u8.set([0x4e, 0x45, 0x4c, 0x31], 0); // "NEL1"
-  view.setUint32(4, k, true);
-  view.setUint32(8, d, true);
-  view.setUint32(12, r, true);
-  return u8;
-}
+const MINIMAL_QWEN_TOKENIZER_JSON = JSON.stringify({
+  model: {
+    vocab: { a: 0 },
+    merges: []
+  }
+});
 
 describe("createDownloadProgressTracker", () => {
   it("caps progress emissions to at most 101 monotonic steps across a multi-MB 16 KB chunk stream", () => {
@@ -237,7 +227,7 @@ describe("createDownloadProgressTracker", () => {
     const totalChunks = 256; // 4 MB
     const totalBytes = chunkSize * totalChunks;
 
-    tracker.registerAsset("https://example.test/vae.onnx", "DC-AE Decoder", totalBytes);
+    tracker.registerAsset("https://example.test/vae.onnx", "TAEF2 Decoder", totalBytes);
     for (let i = 1; i <= totalChunks; i++) {
       tracker.updateAssetLoaded("https://example.test/vae.onnx", i * chunkSize);
     }
@@ -315,7 +305,7 @@ describe("fetchAndCacheAsset session hash reuse and throttling", () => {
     for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
     const digest = await sha256Module.sha256Hex(payload);
 
-    const asset: NitroBinaryAsset = {
+    const asset: BinaryAsset = {
       localFile: "test.bin",
       url: "https://example.test/model.bin",
       sha256: digest,
@@ -363,7 +353,7 @@ describe("fetchAndCacheAsset session hash reuse and throttling", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
     // 4. Mismatched expected sha256 on asset metadata -> must NOT skip verifyIntegrity
-    const wrongShaAsset: NitroBinaryAsset = { ...asset, sha256: "0".repeat(64) };
+    const wrongShaAsset: BinaryAsset = { ...asset, sha256: "0".repeat(64) };
     await expect(
       fetchAndCacheAsset(wrongShaAsset, 1, { allowSessionVerifiedSkip: true })
     ).rejects.toThrow("Integrity check failed");
@@ -387,7 +377,7 @@ describe("fetchAndCacheAsset session hash reuse and throttling", () => {
     const payload = new Uint8Array(chunkSize * numChunks);
     const digest = await sha256Module.sha256Hex(payload);
 
-    const asset: NitroBinaryAsset = {
+    const asset: BinaryAsset = {
       localFile: "large.onnx",
       url: "https://example.test/large.onnx",
       sha256: digest,
@@ -504,7 +494,7 @@ describe("runConcurrentBatch and concurrent asset cancellation", () => {
   });
 });
 
-describe("parallel MiniT2I and pipelined Nitro-E asset loading", () => {
+describe("parallel MiniT2I and pipelined DreamLite2 asset loading", () => {
   afterEach(async () => {
     await resetWorkerStateForTesting(1);
     vi.unstubAllGlobals();
@@ -564,25 +554,32 @@ describe("parallel MiniT2I and pipelined Nitro-E asset loading", () => {
     expect(engine).toBe("wasm");
   });
 
-  it("overlaps Nitro-E LUT assets in ensureLutAssets and overlaps VAE fetch with DiT session compilation in ensureSessions", async () => {
+  it("overlaps DreamLite2 TE assets, DiT assets, and pipelines VAE fetch with DiT compilation in ensureDl2Sessions", async () => {
     await resetWorkerStateForTesting(1);
     const { cacheStorage } = createInMemoryCacheStorage();
     vi.stubGlobal("caches", cacheStorage);
     vi.stubGlobal("self", { postMessage: vi.fn() });
 
-    const lutStarted: string[] = [];
-    const lutGates = new Map<string, ReturnType<typeof createDeferred<void>>>([
-      [NITRO_ASSETS.lutVocab.url, createDeferred<void>()],
-      [NITRO_ASSETS.tokenizer.url, createDeferred<void>()],
-      [NITRO_ASSETS.lutBin.url, createDeferred<void>()]
+    const teStarted: string[] = [];
+    const teGates = new Map<string, ReturnType<typeof createDeferred<void>>>([
+      [DL2_ASSETS.tokenizer.url, createDeferred<void>()],
+      [DL2_ASSETS.textEncoderGraph.url, createDeferred<void>()],
+      [DL2_ASSETS.textEncoderWeights.url, createDeferred<void>()]
     ]);
 
-    const lutPayloads = new Map<string, Uint8Array>([
-      [NITRO_ASSETS.lutVocab.url, new TextEncoder().encode(JSON.stringify({ tokens: ["a"] }))],
-      [NITRO_ASSETS.tokenizer.url, new TextEncoder().encode(JSON.stringify({ model: { vocab: { a: 0 } } }))],
-      [NITRO_ASSETS.lutBin.url, buildMinimalNel1Lut()],
-      [NITRO_ASSETS.dit.url, new Uint8Array([10, 20, 30])],
-      [NITRO_ASSETS.vae.url, new Uint8Array([40, 50, 60])]
+    const ditStarted: string[] = [];
+    const ditGates = new Map<string, ReturnType<typeof createDeferred<void>>>([
+      [DL2_ASSETS.transformerGraph.url, createDeferred<void>()],
+      [DL2_ASSETS.transformerWeights.url, createDeferred<void>()]
+    ]);
+
+    const payloads = new Map<string, Uint8Array>([
+      [DL2_ASSETS.tokenizer.url, new TextEncoder().encode(MINIMAL_QWEN_TOKENIZER_JSON)],
+      [DL2_ASSETS.textEncoderGraph.url, new Uint8Array([1, 2, 3])],
+      [DL2_ASSETS.textEncoderWeights.url, new Uint8Array([4, 5, 6])],
+      [DL2_ASSETS.transformerGraph.url, new Uint8Array([10, 20, 30])],
+      [DL2_ASSETS.transformerWeights.url, new Uint8Array([31, 32, 33])],
+      [DL2_ASSETS.vaeDecoder.url, new Uint8Array([40, 50, 60])]
     ]);
 
     vi.spyOn(sha256Module, "verifyIntegrity").mockResolvedValue(true);
@@ -601,6 +598,8 @@ describe("parallel MiniT2I and pipelined Nitro-E asset loading", () => {
     vi.spyOn(ort.InferenceSession, "create").mockImplementation(async () => {
       ortCreateCount += 1;
       if (ortCreateCount === 1) {
+        events.push("te-compile");
+      } else if (ortCreateCount === 2) {
         events.push("dit-compile-start");
         await ditCompileGate.promise;
         events.push("dit-compile-end");
@@ -613,41 +612,55 @@ describe("parallel MiniT2I and pipelined Nitro-E asset loading", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (lutGates.has(url)) {
-          lutStarted.push(url);
-          await lutGates.get(url)!.promise;
-        } else if (url === NITRO_ASSETS.dit.url) {
-          events.push("dit-fetch");
-        } else if (url === NITRO_ASSETS.vae.url) {
+        if (teGates.has(url)) {
+          teStarted.push(url);
+          await teGates.get(url)!.promise;
+        } else if (ditGates.has(url)) {
+          ditStarted.push(url);
+          await ditGates.get(url)!.promise;
+        } else if (url === DL2_ASSETS.vaeDecoder.url) {
           events.push("vae-fetch-start");
           await vaeFetchGate.promise;
           events.push("vae-fetch-end");
         }
-        const body = lutPayloads.get(url) ?? new Uint8Array([0]);
+        const body = payloads.get(url) ?? new Uint8Array([0]);
         return makeStreamResponse([body], { "Content-Length": String(body.byteLength) });
       })
     );
 
-    // 1. Verify all 3 LUT assets overlap concurrently
-    const lutPromise = ensureLutAssets(1);
-    await vi.waitFor(() => {
-      expect(lutStarted).toHaveLength(3);
-    });
-    expect(new Set(lutStarted)).toEqual(
-      new Set([NITRO_ASSETS.lutVocab.url, NITRO_ASSETS.tokenizer.url, NITRO_ASSETS.lutBin.url])
-    );
-    for (const gate of lutGates.values()) gate.resolve();
-    await lutPromise;
+    const sessionsPromise = ensureDl2Sessions(1, "wasm");
 
-    // 2. Verify VAE fetch starts AFTER DiT compilation begins and overlaps with it
-    const sessionsPromise = ensureSessions(1, "wasm");
+    // 1. All 3 Text Encoder + Tokenizer assets start concurrently before any resolves
+    await vi.waitFor(() => {
+      expect(teStarted).toHaveLength(3);
+    });
+    expect(new Set(teStarted)).toEqual(
+      new Set([
+        DL2_ASSETS.tokenizer.url,
+        DL2_ASSETS.textEncoderGraph.url,
+        DL2_ASSETS.textEncoderWeights.url
+      ])
+    );
+    // DiT weights have NOT started yet (bounded peak memory)
+    expect(ditStarted).toHaveLength(0);
+    for (const gate of teGates.values()) gate.resolve();
+
+    // 2. After TE compiles, both DiT assets start concurrently
+    await vi.waitFor(() => {
+      expect(ditStarted).toHaveLength(2);
+    });
+    expect(new Set(ditStarted)).toEqual(
+      new Set([DL2_ASSETS.transformerGraph.url, DL2_ASSETS.transformerWeights.url])
+    );
+    for (const gate of ditGates.values()) gate.resolve();
+
+    // 3. VAE fetch starts AFTER DiT compilation begins and overlaps with it
     await vi.waitFor(() => {
       expect(events).toContain("dit-compile-start");
       expect(events).toContain("vae-fetch-start");
     });
 
-    // Neither dit-compile-end nor vae-fetch-end has happened yet -> they overlap!
-    expect(events.indexOf("dit-fetch")).toBeLessThan(events.indexOf("dit-compile-start"));
+    expect(events.indexOf("te-compile")).toBeLessThan(events.indexOf("dit-compile-start"));
     expect(events.indexOf("dit-compile-start")).toBeLessThan(events.indexOf("vae-fetch-start"));
     expect(events).not.toContain("dit-compile-end");
     expect(events).not.toContain("vae-fetch-end");
@@ -659,24 +672,23 @@ describe("parallel MiniT2I and pipelined Nitro-E asset loading", () => {
     expect(events).toContain("vae-compile");
   });
 
-  it("skips redundant SHA-256 verification when switching between MiniT2I and Nitro-E in the same session", async () => {
+  it("skips redundant SHA-256 verification when switching between MiniT2I and DreamLite2 in the same session", async () => {
     await resetWorkerStateForTesting(1);
     const { store, cacheStorage } = createInMemoryCacheStorage();
     vi.stubGlobal("caches", cacheStorage);
     vi.stubGlobal("self", { postMessage: vi.fn() });
 
-    const vocabBytes = new TextEncoder().encode(JSON.stringify([["▁hello", -1]]));
-    const graphBytes = new Uint8Array([1, 2, 3, 4]);
-    const weightsBytes = new Uint8Array([5, 6, 7, 8, 9]);
-    const ditBytes = new Uint8Array([10, 11, 12, 13]);
-    const vaeBytes = new Uint8Array([14, 15, 16, 17, 18, 19]);
+    // Pre-populate CacheStorage with all MiniT2I and DreamLite2 assets
+    store.set(MINIT2I_ASSETS.vocab.url, new TextEncoder().encode(JSON.stringify([["▁hello", -1]])));
+    store.set(MINIT2I_ASSETS.graph.url, new Uint8Array([1, 2, 3, 4]));
+    store.set(MINIT2I_ASSETS.weights.url, new Uint8Array([5, 6, 7, 8, 9]));
 
-    // Pre-populate CacheStorage with all model weights
-    store.set(MINIT2I_ASSETS.vocab.url, vocabBytes);
-    store.set(MINIT2I_ASSETS.graph.url, graphBytes);
-    store.set(MINIT2I_ASSETS.weights.url, weightsBytes);
-    store.set(NITRO_ASSETS.dit.url, ditBytes);
-    store.set(NITRO_ASSETS.vae.url, vaeBytes);
+    store.set(DL2_ASSETS.tokenizer.url, new TextEncoder().encode(MINIMAL_QWEN_TOKENIZER_JSON));
+    store.set(DL2_ASSETS.textEncoderGraph.url, new Uint8Array([10, 11, 12]));
+    store.set(DL2_ASSETS.textEncoderWeights.url, new Uint8Array([13, 14, 15, 16]));
+    store.set(DL2_ASSETS.transformerGraph.url, new Uint8Array([17, 18, 19]));
+    store.set(DL2_ASSETS.transformerWeights.url, new Uint8Array([20, 21, 22, 23, 24]));
+    store.set(DL2_ASSETS.vaeDecoder.url, new Uint8Array([25, 26, 27, 28, 29, 30]));
 
     const verifySpy = vi.spyOn(sha256Module, "verifyIntegrity").mockResolvedValue(true);
     const fakeSession = {
@@ -690,16 +702,16 @@ describe("parallel MiniT2I and pipelined Nitro-E asset loading", () => {
     await ensureMiniT2iSession(1, "wasm");
     expect(verifySpy).toHaveBeenCalledTimes(3);
 
-    // 2. First load of Nitro-E (releases MiniT2I): verifies dit, vae once each (total 5 calls)
-    await ensureSessions(1, "wasm");
-    expect(verifySpy).toHaveBeenCalledTimes(5);
+    // 2. First load of DreamLite2 (releases MiniT2I): verifies 6 DL2 assets once each (total 9 calls)
+    await ensureDl2Sessions(1, "wasm");
+    expect(verifySpy).toHaveBeenCalledTimes(9);
 
-    // 3. Switch back to MiniT2I (releases Nitro-E, re-reads graph & weights from CacheStorage): 0 new hashes!
+    // 3. Switch back to MiniT2I (releases DreamLite2, re-reads graph & weights from CacheStorage): 0 new hashes!
     await ensureMiniT2iSession(1, "wasm");
-    expect(verifySpy).toHaveBeenCalledTimes(5);
+    expect(verifySpy).toHaveBeenCalledTimes(9);
 
-    // 4. Switch back to Nitro-E (releases MiniT2I, re-reads dit & vae from CacheStorage): 0 new hashes!
-    await ensureSessions(1, "wasm");
-    expect(verifySpy).toHaveBeenCalledTimes(5);
+    // 4. Switch back to DreamLite2 (releases MiniT2I, re-reads TE/DiT/VAE from CacheStorage): 0 new hashes!
+    await ensureDl2Sessions(1, "wasm");
+    expect(verifySpy).toHaveBeenCalledTimes(9);
   });
 });
