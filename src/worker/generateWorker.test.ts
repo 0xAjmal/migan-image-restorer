@@ -4,6 +4,7 @@ import { DL2_ASSETS, type BinaryAsset } from "../utils/dreamlite2Config";
 import { MINIT2I_ASSETS } from "../utils/minit2iConfig";
 import * as sha256Module from "../utils/sha256";
 import {
+  checkTensorHealth,
   clearVerifiedSessionCacheForTesting,
   createDownloadProgressTracker,
   createGenerateWorkerMessageHandler,
@@ -12,6 +13,7 @@ import {
   ensureMiniT2iSession,
   fetchAndCacheAsset,
   getVerifiedSessionEntryForTesting,
+  isDegenerateImage,
   readStreamedResponseBytes,
   resetWorkerStateForTesting,
   runConcurrentBatch,
@@ -806,5 +808,47 @@ describe("runWithWebGpuFallback", () => {
         }
       })
     ).rejects.toThrow("wasm fail");
+  });
+});
+
+describe("checkTensorHealth and isDegenerateImage", () => {
+  it("flags empty, all-zero, constant, and non-finite tensors", () => {
+    expect(checkTensorHealth(new Float32Array(0), 1e-3)).toBe("flat");
+    expect(checkTensorHealth(new Float32Array(128), 1e-3)).toBe("flat");
+    expect(checkTensorHealth(new Float32Array(128).fill(0.5), 1e-3)).toBe("flat");
+    const withNan = new Float32Array([0.1, -0.2, Number.NaN, 0.4]);
+    expect(checkTensorHealth(withNan, 1e-3)).toBe("non_finite");
+    const healthy = new Float32Array([-1.2, 0.8, -0.3, 1.5]);
+    expect(checkTensorHealth(healthy, 1e-3)).toBe("ok");
+  });
+
+  it("catches flat interiors even with high-contrast zero-pad border rings", () => {
+    const w = 64;
+    const h = 64;
+    const img = new Float32Array(3 * w * h);
+    // Simulate TAEF2 zero-latent decode: flat olive-grey center with strong outer ring
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const isBorder = x < 4 || x >= w - 4 || y < 4 || y >= h - 4;
+        const val = isBorder ? -0.35 : -0.02 + ((x + y) % 3) * 0.004;
+        img[y * w + x] = val;
+        img[w * h + y * w + x] = val;
+        img[2 * w * h + y * w + x] = val;
+      }
+    }
+    expect(isDegenerateImage(img, w, h)).toBe(true);
+  });
+
+  it("passes normal varied images and catches localized NaNs outside sampled stride", () => {
+    const w = 64;
+    const h = 64;
+    const img = new Float32Array(3 * w * h);
+    for (let i = 0; i < img.length; i++) {
+      img[i] = Math.sin(i * 0.13) * 0.6;
+    }
+    expect(isDegenerateImage(img, w, h)).toBe(false);
+
+    img[12_200] = Number.POSITIVE_INFINITY;
+    expect(isDegenerateImage(img, w, h)).toBe(true);
   });
 });
