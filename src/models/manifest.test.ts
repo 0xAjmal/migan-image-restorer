@@ -14,8 +14,9 @@ const REQUIRED_MODELS = [
   "samDecoder",
   "colorize",
   "depth",
-  "nitroDit",
-  "nitroVae"
+  "dl2TextEncoder",
+  "dl2Transformer",
+  "dl2VaeDecoder"
 ] as const;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
