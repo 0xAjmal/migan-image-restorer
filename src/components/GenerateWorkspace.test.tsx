@@ -4,12 +4,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { GenerateHistoryItem } from "../utils/generateHistory";
 import {
-  NITRO_EXAMPLE_PROMPTS,
-  NITRO_PROMPT_PRESETS,
-  NITRO_STYLE_PRESETS,
+  GENERATE_STYLE_PRESETS,
   hasStyleInPrompt,
   toggleStyleInPrompt
-} from "../utils/nitroConfig";
+} from "../utils/dreamlite2Config";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import {
   GENERATE_HANDOFF_ACTIONS,
@@ -65,11 +63,11 @@ describe("GenerateWorkspace", () => {
 
     expect(html).toContain("10 / 256 tokens");
     expect(html).toContain('aria-label="Generation model"');
-    expect(html).toContain("MiniT2I-B-16-MF (Default · 299.4 MB)");
-    expect(html).toContain("Nitro-E 512px (Backup · 576.9 MB)");
+    expect(html).toContain("MiniT2I-B-16-MF (Default · 299.4 MB · MIT)");
+    expect(html).toContain("DreamLite2-mobile v2 (HQ Backup · 625.4 MB · NC)");
     expect(html).toContain("Generates 512×512 images locally on your device (299.4 MB first-run download).");
     expect(html).not.toContain("~314 MB");
-    expect(html).not.toContain("~605 MB");
+    expect(html).not.toContain("~656 MB");
     expect(html).not.toContain("MeanFlow graph");
     expect(html).toContain("generate-studio-body--idle");
     expect(html).toContain("Pine Greenhouse");
@@ -143,33 +141,32 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("Active: Seed 77");
   });
 
-  it("encodes prompt embeddings once outside the variation loop in nitroWorker.ts", () => {
+  it("encodes prompt embeddings once outside the variation loop in generateWorker.ts", () => {
     const workerSrc = readFileSync(
-      resolve(__dirname, "../worker/nitroWorker.ts"),
+      resolve(__dirname, "../worker/generateWorker.ts"),
       "utf8"
     );
-    const handleGenSrc = workerSrc.slice(workerSrc.indexOf("async function handleGenerate("));
-    const encodeIdx = handleGenSrc.indexOf("encodePromptFromLut(");
-    const loopIdx = handleGenSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
-    const embedIdx = handleGenSrc.indexOf("const embedTensor = new ort.Tensor(");
+    const dl2Src = workerSrc.slice(
+      workerSrc.indexOf("async function handleDreamLite2Generate("),
+      workerSrc.indexOf("export interface GenerateWorkerRuntime")
+    );
+    const encodeIdx = dl2Src.indexOf("dl2Tokenizer!.encodePadded(");
+    const loopIdx = dl2Src.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
+    const embedIdx = dl2Src.indexOf("const encHiddenTensor = new ort.Tensor(");
 
     expect(encodeIdx).toBeGreaterThan(-1);
     expect(embedIdx).toBeGreaterThan(encodeIdx);
     expect(loopIdx).toBeGreaterThan(embedIdx);
+    expect(workerSrc).toContain('graphOptimizationLevel: "basic"');
 
     const miniSrc = workerSrc.slice(
       workerSrc.indexOf("async function handleMiniT2iGenerate("),
-      workerSrc.indexOf("async function ensureSessions(")
+      workerSrc.indexOf("async function ensureDl2Sessions(")
     );
     const miniEncodeIdx = miniSrc.indexOf("minit2iTokenizer!.encodePadded(");
     const miniLoopIdx = miniSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
     expect(miniEncodeIdx).toBeGreaterThan(-1);
     expect(miniLoopIdx).toBeGreaterThan(miniEncodeIdx);
-  });
-
-  it("preserves NITRO_EXAMPLE_PROMPTS as a string array matching NITRO_PROMPT_PRESETS", () => {
-    expect(NITRO_EXAMPLE_PROMPTS).toHaveLength(NITRO_PROMPT_PRESETS.length);
-    expect(NITRO_EXAMPLE_PROMPTS).toEqual(NITRO_PROMPT_PRESETS.map(p => p.prompt));
   });
 
   it("auto-randomizes seed when unlocked and reuses seed when locked", () => {
@@ -205,7 +202,7 @@ describe("GenerateWorkspace", () => {
   });
 
   it("toggles style chips cleanly on and off", () => {
-    expect(NITRO_STYLE_PRESETS.map(s => s.label)).toEqual([
+    expect(GENERATE_STYLE_PRESETS.map(s => s.label)).toEqual([
       "Photorealistic",
       "Watercolor",
       "Minimalist",

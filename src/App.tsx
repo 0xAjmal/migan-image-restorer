@@ -455,7 +455,7 @@ import {
   MINIT2I_TOTAL_BYTES,
   type GenerateModelId
 } from "./utils/minit2iConfig";
-import { NITRO_TOTAL_BYTES } from "./utils/nitroConfig";
+import { DL2_TOTAL_BYTES } from "./utils/dreamlite2Config";
 import type { SegmentPromptPoint } from "./utils/segmentMask";
 import {
   drawLinearGradientOverlay,
@@ -10678,12 +10678,21 @@ export default function App() {
             {
               operation: "restore",
               defaultEngine: engine,
-              defaultModelKey: "migan",
+              defaultModelKey: "lama",
               procRes,
               formatFailureMessage: detail =>
                 `AI Fill failed: ${detail}. Try Auto-crop or Transparent edge mode, or switch to WASM.`
             },
             async () => {
+              const warpedFilled = document.createElement("canvas");
+              warpedFilled.width = warped.width;
+              warpedFilled.height = warped.height;
+              const wfCtx = warpedFilled.getContext("2d", { willReadFrequently: true })!;
+              wfCtx.drawImage(warped, 0, 0);
+              const wfData = wfCtx.getImageData(0, 0, warpedFilled.width, warpedFilled.height);
+              fillTransparentForInpaint(wfData, "edge");
+              wfCtx.putImageData(wfData, 0, 0);
+
               for (let i = 0; i < clusters.length; i++) {
                 if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
                 const { roi, inferW, inferH } = clusters[i];
@@ -10693,10 +10702,9 @@ export default function App() {
                 roiImgCanvas.width = inferW;
                 roiImgCanvas.height = inferH;
                 const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
-                roiImgCtx.drawImage(warped, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+                roiImgCtx.drawImage(warpedFilled, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
 
                 const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
-                fillTransparentForInpaint(roiImgData, "edge");
 
                 const roiMaskCanvas = document.createElement("canvas");
                 roiMaskCanvas.width = inferW;
@@ -10709,7 +10717,7 @@ export default function App() {
                 const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
 
                 const res = await runWorkerTask(
-                  { type: "run", ortPath, engine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
+                  { type: "run", ortPath, engine, modelKey: "lama", width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
                   [imgBuf, maskBuf]
                 );
                 if (docIdRef.current !== activeDocId) return;
@@ -12631,11 +12639,29 @@ export default function App() {
     setStatus("loading");
     setProgress(null);
 
+    const isOutpaint = workspaceRef.current === "expand";
+    const inpaintModelKey: "migan" | "lama" = isOutpaint ? "lama" : "migan";
     const outCanvas = document.createElement("canvas");
     outCanvas.width = image.width;
     outCanvas.height = image.height;
     const outCtx = outCanvas.getContext("2d", { willReadFrequently: true })!;
     outCtx.drawImage(image, 0, 0);
+
+    // Pre-fill transparent expanded borders across the full image BEFORE any ROI/tile
+    // downscale so anti-aliased transparent black never bleeds into edges and empty
+    // tiles never feed all-zero (0,0,0,0) black into the inpainting model.
+    let inpaintSource: HTMLCanvasElement = image;
+    if (isOutpaint) {
+      const filledCanvas = document.createElement("canvas");
+      filledCanvas.width = image.width;
+      filledCanvas.height = image.height;
+      const filledCtx = filledCanvas.getContext("2d", { willReadFrequently: true })!;
+      filledCtx.drawImage(image, 0, 0);
+      const fullImgData = filledCtx.getImageData(0, 0, filledCanvas.width, filledCanvas.height);
+      fillTransparentForInpaint(fullImgData, expandBg, expandSolid);
+      filledCtx.putImageData(fullImgData, 0, 0);
+      inpaintSource = filledCanvas;
+    }
 
     const ortPath = new URL("ort/", window.location.href).href;
 
@@ -12644,7 +12670,7 @@ export default function App() {
       {
         operation: "restore",
         defaultEngine: activeEngine,
-        defaultModelKey: "migan",
+        defaultModelKey: inpaintModelKey,
         procRes: activeProcRes,
         formatFailureMessage: () => formatRestoreFailureMessage()
       },
@@ -12653,17 +12679,19 @@ export default function App() {
           if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
           const { roi, writeRect, inferW, inferH, downscaled } = clusters[i];
           setMessage(
-            `Restoring region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`
+            `${isOutpaint ? "Outpainting" : "Restoring"} region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`
           );
 
           const roiImgCanvas = document.createElement("canvas");
           roiImgCanvas.width = inferW;
           roiImgCanvas.height = inferH;
           const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
-          roiImgCtx.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+          roiImgCtx.drawImage(inpaintSource, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
 
           const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
-          fillTransparentForInpaint(roiImgData, expandBg, expandSolid);
+          if (!isOutpaint) {
+            fillTransparentForInpaint(roiImgData, expandBg, expandSolid);
+          }
 
           const roiMaskCanvas = document.createElement("canvas");
           roiMaskCanvas.width = inferW;
@@ -12676,7 +12704,7 @@ export default function App() {
           const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
 
           const res = await runWorkerTask(
-            { type: "run", ortPath, engine: activeEngine, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
+            { type: "run", ortPath, engine: activeEngine, modelKey: inpaintModelKey, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
             [imgBuf, maskBuf]
           );
           if (docIdRef.current !== activeDocId) return;
@@ -14134,7 +14162,7 @@ export default function App() {
   const workspaceChrome = WORKSPACE_CHROME_MANIFEST[workspace];
   const showUndoRedoActions = workspaceChrome.showUndoRedo && Boolean(fileName);
   const activeGenerateSizeLabel = formatCacheSize(
-    activeGenerateModel === "minit2i" ? MINIT2I_TOTAL_BYTES : NITRO_TOTAL_BYTES
+    activeGenerateModel === "minit2i" ? MINIT2I_TOTAL_BYTES : DL2_TOTAL_BYTES
   );
   const showToolbarActions =
     showUndoRedoActions ||
