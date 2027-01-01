@@ -1019,7 +1019,7 @@ export function GenerateWorkspace({
                 disabled={running}
               >
                 <option value="minit2i">MiniT2I-B-16-MF (Default · {miniT2iSizeLabel} · MIT)</option>
-                <option value="dreamlite2">DreamLite2-mobile v2 (HQ Backup · {dl2SizeLabel} · NC)</option>
+                <option value="dreamlite2">DreamLite2-mobile (HQ Backup · {dl2SizeLabel} · NC)</option>
               </select>
             </label>
             <label className="slider-field">

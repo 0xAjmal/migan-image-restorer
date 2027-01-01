@@ -6,6 +6,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **2027-01-02** — Upgraded **`DreamLite2-mobile`** (`ajmalpy575/dreamlite2-mobile-webgpu-onnx` @ `7696423b40c88f18f19a224c59c077107deabc0e`, `CC BY-NC 4.0`, `726.55 MB` T2I, `-71.6%` vs BF16) to real-data GPTQ Q4 (`TE bs=32` + `DiT bs=16` calibrated on 32 real `Qwen3.5` embeddings × 4 steps, 1D `zero_points` built-in):
+  - Official 3-prompt comparison (identical CPU noise): mean `PSNR` `15.98 → 18.58 dB`, `MAE` `28.79 → 20.77/255`, `CLIP Img Cos` `0.9203 → 0.9658` (woman portrait `0.9189 → 0.9810`, dragon `0.9793 → 0.9839`, corgi astronaut `0.8626 → 0.9324`).
+  - 12-prompt hard eval: `CLIPScore` `35.37 → 35.87` (BF16 = `35.75`), `CLIP Img Cos` `0.9674 → 0.9801`.
+  - DiT `corgi s0 (t=1000)` ORT `cos` `0.8800 → 0.95622`, `s2 (t=485)` `0.99710`; TE `"a corgi astronaut"` ORT `cos` `0.96816 → 0.98579`.
+
+### Fixed
+- **2027-01-01** — Fixed DreamLite2-mobile v2 WebGPU runtime failures:
+  - Patched `transformer.onnx` on Hugging Face (`ajmalpy575/dreamlite2-mobile-webgpu-onnx` @ `3cd5bd7e06955259797151b819f309e4fe2b2f29`, `sha256: b5b45243b4cfcb837f09162b8ccfbfc0f0622d57daa3c0ef9a96319281eff62b`, `2,062,728 B`) by flattening all 200 `MatMulNBits` `zero_points` initializers from 2D (`[1152, 18]`, `[2880, 18]`, `[1152, 45]`) to 1D (`[20736]`, `[51840]`), fixing `onnxruntime-web` WebGPU `ShapeUtil.convertShape` throwing `cannot convert shape` on trailing dims not divisible by 4 (verified `max_diff = 0.0` on ORT CPU, zero changes to `transformer.onnx.data`).
+  - Added automatic per-stage runtime WebGPU → WASM fallback (`runWithWebGpuFallback`) in `src/worker/generateWorker.ts` for DreamLite2 text encoder, DiT, and TAEF2 decoder so intermittent WebGPU kernel errors (e.g. `[Pow] /lm/layers.0/input_layernorm/Pow` `no GPU data for input: 2674`) recover transparently on WASM without aborting generation or forcing unaffected stages off WebGPU.
+
 ### Added
 - **2027-01-01** — Replaced `Nitro-E` completely with **`DreamLite2-mobile v2` (`ajmalpy575/dreamlite2-mobile-webgpu-onnx` @ `9f03e52358a5beb808a5529f3dc0a5ce48f65e12`, `CC BY-NC 4.0`, ~655.7 MB)** as the higher-quality backup generator alongside **`MiniT2I-B-16-MF`** (MIT default, ~314.0 MB):
   - Pure-TypeScript `QwenBpeTokenizer` (`src/utils/qwenBpeTokenizer.ts`) reading the English-pruned 123,119-row Qwen3.5 BPE `tokenizer.json`.
