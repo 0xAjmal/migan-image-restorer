@@ -1,4 +1,4 @@
-import { NITRO_PROMPT_PRESETS, NITRO_STYLE_PRESETS } from "./nitroConfig";
+import { GENERATE_PROMPT_PRESETS, GENERATE_STYLE_PRESETS } from "./dreamlite2Config";
 
 export const GENERATE_PRESETS_STORAGE_KEY = "kroma_generate_presets_v1";
 export const GENERATE_PRESET_BUNDLE_KIND = "kroma-generate-presets";
@@ -74,8 +74,8 @@ export interface ImportGeneratePresetsResult {
   skippedCount: number;
 }
 
-const BUILT_IN_PROMPT_IDS = new Set<string>(NITRO_PROMPT_PRESETS.map(p => p.id));
-const BUILT_IN_STYLE_IDS = new Set<string>(NITRO_STYLE_PRESETS.map(s => s.id));
+const BUILT_IN_PROMPT_IDS = new Set<string>(GENERATE_PROMPT_PRESETS.map(p => p.id));
+const BUILT_IN_STYLE_IDS = new Set<string>(GENERATE_STYLE_PRESETS.map(s => s.id));
 
 function resolveStorage(storage?: StorageLike | null): StorageLike | null {
   if (storage !== undefined) return storage;

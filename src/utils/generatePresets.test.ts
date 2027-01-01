@@ -23,7 +23,7 @@ import {
   updateSavedPrompt,
   type StorageLike
 } from "./generatePresets";
-import { NITRO_PROMPT_PRESETS, NITRO_STYLE_PRESETS } from "./nitroConfig";
+import { GENERATE_PROMPT_PRESETS, GENERATE_STYLE_PRESETS } from "./dreamlite2Config";
 
 function makeMemoryStorage(initial: Record<string, string> = {}): StorageLike & {
   data: Record<string, string>;
@@ -108,8 +108,8 @@ describe("generatePresets", () => {
     expect(deleted).toHaveLength(0);
 
     // Built-in IDs are ignored by mutators
-    const builtInPromptId = NITRO_PROMPT_PRESETS[0].id;
-    const builtInStyleId = NITRO_STYLE_PRESETS[0].id;
+    const builtInPromptId = GENERATE_PROMPT_PRESETS[0].id;
+    const builtInStyleId = GENERATE_STYLE_PRESETS[0].id;
     expect(deleteSavedPrompt([createSavedPrompt({ prompt: "x" })], builtInPromptId)).toHaveLength(1);
     expect(deleteCustomStyle([film], builtInStyleId)).toHaveLength(1);
   });
@@ -259,11 +259,11 @@ describe("generatePresets", () => {
       version: GENERATE_PRESET_BUNDLE_VERSION,
       exportedAt: new Date().toISOString(),
       prompts: [
-        { id: NITRO_PROMPT_PRESETS[0].id, title: "BuiltIn Collide", prompt: "prompt one" },
+        { id: GENERATE_PROMPT_PRESETS[0].id, title: "BuiltIn Collide", prompt: "prompt one" },
         { id: "same-id", title: "Dup 1", prompt: "prompt two" },
         { id: "same-id", title: "Dup 2", prompt: "prompt three" }
       ],
-      styles: [{ id: NITRO_STYLE_PRESETS[0].id, label: "Custom Photo", suffix: "custom photo" }]
+      styles: [{ id: GENERATE_STYLE_PRESETS[0].id, label: "Custom Photo", suffix: "custom photo" }]
     };
     const dupResult = importGeneratePresetsBundle(JSON.stringify(dupBundle), {
       prompts: [],
@@ -273,8 +273,8 @@ describe("generatePresets", () => {
     expect(dupResult.importedStyleCount).toBe(1);
     const ids = new Set(dupResult.library.prompts.map(p => p.id));
     expect(ids.size).toBe(3);
-    expect(ids.has(NITRO_PROMPT_PRESETS[0].id)).toBe(false);
-    expect(dupResult.library.styles[0].id).not.toBe(NITRO_STYLE_PRESETS[0].id);
+    expect(ids.has(GENERATE_PROMPT_PRESETS[0].id)).toBe(false);
+    expect(dupResult.library.styles[0].id).not.toBe(GENERATE_STYLE_PRESETS[0].id);
 
     // Rejects malformed JSON
     expect(() =>
