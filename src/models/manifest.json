@@ -59,14 +59,19 @@
     "url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model_q4f16.onnx",
     "sha256": "eca72971aea64216d767c70c534160de53b5435b588d362bac6dbd5a73f9bf1e"
   },
-  "nitroDit": {
-    "localFile": "nitro_e_dit_q4.onnx",
-    "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/bfd1afac1d388f36dbeecb8d4d9c1e6a2a8c1d30/nitro_e_dit_q4.onnx",
-    "sha256": "8b32cc67b7f638ebf09e14341c57680cc1e5b1b940e577b6480bd9cf20adb31c"
+  "dl2TextEncoder": {
+    "localFile": "text_encoder.onnx",
+    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/9f03e52358a5beb808a5529f3dc0a5ce48f65e12/text_encoder.onnx",
+    "sha256": "5e8a0d2774b0c3f17e54c13d60e2859506e69ef0caab95e79d4541ff33747fd0"
   },
-  "nitroVae": {
-    "localFile": "dcae_decoder_mp16.onnx",
-    "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/c79c7e7604675fa740b752898f886f9ba70c68a5/dcae_decoder_mp16.onnx",
-    "sha256": "6bb666c2c197f3cce39b8e78e4fe6953f5fafbb6979b3393dd94dc61a46398ac"
+  "dl2Transformer": {
+    "localFile": "transformer.onnx",
+    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/9f03e52358a5beb808a5529f3dc0a5ce48f65e12/transformer.onnx",
+    "sha256": "82fab395009714b2c9cab0abdfb474494517cced9918c16961bc01970b69ddb6"
+  },
+  "dl2VaeDecoder": {
+    "localFile": "taef2_decoder_fp16.onnx",
+    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/9f03e52358a5beb808a5529f3dc0a5ce48f65e12/taef2_decoder_fp16.onnx",
+    "sha256": "80aafd1389bf32d9e71dd44ef9ea4aeafccf3a26c8c5a5f883890827a6361356"
   }
 }

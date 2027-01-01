@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  createNitroWorkerMessageHandler,
+  createGenerateWorkerMessageHandler,
   createSerialCommandQueue,
   readStreamedResponseBytes
-} from "./nitroWorker";
+} from "./generateWorker";
 
 function makeStreamResponse(chunks: Uint8Array[], headers?: Record<string, string>): Response {
   const stream = new ReadableStream<Uint8Array>({
@@ -42,7 +42,7 @@ describe("createSerialCommandQueue", () => {
   });
 });
 
-describe("createNitroWorkerMessageHandler", () => {
+describe("createGenerateWorkerMessageHandler", () => {
   it("serializes generate and validatePrompt while handling cancel immediately", async () => {
     const enqueue = createSerialCommandQueue();
     const events: string[] = [];
@@ -53,7 +53,7 @@ describe("createNitroWorkerMessageHandler", () => {
     let latestGenerate = 0;
     const cancelled = new Set<number>();
 
-    const handler = createNitroWorkerMessageHandler({
+    const handler = createGenerateWorkerMessageHandler({
       enqueue,
       cancel: id => {
         events.push(`cancel:${id}`);
@@ -77,13 +77,13 @@ describe("createNitroWorkerMessageHandler", () => {
     });
 
     handler({
-      data: { type: "generate", requestId: 1, prompt: "a", seed: 1, engine: "webgpu" }
+      data: { type: "generate", requestId: 1, prompt: "a", seed: 1, engine: "webgpu", model: "dreamlite2" }
     } as MessageEvent);
     handler({
       data: { type: "validatePrompt", requestId: 9, prompt: "b" }
     } as MessageEvent);
     handler({
-      data: { type: "generate", requestId: 2, prompt: "c", seed: 2, engine: "webgpu" }
+      data: { type: "generate", requestId: 2, prompt: "c", seed: 2, engine: "webgpu", model: "minit2i" }
     } as MessageEvent);
     handler({
       data: { type: "cancel", requestId: 1 }
