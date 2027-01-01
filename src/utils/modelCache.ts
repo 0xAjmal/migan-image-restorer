@@ -15,8 +15,9 @@ export type ModelKey =
   | "samDecoder"
   | "colorize"
   | "depth"
-  | "nitroDit"
-  | "nitroVae";
+  | "dl2TextEncoder"
+  | "dl2Transformer"
+  | "dl2VaeDecoder";
 
 export interface ModelCatalogEntry {
   key: ModelKey;
@@ -178,29 +179,41 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     ...modelManifest.depth,
     maxBytes: 19_126_267
   },
-  nitroDit: {
-    key: "nitroDit",
-    name: "Nitro-E Text-to-Image DiT",
-    displayName: "Nitro-E Generator (Q4)",
-    taskSummary: "Generates 512×512 images from text prompts in 4 steps",
-    technicalName: "Nitro-E 512px Q4",
-    description: "4-step flow-matching diffusion transformer (Q4)",
-    approxSize: "~258 MB",
-    label: "Nitro-E DiT Q4 (~258 MB)",
-    ...modelManifest.nitroDit,
-    maxBytes: 257_932_798
+  dl2TextEncoder: {
+    key: "dl2TextEncoder",
+    name: "DreamLite2 Text Encoder Graph",
+    displayName: "DreamLite2 Text Encoder Graph",
+    taskSummary: "Tokenized prompt conditioning graph for DreamLite2-mobile (Non-Commercial CC BY-NC 4.0)",
+    technicalName: "Qwen3.5-0.8B GPTQ Q4",
+    description: "Text-only Qwen3.5-0.8B prompt encoder graph (CC BY-NC 4.0)",
+    approxSize: "~5.9 MB",
+    label: "DreamLite2 Text Encoder Graph (~5.9 MB)",
+    ...modelManifest.dl2TextEncoder,
+    maxBytes: 5_911_621
   },
-  nitroVae: {
-    key: "nitroVae",
-    name: "Nitro-E DC-AE Decoder",
-    displayName: "Nitro-E Decoder (MP16)",
-    taskSummary: "Decodes generated 32-channel latents into 512×512 pixels on WebGPU",
-    technicalName: "DC-AE f32c32 MP16",
-    description: "FP16-weight / FP32-compute WebGPU decoder (zero attention overflow)",
-    approxSize: "~319 MB",
-    label: "DC-AE Decoder MP16 (~319 MB)",
-    ...modelManifest.nitroVae,
-    maxBytes: 319_120_424
+  dl2Transformer: {
+    key: "dl2Transformer",
+    name: "DreamLite2 Image Generator Graph",
+    displayName: "DreamLite2 Image Generator Graph",
+    taskSummary: "4-step CFG-free flow-matching transformer for 512×512 generation (Non-Commercial CC BY-NC 4.0)",
+    technicalName: "DreamLite2-mobile 0.39B DiT GPTQ Q4",
+    description: "4-step hybrid DiT generator graph (CC BY-NC 4.0)",
+    approxSize: "~2.1 MB",
+    label: "DreamLite2 DiT Graph (~2.1 MB)",
+    ...modelManifest.dl2Transformer,
+    maxBytes: 2_062_928
+  },
+  dl2VaeDecoder: {
+    key: "dl2VaeDecoder",
+    name: "DreamLite2 Image Decoder",
+    displayName: "DreamLite2 Image Decoder",
+    taskSummary: "Decodes 32-channel latents into 512×512 RGB images",
+    technicalName: "TAEF2 Decoder FP16",
+    description: "Tiny autoencoder FP16 decoder (MIT)",
+    approxSize: "~2.7 MB",
+    label: "TAEF2 Decoder FP16 (~2.7 MB)",
+    ...modelManifest.dl2VaeDecoder,
+    maxBytes: 2_710_714
   }
 };
 
@@ -217,8 +230,9 @@ export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.samDecoder,
   MODEL_CATALOG.colorize,
   MODEL_CATALOG.depth,
-  MODEL_CATALOG.nitroDit,
-  MODEL_CATALOG.nitroVae
+  MODEL_CATALOG.dl2TextEncoder,
+  MODEL_CATALOG.dl2Transformer,
+  MODEL_CATALOG.dl2VaeDecoder
 ];
 
 export interface ModelCacheEntryStatus {
