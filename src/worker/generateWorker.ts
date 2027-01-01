@@ -158,7 +158,7 @@ export async function runWithWebGpuFallback<T>(params: {
   activeEngine: InferenceEngine;
   shouldAbort: () => boolean;
   runPrimary: () => Promise<T>;
-  onFallback: () => Promise<void>;
+  onFallback: (err: unknown) => Promise<void>;
   runWasmRetry: () => Promise<T>;
 }): Promise<{ result: T; engineUsed: InferenceEngine }> {
   try {
@@ -167,7 +167,7 @@ export async function runWithWebGpuFallback<T>(params: {
     if (params.activeEngine !== "webgpu" || params.shouldAbort()) {
       throw err;
     }
-    await params.onFallback();
+    await params.onFallback(err);
     if (params.shouldAbort()) {
       throw new DOMException("Generation cancelled", "AbortError");
     }
@@ -227,17 +227,82 @@ function postFallbackNotice(
   });
 }
 
-function isDegenerateImage(data: Float32Array): boolean {
+export type TensorHealth = "ok" | "non_finite" | "flat";
+
+/**
+ * Checks every element of a tensor for NaN/Infinity and verifies standard deviation
+ * exceeds minStd so silent all-zero or constant WebGPU outputs trigger WASM fallback.
+ */
+export function checkTensorHealth(data: Float32Array, minStd: number): TensorHealth {
+  if (data.length === 0) return "flat";
+  let sum = 0;
+  let sumSq = 0;
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i];
+    if (!Number.isFinite(v)) return "non_finite";
+    sum += v;
+    sumSq += v * v;
+  }
+  const mean = sum / data.length;
+  const variance = Math.max(0, sumSq / data.length - mean * mean);
+  return Math.sqrt(variance) < minStd ? "flat" : "ok";
+}
+
+/**
+ * Detects NaN/Inf or flat CHW images (including TAEF2 zero-latent outputs whose
+ * convolution zero-padding creates a faint border ring around a flat interior).
+ */
+export function isDegenerateImage(
+  data: Float32Array,
+  width?: number,
+  height?: number
+): boolean {
+  if (data.length === 0) return true;
+  for (let i = 0; i < data.length; i++) {
+    if (!Number.isFinite(data[i])) return true;
+  }
   let min = Infinity;
   let max = -Infinity;
-  const step = Math.max(1, Math.floor(data.length / 4096));
-  for (let i = 0; i < data.length; i += step) {
-    const v = data[i];
-    if (!Number.isFinite(v)) return true;
-    if (v < min) min = v;
-    if (v > max) max = v;
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+
+  if (width && height && width >= 20 && height >= 20 && data.length >= width * height * 3) {
+    const plane = width * height;
+    const x0 = Math.floor(width * 0.1);
+    const x1 = Math.ceil(width * 0.9);
+    const y0 = Math.floor(height * 0.1);
+    const y1 = Math.ceil(height * 0.9);
+    for (let c = 0; c < 3; c++) {
+      const cOff = c * plane;
+      for (let y = y0; y < y1; y += 2) {
+        const rowOff = cOff + y * width;
+        for (let x = x0; x < x1; x += 2) {
+          const v = data[rowOff + x];
+          if (v < min) min = v;
+          if (v > max) max = v;
+          sum += v;
+          sumSq += v * v;
+          count += 1;
+        }
+      }
+    }
+  } else {
+    const step = Math.max(1, Math.floor(data.length / 4096));
+    for (let i = 0; i < data.length; i += step) {
+      const v = data[i];
+      if (v < min) min = v;
+      if (v > max) max = v;
+      sum += v;
+      sumSq += v * v;
+      count += 1;
+    }
   }
-  return max - min < 0.02;
+
+  if (count === 0) return true;
+  const mean = sum / count;
+  const std = Math.sqrt(Math.max(0, sumSq / count - mean * mean));
+  return max - min < 0.08 || std < 0.025;
 }
 
 /**
@@ -966,9 +1031,20 @@ async function handleDreamLite2Generate(
   const { result: sliced } = await runWithWebGpuFallback({
     activeEngine: dl2TeEngine ?? activeEngine,
     shouldAbort: () => isCancelled(requestId),
-    runPrimary: () => runDl2TextEncoder(encoded),
-    onFallback: async () => {
+    runPrimary: async () => {
+      const out = await runDl2TextEncoder(encoded);
+      if ((dl2TeEngine ?? activeEngine) === "webgpu") {
+        const validEmb = out.embeddings.subarray(0, out.promptTokenCount * DL2_HIDDEN_DIM);
+        const health = checkTensorHealth(validEmb, 1e-3);
+        if (health !== "ok") {
+          throw new Error(`WebGPU returned ${health} embeddings in Qwen3.5 text encoder`);
+        }
+      }
+      return out;
+    },
+    onFallback: async (err) => {
       dl2TeWebGpuFailed = true;
+      console.warn("[DreamLite2] Text encoder WebGPU fallback to WASM:", err);
       postFallbackNotice(
         requestId,
         "dreamlite2",
@@ -1039,9 +1115,19 @@ async function handleDreamLite2Generate(
         const { result: velocity } = await runWithWebGpuFallback({
           activeEngine: dl2DitEngine ?? activeEngine,
           shouldAbort: () => isCancelled(requestId),
-          runPrimary: () => runDl2DitStep(latents, tVal, encHiddenTensor, encMaskTensor),
-          onFallback: async () => {
+          runPrimary: async () => {
+            const vel = await runDl2DitStep(latents, tVal, encHiddenTensor, encMaskTensor);
+            if ((dl2DitEngine ?? activeEngine) === "webgpu") {
+              const health = checkTensorHealth(vel, 1e-3);
+              if (health !== "ok") {
+                throw new Error(`WebGPU returned ${health} velocity in DiT step ${step + 1}`);
+              }
+            }
+            return vel;
+          },
+          onFallback: async (err) => {
             dl2DitWebGpuFailed = true;
+            console.warn("[DreamLite2] DiT WebGPU fallback to WASM:", err);
             postFallbackNotice(
               requestId,
               "dreamlite2",
@@ -1099,9 +1185,16 @@ async function handleDreamLite2Generate(
       const vaeRun = await runWithWebGpuFallback({
         activeEngine: decodeEngine,
         shouldAbort: () => isCancelled(requestId),
-        runPrimary: () => runDl2VaeDecode(latents),
-        onFallback: async () => {
+        runPrimary: async () => {
+          const img = await runDl2VaeDecode(latents);
+          if (decodeEngine === "webgpu" && isDegenerateImage(img, DL2_RESOLUTION, DL2_RESOLUTION)) {
+            throw new Error("WebGPU returned flat/NaN output in TAEF2 decoder");
+          }
+          return img;
+        },
+        onFallback: async (err) => {
           dl2VaeWebGpuFailed = true;
+          console.warn("[DreamLite2] TAEF2 decoder WebGPU fallback to WASM:", err);
           postFallbackNotice(
             requestId,
             "dreamlite2",
@@ -1132,40 +1225,8 @@ async function handleDreamLite2Generate(
         },
         runWasmRetry: () => runDl2VaeDecode(latents)
       });
-      let rawImage = vaeRun.result;
+      const rawImage = vaeRun.result;
       decodeEngine = vaeRun.engineUsed;
-
-      if (decodeEngine === "webgpu" && isDegenerateImage(rawImage)) {
-        postFallbackNotice(
-          requestId,
-          "dreamlite2",
-          "Degenerate WebGPU VAE output detected",
-          "WebGPU decoder produced invalid output; switched TAEF2 decode to CPU (WASM) mode for this run."
-        );
-        postProgress(
-          requestId,
-          "decoding",
-          formatVariationProgressMessage({
-            variationIndex,
-            variationTotal,
-            stage: "decoding-retry",
-            engineLabel: "WASM"
-          }),
-          computeVariationProgressPct({
-            variationIndex,
-            variationTotal,
-            stage: "decoding",
-            totalSteps
-          }),
-          totalSteps,
-          totalSteps,
-          variationIndex,
-          variationTotal
-        );
-        dl2VaeWebGpuFailed = true;
-        decodeEngine = await loadDl2VaeSession(requestId, "wasm", true);
-        rawImage = await runDl2VaeDecode(latents);
-      }
 
       const rgba = chwToRgba(rawImage, DL2_RESOLUTION, DL2_RESOLUTION);
       const decodeMs = Math.round(performance.now() - decodeStartedAt);
