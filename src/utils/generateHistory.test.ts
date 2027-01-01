@@ -216,7 +216,7 @@ describe("generateHistory", () => {
 
     expect(formatGenerateDownloadFilename("minit2i", 42, 1)).toBe("minit2i-42.png");
     expect(formatGenerateDownloadFilename("minit2i", 42, 2)).toBe("minit2i-42-2x.png");
-    expect(formatGenerateDownloadFilename("nitro-e", 99, 4)).toBe("nitro-e-99-4x.png");
+    expect(formatGenerateDownloadFilename("dreamlite2", 99, 4)).toBe("dreamlite2-99-4x.png");
 
     const a = makeHistoryItem({ id: "a", seed: 42 });
     const b = makeHistoryItem({ id: "b", seed: 43 });

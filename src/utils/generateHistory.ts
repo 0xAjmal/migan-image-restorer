@@ -22,7 +22,7 @@ export interface GenerateHistoryItem {
   height: number;
   upscaleFactor?: GenerateUpscaleFactor;
   upscaleMs?: number;
-  modelUsed?: "minit2i" | "nitro-e";
+  modelUsed?: "minit2i" | "dreamlite2";
   engineUsed: InferenceEngine;
   vaeEngineUsed: InferenceEngine;
   ditMs: number;
@@ -79,11 +79,11 @@ export function formatResolutionBadge(width: number, height?: number): string {
 }
 
 export function formatGenerateDownloadFilename(
-  modelUsed: "minit2i" | "nitro-e" | undefined,
+  modelUsed: "minit2i" | "dreamlite2" | undefined,
   seed: number,
   upscaleFactor: GenerateUpscaleFactor = 1
 ): string {
-  const prefix = modelUsed === "minit2i" ? "minit2i" : "nitro-e";
+  const prefix = modelUsed === "dreamlite2" ? "dreamlite2" : "minit2i";
   const suffix = upscaleFactor > 1 ? `-${upscaleFactor}x` : "";
   return `${prefix}-${seed}${suffix}.png`;
 }
