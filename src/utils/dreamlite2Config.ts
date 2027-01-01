@@ -9,7 +9,7 @@ export interface BinaryAsset {
 }
 
 export const DL2_HF_REPO = "ajmalpy575/dreamlite2-mobile-webgpu-onnx";
-export const DL2_HF_COMMIT = "9f03e52358a5beb808a5529f3dc0a5ce48f65e12";
+export const DL2_HF_COMMIT = "3cd5bd7e06955259797151b819f309e4fe2b2f29";
 export const DL2_LICENSE = "CC BY-NC 4.0";
 
 export const DL2_RESOLUTION = 512;
@@ -56,7 +56,7 @@ export const DL2_ASSETS = {
     localFile: modelManifest.dl2Transformer.localFile,
     url: modelManifest.dl2Transformer.url,
     sha256: modelManifest.dl2Transformer.sha256,
-    maxBytes: 2_062_928,
+    maxBytes: 2_062_728,
     label: "DreamLite2 DiT Graph (~2.1 MB)"
   },
   transformerWeights: {

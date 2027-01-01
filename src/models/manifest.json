@@ -61,19 +61,19 @@
   },
   "dl2TextEncoder": {
     "localFile": "text_encoder.onnx",
-    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/9f03e52358a5beb808a5529f3dc0a5ce48f65e12/text_encoder.onnx",
+    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/3cd5bd7e06955259797151b819f309e4fe2b2f29/text_encoder.onnx",
     "sha256": "5e8a0d2774b0c3f17e54c13d60e2859506e69ef0caab95e79d4541ff33747fd0",
     "remoteOnly": true
   },
   "dl2Transformer": {
     "localFile": "transformer.onnx",
-    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/9f03e52358a5beb808a5529f3dc0a5ce48f65e12/transformer.onnx",
-    "sha256": "82fab395009714b2c9cab0abdfb474494517cced9918c16961bc01970b69ddb6",
+    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/3cd5bd7e06955259797151b819f309e4fe2b2f29/transformer.onnx",
+    "sha256": "b5b45243b4cfcb837f09162b8ccfbfc0f0622d57daa3c0ef9a96319281eff62b",
     "remoteOnly": true
   },
   "dl2VaeDecoder": {
     "localFile": "taef2_decoder_fp16.onnx",
-    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/9f03e52358a5beb808a5529f3dc0a5ce48f65e12/taef2_decoder_fp16.onnx",
+    "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/3cd5bd7e06955259797151b819f309e4fe2b2f29/taef2_decoder_fp16.onnx",
     "sha256": "80aafd1389bf32d9e71dd44ef9ea4aeafccf3a26c8c5a5f883890827a6361356",
     "remoteOnly": true
   }
