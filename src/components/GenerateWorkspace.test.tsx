@@ -64,7 +64,7 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("10 / 256 tokens");
     expect(html).toContain('aria-label="Generation model"');
     expect(html).toContain("Fast Local Model (Default · ~314 MB)");
-    expect(html).toContain("Alternate Local Model (Backup · ~656 MB)");
+    expect(html).toContain("Alternate Local Model (Backup · ~727 MB)");
     expect(html).not.toContain("Execution Engine");
     expect(html).toContain("Processing locally · CPU");
     expect(html).toContain("First run downloads ~314 MB and caches locally.");

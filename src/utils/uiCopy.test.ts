@@ -91,7 +91,10 @@ describe("uiCopy centralized plain-language registry", () => {
     expect(GENERATE_COPY.canvasHeaderTitle).toBe("GENERATE · 512×512");
     expect(GENERATE_COPY.emptyStateTitle).toBe("On-device Image Generator");
     expect(GENERATE_COPY.modelDefaultOption).toBe("Fast Local Model (Default · ~314 MB)");
-    expect(GENERATE_COPY.modelBackupOption).toBe("Alternate Local Model (Backup · ~656 MB)");
+    expect(GENERATE_COPY.modelBackupOption).toBe("Alternate Local Model (Backup · ~727 MB)");
+    expect(GENERATE_COPY.firstRunDownloadBackup).toBe(
+      "First run downloads ~727 MB and caches locally."
+    );
     expect(GENERATE_COPY.unrecognizedWordsPrefix).toBe(
       "Some words are not recognized by this model:"
     );
