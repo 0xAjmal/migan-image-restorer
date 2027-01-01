@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  createNitroWorkerMessageHandler,
+  createGenerateWorkerMessageHandler,
   createSerialCommandQueue,
-  readStreamedResponseBytes
-} from "./nitroWorker";
+  readStreamedResponseBytes,
+  runWithWebGpuFallback
+} from "./generateWorker";
 
 function makeStreamResponse(chunks: Uint8Array[], headers?: Record<string, string>): Response {
   const stream = new ReadableStream<Uint8Array>({
@@ -42,7 +43,7 @@ describe("createSerialCommandQueue", () => {
   });
 });
 
-describe("createNitroWorkerMessageHandler", () => {
+describe("createGenerateWorkerMessageHandler", () => {
   it("serializes generate, validatePrompt, and clearSessions while handling cancel immediately", async () => {
     const enqueue = createSerialCommandQueue();
     const events: string[] = [];
@@ -53,7 +54,7 @@ describe("createNitroWorkerMessageHandler", () => {
     let latestGenerate = 0;
     const cancelled = new Set<number>();
 
-    const handler = createNitroWorkerMessageHandler({
+    const handler = createGenerateWorkerMessageHandler({
       enqueue,
       cancel: id => {
         events.push(`cancel:${id}`);
@@ -81,7 +82,7 @@ describe("createNitroWorkerMessageHandler", () => {
     });
 
     handler({
-      data: { type: "generate", requestId: 1, prompt: "a", seed: 1, engine: "webgpu" }
+      data: { type: "generate", requestId: 1, prompt: "a", seed: 1, engine: "webgpu", model: "dreamlite2" }
     } as MessageEvent);
     handler({
       data: { type: "clearSessions" }
@@ -90,7 +91,7 @@ describe("createNitroWorkerMessageHandler", () => {
       data: { type: "validatePrompt", requestId: 9, prompt: "b" }
     } as MessageEvent);
     handler({
-      data: { type: "generate", requestId: 2, prompt: "c", seed: 2, engine: "webgpu" }
+      data: { type: "generate", requestId: 2, prompt: "c", seed: 2, engine: "webgpu", model: "minit2i" }
     } as MessageEvent);
     handler({
       data: { type: "cancel", requestId: 1 }
@@ -164,5 +165,97 @@ describe("readStreamedResponseBytes", () => {
     await expect(
       readStreamedResponseBytes(res, 0, 1024, () => reads >= 1)
     ).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
+
+describe("runWithWebGpuFallback", () => {
+  it("returns primary WebGPU result without invoking fallback on success", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    const runWasmRetry = vi.fn(async () => "wasm-val");
+
+    const out = await runWithWebGpuFallback({
+      activeEngine: "webgpu",
+      shouldAbort: () => false,
+      runPrimary: async () => "gpu-val",
+      onFallback,
+      runWasmRetry
+    });
+
+    expect(out).toEqual({ result: "gpu-val", engineUsed: "webgpu" });
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(runWasmRetry).not.toHaveBeenCalled();
+  });
+
+  it("rebuilds and retries once on WASM when WebGPU fails at runtime", async () => {
+    const order: string[] = [];
+    const out = await runWithWebGpuFallback({
+      activeEngine: "webgpu",
+      shouldAbort: () => false,
+      runPrimary: async () => {
+        order.push("primary");
+        throw new Error('[WebGPU] Kernel "[MatMulNBits]" failed. Error: cannot convert shape');
+      },
+      onFallback: async () => {
+        order.push("fallback");
+      },
+      runWasmRetry: async () => {
+        order.push("retry");
+        return 42;
+      }
+    });
+
+    expect(out).toEqual({ result: 42, engineUsed: "wasm" });
+    expect(order).toEqual(["primary", "fallback", "retry"]);
+  });
+
+  it("does not retry when already running on WASM", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    const runWasmRetry = vi.fn(async () => "never");
+
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "wasm",
+        shouldAbort: () => false,
+        runPrimary: async () => {
+          throw new Error("wasm boom");
+        },
+        onFallback,
+        runWasmRetry
+      })
+    ).rejects.toThrow("wasm boom");
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(runWasmRetry).not.toHaveBeenCalled();
+  });
+
+  it("rethrows primary error without retrying when cancelled", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "webgpu",
+        shouldAbort: () => true,
+        runPrimary: async () => {
+          throw new Error("cancelled gpu");
+        },
+        onFallback,
+        runWasmRetry: async () => "never"
+      })
+    ).rejects.toThrow("cancelled gpu");
+    expect(onFallback).not.toHaveBeenCalled();
+  });
+
+  it("propagates error when the WASM retry also fails", async () => {
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "webgpu",
+        shouldAbort: () => false,
+        runPrimary: async () => {
+          throw new Error("gpu fail");
+        },
+        onFallback: async () => undefined,
+        runWasmRetry: async () => {
+          throw new Error("wasm fail");
+        }
+      })
+    ).rejects.toThrow("wasm fail");
   });
 });

@@ -1,8 +1,8 @@
 import modelManifest from "../models/manifest.json";
-import type { NitroBinaryAsset } from "./nitroConfig";
-import { generateGaussianLatents } from "./nitroSampler";
+import type { BinaryAsset } from "./dreamlite2Config";
+import { generateGaussianLatents } from "./generateSampler";
 
-export type GenerateModelId = "minit2i" | "nitro-e";
+export type GenerateModelId = "minit2i" | "dreamlite2";
 
 export const DEFAULT_GENERATE_MODEL: GenerateModelId = "minit2i";
 
@@ -38,7 +38,7 @@ export const MINIT2I_ASSETS = {
     maxBytes: miniVocab.maxBytes,
     label: miniVocab.label
   }
-} as const satisfies Record<string, NitroBinaryAsset>;
+} as const satisfies Record<string, BinaryAsset>;
 
 export const MINIT2I_TOTAL_BYTES =
   MINIT2I_ASSETS.graph.maxBytes +

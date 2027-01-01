@@ -2,28 +2,24 @@ import * as ort from "onnxruntime-web";
 import type { InferenceEngine } from "../types/inference";
 import { MODEL_CACHE_NAME } from "../utils/modelCache";
 import {
-  buildFlowMatchSchedule,
-  NITRO_ASSETS,
-  NITRO_HIDDEN_DIM,
-  NITRO_LATENT_SHAPE,
-  NITRO_RESOLUTION,
-  NITRO_SCHEDULER,
-  NITRO_SEQ_LEN,
-  type NitroBinaryAsset
-} from "../utils/nitroConfig";
-import {
-  encodePromptFromLut,
-  extractTokenizerVocab,
-  findUnmatchedPromptWords,
-  parseNel1Lut,
-  type NitroLutData,
-  type NitroLutVocab
-} from "../utils/nitroLut";
+  DL2_ASSETS,
+  DL2_DIT_SEQ_LEN,
+  DL2_DROP_INDEX,
+  DL2_HIDDEN_DIM,
+  DL2_LATENT_SHAPE,
+  DL2_PAD_TOKEN_ID,
+  DL2_RESOLUTION,
+  DL2_SCHEDULER,
+  DL2_T2I_TEMPLATE,
+  DL2_TE_SEQ_LEN,
+  sliceAndPadDl2Embeddings,
+  type BinaryAsset
+} from "../utils/dreamlite2Config";
 import {
   applyFlowMatchEulerStep,
   chwToRgba,
   generateGaussianLatents
-} from "../utils/nitroSampler";
+} from "../utils/generateSampler";
 import {
   computeVariationProgressPct,
   computeVariationSeeds,
@@ -39,10 +35,11 @@ import {
   generateMiniT2iNoise,
   type GenerateModelId
 } from "../utils/minit2iConfig";
+import { QwenBpeTokenizer, type QwenTokenizerJson } from "../utils/qwenBpeTokenizer";
 import { T5Tokenizer, type T5VocabEntry } from "../utils/t5Tokenizer";
 import { verifyIntegrity } from "../utils/sha256";
 
-type NitroRequest =
+type GenerateRequest =
   | {
       type: "generate";
       requestId: number;
@@ -57,7 +54,7 @@ type NitroRequest =
   | { type: "cancel"; requestId: number }
   | { type: "clearSessions" };
 
-type NitroStage = "downloading" | "loading" | "encoding" | "sampling" | "decoding";
+type GenerateStage = "downloading" | "loading" | "encoding" | "sampling" | "decoding";
 
 const ORT_BASE = new URL("../ort/", import.meta.url).toString();
 let ortConfigured = false;
@@ -85,18 +82,46 @@ export function createSerialCommandQueue() {
 
 const enqueueCommand = createSerialCommandQueue();
 
-let cachedLut: NitroLutData | null = null;
-let cachedVocab: NitroLutVocab | null = null;
-let cachedTokVocab: Record<string, number> | null = null;
-
-let ditSession: ort.InferenceSession | null = null;
-let ditEngine: InferenceEngine | null = null;
-let vaeSession: ort.InferenceSession | null = null;
-let vaeEngine: InferenceEngine | null = null;
 let minit2iSession: ort.InferenceSession | null = null;
 let minit2iEngine: InferenceEngine | null = null;
 let minit2iTokenizer: T5Tokenizer | null = null;
 let minit2iWebGpuFailed = false;
+
+let dl2Tokenizer: QwenBpeTokenizer | null = null;
+let dl2TeSession: ort.InferenceSession | null = null;
+let dl2TeEngine: InferenceEngine | null = null;
+let dl2DitSession: ort.InferenceSession | null = null;
+let dl2DitEngine: InferenceEngine | null = null;
+let dl2VaeSession: ort.InferenceSession | null = null;
+let dl2VaeEngine: InferenceEngine | null = null;
+let dl2TeWebGpuFailed = false;
+let dl2DitWebGpuFailed = false;
+let dl2VaeWebGpuFailed = false;
+
+/**
+ * Runs a stage operation on the active engine; if it fails at runtime on WebGPU
+ * (and is not cancelled), rebuilds only that stage on WASM and retries once.
+ */
+export async function runWithWebGpuFallback<T>(params: {
+  activeEngine: InferenceEngine;
+  shouldAbort: () => boolean;
+  runPrimary: () => Promise<T>;
+  onFallback: () => Promise<void>;
+  runWasmRetry: () => Promise<T>;
+}): Promise<{ result: T; engineUsed: InferenceEngine }> {
+  try {
+    return { result: await params.runPrimary(), engineUsed: params.activeEngine };
+  } catch (err) {
+    if (params.activeEngine !== "webgpu" || params.shouldAbort()) {
+      throw err;
+    }
+    await params.onFallback();
+    if (params.shouldAbort()) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    return { result: await params.runWasmRetry(), engineUsed: "wasm" };
+  }
+}
 
 function isCancelled(requestId: number): boolean {
   return cancelledRequestIds.has(requestId) || latestGenerateRequestId !== requestId;
@@ -108,7 +133,7 @@ function clearCancelledId(requestId: number): void {
 
 function postProgress(
   requestId: number,
-  stage: NitroStage,
+  stage: GenerateStage,
   message: string,
   pct: number | null,
   step?: number,
@@ -130,13 +155,22 @@ function postProgress(
   });
 }
 
+function isDegenerateImage(data: Float32Array): boolean {
+  let min = Infinity;
+  let max = -Infinity;
+  const step = Math.max(1, Math.floor(data.length / 4096));
+  for (let i = 0; i < data.length; i += step) {
+    const v = data[i];
+    if (!Number.isFinite(v)) return true;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  return max - min < 0.02;
+}
+
 /**
  * Reads a streaming Fetch Response into a single contiguous Uint8Array while
  * minimizing transient peak memory.
- *
- * When Content-Length is known and reasonable (<= maxPreallocBytes), chunks are
- * copied directly into a single preallocated buffer instead of holding both
- * `chunks[]` and a concatenated copy simultaneously.
  */
 export async function readStreamedResponseBytes(
   res: Response,
@@ -205,7 +239,7 @@ export async function readStreamedResponseBytes(
 }
 
 async function fetchAndCacheAsset(
-  asset: NitroBinaryAsset,
+  asset: BinaryAsset,
   requestId: number,
   options?: { allowSessionVerifiedSkip?: boolean }
 ): Promise<ArrayBuffer> {
@@ -293,84 +327,40 @@ async function fetchAndCacheAsset(
   return bytes.slice().buffer;
 }
 
-async function loadCachedVocabsOnly(): Promise<boolean> {
-  if (cachedVocab && cachedTokVocab) return true;
-  if (typeof caches === "undefined") return Boolean(cachedVocab);
-
-  const decoder = new TextDecoder("utf-8");
-  try {
-    const cache = await caches.open(MODEL_CACHE_NAME);
-    if (!cachedVocab) {
-      const vocabHit = await cache.match(NITRO_ASSETS.lutVocab.url);
-      if (vocabHit) {
-        const buf = await vocabHit.arrayBuffer();
-        try {
-          await verifyIntegrity(new Uint8Array(buf), NITRO_ASSETS.lutVocab.sha256, NITRO_ASSETS.lutVocab.label);
-          verifiedUrlsInSession.add(NITRO_ASSETS.lutVocab.url);
-          cachedVocab = JSON.parse(decoder.decode(buf)) as NitroLutVocab;
-        } catch {
-          verifiedUrlsInSession.delete(NITRO_ASSETS.lutVocab.url);
-          await cache.delete(NITRO_ASSETS.lutVocab.url);
-        }
-      }
-    }
-    if (!cachedTokVocab) {
-      const tokHit = await cache.match(NITRO_ASSETS.tokenizer.url);
-      if (tokHit) {
-        const buf = await tokHit.arrayBuffer();
-        try {
-          await verifyIntegrity(new Uint8Array(buf), NITRO_ASSETS.tokenizer.sha256, NITRO_ASSETS.tokenizer.label);
-          verifiedUrlsInSession.add(NITRO_ASSETS.tokenizer.url);
-          cachedTokVocab = extractTokenizerVocab(JSON.parse(decoder.decode(buf)));
-        } catch {
-          verifiedUrlsInSession.delete(NITRO_ASSETS.tokenizer.url);
-          await cache.delete(NITRO_ASSETS.tokenizer.url);
-        }
-      }
-    }
-  } catch {
-    // CacheStorage unavailable; skip pre-run OOV check silently
-  }
-  return Boolean(cachedVocab);
-}
-
-async function ensureLutAssets(requestId: number): Promise<void> {
-  const decoder = new TextDecoder("utf-8");
-  if (!cachedVocab) {
-    const vocabBuf = await fetchAndCacheAsset(NITRO_ASSETS.lutVocab, requestId);
-    cachedVocab = JSON.parse(decoder.decode(vocabBuf)) as NitroLutVocab;
-  }
-  if (!cachedTokVocab) {
-    const tokBuf = await fetchAndCacheAsset(NITRO_ASSETS.tokenizer, requestId);
-    cachedTokVocab = extractTokenizerVocab(JSON.parse(decoder.decode(tokBuf)));
-  }
-  if (!cachedLut) {
-    const lutBuf = await fetchAndCacheAsset(NITRO_ASSETS.lutBin, requestId);
-    cachedLut = parseNel1Lut(lutBuf);
-  }
-}
-
 async function createSessionWithFallback(
-  bytes: ArrayBuffer,
+  graphBytes: ArrayBuffer,
   preferredEngine: InferenceEngine,
-  label: string
+  label: string,
+  options?: {
+    externalData?: { path: string; data: ArrayBuffer };
+    graphOptimizationLevel?: ort.InferenceSession.SessionOptions["graphOptimizationLevel"];
+  }
 ): Promise<{ session: ort.InferenceSession; actualEngine: InferenceEngine }> {
   configureOrt();
   const attempts: InferenceEngine[] =
     preferredEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
+  const optLevel = options?.graphOptimizationLevel ?? "all";
 
   let lastErr: unknown;
   for (const ep of attempts) {
     try {
-      const session = await ort.InferenceSession.create(new Uint8Array(bytes), {
+      const sessionOpts: ort.InferenceSession.SessionOptions = {
         executionProviders: [ep],
-        graphOptimizationLevel: "all"
-      });
+        graphOptimizationLevel: optLevel
+      };
+      if (options?.externalData) {
+        sessionOpts.externalData = [
+          {
+            path: options.externalData.path,
+            data: new Uint8Array(options.externalData.data)
+          }
+        ];
+      }
+      const session = await ort.InferenceSession.create(new Uint8Array(graphBytes), sessionOpts);
       return { session, actualEngine: ep };
     } catch (err) {
       lastErr = err;
       if (ep === "webgpu") {
-        // Retry cleanly on WASM
         continue;
       }
     }
@@ -379,21 +369,22 @@ async function createSessionWithFallback(
   throw new Error(`Failed to initialize ${label}: ${msg}`);
 }
 
-let ditWebGpuFailed = false;
-
-async function releaseNitroSessions(): Promise<void> {
-  await ditSession?.release().catch(() => undefined);
-  await vaeSession?.release().catch(() => undefined);
-  ditSession = null;
-  ditEngine = null;
-  vaeSession = null;
-  vaeEngine = null;
-}
-
 async function releaseMiniT2iSession(): Promise<void> {
   await minit2iSession?.release().catch(() => undefined);
   minit2iSession = null;
   minit2iEngine = null;
+}
+
+async function releaseDl2Sessions(): Promise<void> {
+  await dl2TeSession?.release().catch(() => undefined);
+  await dl2DitSession?.release().catch(() => undefined);
+  await dl2VaeSession?.release().catch(() => undefined);
+  dl2TeSession = null;
+  dl2TeEngine = null;
+  dl2DitSession = null;
+  dl2DitEngine = null;
+  dl2VaeSession = null;
+  dl2VaeEngine = null;
 }
 
 async function ensureMiniT2iSession(
@@ -413,7 +404,7 @@ async function ensureMiniT2iSession(
     return minit2iEngine;
   }
 
-  await releaseNitroSessions();
+  await releaseDl2Sessions();
   await releaseMiniT2iSession();
 
   const graphBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.graph, requestId);
@@ -425,33 +416,21 @@ async function ensureMiniT2iSession(
     null
   );
 
-  configureOrt();
-  const attempts: InferenceEngine[] =
-    targetEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
-  let lastErr: unknown;
-  for (const ep of attempts) {
-    try {
-      const session = await ort.InferenceSession.create(new Uint8Array(graphBuf), {
-        executionProviders: [ep],
-        externalData: [{ path: "minit2i.onnx.data", data: new Uint8Array(weightsBuf) }],
-        graphOptimizationLevel: "all"
-      });
-      if (targetEngine === "webgpu" && ep === "wasm") {
-        minit2iWebGpuFailed = true;
-      }
-      minit2iSession = session;
-      minit2iEngine = ep;
-      return ep;
-    } catch (err) {
-      lastErr = err;
-      if (ep === "webgpu") {
-        minit2iWebGpuFailed = true;
-        continue;
-      }
+  const created = await createSessionWithFallback(
+    graphBuf,
+    targetEngine,
+    "MiniT2I-B-16-MF",
+    {
+      externalData: { path: "minit2i.onnx.data", data: weightsBuf },
+      graphOptimizationLevel: "all"
     }
+  );
+  if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+    minit2iWebGpuFailed = true;
   }
-  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
-  throw new Error(`Failed to initialize MiniT2I-B-16-MF: ${msg}`);
+  minit2iSession = created.session;
+  minit2iEngine = created.actualEngine;
+  return created.actualEngine;
 }
 
 async function handleMiniT2iGenerate(
@@ -552,106 +531,261 @@ async function handleMiniT2iGenerate(
   });
 }
 
-async function ensureSessions(
+async function loadDl2TeSession(
+  requestId: number,
+  targetEngine: InferenceEngine
+): Promise<InferenceEngine> {
+  if (dl2TeSession) {
+    await dl2TeSession.release().catch(() => undefined);
+    dl2TeSession = null;
+    dl2TeEngine = null;
+  }
+  const teGraph = await fetchAndCacheAsset(DL2_ASSETS.textEncoderGraph, requestId);
+  const teWeights = await fetchAndCacheAsset(DL2_ASSETS.textEncoderWeights, requestId);
+  postProgress(
+    requestId,
+    "loading",
+    `Loading Qwen3.5-0.8B text encoder (${targetEngine.toUpperCase()})...`,
+    null
+  );
+  const created = await createSessionWithFallback(
+    teGraph,
+    targetEngine,
+    "DreamLite2 Text Encoder",
+    {
+      externalData: { path: "text_encoder.onnx.data", data: teWeights },
+      graphOptimizationLevel: "all"
+    }
+  );
+  if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+    dl2TeWebGpuFailed = true;
+  }
+  dl2TeSession = created.session;
+  dl2TeEngine = created.actualEngine;
+  return created.actualEngine;
+}
+
+async function loadDl2DitSession(
+  requestId: number,
+  targetEngine: InferenceEngine
+): Promise<InferenceEngine> {
+  if (dl2DitSession) {
+    await dl2DitSession.release().catch(() => undefined);
+    dl2DitSession = null;
+    dl2DitEngine = null;
+  }
+  const ditGraph = await fetchAndCacheAsset(DL2_ASSETS.transformerGraph, requestId);
+  const ditWeights = await fetchAndCacheAsset(DL2_ASSETS.transformerWeights, requestId);
+  postProgress(
+    requestId,
+    "loading",
+    `Loading DreamLite2 DiT (${targetEngine.toUpperCase()})...`,
+    null
+  );
+  // Use "basic" optimization level to avoid ORT SimplifiedLayerNormFusion bug on this graph.
+  const created = await createSessionWithFallback(
+    ditGraph,
+    targetEngine,
+    "DreamLite2 DiT",
+    {
+      externalData: { path: "transformer.onnx.data", data: ditWeights },
+      graphOptimizationLevel: "basic"
+    }
+  );
+  if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+    dl2DitWebGpuFailed = true;
+  }
+  dl2DitSession = created.session;
+  dl2DitEngine = created.actualEngine;
+  return created.actualEngine;
+}
+
+async function loadDl2VaeSession(
+  requestId: number,
+  targetEngine: InferenceEngine,
+  allowSessionVerifiedSkip = false
+): Promise<InferenceEngine> {
+  if (dl2VaeSession) {
+    await dl2VaeSession.release().catch(() => undefined);
+    dl2VaeSession = null;
+    dl2VaeEngine = null;
+  }
+  const vaeBuf = await fetchAndCacheAsset(DL2_ASSETS.vaeDecoder, requestId, {
+    allowSessionVerifiedSkip
+  });
+  postProgress(
+    requestId,
+    "loading",
+    `Loading TAEF2 FP16 decoder (${targetEngine.toUpperCase()})...`,
+    null
+  );
+  const created = await createSessionWithFallback(
+    vaeBuf,
+    targetEngine,
+    "TAEF2 FP16 Decoder",
+    { graphOptimizationLevel: "all" }
+  );
+  if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+    dl2VaeWebGpuFailed = true;
+  }
+  dl2VaeSession = created.session;
+  dl2VaeEngine = created.actualEngine;
+  return created.actualEngine;
+}
+
+async function ensureDl2Sessions(
   requestId: number,
   preferredEngine: InferenceEngine
 ): Promise<InferenceEngine> {
   await releaseMiniT2iSession();
-  const targetEngine: InferenceEngine =
-    preferredEngine === "webgpu" && ditWebGpuFailed ? "wasm" : preferredEngine;
-  let effectiveEngine: InferenceEngine = targetEngine;
 
-  if (!ditSession || ditEngine !== targetEngine) {
-    if (ditSession) {
-      await ditSession.release().catch(() => undefined);
-      ditSession = null;
-      ditEngine = null;
-    }
-    const ditBuf = await fetchAndCacheAsset(NITRO_ASSETS.dit, requestId);
-    postProgress(requestId, "loading", `Loading Nitro-E DiT (${targetEngine.toUpperCase()})...`, null);
-    const created = await createSessionWithFallback(ditBuf, targetEngine, "Nitro-E DiT");
-    if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
-      ditWebGpuFailed = true;
-    }
-    ditSession = created.session;
-    ditEngine = created.actualEngine;
-    effectiveEngine = created.actualEngine;
-  } else if (ditEngine) {
-    effectiveEngine = ditEngine;
+  if (!dl2Tokenizer) {
+    const tokBuf = await fetchAndCacheAsset(DL2_ASSETS.tokenizer, requestId);
+    const tokJson = JSON.parse(new TextDecoder("utf-8").decode(tokBuf)) as QwenTokenizerJson;
+    dl2Tokenizer = new QwenBpeTokenizer(tokJson);
   }
 
-  if (!vaeSession || vaeEngine !== effectiveEngine) {
-    if (vaeSession) {
-      await vaeSession.release().catch(() => undefined);
-      vaeSession = null;
-      vaeEngine = null;
-    }
-    const vaeBuf = await fetchAndCacheAsset(NITRO_ASSETS.vae, requestId);
-    postProgress(
-      requestId,
-      "loading",
-      `Loading DC-AE MP16 Decoder (${effectiveEngine.toUpperCase()})...`,
-      null
-    );
-    const created = await createSessionWithFallback(vaeBuf, effectiveEngine, "DC-AE MP16 Decoder");
-    vaeSession = created.session;
-    vaeEngine = created.actualEngine;
+  const teTarget: InferenceEngine =
+    preferredEngine === "webgpu" && dl2TeWebGpuFailed ? "wasm" : preferredEngine;
+  if (!dl2TeSession || dl2TeEngine !== teTarget) {
+    await loadDl2TeSession(requestId, teTarget);
   }
 
-  return effectiveEngine;
+  const ditTarget: InferenceEngine =
+    preferredEngine === "webgpu" && dl2DitWebGpuFailed ? "wasm" : preferredEngine;
+  if (!dl2DitSession || dl2DitEngine !== ditTarget) {
+    await loadDl2DitSession(requestId, ditTarget);
+  }
+
+  const vaeTarget: InferenceEngine =
+    preferredEngine === "webgpu" && dl2VaeWebGpuFailed ? "wasm" : preferredEngine;
+  if (!dl2VaeSession || dl2VaeEngine !== vaeTarget) {
+    await loadDl2VaeSession(requestId, vaeTarget);
+  }
+
+  return dl2DitEngine ?? ditTarget;
 }
 
-async function handleGenerate(
+async function runDl2TextEncoder(
+  encoded: { ids: BigInt64Array; mask: BigInt64Array; tokenCount: number }
+): Promise<ReturnType<typeof sliceAndPadDl2Embeddings>> {
+  const idsTensor = new ort.Tensor("int64", encoded.ids, [1, DL2_TE_SEQ_LEN]);
+  const maskTensor = new ort.Tensor("int64", encoded.mask, [1, DL2_TE_SEQ_LEN]);
+  let hsTensor: ort.Tensor | undefined;
+  try {
+    const teOut = await dl2TeSession!.run({
+      input_ids: idsTensor,
+      attention_mask: maskTensor
+    });
+    hsTensor = teOut.last_hidden_state ?? teOut[dl2TeSession!.outputNames[0]];
+    const hsData = (await hsTensor.getData()) as Float32Array;
+    return sliceAndPadDl2Embeddings(
+      hsData,
+      encoded.tokenCount,
+      DL2_TE_SEQ_LEN,
+      DL2_DIT_SEQ_LEN,
+      DL2_HIDDEN_DIM,
+      DL2_DROP_INDEX
+    );
+  } finally {
+    idsTensor.dispose();
+    maskTensor.dispose();
+    hsTensor?.dispose();
+  }
+}
+
+async function runDl2DitStep(
+  latents: Float32Array,
+  tVal: number,
+  encHiddenTensor: ort.Tensor,
+  encMaskTensor: ort.Tensor
+): Promise<Float32Array> {
+  const [b, c, h, w] = DL2_LATENT_SHAPE;
+  const latentTensor = new ort.Tensor("float32", latents, [b, c, h, w]);
+  const timestepTensor = new ort.Tensor("float32", new Float32Array([tVal]), [1]);
+  let outTensor: ort.Tensor | undefined;
+  try {
+    const outputs = await dl2DitSession!.run({
+      hidden_states: latentTensor,
+      encoder_hidden_states: encHiddenTensor,
+      timestep: timestepTensor,
+      encoder_attention_mask: encMaskTensor
+    });
+    outTensor = outputs.velocity ?? outputs[dl2DitSession!.outputNames[0]];
+    const velocity = (await outTensor.getData()) as Float32Array;
+    return velocity.slice();
+  } finally {
+    latentTensor.dispose();
+    timestepTensor.dispose();
+    outTensor?.dispose();
+  }
+}
+
+async function runDl2VaeDecode(latents: Float32Array): Promise<Float32Array> {
+  const [b, c, h, w] = DL2_LATENT_SHAPE;
+  const decodeInput = new ort.Tensor("float32", latents, [b, c, h, w]);
+  let decodedTensor: ort.Tensor | undefined;
+  try {
+    const outputs = await dl2VaeSession!.run({ latents: decodeInput });
+    decodedTensor = outputs.image ?? outputs[dl2VaeSession!.outputNames[0]];
+    const rawImage = (await decodedTensor.getData()) as Float32Array;
+    return rawImage.slice();
+  } finally {
+    decodeInput.dispose();
+    decodedTensor?.dispose();
+  }
+}
+
+async function handleDreamLite2Generate(
   requestId: number,
   prompt: string,
   seed: number,
   engine: InferenceEngine,
-  variations: VariationCount = 1,
-  steps: number = NITRO_SCHEDULER.steps
+  variations: VariationCount = 1
 ): Promise<void> {
   const batchStartedAt = performance.now();
   const variationTotal = sanitizeVariationCount(variations);
   const variationSeeds = computeVariationSeeds(seed, variationTotal);
 
-  await ensureLutAssets(requestId);
+  const activeEngine = await ensureDl2Sessions(requestId, engine);
   if (isCancelled(requestId)) return;
 
-  postProgress(requestId, "encoding", "Encoding prompt with compact LUT...", null);
-  const encoded = encodePromptFromLut(
-    prompt,
-    cachedLut!,
-    cachedVocab!,
-    cachedTokVocab!,
-    NITRO_SEQ_LEN
+  postProgress(
+    requestId,
+    "encoding",
+    `Encoding prompt with Qwen3.5-0.8B (${(dl2TeEngine ?? activeEngine).toUpperCase()})...`,
+    null
   );
 
-  const activeEngine = await ensureSessions(requestId, engine);
+  const rendered = DL2_T2I_TEMPLATE.replace("{}", prompt);
+  const encoded = dl2Tokenizer!.encodePadded(rendered, DL2_TE_SEQ_LEN, DL2_PAD_TOKEN_ID);
+  const { result: sliced } = await runWithWebGpuFallback({
+    activeEngine: dl2TeEngine ?? activeEngine,
+    shouldAbort: () => isCancelled(requestId),
+    runPrimary: () => runDl2TextEncoder(encoded),
+    onFallback: async () => {
+      dl2TeWebGpuFailed = true;
+      postProgress(
+        requestId,
+        "encoding",
+        "WebGPU failed in text encoder — retrying on WASM...",
+        null
+      );
+      await loadDl2TeSession(requestId, "wasm");
+    },
+    runWasmRetry: () => runDl2TextEncoder(encoded)
+  });
+
   if (isCancelled(requestId)) return;
 
-  const [b, c, h, w] = NITRO_LATENT_SHAPE;
-  const schedule =
-    steps === NITRO_SCHEDULER.steps
-      ? { timesteps: NITRO_SCHEDULER.timesteps, sigmas: NITRO_SCHEDULER.sigmas }
-      : buildFlowMatchSchedule(steps);
-  const totalSteps = schedule.timesteps.length;
-  const embedTensor = new ort.Tensor("float32", encoded.embeddings, [
+  const [b, c, h, w] = DL2_LATENT_SHAPE;
+  const totalSteps = DL2_SCHEDULER.timesteps.length;
+  const encHiddenTensor = new ort.Tensor("float32", sliced.embeddings, [
     1,
-    NITRO_SEQ_LEN,
-    NITRO_HIDDEN_DIM
+    DL2_DIT_SEQ_LEN,
+    DL2_HIDDEN_DIM
   ]);
-
-  const isDegenerateImage = (data: Float32Array): boolean => {
-    let min = Infinity;
-    let max = -Infinity;
-    const step = Math.max(1, Math.floor(data.length / 4096));
-    for (let i = 0; i < data.length; i += step) {
-      const v = data[i];
-      if (!Number.isFinite(v)) return true;
-      if (v < min) min = v;
-      if (v > max) max = v;
-    }
-    return max - min < 0.02;
-  };
+  const encMaskTensor = new ort.Tensor("int64", sliced.mask, [1, DL2_DIT_SEQ_LEN]);
 
   try {
     for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++) {
@@ -664,9 +798,9 @@ async function handleGenerate(
       const ditStartedAt = performance.now();
       for (let step = 0; step < totalSteps; step++) {
         if (isCancelled(requestId)) return;
-        const tVal = schedule.timesteps[step];
-        const sigma = schedule.sigmas[step];
-        const sigmaNext = schedule.sigmas[step + 1];
+        const tVal = DL2_SCHEDULER.timesteps[step];
+        const sigma = DL2_SCHEDULER.sigmas[step];
+        const sigmaNext = DL2_SCHEDULER.sigmas[step + 1];
 
         postProgress(
           requestId,
@@ -677,7 +811,7 @@ async function handleGenerate(
             stage: "sampling",
             step: step + 1,
             totalSteps,
-            engineLabel: activeEngine.toUpperCase()
+            engineLabel: (dl2DitEngine ?? activeEngine).toUpperCase()
           }),
           computeVariationProgressPct({
             variationIndex,
@@ -692,28 +826,38 @@ async function handleGenerate(
           variationTotal
         );
 
-        const latentTensor = new ort.Tensor("float32", latents, [b, c, h, w]);
-        const timestepTensor = new ort.Tensor("float32", new Float32Array([tVal]), [1]);
-        let outTensor: ort.Tensor | undefined;
-        try {
-          const outputs = await ditSession!.run({
-            hidden_states: latentTensor,
-            timestep: timestepTensor,
-            encoder_hidden_states: embedTensor
-          });
-          outTensor = outputs[ditSession!.outputNames[0]];
-          const velocity = (await outTensor.getData()) as Float32Array;
-          applyFlowMatchEulerStep(latents, velocity, sigma, sigmaNext);
-        } finally {
-          latentTensor.dispose();
-          timestepTensor.dispose();
-          outTensor?.dispose();
-        }
+        const { result: velocity } = await runWithWebGpuFallback({
+          activeEngine: dl2DitEngine ?? activeEngine,
+          shouldAbort: () => isCancelled(requestId),
+          runPrimary: () => runDl2DitStep(latents, tVal, encHiddenTensor, encMaskTensor),
+          onFallback: async () => {
+            dl2DitWebGpuFailed = true;
+            postProgress(
+              requestId,
+              "sampling",
+              "WebGPU failed in DiT — retrying step on WASM...",
+              computeVariationProgressPct({
+                variationIndex,
+                variationTotal,
+                stage: "sampling",
+                step,
+                totalSteps
+              }),
+              step + 1,
+              totalSteps,
+              variationIndex,
+              variationTotal
+            );
+            await loadDl2DitSession(requestId, "wasm");
+          },
+          runWasmRetry: () => runDl2DitStep(latents, tVal, encHiddenTensor, encMaskTensor)
+        });
+        applyFlowMatchEulerStep(latents, velocity, sigma, sigmaNext);
       }
       const ditMs = Math.round(performance.now() - ditStartedAt);
 
       if (isCancelled(requestId)) return;
-      let decodeEngine = vaeEngine ?? activeEngine;
+      let decodeEngine = dl2VaeEngine ?? activeEngine;
       postProgress(
         requestId,
         "decoding",
@@ -736,17 +880,12 @@ async function handleGenerate(
       );
 
       const decodeStartedAt = performance.now();
-      const decodeInput = new ort.Tensor("float32", latents, [b, c, h, w]);
-      let decodedTensor: ort.Tensor | undefined;
-      let rgba: Uint8ClampedArray;
-      try {
-        const outputs = await vaeSession!.run({ latents: decodeInput });
-        decodedTensor = outputs[vaeSession!.outputNames[0]];
-        let rawImage = (await decodedTensor.getData()) as Float32Array;
-
-        // Guard against WebGPU FP16 driver bugs (e.g., all-zero or NaN shader output):
-        // automatically retry the decode pass on WASM.
-        if (decodeEngine === "webgpu" && isDegenerateImage(rawImage)) {
+      const vaeRun = await runWithWebGpuFallback({
+        activeEngine: decodeEngine,
+        shouldAbort: () => isCancelled(requestId),
+        runPrimary: () => runDl2VaeDecode(latents),
+        onFallback: async () => {
+          dl2VaeWebGpuFailed = true;
           postProgress(
             requestId,
             "decoding",
@@ -767,29 +906,40 @@ async function handleGenerate(
             variationIndex,
             variationTotal
           );
-          decodedTensor.dispose();
-          decodedTensor = undefined;
-          await vaeSession?.release().catch(() => undefined);
-          vaeSession = null;
-          vaeEngine = null;
-          const vaeBuf = await fetchAndCacheAsset(NITRO_ASSETS.vae, requestId, {
-            allowSessionVerifiedSkip: true
-          });
-          const created = await createSessionWithFallback(vaeBuf, "wasm", "DC-AE MP16 Decoder");
-          vaeSession = created.session;
-          vaeEngine = created.actualEngine;
-          decodeEngine = created.actualEngine;
+          await loadDl2VaeSession(requestId, "wasm", true);
+        },
+        runWasmRetry: () => runDl2VaeDecode(latents)
+      });
+      let rawImage = vaeRun.result;
+      decodeEngine = vaeRun.engineUsed;
 
-          const retryOut = await vaeSession.run({ latents: decodeInput });
-          decodedTensor = retryOut[vaeSession.outputNames[0]];
-          rawImage = (await decodedTensor.getData()) as Float32Array;
-        }
-
-        rgba = chwToRgba(rawImage, NITRO_RESOLUTION, NITRO_RESOLUTION);
-      } finally {
-        decodeInput.dispose();
-        decodedTensor?.dispose();
+      if (decodeEngine === "webgpu" && isDegenerateImage(rawImage)) {
+        postProgress(
+          requestId,
+          "decoding",
+          formatVariationProgressMessage({
+            variationIndex,
+            variationTotal,
+            stage: "decoding-retry",
+            engineLabel: "WASM"
+          }),
+          computeVariationProgressPct({
+            variationIndex,
+            variationTotal,
+            stage: "decoding",
+            totalSteps
+          }),
+          totalSteps,
+          totalSteps,
+          variationIndex,
+          variationTotal
+        );
+        dl2VaeWebGpuFailed = true;
+        decodeEngine = await loadDl2VaeSession(requestId, "wasm", true);
+        rawImage = await runDl2VaeDecode(latents);
       }
+
+      const rgba = chwToRgba(rawImage, DL2_RESOLUTION, DL2_RESOLUTION);
       const decodeMs = Math.round(performance.now() - decodeStartedAt);
 
       if (isCancelled(requestId)) return;
@@ -799,28 +949,29 @@ async function handleGenerate(
         {
           type: "result",
           requestId,
-          modelUsed: "nitro-e",
+          modelUsed: "dreamlite2",
           variationIndex,
           variationTotal,
           seed: variationSeed,
-          width: NITRO_RESOLUTION,
-          height: NITRO_RESOLUTION,
+          width: DL2_RESOLUTION,
+          height: DL2_RESOLUTION,
           rgba,
-          engineUsed: activeEngine,
+          engineUsed: dl2DitEngine ?? activeEngine,
           vaeEngineUsed: decodeEngine,
           ditMs,
           decodeMs,
           elapsedMs,
           batchElapsedMs,
-          matchedTokens: encoded.matchedTokens,
-          matchedWholeWords: encoded.matchedWholeWords,
-          unmatchedWords: encoded.unmatchedWords
+          matchedTokens: sliced.promptTokenCount,
+          matchedWholeWords: sliced.promptTokenCount,
+          unmatchedWords: []
         },
         { transfer: [rgba.buffer] }
       );
     }
   } finally {
-    embedTensor.dispose();
+    encHiddenTensor.dispose();
+    encMaskTensor.dispose();
   }
 
   if (isCancelled(requestId)) return;
@@ -832,17 +983,17 @@ async function handleGenerate(
   });
 }
 
-export interface NitroWorkerRuntime {
+export interface GenerateWorkerRuntime {
   enqueue: (task: () => Promise<void>) => Promise<void>;
   cancel: (requestId: number) => void;
   markLatestGenerate: (requestId: number) => void;
   clearSessions: () => Promise<void>;
   validatePrompt: (requestId: number, prompt: string, model?: GenerateModelId) => Promise<void>;
-  generate: (msg: Extract<NitroRequest, { type: "generate" }>) => Promise<void>;
+  generate: (msg: Extract<GenerateRequest, { type: "generate" }>) => Promise<void>;
 }
 
-export function createNitroWorkerMessageHandler(runtime: NitroWorkerRuntime) {
-  return (event: MessageEvent<NitroRequest>): void => {
+export function createGenerateWorkerMessageHandler(runtime: GenerateWorkerRuntime) {
+  return (event: MessageEvent<GenerateRequest>): void => {
     const msg = event.data;
     if (!msg || typeof msg !== "object") return;
 
@@ -869,7 +1020,7 @@ export function createNitroWorkerMessageHandler(runtime: NitroWorkerRuntime) {
 }
 
 if (typeof self !== "undefined" && typeof self.postMessage === "function") {
-  self.onmessage = createNitroWorkerMessageHandler({
+  self.onmessage = createGenerateWorkerMessageHandler({
     enqueue: (task) => {
       commandQueue = enqueueCommand(task);
       return commandQueue;
@@ -884,54 +1035,17 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
       latestGenerateRequestId = requestId;
     },
     clearSessions: async () => {
-      await releaseNitroSessions();
       await releaseMiniT2iSession();
+      await releaseDl2Sessions();
     },
-    validatePrompt: async (requestId, prompt, model = DEFAULT_GENERATE_MODEL) => {
-      if (model === "minit2i") {
-        self.postMessage({
-          type: "promptValidation",
-          requestId,
-          available: false,
-          unmatchedWords: [],
-          tokenCount: 0
-        });
-        return;
-      }
-      try {
-        const hasVocab = await loadCachedVocabsOnly();
-        if (!hasVocab || !cachedVocab) {
-          self.postMessage({
-            type: "promptValidation",
-            requestId,
-            available: false,
-            unmatchedWords: [],
-            tokenCount: 0
-          });
-          return;
-        }
-        const validation = findUnmatchedPromptWords(
-          prompt,
-          cachedVocab,
-          cachedTokVocab ?? undefined,
-          NITRO_SEQ_LEN
-        );
-        self.postMessage({
-          type: "promptValidation",
-          requestId,
-          available: true,
-          unmatchedWords: validation.unmatchedWords,
-          tokenCount: validation.tokenCount
-        });
-      } catch {
-        self.postMessage({
-          type: "promptValidation",
-          requestId,
-          available: false,
-          unmatchedWords: [],
-          tokenCount: 0
-        });
-      }
+    validatePrompt: async (requestId) => {
+      self.postMessage({
+        type: "promptValidation",
+        requestId,
+        available: false,
+        unmatchedWords: [],
+        tokenCount: 0
+      });
     },
     generate: async (msg) => {
       if (isCancelled(msg.requestId)) {
@@ -940,8 +1054,8 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
       }
       try {
         const model = msg.model ?? DEFAULT_GENERATE_MODEL;
-        if (model === "minit2i") {
-          await handleMiniT2iGenerate(
+        if (model === "dreamlite2") {
+          await handleDreamLite2Generate(
             msg.requestId,
             msg.prompt,
             msg.seed,
@@ -949,13 +1063,12 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
             sanitizeVariationCount(msg.variations)
           );
         } else {
-          await handleGenerate(
+          await handleMiniT2iGenerate(
             msg.requestId,
             msg.prompt,
             msg.seed,
             msg.engine,
-            sanitizeVariationCount(msg.variations),
-            msg.steps
+            sanitizeVariationCount(msg.variations)
           );
         }
       } catch (err) {

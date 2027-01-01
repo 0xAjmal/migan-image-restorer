@@ -122,12 +122,12 @@ describe("modelCache Cache Storage helpers", () => {
       "colorize",
       "depth",
       "minit2i",
-      "nitroE"
+      "dreamlite2"
     ];
     expect(MODEL_CATALOG_LIST.map(e => e.key)).toEqual(expectedKeys);
     expect(MODEL_CATALOG_LIST.map(e => e.key).sort()).toEqual(Object.keys(modelManifest).sort());
     expect(MODEL_CATALOG.minit2i.assets).toHaveLength(3);
-    expect(MODEL_CATALOG.nitroE.assets).toHaveLength(5);
+    expect(MODEL_CATALOG.dreamlite2.assets).toHaveLength(6);
     for (const entry of MODEL_CATALOG_LIST) {
       const manifestEntry = modelManifest[entry.key];
       const expectedAssets = "assets" in manifestEntry ? manifestEntry.assets : [manifestEntry];
@@ -164,7 +164,7 @@ describe("modelCache Cache Storage helpers", () => {
       "colorize",
       "depth",
       "minit2i",
-      "nitroE"
+      "dreamlite2"
     ]);
     expect(result.entries.every(e => !e.cached && e.status === "uncached")).toBe(true);
     expect(result.entries.every(e => e.maxBytes === MODEL_CATALOG[e.key].maxBytes)).toBe(true);

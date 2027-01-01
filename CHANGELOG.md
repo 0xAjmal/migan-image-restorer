@@ -6,6 +6,19 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **2027-01-01** — Fixed DreamLite2-mobile v2 WebGPU runtime failures:
+  - Patched `transformer.onnx` on Hugging Face (`ajmalpy575/dreamlite2-mobile-webgpu-onnx` @ `3cd5bd7e06955259797151b819f309e4fe2b2f29`, `sha256: b5b45243b4cfcb837f09162b8ccfbfc0f0622d57daa3c0ef9a96319281eff62b`, `2,062,728 B`) by flattening all 200 `MatMulNBits` `zero_points` initializers from 2D (`[1152, 18]`, `[2880, 18]`, `[1152, 45]`) to 1D (`[20736]`, `[51840]`), fixing `onnxruntime-web` WebGPU `ShapeUtil.convertShape` throwing `cannot convert shape` on trailing dims not divisible by 4 (verified `max_diff = 0.0` on ORT CPU, zero changes to `transformer.onnx.data`).
+  - Added automatic per-stage runtime WebGPU → WASM fallback (`runWithWebGpuFallback`) in `src/worker/generateWorker.ts` for DreamLite2 text encoder, DiT, and TAEF2 decoder so intermittent WebGPU kernel errors (e.g. `[Pow] /lm/layers.0/input_layernorm/Pow` `no GPU data for input: 2674`) recover transparently on WASM without aborting generation or forcing unaffected stages off WebGPU.
+
+### Added
+- **2027-01-01** — Replaced `Nitro-E` completely with **`DreamLite2-mobile v2` (`ajmalpy575/dreamlite2-mobile-webgpu-onnx` @ `9f03e52358a5beb808a5529f3dc0a5ce48f65e12`, `CC BY-NC 4.0`, ~655.7 MB)** as the higher-quality backup generator alongside **`MiniT2I-B-16-MF`** (MIT default, ~314.0 MB):
+  - Pure-TypeScript `QwenBpeTokenizer` (`src/utils/qwenBpeTokenizer.ts`) reading the English-pruned 123,119-row Qwen3.5 BPE `tokenizer.json`.
+  - GPTQ 4-bit `Qwen3.5-0.8B` text encoder (`chunk_size=8` GDN fix, `prompt_cos = 0.98676`) + GPTQ 4-bit `0.39B` hybrid DiT (`graphOptimizationLevel: "basic"`, `rmse = 0.1447`) + `TAEF2` FP16 decoder (`PSNR = 89.1 dB`), achieving `CLIPScore = 35.37` vs `35.73` BF16 (`IMG_COS = 0.9674`).
+  - Renamed `nitroWorker.ts` → `generateWorker.ts` and `nitroSampler.ts` → `generateSampler.ts`; removed `nitroConfig.ts` and `nitroLut.ts`.
+- **`d6d91c6` (2026-12-29)** — Fixed 5 outpainting black-box bugs, added **LaMa 512 FP16** (`Apache-2.0`) as outpainter/large-area fill, and upgraded `span4x` (`4xPurePhoto-Span`), `faceRestore` (`GFPGAN 1.4 W8`), `colorize` (`DDColor Tiny INT8`), and `depth` (`Depth Anything V2 Small Q4F16`).
+- **`953fe3e` (2026-12-27)** — Added **`MiniT2I-B-16-MF`** (`MIT`, ~314.0 MB, FLAN-T5-Large, 4-step MeanFlow) as the default text-to-image generator.
+
 ### Security & Hardening
 - **`16cfc31` (2026-12-27)** — Comprehensive audit fixes:
   - Hardened `src/utils/svgSanitizer.ts` (`math` forbidden element, `by` URL attribute, CSS escape decoding in `sanitizeCssText`, slash-delimited `on*` and unquoted `style=` fallback handling) with regression tests.

@@ -281,7 +281,7 @@ describe("ModelCachePopover markup", () => {
     expect(html).not.toContain("models-trigger-badge");
   });
 
-  it("renders MiniT2I and Nitro-E as single logical rows with file counts, partial Resume+Clear actions, and filenames hidden until technical details are toggled", () => {
+  it("renders MiniT2I and DreamLite2 as single logical rows with file counts, partial Resume+Clear actions, and filenames hidden until technical details are toggled", () => {
     const inspection: ModelCacheInspection = {
       supported: true,
       entries: [
@@ -302,13 +302,13 @@ describe("ModelCachePopover markup", () => {
           }))
         },
         {
-          ...MODEL_CATALOG.nitroE,
+          ...MODEL_CATALOG.dreamlite2,
           status: "uncached",
           cached: false,
           sizeBytes: null,
-          assetCount: MODEL_CATALOG.nitroE.assets.length,
+          assetCount: MODEL_CATALOG.dreamlite2.assets.length,
           cachedAssetCount: 0,
-          assets: MODEL_CATALOG.nitroE.assets.map(asset => ({
+          assets: MODEL_CATALOG.dreamlite2.assets.map(asset => ({
             localFile: asset.localFile,
             url: asset.url,
             label: asset.label,
@@ -340,9 +340,9 @@ describe("ModelCachePopover markup", () => {
     );
 
     expect(htmlDefault).toContain("MiniT2I Generator (Default)");
-    expect(htmlDefault).toContain("Nitro-E Generator (Backup)");
+    expect(htmlDefault).toContain("DreamLite2 Generator (Backup)");
     expect(htmlDefault).toContain("3 files");
-    expect(htmlDefault).toContain("5 files");
+    expect(htmlDefault).toContain("6 files");
     expect(htmlDefault).toContain("Partially cached (1/3)");
     expect(htmlDefault).toContain(">Resume</button>");
     expect(htmlDefault).toContain(">Clear</button>");
@@ -369,6 +369,6 @@ describe("ModelCachePopover markup", () => {
     );
 
     expect(htmlTech).toContain("minit2i.onnx, minit2i.onnx.data, minit2i_vocab.json");
-    expect(htmlTech).toContain("nitro_e_dit_q4.onnx");
+    expect(htmlTech).toContain("text_encoder.onnx");
   });
 });

@@ -87,47 +87,55 @@
       }
     ]
   },
-  "nitroE": {
+  "dreamlite2": {
     "assets": [
       {
-        "id": "dit",
-        "localFile": "nitro_e_dit_q4.onnx",
-        "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/bfd1afac1d388f36dbeecb8d4d9c1e6a2a8c1d30/nitro_e_dit_q4.onnx",
-        "sha256": "8b32cc67b7f638ebf09e14341c57680cc1e5b1b940e577b6480bd9cf20adb31c",
-        "maxBytes": 257932798,
-        "label": "Nitro-E DiT Q4 (~258 MB)"
+        "id": "textEncoderGraph",
+        "localFile": "text_encoder.onnx",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/3cd5bd7e06955259797151b819f309e4fe2b2f29/text_encoder.onnx",
+        "sha256": "5e8a0d2774b0c3f17e54c13d60e2859506e69ef0caab95e79d4541ff33747fd0",
+        "maxBytes": 5911621,
+        "label": "DreamLite2 Text Encoder Graph (~5.9 MB)"
       },
       {
-        "id": "vae",
-        "localFile": "dcae_decoder_mp16.onnx",
-        "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/c79c7e7604675fa740b752898f886f9ba70c68a5/dcae_decoder_mp16.onnx",
-        "sha256": "6bb666c2c197f3cce39b8e78e4fe6953f5fafbb6979b3393dd94dc61a46398ac",
-        "maxBytes": 319120424,
-        "label": "DC-AE Decoder MP16 (~319 MB)"
+        "id": "textEncoderWeights",
+        "localFile": "text_encoder.onnx.data",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/3cd5bd7e06955259797151b819f309e4fe2b2f29/text_encoder.onnx.data",
+        "sha256": "c777320bc309b4defb9d5e51105aba40c4f5dfe395feac9225a05ed607618951",
+        "maxBytes": 357675320,
+        "label": "Qwen3.5-0.8B GPTQ INT4 Weights (~357.7 MB)"
       },
       {
-        "id": "lutBin",
-        "localFile": "nitro_e_lut_boptw_svd512_i8.bin",
-        "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/5da8018b5f4c22e293233167b015279e63bb3ea3/nitro_e_lut_boptw_svd512_i8.bin",
-        "sha256": "27c44fd24ef75fef7c0e541a0469e7144d54ac3f71ae316574592c7e54222d44",
-        "maxBytes": 10479464,
-        "label": "Nitro-E BoPTW LUT SVD-512 (~10.5 MB)"
+        "id": "transformerGraph",
+        "localFile": "transformer.onnx",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/3cd5bd7e06955259797151b819f309e4fe2b2f29/transformer.onnx",
+        "sha256": "b5b45243b4cfcb837f09162b8ccfbfc0f0622d57daa3c0ef9a96319281eff62b",
+        "maxBytes": 2062728,
+        "label": "DreamLite2 DiT Graph (~2.1 MB)"
       },
       {
-        "id": "lutVocab",
-        "localFile": "nitro_e_lut_boptw_vocab.json",
-        "url": "https://huggingface.co/ajmalpy575/nitro-e-512-webgpu-onnx/resolve/5da8018b5f4c22e293233167b015279e63bb3ea3/nitro_e_lut_boptw_vocab.json",
-        "sha256": "00e19318aef206d8c0567a47b9c0924cc044e7ca9e6b0b443c42f9ed2c08907c",
-        "maxBytes": 207967,
-        "label": "Nitro-E BoPTW Vocab (~208 KB)"
+        "id": "transformerWeights",
+        "localFile": "transformer.onnx.data",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/3cd5bd7e06955259797151b819f309e4fe2b2f29/transformer.onnx.data",
+        "sha256": "e9214d54d737c848d889fc2b7e3d3753ad8b4b05341d311393aea4747da9c1fa",
+        "maxBytes": 283603968,
+        "label": "DreamLite2 0.39B DiT GPTQ INT4 (~283.6 MB)"
+      },
+      {
+        "id": "vaeDecoder",
+        "localFile": "taef2_decoder_fp16.onnx",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/3cd5bd7e06955259797151b819f309e4fe2b2f29/taef2_decoder_fp16.onnx",
+        "sha256": "80aafd1389bf32d9e71dd44ef9ea4aeafccf3a26c8c5a5f883890827a6361356",
+        "maxBytes": 2710714,
+        "label": "TAEF2 Decoder FP16 (~2.7 MB)"
       },
       {
         "id": "tokenizer",
-        "localFile": "llama32_tokenizer.json",
-        "url": "https://huggingface.co/unsloth/Llama-3.2-1B/resolve/9535bd9b1d1dea6acafbdc4813b728796aeb28da/tokenizer.json",
-        "sha256": "6b9e4e7fb171f92fd137b777cc2714bf87d11576700a1dcd7a399e7bbe39537b",
-        "maxBytes": 17209920,
-        "label": "Llama-3.2 Tokenizer (~17.2 MB)"
+        "localFile": "dl2_tokenizer.json",
+        "url": "https://huggingface.co/ajmalpy575/dreamlite2-mobile-webgpu-onnx/resolve/3cd5bd7e06955259797151b819f309e4fe2b2f29/tokenizer.json",
+        "sha256": "40898f8a68946c9e919f620d34f5da5a3240de1af9d034416c4a4771416061f0",
+        "maxBytes": 3772861,
+        "label": "Qwen3.5 English Tokenizer (~3.8 MB)"
       }
     ]
   }

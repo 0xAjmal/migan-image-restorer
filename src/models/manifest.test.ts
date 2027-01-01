@@ -15,7 +15,7 @@ const REQUIRED_MODELS = [
   "colorize",
   "depth",
   "minit2i",
-  "nitroE"
+  "dreamlite2"
 ] as const;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const ALLOWED_ASSET_EXTENSIONS = [".onnx", ".onnx.data", ".bin", ".json"] as const;
@@ -33,7 +33,7 @@ describe("model manifest", () => {
   it("defines all required model and bundle entries", () => {
     expect(Object.keys(manifest).sort()).toEqual([...REQUIRED_MODELS].sort());
     expect(manifest.minit2i.assets).toHaveLength(3);
-    expect(manifest.nitroE.assets).toHaveLength(5);
+    expect(manifest.dreamlite2.assets).toHaveLength(6);
   });
 
   it("has valid required fields, HTTPS URLs, and 64-char lowercase hex SHA-256 digests", () => {

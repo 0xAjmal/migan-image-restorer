@@ -16,7 +16,7 @@ export type ModelKey =
   | "colorize"
   | "depth"
   | "minit2i"
-  | "nitroE";
+  | "dreamlite2";
 
 export interface ModelCatalogAsset {
   localFile: string;
@@ -67,14 +67,14 @@ const MINIT2I_BUNDLE_ASSETS: readonly ModelCatalogAsset[] = modelManifest.minit2
 }));
 const MINIT2I_BUNDLE_MAX_BYTES = MINIT2I_BUNDLE_ASSETS.reduce((sum, asset) => sum + asset.maxBytes, 0);
 
-const NITRO_E_BUNDLE_ASSETS: readonly ModelCatalogAsset[] = modelManifest.nitroE.assets.map(asset => ({
+const DREAMLITE2_BUNDLE_ASSETS: readonly ModelCatalogAsset[] = modelManifest.dreamlite2.assets.map(asset => ({
   localFile: asset.localFile,
   url: asset.url,
   sha256: asset.sha256,
   maxBytes: asset.maxBytes,
   label: asset.label
 }));
-const NITRO_E_BUNDLE_MAX_BYTES = NITRO_E_BUNDLE_ASSETS.reduce((sum, asset) => sum + asset.maxBytes, 0);
+const DREAMLITE2_BUNDLE_MAX_BYTES = DREAMLITE2_BUNDLE_ASSETS.reduce((sum, asset) => sum + asset.maxBytes, 0);
 
 export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   migan: {
@@ -248,20 +248,20 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     maxBytes: MINIT2I_BUNDLE_MAX_BYTES,
     assets: MINIT2I_BUNDLE_ASSETS
   },
-  nitroE: {
-    key: "nitroE",
-    name: "Nitro-E Generator (Backup)",
-    displayName: "Nitro-E Generator (Backup)",
-    taskSummary: "Backup 4-step text-to-image diffusion bundle",
-    technicalName: "Nitro-E 512px Q4 + DC-AE MP16",
-    description: "Backup 4-step flow-matching diffusion and decoder bundle",
-    approxSize: `~${formatCacheSize(NITRO_E_BUNDLE_MAX_BYTES)}`,
-    label: `Nitro-E Generator (~${formatCacheSize(NITRO_E_BUNDLE_MAX_BYTES)})`,
-    localFile: NITRO_E_BUNDLE_ASSETS[0].localFile,
-    url: NITRO_E_BUNDLE_ASSETS[0].url,
-    sha256: NITRO_E_BUNDLE_ASSETS[0].sha256,
-    maxBytes: NITRO_E_BUNDLE_MAX_BYTES,
-    assets: NITRO_E_BUNDLE_ASSETS
+  dreamlite2: {
+    key: "dreamlite2",
+    name: "DreamLite2 Generator (Backup)",
+    displayName: "DreamLite2 Generator (Backup)",
+    taskSummary: "Higher-quality 4-step text-to-image diffusion bundle (Non-Commercial CC BY-NC 4.0)",
+    technicalName: "DreamLite2-mobile v2 (Qwen3.5-0.8B + 0.39B DiT + TAEF2)",
+    description: "Backup 4-step CFG-free text-to-image generator bundle (CC BY-NC 4.0)",
+    approxSize: `~${formatCacheSize(DREAMLITE2_BUNDLE_MAX_BYTES)}`,
+    label: `DreamLite2 Generator (~${formatCacheSize(DREAMLITE2_BUNDLE_MAX_BYTES)})`,
+    localFile: DREAMLITE2_BUNDLE_ASSETS[0].localFile,
+    url: DREAMLITE2_BUNDLE_ASSETS[0].url,
+    sha256: DREAMLITE2_BUNDLE_ASSETS[0].sha256,
+    maxBytes: DREAMLITE2_BUNDLE_MAX_BYTES,
+    assets: DREAMLITE2_BUNDLE_ASSETS
   }
 };
 
@@ -279,7 +279,7 @@ export const MODEL_CATALOG_LIST: ModelCatalogEntry[] = [
   MODEL_CATALOG.colorize,
   MODEL_CATALOG.depth,
   MODEL_CATALOG.minit2i,
-  MODEL_CATALOG.nitroE
+  MODEL_CATALOG.dreamlite2
 ];
 
 export type ModelCacheStatus = "cached" | "partial" | "uncached";
