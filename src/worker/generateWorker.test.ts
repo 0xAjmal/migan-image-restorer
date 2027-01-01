@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../utils/sha256";
-import type { NitroBinaryAsset } from "../utils/nitroConfig";
+import type { BinaryAsset } from "../utils/dreamlite2Config";
 import {
-  createNitroWorkerMessageHandler,
+  createGenerateWorkerMessageHandler,
   createSerialCommandQueue,
   fetchAndCacheAsset,
-  NITRO_DOWNLOAD_TIMEOUT_MS,
+  GENERATE_DOWNLOAD_TIMEOUT_MS,
   readStreamedResponseBytes
-} from "./nitroWorker";
+} from "./generateWorker";
 
 function makeStreamResponse(chunks: Uint8Array[], headers?: Record<string, string>): Response {
   const stream = new ReadableStream<Uint8Array>({
@@ -46,7 +46,7 @@ describe("createSerialCommandQueue", () => {
   });
 });
 
-describe("createNitroWorkerMessageHandler", () => {
+describe("createGenerateWorkerMessageHandler", () => {
   it("serializes generate, validatePrompt, and clearSessions while handling cancel immediately", async () => {
     const enqueue = createSerialCommandQueue();
     const events: string[] = [];
@@ -57,7 +57,7 @@ describe("createNitroWorkerMessageHandler", () => {
     let latestGenerate = 0;
     const cancelled = new Set<number>();
 
-    const handler = createNitroWorkerMessageHandler({
+    const handler = createGenerateWorkerMessageHandler({
       enqueue,
       cancel: id => {
         events.push(`cancel:${id}`);
@@ -85,7 +85,7 @@ describe("createNitroWorkerMessageHandler", () => {
     });
 
     handler({
-      data: { type: "generate", requestId: 1, prompt: "a", seed: 1, engine: "webgpu" }
+      data: { type: "generate", requestId: 1, prompt: "a", seed: 1, engine: "webgpu", model: "dreamlite2" }
     } as MessageEvent);
     handler({
       data: { type: "clearSessions" }
@@ -94,7 +94,7 @@ describe("createNitroWorkerMessageHandler", () => {
       data: { type: "validatePrompt", requestId: 9, prompt: "b" }
     } as MessageEvent);
     handler({
-      data: { type: "generate", requestId: 2, prompt: "c", seed: 2, engine: "webgpu" }
+      data: { type: "generate", requestId: 2, prompt: "c", seed: 2, engine: "webgpu", model: "minit2i" }
     } as MessageEvent);
     handler({
       data: { type: "cancel", requestId: 1 }
@@ -260,13 +260,13 @@ describe("fetchAndCacheAsset", () => {
   });
 
   it("exports a positive default download timeout matching inpaintWorker", () => {
-    expect(NITRO_DOWNLOAD_TIMEOUT_MS).toBe(120_000);
+    expect(GENERATE_DOWNLOAD_TIMEOUT_MS).toBe(120_000);
   });
 
   it("downloads and verifies an asset whose exact size matches asset.maxBytes", async () => {
     const payload = new Uint8Array(64).fill(0x2a);
     const sha256 = await sha256Hex(payload);
-    const asset: NitroBinaryAsset = {
+    const asset: BinaryAsset = {
       localFile: "exact.bin",
       url: "https://example.test/exact.bin",
       sha256,
@@ -309,7 +309,7 @@ describe("fetchAndCacheAsset", () => {
       );
     });
 
-    const asset: NitroBinaryAsset = {
+    const asset: BinaryAsset = {
       localFile: "oversized.bin",
       url: "https://example.test/oversized.bin",
       sha256: "0".repeat(64),
@@ -347,7 +347,7 @@ describe("fetchAndCacheAsset", () => {
       })
     );
 
-    const asset: NitroBinaryAsset = {
+    const asset: BinaryAsset = {
       localFile: "identity.bin",
       url: "https://example.test/identity.bin",
       sha256: "0".repeat(64),
@@ -364,7 +364,7 @@ describe("fetchAndCacheAsset", () => {
   it("ignores Content-Length when Content-Encoding is compressed while enforcing maxBytes on streamed chunks", async () => {
     const validPayload = new Uint8Array(48).fill(0x33);
     const validSha = await sha256Hex(validPayload);
-    const validAsset: NitroBinaryAsset = {
+    const validAsset: BinaryAsset = {
       localFile: "gzip-ok.bin",
       url: "https://example.test/gzip-ok.bin",
       sha256: validSha,
@@ -406,7 +406,7 @@ describe("fetchAndCacheAsset", () => {
       );
     });
 
-    const oversizedAsset: NitroBinaryAsset = {
+    const oversizedAsset: BinaryAsset = {
       localFile: "gzip-bomb.bin",
       url: "https://example.test/gzip-bomb.bin",
       sha256: "0".repeat(64),
@@ -432,7 +432,7 @@ describe("fetchAndCacheAsset", () => {
       });
     });
 
-    const asset: NitroBinaryAsset = {
+    const asset: BinaryAsset = {
       localFile: "stalled.bin",
       url: "https://example.test/stalled.bin",
       sha256: "0".repeat(64),
@@ -471,7 +471,7 @@ describe("fetchAndCacheAsset", () => {
       );
     });
 
-    const asset: NitroBinaryAsset = {
+    const asset: BinaryAsset = {
       localFile: "stalled-stream.bin",
       url: "https://example.test/stalled-stream.bin",
       sha256: "0".repeat(64),
