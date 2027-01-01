@@ -81,8 +81,8 @@ export function normalizePersistedGenerateHistoryItem(
   const vaeEngineUsed: InferenceEngine = isInferenceEngine(obj.vaeEngineUsed)
     ? obj.vaeEngineUsed
     : engineUsed;
-  const modelUsed: "minit2i" | "nitro-e" | undefined =
-    obj.modelUsed === "minit2i" || obj.modelUsed === "nitro-e" ? obj.modelUsed : undefined;
+  const modelUsed: "minit2i" | "dreamlite2" | undefined =
+    obj.modelUsed === "minit2i" || obj.modelUsed === "dreamlite2" ? obj.modelUsed : undefined;
 
   return {
     id: obj.id,
