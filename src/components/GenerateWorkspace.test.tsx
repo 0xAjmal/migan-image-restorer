@@ -4,6 +4,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { GenerateHistoryItem } from "../utils/generateHistory";
 import {
+  DL2_HF_REPO,
+  DL2_SCHEDULER,
+  GENERATE_STYLE_PRESETS,
+  hasStyleInPrompt,
+  toggleStyleInPrompt
+} from "../utils/dreamlite2Config";
+import {
   applyReuseHistoryItem,
   buildGenerationPngMetadata,
   createInitialSeedState,
@@ -19,14 +26,6 @@ import {
   updateSeedInput
 } from "../utils/generateState";
 import { MINIT2I_HF_REPO, MINIT2I_STEPS } from "../utils/minit2iConfig";
-import {
-  NITRO_EXAMPLE_PROMPTS,
-  NITRO_HF_REPO,
-  NITRO_PROMPT_PRESETS,
-  NITRO_STYLE_PRESETS,
-  hasStyleInPrompt,
-  toggleStyleInPrompt
-} from "../utils/nitroConfig";
 import { crc32, readPngTextChunks } from "../utils/pngMetadata";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import {
@@ -83,8 +82,8 @@ describe("GenerateWorkspace", () => {
 
     expect(html).toContain("10 / 256 tokens");
     expect(html).toContain('aria-label="Generation model"');
-    expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB)");
-    expect(html).toContain("Nitro-E 512px (Backup · ~605 MB)");
+    expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB · MIT)");
+    expect(html).toContain("DreamLite2-mobile v2 (HQ Backup · ~656 MB · NC)");
     expect(html).toContain("Pine Greenhouse");
     expect(html).toContain("Sunset Lighthouse");
     expect(html).toContain("Lavender Teacup");
@@ -156,33 +155,32 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("Active: Seed 77");
   });
 
-  it("encodes prompt embeddings once outside the variation loop in nitroWorker.ts", () => {
+  it("encodes prompt embeddings once outside the variation loop in generateWorker.ts", () => {
     const workerSrc = readFileSync(
-      resolve(__dirname, "../worker/nitroWorker.ts"),
+      resolve(__dirname, "../worker/generateWorker.ts"),
       "utf8"
     );
-    const handleGenSrc = workerSrc.slice(workerSrc.indexOf("async function handleGenerate("));
-    const encodeIdx = handleGenSrc.indexOf("encodePromptFromLut(");
-    const loopIdx = handleGenSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
-    const embedIdx = handleGenSrc.indexOf("const embedTensor = new ort.Tensor(");
+    const dl2Src = workerSrc.slice(
+      workerSrc.indexOf("async function handleDreamLite2Generate("),
+      workerSrc.indexOf("export interface GenerateWorkerRuntime")
+    );
+    const encodeIdx = dl2Src.indexOf("dl2Tokenizer!.encodePadded(");
+    const loopIdx = dl2Src.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
+    const embedIdx = dl2Src.indexOf("const encHiddenTensor = new ort.Tensor(");
 
     expect(encodeIdx).toBeGreaterThan(-1);
     expect(embedIdx).toBeGreaterThan(encodeIdx);
     expect(loopIdx).toBeGreaterThan(embedIdx);
+    expect(workerSrc).toContain('graphOptimizationLevel: "basic"');
 
     const miniSrc = workerSrc.slice(
       workerSrc.indexOf("async function handleMiniT2iGenerate("),
-      workerSrc.indexOf("async function ensureSessions(")
+      workerSrc.indexOf("async function ensureDl2Sessions(")
     );
     const miniEncodeIdx = miniSrc.indexOf("minit2iTokenizer!.encodePadded(");
     const miniLoopIdx = miniSrc.indexOf("for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++)");
     expect(miniEncodeIdx).toBeGreaterThan(-1);
     expect(miniLoopIdx).toBeGreaterThan(miniEncodeIdx);
-  });
-
-  it("preserves NITRO_EXAMPLE_PROMPTS as a string array matching NITRO_PROMPT_PRESETS", () => {
-    expect(NITRO_EXAMPLE_PROMPTS).toHaveLength(NITRO_PROMPT_PRESETS.length);
-    expect(NITRO_EXAMPLE_PROMPTS).toEqual(NITRO_PROMPT_PRESETS.map(p => p.prompt));
   });
 
   it("auto-randomizes seed when unlocked and reuses seed when locked", () => {
@@ -218,7 +216,7 @@ describe("GenerateWorkspace", () => {
   });
 
   it("toggles style chips cleanly on and off", () => {
-    expect(NITRO_STYLE_PRESETS.map(s => s.label)).toEqual([
+    expect(GENERATE_STYLE_PRESETS.map(s => s.label)).toEqual([
       "Photorealistic",
       "Watercolor",
       "Minimalist",
@@ -422,60 +420,51 @@ describe("generateState pure transitions and selectors", () => {
     expect(relockedFromEmpty).toEqual({ seedInput: "200000", mode: "locked" });
   });
 
-  it("restores prompt, seed, locked mode, steps, and modelUsed on Reuse and clears OOV words for minit2i", () => {
+  it("restores prompt, seed, locked mode, and modelUsed on Reuse", () => {
     const startState = {
       prompt: "old prompt",
       seedState: { seedInput: "10", mode: "auto" as const },
-      steps: 4,
-      model: "minit2i" as const,
-      preRunOovWords: ["zxqword"]
+      model: "minit2i" as const
     };
 
-    const reusedNitro = applyReuseHistoryItem(startState, {
+    const reusedDl2 = applyReuseHistoryItem(startState, {
       prompt: "sunset lighthouse, cinematic",
       seed: 777123,
-      steps: 8,
-      modelUsed: "nitro-e"
+      modelUsed: "dreamlite2"
     });
-    expect(reusedNitro).toEqual({
+    expect(reusedDl2).toEqual({
       prompt: "sunset lighthouse, cinematic",
       seedState: { seedInput: "777123", mode: "locked" },
-      steps: 8,
-      model: "nitro-e",
-      preRunOovWords: ["zxqword"]
+      model: "dreamlite2"
     });
 
-    const reusedMini = applyReuseHistoryItem(reusedNitro, {
+    const reusedMini = applyReuseHistoryItem(reusedDl2, {
       prompt: "aurora corgi",
       seed: 9001,
-      steps: MINIT2I_STEPS,
       modelUsed: "minit2i"
     });
     expect(reusedMini).toEqual({
       prompt: "aurora corgi",
       seedState: { seedInput: "9001", mode: "locked" },
-      steps: MINIT2I_STEPS,
-      model: "minit2i",
-      preRunOovWords: []
+      model: "minit2i"
     });
   });
 
   it("derives canvas header from selectedItem, then activeBatch, then inspector form state", () => {
-    const displayedNitroHeader = selectCanvasHeaderInfo({
+    const displayedDl2Header = selectCanvasHeaderInfo({
       selectedItem: {
-        modelUsed: "nitro-e",
+        modelUsed: "dreamlite2",
         width: 512,
         height: 512,
-        steps: 6
+        steps: DL2_SCHEDULER.steps
       },
       running: false,
       activeBatch: null,
-      inspectorModel: "minit2i",
-      inspectorSteps: 8
+      inspectorModel: "minit2i"
     });
-    expect(displayedNitroHeader.model).toBe("nitro-e");
-    expect(displayedNitroHeader.title).toBe("GENERATE · NITRO-E 512PX");
-    expect(displayedNitroHeader.metaText).toBe("512 × 512 · 6 steps · On-device");
+    expect(displayedDl2Header.model).toBe("dreamlite2");
+    expect(displayedDl2Header.title).toBe("GENERATE · DREAMLITE2 512PX");
+    expect(displayedDl2Header.metaText).toBe("512 × 512 · 4 steps CFG-free · On-device");
 
     const firstRunHeader = selectCanvasHeaderInfo({
       selectedItem: null,
@@ -485,8 +474,7 @@ describe("generateState pure transitions and selectors", () => {
         steps: MINIT2I_STEPS,
         total: 4
       },
-      inspectorModel: "nitro-e",
-      inspectorSteps: 8
+      inspectorModel: "dreamlite2"
     });
     expect(firstRunHeader.model).toBe("minit2i");
     expect(firstRunHeader.title).toBe("GENERATE · MINIT2I 512PX");
@@ -496,12 +484,11 @@ describe("generateState pure transitions and selectors", () => {
       selectedItem: null,
       running: false,
       activeBatch: null,
-      inspectorModel: "nitro-e",
-      inspectorSteps: 8
+      inspectorModel: "dreamlite2"
     });
-    expect(emptyCanvasHeader.model).toBe("nitro-e");
-    expect(emptyCanvasHeader.title).toBe("GENERATE · NITRO-E 512PX");
-    expect(emptyCanvasHeader.metaText).toBe("512 × 512 · 8 steps · On-device");
+    expect(emptyCanvasHeader.model).toBe("dreamlite2");
+    expect(emptyCanvasHeader.title).toBe("GENERATE · DREAMLITE2 512PX");
+    expect(emptyCanvasHeader.metaText).toBe("512 × 512 · 4 steps CFG-free · On-device");
   });
 
   it("shares grid labels and Focus tooltips for 2-variation and 4-variation batches", () => {
@@ -569,22 +556,22 @@ describe("generateState pure transitions and selectors", () => {
 
     const embeddedBlob = await embedGeneratedPngMetadata(rawBlob, {
       prompt: "a futuristic greenhouse inside a misty pine forest, photorealistic",
-      steps: 6,
+      steps: DL2_SCHEDULER.steps,
       seed: 482917,
       width: 512,
       height: 512,
-      modelUsed: "nitro-e"
+      modelUsed: "dreamlite2"
     });
 
     // Download, Copy, and Handoff all consume this exact blob without re-encoding
-    const handoffFile = new File([embeddedBlob], "nitro-e-482917.png", { type: "image/png" });
+    const handoffFile = new File([embeddedBlob], "dreamlite2-482917.png", { type: "image/png" });
     const blobBytes = new Uint8Array(await embeddedBlob.arrayBuffer());
     const fileBytes = new Uint8Array(await handoffFile.arrayBuffer());
     expect(fileBytes).toEqual(blobBytes);
 
     const chunks = readPngTextChunks(blobBytes);
     expect(chunks.parameters).toBe(
-      `a futuristic greenhouse inside a misty pine forest, photorealistic\nSteps: 6, Seed: 482917, Size: 512x512, Model: ${NITRO_HF_REPO}`
+      `a futuristic greenhouse inside a misty pine forest, photorealistic\nSteps: 4, Seed: 482917, Size: 512x512, Model: ${DL2_HF_REPO}`
     );
 
     const miniMeta = buildGenerationPngMetadata({

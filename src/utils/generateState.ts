@@ -10,16 +10,16 @@ import {
   type GenerateModelId
 } from "./minit2iConfig";
 import {
-  NITRO_HF_REPO,
-  NITRO_RESOLUTION,
-  NITRO_SCHEDULER
-} from "./nitroConfig";
+  DL2_HF_REPO,
+  DL2_RESOLUTION,
+  DL2_SCHEDULER
+} from "./dreamlite2Config";
 import {
   embedPngParametersBlob,
   type GenerationPngMetadata
 } from "./pngMetadata";
 
-export const NITRO_SEED_MAX = 1_000_000;
+export const GENERATE_SEED_MAX = 1_000_000;
 
 export type GenerateSeedMode = "auto" | "locked";
 
@@ -50,13 +50,11 @@ export interface GenerateCanvasHeaderInfo {
 export interface GenerateReuseFormState {
   prompt: string;
   seedState: GenerateSeedState;
-  steps: number;
   model: GenerateModelId;
-  preRunOovWords: string[];
 }
 
 export function generateRandomSeed(randomFn: () => number = Math.random): number {
-  return Math.floor(randomFn() * NITRO_SEED_MAX);
+  return Math.floor(randomFn() * GENERATE_SEED_MAX);
 }
 
 export function resolveRunSeed(
@@ -157,10 +155,9 @@ export function resolveSeedStateForRun(
 
 export function applyReuseHistoryItem(
   current: GenerateReuseFormState,
-  item: Pick<GenerateHistoryItem, "prompt" | "seed" | "steps" | "modelUsed">
+  item: Pick<GenerateHistoryItem, "prompt" | "seed" | "modelUsed">
 ): GenerateReuseFormState {
   const nextModel: GenerateModelId = item.modelUsed ?? current.model;
-  const nextSteps = typeof item.steps === "number" ? item.steps : current.steps;
   const normalizedSeed =
     Number.isFinite(item.seed) && item.seed >= 0 ? Math.floor(item.seed) : 0;
 
@@ -170,9 +167,7 @@ export function applyReuseHistoryItem(
       seedInput: String(normalizedSeed),
       mode: "locked"
     },
-    steps: nextSteps,
-    model: nextModel,
-    preRunOovWords: nextModel === "minit2i" ? [] : current.preRunOovWords
+    model: nextModel
   };
 }
 
@@ -181,9 +176,8 @@ export function selectCanvasHeaderInfo(params: {
   running: boolean;
   activeBatch: GenerateActiveBatchHeaderSource | null;
   inspectorModel: GenerateModelId;
-  inspectorSteps: number;
 }): GenerateCanvasHeaderInfo {
-  const { selectedItem, running, activeBatch, inspectorModel, inspectorSteps } = params;
+  const { selectedItem, running, activeBatch, inspectorModel } = params;
 
   let model: GenerateModelId;
   let width: number;
@@ -191,35 +185,38 @@ export function selectCanvasHeaderInfo(params: {
   let steps: number;
 
   if (selectedItem) {
-    model = selectedItem.modelUsed === "minit2i" ? "minit2i" : "nitro-e";
+    model = selectedItem.modelUsed === "dreamlite2" ? "dreamlite2" : "minit2i";
     width = selectedItem.width;
     height = selectedItem.height;
     steps =
       typeof selectedItem.steps === "number"
         ? selectedItem.steps
-        : model === "minit2i"
-          ? MINIT2I_STEPS
-          : NITRO_SCHEDULER.steps;
+        : model === "dreamlite2"
+          ? DL2_SCHEDULER.steps
+          : MINIT2I_STEPS;
   } else if (running && activeBatch) {
     model = activeBatch.model;
-    const resolution = model === "minit2i" ? MINIT2I_RESOLUTION : NITRO_RESOLUTION;
+    const resolution = model === "dreamlite2" ? DL2_RESOLUTION : MINIT2I_RESOLUTION;
     width = resolution;
     height = resolution;
     steps = activeBatch.steps;
   } else {
     model = inspectorModel;
-    const resolution = model === "minit2i" ? MINIT2I_RESOLUTION : NITRO_RESOLUTION;
+    const resolution = model === "dreamlite2" ? DL2_RESOLUTION : MINIT2I_RESOLUTION;
     width = resolution;
     height = resolution;
-    steps = model === "minit2i" ? MINIT2I_STEPS : inspectorSteps;
+    steps = model === "dreamlite2" ? DL2_SCHEDULER.steps : MINIT2I_STEPS;
   }
 
   const maxDim = Math.max(width, height);
   const title =
-    model === "minit2i"
-      ? `GENERATE · MINIT2I ${maxDim}PX`
-      : `GENERATE · NITRO-E ${maxDim}PX`;
-  const stepLabel = model === "minit2i" ? `${steps} steps MeanFlow` : `${steps} steps`;
+    model === "dreamlite2"
+      ? `GENERATE · DREAMLITE2 ${maxDim}PX`
+      : `GENERATE · MINIT2I ${maxDim}PX`;
+  const stepLabel =
+    model === "dreamlite2"
+      ? `${steps} steps CFG-free`
+      : `${steps} steps MeanFlow`;
   const metaText = `${width} × ${height} · ${stepLabel} · On-device`;
 
   return {
@@ -276,14 +273,14 @@ export function buildGenerationPngMetadata(params: {
   height: number;
   modelUsed?: GenerateModelId;
 }): GenerationPngMetadata {
-  const isMiniT2i = params.modelUsed === "minit2i";
+  const isDl2 = params.modelUsed === "dreamlite2";
   return {
     prompt: params.prompt,
-    steps: params.steps ?? (isMiniT2i ? MINIT2I_STEPS : NITRO_SCHEDULER.steps),
+    steps: params.steps ?? (isDl2 ? DL2_SCHEDULER.steps : MINIT2I_STEPS),
     seed: params.seed,
     width: params.width,
     height: params.height,
-    model: isMiniT2i ? MINIT2I_HF_REPO : NITRO_HF_REPO
+    model: isDl2 ? DL2_HF_REPO : MINIT2I_HF_REPO
   };
 }
 
