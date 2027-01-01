@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  checkTensorHealth,
   createGenerateWorkerMessageHandler,
   createSerialCommandQueue,
-  readStreamedResponseBytes
+  isDegenerateImage,
+  readStreamedResponseBytes,
+  runWithWebGpuFallback
 } from "./generateWorker";
 
 function makeStreamResponse(chunks: Uint8Array[], headers?: Record<string, string>): Response {
@@ -164,5 +167,139 @@ describe("readStreamedResponseBytes", () => {
     await expect(
       readStreamedResponseBytes(res, 0, 1024, () => reads >= 1)
     ).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
+
+describe("runWithWebGpuFallback", () => {
+  it("returns primary WebGPU result without invoking fallback on success", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    const runWasmRetry = vi.fn(async () => "wasm-val");
+
+    const out = await runWithWebGpuFallback({
+      activeEngine: "webgpu",
+      shouldAbort: () => false,
+      runPrimary: async () => "gpu-val",
+      onFallback,
+      runWasmRetry
+    });
+
+    expect(out).toEqual({ result: "gpu-val", engineUsed: "webgpu" });
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(runWasmRetry).not.toHaveBeenCalled();
+  });
+
+  it("rebuilds and retries once on WASM when WebGPU fails at runtime", async () => {
+    const order: string[] = [];
+    const out = await runWithWebGpuFallback({
+      activeEngine: "webgpu",
+      shouldAbort: () => false,
+      runPrimary: async () => {
+        order.push("primary");
+        throw new Error('[WebGPU] Kernel "[MatMulNBits]" failed. Error: cannot convert shape');
+      },
+      onFallback: async () => {
+        order.push("fallback");
+      },
+      runWasmRetry: async () => {
+        order.push("retry");
+        return 42;
+      }
+    });
+
+    expect(out).toEqual({ result: 42, engineUsed: "wasm" });
+    expect(order).toEqual(["primary", "fallback", "retry"]);
+  });
+
+  it("does not retry when already running on WASM", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    const runWasmRetry = vi.fn(async () => "never");
+
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "wasm",
+        shouldAbort: () => false,
+        runPrimary: async () => {
+          throw new Error("wasm boom");
+        },
+        onFallback,
+        runWasmRetry
+      })
+    ).rejects.toThrow("wasm boom");
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(runWasmRetry).not.toHaveBeenCalled();
+  });
+
+  it("rethrows primary error without retrying when cancelled", async () => {
+    const onFallback = vi.fn(async () => undefined);
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "webgpu",
+        shouldAbort: () => true,
+        runPrimary: async () => {
+          throw new Error("cancelled gpu");
+        },
+        onFallback,
+        runWasmRetry: async () => "never"
+      })
+    ).rejects.toThrow("cancelled gpu");
+    expect(onFallback).not.toHaveBeenCalled();
+  });
+
+  it("propagates error when the WASM retry also fails", async () => {
+    await expect(
+      runWithWebGpuFallback({
+        activeEngine: "webgpu",
+        shouldAbort: () => false,
+        runPrimary: async () => {
+          throw new Error("gpu fail");
+        },
+        onFallback: async () => undefined,
+        runWasmRetry: async () => {
+          throw new Error("wasm fail");
+        }
+      })
+    ).rejects.toThrow("wasm fail");
+  });
+});
+
+describe("checkTensorHealth and isDegenerateImage", () => {
+  it("flags empty, all-zero, constant, and non-finite tensors", () => {
+    expect(checkTensorHealth(new Float32Array(0), 1e-3)).toBe("flat");
+    expect(checkTensorHealth(new Float32Array(128), 1e-3)).toBe("flat");
+    expect(checkTensorHealth(new Float32Array(128).fill(0.5), 1e-3)).toBe("flat");
+    const withNan = new Float32Array([0.1, -0.2, Number.NaN, 0.4]);
+    expect(checkTensorHealth(withNan, 1e-3)).toBe("non_finite");
+    const healthy = new Float32Array([-1.2, 0.8, -0.3, 1.5]);
+    expect(checkTensorHealth(healthy, 1e-3)).toBe("ok");
+  });
+
+  it("catches flat interiors even with high-contrast zero-pad border rings", () => {
+    const w = 64;
+    const h = 64;
+    const img = new Float32Array(3 * w * h);
+    // Simulate TAEF2 zero-latent decode: flat olive-grey center with strong outer ring
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const isBorder = x < 4 || x >= w - 4 || y < 4 || y >= h - 4;
+        const val = isBorder ? -0.35 : -0.02 + ((x + y) % 3) * 0.004;
+        img[y * w + x] = val;
+        img[w * h + y * w + x] = val;
+        img[2 * w * h + y * w + x] = val;
+      }
+    }
+    expect(isDegenerateImage(img, w, h)).toBe(true);
+  });
+
+  it("passes normal varied images and catches localized NaNs outside sampled stride", () => {
+    const w = 64;
+    const h = 64;
+    const img = new Float32Array(3 * w * h);
+    for (let i = 0; i < img.length; i++) {
+      img[i] = Math.sin(i * 0.13) * 0.6;
+    }
+    expect(isDegenerateImage(img, w, h)).toBe(false);
+
+    img[12_200] = Number.POSITIVE_INFINITY;
+    expect(isDegenerateImage(img, w, h)).toBe(true);
   });
 });
