@@ -89,6 +89,14 @@ import {
   type DocEditState
 } from "./utils/editStateHistory";
 import {
+  cancelPendingAutosave,
+  flushSession,
+  kickoffSessionFlush,
+  resolveSessionForExport,
+  runTrackedPersist,
+  type SessionAutosaveRefs
+} from "./utils/sessionFlush";
+import {
   applyRedactionsToRgba,
   compositeAnnotateAndRedactOnCanvas,
   computeBrushBounds,
@@ -1132,6 +1140,16 @@ export default function App() {
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autosaveSeqRef = useRef<number>(0);
   const pendingAutosaveRef = useRef<boolean>(false);
+  const inFlightAutosaveRef = useRef<Promise<PersistedSession | null | undefined> | null>(null);
+  const autosaveRefs = useMemo<SessionAutosaveRefs<PersistedSession>>(
+    () => ({
+      timerRef: autosaveTimerRef,
+      seqRef: autosaveSeqRef,
+      pendingRef: pendingAutosaveRef,
+      inFlightRef: inFlightAutosaveRef
+    }),
+    []
+  );
   const deletedActiveProjectRef = useRef<boolean>(false);
   const hasUnsavedChangesRef = useRef<boolean>(false);
   const workspaceRef = useRef<WorkspaceTab>("restore");
@@ -2165,128 +2183,147 @@ export default function App() {
     resultBlobCacheRef.current.set(next, seededBlob);
   }, []);
 
-  const persistActiveSession = useCallback(async (seq: number) => {
-    if (seq !== autosaveSeqRef.current) return;
-    if (drawingRef.current) {
-      autosaveTimerRef.current = setTimeout(() => {
-        autosaveTimerRef.current = null;
-        void persistActiveSession(seq);
-      }, 400);
-      return;
-    }
+  const persistActiveSession = useCallback(
+    async (seq: number): Promise<PersistedSession | undefined> => {
+      if (seq !== autosaveSeqRef.current) return;
+      if (drawingRef.current) {
+        autosaveTimerRef.current = setTimeout(() => {
+          autosaveTimerRef.current = null;
+          void runTrackedPersist(autosaveRefs, seq, persistActiveSession);
+        }, 400);
+        return;
+      }
 
+      const doc = docRef.current;
+      const states = docStatesRef.current;
+      const stateIdx = docStateIdxRef.current;
+      if (!doc || states.length === 0 || stateIdx < 0 || stateIdx >= states.length) {
+        pendingAutosaveRef.current = false;
+        return;
+      }
+
+      try {
+        const record = await buildActivePersistedSession({
+          isCancelled: () => seq !== autosaveSeqRef.current
+        });
+        if (!record || seq !== autosaveSeqRef.current) return;
+
+        const res = await saveSessionRecord(record);
+        if (seq !== autosaveSeqRef.current) return;
+        pendingAutosaveRef.current = false;
+
+        if (res.ok) {
+          setActiveProjectId(doc.id);
+          setSaveStatus("saved");
+          await refreshProjectLibrary();
+          if (res.trimmedHistoryCount > 0 || (res.trimmedSnapshotCount ?? 0) > 0) {
+            const parts: string[] = [];
+            if (res.trimmedHistoryCount > 0) {
+              parts.push(
+                `${res.trimmedHistoryCount} older edit state${res.trimmedHistoryCount > 1 ? "s" : ""}`
+              );
+            }
+            if ((res.trimmedSnapshotCount ?? 0) > 0) {
+              const sc = res.trimmedSnapshotCount ?? 0;
+              parts.push(`${sc} unpinned checkpoint${sc > 1 ? "s" : ""}`);
+            }
+            setMessage(
+              `Saved locally (trimmed ${parts.join(" and ")} to stay within browser storage budget).`
+            );
+          }
+        } else {
+          setSaveStatus(res.reason === "quota" ? "quota" : "unavailable");
+          setMessage(res.message);
+        }
+        return record;
+      } catch {
+        if (seq !== autosaveSeqRef.current) return;
+        pendingAutosaveRef.current = false;
+        setSaveStatus("unavailable");
+        setMessage("Local autosave unavailable; continuing in memory only.");
+      }
+    },
+    [autosaveRefs, refreshProjectLibrary]
+  );
+
+  async function buildActivePersistedSession(options?: {
+    isCancelled?: () => boolean;
+  }): Promise<PersistedSession | null> {
+    const isCancelled = options?.isCancelled;
     const doc = docRef.current;
     const states = docStatesRef.current;
     const stateIdx = docStateIdxRef.current;
     if (!doc || states.length === 0 || stateIdx < 0 || stateIdx >= states.length) {
-      pendingAutosaveRef.current = false;
-      return;
+      return null;
     }
 
-    try {
-      const persistedStates: PersistedEditState[] | null = await serializeDocEditStates(states, {
-        encodeCanvas: canvasToBlob,
-        isCancelled: () => seq !== autosaveSeqRef.current
-      });
-      if (!persistedStates || seq !== autosaveSeqRef.current) return;
+    const persistedStates: PersistedEditState[] | null = await serializeDocEditStates(states, {
+      encodeCanvas: canvasToBlob,
+      isCancelled
+    });
+    if (!persistedStates || isCancelled?.()) return null;
 
-      const activeEntry = states[stateIdx];
-      if (!activeEntry.thumbBlob && activeEntry.canvas) {
-        activeEntry.thumbBlob = await createThumbnailBlob(activeEntry.canvas, 96);
-      }
+    const activeEntry = states[stateIdx];
+    if (!activeEntry.thumbBlob && activeEntry.canvas) {
+      activeEntry.thumbBlob = await createThumbnailBlob(activeEntry.canvas, 96);
+    }
 
-      const checkpointBlob = await checkpointBlobCacheRef.current.getOrEncode("image/png");
+    const checkpointBlob = await checkpointBlobCacheRef.current.getOrEncode("image/png");
 
-      const resultCanvas = resultCanvasRef.current;
-      const resultBlob = await resultBlobCacheRef.current.getOrEncode("image/png");
+    const resultCanvas = resultCanvasRef.current;
+    const resultBlob = await resultBlobCacheRef.current.getOrEncode("image/png");
 
-      if (seq !== autosaveSeqRef.current) return;
+    if (isCancelled?.()) return null;
 
-      const record: PersistedSession = {
-        schemaVersion: SESSION_SCHEMA_VERSION,
+    return {
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      id: doc.id,
+      savedAt: Date.now(),
+      workspace: workspaceRef.current,
+      document: {
         id: doc.id,
-        savedAt: Date.now(),
-        workspace: workspaceRef.current,
-        document: {
-          id: doc.id,
-          original: {
-            fileName: doc.original.fileName,
-            width: doc.original.width,
-            height: doc.original.height,
-            format: doc.original.format,
-            metadata: doc.original.metadata
-          },
-          working: { ...doc.working },
-          operations: [...doc.operations],
-          mask: {
-            commands: [...commandsRef.current],
-            commandIdx: commandIdxRef.current,
-            checkpointBlob
-          }
+        original: {
+          fileName: doc.original.fileName,
+          width: doc.original.width,
+          height: doc.original.height,
+          format: doc.original.format,
+          metadata: doc.original.metadata
         },
-        editStates: persistedStates,
-        editStateIdx: stateIdx,
-        ...(snapshotsRef.current.length > 0 ? { snapshots: snapshotsRef.current } : {}),
-        result:
-          resultBlob && resultCanvas && resultCanvasRef.current === resultCanvas
-            ? {
-                blob: resultBlob,
-                width: resultCanvas.width,
-                height: resultCanvas.height,
-                showResult: showResultRef.current && comparisonSourceRef.current !== "snapshot"
-              }
-            : undefined,
-        thumbnailBlob: activeEntry.thumbBlob,
-        imgInfo: imgInfoRef.current
-      };
-
-      const res = await saveSessionRecord(record);
-      if (seq !== autosaveSeqRef.current) return;
-      pendingAutosaveRef.current = false;
-
-      if (res.ok) {
-        setActiveProjectId(doc.id);
-        setSaveStatus("saved");
-        await refreshProjectLibrary();
-        if (res.trimmedHistoryCount > 0 || (res.trimmedSnapshotCount ?? 0) > 0) {
-          const parts: string[] = [];
-          if (res.trimmedHistoryCount > 0) {
-            parts.push(
-              `${res.trimmedHistoryCount} older edit state${res.trimmedHistoryCount > 1 ? "s" : ""}`
-            );
-          }
-          if ((res.trimmedSnapshotCount ?? 0) > 0) {
-            const sc = res.trimmedSnapshotCount ?? 0;
-            parts.push(`${sc} unpinned checkpoint${sc > 1 ? "s" : ""}`);
-          }
-          setMessage(
-            `Saved locally (trimmed ${parts.join(" and ")} to stay within browser storage budget).`
-          );
+        working: { ...doc.working },
+        operations: [...doc.operations],
+        mask: {
+          commands: [...commandsRef.current],
+          commandIdx: commandIdxRef.current,
+          checkpointBlob
         }
-      } else {
-        setSaveStatus(res.reason === "quota" ? "quota" : "unavailable");
-        setMessage(res.message);
-      }
-    } catch {
-      if (seq !== autosaveSeqRef.current) return;
-      pendingAutosaveRef.current = false;
-      setSaveStatus("unavailable");
-      setMessage("Local autosave unavailable; continuing in memory only.");
-    }
-  }, [refreshProjectLibrary]);
+      },
+      editStates: persistedStates,
+      editStateIdx: stateIdx,
+      ...(snapshotsRef.current.length > 0 ? { snapshots: snapshotsRef.current } : {}),
+      result:
+        resultBlob && resultCanvas && resultCanvasRef.current === resultCanvas
+          ? {
+              blob: resultBlob,
+              width: resultCanvas.width,
+              height: resultCanvas.height,
+              showResult: showResultRef.current && comparisonSourceRef.current !== "snapshot"
+            }
+          : undefined,
+      thumbnailBlob: activeEntry.thumbBlob,
+      imgInfo: imgInfoRef.current
+    };
+  }
 
-  const flushActiveSession = useCallback(async () => {
-    if (!docRef.current || docStatesRef.current.length === 0 || deletedActiveProjectRef.current) {
-      return;
-    }
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
-    const seq = ++autosaveSeqRef.current;
-    pendingAutosaveRef.current = true;
-    await persistActiveSession(seq);
-  }, [persistActiveSession]);
+  const flushActiveSession = useCallback(async (): Promise<PersistedSession | null> => {
+    return flushSession(autosaveRefs, {
+      canPersist: () =>
+        Boolean(
+          docRef.current && docStatesRef.current.length > 0 && !deletedActiveProjectRef.current
+        ),
+      persist: persistActiveSession,
+      isDrawing: () => drawingRef.current
+    });
+  }, [autosaveRefs, persistActiveSession]);
 
   const scheduleAutosave = useCallback(
     (debounceMs: number = 600) => {
@@ -2301,10 +2338,10 @@ export default function App() {
       setSaveStatus("saving");
       autosaveTimerRef.current = setTimeout(() => {
         autosaveTimerRef.current = null;
-        void persistActiveSession(seq);
+        void runTrackedPersist(autosaveRefs, seq, persistActiveSession);
       }, debounceMs);
     },
-    [persistActiveSession]
+    [autosaveRefs, persistActiveSession]
   );
 
   const setMaskBounds = useCallback((next: Rect | null) => {
@@ -4015,10 +4052,7 @@ export default function App() {
       toleranceInFlightRef.current = false;
       toleranceInFlightReqIdRef.current = 0;
       workerImageVersionRef.current = -1;
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-      }
+      cancelPendingAutosave(autosaveRefs);
       batchAbortRef.current?.abort();
       requestControllerRef.current?.dispose();
       requestControllerRef.current = null;
@@ -5431,12 +5465,7 @@ export default function App() {
       const existingRecord = await loadSessionById(id);
       const wasActive = id === docRef.current?.id;
       if (wasActive) {
-        if (autosaveTimerRef.current) {
-          clearTimeout(autosaveTimerRef.current);
-          autosaveTimerRef.current = null;
-        }
-        autosaveSeqRef.current += 1;
-        pendingAutosaveRef.current = false;
+        cancelPendingAutosave(autosaveRefs);
         deletedActiveProjectRef.current = true;
         setActiveProjectId(null);
         setSaveStatus("paused");
@@ -5487,10 +5516,13 @@ export default function App() {
     if (busy || projectBusyId) return;
     setProjectBusyId(id);
     try {
-      if (id === docRef.current?.id) {
-        await flushActiveSession();
-      }
-      const session = await loadSessionById(id);
+      const session = await resolveSessionForExport({
+        id,
+        activeDocId: docRef.current?.id,
+        flushActive: flushActiveSession,
+        buildActive: () => buildActivePersistedSession(),
+        loadInactive: loadSessionById
+      });
       if (!session) {
         setStatus("error");
         setMessage("Could not load project to export.");
@@ -5570,12 +5602,7 @@ export default function App() {
     if (clearingSession) return;
     setClearingSession(true);
     try {
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-      }
-      autosaveSeqRef.current += 1;
-      pendingAutosaveRef.current = false;
+      cancelPendingAutosave(autosaveRefs);
       const cleared = await clearAllSessions();
       await refreshProjectLibrary();
       if (cleared) {
@@ -16049,14 +16076,13 @@ export default function App() {
 
   const goHome = useCallback(() => {
     if (busyRef.current || batchRunningRef.current || prefetchingModel) return;
-    if (docRef.current && docStatesRef.current.length > 0 && !deletedActiveProjectRef.current) {
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-      }
-      const seq = ++autosaveSeqRef.current;
-      void persistActiveSession(seq);
-    }
+    void kickoffSessionFlush(autosaveRefs, {
+      canPersist: () =>
+        Boolean(
+          docRef.current && docStatesRef.current.length > 0 && !deletedActiveProjectRef.current
+        ),
+      persist: persistActiveSession
+    });
     disposePreviewContext();
     disposeCutoutPreviewContext();
     invalidateHistoryNav(historyNavRef.current);
@@ -16099,7 +16125,7 @@ export default function App() {
         window.history.pushState(null, "", homeUrl);
       }
     }
-  }, [disposeCutoutPreviewContext, disposePreviewContext, persistActiveSession, prefetchingModel, setResultCanvas]);
+  }, [autosaveRefs, disposeCutoutPreviewContext, disposePreviewContext, persistActiveSession, prefetchingModel, setResultCanvas]);
 
   const applyRouteCommand = useCallback(
     (cmd: RouteCommand) => {
