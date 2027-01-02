@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AccessibleSelectableRow } from "./AccessibleSelectableRow";
+import { SrOnly } from "./SrOnly";
 import {
   COLLAGE_ASPECT_RATIOS,
   COLLAGE_DIVIDER_MIN_HIT_BAND_PX,
@@ -77,6 +79,7 @@ export function CollageWorkspace({
   const [dragOverStage, setDragOverStage] = useState(false);
   const [dragSourceIdx, setDragSourceIdx] = useState<number | null>(null);
   const [dragTargetIdx, setDragTargetIdx] = useState<number>(-1);
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
   const [hoveredDivider, setHoveredDivider] = useState<{
     id: string;
     orientation: CollageDividerOrientation;
@@ -145,6 +148,49 @@ export function CollageWorkspace({
     };
   }, []);
 
+  const selectCell = useCallback(
+    (index: number) => {
+      if (index < 0 || index >= items.length) return;
+      setSelectedIndex(index);
+      const item = items[index];
+      if (item) {
+        setStatusAnnouncement(`Selected cell ${index + 1} of ${items.length}: ${item.name}.`);
+      }
+    },
+    [items]
+  );
+
+  const swapCells = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= items.length ||
+        toIndex >= items.length
+      ) {
+        return;
+      }
+      const movedItem = items[fromIndex];
+      onSwapItems(fromIndex, toIndex);
+      setSelectedIndex(toIndex);
+      if (movedItem) {
+        setStatusAnnouncement(
+          `Swapped ${movedItem.name} from cell ${fromIndex + 1} to cell ${toIndex + 1}.`
+        );
+      }
+    },
+    [items, onSwapItems]
+  );
+
+  const handleRemoveItem = useCallback(
+    (item: CollageWorkspaceItem) => {
+      onRemoveItem(item.id);
+      setStatusAnnouncement(`Removed ${item.name} from collage.`);
+    },
+    [onRemoveItem]
+  );
+
   const getDividerHitBandCanvasPx = useCallback(() => {
     const canvas = previewCanvasRef.current;
     if (!canvas) return COLLAGE_DIVIDER_MIN_HIT_BAND_PX;
@@ -180,7 +226,7 @@ export function CollageWorkspace({
     const hitIdx = hitTestCollageCell(pt, cellsRef.current);
     if (hitIdx < 0 || hitIdx >= items.length) return;
 
-    setSelectedIndex(hitIdx);
+    selectCell(hitIdx);
     const cell = cellsRef.current.find(c => c.index === hitIdx);
     const item = items[hitIdx];
     if (!cell || !item) return;
@@ -271,8 +317,7 @@ export function CollageWorkspace({
       swapDragRef.current = null;
       setDragTargetIdx(-1);
       if (to >= 0 && to < items.length && to !== from) {
-        onSwapItems(from, to);
-        setSelectedIndex(to);
+        swapCells(from, to);
       }
     }
     panDragRef.current = null;
@@ -356,6 +401,7 @@ export function CollageWorkspace({
               <button
                 type="button"
                 className={`seg-btn ${stageMode === "swap" ? "active" : ""}`}
+                aria-pressed={stageMode === "swap"}
                 onClick={() => setStageMode("swap")}
                 title="Drag a cell onto another cell to swap their positions"
               >
@@ -364,6 +410,7 @@ export function CollageWorkspace({
               <button
                 type="button"
                 className={`seg-btn ${stageMode === "pan" ? "active" : ""}`}
+                aria-pressed={stageMode === "pan"}
                 onClick={() => setStageMode("pan")}
                 title="Drag inside the selected cell to pan the image"
               >
@@ -377,15 +424,7 @@ export function CollageWorkspace({
           {items.length === 0 ? (
             <div
               className="collage-empty-dropzone"
-              role="button"
-              tabIndex={0}
               onClick={onOpenFilePicker}
-              onKeyDown={e => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onOpenFilePicker();
-                }
-              }}
             >
               <strong>Drop 2 to 16 images here, or click to browse</strong>
               <span>
@@ -420,7 +459,7 @@ export function CollageWorkspace({
         {items.length > 0 && (
           <div className="collage-tray-bar" aria-label="Collage image tray">
             <div className="collage-tray-head">
-              <span>Photo Tray (drag thumbnails to swap order)</span>
+              <span>Photo Tray</span>
               <div className="collage-tray-actions">
                 <button
                   type="button"
@@ -463,20 +502,24 @@ export function CollageWorkspace({
                 )}
               </div>
             )}
-            <div className="collage-tray-list">
+            <div className="collage-tray-list" role="list" aria-label="Photo tray items">
               {items.map((item, idx) => {
                 const isOverflow = idx >= activeSlotCapacity;
                 return (
-                <div
+                <AccessibleSelectableRow
                   key={item.id}
-                  draggable
-                  className={`collage-tray-item${idx === selectedIndex ? " active" : ""}${dragSourceIdx === idx ? " dragging" : ""}${isOverflow ? " overflow" : ""}`}
-                  title={
+                  selected={idx === selectedIndex}
+                  onSelect={() => selectCell(idx)}
+                  selectLabel={`Select cell ${idx + 1}: ${item.name}`}
+                  selectTitle={
                     isOverflow
                       ? `${item.name} — hidden from export (outside ${activePresetMeta.label} ${activeSlotCapacity}-slot limit)`
-                      : item.name
+                      : `Select cell ${idx + 1}: ${item.name}`
                   }
-                  onClick={() => setSelectedIndex(idx)}
+                  className={`collage-tray-item${dragSourceIdx === idx ? " dragging" : ""}${isOverflow ? " overflow" : ""}`}
+                  selectButtonClassName="collage-tray-select"
+                  actionsClassName="collage-tray-item-actions"
+                  draggable
                   onDragStart={e => {
                     setDragSourceIdx(idx);
                     e.dataTransfer.effectAllowed = "move";
@@ -492,36 +535,70 @@ export function CollageWorkspace({
                     e.preventDefault();
                     e.stopPropagation();
                     if (dragSourceIdx !== null && dragSourceIdx !== idx) {
-                      onSwapItems(dragSourceIdx, idx);
-                      setSelectedIndex(idx);
+                      swapCells(dragSourceIdx, idx);
                     }
                     setDragSourceIdx(null);
                   }}
                   onDragEnd={() => setDragSourceIdx(null)}
+                  actions={
+                    <>
+                      <button
+                        type="button"
+                        className="collage-tray-action-btn"
+                        aria-label={`Move ${item.name} earlier`}
+                        title="Move Earlier"
+                        disabled={idx === 0}
+                        onClick={() => swapCells(idx, idx - 1)}
+                      >
+                        ←
+                      </button>
+                      <button
+                        type="button"
+                        className="collage-tray-action-btn"
+                        aria-label={`Move ${item.name} later`}
+                        title="Move Later"
+                        disabled={idx >= items.length - 1}
+                        onClick={() => swapCells(idx, idx + 1)}
+                      >
+                        →
+                      </button>
+                      <button
+                        type="button"
+                        className="collage-tray-action-btn collage-tray-remove-btn"
+                        aria-label={`Remove ${item.name}`}
+                        title={`Remove ${item.name}`}
+                        onClick={() => handleRemoveItem(item)}
+                      >
+                        ×
+                      </button>
+                    </>
+                  }
                 >
-                  <img src={item.thumbUrl} alt={item.name} className="collage-tray-thumb" draggable={false} />
+                  <span className="collage-tray-thumb-wrap">
+                    <img
+                      src={item.thumbUrl}
+                      alt=""
+                      aria-hidden="true"
+                      className="collage-tray-thumb"
+                      draggable={false}
+                    />
+                    <span className="collage-tray-index" aria-hidden="true">
+                      {idx + 1}
+                    </span>
+                  </span>
                   {isOverflow && (
                     <span className="collage-tray-overflow-badge">Hidden</span>
                   )}
-                  <span className="collage-tray-index">{idx + 1}</span>
-                  <button
-                    type="button"
-                    className="collage-tray-remove"
-                    aria-label={`Remove ${item.name}`}
-                    title={`Remove ${item.name}`}
-                    onClick={e => {
-                      e.stopPropagation();
-                      onRemoveItem(item.id);
-                    }}
-                  >
-                    ×
-                  </button>
-                </div>
+                </AccessibleSelectableRow>
                 );
               })}
             </div>
           </div>
         )}
+
+        <div role="status" aria-live="polite" aria-atomic="true">
+          <SrOnly>{statusAnnouncement}</SrOnly>
+        </div>
       </div>
 
       <aside className="inspector collage-inspector" aria-label="Collage settings">
@@ -612,17 +689,21 @@ export function CollageWorkspace({
               />
             </label>
             <div className="collage-swatch-row">
-              {BG_SWATCHES.map(swatch => (
-                <button
-                  key={swatch.color}
-                  type="button"
-                  className={`collage-swatch-btn${options.bgColor.toLowerCase() === swatch.color ? " active" : ""}`}
-                  style={{ backgroundColor: swatch.color }}
-                  title={swatch.label}
-                  aria-label={`Set background to ${swatch.label}`}
-                  onClick={() => onOptionsChange({ bgColor: swatch.color })}
-                />
-              ))}
+              {BG_SWATCHES.map(swatch => {
+                const isSelectedSwatch = options.bgColor.toLowerCase() === swatch.color;
+                return (
+                  <button
+                    key={swatch.color}
+                    type="button"
+                    className={`collage-swatch-btn${isSelectedSwatch ? " active" : ""}`}
+                    style={{ backgroundColor: swatch.color }}
+                    title={swatch.label}
+                    aria-label={`Set background to ${swatch.label}`}
+                    aria-pressed={isSelectedSwatch}
+                    onClick={() => onOptionsChange({ bgColor: swatch.color })}
+                  />
+                );
+              })}
             </div>
           </div>
 
@@ -664,6 +745,51 @@ export function CollageWorkspace({
                 >
                   Reset
                 </button>
+              </div>
+
+              <div className="collage-position-group">
+                <span className="collage-position-label">Cell Position</span>
+                <div className="collage-position-row">
+                  <button
+                    type="button"
+                    className="subtle small-btn"
+                    disabled={selectedIndex <= 0}
+                    onClick={() => swapCells(selectedIndex, selectedIndex - 1)}
+                  >
+                    Move Earlier
+                  </button>
+                  <button
+                    type="button"
+                    className="subtle small-btn"
+                    disabled={selectedIndex >= items.length - 1}
+                    onClick={() => swapCells(selectedIndex, selectedIndex + 1)}
+                  >
+                    Move Later
+                  </button>
+                  <select
+                    className="collage-swap-select"
+                    aria-label="Swap with cell"
+                    value=""
+                    disabled={items.length < 2}
+                    onChange={e => {
+                      const targetIdx = Number(e.target.value);
+                      if (Number.isInteger(targetIdx) && targetIdx >= 0 && targetIdx < items.length) {
+                        swapCells(selectedIndex, targetIdx);
+                      }
+                    }}
+                  >
+                    <option value="" disabled>
+                      Swap with…
+                    </option>
+                    {items.map((item, idx) =>
+                      idx === selectedIndex ? null : (
+                        <option key={item.id} value={idx}>
+                          Cell #{idx + 1}
+                        </option>
+                      )
+                    )}
+                  </select>
+                </div>
               </div>
 
               <div className="adj-sliders-col">
