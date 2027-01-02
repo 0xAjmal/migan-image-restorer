@@ -10,7 +10,8 @@ export type WorkspaceDraftKind =
   | "text"
   | "annotate"
   | "redact"
-  | "overlay";
+  | "overlay"
+  | "color";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
@@ -41,6 +42,8 @@ export interface WorkspaceDraftInspectionInput {
   overlayCount?: number;
   hasSegmentDraft?: boolean;
   canApplySegmentDraft?: boolean;
+  hasColorAdjustments?: boolean;
+  modifiedAdjustmentCount?: number;
 }
 
 export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
@@ -176,6 +179,23 @@ export function inspectWorkspaceDraft(
       title: "Unapplied image overlays",
       description:
         "You have staged foreground image overlays on the canvas. Apply them to the image or discard them before switching tabs.",
+      canApply: true
+    };
+  }
+
+  const modifiedAdjustmentCount = input.modifiedAdjustmentCount ?? 0;
+  const hasColorAdjustments = Boolean(input.hasColorAdjustments) || modifiedAdjustmentCount > 0;
+  if (input.workspace === "edit" && hasColorAdjustments) {
+    const summary =
+      modifiedAdjustmentCount === 1
+        ? "You have 1 uncommitted color adjustment."
+        : modifiedAdjustmentCount > 1
+        ? `You have ${modifiedAdjustmentCount} uncommitted color adjustments.`
+        : "You have uncommitted Color & Tone adjustments.";
+    return {
+      kind: "color",
+      title: "Uncommitted Color & Tone edits",
+      description: `${summary} Apply or discard before switching tabs.`,
       canApply: true
     };
   }
