@@ -135,7 +135,8 @@ export async function prepareExportBlob(
       effectiveBg: bgColor,
       format,
       quality: clampedQuality,
-      avifSpeed
+      avifSpeed,
+      signal
     };
     outCanvas = cache.getPreparedCanvas(cacheParams);
     blob = await cache.getEncodedBlob(cacheParams);
@@ -171,6 +172,7 @@ export async function prepareExportBlob(
         resizeMode,
         effectiveBg: bgColor,
         avifSpeed,
+        signal,
         encode: async (c, f, q, opts) => {
           throwIfAborted(signal);
           const mergedOpts =

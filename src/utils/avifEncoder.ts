@@ -108,8 +108,13 @@ async function encodeAvifWithWasmWorker(
   }
 
   const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const rgbaCopy = new Uint8Array(imageData.data.byteLength);
-  rgbaCopy.set(imageData.data);
+  const { data } = imageData;
+  const rgbaBuffer: ArrayBuffer =
+    data.buffer instanceof ArrayBuffer &&
+    data.byteOffset === 0 &&
+    data.byteLength === data.buffer.byteLength
+      ? data.buffer
+      : data.slice().buffer;
 
   const qualityPct =
     typeof quality === "number" && Number.isFinite(quality)
@@ -122,10 +127,14 @@ async function encodeAvifWithWasmWorker(
     workerEncodeOverride ??
     (await import("../worker/avifEncoderClient")).encodeRgbaToAvifInWorker;
 
+  if (options?.signal?.aborted) {
+    throw createAbortError();
+  }
+
   return encodeInWorker({
     width: canvas.width,
     height: canvas.height,
-    rgbaBuffer: rgbaCopy.buffer,
+    rgbaBuffer,
     quality: qualityPct,
     speed: speedValue,
     signal: options?.signal
