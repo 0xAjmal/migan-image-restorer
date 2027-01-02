@@ -10,7 +10,7 @@ export type InferenceErrorCode =
   | "memory_guard"
   | "inference_error";
 
-export type InferenceOperation = "restore" | "enhance" | "cutout" | "segment" | "face_detect";
+export type InferenceOperation = "restore" | "enhance" | "cutout" | "segment" | "face_detect" | "generate";
 
 export interface WorkerErrorPayload {
   message: string;

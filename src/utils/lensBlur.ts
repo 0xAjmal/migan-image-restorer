@@ -766,25 +766,6 @@ export function renderDepthMapPreview(
   return rgba;
 }
 
-/**
- * Computes the circle-of-confusion radius (in pixels) for a pixel at `depth01`
- * given `focusDepth01`, `focusRange01`, and `maxRadiusPx`.
- */
-export function computeCircleOfConfusion(
-  depth01: number,
-  focusDepth01: number,
-  focusRange01: number,
-  maxRadiusPx: number
-): number {
-  if (maxRadiusPx <= 0) return 0;
-  const dist = Math.abs(depth01 - focusDepth01);
-  const halfRange = clamp(focusRange01, 0, 1) * 0.45;
-  if (dist <= halfRange) return 0;
-  const span = Math.max(0.05, 1 - halfRange);
-  const t = clamp((dist - halfRange) / span, 0, 1);
-  return Math.pow(t, 1.15) * maxRadiusPx;
-}
-
 // Precomputed concentric-ring disc tap coordinates in unit circle [-1, 1]^2,
 // stored as flattened Float32Array offset tables to avoid per-tap object lookups.
 interface FlattenedDiscTaps {
@@ -2047,30 +2028,8 @@ export function createLensBlurContext(): LensBlurContext {
 }
 
 /**
- * Renders progressive depth-of-field lens blur using a circle-of-confusion gated
- * concentric disc-kernel gather that suppresses sharp foreground color bleeding
- * onto blurred backgrounds and boosts bright specular bokeh highlights.
- * Accepts an optional signed refinement mask (`[-1, 1]`) at `(depthW, depthH)`.
- * Preserves source alpha.
- */
-export function renderDepthLensBlur(
-  srcRgba: Uint8ClampedArray,
-  width: number,
-  height: number,
-  depth: Float32Array,
-  depthW: number,
-  depthH: number,
-  params: LensBlurParams,
-  shouldCancel?: () => boolean,
-  refineMask?: Float32Array | null
-): Uint8ClampedArray<ArrayBuffer> {
-  const ctx = createLensBlurContextInternal(false);
-  return ctx.render(srcRgba, width, height, depth, depthW, depthH, params, shouldCancel, refineMask);
-}
-
-/**
  * Chunked, abort-aware CPU depth-of-field lens blur renderer for Web Workers.
- * Produces bit-for-bit identical RGBA output to `renderDepthLensBlur` while
+ * Produces bit-for-bit identical RGBA output to `createLensBlurContext().render` while
  * yielding between row strips and reporting monotonic progress.
  */
 export async function renderDepthLensBlurChunked(

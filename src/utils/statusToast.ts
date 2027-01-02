@@ -1,3 +1,5 @@
+import { resolveStorage, type StorageLike } from "./localStorage";
+
 export const INITIAL_STATUS_MESSAGE = "Open an image to begin.";
 export const DEFAULT_STATUS_TOAST_DURATION_MS = 5000;
 export const EXTENDED_STATUS_TOAST_DURATION_MS = DEFAULT_STATUS_TOAST_DURATION_MS * 10;
@@ -8,19 +10,7 @@ export type StatusToastTimingMode = "off" | "extended" | "auto";
 export const DEFAULT_STATUS_TOAST_TIMING_MODE: StatusToastTimingMode = "off";
 export const STATUS_TOAST_TIMING_MODE_STORAGE_KEY = "kroma:notifications:timing-mode:v1";
 
-export type StatusToastStorageLike = Pick<Storage, "getItem" | "setItem">;
-
-function resolveToastStorage(storage?: StatusToastStorageLike | null): StatusToastStorageLike | null {
-  if (storage !== undefined) return storage;
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      return window.localStorage;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
+export type StatusToastStorageLike = StorageLike;
 
 export function sanitizeStatusToastTimingMode(value: unknown): StatusToastTimingMode {
   if (value === "off" || value === "extended" || value === "auto") {
@@ -30,7 +20,7 @@ export function sanitizeStatusToastTimingMode(value: unknown): StatusToastTiming
 }
 
 export function loadStatusToastTimingMode(storage?: StatusToastStorageLike | null): StatusToastTimingMode {
-  const store = resolveToastStorage(storage);
+  const store = resolveStorage(storage);
   if (!store) return DEFAULT_STATUS_TOAST_TIMING_MODE;
   try {
     return sanitizeStatusToastTimingMode(store.getItem(STATUS_TOAST_TIMING_MODE_STORAGE_KEY));
@@ -43,7 +33,7 @@ export function saveStatusToastTimingMode(
   mode: StatusToastTimingMode,
   storage?: StatusToastStorageLike | null
 ): void {
-  const store = resolveToastStorage(storage);
+  const store = resolveStorage(storage);
   if (!store) return;
   try {
     store.setItem(STATUS_TOAST_TIMING_MODE_STORAGE_KEY, sanitizeStatusToastTimingMode(mode));

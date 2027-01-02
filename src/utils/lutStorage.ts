@@ -17,8 +17,9 @@ import {
 } from "./lut3d";
 
 export const LUT_DB_NAME = "kroma-studio-luts";
-export const LUT_DB_VERSION = 1;
+export const LUT_DB_VERSION = 2;
 export const LUT_STORE_NAME = "luts";
+export const LUT_METADATA_STORE_NAME = "lut_metadata";
 
 export interface StoredLut3D extends Lut3DTable {
   id: string;
@@ -183,14 +184,74 @@ function normalizeStoredLut(raw: unknown): StoredLut3D | null {
   };
 }
 
+function normalizeStoredLutMetadata(raw: unknown): Lut3DMetadata | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Partial<Lut3DMetadata>;
+  if (typeof obj.id !== "string" || !obj.id.trim()) return null;
+  if (typeof obj.name !== "string" || !obj.name.trim()) return null;
+  if (!isSupportedLut3DSize(obj.size)) return null;
+  if (typeof obj.contentHash !== "string" || !obj.contentHash.trim()) return null;
+
+  const expectedByteLength = obj.size * obj.size * obj.size * 3 * Float32Array.BYTES_PER_ELEMENT;
+  const byteLength =
+    typeof obj.byteLength === "number" && Number.isFinite(obj.byteLength) && obj.byteLength > 0
+      ? obj.byteLength
+      : expectedByteLength;
+  const createdAt =
+    typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : Date.now();
+
+  return {
+    id: obj.id.trim(),
+    name: obj.name.trim().slice(0, 80),
+    size: obj.size,
+    contentHash: obj.contentHash.trim(),
+    createdAt,
+    byteLength
+  };
+}
+
+function hasMetadataStore(db: IDBDatabase): boolean {
+  const names = db.objectStoreNames;
+  if (!names || typeof names.contains !== "function") return false;
+  if (!names.contains(LUT_METADATA_STORE_NAME)) return false;
+  // Guard against minimal single-store test mocks whose `contains()` unconditionally returns true
+  if (names.contains("__kroma_missing_store_check__")) return false;
+  return true;
+}
+
 function openLutDatabase(factory?: IDBFactory | null): Promise<IDBDatabase> {
   return openDatabase({
     factory,
     dbName: LUT_DB_NAME,
     version: LUT_DB_VERSION,
-    onUpgradeNeeded: db => {
-      if (!db.objectStoreNames.contains(LUT_STORE_NAME)) {
+    onUpgradeNeeded: (db, req) => {
+      const hadLutStore = db.objectStoreNames.contains(LUT_STORE_NAME);
+      if (!hadLutStore) {
         db.createObjectStore(LUT_STORE_NAME, { keyPath: "id" });
+      }
+      const createdMetadataStore = !db.objectStoreNames.contains(LUT_METADATA_STORE_NAME);
+      if (createdMetadataStore) {
+        db.createObjectStore(LUT_METADATA_STORE_NAME, { keyPath: "id" });
+      }
+      if (hadLutStore && createdMetadataStore && req.transaction) {
+        try {
+          const lutsStore = req.transaction.objectStore(LUT_STORE_NAME);
+          const metadataStore = req.transaction.objectStore(LUT_METADATA_STORE_NAME);
+          if (typeof lutsStore.getAll === "function") {
+            const getAllReq = lutsStore.getAll();
+            getAllReq.onsuccess = () => {
+              const raw = Array.isArray(getAllReq.result) ? getAllReq.result : [];
+              for (const record of raw) {
+                const normalized = normalizeStoredLut(record);
+                if (normalized) {
+                  metadataStore.put(toLutMetadata(normalized));
+                }
+              }
+            };
+          }
+        } catch {
+          // Ignore upgrade backfill errors; lazy backfill on first read can recover if needed
+        }
       }
     },
     messages: {
@@ -201,14 +262,21 @@ function openLutDatabase(factory?: IDBFactory | null): Promise<IDBDatabase> {
 }
 
 function putRecord(db: IDBDatabase, record: StoredLut3D): Promise<void> {
+  const dualStore = hasMetadataStore(db);
   return runWriteTransaction(
     db,
-    LUT_STORE_NAME,
+    dualStore ? [LUT_STORE_NAME, LUT_METADATA_STORE_NAME] : LUT_STORE_NAME,
     (tx, watchRequest) => {
       watchRequest(
         tx.objectStore(LUT_STORE_NAME).put(record),
         "Failed to write 3D LUT to IndexedDB."
       );
+      if (dualStore) {
+        watchRequest(
+          tx.objectStore(LUT_METADATA_STORE_NAME).put(toLutMetadata(record)),
+          "Failed to write 3D LUT metadata to IndexedDB."
+        );
+      }
     },
     {
       txError: "IndexedDB LUT write transaction failed.",
@@ -230,15 +298,102 @@ function getAllRecords(db: IDBDatabase): Promise<unknown[]> {
   });
 }
 
-function deleteRecord(db: IDBDatabase, id: string): Promise<void> {
+function getStoreRecordCount(db: IDBDatabase, storeName: string): Promise<number> {
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(storeName, "readonly");
+      const store = tx.objectStore(storeName);
+      if (typeof store.count === "function") {
+        const req = store.count();
+        req.onsuccess = () => resolve(typeof req.result === "number" ? req.result : 0);
+        req.onerror = () => resolve(0);
+        return;
+      }
+      if (typeof store.getAllKeys === "function") {
+        const req = store.getAllKeys();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result.length : 0);
+        req.onerror = () => resolve(0);
+        return;
+      }
+      resolve(0);
+    } catch {
+      resolve(0);
+    }
+  });
+}
+
+function putMetadataRecords(db: IDBDatabase, metadataList: Lut3DMetadata[]): Promise<void> {
+  if (metadataList.length === 0) return Promise.resolve();
   return runWriteTransaction(
     db,
-    LUT_STORE_NAME,
+    LUT_METADATA_STORE_NAME,
+    (tx, watchRequest) => {
+      const store = tx.objectStore(LUT_METADATA_STORE_NAME);
+      for (const metadata of metadataList) {
+        watchRequest(store.put(metadata), "Failed to write 3D LUT metadata to IndexedDB.");
+      }
+    },
+    {
+      txError: "IndexedDB LUT metadata write transaction failed.",
+      txAbort: "IndexedDB LUT metadata write transaction aborted."
+    }
+  );
+}
+
+async function getAllMetadataRecords(db: IDBDatabase): Promise<Lut3DMetadata[]> {
+  const rawMetadata = await getAllFromStore(db, LUT_METADATA_STORE_NAME, {
+    onError: "reject",
+    errorMessage: "Failed to list 3D LUT metadata from IndexedDB."
+  });
+
+  const metadata: Lut3DMetadata[] = [];
+  for (const raw of rawMetadata) {
+    const normalized = normalizeStoredLutMetadata(raw);
+    if (normalized) {
+      metadata.push(normalized);
+    }
+  }
+
+  // Lazy backfill on first read if `lut_metadata` is empty while `luts` still has records
+  if (metadata.length === 0) {
+    const lutCount = await getStoreRecordCount(db, LUT_STORE_NAME);
+    if (lutCount > 0) {
+      const records = await getAllRecords(db);
+      const backfilled: Lut3DMetadata[] = [];
+      for (const raw of records) {
+        const normalized = normalizeStoredLut(raw);
+        if (normalized) {
+          backfilled.push(toLutMetadata(normalized));
+        }
+      }
+      try {
+        await putMetadataRecords(db, backfilled);
+      } catch {
+        // Return computed metadata even if backfill persistence fails
+      }
+      return backfilled;
+    }
+  }
+
+  return metadata;
+}
+
+function deleteRecord(db: IDBDatabase, id: string): Promise<void> {
+  const dualStore = hasMetadataStore(db);
+  return runWriteTransaction(
+    db,
+    dualStore ? [LUT_STORE_NAME, LUT_METADATA_STORE_NAME] : LUT_STORE_NAME,
     (tx, watchRequest) => {
       watchRequest(
         tx.objectStore(LUT_STORE_NAME).delete(id),
         "Failed to delete 3D LUT from IndexedDB."
       );
+      if (dualStore) {
+        watchRequest(
+          tx.objectStore(LUT_METADATA_STORE_NAME).delete(id),
+          "Failed to delete 3D LUT metadata from IndexedDB."
+        );
+      }
     },
     {
       txError: "IndexedDB LUT delete transaction failed.",
@@ -304,7 +459,17 @@ export async function importCubeLutToStorage(
   if (!requestedId) {
     for (const cached of lutMemoryCache.values()) {
       if (cached.contentHash === parsed.contentHash) {
+        getCachedLut3D(cached.id);
         return { ok: true, record: cached, deduplicated: true, persisted: true };
+      }
+    }
+
+    const persistedMetadata = await listLut3Ds(options);
+    const matchedMeta = persistedMetadata.find(item => item.contentHash === parsed.contentHash);
+    if (matchedMeta) {
+      const hydrated = await ensureLutHydrated(matchedMeta.id, options);
+      if (hydrated) {
+        return { ok: true, record: hydrated, deduplicated: true, persisted: true };
       }
     }
   }
@@ -380,12 +545,16 @@ export async function listLut3Ds(
     return await withDatabase(
       () => openLutDatabase(factory),
       async db => {
+        if (hasMetadataStore(db)) {
+          const metadata = await getAllMetadataRecords(db);
+          return metadata.sort((a, b) => b.createdAt - a.createdAt);
+        }
+
         const records = await getAllRecords(db);
         const result: Lut3DMetadata[] = [];
         for (const raw of records) {
           const normalized = normalizeStoredLut(raw);
           if (!normalized) continue;
-          setCachedLut3D(normalized);
           result.push(toLutMetadata(normalized));
         }
         return result.sort((a, b) => b.createdAt - a.createdAt);

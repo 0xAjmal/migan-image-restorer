@@ -35,14 +35,6 @@ export interface LensCorrectionParams {
   vignette: number;
 }
 
-export const DEFAULT_LENS_CORRECTION: LensCorrectionParams = {
-  distortion: 0,
-  edgeCurvature: 0,
-  caRedCyan: 0,
-  caBlueYellow: 0,
-  vignette: 0
-};
-
 export interface GeometryTransformParams {
   straightenDeg: number;
   verticalKeystone: number;
