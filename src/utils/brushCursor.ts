@@ -74,16 +74,17 @@ export function isBrushCursorClamped(
  * current workspace, tool, interaction, and pointer state.
  */
 export function shouldShowBrushCursor(input: BrushCursorVisibilityInput): boolean {
-  const isRetouchTool = input.tool === "clone" || input.tool === "heal";
+  const isSourceRetouchTool = input.tool === "clone" || input.tool === "heal";
+  const isTonalRetouchTool = input.tool === "dodge" || input.tool === "burn" || input.tool === "sponge";
   const isRestoreBrush =
     input.workspace === "restore" &&
-    (input.tool === "brush" || input.tool === "eraser" || isRetouchTool);
+    (input.tool === "brush" || input.tool === "eraser" || isSourceRetouchTool || isTonalRetouchTool);
   const isCutoutBrush = input.workspace === "cutout" && Boolean(input.cutoutActive);
   const isEditMaskBrush =
     input.workspace === "edit" &&
     (input.editMaskTool === "brush" || input.editMaskTool === "eraser");
   if (!isRestoreBrush && !isCutoutBrush && !isEditMaskBrush) return false;
-  if (isRestoreBrush && isRetouchTool && (input.pickingSource || input.altDown)) return false;
+  if (isRestoreBrush && isSourceRetouchTool && (input.pickingSource || input.altDown)) return false;
   if (!input.hasImage) return false;
   if (input.busy || input.showResult) return false;
   if (input.spaceDown || input.isPanning) return false;
