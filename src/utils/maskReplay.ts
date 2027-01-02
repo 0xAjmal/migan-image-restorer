@@ -161,13 +161,31 @@ export function drawCommand(
     return { dirtyRect: full, nextBounds: full };
   } else if (cmd.kind === "invert") {
     const img = ctx.getImageData(0, 0, w, h);
-    for (let i = 0; i < img.data.length; i += 4) {
-      const v = 255 - img.data[i];
-      img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
-      img.data[i + 3] = 255;
+    let minX = w;
+    let minY = h;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = (row + x) * 4;
+        const v = 255 - img.data[i];
+        img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
+        img.data[i + 3] = 255;
+        if (v < 250) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
     }
     ctx.putImageData(img, 0, 0);
-    return { dirtyRect: w > 0 && h > 0 ? { x: 0, y: 0, w, h } : null };
+    const nextBounds =
+      maxX >= minX && maxY >= minY
+        ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 }
+        : null;
+    return { dirtyRect: w > 0 && h > 0 ? { x: 0, y: 0, w, h } : null, nextBounds };
   } else if (cmd.kind === "box") {
     ctx.fillStyle = "black";
     ctx.fillRect(cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h);
@@ -310,11 +328,11 @@ export function stepMaskCommand(
   }
 
   if (cmd.kind === "invert") {
-    drawCommand(ctx, cmd, w, h);
+    const res = drawCommand(ctx, cmd, w, h);
     return {
-      bounds: w > 0 && h > 0 ? { x: 0, y: 0, w, h } : null,
+      bounds: res.nextBounds ?? null,
       known: true,
-      needsRescan: true
+      needsRescan: false
     };
   }
 

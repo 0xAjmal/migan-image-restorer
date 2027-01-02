@@ -1,5 +1,11 @@
 import { type RefObject, useEffect } from "react";
-import { resolveReturnFocusTarget, type FocusableElementLike } from "./focusTrap";
+import {
+  getFocusableElements,
+  isElementFocusable,
+  resolveReturnFocusTarget,
+  type FocusContainerLike,
+  type FocusableElementLike
+} from "./focusTrap";
 
 export interface PopoverContainerLike {
   contains: (node: Node | null) => boolean;
@@ -27,13 +33,73 @@ export interface HandlePopoverOutsidePointerDownOptions {
   onDismiss: () => void;
 }
 
+export interface FocusPopoverInitialTargetOptions {
+  initialFocus?: FocusableElementLike | FocusContainerLike | null;
+  container?: FocusableElementLike | FocusContainerLike | null;
+}
+
 export interface UsePopoverDismissOptions {
   open: boolean;
   containerRef: RefObject<HTMLElement | null>;
   triggerRef: RefObject<HTMLElement | null>;
   fallbackTriggerRef?: RefObject<HTMLElement | null>;
+  initialFocusRef?: RefObject<HTMLElement | null>;
+  focusOnOpen?: boolean;
   onDismiss: () => void;
   onBeforeEscape?: () => boolean;
+}
+
+function isFocusContainerLike(
+  el: FocusableElementLike | FocusContainerLike | null | undefined
+): el is FocusContainerLike {
+  return Boolean(el && "querySelectorAll" in el && typeof el.querySelectorAll === "function");
+}
+
+function canFocusProgrammatically(el: FocusableElementLike | null | undefined): boolean {
+  if (!el) return false;
+  if (el.isConnected === false) return false;
+  if (el.disabled === true || el.hasAttribute?.("disabled")) return false;
+  if (el.hidden === true || el.hasAttribute?.("hidden")) return false;
+  return true;
+}
+
+export function focusPopoverInitialTarget({
+  initialFocus,
+  container
+}: FocusPopoverInitialTargetOptions): FocusableElementLike | null {
+  if (initialFocus) {
+    if (isElementFocusable(initialFocus)) {
+      initialFocus.focus();
+      return initialFocus;
+    }
+    if (isFocusContainerLike(initialFocus)) {
+      const firstInInitial = getFocusableElements(initialFocus)[0];
+      if (firstInInitial) {
+        firstInInitial.focus();
+        return firstInInitial;
+      }
+      if (canFocusProgrammatically(initialFocus)) {
+        initialFocus.focus();
+        return initialFocus;
+      }
+    }
+  }
+
+  if (container) {
+    if (isFocusContainerLike(container)) {
+      const firstInContainer = getFocusableElements(container)[0];
+      if (firstInContainer) {
+        firstInContainer.focus();
+        return firstInContainer;
+      }
+    }
+    if (canFocusProgrammatically(container)) {
+      container.focus();
+      return container;
+    }
+  }
+
+  return null;
 }
 
 export function handlePopoverKeyDown(
@@ -68,9 +134,21 @@ export function usePopoverDismiss({
   containerRef,
   triggerRef,
   fallbackTriggerRef,
+  initialFocusRef,
+  focusOnOpen = false,
   onDismiss,
   onBeforeEscape
 }: UsePopoverDismissOptions): void {
+  useEffect(() => {
+    if (!open) return;
+    if (!initialFocusRef && !focusOnOpen) return;
+
+    focusPopoverInitialTarget({
+      initialFocus: initialFocusRef?.current,
+      container: containerRef.current
+    });
+  }, [open, initialFocusRef, containerRef, focusOnOpen]);
+
   useEffect(() => {
     if (!open) return;
 

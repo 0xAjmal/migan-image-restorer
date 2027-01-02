@@ -1,4 +1,5 @@
 import { createBilinearAxisTable, resizeRgbaToNchwFloat32 } from "./bilinearResize";
+import type { Rect } from "./maskRoi";
 import type { MaskPatch } from "./maskSelection";
 
 export const SAM_IMAGE_SIZE = 1024;
@@ -452,4 +453,150 @@ export function decodeSamLogitsToMaskPatch(
     data.set(matched.subarray(srcStart, srcStart + rw), row * rw);
   }
   return { rect: { x: minX, y: minY, w: rw, h: rh }, data };
+}
+
+export interface SegmentPreviewOverlay {
+  patch: MaskPatch;
+  /** Destination rectangle in full image coordinates for canvas blitting. */
+  destRect: Rect;
+  /** True when `patch` is decoded at reduced preview resolution rather than full image resolution. */
+  isPreview: boolean;
+  /** Monotonic worker decode identifier used to materialize full-res mask from cached logits. */
+  decodeId?: number;
+  imageVersion?: number;
+}
+
+export interface SegmentPreviewDecodeResult {
+  patch: MaskPatch;
+  destRect: Rect;
+  previewWidth: number;
+  previewHeight: number;
+  isPreview: boolean;
+}
+
+/**
+ * Computes aspect-preserving preview decode dimensions capped at `maxDim` (defaults to
+ * native SAM mask resolution `SAM_MASK_SIZE = 256`). Never upscales past `(targetW, targetH)`.
+ */
+export function computeSegmentPreviewDimensions(
+  targetW: number,
+  targetH: number,
+  maxDim: number = SAM_MASK_SIZE
+): { width: number; height: number; isDownscaled: boolean } {
+  if (targetW <= 0 || targetH <= 0) {
+    return { width: 0, height: 0, isDownscaled: false };
+  }
+  const longest = Math.max(targetW, targetH);
+  if (maxDim <= 0 || longest <= maxDim) {
+    return { width: targetW, height: targetH, isDownscaled: false };
+  }
+  const scale = maxDim / longest;
+  const width = Math.max(1, Math.min(targetW, Math.round(targetW * scale)));
+  const height = Math.max(1, Math.min(targetH, Math.round(targetH * scale)));
+  return {
+    width,
+    height,
+    isDownscaled: width < targetW || height < targetH
+  };
+}
+
+/**
+ * Decodes a SAM logit plane at preview resolution (up to `maxDim`, default 256×256) and
+ * projects the resulting compact `MaskPatch` bounds into full `(targetW, targetH)` image
+ * coordinates for fast scaled canvas blitting.
+ */
+export function decodeSamLogitsToPreviewPatch(
+  predMasks: Float32Array,
+  maskIndex: number,
+  maskW: number,
+  maskH: number,
+  resizedW: number,
+  resizedH: number,
+  targetW: number,
+  targetH: number,
+  maxDim: number = SAM_MASK_SIZE,
+  threshold: number = 0,
+  encoderSize: number = SAM_IMAGE_SIZE
+): SegmentPreviewDecodeResult | null {
+  const { width: previewWidth, height: previewHeight, isDownscaled } =
+    computeSegmentPreviewDimensions(targetW, targetH, maxDim);
+  if (previewWidth <= 0 || previewHeight <= 0) {
+    return null;
+  }
+
+  const patch = decodeSamLogitsToMaskPatch(
+    predMasks,
+    maskIndex,
+    maskW,
+    maskH,
+    resizedW,
+    resizedH,
+    previewWidth,
+    previewHeight,
+    threshold,
+    encoderSize
+  );
+  if (!patch) {
+    return null;
+  }
+
+  if (!isDownscaled) {
+    return {
+      patch,
+      destRect: patch.rect,
+      previewWidth,
+      previewHeight,
+      isPreview: false
+    };
+  }
+
+  const scaleX = targetW / previewWidth;
+  const scaleY = targetH / previewHeight;
+  const destRect: Rect = {
+    x: patch.rect.x * scaleX,
+    y: patch.rect.y * scaleY,
+    w: patch.rect.w * scaleX,
+    h: patch.rect.h * scaleY
+  };
+
+  return {
+    patch,
+    destRect,
+    previewWidth,
+    previewHeight,
+    isPreview: true
+  };
+}
+
+/**
+ * Maximum pointer movement deadband (in image pixels) for Object Select hover previews.
+ * Strictly capped below the 6 px click-to-lock radius so stopping and clicking always
+ * promotes the cached hover preview without re-running the SAM decoder.
+ */
+export const SEGMENT_HOVER_MAX_DEADBAND_PX = 5;
+export const SEGMENT_HOVER_MIN_DEADBAND_PX = 2;
+
+export function computeSegmentHoverDeadbandPx(imageW: number, imageH: number): number {
+  const longest = Math.max(0, imageW, imageH);
+  if (longest <= 0) return SEGMENT_HOVER_MIN_DEADBAND_PX;
+  const halfCellPx = (longest / SAM_MASK_SIZE) * 0.5;
+  return Math.max(
+    SEGMENT_HOVER_MIN_DEADBAND_PX,
+    Math.min(SEGMENT_HOVER_MAX_DEADBAND_PX, halfCellPx)
+  );
+}
+
+/**
+ * Returns true when pointer movement exceeds the spatial deadband from `lastPt` and
+ * should queue a new Object Select hover decode.
+ */
+export function shouldTriggerSegmentHoverDecode(
+  nextPt: { x: number; y: number },
+  lastPt: { x: number; y: number } | null,
+  imageW: number,
+  imageH: number
+): boolean {
+  if (!lastPt) return true;
+  const deadband = computeSegmentHoverDeadbandPx(imageW, imageH);
+  return Math.hypot(nextPt.x - lastPt.x, nextPt.y - lastPt.y) >= deadband;
 }

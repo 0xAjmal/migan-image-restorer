@@ -90,6 +90,10 @@ describe("SnapshotsPopover", () => {
 
     expect(html).toContain("Snapshots (3)");
     expect(html).toContain("Project Snapshots");
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain('tabindex="-1"');
+    expect(html).toContain('class="snapshots-popover-close"');
+    expect(html).toContain('aria-label="Close project snapshots popover"');
     expect(html).toContain("+ Save checkpoint");
     expect(html).toContain("3 checkpoints · 8.4 MB of 50 MB local budget");
     expect(html).toContain("Pinned checkpoints are protected from trimming");
