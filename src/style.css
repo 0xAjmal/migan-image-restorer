@@ -1318,6 +1318,8 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .batch-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;border:1px dashed var(--border-control);border-radius:12px;padding:40px 20px;color:var(--text-muted);font-size:12px;cursor:pointer;transition:.18s}
 .batch-empty:hover{border-color:var(--accent-primary);background:var(--surface-panel)}
 .batch-empty strong{color:var(--text-heading);font-size:14px}
+.batch-empty-actions{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:6px;flex-wrap:wrap}
+.batch-empty-action-btn{min-height:var(--target-min-size);padding:6px 12px;font-size:11px}
 .batch-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:11px 13px;border-radius:11px;background:var(--surface-panel);border:1px solid var(--border-decorative-subtle);transition:border-color .15s,background .15s,opacity .15s}
 .batch-row:hover{border-color:var(--border-decorative)}
 .batch-row.active{background:var(--surface-batch-active);border-color:var(--border-accent-strong)}
