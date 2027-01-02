@@ -3,7 +3,8 @@ import type { Rect } from "./maskRoi";
 import {
   applyFeatherToCanvas,
   applyLinearGradientToCanvas,
-  applyRadialGradientToCanvas
+  applyRadialGradientToCanvas,
+  type RadialGradientEllipseOptions
 } from "./maskSelection";
 
 /**
@@ -160,11 +161,25 @@ export function renderRadialGradientMaskProxy(
   center: Point,
   radius: number,
   feather: number,
-  inverted: boolean
+  inverted: boolean,
+  ellipse?: RadialGradientEllipseOptions
 ): { proxyBounds: Rect | null; nativeBounds: Rect | null } {
   const pCenter = scalePointToProxy(center, nativeW, nativeH, proxyW, proxyH);
   const pRadius = scaleRadiusToProxy(radius, nativeW, nativeH, proxyW, proxyH);
   const pFeather = scaleRadiusToProxy(feather, nativeW, nativeH, proxyW, proxyH);
+  const pEllipse: RadialGradientEllipseOptions | undefined = ellipse
+    ? {
+        radiusX:
+          ellipse.radiusX !== undefined
+            ? scaleRadiusToProxy(ellipse.radiusX, nativeW, nativeH, proxyW, proxyH)
+            : undefined,
+        radiusY:
+          ellipse.radiusY !== undefined
+            ? scaleRadiusToProxy(ellipse.radiusY, nativeW, nativeH, proxyW, proxyH)
+            : undefined,
+        rotationDeg: ellipse.rotationDeg
+      }
+    : undefined;
   const res = applyRadialGradientToCanvas(
     proxyCtx,
     proxyW,
@@ -172,7 +187,8 @@ export function renderRadialGradientMaskProxy(
     pCenter,
     pRadius,
     pFeather,
-    inverted
+    inverted,
+    pEllipse
   );
   return {
     proxyBounds: res.nextBounds,

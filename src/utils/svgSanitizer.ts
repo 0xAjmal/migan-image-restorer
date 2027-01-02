@@ -17,6 +17,12 @@ const DEFAULT_SVG_WIDTH = 300;
 const DEFAULT_SVG_HEIGHT = 150;
 const XLINK_NS = "http://www.w3.org/1999/xlink";
 
+export const MAX_SVG_INPUT_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_SVG_ELEMENT_COUNT = 10_000;
+export const MAX_SVG_DOM_DEPTH = 64;
+export const MAX_SVG_USE_DEPTH = 4;
+export const MAX_SVG_EXPANDED_USE_INSTANCES = 2_000;
+
 const FORBIDDEN_ELEMENTS = new Set([
   "script",
   "foreignobject",
@@ -84,14 +90,78 @@ export function parseSvgViewBox(raw: string | null | undefined): SvgViewBox | nu
   return { minX, minY, width, height };
 }
 
+function getUtf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+        continue;
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function assertSvgByteSizeWithinLimit(byteLength: number): void {
+  if (byteLength > MAX_SVG_INPUT_BYTES) {
+    throw new Error(
+      `SVG file exceeds the maximum allowed size of ${Math.round(MAX_SVG_INPUT_BYTES / (1024 * 1024))} MB.`
+    );
+  }
+}
+
+function decodeXmlEntities(value: string): string {
+  return value
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replace(/&#(\d+);?/g, (_, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replace(/&(amp|lt|gt|quot|apos);/gi, (full, name: string) => {
+      switch (name.toLowerCase()) {
+        case "amp":
+          return "&";
+        case "lt":
+          return "<";
+        case "gt":
+          return ">";
+        case "quot":
+          return '"';
+        case "apos":
+          return "'";
+        default:
+          return full;
+      }
+    });
+}
+
+function extractLocalFragmentId(rawValue: string): string | null {
+  const decoded = decodeXmlEntities(rawValue).replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "");
+  if (!decoded.startsWith("#")) return null;
+  const id = decoded.slice(1);
+  return id.length > 0 ? id : null;
+}
+
 function isUnsafeUrl(value: string): boolean {
-  const decoded = value
-    .replace(/&#x([0-9a-f]+);?/gi, (_, hex: string) =>
-      String.fromCodePoint(parseInt(hex, 16) || 0)
-    )
-    .replace(/&#(\d+);?/g, (_, dec: string) =>
-      String.fromCodePoint(parseInt(dec, 10) || 0)
-    )
+  const decoded = decodeXmlEntities(value)
     .replace(/[\u0000-\u0020]+/g, "")
     .trim()
     .toLowerCase();
@@ -100,6 +170,88 @@ function isUnsafeUrl(value: string): boolean {
   // Allow only same-document fragment references (#id)
   if (decoded.startsWith("#")) return false;
   return true;
+}
+
+interface UseSubtreeMetrics {
+  maxUseDepth: number;
+  expandedNodes: number;
+}
+
+function validateUseGraph<T>(
+  allUseNodes: T[],
+  getUseTargets: (node: T) => string[],
+  getChildren: (node: T) => T[],
+  idToNodes: Map<string, T[]>
+): void {
+  if (allUseNodes.length === 0) return;
+
+  const memo = new Map<T, UseSubtreeMetrics>();
+  const visiting = new Set<T>();
+
+  const measureNode = (node: T): UseSubtreeMetrics => {
+    if (visiting.has(node)) {
+      throw new Error("SVG contains a cyclic <use> reference.");
+    }
+    const cached = memo.get(node);
+    if (cached) return cached;
+
+    visiting.add(node);
+    let maxUseDepth = 0;
+    let expandedNodes = 1;
+
+    const targets = getUseTargets(node);
+    for (const targetId of targets) {
+      const candidates = idToNodes.get(targetId);
+      if (!candidates || candidates.length === 0) continue;
+      for (const candidate of candidates) {
+        const sub = measureNode(candidate);
+        const depth = 1 + sub.maxUseDepth;
+        if (depth > MAX_SVG_USE_DEPTH) {
+          throw new Error(
+            `SVG exceeds the maximum allowed <use> nesting depth of ${MAX_SVG_USE_DEPTH}.`
+          );
+        }
+        if (depth > maxUseDepth) {
+          maxUseDepth = depth;
+        }
+        expandedNodes += sub.expandedNodes;
+        if (expandedNodes > MAX_SVG_EXPANDED_USE_INSTANCES) {
+          throw new Error(
+            `SVG exceeds the maximum allowed expanded <use> instance count of ${MAX_SVG_EXPANDED_USE_INSTANCES.toLocaleString()}.`
+          );
+        }
+      }
+    }
+
+    for (const child of getChildren(node)) {
+      const sub = measureNode(child);
+      if (sub.maxUseDepth > maxUseDepth) {
+        maxUseDepth = sub.maxUseDepth;
+      }
+      expandedNodes += sub.expandedNodes;
+      if (expandedNodes > MAX_SVG_EXPANDED_USE_INSTANCES) {
+        throw new Error(
+          `SVG exceeds the maximum allowed expanded <use> instance count of ${MAX_SVG_EXPANDED_USE_INSTANCES.toLocaleString()}.`
+        );
+      }
+    }
+
+    visiting.delete(node);
+    const metrics: UseSubtreeMetrics = { maxUseDepth, expandedNodes };
+    memo.set(node, metrics);
+    return metrics;
+  };
+
+  let totalExpandedInstances = 0;
+  for (const useNode of allUseNodes) {
+    const metrics = measureNode(useNode);
+    totalExpandedInstances += Math.max(0, metrics.expandedNodes - 1);
+    if (totalExpandedInstances > MAX_SVG_EXPANDED_USE_INSTANCES) {
+      throw new Error(
+        `SVG exceeds the maximum allowed expanded <use> instance count of ${MAX_SVG_EXPANDED_USE_INSTANCES.toLocaleString()}.`
+      );
+    }
+  }
 }
 
 function decodeCssEscapes(css: string): string {
@@ -188,10 +340,49 @@ function sanitizeSvgWithDomParser(rawSvg: string): SanitizedSvgResult | null {
   }
 
   let strippedCount = preStrippedCount;
+  let elementCount = 1; // root <svg>
+  const idToElements = new Map<string, Element[]>();
+  const useElements: Element[] = [];
 
-  const sanitizeNode = (el: Element): void => {
+  const registerElementId = (el: Element): void => {
+    const id = el.getAttribute("id");
+    if (!id) return;
+    const list = idToElements.get(id);
+    if (list) {
+      list.push(el);
+    } else {
+      idToElements.set(id, [el]);
+    }
+  };
+
+  const getElementUseTargets = (el: Element): string[] => {
+    if (el.localName.toLowerCase() !== "use") return [];
+    const targets = new Set<string>();
+    for (const attr of Array.from(el.attributes)) {
+      if (getAttributeLocalName(attr) !== "href" || !attr.value) continue;
+      const frag = extractLocalFragmentId(attr.value);
+      if (frag) targets.add(frag);
+    }
+    return Array.from(targets);
+  };
+
+  const sanitizeNode = (el: Element, depth: number): void => {
     const children = Array.from(el.children);
     for (const child of children) {
+      elementCount += 1;
+      if (elementCount > MAX_SVG_ELEMENT_COUNT) {
+        throw new Error(
+          `SVG exceeds the maximum allowed element count of ${MAX_SVG_ELEMENT_COUNT.toLocaleString()}.`
+        );
+      }
+
+      const childDepth = depth + 1;
+      if (childDepth > MAX_SVG_DOM_DEPTH) {
+        throw new Error(
+          `SVG exceeds the maximum allowed nesting depth of ${MAX_SVG_DOM_DEPTH}.`
+        );
+      }
+
       const tag = child.localName.toLowerCase();
       if (FORBIDDEN_ELEMENTS.has(tag)) {
         child.remove();
@@ -224,7 +415,11 @@ function sanitizeSvgWithDomParser(rawSvg: string): SanitizedSvgResult | null {
       }
 
       sanitizeAttributes(child);
-      sanitizeNode(child);
+      registerElementId(child);
+      if (tag === "use") {
+        useElements.push(child);
+      }
+      sanitizeNode(child, childDepth);
     }
   };
 
@@ -268,7 +463,15 @@ function sanitizeSvgWithDomParser(rawSvg: string): SanitizedSvgResult | null {
   };
 
   sanitizeAttributes(root);
-  sanitizeNode(root);
+  registerElementId(root);
+  sanitizeNode(root, 1);
+
+  validateUseGraph(
+    useElements,
+    getElementUseTargets,
+    el => Array.from(el.children),
+    idToElements
+  );
 
   const viewBox = parseSvgViewBox(root.getAttribute("viewBox"));
   const attrW = parseSvgLength(root.getAttribute("width"));
@@ -302,6 +505,126 @@ function sanitizeSvgWithDomParser(rawSvg: string): SanitizedSvgResult | null {
     viewBox: viewBox ?? { minX: 0, minY: 0, width, height },
     strippedCount
   };
+}
+
+interface FallbackSvgNode {
+  tag: string;
+  id: string | null;
+  useTargets: string[];
+  children: FallbackSvgNode[];
+}
+
+function validateSvgStructureFromString(markup: string): void {
+  // Strip comments, CDATA sections, processing instructions, and declarations on a scratch copy
+  // so tags inside comments/CDATA do not affect element counts or <use> graph validation.
+  const scanMarkup = markup
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "")
+    .replace(/<\?[\s\S]*?\?>/g, "")
+    .replace(/<![^>]*>/g, "");
+
+  const tagRe = /<(\/?)\s*([a-zA-Z_][\w:.-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
+  const idAttrRe = /(?:^|[\s/])id\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/i;
+  const hrefAttrRe =
+    /(?:^|[\s/])(?:[a-z0-9_-]+:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/gi;
+
+  const stack: FallbackSvgNode[] = [];
+  const idToNodes = new Map<string, FallbackSvgNode[]>();
+  const useNodes: FallbackSvgNode[] = [];
+  let elementCount = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(scanMarkup)) !== null) {
+    const isClosing = match[1] === "/";
+    const rawTag = match[2];
+    const colonIdx = rawTag.lastIndexOf(":");
+    const localTag = (colonIdx >= 0 ? rawTag.slice(colonIdx + 1) : rawTag).toLowerCase();
+
+    if (isClosing) {
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].tag === localTag) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+
+    elementCount += 1;
+    if (elementCount > MAX_SVG_ELEMENT_COUNT) {
+      throw new Error(
+        `SVG exceeds the maximum allowed element count of ${MAX_SVG_ELEMENT_COUNT.toLocaleString()}.`
+      );
+    }
+
+    const currentDepth = stack.length + 1;
+    if (currentDepth > MAX_SVG_DOM_DEPTH) {
+      throw new Error(
+        `SVG exceeds the maximum allowed nesting depth of ${MAX_SVG_DOM_DEPTH}.`
+      );
+    }
+
+    let rawAttrs = match[3] ?? "";
+    const trimmedEnd = rawAttrs.trimEnd();
+    const isSelfClosing = trimmedEnd.endsWith("/");
+    if (isSelfClosing) {
+      rawAttrs = trimmedEnd.slice(0, -1);
+    }
+
+    const idMatch = rawAttrs.match(idAttrRe);
+    const rawId = idMatch?.[1] ?? idMatch?.[2] ?? idMatch?.[3] ?? "";
+    const id = rawId ? decodeXmlEntities(rawId) : null;
+
+    const useTargets: string[] = [];
+    if (localTag === "use") {
+      const seenTargets = new Set<string>();
+      hrefAttrRe.lastIndex = 0;
+      let hrefMatch: RegExpExecArray | null;
+      while ((hrefMatch = hrefAttrRe.exec(rawAttrs)) !== null) {
+        const rawHref = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? "";
+        const frag = extractLocalFragmentId(rawHref);
+        if (frag && !seenTargets.has(frag)) {
+          seenTargets.add(frag);
+          useTargets.push(frag);
+        }
+      }
+    }
+
+    const node: FallbackSvgNode = {
+      tag: localTag,
+      id,
+      useTargets,
+      children: []
+    };
+
+    if (id) {
+      const existing = idToNodes.get(id);
+      if (existing) {
+        existing.push(node);
+      } else {
+        idToNodes.set(id, [node]);
+      }
+    }
+
+    if (localTag === "use") {
+      useNodes.push(node);
+    }
+
+    if (stack.length > 0) {
+      stack[stack.length - 1].children.push(node);
+    }
+
+    if (!isSelfClosing) {
+      stack.push(node);
+    }
+  }
+
+  validateUseGraph(
+    useNodes,
+    node => node.useTargets,
+    node => node.children,
+    idToNodes
+  );
 }
 
 function sanitizeSvgWithStringFallback(rawSvg: string): SanitizedSvgResult {
@@ -416,6 +739,8 @@ function sanitizeSvgWithStringFallback(rawSvg: string): SanitizedSvgResult {
     throw new Error("Invalid SVG file: missing root <svg> element.");
   }
 
+  validateSvgStructureFromString(markup);
+
   const rootAttrs = svgTagMatch[1];
   const viewBoxMatch = rootAttrs.match(/\bviewBox\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
   const widthMatch = rootAttrs.match(/\bwidth\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
@@ -463,7 +788,13 @@ function sanitizeSvgWithStringFallback(rawSvg: string): SanitizedSvgResult {
  * javascript: URLs, or external resource references can execute or load under CSP.
  */
 export function sanitizeSvgMarkup(rawSvg: string): SanitizedSvgResult {
-  if (!rawSvg || !rawSvg.trim()) {
+  if (!rawSvg) {
+    throw new Error("Empty SVG file.");
+  }
+  if (rawSvg.length > MAX_SVG_INPUT_BYTES || getUtf8ByteLength(rawSvg) > MAX_SVG_INPUT_BYTES) {
+    assertSvgByteSizeWithinLimit(MAX_SVG_INPUT_BYTES + 1);
+  }
+  if (!rawSvg.trim()) {
     throw new Error("Empty SVG file.");
   }
   const domResult = sanitizeSvgWithDomParser(rawSvg);

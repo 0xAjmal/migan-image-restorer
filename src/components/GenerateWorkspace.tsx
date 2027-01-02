@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { InspectorActions } from "./InspectorActions";
 import type { WorkspaceTab } from "../types/document";
 import type { InferenceEngine } from "../types/inference";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
@@ -13,6 +14,12 @@ import {
   type GenerateHistoryItem,
   type VariationCount
 } from "../utils/generateHistory";
+import {
+  clearGenerateHistory,
+  deleteGenerateHistoryItem,
+  loadGenerateHistory,
+  saveGenerateHistoryItem
+} from "../utils/generateHistoryStorage";
 import {
   formatCacheSize,
   inspectModelCache,
@@ -146,6 +153,7 @@ interface GenerateWorkspaceProps {
   onModelChange?: (model: GenerateModelId) => void;
   initialHistory?: GenerateHistoryItem[];
   initialVariations?: VariationCount;
+  initialModelLoaded?: boolean;
   refreshToken?: number;
   externalBusy?: boolean;
   onDownloadModel?: (
@@ -239,6 +247,7 @@ export function GenerateWorkspace({
   onModelChange,
   initialHistory = [],
   initialVariations = 1,
+  initialModelLoaded = false,
   refreshToken = 0,
   externalBusy = false,
   onDownloadModel,
@@ -362,10 +371,15 @@ export function GenerateWorkspace({
   );
   const [copyState, setCopyState] = useState<CopyFeedbackState>("idle");
   const [copyError, setCopyError] = useState<string | null>(null);
+  const [modelLoaded, setModelLoaded] = useState<boolean>(initialModelLoaded);
+  const [confirmingClearHistory, setConfirmingClearHistory] = useState<boolean>(false);
+  const [historySavedLocally, setHistorySavedLocally] = useState<boolean>(true);
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
   const reqIdRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
+  const userEditedPromptOrSeedRef = useRef<boolean>(false);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const pendingEncodingsRef = useRef<number>(0);
   const doneReceivedRef = useRef<boolean>(false);
@@ -414,6 +428,65 @@ export function GenerateWorkspace({
     };
   }, []);
 
+  useEffect(() => {
+    if (initialHistory.length > 0) return;
+    let cancelled = false;
+
+    void loadGenerateHistory().then(result => {
+      if (cancelled || !mountedRef.current) return;
+      if (!result.ok) {
+        setHistorySavedLocally(false);
+        return;
+      }
+      setHistorySavedLocally(true);
+      if (result.items.length === 0) return;
+
+      const hydrated: GenerateHistoryItem[] = result.items.map(record => {
+        const objectUrl = URL.createObjectURL(record.blob);
+        objectUrlsRef.current.add(objectUrl);
+        return { ...record, objectUrl };
+      });
+
+      setHistory(prev => {
+        if (prev.length === 0) {
+          return hydrated;
+        }
+        const seen = new Set(prev.map(item => item.id));
+        const merged = [...prev];
+        for (const item of hydrated) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            merged.push(item);
+          } else {
+            revokeUrl(item.objectUrl);
+          }
+        }
+        const kept = merged.slice(0, MAX_GENERATE_HISTORY);
+        for (const evicted of merged.slice(MAX_GENERATE_HISTORY)) {
+          revokeUrl(evicted.objectUrl);
+        }
+        return kept;
+      });
+
+      const newest = hydrated[0];
+      if (newest) {
+        setSelectedId(prev => prev ?? newest.id);
+        const newestBatch = getBatchHistoryItems(hydrated, newest.batchId);
+        if (newestBatch.length > 1) {
+          setViewMode("grid");
+        }
+        if (!userEditedPromptOrSeedRef.current) {
+          setPrompt(newest.prompt);
+          setSeed(newest.seed);
+        }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const selectedItem = useMemo(
     () => history.find(item => item.id === selectedId) ?? history[0] ?? null,
     [history, selectedId]
@@ -448,6 +521,11 @@ export function GenerateWorkspace({
         const msg = event.data;
         if (!msg || typeof msg !== "object") return;
 
+        if (msg.type === "sessionsCleared") {
+          setModelLoaded(false);
+          return;
+        }
+
         if (msg.type === "promptValidation") {
           return;
         }
@@ -455,6 +533,9 @@ export function GenerateWorkspace({
         if (msg.requestId !== reqIdRef.current) return;
 
         if (msg.type === "progress") {
+          if (msg.stage === "encoding" || msg.stage === "sampling" || msg.stage === "decoding") {
+            setModelLoaded(true);
+          }
           setStatusMessage(msg.message ?? "Working...");
           setProgressPct(typeof msg.pct === "number" ? msg.pct : null);
           if (typeof msg.variationIndex === "number") {
@@ -482,6 +563,7 @@ export function GenerateWorkspace({
         }
 
         if (msg.type === "done") {
+          setModelLoaded(true);
           doneReceivedRef.current = true;
           finishIfIdle();
           void refreshBundleCache();
@@ -490,6 +572,7 @@ export function GenerateWorkspace({
         }
 
         if (msg.type === "result") {
+          setModelLoaded(true);
           const {
             requestId,
             modelUsed = "minit2i",
@@ -571,6 +654,19 @@ export function GenerateWorkspace({
               return nextHistory;
             });
 
+            void saveGenerateHistoryItem(newItem).then(saveRes => {
+              if (!mountedRef.current) return;
+              if (saveRes.ok) {
+                setHistorySavedLocally(true);
+                setStorageNotice(null);
+              } else {
+                setHistorySavedLocally(false);
+                if (saveRes.reason === "quota") {
+                  setStorageNotice(saveRes.message);
+                }
+              }
+            });
+
             if (variationIndex === 0) {
               setSelectedId(newItem.id);
             } else {
@@ -602,6 +698,7 @@ export function GenerateWorkspace({
       return;
     }
     clearCopyFeedback();
+    setConfirmingClearHistory(false);
     const baseSeed = resolveRunSeed(seed, seedLocked);
     if (!seedLocked) {
       setSeed(baseSeed);
@@ -673,21 +770,25 @@ export function GenerateWorkspace({
   };
 
   const handleRandomSeed = () => {
+    userEditedPromptOrSeedRef.current = true;
     setSeed(generateRandomSeed());
   };
 
   const handleSeedInputChange = (rawValue: string) => {
+    userEditedPromptOrSeedRef.current = true;
     const parsed = Number(rawValue);
     setSeed(Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0);
     setSeedLocked(true);
   };
 
   const handleToggleStyle = (suffix: string) => {
+    userEditedPromptOrSeedRef.current = true;
     setPrompt(prev => toggleStyleInPrompt(prev, suffix));
   };
 
   const handleReusePromptAndSeed = () => {
     if (!selectedItem || running) return;
+    userEditedPromptOrSeedRef.current = true;
     setPrompt(selectedItem.prompt);
     setSeed(selectedItem.seed);
     setSeedLocked(true);
@@ -695,7 +796,12 @@ export function GenerateWorkspace({
 
   const handleSelectHistoryItem = (item: GenerateHistoryItem) => {
     clearCopyFeedback();
+    setConfirmingClearHistory(false);
     setSelectedId(item.id);
+    if (!running) {
+      setPrompt(item.prompt);
+      setSeed(item.seed);
+    }
     if (effectiveViewMode === "grid" && item.batchId !== activeBatchId) {
       setViewMode("focus");
     }
@@ -703,6 +809,7 @@ export function GenerateWorkspace({
 
   const handleRemoveHistoryItem = (id: string) => {
     clearCopyFeedback();
+    setConfirmingClearHistory(false);
     const { nextHistory, removed, nextSelectedId } = removeGenerateHistoryItem(
       history,
       id,
@@ -712,6 +819,29 @@ export function GenerateWorkspace({
     revokeUrl(removed.objectUrl);
     setHistory(nextHistory);
     setSelectedId(nextSelectedId);
+    void deleteGenerateHistoryItem(id);
+  };
+
+  const handleClearHistory = () => {
+    if (running) return;
+    clearCopyFeedback();
+    setConfirmingClearHistory(false);
+    for (const item of history) {
+      revokeUrl(item.objectUrl);
+    }
+    setHistory([]);
+    setSelectedId(null);
+    setActiveBatch(null);
+    activeBatchRef.current = null;
+    setViewMode("focus");
+    setStorageNotice(null);
+    void clearGenerateHistory();
+  };
+
+  const handleUnloadModel = () => {
+    if (running || !modelLoaded) return;
+    workerRef.current?.postMessage({ type: "clearSessions" });
+    setModelLoaded(false);
   };
 
   const handleDownload = async () => {
@@ -790,11 +920,12 @@ export function GenerateWorkspace({
       selectedItem.modelUsed === "dreamlite2"
         ? `Active: Seed ${selectedItem.seed} · DiT: ${(selectedItem.ditMs / 1000).toFixed(1)}s (${selectedItem.engineUsed.toUpperCase()}) · Decode: ${(selectedItem.decodeMs / 1000).toFixed(1)}s (${selectedItem.vaeEngineUsed.toUpperCase()}) · Qwen3.5-0.8B · ${selectedItem.matchedTokens} tokens`
         : `Active: Seed ${selectedItem.seed} · Total: ${(selectedItem.elapsedMs / 1000).toFixed(2)}s (${selectedItem.engineUsed.toUpperCase()}) · FLAN-T5-Large · ${selectedItem.matchedTokens} tokens`;
+    const warmSuffix = modelLoaded ? " · Model warm in memory" : "";
     if (batchItems.length > 1) {
-      return `${batchItems.length} variations · ${baseStats}`;
+      return `${batchItems.length} variations · ${baseStats}${warmSuffix}`;
     }
-    return baseStats;
-  }, [selectedItem, batchItems.length, isMiniT2i, miniT2iSizeLabel, dl2SizeLabel]);
+    return `${baseStats}${warmSuffix}`;
+  }, [selectedItem, batchItems.length, isMiniT2i, miniT2iSizeLabel, dl2SizeLabel, modelLoaded]);
 
   const clampedProgressPct = progressPct === null ? null : clampProgressValue(progressPct);
 
@@ -834,6 +965,17 @@ export function GenerateWorkspace({
                     Focus
                   </button>
                 </div>
+              )}
+              {modelLoaded && (
+                <button
+                  type="button"
+                  className="generate-unload-btn"
+                  disabled={running}
+                  onClick={handleUnloadModel}
+                  title="Release loaded generator model from GPU/WASM memory without clearing history"
+                >
+                  Unload Model
+                </button>
               )}
             </div>
           </div>
@@ -1031,16 +1173,56 @@ export function GenerateWorkspace({
               <div className="generate-history-head">
                 <span className="generate-history-title">
                   SESSION HISTORY ({history.length})
+                  {historySavedLocally ? " · SAVED LOCALLY" : ""}
                 </span>
-                <button
-                  type="button"
-                  className="generate-history-reuse"
-                  disabled={running || !selectedItem}
-                  onClick={handleReusePromptAndSeed}
-                >
-                  Reuse Prompt &amp; Seed
-                </button>
+                <div className="generate-history-actions">
+                  <button
+                    type="button"
+                    className="generate-history-reuse"
+                    disabled={running || !selectedItem}
+                    onClick={handleReusePromptAndSeed}
+                  >
+                    Reuse Prompt &amp; Seed
+                  </button>
+                  {confirmingClearHistory ? (
+                    <div
+                      className="generate-history-confirm"
+                      role="group"
+                      aria-label="Confirm clear history"
+                    >
+                      <button
+                        type="button"
+                        className="generate-history-clear-confirm"
+                        disabled={running}
+                        onClick={handleClearHistory}
+                      >
+                        Clear all ({history.length})
+                      </button>
+                      <button
+                        type="button"
+                        className="generate-history-clear"
+                        onClick={() => setConfirmingClearHistory(false)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="generate-history-clear"
+                      disabled={running}
+                      onClick={() => setConfirmingClearHistory(true)}
+                    >
+                      Clear History
+                    </button>
+                  )}
+                </div>
               </div>
+              {storageNotice && (
+                <div className="generate-oov-warning" role="status">
+                  {storageNotice}
+                </div>
+              )}
               <div className="generate-history-list" role="list">
                 {history.map(item => {
                   const isSelected = selectedItem?.id === item.id;
@@ -1111,7 +1293,10 @@ export function GenerateWorkspace({
               aria-label="Generation prompt"
               className="gen-prompt-textarea"
               value={prompt}
-              onChange={e => setPrompt(e.target.value)}
+              onChange={e => {
+                userEditedPromptOrSeedRef.current = true;
+                setPrompt(e.target.value);
+              }}
               onKeyDown={handlePromptKeyDown}
               rows={3}
               placeholder="Describe the image to generate..."
@@ -1129,7 +1314,10 @@ export function GenerateWorkspace({
                   type="button"
                   className="subtle small-btn gen-preset-btn"
                   disabled={running}
-                  onClick={() => setPrompt(preset.prompt)}
+                  onClick={() => {
+                    userEditedPromptOrSeedRef.current = true;
+                    setPrompt(preset.prompt);
+                  }}
                   title={preset.prompt}
                 >
                   {preset.label}
@@ -1433,7 +1621,7 @@ export function GenerateWorkspace({
           </div>
         </div>
 
-        <div className="insp-actions">
+        <InspectorActions>
           {running ? (
             <button type="button" className="subtle" onClick={handleCancel}>
               Cancel Generation
@@ -1445,7 +1633,7 @@ export function GenerateWorkspace({
               <span className="gen-shortcut-badge">{submitShortcutLabel}</span>
             </button>
           )}
-        </div>
+        </InspectorActions>
       </aside>
     </div>
   );

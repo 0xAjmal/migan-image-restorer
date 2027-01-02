@@ -1160,23 +1160,43 @@ export function applyLinearGradientToCanvas(
   return { dirtyRect: full, nextBounds };
 }
 
+export interface RadialGradientEllipseOptions {
+  radiusX?: number;
+  radiusY?: number;
+  rotationDeg?: number;
+}
+
 function generateRadialGradientMaskWithBounds(
   width: number,
   height: number,
   center: Point,
   radius: number,
   feather: number,
-  inverted = false
+  inverted = false,
+  ellipse?: RadialGradientEllipseOptions
 ): { rgba: Uint8ClampedArray; nextBounds: Rect | null } {
   if (width <= 0 || height <= 0) {
     return { rgba: new Uint8ClampedArray(0), nextBounds: null };
   }
   const out = new Uint8ClampedArray(width * height * 4);
 
-  const innerR = Math.max(0, Number.isFinite(radius) ? radius : 0);
+  const baseR = Math.max(0, Number.isFinite(radius) ? radius : 0);
+  const rx = Math.max(0, Number.isFinite(ellipse?.radiusX) ? ellipse!.radiusX! : baseR);
+  const ry = Math.max(0, Number.isFinite(ellipse?.radiusY) ? ellipse!.radiusY! : baseR);
   const featherSpan = Math.max(0, Number.isFinite(feather) ? feather : 0);
-  const outerR = innerR + featherSpan;
-  const invSpan = featherSpan > 1e-4 ? 1 / featherSpan : 0;
+  const outerRx = rx + featherSpan;
+  const outerRy = ry + featherSpan;
+  const rotDeg = Number.isFinite(ellipse?.rotationDeg) ? ellipse!.rotationDeg! : 0;
+  const rotRad = (rotDeg * Math.PI) / 180;
+  const cosA = Math.cos(rotRad);
+  const sinA = Math.sin(rotRad);
+
+  const hasInner = rx > 1e-4 && ry > 1e-4;
+  const invRx = hasInner ? 1 / rx : 0;
+  const invRy = hasInner ? 1 / ry : 0;
+  const hasOuter = outerRx > 1e-4 && outerRy > 1e-4;
+  const invOuterRx = hasOuter ? 1 / outerRx : 0;
+  const invOuterRy = hasOuter ? 1 / outerRy : 0;
 
   let minX = width;
   let minY = height;
@@ -1185,20 +1205,52 @@ function generateRadialGradientMaskWithBounds(
 
   for (let y = 0; y < height; y++) {
     const dy = y - center.y;
-    const dySq = dy * dy;
+    const dySinA = dy * sinA;
+    const dyCosA = dy * cosA;
     const rowOff = y * width;
     for (let x = 0; x < width; x++) {
       const dx = x - center.x;
-      const d = Math.sqrt(dx * dx + dySq);
+      // Rotate pixel offset by -rotationDeg into the ellipse's local frame
+      const lx = dx * cosA + dySinA;
+      const ly = -dx * sinA + dyCosA;
+
       let s: number;
-      if (d <= innerR) {
-        s = 0;
-      } else if (featherSpan <= 1e-4 || d >= outerR) {
-        s = 1;
+      if (hasInner) {
+        const ix = lx * invRx;
+        const iy = ly * invRy;
+        const innerNormSq = ix * ix + iy * iy;
+        if (innerNormSq <= 1) {
+          s = 0;
+        } else if (featherSpan <= 1e-4 || !hasOuter) {
+          s = 1;
+        } else {
+          const ox = lx * invOuterRx;
+          const oy = ly * invOuterRy;
+          const outerNormSq = ox * ox + oy * oy;
+          if (outerNormSq >= 1) {
+            s = 1;
+          } else {
+            const uIn = 1 / Math.sqrt(innerNormSq);
+            const uOut = 1 / Math.sqrt(outerNormSq);
+            const span = uOut - uIn;
+            const t = span > 1e-9 ? Math.max(0, Math.min(1, (1 - uIn) / span)) : 1;
+            s = t * t * (3 - 2 * t);
+          }
+        }
+      } else if (featherSpan <= 1e-4 || !hasOuter) {
+        s = lx === 0 && ly === 0 ? 0 : 1;
       } else {
-        const t = (d - innerR) * invSpan;
-        s = t * t * (3 - 2 * t);
+        const ox = lx * invOuterRx;
+        const oy = ly * invOuterRy;
+        const outerNormSq = ox * ox + oy * oy;
+        if (outerNormSq >= 1) {
+          s = 1;
+        } else {
+          const t = Math.sqrt(outerNormSq);
+          s = t * t * (3 - 2 * t);
+        }
       }
+
       const val = inverted ? Math.round((1 - s) * 255) : Math.round(s * 255);
       const off = (rowOff + x) * 4;
       out[off] = val;
@@ -1224,8 +1276,10 @@ function generateRadialGradientMaskWithBounds(
 
 /**
  * Generates a continuous 0..255 grayscale radial gradient mask RGBA buffer.
- * Convention: 0 = fully selected inside `radius`, smooth continuous falloff across
- * `[radius, radius + feather]`, 255 = unmasked beyond `radius + feather`.
+ * Supports elliptical radii (`radiusX`, `radiusY`) and clockwise rotation (`rotationDeg`),
+ * falling back to circular `radius` with `0°` rotation when `ellipse` options are omitted.
+ * Convention: 0 = fully selected inside the rotated inner ellipse, smoothstep falloff across
+ * the feather band to the outer ellipse `(rx + feather, ry + feather)`, 255 = unmasked outside.
  */
 export function generateRadialGradientMaskRgba(
   width: number,
@@ -1233,9 +1287,18 @@ export function generateRadialGradientMaskRgba(
   center: Point,
   radius: number,
   feather: number,
-  inverted = false
+  inverted = false,
+  ellipse?: RadialGradientEllipseOptions
 ): Uint8ClampedArray {
-  return generateRadialGradientMaskWithBounds(width, height, center, radius, feather, inverted).rgba;
+  return generateRadialGradientMaskWithBounds(
+    width,
+    height,
+    center,
+    radius,
+    feather,
+    inverted,
+    ellipse
+  ).rgba;
 }
 
 /**
@@ -1248,7 +1311,8 @@ export function applyRadialGradientToCanvas(
   center: Point,
   radius: number,
   feather: number,
-  inverted = false
+  inverted = false,
+  ellipse?: RadialGradientEllipseOptions
 ): { dirtyRect: Rect | null; nextBounds: Rect | null } {
   if (width <= 0 || height <= 0) {
     return { dirtyRect: null, nextBounds: null };
@@ -1259,7 +1323,8 @@ export function applyRadialGradientToCanvas(
     center,
     radius,
     feather,
-    inverted
+    inverted,
+    ellipse
   );
   const img = ctx.createImageData(width, height);
   img.data.set(rgba);
