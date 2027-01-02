@@ -14,6 +14,7 @@ import {
   type SelectionMode,
   type WorkspaceTab
 } from "../types/document";
+import { uint8ToBase64 } from "./binaryEncoding";
 import {
   deserializeExtractedMetadata,
   serializeExtractedMetadata,
@@ -22,8 +23,10 @@ import {
 import type { Rect } from "./maskRoi";
 import { generateProjectId } from "./sessionStorage";
 import {
+  CRC_CHUNK_SIZE,
   createYieldState,
   createZipBlob,
+  MAX_ZIP_PATH_LENGTH,
   maybeYield,
   readZipBlobEntries,
   type YieldState,
@@ -122,16 +125,6 @@ export function buildKromaFileName(originalName: string): string {
   return `${stem || "kroma-project"}${KROMA_ARCHIVE_EXTENSION}`;
 }
 
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...chunk);
-  }
-  return btoa(binary);
-}
-
 export const BASE64_CHAR_CHUNK_SIZE = 512 * 1024; // Must be a multiple of 4
 
 function maxBase64RawLength(maxDecodedBytes: number): number {
@@ -193,22 +186,77 @@ type SerializedMaskCommand =
   | {
       kind: "patch";
       rect: { x: number; y: number; w: number; h: number };
-      dataBase64: string;
-      mode: "add" | "subtract";
+      file: string;
+      mode: SelectionMode;
     };
 
-function serializeMaskCommands(commands: MaskCommand[]): SerializedMaskCommand[] {
+function serializeMaskCommands(
+  commands: MaskCommand[],
+  entries: ZipEntryInput[]
+): SerializedMaskCommand[] {
+  let patchIdx = 0;
   return commands.map(cmd => {
     if (cmd.kind === "patch") {
+      const file = `mask/patch-${patchIdx++}.bin`;
+      entries.push({
+        name: file,
+        blob: new Blob([cmd.data as BlobPart], { type: "application/octet-stream" })
+      });
       return {
         kind: "patch",
         rect: cmd.rect,
-        dataBase64: uint8ToBase64(cmd.data),
+        file,
         mode: cmd.mode
       };
     }
     return cmd;
   });
+}
+
+function isValidMaskPatchPath(file: string): boolean {
+  if (!file || file.length > MAX_ZIP_PATH_LENGTH) {
+    return false;
+  }
+  if (file.startsWith("/") || file.endsWith("/") || file.includes("\\")) {
+    return false;
+  }
+  if (/[\x00-\x1f\x7f]/.test(file)) {
+    return false;
+  }
+  const parts = file.split("/");
+  if (parts.length < 2 || parts[0] !== "mask") {
+    return false;
+  }
+  for (const part of parts) {
+    if (!part || part === "." || part === "..") {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function readBlobBytesChunked(blob: Blob, yieldState: YieldState): Promise<Uint8Array> {
+  if (blob.size === 0) {
+    return new Uint8Array(0);
+  }
+  if (typeof blob.slice !== "function" || blob.size <= CRC_CHUNK_SIZE) {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    await maybeYield(yieldState);
+    return bytes;
+  }
+  const out = new Uint8Array(blob.size);
+  let offset = 0;
+  while (offset < blob.size) {
+    const end = Math.min(offset + CRC_CHUNK_SIZE, blob.size);
+    const chunk = new Uint8Array(await blob.slice(offset, end).arrayBuffer());
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+    await maybeYield(yieldState);
+    if (chunk.byteLength === 0) {
+      break;
+    }
+  }
+  return offset === out.byteLength ? out : out.subarray(0, offset);
 }
 
 export const MAX_MASK_COMMAND_POINTS = 10_000;
@@ -278,7 +326,8 @@ function validateRect(
 async function deserializeMaskCommands(
   raw: unknown,
   width: number,
-  height: number
+  height: number,
+  entries: Map<string, Blob>
 ): Promise<MaskCommand[]> {
   if (!Array.isArray(raw)) {
     throw new ProjectArchiveError("Invalid .kroma archive: mask commands must be an array.");
@@ -290,6 +339,7 @@ async function deserializeMaskCommands(
   }
   const yieldState = createYieldState();
   const commands: MaskCommand[] = [];
+  const seenPatchFiles = new Set<string>();
   let totalPatchBytes = 0;
   for (let idx = 0; idx < raw.length; idx++) {
     const item = raw[idx];
@@ -365,39 +415,80 @@ async function deserializeMaskCommands(
         if (typeof cmd.mode !== "string" || !VALID_SELECTION_MODES.has(cmd.mode as SelectionMode)) {
           throw new ProjectArchiveError(`Invalid .kroma archive: invalid patch mode at ${label}.`);
         }
-        if (typeof cmd.dataBase64 !== "string") {
+        const hasFile = cmd.file !== undefined;
+        const hasBase64 = cmd.dataBase64 !== undefined;
+        if (hasFile && hasBase64) {
+          throw new ProjectArchiveError(
+            `Invalid .kroma archive: patch command cannot specify both file and dataBase64 at ${label}.`
+          );
+        }
+        if (!hasFile && !hasBase64) {
           throw new ProjectArchiveError(`Invalid .kroma archive: missing patch data at ${label}.`);
         }
         const expectedBytes = Math.ceil(rect.w) * Math.ceil(rect.h);
-        const remainingPatchBytes = MAX_ARCHIVE_MASK_PATCH_BYTES - totalPatchBytes;
-        if (cmd.dataBase64.length > maxBase64RawLength(expectedBytes)) {
-          throw new ProjectArchiveError(
-            `Invalid .kroma archive: corrupted patch data exceeds rect bounds (${expectedBytes} bytes) at ${label}.`
-          );
-        }
-        if (cmd.dataBase64.length > maxBase64RawLength(remainingPatchBytes)) {
-          throw new ProjectArchiveError(
-            `Cannot import .kroma archive: total mask patch bytes exceed the ${(MAX_ARCHIVE_MASK_PATCH_BYTES / (1024 * 1024)).toFixed(0)} MB archive limit at ${label}.`
-          );
-        }
-        const estimatedBytes = estimateBase64DecodedBytes(cmd.dataBase64);
-        if (estimatedBytes !== null) {
-          if (estimatedBytes > expectedBytes) {
+        let data: Uint8Array;
+        if (hasFile) {
+          if (typeof cmd.file !== "string" || !isValidMaskPatchPath(cmd.file)) {
             throw new ProjectArchiveError(
-              `Invalid .kroma archive: corrupted patch data (${estimatedBytes} bytes) exceeds rect bounds (${expectedBytes} bytes) at ${label}.`
+              `Invalid .kroma archive: invalid mask patch file path at ${label}.`
             );
           }
-          if (totalPatchBytes + estimatedBytes > MAX_ARCHIVE_MASK_PATCH_BYTES) {
+          if (seenPatchFiles.has(cmd.file)) {
+            throw new ProjectArchiveError(
+              `Invalid .kroma archive: duplicate mask patch file reference "${cmd.file}" at ${label}.`
+            );
+          }
+          seenPatchFiles.add(cmd.file);
+          const patchBlob = entries.get(cmd.file);
+          if (!patchBlob) {
+            throw new ProjectArchiveError(
+              `Invalid .kroma archive: missing mask patch payload "${cmd.file}" at ${label}.`
+            );
+          }
+          if (patchBlob.size > expectedBytes) {
+            throw new ProjectArchiveError(
+              `Invalid .kroma archive: corrupted patch data (${patchBlob.size} bytes) exceeds rect bounds (${expectedBytes} bytes) at ${label}.`
+            );
+          }
+          if (totalPatchBytes + patchBlob.size > MAX_ARCHIVE_MASK_PATCH_BYTES) {
             throw new ProjectArchiveError(
               `Cannot import .kroma archive: total mask patch bytes exceed the ${(MAX_ARCHIVE_MASK_PATCH_BYTES / (1024 * 1024)).toFixed(0)} MB archive limit at ${label}.`
             );
           }
-        }
-        let data: Uint8Array;
-        try {
-          data = await base64ToUint8Async(cmd.dataBase64, yieldState);
-        } catch {
-          throw new ProjectArchiveError(`Invalid .kroma archive: corrupted patch data at ${label}.`);
+          data = await readBlobBytesChunked(patchBlob, yieldState);
+        } else {
+          if (typeof cmd.dataBase64 !== "string") {
+            throw new ProjectArchiveError(`Invalid .kroma archive: missing patch data at ${label}.`);
+          }
+          const remainingPatchBytes = MAX_ARCHIVE_MASK_PATCH_BYTES - totalPatchBytes;
+          if (cmd.dataBase64.length > maxBase64RawLength(expectedBytes)) {
+            throw new ProjectArchiveError(
+              `Invalid .kroma archive: corrupted patch data exceeds rect bounds (${expectedBytes} bytes) at ${label}.`
+            );
+          }
+          if (cmd.dataBase64.length > maxBase64RawLength(remainingPatchBytes)) {
+            throw new ProjectArchiveError(
+              `Cannot import .kroma archive: total mask patch bytes exceed the ${(MAX_ARCHIVE_MASK_PATCH_BYTES / (1024 * 1024)).toFixed(0)} MB archive limit at ${label}.`
+            );
+          }
+          const estimatedBytes = estimateBase64DecodedBytes(cmd.dataBase64);
+          if (estimatedBytes !== null) {
+            if (estimatedBytes > expectedBytes) {
+              throw new ProjectArchiveError(
+                `Invalid .kroma archive: corrupted patch data (${estimatedBytes} bytes) exceeds rect bounds (${expectedBytes} bytes) at ${label}.`
+              );
+            }
+            if (totalPatchBytes + estimatedBytes > MAX_ARCHIVE_MASK_PATCH_BYTES) {
+              throw new ProjectArchiveError(
+                `Cannot import .kroma archive: total mask patch bytes exceed the ${(MAX_ARCHIVE_MASK_PATCH_BYTES / (1024 * 1024)).toFixed(0)} MB archive limit at ${label}.`
+              );
+            }
+          }
+          try {
+            data = await base64ToUint8Async(cmd.dataBase64, yieldState);
+          } catch {
+            throw new ProjectArchiveError(`Invalid .kroma archive: corrupted patch data at ${label}.`);
+          }
         }
         if (data.byteLength > expectedBytes) {
           throw new ProjectArchiveError(
@@ -935,7 +1026,7 @@ export async function serializeProjectArchive(session: PersistedSession): Promis
       working: { ...session.document.working },
       operations: [...session.document.operations],
       mask: {
-        commands: serializeMaskCommands(session.document.mask.commands),
+        commands: serializeMaskCommands(session.document.mask.commands, entries),
         commandIdx: session.document.mask.commandIdx,
         checkpointFile,
         checkpointMimeType
@@ -948,7 +1039,7 @@ export async function serializeProjectArchive(session: PersistedSession): Promis
     thumbnail: thumbnailManifest
   };
 
-  const manifestBlob = new Blob([JSON.stringify(manifest, null, 2)], {
+  const manifestBlob = new Blob([JSON.stringify(manifest)], {
     type: "application/json"
   });
 
@@ -1055,7 +1146,8 @@ export async function deserializeProjectArchive(
   const commands = await deserializeMaskCommands(
     m.document.mask.commands,
     m.document.working.width,
-    m.document.working.height
+    m.document.working.height,
+    entries
   );
   const commandIdx =
     typeof m.document.mask.commandIdx === "number" && Number.isInteger(m.document.mask.commandIdx)
