@@ -3,6 +3,7 @@ import {
   buildLensBlurCacheKey,
   computeCircleOfConfusion,
   computeDepthMapDimensions,
+  createLensBlurContext,
   DEFAULT_LENS_BLUR_PARAMS,
   DEPTH_INPUT_SIZE,
   findForegroundFocusPoint,
@@ -11,6 +12,7 @@ import {
   normalizeDepthMap,
   prepareDepthInput,
   renderDepthLensBlur,
+  renderDepthLensBlurChunked,
   renderDepthMapPreview,
   sampleDepthAt
 } from "./lensBlur";
@@ -261,5 +263,217 @@ describe("lensBlur depth utilities", () => {
     expect(isDefaultLensBlurParams({ ...DEFAULT_LENS_BLUR_PARAMS, focusDepthPct: 75 })).toBe(false);
     expect(isDefaultLensBlurParams({ ...DEFAULT_LENS_BLUR_PARAMS, focusRangePct: 10 })).toBe(false);
     expect(isDefaultLensBlurParams({ ...DEFAULT_LENS_BLUR_PARAMS, bokehBoostPct: 80 })).toBe(false);
+  });
+
+  it("reuses cached buffers across slider ticks in createLensBlurContext and invalidates on reset or input change", () => {
+    const w = 64;
+    const h = 48;
+    const src = makeCheckerboard(w, h);
+    const depth = new Float32Array(32 * 24);
+    for (let y = 0; y < 24; y++) {
+      for (let x = 0; x < 32; x++) {
+        depth[y * 32 + x] = x < 16 ? 0.1 : 0.9;
+      }
+    }
+
+    const ctx = createLensBlurContext();
+    const out1 = ctx.render(src, w, h, depth, 32, 24, {
+      aperturePct: 80,
+      focusDepthPct: 10,
+      focusRangePct: 15,
+      bokehBoostPct: 40
+    });
+    const out1Snapshot = new Uint8ClampedArray(out1);
+
+    const out2 = ctx.render(src, w, h, depth, 32, 24, {
+      aperturePct: 40,
+      focusDepthPct: 90,
+      focusRangePct: 15,
+      bokehBoostPct: 80
+    });
+    // Reuses the exact same output buffer across slider ticks
+    expect(out2).toBe(out1);
+    expect(out2).not.toEqual(out1Snapshot);
+
+    // Matches one-shot renderDepthLensBlur bit-for-bit
+    const direct = renderDepthLensBlur(src, w, h, depth, 32, 24, {
+      aperturePct: 40,
+      focusDepthPct: 90,
+      focusRangePct: 15,
+      bokehBoostPct: 80
+    });
+    expect(out2).toEqual(direct);
+
+    // Resetting and passing a different depth array recomputes cleanly
+    ctx.reset();
+    const invertedDepth = new Float32Array(32 * 24).fill(0.1);
+    const out3 = ctx.render(src, w, h, invertedDepth, 32, 24, {
+      aperturePct: 80,
+      focusDepthPct: 10,
+      focusRangePct: 15,
+      bokehBoostPct: 0
+    });
+    expect(out3).toBe(out1);
+    // Everything is now in focus -> matches source pixels
+    expect(out3).toEqual(src);
+  });
+
+  it("suppresses foreground bleed and boosts bokeh on the large-CoC (>= 6.5) half-res path", () => {
+    // 320x160 with aperturePct=100 yields maxRadiusPx = 8.96 (> 6.5), exercising half-res bokeh gather
+    const w = 320;
+    const h = 160;
+    const src = new Uint8ClampedArray(w * h * 4);
+    const depth = new Float32Array(w * h);
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        if (x < 160) {
+          src[idx] = 255;
+          src[idx + 1] = 0;
+          src[idx + 2] = 0;
+          src[idx + 3] = 200;
+          depth[y * w + x] = 0.05;
+        } else {
+          src[idx] = 20;
+          src[idx + 1] = 20;
+          src[idx + 2] = 220;
+          src[idx + 3] = 180;
+          depth[y * w + x] = 0.95;
+        }
+      }
+    }
+
+    // Add a bright specular highlight in the far background at (240, 80)
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const idx = ((80 + dy) * w + (240 + dx)) * 4;
+        src[idx] = 255;
+        src[idx + 1] = 255;
+        src[idx + 2] = 255;
+      }
+    }
+
+    const noBoost = renderDepthLensBlur(src, w, h, depth, w, h, {
+      aperturePct: 100,
+      focusDepthPct: 5,
+      focusRangePct: 10,
+      bokehBoostPct: 0
+    });
+    const withBoost = renderDepthLensBlur(src, w, h, depth, w, h, {
+      aperturePct: 100,
+      focusDepthPct: 5,
+      focusRangePct: 10,
+      bokehBoostPct: 100
+    });
+
+    // Background pixel right next to sharp red foreground boundary must not bleed red
+    const boundaryBgIdx = (80 * w + 162) * 4;
+    expect(noBoost[boundaryBgIdx]).toBeLessThan(30);
+    expect(noBoost[boundaryBgIdx + 2]).toBeGreaterThan(200);
+
+    // Bokeh highlight boost brightens the blurred disc around the specular dot
+    const bokehRingIdx = (80 * w + 244) * 4;
+    expect(withBoost[bokehRingIdx]).toBeGreaterThan(noBoost[bokehRingIdx]);
+
+    // Source alpha is preserved across sharp foreground and half-res blurred background
+    expect(noBoost[(80 * w + 40) * 4 + 3]).toBe(200);
+    expect(noBoost[(80 * w + 200) * 4 + 3]).toBe(180);
+  });
+
+  it("handles small (< 8px), odd dimensions, and aperturePct <= 0.1 passthrough edge cases", () => {
+    // 6x6 (< 8px) falls back to full-res gather cleanly
+    const smallSrc = makeCheckerboard(6, 6);
+    const smallDepth = new Float32Array(36).fill(0.95);
+    const smallOut = renderDepthLensBlur(smallSrc, 6, 6, smallDepth, 6, 6, {
+      aperturePct: 100,
+      focusDepthPct: 0,
+      focusRangePct: 5,
+      bokehBoostPct: 50
+    });
+    expect(smallOut.length).toBe(6 * 6 * 4);
+
+    // aperturePct <= 0.1 returns exact source copy
+    const passthrough = renderDepthLensBlur(smallSrc, 6, 6, smallDepth, 6, 6, {
+      aperturePct: 0.1,
+      focusDepthPct: 0,
+      focusRangePct: 5,
+      bokehBoostPct: 50
+    });
+    expect(passthrough).toEqual(smallSrc);
+
+    // Odd dimensions on half-res path (321x161) preserve alpha and produce valid output
+    const ow = 321;
+    const oh = 161;
+    const oddSrc = makeCheckerboard(ow, oh);
+    for (let i = 0; i < ow * oh; i++) {
+      oddSrc[i * 4 + 3] = (i & 127) + 100;
+    }
+    const oddDepth = new Float32Array(ow * oh).fill(0.95);
+    const oddOut = renderDepthLensBlur(oddSrc, ow, oh, oddDepth, ow, oh, {
+      aperturePct: 100,
+      focusDepthPct: 0,
+      focusRangePct: 5,
+      bokehBoostPct: 30
+    });
+    expect(oddOut.length).toBe(ow * oh * 4);
+    for (let i = 0; i < ow * oh; i += 17) {
+      expect(oddOut[i * 4 + 3]).toBe(oddSrc[i * 4 + 3]);
+    }
+  });
+
+  it("matches renderDepthLensBlur bit-for-bit in renderDepthLensBlurChunked, reports monotonic progress, and respects cancellation", async () => {
+    const w = 320;
+    const h = 160;
+    const src = makeCheckerboard(w, h);
+    const depth = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        depth[y * w + x] = x < 120 ? 0.1 : 0.92;
+      }
+    }
+    const params = {
+      aperturePct: 95,
+      focusDepthPct: 10,
+      focusRangePct: 15,
+      bokehBoostPct: 45
+    };
+
+    const expected = renderDepthLensBlur(src, w, h, depth, w, h, params);
+    const progressCalls: Array<{ completed: number; total: number }> = [];
+    const chunked = await renderDepthLensBlurChunked(src, w, h, depth, w, h, params, {
+      rowsPerChunk: 32,
+      onProgress: (completed, total) => progressCalls.push({ completed, total })
+    });
+
+    expect(chunked).toEqual(expected);
+    expect(progressCalls.length).toBeGreaterThan(2);
+    for (let i = 1; i < progressCalls.length; i++) {
+      expect(progressCalls[i].completed).toBeGreaterThanOrEqual(progressCalls[i - 1].completed);
+      expect(progressCalls[i].total).toBe(h);
+    }
+    expect(progressCalls[progressCalls.length - 1]).toEqual({ completed: h, total: h });
+
+    // Cancellation via AbortSignal throws AbortError
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      renderDepthLensBlurChunked(src, w, h, depth, w, h, params, {
+        rowsPerChunk: 16,
+        signal: controller.signal
+      })
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    // Mid-run cancellation via shouldCancel throws AbortError
+    let cancelAfterFirst = false;
+    await expect(
+      renderDepthLensBlurChunked(src, w, h, depth, w, h, params, {
+        rowsPerChunk: 16,
+        shouldCancel: () => cancelAfterFirst,
+        onProgress: () => {
+          cancelAfterFirst = true;
+        }
+      })
+    ).rejects.toMatchObject({ name: "AbortError" });
   });
 });

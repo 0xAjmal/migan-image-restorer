@@ -434,40 +434,1151 @@ export function computeCircleOfConfusion(
   return Math.pow(t, 1.15) * maxRadiusPx;
 }
 
-// Precomputed concentric-ring disc tap coordinates in unit circle [-1, 1]^2
-interface DiscTap {
-  dx: number;
-  dy: number;
+// Precomputed concentric-ring disc tap coordinates in unit circle [-1, 1]^2,
+// stored as flattened Float32Array offset tables to avoid per-tap object lookups.
+interface FlattenedDiscTaps {
+  readonly dx: Float32Array;
+  readonly dy: Float32Array;
+  readonly count: number;
 }
 
-function buildDiscTaps(rings: readonly { radius: number; count: number; angleOffset: number }[]): DiscTap[] {
-  const taps: DiscTap[] = [];
+function buildFlattenedDiscTaps(
+  rings: readonly { radius: number; count: number; angleOffset: number }[]
+): FlattenedDiscTaps {
+  let total = 0;
+  for (const ring of rings) total += ring.count;
+  const dx = new Float32Array(total);
+  const dy = new Float32Array(total);
+  let offset = 0;
   for (const ring of rings) {
     for (let i = 0; i < ring.count; i++) {
       const angle = ring.angleOffset + (i / ring.count) * Math.PI * 2;
-      taps.push({
-        dx: Math.cos(angle) * ring.radius,
-        dy: Math.sin(angle) * ring.radius
-      });
+      dx[offset] = Math.cos(angle) * ring.radius;
+      dy[offset] = Math.sin(angle) * ring.radius;
+      offset += 1;
     }
   }
-  return taps;
+  return { dx, dy, count: total };
 }
 
-const SMALL_DISC_TAPS: readonly DiscTap[] = buildDiscTaps([
+const SMALL_DISC_TAPS = buildFlattenedDiscTaps([
   { radius: 0.65, count: 6, angleOffset: 0.25 }
 ]);
 
-const MEDIUM_DISC_TAPS: readonly DiscTap[] = buildDiscTaps([
+const MEDIUM_DISC_TAPS = buildFlattenedDiscTaps([
   { radius: 0.45, count: 6, angleOffset: 0.2 },
   { radius: 0.88, count: 12, angleOffset: 0.45 }
 ]);
 
-const LARGE_DISC_TAPS: readonly DiscTap[] = buildDiscTaps([
+const LARGE_DISC_TAPS = buildFlattenedDiscTaps([
   { radius: 0.34, count: 6, angleOffset: 0.15 },
   { radius: 0.68, count: 12, angleOffset: 0.35 },
   { radius: 0.96, count: 18, angleOffset: 0.55 }
 ]);
+
+const HALF_RES_DISC_TAPS = buildFlattenedDiscTaps([
+  { radius: 0.45, count: 4, angleOffset: 0.2 },
+  { radius: 0.88, count: 8, angleOffset: 0.45 }
+]);
+
+// 2048-entry LUT for t^1.15 on [0, 1] to avoid millions of Math.pow calls per frame.
+const COC_POW_LUT_SIZE = 2048;
+const COC_POW_LUT_MAX = COC_POW_LUT_SIZE - 1;
+const COC_POW_LUT = (() => {
+  const lut = new Float32Array(COC_POW_LUT_SIZE);
+  for (let i = 0; i < COC_POW_LUT_SIZE; i++) {
+    lut[i] = Math.pow(i / COC_POW_LUT_MAX, 1.15);
+  }
+  return lut;
+})();
+
+const DEPTH_TOLERANCE = 0.045;
+const INV_BLEED_SPAN = 1 / 0.6; // 1 / (0.85 - 0.25)
+const LARGE_COC_THRESHOLD = 6.5;
+const HALF_RES_GATHER_MIN_COC = 4.5;
+const MIN_HALF_RES_EDGE = 8;
+
+export interface LensBlurContext {
+  /**
+   * Renders depth-of-field lens blur reusing cached depth maps, highlight luminance
+   * ramps, CoC buffers, half-res bokeh buffers, and the output RGBA buffer across
+   * repeated calls with the same source image and depth map.
+   */
+  render(
+    srcRgba: Uint8ClampedArray,
+    width: number,
+    height: number,
+    depth: Float32Array,
+    depthW: number,
+    depthH: number,
+    params: LensBlurParams,
+    shouldCancel?: () => boolean
+  ): Uint8ClampedArray<ArrayBuffer>;
+  /** Clears all cached source/depth associations and forces recomputation on the next call. */
+  reset(): void;
+}
+
+export interface LensBlurChunkedOptions {
+  rowsPerChunk?: number;
+  signal?: AbortSignal;
+  shouldCancel?: () => boolean;
+  onProgress?: (completedRows: number, totalRows: number) => void;
+  context?: LensBlurContext;
+}
+
+interface LensBlurPreparedState {
+  w: number;
+  h: number;
+  hw: number;
+  hh: number;
+  pixelCount: number;
+  srcRgba: Uint8ClampedArray;
+  depthMap: Float32Array;
+  cocMap: Float32Array;
+  highlightWeight: Float32Array | null;
+  /** Interleaved premultiplied half-res samples: [r*w, g*w, b*w, w] per half-res texel. */
+  halfPre: Float32Array;
+  halfDepth: Float32Array;
+  halfCoc: Float32Array;
+  /** Interleaved 4-byte-aligned [r, g, b, 0] half-res bokeh gather output. */
+  halfOutRgba: Uint8Array;
+  out: Uint8ClampedArray<ArrayBuffer>;
+  useHalfRes: boolean;
+  passthrough: boolean;
+}
+
+interface LensBlurContextInternal extends LensBlurContext {
+  prepare(
+    srcRgba: Uint8ClampedArray,
+    width: number,
+    height: number,
+    depth: Float32Array,
+    depthW: number,
+    depthH: number,
+    params: LensBlurParams
+  ): LensBlurPreparedState;
+}
+
+function createLensBlurAbortError(): Error {
+  const err = new Error("Lens blur cancelled.");
+  err.name = "AbortError";
+  return err;
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => {
+    setTimeout(resolve, 0);
+  });
+}
+
+function resampleDepthMapInto(
+  depth: Float32Array,
+  srcW: number,
+  srcH: number,
+  out: Float32Array,
+  outW: number,
+  outH: number
+): void {
+  const pixelCount = outW * outH;
+  if (srcW === outW && srcH === outH && depth.length >= pixelCount) {
+    out.set(depth.subarray(0, pixelCount));
+    return;
+  }
+  if (srcW <= 0 || srcH <= 0 || depth.length < srcW * srcH) {
+    out.fill(0.5, 0, pixelCount);
+    return;
+  }
+
+  const scaleX = srcW / outW;
+  const scaleY = srcH / outH;
+  const maxSrcX = srcW - 1;
+  const maxSrcY = srcH - 1;
+
+  for (let y = 0; y < outH; y++) {
+    const sy = clamp((y + 0.5) * scaleY - 0.5, 0, maxSrcY);
+    const y0 = Math.floor(sy);
+    const y1 = y0 + 1 <= maxSrcY ? y0 + 1 : maxSrcY;
+    const fy = sy - y0;
+    const wy0 = 1 - fy;
+
+    const r0 = y0 * srcW;
+    const r1 = y1 * srcW;
+    const dstRow = y * outW;
+
+    for (let x = 0; x < outW; x++) {
+      const sx = clamp((x + 0.5) * scaleX - 0.5, 0, maxSrcX);
+      const x0 = Math.floor(sx);
+      const x1 = x0 + 1 <= maxSrcX ? x0 + 1 : maxSrcX;
+      const fx = sx - x0;
+      const wx0 = 1 - fx;
+
+      const v =
+        depth[r0 + x0] * wx0 * wy0 +
+        depth[r0 + x1] * fx * wy0 +
+        depth[r1 + x0] * wx0 * fy +
+        depth[r1 + x1] * fx * fy;
+      out[dstRow + x] = v < 0 ? 0 : v > 1 ? 1 : v;
+    }
+  }
+}
+
+function computeHighlightWeightDirectInto(
+  srcRgba: Uint8ClampedArray,
+  highlightWeight: Float32Array,
+  pixelCount: number,
+  bokehGain: number
+): void {
+  const inv255 = 1 / 255;
+  const invSpan = 1 / 0.3; // 1 / (0.98 - 0.68)
+  for (let i = 0; i < pixelCount; i++) {
+    const idx = i << 2;
+    const luma = (0.2126 * srcRgba[idx] + 0.7152 * srcRgba[idx + 1] + 0.0722 * srcRgba[idx + 2]) * inv255;
+    if (luma <= 0.68) {
+      highlightWeight[i] = 1;
+    } else if (luma >= 0.98) {
+      highlightWeight[i] = 1 + bokehGain;
+    } else {
+      const t = (luma - 0.68) * invSpan;
+      const s = t * t * (3 - 2 * t);
+      highlightWeight[i] = 1 + bokehGain * s * s;
+    }
+  }
+}
+
+function computeHighlightRampSqInto(
+  srcRgba: Uint8ClampedArray,
+  rampSq: Float32Array,
+  pixelCount: number
+): void {
+  const inv255 = 1 / 255;
+  const invSpan = 1 / 0.3; // 1 / (0.98 - 0.68)
+  for (let i = 0; i < pixelCount; i++) {
+    const idx = i << 2;
+    const luma = (0.2126 * srcRgba[idx] + 0.7152 * srcRgba[idx + 1] + 0.0722 * srcRgba[idx + 2]) * inv255;
+    if (luma <= 0.68) {
+      rampSq[i] = 0;
+    } else if (luma >= 0.98) {
+      rampSq[i] = 1;
+    } else {
+      const t = (luma - 0.68) * invSpan;
+      const s = t * t * (3 - 2 * t);
+      rampSq[i] = s * s;
+    }
+  }
+}
+
+function computeCocMapInto(
+  depthMap: Float32Array,
+  cocMap: Float32Array,
+  pixelCount: number,
+  focusDepth01: number,
+  focusRange01: number,
+  maxRadiusPx: number
+): boolean {
+  const halfRange = clamp(focusRange01, 0, 1) * 0.45;
+  const span = Math.max(0.05, 1 - halfRange);
+  const invSpan = 1 / span;
+  let hasLargeCoc = false;
+
+  for (let i = 0; i < pixelCount; i++) {
+    const dist = Math.abs(depthMap[i] - focusDepth01);
+    if (dist <= halfRange) {
+      cocMap[i] = 0;
+    } else {
+      let t = (dist - halfRange) * invSpan;
+      if (t > 1) t = 1;
+      const coc = COC_POW_LUT[(t * COC_POW_LUT_MAX + 0.5) | 0] * maxRadiusPx;
+      cocMap[i] = coc;
+      if (coc >= LARGE_COC_THRESHOLD) {
+        hasLargeCoc = true;
+      }
+    }
+  }
+  return hasLargeCoc;
+}
+
+/**
+ * Downsamples full-res RGBA, depth, CoC, and optional highlight weights 2x2 into
+ * half-resolution premultiplied buffers `[r*w, g*w, b*w, w]`. Sharp foreground
+ * pixels (CoC < 0.35) are excluded from mixed blocks so foreground color cannot
+ * contaminate blurred background texels.
+ */
+function downsampleHalfResStrip(
+  state: LensBlurPreparedState,
+  hyStart: number,
+  hyEnd: number
+): void {
+  const {
+    w,
+    h,
+    hw,
+    srcRgba,
+    depthMap,
+    cocMap,
+    highlightWeight,
+    halfPre,
+    halfDepth,
+    halfCoc
+  } = state;
+  const maxX = w - 1;
+  const maxY = h - 1;
+
+  for (let hy = hyStart; hy < hyEnd; hy++) {
+    const y0 = hy << 1;
+    const y1 = y0 + 1 <= maxY ? y0 + 1 : maxY;
+    const row0 = y0 * w;
+    const row1 = y1 * w;
+    const halfRow = hy * hw;
+
+    for (let hx = 0; hx < hw; hx++) {
+      const x0 = hx << 1;
+      const x1 = x0 + 1 <= maxX ? x0 + 1 : maxX;
+      const p0 = row0 + x0;
+      const p1 = row0 + x1;
+      const p2 = row1 + x0;
+      const p3 = row1 + x1;
+
+      const c0 = cocMap[p0];
+      const c1 = cocMap[p1];
+      const c2 = cocMap[p2];
+      const c3 = cocMap[p3];
+
+      const hp = halfRow + hx;
+      const h4 = hp << 2;
+
+      // Fast path 1: all 4 pixels are blurred (interior background/foreground)
+      if (c0 >= 0.35 && c1 >= 0.35 && c2 >= 0.35 && c3 >= 0.35) {
+        const i0 = p0 << 2;
+        const i1 = p1 << 2;
+        const i2 = p2 << 2;
+        const i3 = p3 << 2;
+        if (highlightWeight) {
+          const w0 = c0 > 0.5 ? highlightWeight[p0] : 1;
+          const w1 = c1 > 0.5 ? highlightWeight[p1] : 1;
+          const w2 = c2 > 0.5 ? highlightWeight[p2] : 1;
+          const w3 = c3 > 0.5 ? highlightWeight[p3] : 1;
+          halfPre[h4] = (srcRgba[i0] * w0 + srcRgba[i1] * w1 + srcRgba[i2] * w2 + srcRgba[i3] * w3) * 0.25;
+          halfPre[h4 + 1] = (srcRgba[i0 + 1] * w0 + srcRgba[i1 + 1] * w1 + srcRgba[i2 + 1] * w2 + srcRgba[i3 + 1] * w3) * 0.25;
+          halfPre[h4 + 2] = (srcRgba[i0 + 2] * w0 + srcRgba[i1 + 2] * w1 + srcRgba[i2 + 2] * w2 + srcRgba[i3 + 2] * w3) * 0.25;
+          halfPre[h4 + 3] = (w0 + w1 + w2 + w3) * 0.25;
+        } else {
+          halfPre[h4] = (srcRgba[i0] + srcRgba[i1] + srcRgba[i2] + srcRgba[i3]) * 0.25;
+          halfPre[h4 + 1] = (srcRgba[i0 + 1] + srcRgba[i1 + 1] + srcRgba[i2 + 1] + srcRgba[i3 + 1]) * 0.25;
+          halfPre[h4 + 2] = (srcRgba[i0 + 2] + srcRgba[i1 + 2] + srcRgba[i2 + 2] + srcRgba[i3 + 2]) * 0.25;
+          halfPre[h4 + 3] = 1;
+        }
+        halfDepth[hp] = (depthMap[p0] + depthMap[p1] + depthMap[p2] + depthMap[p3]) * 0.25;
+        halfCoc[hp] = (c0 + c1 + c2 + c3) * 0.25;
+        continue;
+      }
+
+      // Fast path 2: all 4 pixels are sharp (in-focus subject)
+      if (c0 < 0.35 && c1 < 0.35 && c2 < 0.35 && c3 < 0.35) {
+        const d0 = depthMap[p0];
+        const d1 = depthMap[p1];
+        const d2 = depthMap[p2];
+        const d3 = depthMap[p3];
+        let minD = d0 < d1 ? d0 : d1;
+        if (d2 < minD) minD = d2;
+        if (d3 < minD) minD = d3;
+        halfDepth[hp] = minD;
+        halfCoc[hp] = 0;
+
+        const i0 = p0 << 2;
+        const i1 = p1 << 2;
+        const i2 = p2 << 2;
+        const i3 = p3 << 2;
+        halfPre[h4] = (srcRgba[i0] + srcRgba[i1] + srcRgba[i2] + srcRgba[i3]) * 0.25;
+        halfPre[h4 + 1] = (srcRgba[i0 + 1] + srcRgba[i1 + 1] + srcRgba[i2 + 1] + srcRgba[i3 + 1]) * 0.25;
+        halfPre[h4 + 2] = (srcRgba[i0 + 2] + srcRgba[i1 + 2] + srcRgba[i2 + 2] + srcRgba[i3 + 2]) * 0.25;
+        halfPre[h4 + 3] = 1;
+        continue;
+      }
+
+      // Boundary block: accumulate only blurred pixels so sharp foreground does not bleed
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let sumW = 0;
+      let sumD = 0;
+      let sumC = 0;
+      let blurredCount = 0;
+
+      if (c0 >= 0.35) {
+        const w0 = highlightWeight && c0 > 0.5 ? highlightWeight[p0] : 1;
+        const i0 = p0 << 2;
+        sumR += srcRgba[i0] * w0;
+        sumG += srcRgba[i0 + 1] * w0;
+        sumB += srcRgba[i0 + 2] * w0;
+        sumW += w0;
+        sumD += depthMap[p0];
+        sumC += c0;
+        blurredCount += 1;
+      }
+      if (c1 >= 0.35) {
+        const w1 = highlightWeight && c1 > 0.5 ? highlightWeight[p1] : 1;
+        const i1 = p1 << 2;
+        sumR += srcRgba[i1] * w1;
+        sumG += srcRgba[i1 + 1] * w1;
+        sumB += srcRgba[i1 + 2] * w1;
+        sumW += w1;
+        sumD += depthMap[p1];
+        sumC += c1;
+        blurredCount += 1;
+      }
+      if (c2 >= 0.35) {
+        const w2 = highlightWeight && c2 > 0.5 ? highlightWeight[p2] : 1;
+        const i2 = p2 << 2;
+        sumR += srcRgba[i2] * w2;
+        sumG += srcRgba[i2 + 1] * w2;
+        sumB += srcRgba[i2 + 2] * w2;
+        sumW += w2;
+        sumD += depthMap[p2];
+        sumC += c2;
+        blurredCount += 1;
+      }
+      if (c3 >= 0.35) {
+        const w3 = highlightWeight && c3 > 0.5 ? highlightWeight[p3] : 1;
+        const i3 = p3 << 2;
+        sumR += srcRgba[i3] * w3;
+        sumG += srcRgba[i3 + 1] * w3;
+        sumB += srcRgba[i3 + 2] * w3;
+        sumW += w3;
+        sumD += depthMap[p3];
+        sumC += c3;
+        blurredCount += 1;
+      }
+
+      const invCount = 1 / blurredCount;
+      halfPre[h4] = sumR * invCount;
+      halfPre[h4 + 1] = sumG * invCount;
+      halfPre[h4 + 2] = sumB * invCount;
+      halfPre[h4 + 3] = sumW * invCount;
+      halfDepth[hp] = sumD * invCount;
+      halfCoc[hp] = sumC * invCount;
+    }
+  }
+}
+
+/**
+ * Evaluates the large-CoC bokeh disc gather on a horizontal strip of the
+ * half-resolution premultiplied buffer. Each half-res texel covers a 2x2 area,
+ * so the 12-tap half-res disc kernel spans an equivalent footprint to 48
+ * full-res pixels while eliminating per-tap highlight multiplications.
+ */
+function gatherHalfResBokehStrip(
+  state: LensBlurPreparedState,
+  hyStart: number,
+  hyEnd: number
+): void {
+  const { hw, hh, halfPre, halfDepth, halfCoc, halfOutRgba } = state;
+  const maxHx = hw - 1;
+  const maxHy = hh - 1;
+  const tapDx = HALF_RES_DISC_TAPS.dx;
+  const tapDy = HALF_RES_DISC_TAPS.dy;
+  const tapCount = HALF_RES_DISC_TAPS.count;
+
+  for (let hy = hyStart; hy < hyEnd; hy++) {
+    const row = hy * hw;
+    for (let hx = 0; hx < hw; hx++) {
+      const hp = row + hx;
+      const centerCoc = halfCoc[hp];
+      if (centerCoc < HALF_RES_GATHER_MIN_COC) continue;
+
+      const depthCutoff = halfDepth[hp] - DEPTH_TOLERANCE;
+      const invCenterCoc = 1 / centerCoc;
+      const radiusHalf = centerCoc * 0.5;
+      const h4 = hp << 2;
+
+      let sumR = halfPre[h4];
+      let sumG = halfPre[h4 + 1];
+      let sumB = halfPre[h4 + 2];
+      let sumW = halfPre[h4 + 3];
+
+      for (let t = 0; t < tapCount; t++) {
+        let cx = (hx + tapDx[t] * radiusHalf + 0.5) | 0;
+        let cy = (hy + tapDy[t] * radiusHalf + 0.5) | 0;
+        if (cx < 0) cx = 0;
+        else if (cx > maxHx) cx = maxHx;
+        if (cy < 0) cy = 0;
+        else if (cy > maxHy) cy = maxHy;
+        const q = cy * hw + cx;
+        const q4 = q << 2;
+
+        if (halfDepth[q] >= depthCutoff) {
+          sumR += halfPre[q4];
+          sumG += halfPre[q4 + 1];
+          sumB += halfPre[q4 + 2];
+          sumW += halfPre[q4 + 3];
+        } else {
+          const u = (halfCoc[q] * invCenterCoc - 0.25) * INV_BLEED_SPAN;
+          if (u <= 0.0185) continue;
+          const gate = u >= 1 ? 1 : u * u * (3 - 2 * u);
+          sumR += halfPre[q4] * gate;
+          sumG += halfPre[q4 + 1] * gate;
+          sumB += halfPre[q4 + 2] * gate;
+          sumW += halfPre[q4 + 3] * gate;
+        }
+      }
+
+      const invW = 1 / (sumW > 1e-6 ? sumW : 1e-6);
+      const r = (sumR * invW + 0.5) | 0;
+      const g = (sumG * invW + 0.5) | 0;
+      const b = (sumB * invW + 0.5) | 0;
+      halfOutRgba[h4] = r < 0 ? 0 : r > 255 ? 255 : r;
+      halfOutRgba[h4 + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+      halfOutRgba[h4 + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+    }
+  }
+}
+
+function gatherFullResPixel(
+  srcRgba: Uint8ClampedArray,
+  depthMap: Float32Array,
+  cocMap: Float32Array,
+  highlightWeight: Float32Array | null,
+  out: Uint8ClampedArray,
+  w: number,
+  maxX: number,
+  maxY: number,
+  x: number,
+  y: number,
+  p: number,
+  idx: number,
+  centerCoc: number,
+  centerDepth: number,
+  taps: FlattenedDiscTaps
+): void {
+  const depthCutoff = centerDepth - DEPTH_TOLERANCE;
+  const invCenterCoc = 1 / (centerCoc > 0.5 ? centerCoc : 0.5);
+  const centerBoost = highlightWeight && centerCoc > 0.5 ? highlightWeight[p] : 1;
+
+  let sumR = srcRgba[idx] * centerBoost;
+  let sumG = srcRgba[idx + 1] * centerBoost;
+  let sumB = srcRgba[idx + 2] * centerBoost;
+  let sumW = centerBoost;
+
+  const tapDx = taps.dx;
+  const tapDy = taps.dy;
+  const tapCount = taps.count;
+
+  for (let t = 0; t < tapCount; t++) {
+    let cx = Math.round(x + tapDx[t] * centerCoc);
+    let cy = Math.round(y + tapDy[t] * centerCoc);
+    if (cx < 0) cx = 0;
+    else if (cx > maxX) cx = maxX;
+    if (cy < 0) cy = 0;
+    else if (cy > maxY) cy = maxY;
+    const q = cy * w + cx;
+
+    const sampleDepth = depthMap[q];
+    let weight = 1;
+    if (sampleDepth < depthCutoff) {
+      const u = (cocMap[q] * invCenterCoc - 0.25) * INV_BLEED_SPAN;
+      if (u <= 0.0185) continue;
+      weight = u >= 1 ? 1 : u * u * (3 - 2 * u);
+    }
+
+    const qIdx = q << 2;
+    if (highlightWeight && cocMap[q] > 0.5) {
+      weight *= highlightWeight[q];
+      sumR += srcRgba[qIdx] * weight;
+      sumG += srcRgba[qIdx + 1] * weight;
+      sumB += srcRgba[qIdx + 2] * weight;
+      sumW += weight;
+    } else if (weight === 1) {
+      sumR += srcRgba[qIdx];
+      sumG += srcRgba[qIdx + 1];
+      sumB += srcRgba[qIdx + 2];
+      sumW += 1;
+    } else {
+      sumR += srcRgba[qIdx] * weight;
+      sumG += srcRgba[qIdx + 1] * weight;
+      sumB += srcRgba[qIdx + 2] * weight;
+      sumW += weight;
+    }
+  }
+
+  const invW = 1 / (sumW > 1e-6 ? sumW : 1e-6);
+  const r = (sumR * invW + 0.5) | 0;
+  const g = (sumG * invW + 0.5) | 0;
+  const b = (sumB * invW + 0.5) | 0;
+  out[idx] = r < 0 ? 0 : r > 255 ? 255 : r;
+  out[idx + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+  out[idx + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+  out[idx + 3] = srcRgba[idx + 3];
+}
+
+function processFullResStrip(
+  state: LensBlurPreparedState,
+  yStart: number,
+  yEnd: number,
+  shouldCancel?: () => boolean
+): boolean {
+  const {
+    w,
+    h,
+    hw,
+    hh,
+    srcRgba,
+    depthMap,
+    cocMap,
+    highlightWeight,
+    halfDepth,
+    halfCoc,
+    halfOutRgba,
+    out,
+    useHalfRes
+  } = state;
+  const maxX = w - 1;
+  const maxY = h - 1;
+  const maxHx = hw - 1;
+  const maxHy = hh - 1;
+  const src32 =
+    srcRgba.byteOffset % 4 === 0 && srcRgba.byteLength >= w * h * 4
+      ? new Uint32Array(srcRgba.buffer, srcRgba.byteOffset, w * h)
+      : null;
+  const out32 = src32 ? new Uint32Array(out.buffer, out.byteOffset, w * h) : null;
+
+  for (let y = yStart; y < yEnd; y++) {
+    if (shouldCancel && (y & 31) === 0 && shouldCancel()) {
+      return false;
+    }
+    const row = y * w;
+
+    // Precompute integer half-res bilinear Y coordinates (quarter-pixel weights in {0,1,3,4})
+    let hy0 = 0;
+    let hy1 = 0;
+    let fy4 = 0;
+    let wy0_4 = 4;
+    let hRow0 = 0;
+    let hRow1 = 0;
+    if (useHalfRes) {
+      if (y === 0) {
+        hy0 = 0;
+        hy1 = 0;
+        fy4 = 0;
+        wy0_4 = 4;
+      } else {
+        hy0 = (y - 1) >> 1;
+        if (hy0 >= maxHy) {
+          hy0 = maxHy;
+          hy1 = maxHy;
+          fy4 = 0;
+          wy0_4 = 4;
+        } else {
+          hy1 = hy0 + 1;
+          fy4 = (y & 1) !== 0 ? 1 : 3;
+          wy0_4 = 4 - fy4;
+        }
+      }
+      hRow0 = hy0 * hw;
+      hRow1 = hy1 * hw;
+    }
+
+    for (let x = 0; x < w; x++) {
+      const p = row + x;
+      const centerCoc = cocMap[p];
+
+      if (centerCoc < 0.35) {
+        if (src32 && out32) {
+          out32[p] = src32[p];
+        } else {
+          const idx = p << 2;
+          out[idx] = srcRgba[idx];
+          out[idx + 1] = srcRgba[idx + 1];
+          out[idx + 2] = srcRgba[idx + 2];
+          out[idx + 3] = srcRgba[idx + 3];
+        }
+        continue;
+      }
+
+      const idx = p << 2;
+      const centerDepth = depthMap[p];
+
+      if (useHalfRes && centerCoc >= LARGE_COC_THRESHOLD) {
+        let hx0: number;
+        let hx1: number;
+        let fx4: number;
+        let wx0_4: number;
+        if (x === 0) {
+          hx0 = 0;
+          hx1 = 0;
+          fx4 = 0;
+          wx0_4 = 4;
+        } else {
+          hx0 = (x - 1) >> 1;
+          if (hx0 >= maxHx) {
+            hx0 = maxHx;
+            hx1 = maxHx;
+            fx4 = 0;
+            wx0_4 = 4;
+          } else {
+            hx1 = hx0 + 1;
+            fx4 = (x & 1) !== 0 ? 1 : 3;
+            wx0_4 = 4 - fx4;
+          }
+        }
+
+        const q00 = hRow0 + hx0;
+        const q10 = hRow0 + hx1;
+        const q01 = hRow1 + hx0;
+        const q11 = hRow1 + hx1;
+
+        const c00 = halfCoc[q00];
+        const c10 = halfCoc[q10];
+        const c01 = halfCoc[q01];
+        const c11 = halfCoc[q11];
+
+        const depthCutoff = centerDepth - DEPTH_TOLERANCE;
+
+        // Fast integer path for interior blurred pixels: weights sum to 16
+        if (
+          c00 >= HALF_RES_GATHER_MIN_COC &&
+          c10 >= HALF_RES_GATHER_MIN_COC &&
+          c01 >= HALF_RES_GATHER_MIN_COC &&
+          c11 >= HALF_RES_GATHER_MIN_COC &&
+          halfDepth[q00] >= depthCutoff &&
+          halfDepth[q10] >= depthCutoff &&
+          halfDepth[q01] >= depthCutoff &&
+          halfDepth[q11] >= depthCutoff
+        ) {
+          const w00 = wx0_4 * wy0_4;
+          const w10 = fx4 * wy0_4;
+          const w01 = wx0_4 * fy4;
+          const w11 = fx4 * fy4;
+          const o00 = q00 << 2;
+          const o10 = q10 << 2;
+          const o01 = q01 << 2;
+          const o11 = q11 << 2;
+          out[idx] = (halfOutRgba[o00] * w00 + halfOutRgba[o10] * w10 + halfOutRgba[o01] * w01 + halfOutRgba[o11] * w11 + 8) >> 4;
+          out[idx + 1] = (halfOutRgba[o00 + 1] * w00 + halfOutRgba[o10 + 1] * w10 + halfOutRgba[o01 + 1] * w01 + halfOutRgba[o11 + 1] * w11 + 8) >> 4;
+          out[idx + 2] = (halfOutRgba[o00 + 2] * w00 + halfOutRgba[o10 + 2] * w10 + halfOutRgba[o01 + 2] * w01 + halfOutRgba[o11 + 2] * w11 + 8) >> 4;
+          out[idx + 3] = srcRgba[idx + 3];
+          continue;
+        }
+
+        // Depth- and CoC-gated bilinear upsampling near foreground/background discontinuities
+        const invCenterCoc = 1 / centerCoc;
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let sumW = 0;
+
+        if (c00 >= HALF_RES_GATHER_MIN_COC) {
+          let bw = wx0_4 * wy0_4;
+          if (halfDepth[q00] < depthCutoff) {
+            const u = (c00 * invCenterCoc - 0.25) * INV_BLEED_SPAN;
+            bw *= u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u);
+          }
+          if (bw > 0.016) {
+            const o = q00 << 2;
+            sumR += halfOutRgba[o] * bw;
+            sumG += halfOutRgba[o + 1] * bw;
+            sumB += halfOutRgba[o + 2] * bw;
+            sumW += bw;
+          }
+        }
+
+        if (c10 >= HALF_RES_GATHER_MIN_COC) {
+          let bw = fx4 * wy0_4;
+          if (halfDepth[q10] < depthCutoff) {
+            const u = (c10 * invCenterCoc - 0.25) * INV_BLEED_SPAN;
+            bw *= u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u);
+          }
+          if (bw > 0.016) {
+            const o = q10 << 2;
+            sumR += halfOutRgba[o] * bw;
+            sumG += halfOutRgba[o + 1] * bw;
+            sumB += halfOutRgba[o + 2] * bw;
+            sumW += bw;
+          }
+        }
+
+        if (c01 >= HALF_RES_GATHER_MIN_COC) {
+          let bw = wx0_4 * fy4;
+          if (halfDepth[q01] < depthCutoff) {
+            const u = (c01 * invCenterCoc - 0.25) * INV_BLEED_SPAN;
+            bw *= u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u);
+          }
+          if (bw > 0.016) {
+            const o = q01 << 2;
+            sumR += halfOutRgba[o] * bw;
+            sumG += halfOutRgba[o + 1] * bw;
+            sumB += halfOutRgba[o + 2] * bw;
+            sumW += bw;
+          }
+        }
+
+        if (c11 >= HALF_RES_GATHER_MIN_COC) {
+          let bw = fx4 * fy4;
+          if (halfDepth[q11] < depthCutoff) {
+            const u = (c11 * invCenterCoc - 0.25) * INV_BLEED_SPAN;
+            bw *= u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u);
+          }
+          if (bw > 0.016) {
+            const o = q11 << 2;
+            sumR += halfOutRgba[o] * bw;
+            sumG += halfOutRgba[o + 1] * bw;
+            sumB += halfOutRgba[o + 2] * bw;
+            sumW += bw;
+          }
+        }
+
+        if (sumW > 1e-3) {
+          const invW = 1 / sumW;
+          const r = (sumR * invW + 0.5) | 0;
+          const g = (sumG * invW + 0.5) | 0;
+          const b = (sumB * invW + 0.5) | 0;
+          out[idx] = r < 0 ? 0 : r > 255 ? 255 : r;
+          out[idx + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+          out[idx + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+          out[idx + 3] = srcRgba[idx + 3];
+          continue;
+        }
+      }
+
+      const taps =
+        centerCoc < 2.2
+          ? SMALL_DISC_TAPS
+          : centerCoc < LARGE_COC_THRESHOLD
+            ? MEDIUM_DISC_TAPS
+            : LARGE_DISC_TAPS;
+
+      gatherFullResPixel(
+        srcRgba,
+        depthMap,
+        cocMap,
+        highlightWeight,
+        out,
+        w,
+        maxX,
+        maxY,
+        x,
+        y,
+        p,
+        idx,
+        centerCoc,
+        centerDepth,
+        taps
+      );
+    }
+  }
+  return true;
+}
+
+const EMPTY_F32 = new Float32Array(0);
+const EMPTY_U8 = new Uint8Array(0);
+
+function createLensBlurContextInternal(cacheHighlightRamp: boolean): LensBlurContextInternal {
+  let cachedW = 0;
+  let cachedH = 0;
+  let cachedHw = 0;
+  let cachedHh = 0;
+
+  let cachedSrc: Uint8ClampedArray | null = null;
+  let cachedDepthRef: Float32Array | null = null;
+  let cachedDepthW = 0;
+  let cachedDepthH = 0;
+
+  let resampledDepthMap: Float32Array | null = null;
+  let activeDepthMap: Float32Array | null = null;
+  let cocMap: Float32Array | null = null;
+  let highlightRampSq: Float32Array | null = null;
+  let highlightWeight: Float32Array | null = null;
+  let outRgba: Uint8ClampedArray<ArrayBuffer> | null = null;
+
+  let halfPre: Float32Array | null = null;
+  let halfDepth: Float32Array | null = null;
+  let halfCoc: Float32Array | null = null;
+  let halfOutRgba: Uint8Array | null = null;
+
+  let hasDepthMap = false;
+  let hasHighlightRamp = false;
+  let cachedBokehGain = -1;
+  let cachedFocusDepth01 = -1;
+  let cachedFocusRange01 = -1;
+  let cachedMaxRadiusPx = -1;
+  let cachedHasLargeCoc = false;
+
+  function ensureBaseBuffers(w: number, h: number) {
+    if (cachedW === w && cachedH === h && outRgba) {
+      return;
+    }
+
+    cachedW = w;
+    cachedH = h;
+    cachedHw = (w + 1) >> 1;
+    cachedHh = (h + 1) >> 1;
+
+    const pixelCount = w * h;
+    outRgba = new Uint8ClampedArray(pixelCount * 4);
+    resampledDepthMap = null;
+    activeDepthMap = null;
+    cocMap = null;
+    highlightRampSq = null;
+    highlightWeight = null;
+    halfPre = null;
+    halfDepth = null;
+    halfCoc = null;
+    halfOutRgba = null;
+
+    hasDepthMap = false;
+    hasHighlightRamp = false;
+    cachedBokehGain = -1;
+    cachedFocusDepth01 = -1;
+    cachedFocusRange01 = -1;
+    cachedMaxRadiusPx = -1;
+    cachedHasLargeCoc = false;
+  }
+
+  function ensureHalfBuffers() {
+    if (halfPre && halfDepth && halfCoc && halfOutRgba) {
+      return;
+    }
+    const halfCount = cachedHw * cachedHh;
+    halfPre = new Float32Array(halfCount * 4);
+    halfDepth = new Float32Array(halfCount);
+    halfCoc = new Float32Array(halfCount);
+    halfOutRgba = new Uint8Array(halfCount * 4);
+  }
+
+  function reset() {
+    cachedSrc = null;
+    cachedDepthRef = null;
+    cachedDepthW = 0;
+    cachedDepthH = 0;
+    activeDepthMap = null;
+    hasDepthMap = false;
+    hasHighlightRamp = false;
+    cachedBokehGain = -1;
+    cachedFocusDepth01 = -1;
+    cachedFocusRange01 = -1;
+    cachedMaxRadiusPx = -1;
+    cachedHasLargeCoc = false;
+  }
+
+  function prepare(
+    srcRgba: Uint8ClampedArray,
+    width: number,
+    height: number,
+    depth: Float32Array,
+    depthW: number,
+    depthH: number,
+    params: LensBlurParams
+  ): LensBlurPreparedState {
+    const w = Math.max(1, Math.round(width));
+    const h = Math.max(1, Math.round(height));
+    const pixelCount = w * h;
+
+    ensureBaseBuffers(w, h);
+
+    const out = outRgba!;
+    if (srcRgba.length < pixelCount * 4) {
+      out.fill(0);
+      return {
+        w,
+        h,
+        hw: cachedHw,
+        hh: cachedHh,
+        pixelCount,
+        srcRgba,
+        depthMap: EMPTY_F32,
+        cocMap: EMPTY_F32,
+        highlightWeight: null,
+        halfPre: EMPTY_F32,
+        halfDepth: EMPTY_F32,
+        halfCoc: EMPTY_F32,
+        halfOutRgba: EMPTY_U8,
+        out,
+        useHalfRes: false,
+        passthrough: true
+      };
+    }
+
+    const aperturePct = clamp(Number.isFinite(params.aperturePct) ? params.aperturePct : 0, 0, 100);
+    const aperture = aperturePct / 100;
+    if (aperturePct <= 0.1 || aperture <= 0.001) {
+      out.set(srcRgba.subarray(0, pixelCount * 4));
+      return {
+        w,
+        h,
+        hw: cachedHw,
+        hh: cachedHh,
+        pixelCount,
+        srcRgba,
+        depthMap: EMPTY_F32,
+        cocMap: EMPTY_F32,
+        highlightWeight: null,
+        halfPre: EMPTY_F32,
+        halfDepth: EMPTY_F32,
+        halfCoc: EMPTY_F32,
+        halfOutRgba: EMPTY_U8,
+        out,
+        useHalfRes: false,
+        passthrough: true
+      };
+    }
+
+    const focusDepth01 = clamp(Number.isFinite(params.focusDepthPct) ? params.focusDepthPct : 28, 0, 100) / 100;
+    const focusRange01 = clamp(Number.isFinite(params.focusRangePct) ? params.focusRangePct : 22, 0, 100) / 100;
+    const bokehBoost = clamp(Number.isFinite(params.bokehBoostPct) ? params.bokehBoostPct : 0, 0, 100) / 100;
+
+    const longestEdge = Math.max(w, h);
+    const maxRadiusPx = clamp(longestEdge * 0.028 * aperture, 1, 36);
+
+    const depthChanged =
+      !hasDepthMap || cachedDepthRef !== depth || cachedDepthW !== depthW || cachedDepthH !== depthH;
+    if (depthChanged) {
+      if (depthW === w && depthH === h && depth.length >= pixelCount) {
+        activeDepthMap = depth;
+      } else {
+        if (!resampledDepthMap) {
+          resampledDepthMap = new Float32Array(pixelCount);
+        }
+        resampleDepthMapInto(depth, depthW, depthH, resampledDepthMap, w, h);
+        activeDepthMap = resampledDepthMap;
+      }
+      cachedDepthRef = depth;
+      cachedDepthW = depthW;
+      cachedDepthH = depthH;
+      hasDepthMap = true;
+      cachedFocusDepth01 = -1;
+    }
+
+    const srcChanged = cachedSrc !== srcRgba;
+    if (srcChanged) {
+      cachedSrc = srcRgba;
+      hasHighlightRamp = false;
+      cachedBokehGain = -1;
+    }
+
+    let activeHighlightWeight: Float32Array | null = null;
+    if (bokehBoost > 0.001) {
+      const bokehGain = bokehBoost * 4.5;
+      if (!highlightWeight) {
+        highlightWeight = new Float32Array(pixelCount);
+      }
+      if (cacheHighlightRamp) {
+        if (!highlightRampSq) {
+          highlightRampSq = new Float32Array(pixelCount);
+        }
+        if (!hasHighlightRamp) {
+          computeHighlightRampSqInto(srcRgba, highlightRampSq, pixelCount);
+          hasHighlightRamp = true;
+          cachedBokehGain = -1;
+        }
+        if (cachedBokehGain !== bokehGain) {
+          for (let i = 0; i < pixelCount; i++) {
+            highlightWeight[i] = 1 + bokehGain * highlightRampSq[i];
+          }
+          cachedBokehGain = bokehGain;
+        }
+      } else if (cachedBokehGain !== bokehGain) {
+        computeHighlightWeightDirectInto(srcRgba, highlightWeight, pixelCount, bokehGain);
+        cachedBokehGain = bokehGain;
+      }
+      activeHighlightWeight = highlightWeight;
+    }
+
+    if (!cocMap) {
+      cocMap = new Float32Array(pixelCount);
+      cachedFocusDepth01 = -1;
+    }
+
+    if (
+      cachedFocusDepth01 !== focusDepth01 ||
+      cachedFocusRange01 !== focusRange01 ||
+      cachedMaxRadiusPx !== maxRadiusPx
+    ) {
+      cachedHasLargeCoc = computeCocMapInto(
+        activeDepthMap!,
+        cocMap,
+        pixelCount,
+        focusDepth01,
+        focusRange01,
+        maxRadiusPx
+      );
+      cachedFocusDepth01 = focusDepth01;
+      cachedFocusRange01 = focusRange01;
+      cachedMaxRadiusPx = maxRadiusPx;
+    }
+
+    const useHalfRes =
+      w >= MIN_HALF_RES_EDGE &&
+      h >= MIN_HALF_RES_EDGE &&
+      maxRadiusPx >= LARGE_COC_THRESHOLD &&
+      cachedHasLargeCoc;
+
+    if (useHalfRes) {
+      ensureHalfBuffers();
+    }
+
+    return {
+      w,
+      h,
+      hw: cachedHw,
+      hh: cachedHh,
+      pixelCount,
+      srcRgba,
+      depthMap: activeDepthMap!,
+      cocMap,
+      highlightWeight: activeHighlightWeight,
+      halfPre: useHalfRes ? halfPre! : EMPTY_F32,
+      halfDepth: useHalfRes ? halfDepth! : EMPTY_F32,
+      halfCoc: useHalfRes ? halfCoc! : EMPTY_F32,
+      halfOutRgba: useHalfRes ? halfOutRgba! : EMPTY_U8,
+      out,
+      useHalfRes,
+      passthrough: false
+    };
+  }
+
+  function render(
+    srcRgba: Uint8ClampedArray,
+    width: number,
+    height: number,
+    depth: Float32Array,
+    depthW: number,
+    depthH: number,
+    params: LensBlurParams,
+    shouldCancel?: () => boolean
+  ): Uint8ClampedArray<ArrayBuffer> {
+    const state = prepare(srcRgba, width, height, depth, depthW, depthH, params);
+    if (state.passthrough) {
+      return state.out;
+    }
+
+    if (state.useHalfRes) {
+      downsampleHalfResStrip(state, 0, state.hh);
+      if (shouldCancel?.()) {
+        return state.out;
+      }
+      gatherHalfResBokehStrip(state, 0, state.hh);
+      if (shouldCancel?.()) {
+        return state.out;
+      }
+    }
+
+    processFullResStrip(state, 0, state.h, shouldCancel);
+    return state.out;
+  }
+
+  return {
+    render,
+    reset,
+    prepare
+  };
+}
+
+/**
+ * Creates a reusable, pure DOM-free Lens Blur rendering context that caches
+ * resampled depth maps, base highlight luminance ramps, CoC maps, half-res
+ * scratch buffers, and the output RGBA buffer across slider adjustments.
+ */
+export function createLensBlurContext(): LensBlurContext {
+  return createLensBlurContextInternal(true);
+}
 
 /**
  * Renders progressive depth-of-field lens blur using a circle-of-confusion gated
@@ -485,120 +1596,81 @@ export function renderDepthLensBlur(
   params: LensBlurParams,
   shouldCancel?: () => boolean
 ): Uint8ClampedArray<ArrayBuffer> {
-  const w = Math.max(1, Math.round(width));
-  const h = Math.max(1, Math.round(height));
-  const pixelCount = w * h;
-  const out = new Uint8ClampedArray(pixelCount * 4);
+  const ctx = createLensBlurContextInternal(false);
+  return ctx.render(srcRgba, width, height, depth, depthW, depthH, params, shouldCancel);
+}
 
-  if (srcRgba.length < pixelCount * 4) {
-    return out;
+/**
+ * Chunked, abort-aware CPU depth-of-field lens blur renderer for Web Workers.
+ * Produces bit-for-bit identical RGBA output to `renderDepthLensBlur` while
+ * yielding between row strips and reporting monotonic progress.
+ */
+export async function renderDepthLensBlurChunked(
+  srcRgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  depth: Float32Array,
+  depthW: number,
+  depthH: number,
+  params: LensBlurParams,
+  options?: LensBlurChunkedOptions
+): Promise<Uint8ClampedArray<ArrayBuffer>> {
+  const { signal, shouldCancel, onProgress } = options ?? {};
+  const checkCancelled = () => {
+    if (signal?.aborted || shouldCancel?.()) {
+      throw createLensBlurAbortError();
+    }
+  };
+
+  checkCancelled();
+
+  const ctx = (options?.context ?? createLensBlurContextInternal(false)) as LensBlurContextInternal;
+  const state = ctx.prepare(srcRgba, width, height, depth, depthW, depthH, params);
+  checkCancelled();
+
+  if (state.passthrough) {
+    onProgress?.(state.h, state.h);
+    return state.out;
   }
 
-  const aperture = clamp(Number.isFinite(params.aperturePct) ? params.aperturePct : 0, 0, 100) / 100;
-  if (aperture <= 0.001) {
-    out.set(srcRgba.subarray(0, pixelCount * 4));
-    return out;
-  }
+  const defaultRowsPerChunk = Math.max(32, Math.min(256, Math.floor(262_144 / Math.max(1, state.w))));
+  const rowsPerChunk = Math.max(1, Math.floor(options?.rowsPerChunk ?? defaultRowsPerChunk));
 
-  const focusDepth01 = clamp(Number.isFinite(params.focusDepthPct) ? params.focusDepthPct : 28, 0, 100) / 100;
-  const focusRange01 = clamp(Number.isFinite(params.focusRangePct) ? params.focusRangePct : 22, 0, 100) / 100;
-  const bokehBoost = clamp(Number.isFinite(params.bokehBoostPct) ? params.bokehBoostPct : 0, 0, 100) / 100;
+  if (state.useHalfRes) {
+    downsampleHalfResStrip(state, 0, state.hh);
+    checkCancelled();
 
-  // Scale max blur radius proportionally to image dimensions so proxy & full-res match visually
-  const longestEdge = Math.max(w, h);
-  const maxRadiusPx = clamp(longestEdge * 0.028 * aperture, 1, 36);
-
-  const depthMap = resampleDepthMap(depth, depthW, depthH, w, h);
-  const cocMap = new Float32Array(pixelCount);
-  const highlightWeight = bokehBoost > 0.001 ? new Float32Array(pixelCount) : null;
-  const bokehGain = bokehBoost * 4.5;
-
-  for (let i = 0; i < pixelCount; i++) {
-    cocMap[i] = computeCircleOfConfusion(depthMap[i], focusDepth01, focusRange01, maxRadiusPx);
-    if (highlightWeight) {
-      const idx = i * 4;
-      const luma = (0.2126 * srcRgba[idx] + 0.7152 * srcRgba[idx + 1] + 0.0722 * srcRgba[idx + 2]) / 255;
-      const hRamp = smoothstep(0.68, 0.98, luma);
-      highlightWeight[i] = 1 + bokehGain * hRamp * hRamp;
+    const halfRowsPerChunk = Math.max(1, Math.ceil(rowsPerChunk / 2));
+    for (let hyStart = 0; hyStart < state.hh; hyStart += halfRowsPerChunk) {
+      checkCancelled();
+      const hyEnd = Math.min(state.hh, hyStart + halfRowsPerChunk);
+      gatherHalfResBokehStrip(state, hyStart, hyEnd);
+      const halfProgressRows = Math.max(1, Math.min(state.h - 1, Math.round((hyEnd / state.hh) * (state.h * 0.5))));
+      onProgress?.(halfProgressRows, state.h);
+      await yieldToEventLoop();
     }
   }
 
-  const maxX = w - 1;
-  const maxY = h - 1;
-  const depthTolerance = 0.045;
+  const fullResBaseProgress = state.useHalfRes ? state.h * 0.5 : 0;
+  const fullResSpan = state.h - fullResBaseProgress;
 
-  for (let y = 0; y < h; y++) {
-    if (shouldCancel && (y & 31) === 0 && shouldCancel()) {
-      break;
+  for (let yStart = 0; yStart < state.h; yStart += rowsPerChunk) {
+    checkCancelled();
+    const yEnd = Math.min(state.h, yStart + rowsPerChunk);
+    const completed = processFullResStrip(state, yStart, yEnd, () => Boolean(signal?.aborted || shouldCancel?.()));
+    if (!completed) {
+      throw createLensBlurAbortError();
     }
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const p = row + x;
-      const idx = p * 4;
-      const centerCoc = cocMap[p];
-
-      if (centerCoc < 0.35) {
-        out[idx] = srcRgba[idx];
-        out[idx + 1] = srcRgba[idx + 1];
-        out[idx + 2] = srcRgba[idx + 2];
-        out[idx + 3] = srcRgba[idx + 3];
-        continue;
-      }
-
-      const centerDepth = depthMap[p];
-      const taps =
-        centerCoc < 2.2
-          ? SMALL_DISC_TAPS
-          : centerCoc < 6.5
-            ? MEDIUM_DISC_TAPS
-            : LARGE_DISC_TAPS;
-
-      const centerBoost = highlightWeight && centerCoc > 0.5 ? highlightWeight[p] : 1;
-      let sumR = srcRgba[idx] * centerBoost;
-      let sumG = srcRgba[idx + 1] * centerBoost;
-      let sumB = srcRgba[idx + 2] * centerBoost;
-      let sumW = centerBoost;
-
-      for (let t = 0; t < taps.length; t++) {
-        const tap = taps[t];
-        const sx = Math.round(x + tap.dx * centerCoc);
-        const sy = Math.round(y + tap.dy * centerCoc);
-        const cx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
-        const cy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
-        const q = cy * w + cx;
-
-        const sampleDepth = depthMap[q];
-        const sampleCoc = cocMap[q];
-
-        // Suppress sharp foreground color bleeding onto blurred backgrounds:
-        // If the neighbor is significantly closer to the camera than the center pixel
-        // AND is sharper (smaller CoC), gate its weight down toward 0.
-        let weight = 1;
-        if (sampleDepth < centerDepth - depthTolerance) {
-          const cocRatio = sampleCoc / Math.max(0.5, centerCoc);
-          weight = smoothstep(0.25, 0.85, cocRatio);
-        }
-
-        if (weight <= 0.001) continue;
-
-        if (highlightWeight && sampleCoc > 0.5) {
-          weight *= highlightWeight[q];
-        }
-
-        const qIdx = q * 4;
-        sumR += srcRgba[qIdx] * weight;
-        sumG += srcRgba[qIdx + 1] * weight;
-        sumB += srcRgba[qIdx + 2] * weight;
-        sumW += weight;
-      }
-
-      const invW = 1 / Math.max(1e-6, sumW);
-      out[idx] = clamp(Math.round(sumR * invW), 0, 255);
-      out[idx + 1] = clamp(Math.round(sumG * invW), 0, 255);
-      out[idx + 2] = clamp(Math.round(sumB * invW), 0, 255);
-      out[idx + 3] = srcRgba[idx + 3];
+    const reportedRows =
+      yEnd >= state.h
+        ? state.h
+        : Math.max(1, Math.min(state.h - 1, Math.round(fullResBaseProgress + (yEnd / state.h) * fullResSpan)));
+    onProgress?.(reportedRows, state.h);
+    if (yEnd < state.h) {
+      await yieldToEventLoop();
     }
   }
 
-  return out;
+  checkCancelled();
+  return state.out;
 }
