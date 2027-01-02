@@ -206,6 +206,77 @@ describe("inspectWorkspaceDraft", () => {
     expect(enhanceDraft?.kind).toBe("comparison");
     expect(enhanceDraft?.title).toContain("Enhance");
   });
+
+  it("detects uncommitted Color & Tone adjustments in edit workspace with singular and plural counts", () => {
+    const singleDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasColorAdjustments: true,
+        modifiedAdjustmentCount: 1
+      })
+    );
+    expect(singleDraft).not.toBeNull();
+    expect(singleDraft?.kind).toBe("color");
+    expect(singleDraft?.title).toBe("Uncommitted Color & Tone edits");
+    expect(singleDraft?.description).toContain("1 uncommitted color adjustment.");
+    expect(singleDraft?.canApply).toBe(true);
+
+    const multiDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasColorAdjustments: true,
+        modifiedAdjustmentCount: 3
+      })
+    );
+    expect(multiDraft).not.toBeNull();
+    expect(multiDraft?.kind).toBe("color");
+    expect(multiDraft?.description).toContain("3 uncommitted color adjustments.");
+    expect(multiDraft?.canApply).toBe(true);
+
+    const fallbackDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasColorAdjustments: true,
+        modifiedAdjustmentCount: 0
+      })
+    );
+    expect(fallbackDraft).not.toBeNull();
+    expect(fallbackDraft?.kind).toBe("color");
+    expect(fallbackDraft?.description).toContain("uncommitted Color & Tone adjustments");
+    expect(fallbackDraft?.canApply).toBe(true);
+
+    expect(
+      inspectWorkspaceDraft(
+        baseInput({
+          workspace: "restore",
+          hasColorAdjustments: true,
+          modifiedAdjustmentCount: 2
+        })
+      )
+    ).toBeNull();
+  });
+
+  it("prioritizes canvas drafts over Color & Tone adjustments", () => {
+    const cropDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasCropSelection: true,
+        hasColorAdjustments: true,
+        modifiedAdjustmentCount: 2
+      })
+    );
+    expect(cropDraft?.kind).toBe("crop");
+
+    const overlayDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        overlayCount: 1,
+        hasColorAdjustments: true,
+        modifiedAdjustmentCount: 2
+      })
+    );
+    expect(overlayDraft?.kind).toBe("overlay");
+  });
 });
 
 describe("getWorkspaceReadyMessage & getWorkspaceTabLabel", () => {
