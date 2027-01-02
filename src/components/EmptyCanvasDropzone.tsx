@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { ChangeEvent, FormEvent, KeyboardEvent, MouseEvent } from "react";
+import type { ChangeEvent, KeyboardEvent, MouseEvent, SubmitEvent } from "react";
 import type { SampleImage } from "../data/sampleImages";
 import type { WorkspaceTab } from "../types/document";
 import { formatPrimaryShortcut } from "../utils/platform";
@@ -70,7 +70,7 @@ export function EmptyCanvasDropzone({
     }
   }
 
-  function handleUrlSubmit(e: FormEvent<HTMLFormElement>) {
+  function handleUrlSubmit(e: SubmitEvent<HTMLFormElement>) {
     e.preventDefault();
     const trimmed = urlValue.trim();
     if (!trimmed || isBusy) return;
