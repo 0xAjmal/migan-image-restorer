@@ -120,6 +120,7 @@
   --target-min-size: 24px;
   --stage-zoom: 1;
   --status-toast-duration: 5000ms;
+  --mobile-action-bar-height: 0px;
 
   font-family: 'DM Sans', sans-serif;
   color: var(--text-primary);
@@ -2042,7 +2043,9 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .upscale-fallback-btn { align-self: flex-start; }
 
 @media (max-width: 760px) {
-  .app-shell { padding: 0 8px 88px; }
+  :root { --mobile-action-bar-height: 76px; }
+  html { scroll-padding-bottom: calc(var(--mobile-action-bar-height, 76px) + 16px); }
+  .app-shell { padding: 0 8px calc(var(--mobile-action-bar-height, 76px) + 24px); }
   .topbar { min-height: 0; padding: 6px 0; gap: 6px 8px; }
   .brand-logo { width: 26px; height: 26px; border-radius: 7px; }
   .brand span { display: none; }
@@ -2074,7 +2077,6 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   .studio-body--empty .empty-state { position: static; inset: auto; width: 100%; overflow: visible; }
   .base-canvas, .preview-canvas, .overlay-canvas, .result-image { max-height: clamp(220px, calc(42vh - 20px), 340px); }
   .insp-actions { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border-control); background: var(--surface-panel); box-shadow: var(--shadow-modal); }
-  .batch-inspector { padding-bottom: calc(120px + env(safe-area-inset-bottom, 0px)); }
   .empty-state-inner { gap: 16px; }
   .empty-dropzone-card { padding: 20px 16px; }
   .empty-url-form { margin-top: -6px; }

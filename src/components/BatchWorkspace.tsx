@@ -4,6 +4,7 @@ import {
   ExportOptionsFields,
   useAvifEncoderBackend
 } from "./ExportOptionsFields";
+import { InspectorActions } from "./InspectorActions";
 import { SrOnly } from "./SrOnly";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
@@ -2925,7 +2926,7 @@ export function BatchWorkspace({
         </div>
 
         {/* Sticky Bottom Batch Actions */}
-        <div className="insp-actions batch-actions">
+        <InspectorActions className="batch-actions">
           {running ? (
             <button type="button" className="subtle full-btn batch-cancel-btn" onClick={onCancelBatch}>
               ✕ Cancel
@@ -2956,7 +2957,7 @@ export function BatchWorkspace({
               ? "Download ZIP (re-run outdated first)"
               : `Download ZIP (${includedCompletedCount} selected)`}
           </button>
-        </div>
+        </InspectorActions>
       </aside>
     </div>
   );

@@ -377,7 +377,10 @@ describe("BatchWorkspace step button target size and responsive wrapping", () =>
     expect(scrollRule).toMatch(/padding-bottom\s*:\s*4px/);
 
     expect(styleCss).toMatch(
-      /@media\s*\(\s*max-width\s*:\s*760px\s*\)\s*\{[\s\S]*?\.batch-inspector\s*\{[^}]*padding-bottom\s*:\s*calc\(120px\s*\+\s*env\(safe-area-inset-bottom,\s*0px\)\)/
+      /@media\s*\(\s*max-width\s*:\s*760px\s*\)\s*\{[\s\S]*?\.app-shell\s*\{[^}]*padding\s*:\s*0\s+8px\s+calc\(var\(--mobile-action-bar-height,\s*76px\)\s*\+\s*24px\)/
+    );
+    expect(styleCss).not.toMatch(
+      /@media\s*\(\s*max-width\s*:\s*760px\s*\)\s*\{[\s\S]*?\.batch-inspector\s*\{[^}]*padding-bottom\s*:\s*calc\(120px/
     );
   });
 });
