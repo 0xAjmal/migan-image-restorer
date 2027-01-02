@@ -324,6 +324,7 @@ import {
   type CutoutDropShadowStyle,
   type CutoutGradientType,
   type CutoutOutlineOptions,
+  type CutoutPostProcessOptions,
   type CutoutPreviewContext,
   type CutoutTransformOptions,
   type CutoutTrimOptions,
@@ -13254,6 +13255,15 @@ export default function App() {
   }
 
   function runCutoutTask(
+    payload: { type: "cutout"; postProcess: CutoutPostProcessOptions; [key: string]: unknown },
+    transfer: Transferable[],
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (pct: number, label: string) => void;
+      onStatus?: (msg: string) => void;
+    }
+  ): Promise<{ rgba: ArrayBuffer; width: number; height: number; engine: Engine }>;
+  function runCutoutTask(
     payload: Record<string, unknown>,
     transfer: Transferable[],
     options?: {
@@ -13261,14 +13271,24 @@ export default function App() {
       onProgress?: (pct: number, label: string) => void;
       onStatus?: (msg: string) => void;
     }
-  ): Promise<{ alpha: ArrayBuffer; width: number; height: number; engine: Engine }> {
+  ): Promise<{ alpha: ArrayBuffer; rgba?: ArrayBuffer; width: number; height: number; engine: Engine }>;
+  function runCutoutTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[],
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (pct: number, label: string) => void;
+      onStatus?: (msg: string) => void;
+    }
+  ): Promise<{ alpha?: ArrayBuffer; rgba?: ArrayBuffer; width: number; height: number; engine: Engine }> {
     return runInferenceTask(payload, transfer, options, {
       downloadLabelPrefix: "Downloading cutout model",
       handleTileProgress: false,
       extractResult: (msg) => {
         if (msg.type !== "cutoutResult") return undefined;
         return {
-          alpha: msg.alpha as ArrayBuffer,
+          ...(msg.alpha !== undefined ? { alpha: msg.alpha as ArrayBuffer } : {}),
+          ...(msg.rgba !== undefined ? { rgba: msg.rgba as ArrayBuffer } : {}),
           width: Number(msg.width),
           height: Number(msg.height),
           engine: msg.engine as Engine
@@ -14125,9 +14145,17 @@ export default function App() {
     const ortPath = new URL("ort/", window.location.href).href;
     const runner = new BatchQueueRunner({
       decodeFile: decodeFileToCanvas,
-      runCutoutWorker: ({ width, height, imageRgba, signal, onProgress }) =>
+      runCutoutWorker: ({ width, height, imageRgba, postProcess, signal, onProgress }) =>
         runCutoutTask(
-          { type: "cutout", ortPath, engine: activeEngine, width, height, imageRgba },
+          {
+            type: "cutout",
+            ortPath,
+            engine: activeEngine,
+            width,
+            height,
+            imageRgba,
+            ...(postProcess ? { postProcess } : {})
+          },
           [imageRgba],
           {
             signal,
