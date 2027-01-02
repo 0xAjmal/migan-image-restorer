@@ -3,7 +3,11 @@ import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GenerateHistoryItem } from "../utils/generateHistory";
-import { MINIT2I_ASSETS, MINIT2I_HF_REPO } from "../utils/minit2iConfig";
+import {
+  MINIT2I_ASSETS,
+  MINIT2I_HF_REPO,
+  MINIT2I_STEPS
+} from "../utils/minit2iConfig";
 import {
   MODEL_CACHE_NAME,
   MODEL_CATALOG,
@@ -12,14 +16,31 @@ import {
 import {
   DL2_ASSETS,
   DL2_HF_REPO,
+  DL2_SCHEDULER,
   GENERATE_STYLE_PRESETS,
   hasStyleInPrompt,
   toggleStyleInPrompt
 } from "../utils/dreamlite2Config";
 import {
+  applyReuseHistoryItem,
+  buildGenerationPngMetadata,
+  createInitialSeedState,
+  embedGeneratedPngMetadata,
+  getFocusProgressMode,
+  getFocusReturnTooltip,
+  getGridModeLabel,
+  resolveSeedStateForRun,
+  resolveViewModeOnHistorySelect,
+  rollRandomSeed,
+  selectCanvasHeaderInfo,
+  toggleSeedMode,
+  updateSeedInput
+} from "../utils/generateState";
+import {
   crc32,
   embedPngTextChunks,
-  formatAutomatic1111Parameters
+  formatAutomatic1111Parameters,
+  readPngTextChunks
 } from "../utils/pngMetadata";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import {
@@ -120,6 +141,8 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("First run downloads ~314 MB and caches locally.");
     expect(html).toContain("Technical details");
     expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain("MeanFlow graph");
+    expect(html).toContain("generate-studio-body--idle");
     expect(html).toContain("Pine Greenhouse");
     expect(html).toContain("Sunset Lighthouse");
     expect(html).toContain("Lavender Teacup");
@@ -745,6 +768,231 @@ describe("GenerateWorkspace PNG parameter import and history reuse", () => {
   });
 });
 
+describe("generateState pure transitions and selectors", () => {
+  it("locks seed on Random and uses that exact seed on the next run", () => {
+    const initial = createInitialSeedState(42);
+    expect(initial).toEqual({ seedInput: "42", mode: "auto" });
+
+    const rolled = rollRandomSeed(() => 0.314159);
+    expect(rolled).toEqual({ seedInput: "314159", mode: "locked" });
+
+    const runResult = resolveSeedStateForRun(rolled, () => 0.999999);
+    expect(runResult.runSeed).toBe(314159);
+    expect(runResult.nextState).toEqual({ seedInput: "314159", mode: "locked" });
+  });
+
+  it("clears seed input to Auto mode without locking 0, and locks valid non-negative integers", () => {
+    const cleared = updateSeedInput("");
+    expect(cleared).toEqual({ seedInput: "", mode: "auto" });
+
+    const whitespaceCleared = updateSeedInput("   ");
+    expect(whitespaceCleared).toEqual({ seedInput: "", mode: "auto" });
+
+    const autoRun = resolveSeedStateForRun(cleared, () => 0.54321);
+    expect(autoRun.runSeed).toBe(543210);
+    expect(autoRun.nextState).toEqual({ seedInput: "543210", mode: "auto" });
+
+    const explicitZero = updateSeedInput("0");
+    expect(explicitZero).toEqual({ seedInput: "0", mode: "locked" });
+
+    const typed = updateSeedInput("88421");
+    expect(typed).toEqual({ seedInput: "88421", mode: "locked" });
+
+    const unlocked = toggleSeedMode(typed);
+    expect(unlocked).toEqual({ seedInput: "88421", mode: "auto" });
+
+    const relockedFromEmpty = toggleSeedMode({ seedInput: "", mode: "auto" }, () => 0.2);
+    expect(relockedFromEmpty).toEqual({ seedInput: "200000", mode: "locked" });
+  });
+
+  it("restores prompt, seed, locked mode, and modelUsed on Reuse", () => {
+    const startState = {
+      prompt: "old prompt",
+      seedState: { seedInput: "10", mode: "auto" as const },
+      model: "minit2i" as const
+    };
+
+    const reusedDl2 = applyReuseHistoryItem(startState, {
+      prompt: "sunset lighthouse, cinematic",
+      seed: 777123,
+      modelUsed: "dreamlite2"
+    });
+    expect(reusedDl2).toEqual({
+      prompt: "sunset lighthouse, cinematic",
+      seedState: { seedInput: "777123", mode: "locked" },
+      model: "dreamlite2"
+    });
+
+    const reusedMini = applyReuseHistoryItem(reusedDl2, {
+      prompt: "aurora corgi",
+      seed: 9001,
+      modelUsed: "minit2i"
+    });
+    expect(reusedMini).toEqual({
+      prompt: "aurora corgi",
+      seedState: { seedInput: "9001", mode: "locked" },
+      model: "minit2i"
+    });
+  });
+
+  it("derives canvas header from selectedItem, then activeBatch, then inspector form state", () => {
+    const displayedDl2Header = selectCanvasHeaderInfo({
+      selectedItem: {
+        modelUsed: "dreamlite2",
+        width: 512,
+        height: 512,
+        steps: DL2_SCHEDULER.steps
+      },
+      running: false,
+      activeBatch: null,
+      inspectorModel: "minit2i"
+    });
+    expect(displayedDl2Header.model).toBe("dreamlite2");
+    expect(displayedDl2Header.title).toBe("GENERATE · 512×512");
+    expect(displayedDl2Header.metaText).toBe("512 × 512 · Alternate Local Model · On-device");
+
+    const firstRunHeader = selectCanvasHeaderInfo({
+      selectedItem: null,
+      running: true,
+      activeBatch: {
+        model: "minit2i",
+        steps: MINIT2I_STEPS,
+        total: 4
+      },
+      inspectorModel: "dreamlite2"
+    });
+    expect(firstRunHeader.model).toBe("minit2i");
+    expect(firstRunHeader.title).toBe("GENERATE · 512×512");
+    expect(firstRunHeader.metaText).toBe("512 × 512 · Fast Local Model · On-device");
+
+    const emptyCanvasHeader = selectCanvasHeaderInfo({
+      selectedItem: null,
+      running: false,
+      activeBatch: null,
+      inspectorModel: "dreamlite2"
+    });
+    expect(emptyCanvasHeader.model).toBe("dreamlite2");
+    expect(emptyCanvasHeader.title).toBe("GENERATE · 512×512");
+    expect(emptyCanvasHeader.metaText).toBe("512 × 512 · Alternate Local Model · On-device");
+  });
+
+  it("shares grid labels and Focus tooltips for 2-variation and 4-variation batches", () => {
+    expect(getGridModeLabel(2)).toBe("1×2 Grid");
+    expect(getFocusReturnTooltip(2)).toBe("Click to return to 1×2 Grid");
+    expect(getGridModeLabel(4)).toBe("2×2 Grid");
+    expect(getFocusReturnTooltip(4)).toBe("Click to return to 2×2 Grid");
+
+    const twoBatch = makeBatchHistory(2, "batch-two", 100);
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        engine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={twoBatch}
+        initialVariations={2}
+      />
+    );
+    expect(html).toContain(">1×2 Grid</button>");
+  });
+
+  it("uses compact banner in Focus mode when running with a selected image and overlay only when empty", () => {
+    expect(getFocusProgressMode(false, false)).toBe("none");
+    expect(getFocusProgressMode(false, true)).toBe("none");
+    expect(getFocusProgressMode(true, true)).toBe("banner");
+    expect(getFocusProgressMode(true, false)).toBe("overlay");
+  });
+
+  it("preserves Grid mode when switching to another multi-variation batch and switches to Focus for single-item batches", () => {
+    const batchA = makeBatchHistory(4, "batch-a", 10);
+    const batchB = makeBatchHistory(2, "batch-b", 20);
+    const batchSingle = makeBatchHistory(1, "batch-single", 30);
+    const history = [...batchSingle, ...batchB, ...batchA];
+
+    expect(
+      resolveViewModeOnHistorySelect({
+        currentViewMode: "grid",
+        activeBatchId: "batch-a",
+        selectedItem: batchB[0],
+        history
+      })
+    ).toBe("grid");
+
+    expect(
+      resolveViewModeOnHistorySelect({
+        currentViewMode: "grid",
+        activeBatchId: "batch-a",
+        selectedItem: batchSingle[0],
+        history
+      })
+    ).toBe("focus");
+
+    expect(
+      resolveViewModeOnHistorySelect({
+        currentViewMode: "focus",
+        activeBatchId: "batch-a",
+        selectedItem: batchB[0],
+        history
+      })
+    ).toBe("focus");
+  });
+
+  it("embeds Automatic1111 parameters metadata at encode time and falls back to raw blob on failure", async () => {
+    const rawPng = buildMinimalPng();
+    const rawBlob = new Blob([rawPng.buffer as ArrayBuffer], { type: "image/png" });
+
+    const embeddedBlob = await embedGeneratedPngMetadata(rawBlob, {
+      prompt: "a futuristic greenhouse inside a misty pine forest, photorealistic",
+      steps: DL2_SCHEDULER.steps,
+      seed: 482917,
+      width: 512,
+      height: 512,
+      modelUsed: "dreamlite2"
+    });
+
+    // Download, Copy, and Handoff all consume this exact blob without re-encoding
+    const handoffFile = new File([embeddedBlob], "dreamlite2-482917.png", { type: "image/png" });
+    const blobBytes = new Uint8Array(await embeddedBlob.arrayBuffer());
+    const fileBytes = new Uint8Array(await handoffFile.arrayBuffer());
+    expect(fileBytes).toEqual(blobBytes);
+
+    const chunks = readPngTextChunks(blobBytes);
+    expect(chunks.parameters).toBe(
+      `a futuristic greenhouse inside a misty pine forest, photorealistic\nSteps: 4, Seed: 482917, Size: 512x512, Model: ${DL2_HF_REPO}`
+    );
+
+    const miniMeta = buildGenerationPngMetadata({
+      prompt: "aurora corgi",
+      seed: 99,
+      width: 512,
+      height: 512,
+      modelUsed: "minit2i"
+    });
+    expect(miniMeta).toEqual({
+      prompt: "aurora corgi",
+      steps: MINIT2I_STEPS,
+      seed: 99,
+      width: 512,
+      height: 512,
+      model: MINIT2I_HF_REPO
+    });
+
+    const fallbackBlob = await embedGeneratedPngMetadata(
+      rawBlob,
+      {
+        prompt: "fallback test",
+        steps: 4,
+        seed: 1,
+        width: 512,
+        height: 512,
+        modelUsed: "minit2i"
+      },
+      async () => {
+        throw new Error("encode metadata failed");
+      }
+    );
+    expect(fallbackBlob).toBe(rawBlob);
+  });
+});
+
 describe("GenerateWorkspace error recovery and WebGPU capability checks", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -950,7 +1198,9 @@ describe("GenerateWorkspace accessibility semantics", () => {
       <GenerateWorkspace engine="wasm" onHandoffToWorkspace={() => {}} />
     );
 
-    expect(html).toContain('<div class="studio-body">');
+    expect(html).toContain(
+      '<div class="studio-body generate-studio-body generate-studio-body--idle">'
+    );
     expect(html).not.toContain('role="main"');
     expect(html).not.toContain('aria-label="Text-to-Image Generator"');
   });

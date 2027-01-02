@@ -35,7 +35,6 @@ function makeItem(id: string, name: string): CollageWorkspaceItem {
 
 const baseProps = {
   options: DEFAULT_COLLAGE_OPTIONS,
-  exporting: false,
   getProxySource: () => null,
   onAddFiles: () => {},
   onRemoveItem: () => {},
@@ -43,8 +42,7 @@ const baseProps = {
   onSwapItems: () => {},
   onUpdateItem: () => {},
   onOptionsChange: () => {},
-  onOpenFilePicker: () => {},
-  onExportCollage: () => {}
+  onOpenFilePicker: () => {}
 };
 
 describe("CollageWorkspace", () => {
@@ -53,7 +51,6 @@ describe("CollageWorkspace", () => {
       <CollageWorkspace
         items={[]}
         options={DEFAULT_COLLAGE_OPTIONS}
-        exporting={false}
         getProxySource={() => null}
         onAddFiles={vi.fn()}
         onRemoveItem={vi.fn()}
@@ -62,7 +59,6 @@ describe("CollageWorkspace", () => {
         onUpdateItem={vi.fn()}
         onOptionsChange={vi.fn()}
         onOpenFilePicker={vi.fn()}
-        onExportCollage={vi.fn()}
       />
     );
 
@@ -75,7 +71,6 @@ describe("CollageWorkspace", () => {
       <CollageWorkspace
         items={items}
         options={{ ...DEFAULT_COLLAGE_OPTIONS, preset: "2x2" }}
-        exporting={false}
         getProxySource={() => null}
         onAddFiles={vi.fn()}
         onRemoveItem={vi.fn()}
@@ -84,7 +79,6 @@ describe("CollageWorkspace", () => {
         onUpdateItem={vi.fn()}
         onOptionsChange={vi.fn()}
         onOpenFilePicker={vi.fn()}
-        onExportCollage={vi.fn()}
       />
     );
 
@@ -108,7 +102,6 @@ describe("CollageWorkspace", () => {
       <CollageWorkspace
         items={items}
         options={{ ...DEFAULT_COLLAGE_OPTIONS, preset: "2x2" }}
-        exporting={false}
         getProxySource={() => null}
         onAddFiles={vi.fn()}
         onRemoveItem={vi.fn()}
@@ -117,7 +110,6 @@ describe("CollageWorkspace", () => {
         onUpdateItem={vi.fn()}
         onOptionsChange={vi.fn()}
         onOpenFilePicker={vi.fn()}
-        onExportCollage={vi.fn()}
       />
     );
 
