@@ -3,10 +3,15 @@ import type { InferenceErrorCode, InferenceOperation } from "../types/inference"
 import { applySharpenAndGrainChunked } from "../utils/compositing";
 import { HealCancelledError, poissonHealRoiChunked, type HealBlendMode } from "../utils/healing";
 import {
+  applyAlphaMatteToRgba,
+  compositeCutoutResult,
+  decontaminateForegroundRgba,
   hasTransparency,
+  refineAlphaMatte,
   resizeAlphaFloat32ToUint8,
   resizeRgbaToRgbNchwFloat32,
-  sampleUpscaledAlpha
+  sampleUpscaledAlpha,
+  type CutoutPostProcessOptions
 } from "../utils/cutout";
 import {
   clearAllCachedModels,
@@ -376,6 +381,7 @@ interface CutoutRequest {
   width: number;
   height: number;
   imageRgba: ArrayBuffer;
+  postProcess?: CutoutPostProcessOptions;
   sessionCreateTimeoutMs?: number;
   inferenceTimeoutMs?: number;
 }
@@ -2297,6 +2303,71 @@ async function handleCutout(msg: CutoutRequest, onEngineResolved?: (engine: Engi
     const matteW = Number(outTensor.dims[3]);
     const rawMatte = outTensor.data as Float32Array;
     const fullAlpha = resizeAlphaFloat32ToUint8(rawMatte, matteW, matteH, w, h);
+
+    if (msg.postProcess) {
+      const {
+        threshold,
+        feather,
+        shiftEdge = 0,
+        decontaminate = 0,
+        outline,
+        trimToSubject
+      } = msg.postProcess;
+
+      throwIfCancelled(requestId);
+      const refinedMatte = refineAlphaMatte(
+        fullAlpha,
+        w,
+        h,
+        threshold,
+        feather,
+        undefined,
+        shiftEdge
+      );
+
+      throwIfCancelled(requestId);
+      const fgRgba =
+        decontaminate > 0
+          ? decontaminateForegroundRgba(srcRgba, refinedMatte, w, h, decontaminate)
+          : srcRgba;
+
+      throwIfCancelled(requestId);
+      const outlineActive = Boolean(
+        outline && outline.enabled && outline.width > 0 && outline.opacity > 0
+      );
+      const trimActive = Boolean(trimToSubject && trimToSubject.enabled);
+
+      let outRgba: Uint8ClampedArray;
+      let outWidth = w;
+      let outHeight = h;
+
+      if (outlineActive || trimActive) {
+        const composited = compositeCutoutResult(fgRgba, refinedMatte, w, h, {
+          backdrop: { mode: "transparent" },
+          outline: outlineActive ? outline : undefined,
+          trim: trimActive ? trimToSubject : undefined
+        });
+        outRgba = composited.rgba;
+        outWidth = composited.width;
+        outHeight = composited.height;
+      } else {
+        outRgba = applyAlphaMatteToRgba(fgRgba, refinedMatte);
+      }
+
+      throwIfCancelled(requestId);
+      self.postMessage(
+        {
+          type: "cutoutResult",
+          requestId,
+          rgba: outRgba.buffer,
+          width: outWidth,
+          height: outHeight,
+          engine: effectiveEngine
+        },
+        { transfer: [outRgba.buffer] }
+      );
+      return;
+    }
 
     throwIfCancelled(requestId);
     self.postMessage(

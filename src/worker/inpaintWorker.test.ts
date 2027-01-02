@@ -627,10 +627,17 @@ describe("inpaintWorker LRU session cache integration", () => {
   function makeCutoutMsg(
     requestId: number,
     engine: "webgpu" | "wasm" = "webgpu",
-    extras?: { inferenceTimeoutMs?: number; sessionCreateTimeoutMs?: number }
+    extras?: {
+      width?: number;
+      height?: number;
+      imageRgba?: ArrayBuffer;
+      postProcess?: import("../utils/cutout").CutoutPostProcessOptions;
+      inferenceTimeoutMs?: number;
+      sessionCreateTimeoutMs?: number;
+    }
   ) {
-    const w = 8;
-    const h = 8;
+    const w = extras?.width ?? 8;
+    const h = extras?.height ?? 8;
     return {
       type: "cutout" as const,
       requestId,
@@ -638,8 +645,14 @@ describe("inpaintWorker LRU session cache integration", () => {
       engine,
       width: w,
       height: h,
-      imageRgba: new Uint8ClampedArray(w * h * 4).buffer,
-      ...extras
+      imageRgba: extras?.imageRgba ?? new Uint8ClampedArray(w * h * 4).buffer,
+      ...(extras?.postProcess ? { postProcess: extras.postProcess } : {}),
+      ...(extras?.inferenceTimeoutMs !== undefined
+        ? { inferenceTimeoutMs: extras.inferenceTimeoutMs }
+        : {}),
+      ...(extras?.sessionCreateTimeoutMs !== undefined
+        ? { sessionCreateTimeoutMs: extras.sessionCreateTimeoutMs }
+        : {})
     };
   }
 
@@ -1933,6 +1946,266 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(postedMessages.some(m => m.requestId === 206 && m.type === "cancelled")).toBe(true);
     expect(postedMessages.some(m => m.requestId === 206 && m.type === "cutoutResult")).toBe(false);
     expect(postedMessages.some(m => m.requestId === 206 && m.type === "error")).toBe(false);
+  });
+
+  it("keeps handleCutout backward-compatible without postProcess and transfers alpha buffer", async () => {
+    await loadWorker({ webgpuAvailable: false });
+
+    await dispatch(makeCutoutMsg(207, "wasm"));
+
+    const resultCall = workerSelf.postMessage.mock.calls.find(
+      ([msg]) => msg.requestId === 207 && msg.type === "cutoutResult"
+    );
+    expect(resultCall).toBeDefined();
+    const [resultMsg, transferOpts] = resultCall!;
+    expect(resultMsg.alpha).toBeInstanceOf(ArrayBuffer);
+    expect(resultMsg.rgba).toBeUndefined();
+    expect(resultMsg.width).toBe(8);
+    expect(resultMsg.height).toBe(8);
+    expect(resultMsg.engine).toBe("wasm");
+    expect(transferOpts).toEqual({ transfer: [resultMsg.alpha] });
+  });
+
+  it("runs cutout post-processing inside handleCutout with bit-for-bit RGBA parity and transferable output", async () => {
+    const cutoutUtils = await import("../utils/cutout");
+    await loadWorker({ webgpuAvailable: false });
+
+    const w = 16;
+    const h = 16;
+    // Build a deterministic 16x16 synthetic image with foreground (warm red) and background (cool blue)
+    const srcPixels = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const inSubject = x >= 5 && x <= 10 && y >= 5 && y <= 10;
+        const onEdge = !inSubject && x >= 4 && x <= 11 && y >= 4 && y <= 11;
+        srcPixels[idx] = inSubject ? 220 : onEdge ? 140 : 30;
+        srcPixels[idx + 1] = inSubject ? 70 : onEdge ? 110 : 80;
+        srcPixels[idx + 2] = inSubject ? 50 : onEdge ? 160 : 210;
+        srcPixels[idx + 3] = 255;
+      }
+    }
+
+    // Build a deterministic 16x16 float32 matte with soft transition around the subject
+    const rawMatte = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (x >= 5 && x <= 10 && y >= 5 && y <= 10) {
+          rawMatte[y * w + x] = 0.98;
+        } else if (x >= 4 && x <= 11 && y >= 4 && y <= 11) {
+          rawMatte[y * w + x] = 0.52;
+        } else {
+          rawMatte[y * w + x] = 0.04;
+        }
+      }
+    }
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.includes("cutout")) {
+        session.run.mockImplementation(async () => ({
+          output: {
+            type: "float32",
+            dims: [1, 1, h, w],
+            data: new Float32Array(rawMatte),
+            dispose: vi.fn()
+          }
+        }));
+      }
+      return session;
+    });
+
+    const recipes: Array<{ name: string; postProcess: import("../utils/cutout").CutoutPostProcessOptions }> = [
+      {
+        name: "default",
+        postProcess: { threshold: 50, feather: 1 }
+      },
+      {
+        name: "edge-shifted",
+        postProcess: { threshold: 50, feather: 0, shiftEdge: 2 }
+      },
+      {
+        name: "decontaminated",
+        postProcess: { threshold: 50, feather: 1, shiftEdge: 1, decontaminate: 85 }
+      },
+      {
+        name: "outlined",
+        postProcess: {
+          threshold: 50,
+          feather: 0,
+          outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+        }
+      },
+      {
+        name: "trimmed",
+        postProcess: {
+          threshold: 50,
+          feather: 0,
+          outline: { enabled: true, width: 2, color: "#22aaee", opacity: 100 },
+          trimToSubject: { enabled: true, padding: 2 }
+        }
+      }
+    ];
+
+    const fullAlphaRef = cutoutUtils.resizeAlphaFloat32ToUint8(rawMatte, w, h, w, h);
+
+    for (let i = 0; i < recipes.length; i++) {
+      const { postProcess } = recipes[i];
+      const reqId = 220 + i;
+
+      await dispatch(
+        makeCutoutMsg(reqId, "wasm", {
+          width: w,
+          height: h,
+          imageRgba: srcPixels.buffer.slice(0),
+          postProcess
+        })
+      );
+
+      const resultCall = workerSelf.postMessage.mock.calls.find(
+        ([msg]) => msg.requestId === reqId && msg.type === "cutoutResult"
+      );
+      expect(resultCall).toBeDefined();
+      const [resultMsg, transferOpts] = resultCall!;
+      expect(resultMsg.rgba).toBeInstanceOf(ArrayBuffer);
+      expect(resultMsg.alpha).toBeUndefined();
+      expect(transferOpts).toEqual({ transfer: [resultMsg.rgba] });
+
+      // Compute reference output via main-thread cutout.ts helpers
+      const refined = cutoutUtils.refineAlphaMatte(
+        fullAlphaRef,
+        w,
+        h,
+        postProcess.threshold,
+        postProcess.feather,
+        undefined,
+        postProcess.shiftEdge ?? 0
+      );
+      const fg =
+        (postProcess.decontaminate ?? 0) > 0
+          ? cutoutUtils.decontaminateForegroundRgba(srcPixels, refined, w, h, postProcess.decontaminate!)
+          : srcPixels;
+      const outlineActive = Boolean(
+        postProcess.outline &&
+          postProcess.outline.enabled &&
+          postProcess.outline.width > 0 &&
+          postProcess.outline.opacity > 0
+      );
+      const trimActive = Boolean(postProcess.trimToSubject && postProcess.trimToSubject.enabled);
+
+      let expectedRgba: Uint8ClampedArray;
+      let expectedW = w;
+      let expectedH = h;
+      if (outlineActive || trimActive) {
+        const composited = cutoutUtils.compositeCutoutResult(fg, refined, w, h, {
+          backdrop: { mode: "transparent" },
+          outline: outlineActive ? postProcess.outline : undefined,
+          trim: trimActive ? postProcess.trimToSubject : undefined
+        });
+        expectedRgba = composited.rgba;
+        expectedW = composited.width;
+        expectedH = composited.height;
+      } else {
+        expectedRgba = cutoutUtils.applyAlphaMatteToRgba(fg, refined);
+      }
+
+      expect(resultMsg.width).toBe(expectedW);
+      expect(resultMsg.height).toBe(expectedH);
+      expect(Array.from(new Uint8ClampedArray(resultMsg.rgba as ArrayBuffer))).toEqual(
+        Array.from(expectedRgba)
+      );
+    }
+  });
+
+  it("aborts handleCutout cleanly between post-processing stages when cancelled", async () => {
+    const actualCutout = await vi.importActual<typeof import("../utils/cutout")>("../utils/cutout");
+    let cancelOnStage: "afterRefine" | "afterDecontaminate" = "afterRefine";
+    let activeReqId = 0;
+
+    const refineSpy = vi.fn((...args: Parameters<typeof actualCutout.refineAlphaMatte>) => {
+      const res = actualCutout.refineAlphaMatte(...args);
+      if (cancelOnStage === "afterRefine") {
+        void workerSelf.onmessage!({ data: { type: "cancel", requestId: activeReqId } } as MessageEvent);
+      }
+      return res;
+    });
+    const decontaminateSpy = vi.fn(
+      (...args: Parameters<typeof actualCutout.decontaminateForegroundRgba>) => {
+        const res = actualCutout.decontaminateForegroundRgba(...args);
+        if (cancelOnStage === "afterDecontaminate") {
+          void workerSelf.onmessage!({ data: { type: "cancel", requestId: activeReqId } } as MessageEvent);
+        }
+        return res;
+      }
+    );
+    const compositeSpy = vi.fn((...args: Parameters<typeof actualCutout.compositeCutoutResult>) =>
+      actualCutout.compositeCutoutResult(...args)
+    );
+    const applyAlphaSpy = vi.fn((...args: Parameters<typeof actualCutout.applyAlphaMatteToRgba>) =>
+      actualCutout.applyAlphaMatteToRgba(...args)
+    );
+
+    vi.doMock("../utils/cutout", () => ({
+      ...actualCutout,
+      refineAlphaMatte: refineSpy,
+      decontaminateForegroundRgba: decontaminateSpy,
+      compositeCutoutResult: compositeSpy,
+      applyAlphaMatteToRgba: applyAlphaSpy
+    }));
+
+    try {
+      await loadWorker({ webgpuAvailable: false });
+
+      // Stage 1: Cancel immediately after refineAlphaMatte -> skips decontamination and compositing
+      activeReqId = 230;
+      cancelOnStage = "afterRefine";
+      await workerSelf.onmessage!({
+        data: makeCutoutMsg(activeReqId, "wasm", {
+          postProcess: {
+            threshold: 50,
+            feather: 1,
+            decontaminate: 80,
+            outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+          }
+        })
+      } as MessageEvent);
+
+      expect(refineSpy).toHaveBeenCalledTimes(1);
+      expect(decontaminateSpy).not.toHaveBeenCalled();
+      expect(compositeSpy).not.toHaveBeenCalled();
+      expect(applyAlphaSpy).not.toHaveBeenCalled();
+      expect(postedMessages.some(m => m.requestId === 230 && m.type === "cancelled")).toBe(true);
+      expect(postedMessages.some(m => m.requestId === 230 && m.type === "cutoutResult")).toBe(false);
+
+      // Stage 2: Cancel immediately after decontaminateForegroundRgba -> skips compositing
+      refineSpy.mockClear();
+      decontaminateSpy.mockClear();
+      compositeSpy.mockClear();
+      applyAlphaSpy.mockClear();
+
+      activeReqId = 231;
+      cancelOnStage = "afterDecontaminate";
+      await workerSelf.onmessage!({
+        data: makeCutoutMsg(activeReqId, "wasm", {
+          postProcess: {
+            threshold: 50,
+            feather: 1,
+            decontaminate: 80,
+            outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+          }
+        })
+      } as MessageEvent);
+
+      expect(refineSpy).toHaveBeenCalledTimes(1);
+      expect(decontaminateSpy).toHaveBeenCalledTimes(1);
+      expect(compositeSpy).not.toHaveBeenCalled();
+      expect(applyAlphaSpy).not.toHaveBeenCalled();
+      expect(postedMessages.some(m => m.requestId === 231 && m.type === "cancelled")).toBe(true);
+      expect(postedMessages.some(m => m.requestId === 231 && m.type === "cutoutResult")).toBe(false);
+    } finally {
+      vi.doUnmock("../utils/cutout");
+    }
   });
 
   it("cancels handleFaceRestore cooperatively during YuNet face detection, disposes tensors, and keeps YuNet warm", async () => {

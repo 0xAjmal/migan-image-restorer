@@ -1,4 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
+vi.mock("./cutout", async importOriginal => {
+  const actual = await importOriginal<typeof import("./cutout")>();
+  return {
+    ...actual,
+    refineAlphaMatte: vi.fn(actual.refineAlphaMatte),
+    decontaminateForegroundRgba: vi.fn(actual.decontaminateForegroundRgba),
+    compositeCutoutResult: vi.fn(actual.compositeCutoutResult),
+    applyAlphaMatteToRgba: vi.fn(actual.applyAlphaMatteToRgba)
+  };
+});
+import {
+  applyAlphaMatteToRgba,
+  compositeCutoutResult,
+  decontaminateForegroundRgba,
+  refineAlphaMatte,
+  type CutoutPostProcessOptions
+} from "./cutout";
 import {
   ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS,
   ACTIVE_RECIPE_STORAGE_KEY,
@@ -3219,6 +3236,197 @@ describe("inspectFilesForQueue", () => {
       expect(flushCount).toBeGreaterThanOrEqual(3);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("offloads cutout post-processing to runCutoutWorker without cloning srcBuf or running main-thread pixel loops", async () => {
+    const w = 12;
+    const h = 12;
+    const srcPixels = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const inSubject = x >= 4 && x <= 7 && y >= 4 && y <= 7;
+        srcPixels[idx] = inSubject ? 230 : 40;
+        srcPixels[idx + 1] = inSubject ? 80 : 120;
+        srcPixels[idx + 2] = inSubject ? 60 : 210;
+        srcPixels[idx + 3] = 255;
+      }
+    }
+    const rawAlpha = new Uint8ClampedArray(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (x >= 4 && x <= 7 && y >= 4 && y <= 7) rawAlpha[y * w + x] = 255;
+        else if (x >= 3 && x <= 8 && y >= 3 && y <= 8) rawAlpha[y * w + x] = 135;
+      }
+    }
+
+    const runWorkerPostProcess = (
+      srcRgba: Uint8ClampedArray,
+      alpha: Uint8ClampedArray,
+      width: number,
+      height: number,
+      postProcess: CutoutPostProcessOptions
+    ) => {
+      const actualRefine = vi.mocked(refineAlphaMatte).getMockImplementation()!;
+      const actualDecontaminate = vi.mocked(decontaminateForegroundRgba).getMockImplementation()!;
+      const actualComposite = vi.mocked(compositeCutoutResult).getMockImplementation()!;
+      const actualApplyAlpha = vi.mocked(applyAlphaMatteToRgba).getMockImplementation()!;
+
+      const refined = actualRefine(
+        alpha,
+        width,
+        height,
+        postProcess.threshold,
+        postProcess.feather,
+        undefined,
+        postProcess.shiftEdge ?? 0
+      );
+      const fg =
+        (postProcess.decontaminate ?? 0) > 0
+          ? actualDecontaminate(srcRgba, refined, width, height, postProcess.decontaminate!)
+          : srcRgba;
+      const outlineActive = Boolean(
+        postProcess.outline &&
+          postProcess.outline.enabled &&
+          postProcess.outline.width > 0 &&
+          postProcess.outline.opacity > 0
+      );
+      const trimActive = Boolean(postProcess.trimToSubject && postProcess.trimToSubject.enabled);
+      if (outlineActive || trimActive) {
+        const composited = actualComposite(fg, refined, width, height, {
+          backdrop: { mode: "transparent" },
+          outline: outlineActive ? postProcess.outline : undefined,
+          trim: trimActive ? postProcess.trimToSubject : undefined
+        });
+        return { rgba: composited.rgba.buffer as ArrayBuffer, width: composited.width, height: composited.height };
+      }
+      const out = actualApplyAlpha(fg, refined);
+      return { rgba: out.buffer as ArrayBuffer, width, height };
+    };
+
+    const cutoutConfigs: BatchRecipe["cutout"][] = [
+      { enabled: true, threshold: 50, feather: 1 },
+      { enabled: true, threshold: 50, feather: 0, shiftEdge: 1 },
+      { enabled: true, threshold: 50, feather: 1, shiftEdge: 1, decontaminate: 90 },
+      {
+        enabled: true,
+        threshold: 50,
+        feather: 0,
+        outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+      },
+      {
+        enabled: true,
+        threshold: 50,
+        feather: 0,
+        outline: { enabled: true, width: 2, color: "#22aaee", opacity: 100 },
+        trimToSubject: { enabled: true, padding: 2 }
+      }
+    ];
+
+    for (const cutout of cutoutConfigs) {
+      const recipe: BatchRecipe = { ...DEFAULT_BATCH_RECIPE, cutout };
+      const item = makeQueueItem("offload-1", "photo.png", w, h);
+
+      // 1. Run offloaded rgba path
+      const extractedBuf = srcPixels.buffer.slice(0);
+      let receivedBuf: ArrayBuffer | null = null;
+      let receivedPostProcess: CutoutPostProcessOptions | undefined;
+      let offloadedRgba: Uint8ClampedArray | null = null;
+      let offloadedW = 0;
+      let offloadedH = 0;
+
+      // Precompute off-thread result before clearing main-thread spies
+      const workerResult = runWorkerPostProcess(srcPixels, rawAlpha, w, h, {
+        threshold: cutout.threshold,
+        feather: cutout.feather,
+        shiftEdge: cutout.shiftEdge,
+        decontaminate: cutout.decontaminate,
+        outline: cutout.outline,
+        trimToSubject: cutout.trimToSubject
+      });
+
+      vi.mocked(refineAlphaMatte).mockClear();
+      vi.mocked(decontaminateForegroundRgba).mockClear();
+      vi.mocked(compositeCutoutResult).mockClear();
+      vi.mocked(applyAlphaMatteToRgba).mockClear();
+
+      const offloadedRunner = new BatchQueueRunner({
+        decodeFile: async () => makeFakeCanvas(w, h, "decoded"),
+        extractRgbaBuffer: () => extractedBuf,
+        runCutoutWorker: async ({ imageRgba, postProcess }) => {
+          receivedBuf = imageRgba;
+          receivedPostProcess = postProcess;
+          return workerResult;
+        },
+        runEnhanceWorker: async () => {
+          throw new Error("should not call enhance");
+        },
+        createCanvasFromRgba: (rgba, cw, ch) => {
+          offloadedRgba = new Uint8ClampedArray(rgba);
+          offloadedW = cw;
+          offloadedH = ch;
+          return makeFakeCanvas(cw, ch, "cutout");
+        },
+        encodeOutput: async canvas => ({
+          blob: new Blob([new Uint8Array([1])], { type: "image/png" }),
+          width: canvas.width,
+          height: canvas.height
+        })
+      });
+
+      const summary = await offloadedRunner.run([item], recipe, () => {}, new AbortController().signal);
+      expect(summary).toEqual({ completed: 1, failed: 0, cancelled: false });
+
+      // Must transfer extractedBuf directly without srcBuf.slice(0)
+      expect(receivedBuf).toBe(extractedBuf);
+      expect(receivedPostProcess).toEqual({
+        threshold: cutout.threshold,
+        feather: cutout.feather,
+        shiftEdge: cutout.shiftEdge,
+        decontaminate: cutout.decontaminate,
+        outline: cutout.outline,
+        trimToSubject: cutout.trimToSubject
+      });
+
+      // Must NOT invoke any cutout post-processing functions on the main thread
+      expect(refineAlphaMatte).not.toHaveBeenCalled();
+      expect(decontaminateForegroundRgba).not.toHaveBeenCalled();
+      expect(compositeCutoutResult).not.toHaveBeenCalled();
+      expect(applyAlphaMatteToRgba).not.toHaveBeenCalled();
+
+      // 2. Compare bit-for-bit against legacy alpha-only fallback path
+      let fallbackRgba: Uint8ClampedArray | null = null;
+      let fallbackW = 0;
+      let fallbackH = 0;
+      const fallbackRunner = new BatchQueueRunner({
+        decodeFile: async () => makeFakeCanvas(w, h, "decoded"),
+        extractRgbaBuffer: () => srcPixels.buffer.slice(0),
+        runCutoutWorker: async ({ width, height }) => ({
+          alpha: rawAlpha.buffer.slice(0),
+          width,
+          height
+        }),
+        runEnhanceWorker: async () => {
+          throw new Error("should not call enhance");
+        },
+        createCanvasFromRgba: (rgba, cw, ch) => {
+          fallbackRgba = new Uint8ClampedArray(rgba);
+          fallbackW = cw;
+          fallbackH = ch;
+          return makeFakeCanvas(cw, ch, "cutout");
+        },
+        encodeOutput: async canvas => ({
+          blob: new Blob([new Uint8Array([1])], { type: "image/png" }),
+          width: canvas.width,
+          height: canvas.height
+        })
+      });
+
+      await fallbackRunner.run([item], recipe, () => {}, new AbortController().signal);
+      expect(offloadedW).toBe(fallbackW);
+      expect(offloadedH).toBe(fallbackH);
+      expect(Array.from(offloadedRgba!)).toEqual(Array.from(fallbackRgba!));
     }
   });
 });

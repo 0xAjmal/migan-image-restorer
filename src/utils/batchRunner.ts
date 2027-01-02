@@ -9,6 +9,7 @@ import {
   DEFAULT_CUTOUT_TRIM,
   refineAlphaMatte,
   type CutoutOutlineOptions,
+  type CutoutPostProcessOptions,
   type CutoutTrimOptions
 } from "./cutout";
 import type { AvifEncodingSpeed } from "./avifEncoder";
@@ -280,7 +281,8 @@ export interface BatchEnhanceWorkerResult {
 }
 
 export interface BatchCutoutWorkerResult {
-  alpha: ArrayBuffer;
+  rgba?: ArrayBuffer;
+  alpha?: ArrayBuffer;
   width: number;
   height: number;
 }
@@ -310,6 +312,7 @@ export interface BatchRunnerDeps {
     width: number;
     height: number;
     imageRgba: ArrayBuffer;
+    postProcess?: CutoutPostProcessOptions;
     signal: AbortSignal;
     onProgress: (pct: number, label: string) => void;
   }) => Promise<BatchCutoutWorkerResult>;
@@ -1276,15 +1279,22 @@ export class BatchQueueRunner {
           }
           onItemUpdate(item.id, { progress: 12, stageLabel: "Removing background…" });
           const srcBuf = extractRgbaBufferFn(workingCanvas);
-          const srcRgba = new Uint8ClampedArray(srcBuf);
-          const workerBuf = srcBuf.slice(0);
           const w = workingCanvas.width;
           const h = workingCanvas.height;
+          const postProcess: CutoutPostProcessOptions = {
+            threshold: recipe.cutout.threshold,
+            feather: recipe.cutout.feather,
+            shiftEdge: recipe.cutout.shiftEdge,
+            decontaminate: recipe.cutout.decontaminate,
+            outline: recipe.cutout.outline,
+            trimToSubject: recipe.cutout.trimToSubject
+          };
 
           const cutoutRes = await this.deps.runCutoutWorker({
             width: w,
             height: h,
-            imageRgba: workerBuf,
+            imageRgba: srcBuf,
+            postProcess,
             signal,
             onProgress: (pct, label) => {
               const mapped = 12 + Math.round((pct / 100) * 20);
@@ -1296,56 +1306,69 @@ export class BatchQueueRunner {
           });
           if (signal.aborted) throw new BatchCancelledError();
 
-          const rawAlpha = new Uint8ClampedArray(cutoutRes.alpha);
-          const shiftEdge = recipe.cutout.shiftEdge ?? 0;
-          const decontaminate = recipe.cutout.decontaminate ?? 0;
-          const refinedMatte = refineAlphaMatte(
-            rawAlpha,
-            cutoutRes.width,
-            cutoutRes.height,
-            recipe.cutout.threshold,
-            recipe.cutout.feather,
-            undefined,
-            shiftEdge
-          );
-          const fgRgba =
-            decontaminate > 0
-              ? decontaminateForegroundRgba(srcRgba, refinedMatte, cutoutRes.width, cutoutRes.height, decontaminate)
-              : srcRgba;
-          const outlineOpt = recipe.cutout.outline;
-          const trimOpt = recipe.cutout.trimToSubject;
-          const outlineActive = Boolean(
-            outlineOpt && outlineOpt.enabled && outlineOpt.width > 0 && outlineOpt.opacity > 0
-          );
-          const trimActive = Boolean(trimOpt && trimOpt.enabled);
-
-          let outRgba: Uint8ClampedArray;
-          let outWidth = cutoutRes.width;
-          let outHeight = cutoutRes.height;
-
-          if (outlineActive || trimActive) {
-            const composited = compositeCutoutResult(
-              fgRgba,
-              refinedMatte,
+          let next: HTMLCanvasElement;
+          if (cutoutRes.rgba) {
+            next = createCanvasFromRgbaFn(
+              cutoutRes.rgba,
+              cutoutRes.width,
+              cutoutRes.height
+            );
+          } else if (cutoutRes.alpha) {
+            const fallbackSrcBuf = srcBuf.byteLength > 0 ? srcBuf : extractRgbaBufferFn(workingCanvas);
+            const srcRgba = new Uint8ClampedArray(fallbackSrcBuf);
+            const rawAlpha = new Uint8ClampedArray(cutoutRes.alpha);
+            const shiftEdge = recipe.cutout.shiftEdge ?? 0;
+            const decontaminate = recipe.cutout.decontaminate ?? 0;
+            const refinedMatte = refineAlphaMatte(
+              rawAlpha,
               cutoutRes.width,
               cutoutRes.height,
-              {
-                backdrop: { mode: "transparent" },
-                outline: outlineActive ? outlineOpt : undefined,
-                trim: trimActive ? trimOpt : undefined
-              }
+              recipe.cutout.threshold,
+              recipe.cutout.feather,
+              undefined,
+              shiftEdge
             );
-            outRgba = composited.rgba;
-            outWidth = composited.width;
-            outHeight = composited.height;
+            const fgRgba =
+              decontaminate > 0
+                ? decontaminateForegroundRgba(srcRgba, refinedMatte, cutoutRes.width, cutoutRes.height, decontaminate)
+                : srcRgba;
+            const outlineOpt = recipe.cutout.outline;
+            const trimOpt = recipe.cutout.trimToSubject;
+            const outlineActive = Boolean(
+              outlineOpt && outlineOpt.enabled && outlineOpt.width > 0 && outlineOpt.opacity > 0
+            );
+            const trimActive = Boolean(trimOpt && trimOpt.enabled);
+
+            let outRgba: Uint8ClampedArray;
+            let outWidth = cutoutRes.width;
+            let outHeight = cutoutRes.height;
+
+            if (outlineActive || trimActive) {
+              const composited = compositeCutoutResult(
+                fgRgba,
+                refinedMatte,
+                cutoutRes.width,
+                cutoutRes.height,
+                {
+                  backdrop: { mode: "transparent" },
+                  outline: outlineActive ? outlineOpt : undefined,
+                  trim: trimActive ? trimOpt : undefined
+                }
+              );
+              outRgba = composited.rgba;
+              outWidth = composited.width;
+              outHeight = composited.height;
+            } else {
+              outRgba = applyAlphaMatteToRgba(fgRgba, refinedMatte);
+            }
+            next = createCanvasFromRgbaFn(
+              outRgba.buffer as ArrayBuffer,
+              outWidth,
+              outHeight
+            );
           } else {
-            outRgba = applyAlphaMatteToRgba(fgRgba, refinedMatte);
+            throw new Error("Cutout worker returned neither rgba nor alpha buffer.");
           }
-          const next = createCanvasFromRgbaFn(
-            outRgba.buffer as ArrayBuffer,
-            outWidth,
-            outHeight
-          );
           releaseCanvas(workingCanvas);
           workingCanvas = next;
           if (signal.aborted) throw new BatchCancelledError();
