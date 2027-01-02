@@ -581,6 +581,61 @@ describe("persistent session decoder workers", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(spawned[0].terminated).toBe(true);
   });
+
+  it("enforces default pixel limits in persistent TIFF and RAW import sessions before full decode", async () => {
+    installMockWorkers();
+
+    // Persistent TIFF session rejects 8001x8001 before UTIF.decodeImage
+    const decodeImageSpy = vi.spyOn(UTIF, "decodeImage");
+    const oversizedTiffBuf = buildCompressedTiffBuffer(8001, 8001);
+    const tiffFile = new File([oversizedTiffBuf], "oversized.tif", { type: "image/tiff" });
+    const tiffSession = createImportSession(tiffFile, "tiff");
+    try {
+      await expect(tiffSession.renderPreview({ tiff: { pageIndex: 0 }, maxDim: 960 })).rejects.toMatchObject({
+        name: OversizedImageError.name,
+        sourceWidth: 8001,
+        sourceHeight: 8001,
+        maxPixels: MAX_SOURCE_PIXELS
+      });
+      await expect(tiffSession.decodeFull({ tiff: { pageIndex: 0 } })).rejects.toMatchObject({
+        name: OversizedImageError.name,
+        sourceWidth: 8001,
+        sourceHeight: 8001,
+        maxPixels: MAX_SOURCE_PIXELS
+      });
+      expect(decodeImageSpy).not.toHaveBeenCalled();
+    } finally {
+      tiffSession.close();
+    }
+
+    // Persistent RAW session rejects oversized sensor before LibRaw.imageData()
+    const rawFile = new File([new Uint8Array([1, 2, 3, 4])], "oversized.dng", {
+      type: "image/x-adobe-dng"
+    });
+    const rawSession = createImportSession(rawFile, "raw");
+    try {
+      mockLibRawState.nextWidth = 16002;
+      mockLibRawState.nextHeight = 16002;
+      await expect(rawSession.renderPreview({ maxDim: 960 })).rejects.toMatchObject({
+        name: OversizedImageError.name,
+        sourceWidth: 16002,
+        sourceHeight: 16002,
+        maxPixels: MAX_SOURCE_PIXELS
+      });
+
+      mockLibRawState.nextWidth = 8001;
+      mockLibRawState.nextHeight = 8001;
+      await expect(rawSession.decodeFull()).rejects.toMatchObject({
+        name: OversizedImageError.name,
+        sourceWidth: 8001,
+        sourceHeight: 8001,
+        maxPixels: MAX_SOURCE_PIXELS
+      });
+      expect(mockLibRawState.imageDataCalls).toBe(0);
+    } finally {
+      rawSession.close();
+    }
+  });
 });
 
 describe("TIFF and RAW default pixel limit enforcement", () => {
