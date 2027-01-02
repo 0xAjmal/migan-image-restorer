@@ -55,11 +55,16 @@ import {
   type SegmentPromptPoint
 } from "../utils/segmentMask";
 import { MAX_OUTPUT_PIXELS } from "../utils/upscaleSizing";
-import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache } from "./sessionCache";
+import {
+  DEFAULT_SESSION_CACHE_CAPACITY,
+  DEFAULT_SESSION_CACHE_MAX_BYTES,
+  LruSessionCache
+} from "./sessionCache";
 
 export const MODEL_DOWNLOAD_TIMEOUT_MS = 120_000;
 export const SESSION_CREATE_TIMEOUT_MS = 90_000;
 export const INFERENCE_RUN_TIMEOUT_MS = 120_000;
+export const PROGRESS_THROTTLE_INTERVAL_MS = 100;
 
 export class WorkerCancelledError extends Error {
   readonly requestId: number;
@@ -474,10 +479,40 @@ export function classifyWorkerError(err: unknown, engine: Engine): InferenceErro
 }
 
 let configured = false;
-const sessionCache = new LruSessionCache<ort.InferenceSession>(DEFAULT_SESSION_CACHE_CAPACITY);
+const sessionCache = new LruSessionCache<ort.InferenceSession>(
+  DEFAULT_SESSION_CACHE_CAPACITY,
+  DEFAULT_SESSION_CACHE_MAX_BYTES
+);
 const inFlightRequestIds = new Set<number>();
 const cancelledRequestIds = new Set<number>();
 const activeDownloadControllers = new Map<number, AbortController>();
+
+interface VerifiedCacheEntry {
+  sha256: string;
+  byteLength: number;
+}
+
+const verifiedCacheEntries = new Map<string, VerifiedCacheEntry>();
+let legacyCacheCleanupPromise: Promise<void> | null = null;
+
+function cleanupLegacyModelCachesOnce(): Promise<void> {
+  if (!legacyCacheCleanupPromise) {
+    legacyCacheCleanupPromise = (async () => {
+      if (typeof caches === "undefined") return;
+      try {
+        const keys = await caches.keys();
+        await Promise.all(
+          keys
+            .filter(k => k.startsWith("migan-model-") && k !== MODEL_CACHE_NAME)
+            .map(k => caches.delete(k))
+        );
+      } catch {
+        // Ignore legacy cache cleanup errors so model loading can proceed.
+      }
+    })();
+  }
+  return legacyCacheCleanupPromise;
+}
 
 interface CachedSegmentEmbedding {
   imageVersion: number;
@@ -600,6 +635,43 @@ export async function streamDownload(
     activeReader = reader;
     const chunks: Uint8Array[] = [];
     let loaded = 0;
+    const nowFn = () =>
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+    let hasEmittedProgress = false;
+    let lastEmitTime = -Infinity;
+    let lastEmitPct = -1;
+    let lastEmitLoaded = -1;
+
+    const emitProgress = (currentLoaded: number, force = false) => {
+      const reportedTotal = total > 0 && currentLoaded <= total ? total : 0;
+      const currentPct = reportedTotal > 0 ? Math.floor((currentLoaded * 100) / reportedTotal) : -1;
+      const now = nowFn();
+
+      if (!force && hasEmittedProgress) {
+        const elapsedEnough = now - lastEmitTime >= PROGRESS_THROTTLE_INTERVAL_MS;
+        const pctIncreased = currentPct >= 0 && currentPct > lastEmitPct;
+        if (!elapsedEnough && !pctIncreased) {
+          return;
+        }
+      }
+      if (force && hasEmittedProgress && currentLoaded === lastEmitLoaded) {
+        return;
+      }
+
+      hasEmittedProgress = true;
+      lastEmitTime = now;
+      lastEmitPct = currentPct;
+      lastEmitLoaded = currentLoaded;
+
+      if (onProgress) {
+        onProgress(currentLoaded, reportedTotal);
+      } else if (typeof self !== "undefined" && typeof self.postMessage === "function") {
+        self.postMessage({ type: "progress", requestId, loaded: currentLoaded, total: reportedTotal, label });
+      }
+    };
+
     while (true) {
       const { done, value } = await reader.read();
       if (timedOut) {
@@ -615,13 +687,10 @@ export async function streamDownload(
       }
       chunks.push(value);
       loaded = nextLoaded;
-      if (onProgress) {
-        const reportedTotal = total > 0 && loaded <= total ? total : 0;
-        onProgress(loaded, reportedTotal);
-      } else if (typeof self !== "undefined" && typeof self.postMessage === "function") {
-        const reportedTotal = total > 0 && loaded <= total ? total : 0;
-        self.postMessage({ type: "progress", requestId, loaded, total: reportedTotal, label });
-      }
+      emitProgress(loaded, false);
+    }
+    if (loaded > 0) {
+      emitProgress(loaded, true);
     }
     const merged = new Uint8Array(loaded);
     let offset = 0;
@@ -659,17 +728,25 @@ async function fetchModelWithProgress(
     : "application/octet-stream";
   if (typeof caches !== "undefined") {
     try {
-      const keys = await caches.keys();
-      await Promise.all(
-        keys.filter(k => k.startsWith("migan-model-") && k !== MODEL_CACHE_NAME).map(k => caches.delete(k))
-      );
+      await cleanupLegacyModelCachesOnce();
       const cache = await caches.open(MODEL_CACHE_NAME);
       const hit = await cache.match(asset.url);
       if (hit) {
-        self.postMessage({ type: "status", requestId, message: `Verifying cached ${asset.label}…` });
         const bytes = new Uint8Array(await hit.arrayBuffer());
+        const verified = verifiedCacheEntries.get(asset.url);
+        const alreadyVerified =
+          verified !== undefined &&
+          verified.sha256 === asset.sha256 &&
+          verified.byteLength === bytes.byteLength;
         try {
-          await verifyIntegrity(bytes, asset.sha256, asset.label);
+          if (!alreadyVerified) {
+            self.postMessage({ type: "status", requestId, message: `Verifying cached ${asset.label}…` });
+            await verifyIntegrity(bytes, asset.sha256, asset.label);
+            verifiedCacheEntries.set(asset.url, {
+              sha256: asset.sha256,
+              byteLength: bytes.byteLength
+            });
+          }
           if (parseContentLengthHeader(hit.headers) === null && typeof cache.put === "function") {
             try {
               await cache.put(
@@ -687,6 +764,7 @@ async function fetchModelWithProgress(
           }
           return bytes;
         } catch {
+          verifiedCacheEntries.delete(asset.url);
           await cache.delete(asset.url);
         }
       }
@@ -757,6 +835,10 @@ async function fetchModelWithProgress(
           }
         })
       );
+      verifiedCacheEntries.set(asset.url, {
+        sha256: asset.sha256,
+        byteLength: merged.byteLength
+      });
     } catch {
       // Ignore cache write errors.
     }
@@ -860,7 +942,7 @@ async function getSession(
         throw err;
       }
     }
-    await sessionCache.set(key, session);
+    await sessionCache.set(key, session, asset.maxBytes);
     throwIfCancelled(requestId);
     return { session, effectiveEngine, gpuLabel };
   } catch (err) {
@@ -884,7 +966,7 @@ async function getSession(
         sessionCreateTimeoutMs,
         `ONNX WASM session initialization (${asset.label})`
       );
-      await sessionCache.set(`wasm:${asset.url}`, fallback);
+      await sessionCache.set(`wasm:${asset.url}`, fallback, asset.maxBytes);
       throwIfCancelled(requestId);
       return { session: fallback, effectiveEngine: "wasm", gpuLabel: "" };
     }
@@ -2704,6 +2786,9 @@ async function handleClearCache(msg: ClearCacheRequest) {
     const entry = MODEL_CATALOG[msg.modelKey];
     if (entry) {
       const assetUrls = new Set(entry.assets.map(asset => asset.url));
+      for (const url of assetUrls) {
+        verifiedCacheEntries.delete(url);
+      }
       await sessionCache.deleteByPredicate(key => {
         for (const url of assetUrls) {
           if (key.endsWith(`:${url}`)) return true;
@@ -2717,6 +2802,7 @@ async function handleClearCache(msg: ClearCacheRequest) {
     }
   } else {
     disposeSegmentEmbedding();
+    verifiedCacheEntries.clear();
     await sessionCache.clear();
     await clearAllCachedModels();
   }
