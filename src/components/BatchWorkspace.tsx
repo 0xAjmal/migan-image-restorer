@@ -212,6 +212,21 @@ const ENHANCE_ADD_ORDER: BatchEnhanceMode[] = [
   "sharpen_grain"
 ];
 
+export function bindPreviewAfterObjectUrl(
+  blob: Blob | null | undefined,
+  onUrl: (url: string | null) => void
+): () => void {
+  if (!blob) {
+    onUrl(null);
+    return () => {};
+  }
+  const url = URL.createObjectURL(blob);
+  onUrl(url);
+  return () => {
+    URL.revokeObjectURL(url);
+  };
+}
+
 export function BatchWorkspace({
   items,
   recipe,
@@ -428,6 +443,7 @@ export function BatchWorkspace({
   // Before/After preview modal state
   const [previewItemId, setPreviewItemId] = useState<string | null>(null);
   const [previewBeforeUrl, setPreviewBeforeUrl] = useState<string | null>(null);
+  const [previewAfterUrl, setPreviewAfterUrl] = useState<string | null>(null);
   const [previewSplit, setPreviewSplit] = useState(50);
   const [exportingComparison, setExportingComparison] = useState(false);
   const [comparisonError, setComparisonError] = useState<string | null>(null);
@@ -500,6 +516,11 @@ export function BatchWorkspace({
       }
     };
   }, [previewItem]);
+
+  const previewOutputBlob = previewItem?.outputBlob ?? null;
+  useEffect(() => {
+    return bindPreviewAfterObjectUrl(previewOutputBlob, setPreviewAfterUrl);
+  }, [previewOutputBlob]);
 
   async function handleDownloadComparison(item: BatchQueueItem) {
     if (!item.outputBlob || exportingComparison) return;
@@ -1229,7 +1250,7 @@ export function BatchWorkspace({
         </div>
 
         {/* Floating Before / After Preview Modal centered over the batch queue */}
-        {previewItem && previewItem.outputThumbnailUrl && (
+        {previewItem && previewAfterUrl && (
           <div
             className="batch-preview-backdrop"
             role="presentation"
@@ -1277,7 +1298,7 @@ export function BatchWorkspace({
               >
                 {/* After layer (processed output on checkerboard) */}
                 <img
-                  src={previewItem.outputThumbnailUrl}
+                  src={previewAfterUrl}
                   alt={`Processed output of ${previewItem.name}`}
                   className="batch-split-img"
                   draggable={false}

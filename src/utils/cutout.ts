@@ -659,6 +659,15 @@ export interface CutoutTrimOptions {
   padding: number;
 }
 
+export interface CutoutPostProcessOptions {
+  threshold: number;
+  feather: number;
+  shiftEdge?: number;
+  decontaminate?: number;
+  outline?: CutoutOutlineOptions;
+  trimToSubject?: CutoutTrimOptions;
+}
+
 export interface CutoutBounds {
   x: number;
   y: number;

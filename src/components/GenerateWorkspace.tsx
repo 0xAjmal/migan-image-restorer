@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { InspectorActions } from "./InspectorActions";
 import type { WorkspaceTab } from "../types/document";
-import type { InferenceEngine } from "../types/inference";
+import type {
+  InferenceEngine,
+  InferenceErrorCode,
+  InferenceErrorState
+} from "../types/inference";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
 import {
   MAX_GENERATE_HISTORY,
@@ -23,6 +27,7 @@ import {
 import {
   formatCacheSize,
   inspectModelCache,
+  MODEL_CACHE_NAME,
   MODEL_CATALOG,
   type ModelCacheEntryStatus,
   type ModelKey
@@ -52,7 +57,9 @@ import {
 } from "../utils/dreamlite2Config";
 import { formatPrimaryShortcut } from "../utils/platform";
 import { embedPngParametersBlob } from "../utils/pngMetadata";
+import { RUNTIME_COPY } from "../utils/uiCopy";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
+import { InferenceErrorBanner } from "./InferenceErrorBanner";
 
 export type GenerateHandoffTab = Extract<
   WorkspaceTab,
@@ -149,9 +156,12 @@ export function GenerateHandoffDock({
 
 interface GenerateWorkspaceProps {
   defaultEngine: InferenceEngine;
+  webGpuSupported?: boolean;
   onHandoffToWorkspace: (file: File, targetTab: GenerateHandoffTab) => void;
   initialHistory?: GenerateHistoryItem[];
   initialVariations?: VariationCount;
+  initialError?: InferenceErrorState | null;
+  initialFallbackNotice?: string | null;
   initialModelLoaded?: boolean;
   refreshToken?: number;
   externalBusy?: boolean;
@@ -166,12 +176,102 @@ interface GenerateWorkspaceProps {
   initialRunning?: boolean;
   initialStatusMessage?: string | null;
   initialProgressPct?: number | null;
-  initialErrorMsg?: string | null;
   initialActiveVariationIndex?: number;
 }
 
 export function resolveGenerateBundleKey(model: GenerateModelId): ModelKey {
   return model === "minit2i" ? "minit2i" : "dreamlite2";
+}
+
+const VALID_ERROR_CODES: ReadonlySet<InferenceErrorCode> = new Set([
+  "download_timeout",
+  "network_error",
+  "integrity_mismatch",
+  "webgpu_oom",
+  "memory_guard",
+  "inference_error"
+]);
+
+export function buildGenerateInferenceError(input: {
+  code?: unknown;
+  engine?: unknown;
+  model?: unknown;
+  message?: unknown;
+  fallbackEngine: InferenceEngine;
+  fallbackModel: GenerateModelId;
+}): InferenceErrorState {
+  const code: InferenceErrorCode =
+    typeof input.code === "string" && VALID_ERROR_CODES.has(input.code as InferenceErrorCode)
+      ? (input.code as InferenceErrorCode)
+      : "inference_error";
+  const engine: InferenceEngine =
+    input.engine === "webgpu" || input.engine === "wasm"
+      ? input.engine
+      : input.fallbackEngine;
+  const model: GenerateModelId =
+    input.model === "minit2i" || input.model === "dreamlite2"
+      ? input.model
+      : input.fallbackModel;
+  const rawMessage =
+    typeof input.message === "string" && input.message.trim()
+      ? input.message
+      : "Generation failed.";
+
+  return {
+    code,
+    operation: "generate",
+    modelKey: resolveGenerateBundleKey(model),
+    engine,
+    rawMessage
+  };
+}
+
+export async function clearGenerateModelCache(model: GenerateModelId): Promise<void> {
+  if (typeof caches === "undefined") return;
+  const assets = MODEL_CATALOG[resolveGenerateBundleKey(model)].assets;
+  try {
+    const cache = await caches.open(MODEL_CACHE_NAME);
+    await Promise.all(assets.map(asset => cache.delete(asset.url).catch(() => false)));
+  } catch {
+    // CacheStorage unavailable; caller still clears in-worker sessions and retries
+  }
+}
+
+export function createGenerateRecoveryHandlers(deps: {
+  getModel: () => GenerateModelId;
+  isBusy: () => boolean;
+  isMounted: () => boolean;
+  setEngine: (engine: InferenceEngine) => void;
+  clearError: () => void;
+  postClearSessions: () => void;
+  startGeneration: (override?: { engine?: InferenceEngine }) => void;
+  clearCache?: (model: GenerateModelId) => Promise<void>;
+}) {
+  let clearing = false;
+  return {
+    onRetry: () => {
+      deps.startGeneration();
+    },
+    onSwitchToWasmAndRetry: () => {
+      deps.setEngine("wasm");
+      deps.startGeneration({ engine: "wasm" });
+    },
+    onClearCacheAndRetry: async () => {
+      if (deps.isBusy() || clearing) return;
+      clearing = true;
+      try {
+        await (deps.clearCache ?? clearGenerateModelCache)(deps.getModel());
+        if (!deps.isMounted()) return;
+        deps.postClearSessions();
+        deps.startGeneration();
+      } finally {
+        clearing = false;
+      }
+    },
+    onDismiss: () => {
+      deps.clearError();
+    }
+  };
 }
 
 interface ActiveBatchState {
@@ -180,6 +280,7 @@ interface ActiveBatchState {
   baseSeed: number;
   steps: number;
   model: GenerateModelId;
+  engine: InferenceEngine;
   total: VariationCount;
   prompt: string;
   currentVariationIndex: number;
@@ -242,9 +343,12 @@ function rgbaToPngBlob(
 
 export function GenerateWorkspace({
   defaultEngine,
+  webGpuSupported = true,
   onHandoffToWorkspace,
   initialHistory = [],
   initialVariations = 1,
+  initialError = null,
+  initialFallbackNotice = null,
   initialModelLoaded = false,
   refreshToken = 0,
   externalBusy = false,
@@ -255,7 +359,6 @@ export function GenerateWorkspace({
   initialRunning = false,
   initialStatusMessage = null,
   initialProgressPct = null,
-  initialErrorMsg = null,
   initialActiveVariationIndex = 0
 }: GenerateWorkspaceProps) {
   const initialSelected = initialHistory[0] ?? null;
@@ -271,11 +374,15 @@ export function GenerateWorkspace({
   const [seed, setSeed] = useState<number>(() => initialSelected?.seed ?? generateRandomSeed());
   const [seedLocked, setSeedLocked] = useState<boolean>(false);
   const [variations, setVariations] = useState<VariationCount>(sanitizedInitialVariations);
-  const [engine, setEngine] = useState<InferenceEngine>(defaultEngine);
+  const [engine, setEngine] = useState<InferenceEngine>(() =>
+    webGpuSupported ? defaultEngine : "wasm"
+  );
   const [running, setRunning] = useState(initialRunning);
   const [statusMessage, setStatusMessage] = useState<string | null>(initialStatusMessage);
   const [progressPct, setProgressPct] = useState<number | null>(initialProgressPct);
-  const [errorMsg, setErrorMsg] = useState<string | null>(initialErrorMsg);
+  const [inferenceError, setInferenceError] = useState<InferenceErrorState | null>(initialError);
+  const [promptError, setPromptError] = useState<string | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(initialFallbackNotice);
   const [bundleStatus, setBundleStatus] = useState<ModelCacheEntryStatus | null>(
     initialBundleStatus ?? null
   );
@@ -361,6 +468,7 @@ export function GenerateWorkspace({
           baseSeed: initialSelected?.seed ?? 42,
           steps: DEFAULT_GENERATE_MODEL === "minit2i" ? MINIT2I_STEPS : DL2_SCHEDULER.steps,
           model: DEFAULT_GENERATE_MODEL,
+          engine: webGpuSupported ? defaultEngine : "wasm",
           total: sanitizedInitialVariations,
           prompt: initialSelected?.prompt ?? GENERATE_PROMPT_PRESETS[0].prompt,
           currentVariationIndex: initialActiveVariationIndex
@@ -383,6 +491,12 @@ export function GenerateWorkspace({
   const doneReceivedRef = useRef<boolean>(false);
   const activeBatchRef = useRef<ActiveBatchState | null>(null);
   const copyResetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!webGpuSupported && engine === "webgpu") {
+      setEngine("wasm");
+    }
+  }, [webGpuSupported, engine]);
 
   const revokeUrl = (url: string) => {
     if (objectUrlsRef.current.has(url)) {
@@ -548,13 +662,31 @@ export function GenerateWorkspace({
           return;
         }
 
+        if (msg.type === "fallback") {
+          setFallbackNotice(
+            typeof msg.message === "string" && msg.message.trim()
+              ? msg.message
+              : "WebGPU initialization failed; switched to CPU (WASM) mode for this run."
+          );
+          return;
+        }
+
         if (msg.type === "error") {
           pendingEncodingsRef.current = 0;
           doneReceivedRef.current = false;
           setRunning(false);
           setStatusMessage(null);
           setProgressPct(null);
-          setErrorMsg(msg.message || "Generation failed.");
+          setInferenceError(
+            buildGenerateInferenceError({
+              code: msg.code,
+              engine: msg.engine,
+              model: msg.model,
+              message: msg.message,
+              fallbackEngine: activeBatchRef.current?.engine ?? engine,
+              fallbackModel: activeBatchRef.current?.model ?? model
+            })
+          );
           void refreshBundleCache();
           onModelCacheUpdatedRef.current?.();
           return;
@@ -607,7 +739,16 @@ export function GenerateWorkspace({
               return;
             }
             if (!blob) {
-              setErrorMsg("Failed to encode generated image.");
+              setInferenceError(
+                buildGenerateInferenceError({
+                  code: "inference_error",
+                  engine: batchSnapshot?.engine ?? engine,
+                  model: batchSnapshot?.model ?? model,
+                  message: "Failed to encode generated image.",
+                  fallbackEngine: engine,
+                  fallbackModel: model
+                })
+              );
               finishIfIdle();
               return;
             }
@@ -681,21 +822,33 @@ export function GenerateWorkspace({
         setRunning(false);
         setStatusMessage(null);
         setProgressPct(null);
-        setErrorMsg(err.message || "Image generator worker error.");
+        setInferenceError(
+          buildGenerateInferenceError({
+            code: "inference_error",
+            engine: activeBatchRef.current?.engine ?? engine,
+            model: activeBatchRef.current?.model ?? model,
+            message: err.message || "Image generator worker error.",
+            fallbackEngine: engine,
+            fallbackModel: model
+          })
+        );
       };
       workerRef.current = worker;
     }
     return workerRef.current;
   };
 
-  const handleGenerate = () => {
+  const startGeneration = (override?: { engine?: InferenceEngine }) => {
     if (running) return;
     const trimmed = prompt.trim();
     if (!trimmed) {
-      setErrorMsg("Enter a prompt first.");
+      setPromptError("Enter a prompt first.");
       return;
     }
+    setPromptError(null);
     clearCopyFeedback();
+    const effectiveEngine: InferenceEngine =
+      override?.engine ?? (webGpuSupported ? engine : "wasm");
     setConfirmingClearHistory(false);
     const baseSeed = resolveRunSeed(seed, seedLocked);
     if (!seedLocked) {
@@ -713,6 +866,7 @@ export function GenerateWorkspace({
       baseSeed,
       steps: activeSteps,
       model,
+      engine: effectiveEngine,
       total: variations,
       prompt: trimmed,
       currentVariationIndex: 0
@@ -720,7 +874,8 @@ export function GenerateWorkspace({
     activeBatchRef.current = batch;
     setActiveBatch(batch);
     setViewMode(variations > 1 ? "grid" : "focus");
-    setErrorMsg(null);
+    setInferenceError(null);
+    setFallbackNotice(null);
     setRunning(true);
     setProgressPct(null);
     setStatusMessage(
@@ -737,11 +892,30 @@ export function GenerateWorkspace({
       prompt: trimmed,
       seed: baseSeed,
       steps: activeSteps,
-      engine,
+      engine: effectiveEngine,
       model,
       variations
     });
   };
+
+  const handleGenerate = () => {
+    startGeneration();
+  };
+
+  const recoveryHandlers = createGenerateRecoveryHandlers({
+    getModel: () => model,
+    isBusy: () => running,
+    isMounted: () => mountedRef.current,
+    setEngine,
+    clearError: () => setInferenceError(null),
+    postClearSessions: () => ensureWorker().postMessage({ type: "clearSessions" }),
+    startGeneration,
+    clearCache: async targetModel => {
+      await clearGenerateModelCache(targetModel);
+      await refreshBundleCache(resolveGenerateBundleKey(targetModel));
+      onModelCacheUpdatedRef.current?.();
+    }
+  });
 
   const handlePromptKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (shouldTriggerPromptSubmit(e, running)) {
@@ -1270,12 +1444,18 @@ export function GenerateWorkspace({
               onChange={e => {
                 userEditedPromptOrSeedRef.current = true;
                 setPrompt(e.target.value);
+                if (promptError) setPromptError(null);
               }}
               onKeyDown={handlePromptKeyDown}
               rows={3}
               placeholder="Describe the image to generate..."
               disabled={running}
             />
+            {promptError && (
+              <div className="gen-prompt-warning" role="alert">
+                {promptError}
+              </div>
+            )}
             {tokenEstimate.truncated && (
               <div className="gen-prompt-warning" role="status">
                 Prompt exceeds {tokenEstimate.maxTokens} tokens; trailing tokens will be truncated.
@@ -1342,12 +1522,15 @@ export function GenerateWorkspace({
               <span>Execution Engine</span>
               <select
                 className="gen-engine-select"
+                aria-label="Execution engine"
                 value={engine}
                 onChange={e => setEngine(e.target.value as InferenceEngine)}
                 disabled={running}
               >
-                <option value="webgpu">
-                  {isMiniT2i ? "WebGPU (recommended)" : "WebGPU (Qwen3.5 + DiT + TAEF2)"}
+                <option value="webgpu" disabled={!webGpuSupported}>
+                  {webGpuSupported
+                    ? (isMiniT2i ? "WebGPU (recommended)" : "WebGPU (Qwen3.5 + DiT + TAEF2)")
+                    : RUNTIME_COPY.engineGpuUnavailable}
                 </option>
                 <option value="wasm">WASM (CPU fallback)</option>
               </select>
@@ -1581,15 +1764,37 @@ export function GenerateWorkspace({
             })()}
           </div>
 
+          {fallbackNotice && (
+            <div className="generate-fallback-notice" role="status" aria-live="polite">
+              <span>{fallbackNotice}</span>
+              <button
+                type="button"
+                className="generate-fallback-dismiss"
+                onClick={() => setFallbackNotice(null)}
+                aria-label="Dismiss fallback notice"
+                title="Dismiss"
+              >
+                ×
+              </button>
+            </div>
+          )}
+
           <div
             role="alert"
-            className={errorMsg ? undefined : "sr-only"}
-            style={errorMsg ? { flexShrink: 0 } : undefined}
+            className={inferenceError ? "generate-error-banner-wrap" : "sr-only"}
           >
-            {errorMsg && (
-              <div className="insp-section generate-error-card">
-                <div className="generate-error-text">{errorMsg}</div>
-              </div>
+            {inferenceError && (
+              <InferenceErrorBanner
+                error={inferenceError}
+                busy={running}
+                onRetry={recoveryHandlers.onRetry}
+                onSwitchToWasmAndRetry={recoveryHandlers.onSwitchToWasmAndRetry}
+                onLowerRoiAndRetry={() => {}}
+                onClearCacheAndRetry={() => {
+                  void recoveryHandlers.onClearCacheAndRetry();
+                }}
+                onDismiss={recoveryHandlers.onDismiss}
+              />
             )}
           </div>
         </div>

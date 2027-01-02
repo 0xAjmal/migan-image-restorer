@@ -1,11 +1,10 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, relative, resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { HiddenFileInput } from "./components/HiddenFileInput";
 
-const srcDir = dirname(fileURLToPath(import.meta.url));
+const srcDir = import.meta.dirname;
 const hiddenFileInputRelPath = "components/HiddenFileInput.tsx";
 
 function collectTsxFiles(dir: string): string[] {
