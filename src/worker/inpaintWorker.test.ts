@@ -315,23 +315,23 @@ describe("inpaintWorker LRU session cache integration", () => {
   const SPAN2X_URL =
     "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/2x-spanx2-ch48.onnx";
   const SPAN4X_URL =
-    "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/4x-ClearRealityV1-fp32-opset17.onnx";
+    "https://huggingface.co/notaneimu/onnx-image-models/resolve/f7bf1c91e94ef516900f68456528fa781e2e7174/4xPurePhoto-Span.onnx";
   const DENOISE_URL =
     "https://huggingface.co/huggingworld/onnx-image-models/resolve/fd3643143948de5f606ff87d5f97372e238ba277/1xDeNoise_realplksr_otf_fp32.onnx";
   const FACE_DETECT_URL =
     "https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx";
   const FACE_RESTORE_URL =
-    "https://huggingface.co/Oil3/faster_codeformer_onnx/resolve/bdc482f87050fd09e5ce80f3c12dab6d4057b846/CodeFormerFP16.onnx";
+    "https://huggingface.co/Lakes0001/ai-photo-models/resolve/146d56739c00758484d0f76a0c8b779cc6bfc74e/gfpgan_1.4_w8.onnx";
   const SAM_ENCODER_URL = SAM_ENCODER_MODEL.url;
   const SAM_DECODER_URL = SAM_DECODER_MODEL.url;
 
   const EXPECTED_HASHES: Record<number, string> = {
     1: "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
     2: "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a",
-    3: "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce",
+    3: "9fb885d13aa928ac4d28b6b9bd25d0ffafb3c149c52d64889c49222553b6ccb1",
     4: "fa7a85412634b30e078299aafc9a9d4074358f1a5abcd8f17a8355715a258c51",
     5: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
-    6: "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f",
+    6: "96e10f03a7447d005c056dbaad8af3ae5d9a6e4f41e5727609cf30fa0ea90068",
     7: SAM_ENCODER_MODEL.sha256,
     8: SAM_DECODER_MODEL.sha256,
     9: CUTOUT_MODEL.sha256,
@@ -700,21 +700,36 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(createdSessions[1].id).toContain("wasm:span2x");
   });
 
-  it("posts typed webgpu_oom error metadata when session.run fails on WebGPU", async () => {
+  it("falls back to WASM when MI-GAN session.run fails on WebGPU and reports typed error if fallback also fails", async () => {
     await loadWorker({ webgpuAvailable: true });
     await dispatch(makeInpaintMsg(1, "webgpu"));
     const [gpuMigan] = createdSessions;
     gpuMigan.run.mockRejectedValueOnce(new Error("WebGPU buffer allocation failed: out of memory"));
 
-    await workerSelf.onmessage!({ data: makeInpaintMsg(2, "webgpu") } as MessageEvent);
-    const errorMsg = postedMessages.find(m => m.requestId === 2 && m.type === "error");
+    await dispatch(makeInpaintMsg(2, "webgpu"));
+    const resMsg = postedMessages.find(m => m.requestId === 2 && m.type === "result");
+    expect(resMsg).toBeDefined();
+    expect(createdSessions[1]?.id).toContain("wasm:migan");
+
+    // If WASM fallback also fails, typed inference_error metadata is reported on wasm
+    await loadWorker({ webgpuAvailable: true });
+    await dispatch(makeInpaintMsg(3, "webgpu"));
+    createdSessions[0].run.mockRejectedValueOnce(new Error("WebGPU buffer allocation failed: out of memory"));
+    const origCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementationOnce(async (bytes, opts) => {
+      const sess = await origCreate(bytes, opts);
+      sess.run.mockRejectedValueOnce(new Error("WebGPU buffer allocation failed: out of memory"));
+      return sess;
+    });
+    await workerSelf.onmessage!({ data: makeInpaintMsg(4, "webgpu") } as MessageEvent);
+    const errorMsg = postedMessages.find(m => m.requestId === 4 && m.type === "error");
     expect(errorMsg).toMatchObject({
       type: "error",
-      requestId: 2,
-      code: "webgpu_oom",
+      requestId: 4,
+      code: "inference_error",
       operation: "restore",
       modelKey: "migan",
-      engine: "webgpu"
+      engine: "wasm"
     });
   });
 
@@ -2300,13 +2315,13 @@ describe("ModelAsset maxBytes definitions", () => {
     expect(MIGAN_MODEL.maxBytes).toBe(28_079_181);
     expect(ENHANCE_MODELS.denoise.maxBytes).toBe(29_874_321);
     expect(ENHANCE_MODELS.span2x.maxBytes).toBe(1_659_067);
-    expect(ENHANCE_MODELS.span4x.maxBytes).toBe(1_718_947);
+    expect(ENHANCE_MODELS.span4x.maxBytes).toBe(1_721_421);
     expect(CUTOUT_MODEL.maxBytes).toBe(44_315_205);
     expect(FACE_DETECT_MODEL.maxBytes).toBe(232_589);
-    expect(FACE_RESTORE_MODEL.maxBytes).toBe(188_577_164);
+    expect(FACE_RESTORE_MODEL.maxBytes).toBe(87_610_198);
     expect(SAM_ENCODER_MODEL.maxBytes).toBe(14_106_884);
     expect(SAM_DECODER_MODEL.maxBytes).toBe(4_675_484);
-    expect(COLORIZE_MODEL.maxBytes).toBe(135_602_344);
+    expect(COLORIZE_MODEL.maxBytes).toBe(67_144_383);
   });
 });
 
@@ -2668,6 +2683,82 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
       type: "modelPrefetched",
       requestId: 101,
       modelKey: "denoise",
+      sizeBytes: payload.byteLength
+    });
+  });
+
+  it("skips same-origin /models/ fetch when prefetching a remoteOnly model", async () => {
+    vi.resetModules();
+    vi.doMock("onnxruntime-web", () => ({
+      env: { wasm: { wasmPaths: "", numThreads: 1, proxy: false } },
+      InferenceSession: { create: vi.fn() },
+      Tensor: class {}
+    }));
+
+    const { MODEL_CATALOG } = await import("../utils/modelCache");
+    const payload = new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2]);
+    const cacheStore = new Map<string, Response>();
+    const cachePut = vi.fn(async (url: string, res: Response) => {
+      cacheStore.set(url, res);
+    });
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => ["migan-model-v2"]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => cacheStore.get(url)),
+        put: cachePut,
+        delete: vi.fn(async (url: string) => cacheStore.delete(url))
+      }))
+    });
+
+    vi.spyOn(crypto.subtle, "digest").mockImplementation(async () => {
+      return hexToBytes(MODEL_CATALOG.dl2TextEncoder.sha256).buffer;
+    });
+
+    const requestedUrls: string[] = [];
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      requestedUrls.push(url);
+      return Promise.resolve(
+        new Response(payload, {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(payload.byteLength)
+          }
+        })
+      );
+    });
+
+    const posted: Array<Record<string, unknown>> = [];
+    const workerSelf: {
+      crossOriginIsolated: boolean;
+      postMessage: ReturnType<typeof vi.fn>;
+      onmessage: ((event: MessageEvent) => Promise<void>) | null;
+    } = {
+      crossOriginIsolated: false,
+      postMessage: vi.fn((msg: Record<string, unknown>) => posted.push(msg)),
+      onmessage: null
+    };
+    vi.stubGlobal("self", workerSelf);
+
+    await import("./inpaintWorker");
+    await workerSelf.onmessage!({
+      data: {
+        type: "prefetchModel",
+        requestId: 102,
+        ortPath: "https://example.test/ort/",
+        modelKey: "dl2TextEncoder"
+      }
+    } as MessageEvent);
+
+    expect(requestedUrls).toEqual([MODEL_CATALOG.dl2TextEncoder.url]);
+    expect(cachePut).toHaveBeenCalledTimes(1);
+    expect(cachePut.mock.calls[0][0]).toBe(MODEL_CATALOG.dl2TextEncoder.url);
+    expect(posted).toContainEqual({
+      type: "modelPrefetched",
+      requestId: 102,
+      modelKey: "dl2TextEncoder",
       sizeBytes: payload.byteLength
     });
   });

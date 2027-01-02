@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { _resetAvifEncoderForTests } from "./avifEncoder";
 import { createExportCache } from "./exportCache";
-import { fitCanvasToTargetSize, formatBytes as formatBytesFromImage } from "./exportImage";
+import {
+  encodeCanvasWithTargetSize,
+  fitCanvasToTargetSize,
+  formatBytes as formatBytesFromImage
+} from "./exportImage";
 import { formatBytes, prepareExportBlob, type ExportFormat } from "./exportOps";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
 
@@ -888,5 +893,179 @@ describe("AVIF bounded target-size fitting", () => {
     // 1 floor probe + 3 downscale passes = 4 total encodes.
     expect(encode).toHaveBeenCalledTimes(4);
     expect(resize).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops remaining AVIF target-size iterations and zeroes temporary canvases when fitCanvasToTargetSize signal aborts", async () => {
+    const src = makeCanvas(2400, 1600);
+    const createdCanvases: HTMLCanvasElement[] = [];
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) => {
+      const c = makeCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
+      createdCanvases.push(c);
+      return c;
+    });
+
+    const controller = new AbortController();
+    const receivedSignals: Array<AbortSignal | undefined> = [];
+    let calls = 0;
+    const encode = vi.fn(async (_c: HTMLCanvasElement, fmt: ExportFormat, _q?: number, opts?: { signal?: AbortSignal }) => {
+      calls += 1;
+      receivedSignals.push(opts?.signal);
+      if (calls === 2) {
+        // Abort during the first downscale encode pass.
+        controller.abort();
+      }
+      return makeBlob(900 * 1024, fmt);
+    });
+
+    await expect(
+      fitCanvasToTargetSize({
+        sourceCanvas: src,
+        initialCanvas: src,
+        initialBlob: makeBlob(1200 * 1024, "image/avif"),
+        format: "image/avif",
+        maxQualityPct: 82,
+        targetBytes: 200 * 1024,
+        baseWidth: 2400,
+        baseHeight: 1600,
+        resizeMode: "fit",
+        effectiveBg: "transparent",
+        avifSpeed: "fast",
+        signal: controller.signal,
+        encode,
+        resize
+      })
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    // Stopped after floor probe (1) + first downscale pass (2); did not run passes 3 or 4.
+    expect(encode).toHaveBeenCalledTimes(2);
+    expect(receivedSignals).toEqual([controller.signal, controller.signal]);
+    expect(createdCanvases).toHaveLength(1);
+    expect(createdCanvases[0].width).toBe(0);
+    expect(createdCanvases[0].height).toBe(0);
+  });
+
+  it("stops remaining AVIF target-size iterations and releases temporary canvases when encodeCanvasWithTargetSize signal aborts", async () => {
+    const createdCanvases: Array<{ width: number; height: number }> = [];
+    const makeMockCanvas = (w: number, h: number) => {
+      const rgba = new Uint8ClampedArray(Math.max(1, w) * Math.max(1, h) * 4);
+      const canvas = {
+        width: w,
+        height: h,
+        toBlob: vi.fn((cb: BlobCallback) => cb(new Blob([new Uint8Array([1])], { type: "image/png" }))),
+        getContext: vi.fn(() => ({
+          fillStyle: "",
+          imageSmoothingEnabled: true,
+          imageSmoothingQuality: "high",
+          fillRect: vi.fn(),
+          drawImage: vi.fn(),
+          getImageData: vi.fn(() => ({ data: rgba, width: canvas.width, height: canvas.height }))
+        }))
+      };
+      return canvas;
+    };
+
+    const probeCanvas = makeMockCanvas(2, 2);
+    let createCount = 0;
+    vi.stubGlobal("document", {
+      createElement: vi.fn(() => {
+        createCount += 1;
+        // First canvas created by flattenCanvasBackground (when bg is non-transparent),
+        // second by probeNativeAvifSupport, third by downscale resizeCanvas.
+        const c = createCount === 2 ? probeCanvas : makeMockCanvas(0, 0);
+        if (createCount !== 2) {
+          createdCanvases.push(c);
+        }
+        return c;
+      })
+    });
+
+    const controller = new AbortController();
+    let workerCalls = 0;
+    const workerSpy = vi.fn(async (params: { signal?: AbortSignal }) => {
+      workerCalls += 1;
+      expect(params.signal).toBe(controller.signal);
+      if (workerCalls === 3) {
+        // 1 = initial encode, 2 = 10% floor probe, 3 = first downscale encode
+        controller.abort();
+      }
+      return makeBlob(900 * 1024, "image/avif");
+    });
+    _resetAvifEncoderForTests(workerSpy);
+
+    try {
+      const sourceCanvas = makeMockCanvas(16, 12) as unknown as HTMLCanvasElement;
+      await expect(
+        encodeCanvasWithTargetSize(
+          sourceCanvas,
+          "image/avif",
+          82,
+          200,
+          "fit",
+          "#ffffff",
+          null,
+          "strip_all",
+          "fast",
+          controller.signal
+        )
+      ).rejects.toMatchObject({ name: "AbortError" });
+
+      // Stopped after initial + floor + 1st downscale (did not continue to 2nd/3rd downscale).
+      expect(workerSpy).toHaveBeenCalledTimes(3);
+      // Both the flattened canvas and the temporary downscale canvas must be zeroed.
+      expect(createdCanvases).toHaveLength(2);
+      for (const temp of createdCanvases) {
+        expect(temp.width).toBe(0);
+        expect(temp.height).toBe(0);
+      }
+    } finally {
+      _resetAvifEncoderForTests(null);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("forwards AbortSignal from prepareExportBlob into cache.getEncodedBlob for AVIF previews", async () => {
+    const src = makeCanvas(1920, 1080);
+    const resize = vi.fn((_s: HTMLCanvasElement, w: number, h: number) =>
+      makeCanvas(Math.round(w), Math.round(h))
+    );
+    let capturedSignal: AbortSignal | undefined;
+    const encode = vi.fn((_c: HTMLCanvasElement, _fmt: ExportFormat, _q?: number, opts?: { signal?: AbortSignal }) => {
+      capturedSignal = opts?.signal;
+      return new Promise<Blob>((_resolve, reject) => {
+        opts?.signal?.addEventListener(
+          "abort",
+          () => {
+            const err = new Error("The operation was aborted.");
+            err.name = "AbortError";
+            reject(err);
+          },
+          { once: true }
+        );
+      });
+    });
+    const cache = createExportCache({ resize, encode });
+
+    const controller = new AbortController();
+    const pending = prepareExportBlob(
+      {
+        sourceCanvas: src,
+        width: 1920,
+        height: 1080,
+        resizeMode: "fit",
+        bgColor: "transparent",
+        format: "image/avif",
+        quality: 82,
+        avifSpeed: "balanced",
+        signal: controller.signal
+      },
+      { cache, resize, encode }
+    );
+
+    expect(encode).toHaveBeenCalledTimes(1);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(capturedSignal?.aborted).toBe(true);
   });
 });

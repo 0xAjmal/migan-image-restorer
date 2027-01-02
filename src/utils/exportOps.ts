@@ -1,3 +1,4 @@
+import { throwIfAborted } from "./abortError";
 import type { AvifEncodingSpeed } from "./avifEncoder";
 import { resizeCanvas, type ResizeMode } from "./imageOps";
 import type { ExportCache } from "./exportCache";
@@ -51,20 +52,6 @@ export interface PrepareExportDeps {
   cache?: ExportCache;
 }
 
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw createAbortError();
-  }
-}
 export async function prepareExportBlob(
   options: PrepareExportOptions,
   deps: PrepareExportDeps = {}
@@ -139,7 +126,8 @@ export async function prepareExportBlob(
       effectiveBg: bgColor,
       format,
       quality: clampedQuality,
-      avifSpeed
+      avifSpeed,
+      signal
     };
     outCanvas = cache.getPreparedCanvas(cacheParams);
     blob = await cache.getEncodedBlob(cacheParams);
@@ -175,6 +163,7 @@ export async function prepareExportBlob(
         resizeMode,
         effectiveBg: bgColor,
         avifSpeed,
+        signal,
         encode: async (c, f, q, opts) => {
           throwIfAborted(signal);
           const mergedOpts =

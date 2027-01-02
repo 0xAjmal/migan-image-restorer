@@ -1,5 +1,5 @@
 /**
- * Deterministic PRNG + Flow-Match Euler sampler helpers for Nitro-E 512px.
+ * Deterministic PRNG + Flow-Match Euler sampler helpers for on-device T2I generators.
  */
 
 export function createMulberry32(seed: number): () => number {
