@@ -13328,6 +13328,7 @@ export default function App() {
     });
     if (removedEntries.length === 0) return;
     clearBatchRemoveUndo(true);
+    batchItemsRef.current = remaining;
     setBatchItems(remaining);
     const nextUndo = {
       id: ++batchUndoIdRef.current,
@@ -13360,13 +13361,7 @@ export default function App() {
   }
 
   function removeBatchItem(id: string) {
-    removedBatchIdsRef.current.add(id);
-    setBatchItems(prev => {
-      const target = prev.find(item => item.id === id);
-      if (target?.thumbnailUrl) URL.revokeObjectURL(target.thumbnailUrl);
-      if (target?.outputThumbnailUrl) URL.revokeObjectURL(target.outputThumbnailUrl);
-      return prev.filter(item => item.id !== id);
-    });
+    removeSelectedBatchItems([id]);
   }
 
   function clearBatchQueue() {
