@@ -1762,9 +1762,10 @@ export function ExportModal({
                   </label>
                 </div>
 
-                <label className="field">Resolution (DPI)
+                <div className="field">
+                  <label htmlFor="export-dpi-select">Resolution (DPI)</label>
                   <select
-                    aria-label="Resolution (DPI)"
+                    id="export-dpi-select"
                     value={
                       dpiMode === "custom" || !(DPI_PRESETS as ReadonlyArray<number>).includes(dpi)
                         ? "custom"
@@ -1781,26 +1782,32 @@ export function ExportModal({
                     <option value="custom">Custom DPI…</option>
                   </select>
                   {(dpiMode === "custom" || !(DPI_PRESETS as ReadonlyArray<number>).includes(dpi)) && (
-                    <input
-                      type="number"
-                      className="dpi-custom-input"
-                      aria-label="Custom DPI"
-                      min={MIN_DPI}
-                      max={MAX_DPI}
-                      step={1}
-                      value={dpiDraft}
-                      disabled={exporting}
-                      onChange={e => setDpiDraft(e.target.value)}
-                      onBlur={commitDpiDraft}
-                      onKeyDown={e => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          commitDpiDraft();
-                        }
-                      }}
-                    />
+                    <>
+                      <label htmlFor="export-custom-dpi" className="sr-only">
+                        Custom DPI
+                      </label>
+                      <input
+                        id="export-custom-dpi"
+                        type="number"
+                        className="dpi-custom-input"
+                        aria-label="Custom DPI"
+                        min={MIN_DPI}
+                        max={MAX_DPI}
+                        step={1}
+                        value={dpiDraft}
+                        disabled={exporting}
+                        onChange={e => setDpiDraft(e.target.value)}
+                        onBlur={commitDpiDraft}
+                        onKeyDown={e => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitDpiDraft();
+                          }
+                        }}
+                      />
+                    </>
                   )}
-                </label>
+                </div>
               </>
             )}
 

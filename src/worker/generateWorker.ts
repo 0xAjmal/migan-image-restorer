@@ -1646,6 +1646,7 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
     clearSessions: async () => {
       await releaseMiniT2iSession();
       await releaseDl2Sessions();
+      self.postMessage({ type: "sessionsCleared" });
     },
     validatePrompt: async (requestId) => {
       self.postMessage({

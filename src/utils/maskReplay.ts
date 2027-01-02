@@ -260,7 +260,12 @@ export function drawCommand(
       cmd.center,
       cmd.radius,
       cmd.feather,
-      cmd.inverted ?? false
+      cmd.inverted ?? false,
+      {
+        radiusX: cmd.radiusX ?? cmd.radius,
+        radiusY: cmd.radiusY ?? cmd.radius,
+        rotationDeg: cmd.rotationDeg ?? 0
+      }
     );
     return { dirtyRect, nextBounds };
   } else if (cmd.kind === "feather") {

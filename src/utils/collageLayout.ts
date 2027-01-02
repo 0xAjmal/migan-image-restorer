@@ -258,6 +258,37 @@ export function getAspectRatioMeta(id: CollageAspectRatioId): CollageAspectRatio
   return COLLAGE_ASPECT_RATIOS.find(r => r.id === id) ?? COLLAGE_ASPECT_RATIOS[0];
 }
 
+export function getCollagePresetMeta(id: CollagePresetId): CollagePresetMeta {
+  return COLLAGE_PRESETS.find(p => p.id === id) ?? COLLAGE_PRESETS[0];
+}
+
+/**
+ * Computes the active rendered slot capacity for the current preset and item count,
+ * bounded by both the preset's `maxSlots` and the actual grid cells rendered.
+ */
+export function getCollageActiveSlotCapacity(
+  options: CollageLayoutOptions,
+  itemCount: number
+): number {
+  const presetMeta = getCollagePresetMeta(options.preset);
+  const dims = computeCollageCanvasDimensions(options.aspectRatio, COLLAGE_PREVIEW_MAX_DIM, MAX_SOURCE_PIXELS);
+  const cells = computeCollageGridCells(dims.width, dims.height, options, itemCount);
+  return Math.min(presetMeta.maxSlots, cells.length);
+}
+
+/**
+ * Finds the smallest layout preset whose `maxSlots` can accommodate `itemCount`
+ * images, or returns `null` if the current preset already fits or none can fit.
+ */
+export function findFittingCollagePreset(
+  itemCount: number,
+  currentPreset: CollagePresetId
+): CollagePresetMeta | null {
+  const currentMeta = getCollagePresetMeta(currentPreset);
+  if (itemCount <= currentMeta.maxSlots) return null;
+  return COLLAGE_PRESETS.find(preset => preset.maxSlots >= itemCount) ?? null;
+}
+
 /**
  * Computes integer canvas dimensions for the requested aspect ratio and target
  * long edge, strictly capped by `maxPixels` (defaults to 64 MP `MAX_SOURCE_PIXELS`).
@@ -921,8 +952,14 @@ function drawCellImageAndCaption(
   srcH: number,
   item: CollageItemMeta | undefined,
   options: CollageLayoutOptions,
-  scaleFactor: number
+  scaleFactor: number,
+  drawEmptyPlaceholder: boolean
 ): void {
+  const hasImage = Boolean(source && item);
+  if (!hasImage && !drawEmptyPlaceholder) {
+    return;
+  }
+
   const radius = Math.max(0, Math.round(options.cornerRadius * scaleFactor));
 
   ctx.save();
@@ -957,8 +994,8 @@ function drawCellImageAndCaption(
       drawRect.dw,
       drawRect.dh
     );
-  } else {
-    // Empty slot placeholder
+  } else if (drawEmptyPlaceholder) {
+    // Empty slot placeholder (preview only)
     ctx.fillStyle = isLightHexColor(options.bgColor) ? "rgba(15, 23, 42, 0.08)" : "rgba(255, 255, 255, 0.04)";
     ctx.fillRect(cell.x, cell.y, cell.w, cell.imageH);
     ctx.strokeStyle = isLightHexColor(options.bgColor) ? "rgba(15, 23, 42, 0.22)" : "rgba(148, 163, 184, 0.25)";
@@ -1141,7 +1178,8 @@ export function renderCollagePreviewToCanvas(
       proxy?.height ?? item?.naturalHeight ?? 1,
       item,
       options,
-      scaleFactor
+      scaleFactor,
+      true
     );
 
     if (cell.index === selectedIndex || cell.index === dragTargetIndex) {
@@ -1215,7 +1253,6 @@ export async function renderCollageFullResCanvas(
   for (const cell of cells) {
     const item = items[cell.index];
     if (!item) {
-      drawCellImageAndCaption(ctx, cell, null, 1, 1, undefined, options, scaleFactor);
       continue;
     }
     const loaded = await loadFullSource(item);
@@ -1228,7 +1265,8 @@ export async function renderCollageFullResCanvas(
         loaded?.height ?? item.naturalHeight,
         item,
         options,
-        scaleFactor
+        scaleFactor,
+        false
       );
     } finally {
       if (loaded?.tempCanvas) {

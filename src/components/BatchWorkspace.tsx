@@ -5,6 +5,7 @@ import {
   useAvifEncoderBackend
 } from "./ExportOptionsFields";
 import { HiddenFileInput } from "./HiddenFileInput";
+import { InspectorActions } from "./InspectorActions";
 import { SrOnly } from "./SrOnly";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
@@ -2889,7 +2890,6 @@ export function BatchWorkspace({
                   avifSpeedAriaLabel="Batch AVIF encoding speed"
                   targetSizeLabel="Target file size"
                   targetSizeAriaLabel="Target file size"
-                  bgModeAriaLabel="Background fill"
                   bgOptionLabels={{
                     white: "White (#FFFFFF)",
                     black: "Black (#000000)",
@@ -2938,10 +2938,9 @@ export function BatchWorkspace({
 
                   <div className="batch-seq-grid">
                     <label className="field">
-                      Start at
+                      Start at<SrOnly> sequence number</SrOnly>
                       <input
                         type="number"
-                        aria-label="Sequence start"
                         min={0}
                         max={999999}
                         step={1}
@@ -2991,7 +2990,7 @@ export function BatchWorkspace({
         </div>
 
         {/* Sticky Bottom Batch Actions */}
-        <div className="insp-actions batch-actions">
+        <InspectorActions className="batch-actions">
           {running ? (
             <button type="button" className="subtle full-btn batch-cancel-btn" onClick={onCancelBatch}>
               ✕ Cancel
@@ -3022,7 +3021,7 @@ export function BatchWorkspace({
               ? "Download ZIP (re-run outdated first)"
               : `Download ZIP (${includedCompletedCount} selected)`}
           </button>
-        </div>
+        </InspectorActions>
       </aside>
     </div>
   );

@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  MAX_SVG_DOM_DEPTH,
+  MAX_SVG_ELEMENT_COUNT,
+  MAX_SVG_EXPANDED_USE_INSTANCES,
+  MAX_SVG_INPUT_BYTES,
+  MAX_SVG_USE_DEPTH,
   parseSvgLength,
   parseSvgViewBox,
   prepareSvgForRasterization,
@@ -60,6 +65,11 @@ class MockElement {
     this.attributes = this.attributes.filter(
       (a) => !(a.namespaceURI === ns && a.localName === localName)
     );
+  }
+
+  appendChild(child: MockElement): void {
+    child.parent = this;
+    this.children.push(child);
   }
 
   remove(): void {
@@ -306,5 +316,237 @@ describe("svgSanitizer", () => {
     expect(root.children).toContain(safeUse);
     expect(res.sanitizedSvg).toContain('x:href="#safe"');
     expect(res.sanitizedSvg).toContain('x:href="#also-safe"');
+  });
+
+  it("allows benign shallow local <use> chains within depth and expansion limits", () => {
+    const benign = `
+      <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100">
+        <defs>
+          <circle id="dot" cx="5" cy="5" r="4" />
+          <g id="pair">
+            <use href="#dot" x="0" />
+            <use xlink:href="#dot" x="10" />
+          </g>
+        </defs>
+        <use href="#pair" y="0" />
+        <use href="#pair" y="20" />
+        <use href="#missing-id" />
+      </svg>
+    `;
+    const res = sanitizeSvgMarkup(benign);
+    expect(res.sanitizedSvg).toContain('href="#pair"');
+    expect(res.width).toBe(100);
+    expect(res.height).toBe(100);
+  });
+
+  it("rejects oversized SVG input exceeding MAX_SVG_INPUT_BYTES", () => {
+    const padding = "a".repeat(MAX_SVG_INPUT_BYTES + 64);
+    const oversized = `<svg xmlns="http://www.w3.org/2000/svg"><!--${padding}--></svg>`;
+    expect(() => sanitizeSvgMarkup(oversized)).toThrow(/maximum allowed size/i);
+  });
+
+  it("rejects SVGs exceeding MAX_SVG_ELEMENT_COUNT", () => {
+    const rects = "<rect/>".repeat(MAX_SVG_ELEMENT_COUNT + 1);
+    const huge = `<svg xmlns="http://www.w3.org/2000/svg">${rects}</svg>`;
+    expect(() => sanitizeSvgMarkup(huge)).toThrow(/maximum allowed element count/i);
+  });
+
+  it("rejects SVGs exceeding MAX_SVG_DOM_DEPTH", () => {
+    const open = "<g>".repeat(MAX_SVG_DOM_DEPTH);
+    const close = "</g>".repeat(MAX_SVG_DOM_DEPTH);
+    const deep = `<svg xmlns="http://www.w3.org/2000/svg">${open}<rect/>${close}</svg>`;
+    expect(() => sanitizeSvgMarkup(deep)).toThrow(/maximum allowed nesting depth/i);
+  });
+
+  it("rejects cyclic <use> references (mutual, ancestor, direct, xlink:href, entity-encoded, duplicate id)", () => {
+    const mutual = `
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <g id="c1"><use href="#c2"/></g>
+        <g id="c2"><use href="#c1"/></g>
+      </svg>
+    `;
+    expect(() => sanitizeSvgMarkup(mutual)).toThrow(/cyclic <use>/i);
+
+    const ancestor = `
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <g id="outer"><g><use href="#outer"/></g></g>
+      </svg>
+    `;
+    expect(() => sanitizeSvgMarkup(ancestor)).toThrow(/cyclic <use>/i);
+
+    const selfRef = `
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <use id="self" href="#self"/>
+      </svg>
+    `;
+    expect(() => sanitizeSvgMarkup(selfRef)).toThrow(/cyclic <use>/i);
+
+    const entityAndXlink = `
+      <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+        <g id="c1"><use xlink:href="  &#x23;c2  "/></g>
+        <g id="c2"><use href="&#35;c1"/></g>
+      </svg>
+    `;
+    expect(() => sanitizeSvgMarkup(entityAndXlink)).toThrow(/cyclic <use>/i);
+
+    const duplicateId = `
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <rect id="dup" width="10" height="10"/>
+        <g id="dup"><use href="#dup"/></g>
+      </svg>
+    `;
+    expect(() => sanitizeSvgMarkup(duplicateId)).toThrow(/cyclic <use>/i);
+  });
+
+  it("rejects nested <use> chains exceeding MAX_SVG_USE_DEPTH", () => {
+    const layers: string[] = ['<circle id="l0" r="2"/>'];
+    for (let i = 1; i <= MAX_SVG_USE_DEPTH; i++) {
+      layers.push(`<g id="l${i}"><use href="#l${i - 1}"/></g>`);
+    }
+    const tooDeepUse = `
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs>${layers.join("")}</defs>
+        <use href="#l${MAX_SVG_USE_DEPTH}"/>
+      </svg>
+    `;
+    expect(() => sanitizeSvgMarkup(tooDeepUse)).toThrow(/<use> nesting depth/i);
+  });
+
+  it("rejects high fan-out <use> expansion exceeding MAX_SVG_EXPANDED_USE_INSTANCES", () => {
+    // 3 levels of fan-out (depth <= MAX_SVG_USE_DEPTH) producing > 2,000 expanded nodes
+    const fan10 = (target: string) => `<use href="#${target}"/>`.repeat(10);
+    const bomb = `
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <g id="g0"><rect width="1" height="1"/></g>
+          <g id="g1">${fan10("g0")}</g>
+          <g id="g2">${fan10("g1")}</g>
+          <g id="g3">${fan10("g2")}</g>
+        </defs>
+        <use href="#g3"/>
+      </svg>
+    `;
+    expect(MAX_SVG_EXPANDED_USE_INSTANCES).toBeLessThan(10_000);
+    expect(() => sanitizeSvgMarkup(bomb)).toThrow(/expanded <use> instance count/i);
+  });
+});
+
+function parseSimpleSvgToMockDoc(markup: string): {
+  documentElement: MockElement | null;
+  querySelector: (selector: string) => null;
+} {
+  const tagRe = /<(\/?)\s*([a-zA-Z_][\w:.-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
+  const attrRe = /([a-zA-Z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  const stack: MockElement[] = [];
+  let root: MockElement | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(markup)) !== null) {
+    const isClosing = match[1] === "/";
+    const rawTag = match[2];
+    const localTag = rawTag.includes(":") ? rawTag.slice(rawTag.lastIndexOf(":") + 1) : rawTag;
+    if (isClosing) {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    let rawAttrs = match[3] ?? "";
+    const trimmed = rawAttrs.trimEnd();
+    const isSelfClosing = trimmed.endsWith("/");
+    if (isSelfClosing) rawAttrs = trimmed.slice(0, -1);
+
+    const attrs: MockAttr[] = [];
+    attrRe.lastIndex = 0;
+    let aMatch: RegExpExecArray | null;
+    while ((aMatch = attrRe.exec(rawAttrs)) !== null) {
+      const name = aMatch[1];
+      const colonIdx = name.lastIndexOf(":");
+      attrs.push({
+        name,
+        localName: colonIdx >= 0 ? name.slice(colonIdx + 1) : name,
+        namespaceURI: name.startsWith("xlink:") ? "http://www.w3.org/1999/xlink" : null,
+        value: aMatch[2] ?? aMatch[3] ?? ""
+      });
+    }
+    const el = new MockElement(localTag, attrs);
+    if (stack.length > 0) {
+      stack[stack.length - 1].appendChild(el);
+    } else {
+      root = el;
+    }
+    if (!isSelfClosing) {
+      stack.push(el);
+    }
+  }
+  return {
+    documentElement: root,
+    querySelector: () => null
+  };
+}
+
+describe("svgSanitizer (DOMParser path)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function installMockDomGlobals(): void {
+    vi.stubGlobal(
+      "DOMParser",
+      class {
+        parseFromString(str: string) {
+          return parseSimpleSvgToMockDoc(str);
+        }
+      }
+    );
+
+    vi.stubGlobal(
+      "XMLSerializer",
+      class {
+        serializeToString(node: MockElement): string {
+          return node.serialize();
+        }
+      }
+    );
+  }
+
+  it("allows benign local <use> and rejects element count, depth, cyclic <use>, and fan-out bombs via DOMParser", () => {
+    installMockDomGlobals();
+
+    const benign = `
+      <svg xmlns="http://www.w3.org/2000/svg" width="120" height="60">
+        <defs><circle id="dot" cx="5" cy="5" r="4"/></defs>
+        <use href="#dot" x="10"/>
+      </svg>
+    `;
+    const ok = sanitizeSvgMarkup(benign);
+    expect(ok.sanitizedSvg).toContain('href="#dot"');
+    expect(ok.width).toBe(120);
+    expect(ok.height).toBe(60);
+
+    const tooMany = `<svg xmlns="http://www.w3.org/2000/svg">${"<rect/>".repeat(MAX_SVG_ELEMENT_COUNT + 1)}</svg>`;
+    expect(() => sanitizeSvgMarkup(tooMany)).toThrow(/maximum allowed element count/i);
+
+    const tooDeep = `<svg xmlns="http://www.w3.org/2000/svg">${"<g>".repeat(MAX_SVG_DOM_DEPTH)}<rect/>${"</g>".repeat(MAX_SVG_DOM_DEPTH)}</svg>`;
+    expect(() => sanitizeSvgMarkup(tooDeep)).toThrow(/maximum allowed nesting depth/i);
+
+    const cyclic = `
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <g id="c1"><use href="#c2"/></g>
+        <g id="c2"><use href="#c1"/></g>
+      </svg>
+    `;
+    expect(() => sanitizeSvgMarkup(cyclic)).toThrow(/cyclic <use>/i);
+
+    const fan10 = (target: string) => `<use href="#${target}"/>`.repeat(10);
+    const bomb = `
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <g id="g0"><rect width="1" height="1"/></g>
+          <g id="g1">${fan10("g0")}</g>
+          <g id="g2">${fan10("g1")}</g>
+          <g id="g3">${fan10("g2")}</g>
+        </defs>
+        <use href="#g3"/>
+      </svg>
+    `;
+    expect(() => sanitizeSvgMarkup(bomb)).toThrow(/expanded <use> instance count/i);
   });
 });
