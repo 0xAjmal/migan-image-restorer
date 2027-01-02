@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { MorphOp } from "../types/document";
 import {
@@ -923,8 +922,7 @@ describe("maskWorker detectDefects protocol", () => {
   });
 
   it("ensures App.tsx computeDefectDetection does not gate on SELECTION_WORKER_PIXELS while keeping SELECTION_WORKER_PIXELS for selection tools", () => {
-    const workerDir = dirname(fileURLToPath(import.meta.url));
-    const appTsx = readFileSync(resolve(workerDir, "../App.tsx"), "utf8");
+    const appTsx = readFileSync(resolve(import.meta.dirname, "../App.tsx"), "utf8");
 
     expect(appTsx).toContain("const SELECTION_WORKER_PIXELS = 250_000;");
 

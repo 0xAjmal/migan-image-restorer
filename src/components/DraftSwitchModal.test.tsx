@@ -15,7 +15,7 @@ describe("DraftSwitchModal", () => {
           canApply: true
         }}
         currentTab="edit"
-        targetTab="restore"
+        action={{ kind: "switch-tab", targetTab: "restore" }}
         onStay={() => {}}
         onDiscardAndSwitch={() => {}}
         onApplyAndSwitch={() => {}}
@@ -38,7 +38,7 @@ describe("DraftSwitchModal", () => {
           canApply: false
         }}
         currentTab="restore"
-        targetTab="edit"
+        action={{ kind: "switch-tab", targetTab: "edit" }}
         onStay={() => {}}
         onDiscardAndSwitch={() => {}}
         onApplyAndSwitch={() => {}}
@@ -48,6 +48,27 @@ describe("DraftSwitchModal", () => {
     expect(withoutApply).toContain("Stay on Restore");
     expect(withoutApply).toContain("Discard &amp; switch");
     expect(withoutApply).not.toContain("Apply &amp; switch");
+
+    const restoreAction = renderToStaticMarkup(
+      <DraftSwitchModal
+        draft={{
+          kind: "color",
+          title: "Uncommitted Color & Tone edits",
+          description: "You have 1 uncommitted color adjustment. Apply or discard before restoring this checkpoint.",
+          canApply: true
+        }}
+        currentTab="edit"
+        action={{ kind: "snapshot-restore", snapshotId: "snap-1", snapshotName: "Before retouch" }}
+        onStay={() => {}}
+        onDiscardAndSwitch={() => {}}
+        onApplyAndSwitch={() => {}}
+      />
+    );
+
+    expect(restoreAction).toContain("Before retouch");
+    expect(restoreAction).toContain("Cancel");
+    expect(restoreAction).toContain("Discard &amp; restore");
+    expect(restoreAction).toContain("Apply &amp; restore");
   });
 
   it("reuses shared focusTrap helpers without a local FOCUSABLE_SELECTOR", () => {

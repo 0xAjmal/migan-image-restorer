@@ -12,9 +12,17 @@ export type WorkspaceDraftKind =
   | "annotate"
   | "redact"
   | "overlay"
-  | "color";
+  | "color"
+  | "editMask";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
+
+export type DraftGuardContext = "switch" | "compare" | "restore";
+
+export type PendingDraftAction =
+  | { kind: "switch-tab"; targetTab: WorkspaceTab }
+  | { kind: "snapshot-compare"; beforeId: string; afterTarget: "current" | string; snapshotName: string }
+  | { kind: "snapshot-restore"; snapshotId: string; snapshotName: string };
 
 export interface ActiveWorkspaceDraft {
   kind: WorkspaceDraftKind;
@@ -46,6 +54,39 @@ export interface WorkspaceDraftInspectionInput {
   hasLensBlurDraft?: boolean;
   hasColorAdjustments?: boolean;
   modifiedAdjustmentCount?: number;
+  hasEditMask?: boolean;
+  context?: DraftGuardContext;
+}
+
+export interface ComparisonExportTargetInput {
+  showResult: boolean;
+  comparisonSource: DraftComparisonSource | "snapshot";
+  snapshotAfterTarget?: "current" | string | null;
+  hasResultCanvas: boolean;
+  hasSnapshotAfterCanvas: boolean;
+}
+
+export type ComparisonExportTarget = "result" | "snapshot-after" | "working";
+
+export function resolveComparisonExportTarget(
+  input: ComparisonExportTargetInput
+): ComparisonExportTarget {
+  if (input.showResult) {
+    if (input.comparisonSource === "snapshot") {
+      if (
+        input.snapshotAfterTarget &&
+        input.snapshotAfterTarget !== "current" &&
+        input.hasSnapshotAfterCanvas
+      ) {
+        return "snapshot-after";
+      }
+      return "working";
+    }
+    if (input.hasResultCanvas) {
+      return "result";
+    }
+  }
+  return "working";
 }
 
 export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
@@ -63,12 +104,21 @@ export function getWorkspaceTabLabel(tab: WorkspaceTab): string {
   return WORKSPACE_TAB_LABELS[tab];
 }
 
+function getDraftActionPhrase(context: DraftGuardContext): string {
+  if (context === "compare") return "before comparing checkpoints";
+  if (context === "restore") return "before restoring this checkpoint";
+  return "before switching tabs";
+}
+
 export function inspectWorkspaceDraft(
   input: WorkspaceDraftInspectionInput
 ): ActiveWorkspaceDraft | null {
   if (!input.hasImage || input.workspace === "batch" || input.workspace === "collage" || input.workspace === "generate") {
     return null;
   }
+
+  const context = input.context ?? "switch";
+  const actionPhrase = getDraftActionPhrase(context);
 
   if (input.showResult) {
     const sourceLabel =
@@ -84,7 +134,7 @@ export function inspectWorkspaceDraft(
     return {
       kind: "comparison",
       title: `Uncommitted ${sourceLabel} result`,
-      description: `You have an uncommitted ${sourceLabel.toLowerCase()} comparison preview. Commit it to document history or discard the preview before switching tabs.`,
+      description: `You have an uncommitted ${sourceLabel.toLowerCase()} comparison preview. Commit it to document history or discard the preview ${actionPhrase}.`,
       canApply: true
     };
   }
@@ -95,8 +145,8 @@ export function inspectWorkspaceDraft(
       kind: "segment",
       title: "Unapplied object selection",
       description: canApply
-        ? "You have an unapplied object selection draft on the canvas. Apply it to the mask or discard it before switching tabs."
-        : "Your object selection is still encoding. Wait for the preview to finish or discard it before switching tabs.",
+        ? `You have an unapplied object selection draft on the canvas. Apply it to the mask or discard it ${actionPhrase}.`
+        : `Your object selection is still encoding. Wait for the preview to finish or discard it ${actionPhrase}.`,
       canApply
     };
   }
@@ -105,8 +155,7 @@ export function inspectWorkspaceDraft(
     return {
       kind: "lensBlur",
       title: "Uncommitted Lens Blur preview",
-      description:
-        "You have an active Lens Blur depth session on the canvas. Apply Lens Blur or discard the depth map before switching tabs.",
+      description: `You have an active Lens Blur depth session on the canvas. Apply Lens Blur or discard the depth map ${actionPhrase}.`,
       canApply: true
     };
   }
@@ -116,7 +165,9 @@ export function inspectWorkspaceDraft(
       kind: "cutout",
       title: "Uncommitted cutout matte",
       description:
-        "Switching tabs will clear your active background cutout matte and touch-up strokes unless you commit it first.",
+        context === "restore"
+          ? "Restoring this checkpoint will clear your active background cutout matte and touch-up strokes unless you commit it first."
+          : "Switching tabs will clear your active background cutout matte and touch-up strokes unless you commit it first.",
       canApply: true
     };
   }
@@ -128,7 +179,9 @@ export function inspectWorkspaceDraft(
       kind: "outpaint",
       title: "Unsaved Outpaint borders",
       description:
-        "Your expanded canvas borders have not been generated yet. Switching tabs will reset the borders and restore the committed image.",
+        context === "restore"
+          ? "Your expanded canvas borders have not been generated yet. Restoring this checkpoint will reset the borders."
+          : "Your expanded canvas borders have not been generated yet. Switching tabs will reset the borders and restore the committed image.",
       canApply: false
     };
   }
@@ -137,8 +190,7 @@ export function inspectWorkspaceDraft(
     return {
       kind: "crop",
       title: "Unapplied crop selection",
-      description:
-        "You have an active crop selection on the canvas. Apply the crop or discard it before switching tabs.",
+      description: `You have an active crop selection on the canvas. Apply the crop or discard it ${actionPhrase}.`,
       canApply: true
     };
   }
@@ -147,8 +199,7 @@ export function inspectWorkspaceDraft(
     return {
       kind: "geometry",
       title: "Unapplied geometry transform",
-      description:
-        "You have unapplied straighten or perspective changes. Apply the transform or discard it before switching tabs.",
+      description: `You have unapplied straighten or perspective changes. Apply the transform or discard it ${actionPhrase}.`,
       canApply: true
     };
   }
@@ -157,8 +208,7 @@ export function inspectWorkspaceDraft(
     return {
       kind: "text",
       title: "Unapplied text overlay",
-      description:
-        "Your text overlay has not been committed to the image yet. Apply the text or discard it before switching tabs.",
+      description: `Your text overlay has not been committed to the image yet. Apply the text or discard it ${actionPhrase}.`,
       canApply: true
     };
   }
@@ -167,8 +217,7 @@ export function inspectWorkspaceDraft(
     return {
       kind: "annotate",
       title: "Unapplied annotations",
-      description:
-        "You have unapplied annotations on the canvas. Apply them or discard them before switching tabs.",
+      description: `You have unapplied annotations on the canvas. Apply them or discard them ${actionPhrase}.`,
       canApply: true
     };
   }
@@ -179,8 +228,8 @@ export function inspectWorkspaceDraft(
       kind: "redact",
       title: "Unapplied redactions",
       description: canApply
-        ? "You have unapplied redaction regions on the canvas. Apply them permanently or discard them before switching tabs."
-        : "You have unapplied redaction regions on the canvas, but none are currently enabled. Enable a region to apply or discard them before switching tabs.",
+        ? `You have unapplied redaction regions on the canvas. Apply them permanently or discard them ${actionPhrase}.`
+        : `You have unapplied redaction regions on the canvas, but none are currently enabled. Enable a region to apply or discard them ${actionPhrase}.`,
       canApply
     };
   }
@@ -189,15 +238,14 @@ export function inspectWorkspaceDraft(
     return {
       kind: "overlay",
       title: "Unapplied image overlays",
-      description:
-        "You have staged foreground image overlays on the canvas. Apply them to the image or discard them before switching tabs.",
+      description: `You have staged foreground image overlays on the canvas. Apply them to the image or discard them ${actionPhrase}.`,
       canApply: true
     };
   }
 
   const modifiedAdjustmentCount = input.modifiedAdjustmentCount ?? 0;
   const hasColorAdjustments = Boolean(input.hasColorAdjustments) || modifiedAdjustmentCount > 0;
-  if (input.workspace === "edit" && hasColorAdjustments) {
+  if ((input.workspace === "edit" || context === "restore") && hasColorAdjustments) {
     const summary =
       modifiedAdjustmentCount === 1
         ? "You have 1 uncommitted color adjustment."
@@ -207,8 +255,17 @@ export function inspectWorkspaceDraft(
     return {
       kind: "color",
       title: "Uncommitted Color & Tone edits",
-      description: `${summary} Apply or discard before switching tabs.`,
+      description: `${summary} Apply or discard ${actionPhrase}.`,
       canApply: true
+    };
+  }
+
+  if ((input.workspace === "edit" || context === "restore") && input.hasEditMask) {
+    return {
+      kind: "editMask",
+      title: "Unapplied Edit local mask",
+      description: `You have an active local adjustment mask in Edit. Discard the mask ${actionPhrase} or cancel to keep editing with it.`,
+      canApply: false
     };
   }
   return null;

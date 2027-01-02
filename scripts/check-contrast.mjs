@@ -1,9 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const cssPath = path.resolve(__dirname, "../src/style.css");
+const cssPath = path.resolve(import.meta.dirname, "../src/style.css");
 const css = fs.readFileSync(cssPath, "utf8");
 
 function stripComments(source) {
@@ -379,6 +377,6 @@ function runAudit() {
   console.log(`\nAll ${checks.length} WCAG contrast checks and token integrity audits passed.`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   runAudit();
 }

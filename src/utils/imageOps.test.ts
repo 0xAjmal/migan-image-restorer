@@ -17,7 +17,6 @@ import {
   createPreviewAdjustmentContext,
   DEFAULT_ADJUSTMENTS,
   drawTextOnCanvas,
-  evaluateMonotoneCurve,
   expandCanvasForOutpaint,
   fillTransparentForInpaint,
   getDefaultAdjustmentValue,
@@ -759,8 +758,8 @@ describe("Unified CPU LUT pipeline: Levels, Curves, HSL, Auto Tone & Presets", (
       expect(steepLut[i]).toBeLessThanOrEqual(255);
     }
     // Check knot exactness and no overshoot on flat/steep transitions
-    expect(Math.round(evaluateMonotoneCurve(steepPoints, 60))).toBe(40);
-    expect(Math.round(evaluateMonotoneCurve(steepPoints, 70))).toBe(210);
+    expect(steepLut[60]).toBe(40);
+    expect(steepLut[70]).toBe(210);
     expect(steepLut[65]).toBeGreaterThanOrEqual(40);
     expect(steepLut[65]).toBeLessThanOrEqual(210);
 

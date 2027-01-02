@@ -8,7 +8,6 @@ import {
   COLLAGE_PRESETS,
   applyCollageDividerDrag,
   computeCollageCanvasDimensions,
-  computeCollageDividers,
   findFittingCollagePreset,
   getCollageActiveSlotCapacity,
   getCollagePresetMeta,
@@ -16,7 +15,8 @@ import {
   hitTestCollageCell,
   hitTestCollageDivider,
   normalizeTrackWeights,
-  renderCollagePreviewToCanvas,
+  renderCollagePreviewBaseToCanvas,
+  renderCollagePreviewOverlayToCanvas,
   resetCollageDivider,
   type CollageAspectRatioId,
   type CollageCellFit,
@@ -68,8 +68,11 @@ export function CollageWorkspace({
   onOpenFilePicker
 }: CollageWorkspaceProps) {
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cellsRef = useRef<CollageCellRect[]>([]);
   const dividersRef = useRef<CollageDivider[]>([]);
+  const canvasDimsRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const rafIdRef = useRef<number | null>(null);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
   const [stageMode, setStageMode] = useState<StageInteractionMode>("swap");
   const [dragOverStage, setDragOverStage] = useState(false);
@@ -85,9 +88,29 @@ export function CollageWorkspace({
     orientation: CollageDividerOrientation;
   } | null>(null);
 
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+  const getProxySourceRef = useRef(getProxySource);
+  getProxySourceRef.current = getProxySource;
+  const onOptionsChangeRef = useRef(onOptionsChange);
+  onOptionsChangeRef.current = onOptionsChange;
+  const onUpdateItemRef = useRef(onUpdateItem);
+  onUpdateItemRef.current = onUpdateItem;
+  const selectedIndexRef = useRef(selectedIndex);
+  selectedIndexRef.current = selectedIndex;
+  const dragTargetIdxRef = useRef(dragTargetIdx);
+  dragTargetIdxRef.current = dragTargetIdx;
+  const hoveredDividerRef = useRef(hoveredDivider);
+  hoveredDividerRef.current = hoveredDivider;
+  const activeDividerRef = useRef(activeDivider);
+  activeDividerRef.current = activeDivider;
+
   const dividerDragRef = useRef<{
     divider: CollageDivider;
     startWeights: number[];
+    pendingPatch: Partial<CollageLayoutOptions> | null;
   } | null>(null);
 
   const panDragRef = useRef<{
@@ -99,11 +122,83 @@ export function CollageWorkspace({
     origPanY: number;
     cellW: number;
     cellH: number;
+    pendingPan: { panX: number; panY: number } | null;
   } | null>(null);
 
   const swapDragRef = useRef<{
     fromIndex: number;
   } | null>(null);
+
+  const paintOverlay = useCallback(
+    (
+      overlayOpts: Pick<CollageLayoutOptions, "cornerRadius"> = optionsRef.current,
+      selected = selectedIndexRef.current,
+      dragTarget = dragTargetIdxRef.current,
+      hovered = hoveredDividerRef.current,
+      active = activeDividerRef.current
+    ) => {
+      const overlayCanvas = overlayCanvasRef.current;
+      const { width, height } = canvasDimsRef.current;
+      if (!overlayCanvas || width <= 0 || height <= 0) return;
+      renderCollagePreviewOverlayToCanvas(
+        overlayCanvas,
+        width,
+        height,
+        cellsRef.current,
+        dividersRef.current,
+        overlayOpts,
+        selected,
+        dragTarget,
+        {
+          hoveredId: hovered?.id ?? null,
+          activeId: active?.id ?? null
+        }
+      );
+    },
+    []
+  );
+
+  const cancelDragFrame = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+  }, []);
+
+  const flushDragFrame = useCallback(() => {
+    rafIdRef.current = null;
+    const baseCanvas = previewCanvasRef.current;
+    if (!baseCanvas) return;
+
+    const pendingDividerPatch = dividerDragRef.current?.pendingPatch ?? null;
+    const draftOptions = pendingDividerPatch
+      ? { ...optionsRef.current, ...pendingDividerPatch }
+      : optionsRef.current;
+
+    const activePan = panDragRef.current;
+    const draftItems =
+      activePan?.pendingPan
+        ? itemsRef.current.map(item =>
+            item.id === activePan.itemId ? { ...item, ...activePan.pendingPan } : item
+          )
+        : itemsRef.current;
+
+    const { cells, dividers } = renderCollagePreviewBaseToCanvas(
+      baseCanvas,
+      draftItems,
+      draftOptions,
+      getProxySourceRef.current
+    );
+    cellsRef.current = cells;
+    dividersRef.current = dividers;
+    canvasDimsRef.current = { width: baseCanvas.width, height: baseCanvas.height };
+    paintOverlay(draftOptions);
+  }, [paintOverlay]);
+
+  const scheduleDragFrame = useCallback(() => {
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = window.requestAnimationFrame(flushDragFrame);
+  }, [flushDragFrame]);
 
   // Clamp selectedIndex when items change
   useEffect(() => {
@@ -114,24 +209,48 @@ export function CollageWorkspace({
     }
   }, [items.length, selectedIndex]);
 
-  // Redraw live preview canvas whenever items, options, selection, or divider highlight change
+  // Redraw base preview canvas only when items, options, or proxy sources change
   useEffect(() => {
     const canvas = previewCanvasRef.current;
-    if (!canvas) return;
-    cellsRef.current = renderCollagePreviewToCanvas(
+    if (!canvas) {
+      cellsRef.current = [];
+      dividersRef.current = [];
+      canvasDimsRef.current = { width: 0, height: 0 };
+      return;
+    }
+    const { cells, dividers } = renderCollagePreviewBaseToCanvas(
       canvas,
       items,
       options,
-      getProxySource,
-      selectedIndex,
-      dragTargetIdx,
-      {
-        hoveredId: hoveredDivider?.id ?? null,
-        activeId: activeDivider?.id ?? null
-      }
+      getProxySource
     );
-    dividersRef.current = computeCollageDividers(canvas.width, canvas.height, options, items.length);
-  }, [items, options, getProxySource, selectedIndex, dragTargetIdx, hoveredDivider, activeDivider]);
+    cellsRef.current = cells;
+    dividersRef.current = dividers;
+    canvasDimsRef.current = { width: canvas.width, height: canvas.height };
+    paintOverlay(options);
+  }, [items, options, getProxySource, paintOverlay]);
+
+  // Redraw only the transparent overlay canvas on selection, swap target, or divider hover/active changes
+  useEffect(() => {
+    paintOverlay(optionsRef.current, selectedIndex, dragTargetIdx, hoveredDivider, activeDivider);
+  }, [selectedIndex, dragTargetIdx, hoveredDivider, activeDivider, paintOverlay]);
+
+  // Cancel any pending rAF and commit buffered drag state on unmount
+  useEffect(() => {
+    return () => {
+      cancelDragFrame();
+      const pendingDividerPatch = dividerDragRef.current?.pendingPatch ?? null;
+      dividerDragRef.current = null;
+      if (pendingDividerPatch) {
+        onOptionsChangeRef.current(pendingDividerPatch);
+      }
+      const pendingPan = panDragRef.current;
+      panDragRef.current = null;
+      if (pendingPan?.pendingPan) {
+        onUpdateItemRef.current(pendingPan.itemId, pendingPan.pendingPan);
+      }
+    };
+  }, [cancelDragFrame]);
 
   const canvasCoordsFromEvent = useCallback((clientX: number, clientY: number) => {
     const canvas = previewCanvasRef.current;
@@ -211,7 +330,7 @@ export function CollageWorkspace({
           : hitDivider.kind === "row"
             ? normalizeTrackWeights(options.rowWeights, hitDivider.trackCount)
             : [];
-      dividerDragRef.current = { divider: hitDivider, startWeights };
+      dividerDragRef.current = { divider: hitDivider, startWeights, pendingPatch: null };
       const indicator = { id: hitDivider.id, orientation: hitDivider.orientation };
       setActiveDivider(indicator);
       setHoveredDivider(indicator);
@@ -244,7 +363,8 @@ export function CollageWorkspace({
         origPanX: item.panX,
         origPanY: item.panY,
         cellW: Math.max(40, cell.w * scaleX),
-        cellH: Math.max(40, cell.imageH * scaleY)
+        cellH: Math.max(40, cell.imageH * scaleY),
+        pendingPan: null
       };
     }
   };
@@ -259,7 +379,8 @@ export function CollageWorkspace({
         dividerDragRef.current.startWeights,
         !e.shiftKey
       );
-      onOptionsChange(patch);
+      dividerDragRef.current.pendingPatch = patch;
+      scheduleDragFrame();
       return;
     }
 
@@ -277,7 +398,8 @@ export function CollageWorkspace({
       const dy = (e.clientY - drag.startClientY) / (drag.cellH * 0.5);
       const nextPanX = Math.max(-1, Math.min(1, Math.round((drag.origPanX + dx) * 100) / 100));
       const nextPanY = Math.max(-1, Math.min(1, Math.round((drag.origPanY + dy) * 100) / 100));
-      onUpdateItem(drag.itemId, { panX: nextPanX, panY: nextPanY });
+      drag.pendingPan = { panX: nextPanX, panY: nextPanY };
+      scheduleDragFrame();
       return;
     }
 
@@ -302,8 +424,13 @@ export function CollageWorkspace({
       }
     }
     if (dividerDragRef.current) {
+      cancelDragFrame();
+      const pendingPatch = dividerDragRef.current.pendingPatch;
       dividerDragRef.current = null;
       setActiveDivider(null);
+      if (pendingPatch) {
+        onOptionsChange(pendingPatch);
+      }
       return;
     }
     if (swapDragRef.current) {
@@ -316,7 +443,14 @@ export function CollageWorkspace({
         swapCells(from, to);
       }
     }
-    panDragRef.current = null;
+    if (panDragRef.current) {
+      cancelDragFrame();
+      const { itemId, pendingPan } = panDragRef.current;
+      panDragRef.current = null;
+      if (pendingPan) {
+        onUpdateItem(itemId, pendingPan);
+      }
+    }
   };
 
   const handleCanvasPointerLeave = () => {
@@ -438,17 +572,24 @@ export function CollageWorkspace({
               </button>
             </div>
           ) : (
-            <canvas
-              ref={previewCanvasRef}
-              className={`collage-preview-canvas ${stageMode === "pan" ? "mode-pan" : "mode-swap"}${dividerCursorClass}`}
-              aria-label="Interactive collage preview canvas"
-              onPointerDown={handleCanvasPointerDown}
-              onPointerMove={handleCanvasPointerMove}
-              onPointerUp={handleCanvasPointerUp}
-              onPointerCancel={handleCanvasPointerUp}
-              onPointerLeave={handleCanvasPointerLeave}
-              onDoubleClick={handleCanvasDoubleClick}
-            />
+            <div className="collage-preview-stack">
+              <canvas
+                ref={previewCanvasRef}
+                className={`collage-preview-canvas ${stageMode === "pan" ? "mode-pan" : "mode-swap"}${dividerCursorClass}`}
+                aria-label="Interactive collage preview canvas"
+                onPointerDown={handleCanvasPointerDown}
+                onPointerMove={handleCanvasPointerMove}
+                onPointerUp={handleCanvasPointerUp}
+                onPointerCancel={handleCanvasPointerUp}
+                onPointerLeave={handleCanvasPointerLeave}
+                onDoubleClick={handleCanvasDoubleClick}
+              />
+              <canvas
+                ref={overlayCanvasRef}
+                className="collage-preview-overlay-canvas"
+                aria-hidden="true"
+              />
+            </div>
           )}
         </div>
 

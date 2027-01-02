@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -10,7 +9,7 @@ import {
   bindMobileActionBarOffset
 } from "./InspectorActions";
 
-const componentsDir = dirname(fileURLToPath(import.meta.url));
+const componentsDir = import.meta.dirname;
 const srcDir = resolve(componentsDir, "..");
 const styleCss = readFileSync(resolve(srcDir, "style.css"), "utf8");
 const appTsx = readFileSync(resolve(srcDir, "App.tsx"), "utf8");

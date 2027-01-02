@@ -2,6 +2,12 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { BatchWorkspace } from "./components/BatchWorkspace";
 import { CollageWorkspace, type CollageWorkspaceItem } from "./components/CollageWorkspace";
 import { GenerateWorkspace } from "./components/GenerateWorkspace";
+import {
+  EdgeFillControl,
+  GeometryApplyButton,
+  GeometryBeforeButton,
+  GeometryErrorAlert
+} from "./components/GeometryDraftControls";
 import { DraftSwitchModal } from "./components/DraftSwitchModal";
 import { CurvesEditor } from "./components/CurvesEditor";
 import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
@@ -89,6 +95,14 @@ import {
   type DocEditState
 } from "./utils/editStateHistory";
 import {
+  cancelPendingAutosave,
+  flushSession,
+  kickoffSessionFlush,
+  resolveSessionForExport,
+  runTrackedPersist,
+  type SessionAutosaveRefs
+} from "./utils/sessionFlush";
+import {
   applyRedactionsToRgba,
   compositeAnnotateAndRedactOnCanvas,
   computeBrushBounds,
@@ -163,6 +177,7 @@ import {
   COLLAGE_MAX_IMAGES,
   DEFAULT_COLLAGE_OPTIONS,
   computeCollageProxyDimensions,
+  computeCollageThumbDimensions,
   renderCollageFullResCanvas,
   swapCollageItems,
   type CollageItemMeta,
@@ -170,6 +185,7 @@ import {
 } from "./utils/collageLayout";
 import {
   OVERLAY_BLEND_MODES,
+  OVERLAY_ROTATION_STEM_PX,
   centerOverlayItem,
   compositeOverlaysSequentially,
   computeOverlayProxyDimensions,
@@ -181,6 +197,7 @@ import {
   moveOverlayItem,
   renderOverlaySelectionHandles,
   renderOverlaysToContext,
+  renderTransformSelectionHandles,
   reorderOverlayItem,
   resetOverlaySize,
   resizeOverlayItem,
@@ -324,6 +341,7 @@ import {
   type CutoutDropShadowStyle,
   type CutoutGradientType,
   type CutoutOutlineOptions,
+  type CutoutPostProcessOptions,
   type CutoutPreviewContext,
   type CutoutTransformOptions,
   type CutoutTrimOptions,
@@ -354,7 +372,10 @@ import {
   getWorkspaceReadyMessage,
   getWorkspaceTabLabel,
   inspectWorkspaceDraft,
-  type ActiveWorkspaceDraft
+  resolveComparisonExportTarget,
+  type ActiveWorkspaceDraft,
+  type DraftGuardContext,
+  type PendingDraftAction
 } from "./utils/workspaceDrafts";
 import {
   computeHasUnsavedChanges,
@@ -482,6 +503,8 @@ import {
 } from "./utils/lut3d";
 import {
   deleteLut3D,
+  ensureLutHydrated,
+  getCachedLut3D,
   hydrateLutCache,
   importCubeLutToStorage,
   listLut3Ds,
@@ -1217,6 +1240,16 @@ export default function App() {
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autosaveSeqRef = useRef<number>(0);
   const pendingAutosaveRef = useRef<boolean>(false);
+  const inFlightAutosaveRef = useRef<Promise<PersistedSession | null | undefined> | null>(null);
+  const autosaveRefs = useMemo<SessionAutosaveRefs<PersistedSession>>(
+    () => ({
+      timerRef: autosaveTimerRef,
+      seqRef: autosaveSeqRef,
+      pendingRef: pendingAutosaveRef,
+      inFlightRef: inFlightAutosaveRef
+    }),
+    []
+  );
   const deletedActiveProjectRef = useRef<boolean>(false);
   const hasUnsavedChangesRef = useRef<boolean>(false);
   const workspaceRef = useRef<WorkspaceTab>("restore");
@@ -1972,7 +2005,7 @@ export default function App() {
   const snapshotAfterCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [discardedBranchTip, setDiscardedBranchTip] = useState<DiscardedBranchTip | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<{
-    targetTab: WorkspaceTab;
+    action: PendingDraftAction;
     draft: ActiveWorkspaceDraft;
   } | null>(null);
   const [compareLayout, setCompareLayout] = useState<CompareLayout>("slider");
@@ -2251,128 +2284,147 @@ export default function App() {
     resultBlobCacheRef.current.set(next, seededBlob);
   }, []);
 
-  const persistActiveSession = useCallback(async (seq: number) => {
-    if (seq !== autosaveSeqRef.current) return;
-    if (drawingRef.current) {
-      autosaveTimerRef.current = setTimeout(() => {
-        autosaveTimerRef.current = null;
-        void persistActiveSession(seq);
-      }, 400);
-      return;
-    }
+  const persistActiveSession = useCallback(
+    async (seq: number): Promise<PersistedSession | undefined> => {
+      if (seq !== autosaveSeqRef.current) return;
+      if (drawingRef.current) {
+        autosaveTimerRef.current = setTimeout(() => {
+          autosaveTimerRef.current = null;
+          void runTrackedPersist(autosaveRefs, seq, persistActiveSession);
+        }, 400);
+        return;
+      }
 
+      const doc = docRef.current;
+      const states = docStatesRef.current;
+      const stateIdx = docStateIdxRef.current;
+      if (!doc || states.length === 0 || stateIdx < 0 || stateIdx >= states.length) {
+        pendingAutosaveRef.current = false;
+        return;
+      }
+
+      try {
+        const record = await buildActivePersistedSession({
+          isCancelled: () => seq !== autosaveSeqRef.current
+        });
+        if (!record || seq !== autosaveSeqRef.current) return;
+
+        const res = await saveSessionRecord(record);
+        if (seq !== autosaveSeqRef.current) return;
+        pendingAutosaveRef.current = false;
+
+        if (res.ok) {
+          setActiveProjectId(doc.id);
+          setSaveStatus("saved");
+          await refreshProjectLibrary();
+          if (res.trimmedHistoryCount > 0 || (res.trimmedSnapshotCount ?? 0) > 0) {
+            const parts: string[] = [];
+            if (res.trimmedHistoryCount > 0) {
+              parts.push(
+                `${res.trimmedHistoryCount} older edit state${res.trimmedHistoryCount > 1 ? "s" : ""}`
+              );
+            }
+            if ((res.trimmedSnapshotCount ?? 0) > 0) {
+              const sc = res.trimmedSnapshotCount ?? 0;
+              parts.push(`${sc} unpinned checkpoint${sc > 1 ? "s" : ""}`);
+            }
+            setMessage(
+              `Saved locally (trimmed ${parts.join(" and ")} to stay within browser storage budget).`
+            );
+          }
+        } else {
+          setSaveStatus(res.reason === "quota" ? "quota" : "unavailable");
+          setMessage(res.message);
+        }
+        return record;
+      } catch {
+        if (seq !== autosaveSeqRef.current) return;
+        pendingAutosaveRef.current = false;
+        setSaveStatus("unavailable");
+        setMessage("Local autosave unavailable; continuing in memory only.");
+      }
+    },
+    [autosaveRefs, refreshProjectLibrary]
+  );
+
+  async function buildActivePersistedSession(options?: {
+    isCancelled?: () => boolean;
+  }): Promise<PersistedSession | null> {
+    const isCancelled = options?.isCancelled;
     const doc = docRef.current;
     const states = docStatesRef.current;
     const stateIdx = docStateIdxRef.current;
     if (!doc || states.length === 0 || stateIdx < 0 || stateIdx >= states.length) {
-      pendingAutosaveRef.current = false;
-      return;
+      return null;
     }
 
-    try {
-      const persistedStates: PersistedEditState[] | null = await serializeDocEditStates(states, {
-        encodeCanvas: canvasToBlob,
-        isCancelled: () => seq !== autosaveSeqRef.current
-      });
-      if (!persistedStates || seq !== autosaveSeqRef.current) return;
+    const persistedStates: PersistedEditState[] | null = await serializeDocEditStates(states, {
+      encodeCanvas: canvasToBlob,
+      isCancelled
+    });
+    if (!persistedStates || isCancelled?.()) return null;
 
-      const activeEntry = states[stateIdx];
-      if (!activeEntry.thumbBlob && activeEntry.canvas) {
-        activeEntry.thumbBlob = await createThumbnailBlob(activeEntry.canvas, 96);
-      }
+    const activeEntry = states[stateIdx];
+    if (!activeEntry.thumbBlob && activeEntry.canvas) {
+      activeEntry.thumbBlob = await createThumbnailBlob(activeEntry.canvas, 96);
+    }
 
-      const checkpointBlob = await checkpointBlobCacheRef.current.getOrEncode("image/png");
+    const checkpointBlob = await checkpointBlobCacheRef.current.getOrEncode("image/png");
 
-      const resultCanvas = resultCanvasRef.current;
-      const resultBlob = await resultBlobCacheRef.current.getOrEncode("image/png");
+    const resultCanvas = resultCanvasRef.current;
+    const resultBlob = await resultBlobCacheRef.current.getOrEncode("image/png");
 
-      if (seq !== autosaveSeqRef.current) return;
+    if (isCancelled?.()) return null;
 
-      const record: PersistedSession = {
-        schemaVersion: SESSION_SCHEMA_VERSION,
+    return {
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      id: doc.id,
+      savedAt: Date.now(),
+      workspace: workspaceRef.current,
+      document: {
         id: doc.id,
-        savedAt: Date.now(),
-        workspace: workspaceRef.current,
-        document: {
-          id: doc.id,
-          original: {
-            fileName: doc.original.fileName,
-            width: doc.original.width,
-            height: doc.original.height,
-            format: doc.original.format,
-            metadata: doc.original.metadata
-          },
-          working: { ...doc.working },
-          operations: [...doc.operations],
-          mask: {
-            commands: [...commandsRef.current],
-            commandIdx: commandIdxRef.current,
-            checkpointBlob
-          }
+        original: {
+          fileName: doc.original.fileName,
+          width: doc.original.width,
+          height: doc.original.height,
+          format: doc.original.format,
+          metadata: doc.original.metadata
         },
-        editStates: persistedStates,
-        editStateIdx: stateIdx,
-        ...(snapshotsRef.current.length > 0 ? { snapshots: snapshotsRef.current } : {}),
-        result:
-          resultBlob && resultCanvas && resultCanvasRef.current === resultCanvas
-            ? {
-                blob: resultBlob,
-                width: resultCanvas.width,
-                height: resultCanvas.height,
-                showResult: showResultRef.current && comparisonSourceRef.current !== "snapshot"
-              }
-            : undefined,
-        thumbnailBlob: activeEntry.thumbBlob,
-        imgInfo: imgInfoRef.current
-      };
-
-      const res = await saveSessionRecord(record);
-      if (seq !== autosaveSeqRef.current) return;
-      pendingAutosaveRef.current = false;
-
-      if (res.ok) {
-        setActiveProjectId(doc.id);
-        setSaveStatus("saved");
-        await refreshProjectLibrary();
-        if (res.trimmedHistoryCount > 0 || (res.trimmedSnapshotCount ?? 0) > 0) {
-          const parts: string[] = [];
-          if (res.trimmedHistoryCount > 0) {
-            parts.push(
-              `${res.trimmedHistoryCount} older edit state${res.trimmedHistoryCount > 1 ? "s" : ""}`
-            );
-          }
-          if ((res.trimmedSnapshotCount ?? 0) > 0) {
-            const sc = res.trimmedSnapshotCount ?? 0;
-            parts.push(`${sc} unpinned checkpoint${sc > 1 ? "s" : ""}`);
-          }
-          setMessage(
-            `Saved locally (trimmed ${parts.join(" and ")} to stay within browser storage budget).`
-          );
+        working: { ...doc.working },
+        operations: [...doc.operations],
+        mask: {
+          commands: [...commandsRef.current],
+          commandIdx: commandIdxRef.current,
+          checkpointBlob
         }
-      } else {
-        setSaveStatus(res.reason === "quota" ? "quota" : "unavailable");
-        setMessage(res.message);
-      }
-    } catch {
-      if (seq !== autosaveSeqRef.current) return;
-      pendingAutosaveRef.current = false;
-      setSaveStatus("unavailable");
-      setMessage("Local autosave unavailable; continuing in memory only.");
-    }
-  }, [refreshProjectLibrary]);
+      },
+      editStates: persistedStates,
+      editStateIdx: stateIdx,
+      ...(snapshotsRef.current.length > 0 ? { snapshots: snapshotsRef.current } : {}),
+      result:
+        resultBlob && resultCanvas && resultCanvasRef.current === resultCanvas
+          ? {
+              blob: resultBlob,
+              width: resultCanvas.width,
+              height: resultCanvas.height,
+              showResult: showResultRef.current && comparisonSourceRef.current !== "snapshot"
+            }
+          : undefined,
+      thumbnailBlob: activeEntry.thumbBlob,
+      imgInfo: imgInfoRef.current
+    };
+  }
 
-  const flushActiveSession = useCallback(async () => {
-    if (!docRef.current || docStatesRef.current.length === 0 || deletedActiveProjectRef.current) {
-      return;
-    }
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
-    const seq = ++autosaveSeqRef.current;
-    pendingAutosaveRef.current = true;
-    await persistActiveSession(seq);
-  }, [persistActiveSession]);
+  const flushActiveSession = useCallback(async (): Promise<PersistedSession | null> => {
+    return flushSession(autosaveRefs, {
+      canPersist: () =>
+        Boolean(
+          docRef.current && docStatesRef.current.length > 0 && !deletedActiveProjectRef.current
+        ),
+      persist: persistActiveSession,
+      isDrawing: () => drawingRef.current
+    });
+  }, [autosaveRefs, persistActiveSession]);
 
   const scheduleAutosave = useCallback(
     (debounceMs: number = 600) => {
@@ -2387,10 +2439,10 @@ export default function App() {
       setSaveStatus("saving");
       autosaveTimerRef.current = setTimeout(() => {
         autosaveTimerRef.current = null;
-        void persistActiveSession(seq);
+        void runTrackedPersist(autosaveRefs, seq, persistActiveSession);
       }, debounceMs);
     },
-    [persistActiveSession]
+    [autosaveRefs, persistActiveSession]
   );
 
   const setMaskBounds = useCallback((next: Rect | null) => {
@@ -3561,7 +3613,7 @@ export default function App() {
     getGeometryPreviewScratch
   ]);
 
-  // Hydrate persistent IndexedDB 3D LUT library into synchronous memory cache on startup
+  // Load persistent IndexedDB 3D LUT metadata library on startup (payloads hydrate on demand)
   useEffect(() => {
     let cancelled = false;
     void hydrateLutCache().then(list => {
@@ -3573,6 +3625,21 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Lazily hydrate the active 3D LUT payload on demand whenever adj.lut?.id changes
+  const activeLutId = adj.lut?.id ?? null;
+  useEffect(() => {
+    if (!activeLutId) return;
+    if (getCachedLut3D(activeLutId)) return;
+    let cancelled = false;
+    void ensureLutHydrated(activeLutId).then(record => {
+      if (cancelled || !record) return;
+      setLutCacheVersion(v => v + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeLutId]);
 
   const clearCutoutState = useCallback(
     (restoreBase: boolean, preserveResult = false) => {
@@ -4101,10 +4168,7 @@ export default function App() {
       toleranceInFlightRef.current = false;
       toleranceInFlightReqIdRef.current = 0;
       workerImageVersionRef.current = -1;
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-      }
+      cancelPendingAutosave(autosaveRefs);
       batchAbortRef.current?.abort();
       requestControllerRef.current?.dispose();
       requestControllerRef.current = null;
@@ -5517,12 +5581,7 @@ export default function App() {
       const existingRecord = await loadSessionById(id);
       const wasActive = id === docRef.current?.id;
       if (wasActive) {
-        if (autosaveTimerRef.current) {
-          clearTimeout(autosaveTimerRef.current);
-          autosaveTimerRef.current = null;
-        }
-        autosaveSeqRef.current += 1;
-        pendingAutosaveRef.current = false;
+        cancelPendingAutosave(autosaveRefs);
         deletedActiveProjectRef.current = true;
         setActiveProjectId(null);
         setSaveStatus("paused");
@@ -5573,10 +5632,13 @@ export default function App() {
     if (busy || projectBusyId) return;
     setProjectBusyId(id);
     try {
-      if (id === docRef.current?.id) {
-        await flushActiveSession();
-      }
-      const session = await loadSessionById(id);
+      const session = await resolveSessionForExport({
+        id,
+        activeDocId: docRef.current?.id,
+        flushActive: flushActiveSession,
+        buildActive: () => buildActivePersistedSession(),
+        loadInactive: loadSessionById
+      });
       if (!session) {
         setStatus("error");
         setMessage("Could not load project to export.");
@@ -5656,12 +5718,7 @@ export default function App() {
     if (clearingSession) return;
     setClearingSession(true);
     try {
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-      }
-      autosaveSeqRef.current += 1;
-      pendingAutosaveRef.current = false;
+      cancelPendingAutosave(autosaveRefs);
       const cleared = await clearAllSessions();
       await refreshProjectLibrary();
       if (cleared) {
@@ -5692,8 +5749,18 @@ export default function App() {
     if (workspace === "cutout" && cutoutActive) {
       return materializeFullResCutout(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
     }
-    if (showResult && resultCanvasRef.current) {
+    const target = resolveComparisonExportTarget({
+      showResult,
+      comparisonSource,
+      snapshotAfterTarget: snapshotCompare?.afterTarget ?? null,
+      hasResultCanvas: Boolean(resultCanvasRef.current),
+      hasSnapshotAfterCanvas: Boolean(snapshotAfterCanvasRef.current)
+    });
+    if (target === "result") {
       return resultCanvasRef.current;
+    }
+    if (target === "snapshot-after") {
+      return snapshotAfterCanvasRef.current;
     }
     if (hasLiveEditOutput) {
       return buildLiveEditExportCanvas();
@@ -6119,12 +6186,23 @@ export default function App() {
         releaseCanvas(decodedCanvas);
         decodedCanvas = null;
 
+        let thumbCanvas: HTMLCanvasElement | null = null;
         let thumbUrl: string;
-        if (decoded.kind !== "native") {
-          const thumbBlob = await canvasToBlob(proxyCanvas, "image/png");
+        try {
+          const thumbDims = computeCollageThumbDimensions(proxyCanvas.width, proxyCanvas.height);
+          thumbCanvas = document.createElement("canvas");
+          thumbCanvas.width = thumbDims.width;
+          thumbCanvas.height = thumbDims.height;
+          const tctx = thumbCanvas.getContext("2d");
+          if (tctx) {
+            tctx.imageSmoothingEnabled = true;
+            tctx.imageSmoothingQuality = "high";
+            tctx.drawImage(proxyCanvas, 0, 0, thumbDims.width, thumbDims.height);
+          }
+          const thumbBlob = await canvasToBlob(thumbCanvas, "image/png");
           thumbUrl = URL.createObjectURL(thumbBlob);
-        } else {
-          thumbUrl = URL.createObjectURL(file);
+        } finally {
+          if (thumbCanvas) releaseCanvas(thumbCanvas);
         }
 
         const id = `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -7318,6 +7396,7 @@ export default function App() {
       const { width: pw, height: ph } = getEditMaskProxyDims(nativeW, nativeH);
       const proxies = ensureEditMaskProxyCanvases(pw, ph);
       if (!proxies) return null;
+      let didSync = false;
       if (!editMaskProxyBaseSyncedRef.current) {
         const pbctx = proxies.proxyBase.getContext("2d", { willReadFrequently: true })!;
         pbctx.fillStyle = "white";
@@ -7326,8 +7405,9 @@ export default function App() {
         pbctx.imageSmoothingQuality = "high";
         pbctx.drawImage(baseCanvas, 0, 0, baseCanvas.width, baseCanvas.height, 0, 0, pw, ph);
         editMaskProxyBaseSyncedRef.current = true;
+        didSync = true;
       }
-      return { ...proxies, pw, ph };
+      return { ...proxies, pw, ph, didSync };
     },
     [ensureEditMaskProxyCanvases, getEditMaskProxyDims]
   );
@@ -7386,6 +7466,86 @@ export default function App() {
       drawRadialGradientOverlay(ctx, editRadialGradientRef.current, renderedScale);
     }
   }, [editShowBefore, ensureEditMaskProxyCanvases, syncEditMaskProxyFromCanvas]);
+
+  const commitEditMaskProxyResult = useCallback(
+    (nativeBounds: Rect | null) => {
+      editMaskBoundsRef.current = nativeBounds;
+      setHasEditMask(Boolean(nativeBounds));
+      invalidateMaskProxy();
+      setEditMaskVersion(v => v + 1);
+      paintEditMaskOverlay();
+    },
+    [invalidateMaskProxy, paintEditMaskOverlay]
+  );
+
+  const renderRadialEditMaskProxyPreview = useCallback(
+    (nativeW: number, nativeH: number, radial: RadialGradientSpec) => {
+      const { width: pw, height: ph } = getEditMaskProxyDims(nativeW, nativeH);
+      const proxies = ensureEditMaskProxyCanvases(pw, ph);
+      if (!proxies) return;
+      const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
+      const res = renderRadialGradientMaskProxy(
+        poctx,
+        nativeW,
+        nativeH,
+        pw,
+        ph,
+        radial.center,
+        radial.radius,
+        radial.feather,
+        Boolean(radial.inverted),
+        {
+          radiusX: radial.radiusX,
+          radiusY: radial.radiusY,
+          rotationDeg: radial.rotationDeg
+        }
+      );
+      commitEditMaskProxyResult(res.nativeBounds);
+    },
+    [commitEditMaskProxyResult, ensureEditMaskProxyCanvases, getEditMaskProxyDims]
+  );
+
+  const renderLinearEditMaskProxyPreview = useCallback(
+    (nativeW: number, nativeH: number, linear: LinearGradientSpec, feather: number) => {
+      const { width: pw, height: ph } = getEditMaskProxyDims(nativeW, nativeH);
+      const proxies = ensureEditMaskProxyCanvases(pw, ph);
+      if (!proxies) return;
+      const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
+      const res = renderLinearGradientMaskProxy(
+        poctx,
+        nativeW,
+        nativeH,
+        pw,
+        ph,
+        linear.start,
+        linear.end,
+        feather,
+        Boolean(linear.inverted)
+      );
+      commitEditMaskProxyResult(res.nativeBounds);
+    },
+    [commitEditMaskProxyResult, ensureEditMaskProxyCanvases, getEditMaskProxyDims]
+  );
+
+  const renderFeatheredEditMaskProxyPreview = useCallback(
+    (baseCanvas: HTMLCanvasElement, nativeW: number, nativeH: number, feather: number) => {
+      const synced = ensureEditMaskProxyBaseSynced(baseCanvas, nativeW, nativeH);
+      if (!synced) return;
+      const poctx = synced.proxyOut.getContext("2d", { willReadFrequently: true })!;
+      const res = renderFeatheredMaskProxy(
+        synced.proxyBase,
+        poctx,
+        nativeW,
+        nativeH,
+        synced.pw,
+        synced.ph,
+        feather,
+        editMaskBaseBoundsRef.current
+      );
+      commitEditMaskProxyResult(res.nativeBounds);
+    },
+    [commitEditMaskProxyResult, ensureEditMaskProxyBaseSynced]
+  );
 
   const syncEditMaskOutput = useCallback(
     (featherRadius: number, baseBounds?: Rect | null) => {
@@ -7729,90 +7889,28 @@ export default function App() {
           const nextRad: RadialGradientSpec = { ...editRadialGradientRef.current, feather: clamped };
           editRadialGradientRef.current = nextRad;
           setEditRadialGradient(nextRad);
-          const { width: pw, height: ph } = getEditMaskProxyDims(img.width, img.height);
-          const proxies = ensureEditMaskProxyCanvases(pw, ph);
-          if (!proxies) return;
-          const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
-          const res = renderRadialGradientMaskProxy(
-            poctx,
-            img.width,
-            img.height,
-            pw,
-            ph,
-            nextRad.center,
-            nextRad.radius,
-            nextRad.feather,
-            Boolean(nextRad.inverted),
-            {
-              radiusX: nextRad.radiusX,
-              radiusY: nextRad.radiusY,
-              rotationDeg: nextRad.rotationDeg
-            }
-          );
-          editMaskBoundsRef.current = res.nativeBounds;
-          setHasEditMask(Boolean(res.nativeBounds));
-          invalidateMaskProxy();
-          setEditMaskVersion(v => v + 1);
-          paintEditMaskOverlay();
+          renderRadialEditMaskProxyPreview(img.width, img.height, nextRad);
           return;
         }
 
         if (editLinearGradientRef.current) {
           const lg = editLinearGradientRef.current;
-          const { width: pw, height: ph } = getEditMaskProxyDims(img.width, img.height);
-          const proxies = ensureEditMaskProxyCanvases(pw, ph);
-          if (!proxies) return;
-          const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
-          const res = renderLinearGradientMaskProxy(
-            poctx,
-            img.width,
-            img.height,
-            pw,
-            ph,
-            lg.start,
-            lg.end,
-            clamped,
-            Boolean(lg.inverted)
-          );
-          editMaskBoundsRef.current = res.nativeBounds;
-          setHasEditMask(Boolean(res.nativeBounds));
-          invalidateMaskProxy();
-          setEditMaskVersion(v => v + 1);
-          paintEditMaskOverlay();
+          renderLinearEditMaskProxyPreview(img.width, img.height, lg, clamped);
           return;
         }
 
         if (editMaskBaseBoundsRef.current || editMaskBoundsRef.current) {
           const canvases = ensureEditMaskCanvases(img.width, img.height);
           if (!canvases) return;
-          const synced = ensureEditMaskProxyBaseSynced(canvases.base, img.width, img.height);
-          if (!synced) return;
-          const poctx = synced.proxyOut.getContext("2d", { willReadFrequently: true })!;
-          const res = renderFeatheredMaskProxy(
-            synced.proxyBase,
-            poctx,
-            img.width,
-            img.height,
-            synced.pw,
-            synced.ph,
-            clamped,
-            editMaskBaseBoundsRef.current
-          );
-          editMaskBoundsRef.current = res.nativeBounds;
-          setHasEditMask(Boolean(res.nativeBounds));
-          invalidateMaskProxy();
-          setEditMaskVersion(v => v + 1);
-          paintEditMaskOverlay();
+          renderFeatheredEditMaskProxyPreview(canvases.base, img.width, img.height, clamped);
         }
       });
     },
     [
       ensureEditMaskCanvases,
-      ensureEditMaskProxyBaseSynced,
-      ensureEditMaskProxyCanvases,
-      getEditMaskProxyDims,
-      invalidateMaskProxy,
-      paintEditMaskOverlay
+      renderFeatheredEditMaskProxyPreview,
+      renderLinearEditMaskProxyPreview,
+      renderRadialEditMaskProxyPreview
     ]
   );
 
@@ -8271,7 +8369,7 @@ export default function App() {
       const nx = topMid.x - center.x;
       const ny = topMid.y - center.y;
       const nLen = Math.hypot(nx, ny) || 1;
-      const stemPx = 26 / Math.max(0.05, renderedScale);
+      const stemPx = OVERLAY_ROTATION_STEM_PX / Math.max(0.05, renderedScale);
       const rotHandle: Point = {
         x: topMid.x + (nx / nLen) * stemPx,
         y: topMid.y + (ny / nLen) * stemPx
@@ -8385,41 +8483,9 @@ export default function App() {
         ctx.restore();
       }
 
-      // Bounding box outline
-      ctx.strokeStyle = "#10b981";
-      ctx.lineWidth = Math.max(1, 1.5 * invScale);
-      ctx.beginPath();
-      ctx.moveTo(corners[0].x, corners[0].y);
-      ctx.lineTo(corners[1].x, corners[1].y);
-      ctx.lineTo(corners[2].x, corners[2].y);
-      ctx.lineTo(corners[3].x, corners[3].y);
-      ctx.closePath();
-      ctx.stroke();
-
-      // Rotation stem + circular handle
-      ctx.beginPath();
-      ctx.moveTo(topMid.x, topMid.y);
-      ctx.lineTo(rotHandle.x, rotHandle.y);
-      ctx.stroke();
-
-      const rotRadius = 5.5 * invScale;
-      ctx.beginPath();
-      ctx.arc(rotHandle.x, rotHandle.y, rotRadius, 0, Math.PI * 2);
-      ctx.fillStyle = "#f4f4f5";
-      ctx.fill();
-      ctx.lineWidth = Math.max(1.2, 2 * invScale);
-      ctx.strokeStyle = "#10b981";
-      ctx.stroke();
-
-      // 4 corner scale handles
-      const handleHalf = 4.5 * invScale;
-      ctx.lineWidth = Math.max(1, 1.5 * invScale);
-      for (const c of corners) {
-        ctx.fillStyle = "#f4f4f5";
-        ctx.strokeStyle = "#10b981";
-        ctx.fillRect(c.x - handleHalf, c.y - handleHalf, handleHalf * 2, handleHalf * 2);
-        ctx.strokeRect(c.x - handleHalf, c.y - handleHalf, handleHalf * 2, handleHalf * 2);
-      }
+      renderTransformSelectionHandles(ctx, { corners, topMid, rotHandle }, renderedScale, {
+        strokeColor: "#10b981"
+      });
     }
 
     ctx.restore();
@@ -9875,6 +9941,94 @@ export default function App() {
     }
   }
 
+  function blitRetouchTilePatch(
+    ctx: CanvasRenderingContext2D,
+    tileCache: RetouchTileCache,
+    dirty: Rect
+  ) {
+    const patch = new ImageData(dirty.w, dirty.h);
+    tileCache.readWorkingRect(dirty, patch.data);
+    ctx.putImageData(patch, dirty.x, dirty.y);
+  }
+
+  function beginRetouchStroke(
+    e: React.PointerEvent<HTMLCanvasElement>,
+    strokeTool: RetouchTool,
+    p: Point,
+    applyInitialDab: (tileCache: RetouchTileCache) => { dirty: Rect | null; offsetX?: number; offsetY?: number }
+  ): boolean {
+    const base = imageCanvas.current;
+    if (!base) return false;
+    const bctx = base.getContext("2d");
+    if (!bctx) return false;
+
+    const w = base.width;
+    const h = base.height;
+    if (w <= 0 || h <= 0) return false;
+
+    let committedCanvas = getCommittedCanvas();
+    if (!committedCanvas || committedCanvas === base) {
+      const clone = document.createElement("canvas");
+      clone.width = w;
+      clone.height = h;
+      clone.getContext("2d")!.drawImage(base, 0, 0);
+      committedCanvas = clone;
+    }
+    const committedCtx = committedCanvas.getContext("2d", { willReadFrequently: true });
+    if (!committedCtx) return false;
+
+    clearActiveSeed();
+    drawingRef.current = true;
+    strokeStartTimeRef.current = performance.now();
+    activeDrawingPointerIdRef.current = e.pointerId;
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    const tileCache = new RetouchTileCache(w, h, createCanvasTileReader(committedCtx));
+    const { dirty, offsetX = 0, offsetY = 0 } = applyInitialDab(tileCache);
+    if (dirty) {
+      blitRetouchTilePatch(bctx, tileCache, dirty);
+    }
+
+    retouchActiveRef.current = {
+      tool: strokeTool,
+      width: w,
+      height: h,
+      offsetX,
+      offsetY,
+      committedCanvas,
+      tileCache,
+      strokeBounds: dirty,
+      lastPt: p,
+      docId: docIdRef.current
+    };
+    return true;
+  }
+
+  function continueRetouchStroke(
+    p: Point,
+    applySegment: (active: NonNullable<typeof retouchActiveRef.current>, prev: Point) => Rect | null,
+    guard?: (active: NonNullable<typeof retouchActiveRef.current>) => boolean
+  ): boolean {
+    const active = retouchActiveRef.current;
+    const base = imageCanvas.current;
+    if (!active || !base || (guard && !guard(active))) return false;
+    const prev = active.lastPt;
+    const dx = p.x - prev.x;
+    const dy = p.y - prev.y;
+    if (dx * dx + dy * dy < 2) return false;
+
+    const dirty = applySegment(active, prev);
+    active.lastPt = p;
+    if (dirty) {
+      active.strokeBounds = mergeBounds(active.strokeBounds, dirty);
+      const bctx = base.getContext("2d");
+      if (bctx) {
+        blitRetouchTilePatch(bctx, active.tileCache, dirty);
+      }
+    }
+    return true;
+  }
+
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (e.pointerType === "touch") {
       brushCursorHoverRef.current.active = false;
@@ -10059,150 +10213,64 @@ export default function App() {
         return;
       }
 
-      const base = imageCanvas.current;
-      if (!base) return;
-      const bctx = base.getContext("2d");
-      if (!bctx) return;
-
-      const w = base.width;
-      const h = base.height;
-      if (w <= 0 || h <= 0) return;
-
-      let committedCanvas = getCommittedCanvas();
-      if (!committedCanvas || committedCanvas === base) {
-        const clone = document.createElement("canvas");
-        clone.width = w;
-        clone.height = h;
-        clone.getContext("2d")!.drawImage(base, 0, 0);
-        committedCanvas = clone;
-      }
-      const committedCtx = committedCanvas.getContext("2d", { willReadFrequently: true });
-      if (!committedCtx) return;
-
-      clearActiveSeed();
-      drawingRef.current = true;
-      strokeStartTimeRef.current = performance.now();
-      activeDrawingPointerIdRef.current = e.pointerId;
-      e.currentTarget.setPointerCapture(e.pointerId);
-
-      const settings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
       const anchor = retouchSourceRef.current;
-      let offsetX: number;
-      let offsetY: number;
-      if (settings.aligned && retouchAlignedOffsetRef.current) {
-        offsetX = retouchAlignedOffsetRef.current.x;
-        offsetY = retouchAlignedOffsetRef.current.y;
-      } else {
-        offsetX = anchor.x - p.x;
-        offsetY = anchor.y - p.y;
-        if (settings.aligned) {
-          retouchAlignedOffsetRef.current = { x: offsetX, y: offsetY };
+      const settings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+      const started = beginRetouchStroke(e, tool, p, tileCache => {
+        let offsetX: number;
+        let offsetY: number;
+        if (settings.aligned && retouchAlignedOffsetRef.current) {
+          offsetX = retouchAlignedOffsetRef.current.x;
+          offsetY = retouchAlignedOffsetRef.current.y;
+        } else {
+          offsetX = anchor.x - p.x;
+          offsetY = anchor.y - p.y;
+          if (settings.aligned) {
+            retouchAlignedOffsetRef.current = { x: offsetX, y: offsetY };
+          }
         }
-      }
-
-      const tileCache = new RetouchTileCache(w, h, createCanvasTileReader(committedCtx));
-      const dirty = applyCloneDabToTileCache(tileCache, {
-        dstX: p.x,
-        dstY: p.y,
-        srcX: p.x + offsetX,
-        srcY: p.y + offsetY,
-        radius: Math.max(0.5, settings.brush / 2),
-        hardness: settings.hardness,
-        opacity: settings.opacity
+        const dirty = applyCloneDabToTileCache(tileCache, {
+          dstX: p.x,
+          dstY: p.y,
+          srcX: p.x + offsetX,
+          srcY: p.y + offsetY,
+          radius: Math.max(0.5, settings.brush / 2),
+          hardness: settings.hardness,
+          opacity: settings.opacity
+        });
+        return { dirty, offsetX, offsetY };
       });
-
-      if (dirty) {
-        const patch = new ImageData(dirty.w, dirty.h);
-        tileCache.readWorkingRect(dirty, patch.data);
-        bctx.putImageData(patch, dirty.x, dirty.y);
+      if (started) {
+        retouchHoverPtRef.current = p;
+        renderRetouchOverlay(p);
       }
-
-      retouchActiveRef.current = {
-        tool,
-        width: w,
-        height: h,
-        offsetX,
-        offsetY,
-        committedCanvas,
-        tileCache,
-        strokeBounds: dirty,
-        lastPt: p,
-        docId: docIdRef.current
-      };
-      retouchHoverPtRef.current = p;
-      renderRetouchOverlay(p);
       return;
     }
 
     if (!canPaintCutout && !canEditMask && canPaint && isTonalBrushTool(tool)) {
-      const base = imageCanvas.current;
-      if (!base) return;
-      const bctx = base.getContext("2d");
-      if (!bctx) return;
-
-      const w = base.width;
-      const h = base.height;
-      if (w <= 0 || h <= 0) return;
-
-      let committedCanvas = getCommittedCanvas();
-      if (!committedCanvas || committedCanvas === base) {
-        const clone = document.createElement("canvas");
-        clone.width = w;
-        clone.height = h;
-        clone.getContext("2d")!.drawImage(base, 0, 0);
-        committedCanvas = clone;
-      }
-      const committedCtx = committedCanvas.getContext("2d", { willReadFrequently: true });
-      if (!committedCtx) return;
-
-      clearActiveSeed();
-      drawingRef.current = true;
-      strokeStartTimeRef.current = performance.now();
-      activeDrawingPointerIdRef.current = e.pointerId;
-      e.currentTarget.setPointerCapture(e.pointerId);
-
-      const tileCache = new RetouchTileCache(w, h, createCanvasTileReader(committedCtx));
-      const dirty =
-        tool === "sponge"
-          ? applyTonalDabToTileCache(tileCache, {
-              tool: "sponge",
-              dstX: p.x,
-              dstY: p.y,
-              radius: Math.max(0.5, tonalSettings.sponge.brush / 2),
-              hardness: tonalSettings.sponge.hardness,
-              strength: tonalSettings.sponge.flow,
-              spongeMode: tonalSettings.sponge.mode,
-              vibrance: tonalSettings.sponge.vibrance
-            })
-          : applyTonalDabToTileCache(tileCache, {
-              tool,
-              dstX: p.x,
-              dstY: p.y,
-              radius: Math.max(0.5, tonalSettings[tool].brush / 2),
-              hardness: tonalSettings[tool].hardness,
-              strength: tonalSettings[tool].exposure,
-              range: tonalSettings[tool].range,
-              protectTones: tonalSettings[tool].protectTones
-            });
-
-      if (dirty) {
-        const patch = new ImageData(dirty.w, dirty.h);
-        tileCache.readWorkingRect(dirty, patch.data);
-        bctx.putImageData(patch, dirty.x, dirty.y);
-      }
-
-      retouchActiveRef.current = {
-        tool,
-        width: w,
-        height: h,
-        offsetX: 0,
-        offsetY: 0,
-        committedCanvas,
-        tileCache,
-        strokeBounds: dirty,
-        lastPt: p,
-        docId: docIdRef.current
-      };
+      beginRetouchStroke(e, tool, p, tileCache => ({
+        dirty:
+          tool === "sponge"
+            ? applyTonalDabToTileCache(tileCache, {
+                tool: "sponge",
+                dstX: p.x,
+                dstY: p.y,
+                radius: Math.max(0.5, tonalSettings.sponge.brush / 2),
+                hardness: tonalSettings.sponge.hardness,
+                strength: tonalSettings.sponge.flow,
+                spongeMode: tonalSettings.sponge.mode,
+                vibrance: tonalSettings.sponge.vibrance
+              })
+            : applyTonalDabToTileCache(tileCache, {
+                tool,
+                dstX: p.x,
+                dstY: p.y,
+                radius: Math.max(0.5, tonalSettings[tool].brush / 2),
+                hardness: tonalSettings[tool].hardness,
+                strength: tonalSettings[tool].exposure,
+                range: tonalSettings[tool].range,
+                protectTones: tonalSettings[tool].protectTones
+              })
+      }));
       return;
     }
 
@@ -10344,40 +10412,16 @@ export default function App() {
         editMaskBaseBoundsRef.current = mergeBounds(editMaskBaseBoundsRef.current, dirty);
       }
 
-      const { width: pw, height: ph } = getEditMaskProxyDims(cw, ch);
-      const proxies = ensureEditMaskProxyCanvases(pw, ph);
-      if (proxies) {
-        if (!editMaskProxyBaseSyncedRef.current) {
-          const pbctx = proxies.proxyBase.getContext("2d", { willReadFrequently: true })!;
-          pbctx.fillStyle = "white";
-          pbctx.fillRect(0, 0, pw, ph);
-          pbctx.imageSmoothingEnabled = true;
-          pbctx.imageSmoothingQuality = "high";
-          pbctx.drawImage(canvases.base, 0, 0, cw, ch, 0, 0, pw, ph);
-          editMaskProxyBaseSyncedRef.current = true;
-        } else {
-          const pbctx = proxies.proxyBase.getContext("2d", { willReadFrequently: true })!;
-          const pp = scalePointToProxy(p, cw, ch, pw, ph);
-          const pr = Math.max(0.5, scaleRadiusToProxy(editMaskBrushSize / 2, cw, ch, pw, ph));
+      const synced = ensureEditMaskProxyBaseSynced(canvases.base, cw, ch);
+      if (synced) {
+        if (!synced.didSync) {
+          const pbctx = synced.proxyBase.getContext("2d", { willReadFrequently: true })!;
+          const pp = scalePointToProxy(p, cw, ch, synced.pw, synced.ph);
+          const pr = Math.max(0.5, scaleRadiusToProxy(editMaskBrushSize / 2, cw, ch, synced.pw, synced.ph));
           drawDab(pbctx, pp.x, pp.y, pr, isEraser, brushHardness, brushFlow);
         }
         editMaskFullResDirtyRef.current = true;
-        const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
-        const res = renderFeatheredMaskProxy(
-          proxies.proxyBase,
-          poctx,
-          cw,
-          ch,
-          pw,
-          ph,
-          editMaskFeatherRef.current,
-          editMaskBaseBoundsRef.current
-        );
-        editMaskBoundsRef.current = res.nativeBounds;
-        setHasEditMask(Boolean(res.nativeBounds));
-        invalidateMaskProxy();
-        setEditMaskVersion(v => v + 1);
-        paintEditMaskOverlay();
+        renderFeatheredEditMaskProxyPreview(canvases.base, cw, ch, editMaskFeatherRef.current);
       }
       return;
     }
@@ -10733,88 +10777,61 @@ export default function App() {
     const p = pointerPosition(e);
 
     if (!canPaintCutout && !canEditMask && (tool === "clone" || tool === "heal")) {
-      const active = retouchActiveRef.current;
-      const base = imageCanvas.current;
-      if (!active || !base) return;
-      const prev = active.lastPt;
-      const dx = p.x - prev.x;
-      const dy = p.y - prev.y;
-      if (dx * dx + dy * dy < 2) return;
-
-      const settings = active.tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
-      const dirty = applyCloneStrokeSegmentToTileCache(
-        active.tileCache,
-        prev.x,
-        prev.y,
-        p.x,
-        p.y,
-        active.offsetX,
-        active.offsetY,
-        settings.brush,
-        settings.hardness,
-        settings.opacity
-      );
-      active.lastPt = p;
-      retouchHoverPtRef.current = p;
-      if (dirty) {
-        active.strokeBounds = mergeBounds(active.strokeBounds, dirty);
-        const bctx = base.getContext("2d");
-        if (bctx) {
-          const patch = new ImageData(dirty.w, dirty.h);
-          active.tileCache.readWorkingRect(dirty, patch.data);
-          bctx.putImageData(patch, dirty.x, dirty.y);
-        }
+      const moved = continueRetouchStroke(p, (active, prev) => {
+        const settings = active.tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+        return applyCloneStrokeSegmentToTileCache(
+          active.tileCache,
+          prev.x,
+          prev.y,
+          p.x,
+          p.y,
+          active.offsetX,
+          active.offsetY,
+          settings.brush,
+          settings.hardness,
+          settings.opacity
+        );
+      });
+      if (moved) {
+        retouchHoverPtRef.current = p;
+        renderRetouchOverlay(p);
       }
-      renderRetouchOverlay(p);
       return;
     }
 
     if (!canPaintCutout && !canEditMask && isTonalBrushTool(tool)) {
-      const active = retouchActiveRef.current;
-      const base = imageCanvas.current;
-      if (!active || !base || !isTonalBrushTool(active.tool)) return;
-      const prev = active.lastPt;
-      const dx = p.x - prev.x;
-      const dy = p.y - prev.y;
-      if (dx * dx + dy * dy < 2) return;
-
-      const dirty =
-        active.tool === "sponge"
-          ? applyTonalStrokeSegmentToTileCache(active.tileCache, {
-              tool: "sponge",
-              x0: prev.x,
-              y0: prev.y,
-              x1: p.x,
-              y1: p.y,
-              brushDiameter: tonalSettings.sponge.brush,
-              hardness: tonalSettings.sponge.hardness,
-              strength: tonalSettings.sponge.flow,
-              spongeMode: tonalSettings.sponge.mode,
-              vibrance: tonalSettings.sponge.vibrance
-            })
-          : applyTonalStrokeSegmentToTileCache(active.tileCache, {
-              tool: active.tool,
-              x0: prev.x,
-              y0: prev.y,
-              x1: p.x,
-              y1: p.y,
-              brushDiameter: tonalSettings[active.tool].brush,
-              hardness: tonalSettings[active.tool].hardness,
-              strength: tonalSettings[active.tool].exposure,
-              range: tonalSettings[active.tool].range,
-              protectTones: tonalSettings[active.tool].protectTones
-            });
-
-      active.lastPt = p;
-      if (dirty) {
-        active.strokeBounds = mergeBounds(active.strokeBounds, dirty);
-        const bctx = base.getContext("2d");
-        if (bctx) {
-          const patch = new ImageData(dirty.w, dirty.h);
-          active.tileCache.readWorkingRect(dirty, patch.data);
-          bctx.putImageData(patch, dirty.x, dirty.y);
-        }
-      }
+      continueRetouchStroke(
+        p,
+        (active, prev) => {
+          if (!isTonalBrushTool(active.tool)) return null;
+          return active.tool === "sponge"
+            ? applyTonalStrokeSegmentToTileCache(active.tileCache, {
+                tool: "sponge",
+                x0: prev.x,
+                y0: prev.y,
+                x1: p.x,
+                y1: p.y,
+                brushDiameter: tonalSettings.sponge.brush,
+                hardness: tonalSettings.sponge.hardness,
+                strength: tonalSettings.sponge.flow,
+                spongeMode: tonalSettings.sponge.mode,
+                vibrance: tonalSettings.sponge.vibrance
+              })
+            : applyTonalStrokeSegmentToTileCache(active.tileCache, {
+                tool: active.tool,
+                x0: prev.x,
+                y0: prev.y,
+                x1: p.x,
+                y1: p.y,
+                brushDiameter: tonalSettings[active.tool].brush,
+                hardness: tonalSettings[active.tool].hardness,
+                strength: tonalSettings[active.tool].exposure,
+                range: tonalSettings[active.tool].range,
+                protectTones: tonalSettings[active.tool].protectTones
+              });
+        },
+        active => isTonalBrushTool(active.tool)
+      );
       return;
     }
 
@@ -10954,26 +10971,7 @@ export default function App() {
             editMaskRafRef.current = null;
             const cur = editLinearGradientRef.current;
             if (!cur) return;
-            const { width: pw, height: ph } = getEditMaskProxyDims(cw, ch);
-            const proxies = ensureEditMaskProxyCanvases(pw, ph);
-            if (!proxies) return;
-            const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
-            const res = renderLinearGradientMaskProxy(
-              poctx,
-              cw,
-              ch,
-              pw,
-              ph,
-              cur.start,
-              cur.end,
-              editMaskFeatherRef.current,
-              Boolean(cur.inverted)
-            );
-            editMaskBoundsRef.current = res.nativeBounds;
-            setHasEditMask(Boolean(res.nativeBounds));
-            invalidateMaskProxy();
-            setEditMaskVersion(v => v + 1);
-            paintEditMaskOverlay();
+            renderLinearEditMaskProxyPreview(cw, ch, cur, editMaskFeatherRef.current);
           });
         }
         return;
@@ -11070,31 +11068,7 @@ export default function App() {
             editMaskRafRef.current = null;
             const cur = editRadialGradientRef.current;
             if (!cur) return;
-            const { width: pw, height: ph } = getEditMaskProxyDims(cw, ch);
-            const proxies = ensureEditMaskProxyCanvases(pw, ph);
-            if (!proxies) return;
-            const poctx = proxies.proxyOut.getContext("2d", { willReadFrequently: true })!;
-            const res = renderRadialGradientMaskProxy(
-              poctx,
-              cw,
-              ch,
-              pw,
-              ph,
-              cur.center,
-              cur.radius,
-              cur.feather,
-              Boolean(cur.inverted),
-              {
-                radiusX: cur.radiusX,
-                radiusY: cur.radiusY,
-                rotationDeg: cur.rotationDeg
-              }
-            );
-            editMaskBoundsRef.current = res.nativeBounds;
-            setHasEditMask(Boolean(res.nativeBounds));
-            invalidateMaskProxy();
-            setEditMaskVersion(v => v + 1);
-            paintEditMaskOverlay();
+            renderRadialEditMaskProxyPreview(cw, ch, cur);
           });
         }
         return;
@@ -11127,47 +11101,19 @@ export default function App() {
         editMaskBaseBoundsRef.current = mergeBounds(editMaskBaseBoundsRef.current, dirty);
       }
 
-      const { width: pw, height: ph } = getEditMaskProxyDims(cw, ch);
-      const proxies = ensureEditMaskProxyCanvases(pw, ph);
-      if (proxies) {
-        if (!editMaskProxyBaseSyncedRef.current) {
-          const pbctx = proxies.proxyBase.getContext("2d", { willReadFrequently: true })!;
-          pbctx.fillStyle = "white";
-          pbctx.fillRect(0, 0, pw, ph);
-          pbctx.imageSmoothingEnabled = true;
-          pbctx.imageSmoothingQuality = "high";
-          pbctx.drawImage(canvases.base, 0, 0, cw, ch, 0, 0, pw, ph);
-          editMaskProxyBaseSyncedRef.current = true;
-        } else {
-          const pbctx = proxies.proxyBase.getContext("2d", { willReadFrequently: true })!;
-          const pPrev = scalePointToProxy(prev, cw, ch, pw, ph);
-          const pCur = scalePointToProxy(p, cw, ch, pw, ph);
-          const pBrush = Math.max(1, scaleRadiusToProxy(editMaskBrushSize, cw, ch, pw, ph));
-          drawStrokePath(pbctx, [pPrev, pCur], pBrush, isEraser, brushHardness, brushFlow, true);
-        }
+      const synced = ensureEditMaskProxyBaseSynced(canvases.base, cw, ch);
+      if (synced && !synced.didSync) {
+        const pbctx = synced.proxyBase.getContext("2d", { willReadFrequently: true })!;
+        const pPrev = scalePointToProxy(prev, cw, ch, synced.pw, synced.ph);
+        const pCur = scalePointToProxy(p, cw, ch, synced.pw, synced.ph);
+        const pBrush = Math.max(1, scaleRadiusToProxy(editMaskBrushSize, cw, ch, synced.pw, synced.ph));
+        drawStrokePath(pbctx, [pPrev, pCur], pBrush, isEraser, brushHardness, brushFlow, true);
       }
       editMaskFullResDirtyRef.current = true;
       if (editMaskRafRef.current === null) {
         editMaskRafRef.current = requestAnimationFrame(() => {
           editMaskRafRef.current = null;
-          const synced = ensureEditMaskProxyBaseSynced(canvases.base, cw, ch);
-          if (!synced) return;
-          const poctx = synced.proxyOut.getContext("2d", { willReadFrequently: true })!;
-          const res = renderFeatheredMaskProxy(
-            synced.proxyBase,
-            poctx,
-            cw,
-            ch,
-            synced.pw,
-            synced.ph,
-            editMaskFeatherRef.current,
-            editMaskBaseBoundsRef.current
-          );
-          editMaskBoundsRef.current = res.nativeBounds;
-          setHasEditMask(Boolean(res.nativeBounds));
-          invalidateMaskProxy();
-          setEditMaskVersion(v => v + 1);
-          paintEditMaskOverlay();
+          renderFeatheredEditMaskProxyPreview(canvases.base, cw, ch, editMaskFeatherRef.current);
         });
       }
       return;
@@ -11899,7 +11845,7 @@ export default function App() {
   cycleCropGuideRef.current = handleCycleCropOverlayGuide;
   toggleCropGuideRef.current = handleToggleCropOverlayGuide;
 
-  function getActiveWorkspaceDraft(): ActiveWorkspaceDraft | null {
+  function getActiveWorkspaceDraft(context: DraftGuardContext = "switch"): ActiveWorkspaceDraft | null {
     const committed = docStatesRef.current[docStateIdxRef.current];
     const base = imageCanvas.current;
     const outpaintCanvasModified = Boolean(
@@ -11912,8 +11858,8 @@ export default function App() {
     return inspectWorkspaceDraft({
       workspace,
       hasImage: Boolean(fileName),
-      showResult: (showResult || showResultRef.current) && comparisonSource !== "snapshot",
-      comparisonSource: comparisonSource === "snapshot" ? null : comparisonSource,
+      showResult: (showResult || showResultRef.current) && comparisonSourceRef.current !== "snapshot",
+      comparisonSource: comparisonSourceRef.current === "snapshot" ? null : comparisonSourceRef.current,
       expandLeft,
       expandRight,
       expandTop,
@@ -11930,16 +11876,18 @@ export default function App() {
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
       canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy,
       hasLensBlurDraft: depthMapReady,
-      hasColorAdjustments: !isDefaultAdj(adj),
-      modifiedAdjustmentCount: changedAdjCount
+      hasColorAdjustments: Boolean(fileName) && !isDefaultAdj(adj),
+      modifiedAdjustmentCount: changedAdjCount,
+      hasEditMask,
+      context
     });
   }
 
   function requestWorkspaceSwitch(nextTab: WorkspaceTab) {
     if (nextTab === workspace) return;
-    const activeDraft = getActiveWorkspaceDraft();
+    const activeDraft = getActiveWorkspaceDraft("switch");
     if (activeDraft) {
-      setPendingSwitch({ targetTab: nextTab, draft: activeDraft });
+      setPendingSwitch({ action: { kind: "switch-tab", targetTab: nextTab }, draft: activeDraft });
       return;
     }
     switchWorkspace(nextTab);
@@ -11951,34 +11899,55 @@ export default function App() {
 
   function handleDiscardAndSwitch() {
     if (!pendingSwitch) return;
-    const { targetTab, draft } = pendingSwitch;
+    const { action, draft } = pendingSwitch;
     setPendingSwitch(null);
     if (draft.kind === "color") {
+      cancelPreviewFrame();
+      clearEditPreviewCanvas();
       setAdj(DEFAULT_ADJUSTMENTS);
       selectEditCompareMode("off");
+      setEyedropperTarget(null);
+      setEditMaskTool(null);
+    } else if (draft.kind === "editMask") {
+      clearEditMask();
+    } else if (draft.kind === "lensBlur") {
+      clearLensBlurDraft();
     }
-    switchWorkspace(targetTab);
-  }
-
-  function handleApplyAndSwitch() {
-    if (!pendingSwitch) return;
-    const { targetTab, draft } = pendingSwitch;
-    setPendingSwitch(null);
-    if (draft.kind === "lensBlur") {
-      void (async () => {
-        const committed = await commitLensBlurDraft();
-        if (committed) {
-          switchWorkspace(targetTab, { skipDraftCleanup: true });
-        }
-      })();
+    if (action.kind === "switch-tab") {
+      performWorkspaceSwitch(action.targetTab);
       return;
     }
-    if (draft.kind === "comparison" || draft.kind === "cutout") {
+    if (action.kind === "snapshot-compare") {
+      if ((showResultRef.current || showResult) && comparisonSourceRef.current !== "snapshot") {
+        showResultRef.current = false;
+        setShowResult(false);
+        setComparisonSource(null);
+        setHoldingOriginal(false);
+        beforeCanvasRef.current = null;
+        setResultCanvas(null);
+        setCompareRevision(0);
+      }
+      void performSnapshotCompare(action.beforeId, action.afterTarget);
+      return;
+    }
+    void performRestoreSnapshot(action.snapshotId);
+  }
+
+  async function handleApplyAndSwitch() {
+    if (!pendingSwitch) return;
+    const { action, draft } = pendingSwitch;
+    setPendingSwitch(null);
+    if (draft.kind === "lensBlur") {
+      const committed = await commitLensBlurDraft();
+      if (!committed) {
+        return;
+      }
+    } else if (draft.kind === "comparison" || draft.kind === "cutout") {
       useResultAsInput();
     } else if (draft.kind === "crop") {
       applyCrop();
     } else if (draft.kind === "geometry") {
-      void applyGeometry();
+      await applyGeometry();
     } else if (draft.kind === "text") {
       applyText();
     } else if (draft.kind === "annotate") {
@@ -11986,18 +11955,23 @@ export default function App() {
     } else if (draft.kind === "redact") {
       applyRedactions();
     } else if (draft.kind === "overlay") {
-      void applyOverlays();
+      await applyOverlays();
     } else if (draft.kind === "segment") {
-      void applySegmentMask().then(() => {
-        switchWorkspace(targetTab, { skipDraftCleanup: true });
-      });
-      return;
+      await applySegmentMask();
     } else if (draft.kind === "color") {
       if (!applyAdjustments()) {
         return;
       }
     }
-    switchWorkspace(targetTab, { skipDraftCleanup: true });
+    if (action.kind === "switch-tab") {
+      performWorkspaceSwitch(action.targetTab, { skipDraftCleanup: true });
+      return;
+    }
+    if (action.kind === "snapshot-compare") {
+      void performSnapshotCompare(action.beforeId, action.afterTarget);
+      return;
+    }
+    void performRestoreSnapshot(action.snapshotId);
   }
 
   function performWorkspaceSwitch(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
@@ -12047,13 +12021,22 @@ export default function App() {
       }
     }
 
-    if (showResultRef.current || showResult) {
+    if (
+      showResultRef.current ||
+      showResult ||
+      snapshotCompare ||
+      snapshotBeforeCanvasRef.current ||
+      snapshotAfterCanvasRef.current
+    ) {
       showResultRef.current = false;
       setShowResult(false);
       setComparisonSource(null);
       setHoldingOriginal(false);
       beforeCanvasRef.current = null;
       setResultCanvas(null);
+      snapshotBeforeCanvasRef.current = null;
+      snapshotAfterCanvasRef.current = null;
+      setSnapshotCompare(null);
       setCompareRevision(0);
       const base = imageCanvas.current;
       if (base && base.width > 0 && base.height > 0) {
@@ -13340,6 +13323,15 @@ export default function App() {
   }
 
   function runCutoutTask(
+    payload: { type: "cutout"; postProcess: CutoutPostProcessOptions; [key: string]: unknown },
+    transfer: Transferable[],
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (pct: number, label: string) => void;
+      onStatus?: (msg: string) => void;
+    }
+  ): Promise<{ rgba: ArrayBuffer; width: number; height: number; engine: Engine }>;
+  function runCutoutTask(
     payload: Record<string, unknown>,
     transfer: Transferable[],
     options?: {
@@ -13347,14 +13339,24 @@ export default function App() {
       onProgress?: (pct: number, label: string) => void;
       onStatus?: (msg: string) => void;
     }
-  ): Promise<{ alpha: ArrayBuffer; width: number; height: number; engine: Engine }> {
+  ): Promise<{ alpha: ArrayBuffer; rgba?: ArrayBuffer; width: number; height: number; engine: Engine }>;
+  function runCutoutTask(
+    payload: Record<string, unknown>,
+    transfer: Transferable[],
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (pct: number, label: string) => void;
+      onStatus?: (msg: string) => void;
+    }
+  ): Promise<{ alpha?: ArrayBuffer; rgba?: ArrayBuffer; width: number; height: number; engine: Engine }> {
     return runInferenceTask(payload, transfer, options, {
       downloadLabelPrefix: "Downloading cutout model",
       handleTileProgress: false,
       extractResult: (msg) => {
         if (msg.type !== "cutoutResult") return undefined;
         return {
-          alpha: msg.alpha as ArrayBuffer,
+          ...(msg.alpha !== undefined ? { alpha: msg.alpha as ArrayBuffer } : {}),
+          ...(msg.rgba !== undefined ? { rgba: msg.rgba as ArrayBuffer } : {}),
           width: Number(msg.width),
           height: Number(msg.height),
           engine: msg.engine as Engine
@@ -14125,17 +14127,30 @@ export default function App() {
   }
 
   const updateBatchItem = useCallback((itemId: string, patch: BatchItemUpdate) => {
-    setBatchItems(prev =>
-      prev.map(it => {
+    setBatchItems(prev => {
+      let found = false;
+      const next = prev.map(it => {
         if (it.id !== itemId) return it;
+        found = true;
         let nextOutputThumb = it.outputThumbnailUrl;
-        if (patch.outputBlob) {
-          if (it.outputThumbnailUrl) URL.revokeObjectURL(it.outputThumbnailUrl);
-          nextOutputThumb = URL.createObjectURL(patch.outputBlob);
+        if ("outputThumbnailUrl" in patch) {
+          if (it.outputThumbnailUrl && it.outputThumbnailUrl !== patch.outputThumbnailUrl) {
+            URL.revokeObjectURL(it.outputThumbnailUrl);
+          }
+          nextOutputThumb = patch.outputThumbnailUrl;
+        } else if (patch.outputBlob) {
+          if (it.outputThumbnailUrl) {
+            URL.revokeObjectURL(it.outputThumbnailUrl);
+          }
+          nextOutputThumb = undefined;
         }
         return { ...it, ...patch, outputThumbnailUrl: nextOutputThumb };
-      })
-    );
+      });
+      if (!found && patch.outputThumbnailUrl) {
+        URL.revokeObjectURL(patch.outputThumbnailUrl);
+      }
+      return found ? next : prev;
+    });
   }, []);
 
   async function executeBatchRun(
@@ -14211,9 +14226,17 @@ export default function App() {
     const ortPath = new URL("ort/", window.location.href).href;
     const runner = new BatchQueueRunner({
       decodeFile: decodeFileToCanvas,
-      runCutoutWorker: ({ width, height, imageRgba, signal, onProgress }) =>
+      runCutoutWorker: ({ width, height, imageRgba, postProcess, signal, onProgress }) =>
         runCutoutTask(
-          { type: "cutout", ortPath, engine: activeEngine, width, height, imageRgba },
+          {
+            type: "cutout",
+            ortPath,
+            engine: activeEngine,
+            width,
+            height,
+            imageRgba,
+            ...(postProcess ? { postProcess } : {})
+          },
           [imageRgba],
           {
             signal,
@@ -15811,8 +15834,18 @@ export default function App() {
     if (workspace === "cutout" && cutoutActive && cutoutPreviewCanvasRef.current) {
       return cutoutPreviewCanvasRef.current;
     }
-    if (showResult && resultCanvasRef.current) {
+    const target = resolveComparisonExportTarget({
+      showResult,
+      comparisonSource,
+      snapshotAfterTarget: snapshotCompare?.afterTarget ?? null,
+      hasResultCanvas: Boolean(resultCanvasRef.current),
+      hasSnapshotAfterCanvas: Boolean(snapshotAfterCanvasRef.current)
+    });
+    if (target === "result") {
       return resultCanvasRef.current;
+    }
+    if (target === "snapshot-after") {
+      return snapshotAfterCanvasRef.current;
     }
     if (showExport && hasLensBlurPreview && !lensBlurShowBefore && lensBlurExportCanvas) {
       return lensBlurExportCanvas;
@@ -15826,6 +15859,9 @@ export default function App() {
     collageExportCanvas,
     cutoutActive,
     showResult,
+    comparisonSource,
+    snapshotCompare,
+    compareRevision,
     showExport,
     hasLensBlurPreview,
     lensBlurShowBefore,
@@ -15922,19 +15958,138 @@ export default function App() {
     [scheduleAutosave]
   );
 
-  const handleCreateSnapshot = useCallback(
-    async (options: { name: string; pinned: boolean; note?: string }) => {
-      const currentEntry = docStatesRef.current[docStateIdxRef.current];
-      const sourceCanvas = currentEntry?.canvas ?? imageCanvas.current;
-      if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return;
-      await createSnapshotFromCanvas(sourceCanvas, {
-        ...options,
-        crop: currentEntry?.crop,
-        opLabel: currentEntry?.op?.label
-      });
-    },
-    [createSnapshotFromCanvas]
-  );
+  const snapshotUncommittedPreview = useMemo(() => {
+    if (!fileName) {
+      return { hasUncommittedPreview: false, label: "", canApplyBeforeSave: false };
+    }
+    const labels: string[] = [];
+    let canApply = false;
+    const hasAiPreview =
+      (showResult || showResultRef.current) && comparisonSource !== "snapshot";
+    if (hasAiPreview) {
+      const sourceLabel =
+        comparisonSource === "enhance"
+          ? "Enhance preview"
+          : comparisonSource === "expand"
+          ? "Outpaint preview"
+          : comparisonSource === "restore"
+          ? "Restore preview"
+          : comparisonSource === "cutout"
+          ? "Cutout preview"
+          : "AI preview";
+      labels.push(sourceLabel);
+      canApply = true;
+    }
+    if (workspace === "cutout" && cutoutActive) {
+      labels.push("Cutout matte");
+      canApply = true;
+    }
+    if (workspace === "enhance" && depthMapReady) {
+      labels.push("Lens Blur");
+      canApply = true;
+    }
+    if (hasPendingEditAdjustments) {
+      labels.push("Color & Tone");
+      canApply = true;
+    }
+    if (hasEditMask) {
+      labels.push("Local Mask");
+    }
+    if (hasGeometryDraft) {
+      labels.push("Geometry");
+      canApply = true;
+    }
+    if (overlayItems.length > 0) {
+      labels.push("Overlays");
+      canApply = true;
+    }
+    if (textActive) {
+      labels.push("Text");
+      canApply = true;
+    }
+    if (annotateItems.length > 0) {
+      labels.push("Annotations");
+      canApply = true;
+    }
+    if (hasActiveRedactRegions) {
+      labels.push("Redactions");
+      canApply = true;
+    }
+    if (cropRect !== null) {
+      labels.push("Crop");
+      canApply = true;
+    }
+    return {
+      hasUncommittedPreview: labels.length > 0,
+      label: labels.join(", "),
+      canApplyBeforeSave: canApply
+    };
+  }, [
+    fileName,
+    showResult,
+    comparisonSource,
+    workspace,
+    cutoutActive,
+    depthMapReady,
+    hasPendingEditAdjustments,
+    hasEditMask,
+    hasGeometryDraft,
+    overlayItems.length,
+    textActive,
+    annotateItems.length,
+    hasActiveRedactRegions,
+    cropRect
+  ]);
+
+  const handleCreateSnapshot = async (options: {
+    name: string;
+    pinned: boolean;
+    note?: string;
+    applyLiveEditsFirst?: boolean;
+  }) => {
+    if (options.applyLiveEditsFirst) {
+      if ((showResult || showResultRef.current) && comparisonSourceRef.current !== "snapshot") {
+        useResultAsInput();
+      } else if (workspace === "cutout" && cutoutActive) {
+        useResultAsInput();
+      } else if (workspace === "enhance" && depthMapReady) {
+        const committed = await commitLensBlurDraft();
+        if (!committed) return;
+      } else {
+        if (fileName && !isDefaultAdj(adj)) {
+          applyAdjustments();
+        }
+        if (hasGeometryDraft) {
+          await applyGeometry();
+        }
+        if (overlayItems.length > 0) {
+          await applyOverlays();
+        }
+        if (textActive) {
+          applyText();
+        }
+        if (annotateItems.length > 0) {
+          applyAnnotations();
+        }
+        if (redactRegions.some(r => r.active)) {
+          applyRedactions();
+        }
+        if (cropRect !== null) {
+          applyCrop();
+        }
+      }
+    }
+    const currentEntry = docStatesRef.current[docStateIdxRef.current];
+    const sourceCanvas = currentEntry?.canvas ?? imageCanvas.current;
+    if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return;
+    await createSnapshotFromCanvas(sourceCanvas, {
+      name: options.name,
+      pinned: options.pinned,
+      note: options.note,
+      crop: currentEntry?.crop,
+      opLabel: currentEntry?.op?.label
+    });
+  };
 
   const handleSaveDiscardedBranch = useCallback(async () => {
     const tip = discardedBranchTip;
@@ -16028,7 +16183,7 @@ export default function App() {
     [exitSnapshotCompare, scheduleAutosave, snapshotCompare]
   );
 
-  const startSnapshotCompare = useCallback(
+  const performSnapshotCompare = useCallback(
     async (beforeId: string, afterTarget: "current" | string = "current") => {
       const beforeSnap = snapshotsRef.current.find(s => s.id === beforeId);
       if (!beforeSnap) return;
@@ -16077,33 +16232,112 @@ export default function App() {
     []
   );
 
-  const handleRestoreSnapshot = useCallback(
-    async (id: string) => {
-      const snap = snapshotsRef.current.find(s => s.id === id);
-      if (!snap) return;
-      try {
-        const restoredCanvas = await blobToCanvas(snap.imageBlob, MAX_SOURCE_PIXELS);
-        if (comparisonSourceRef.current === "snapshot") {
-          exitSnapshotCompare();
-        }
+  const startSnapshotCompare = async (
+    beforeId: string,
+    afterTarget: "current" | string = "current"
+  ) => {
+    const beforeSnap = snapshotsRef.current.find(s => s.id === beforeId);
+    if (!beforeSnap) return;
+    if ((showResult || showResultRef.current) && comparisonSourceRef.current !== "snapshot") {
+      const draft = inspectWorkspaceDraft({
+        workspace,
+        hasImage: Boolean(fileName),
+        showResult: true,
+        comparisonSource: comparisonSourceRef.current,
+        expandLeft: 0,
+        expandRight: 0,
+        expandTop: 0,
+        expandBottom: 0,
+        cutoutActive: false,
+        hasCropSelection: false,
+        textActive: false,
+        context: "compare"
+      });
+      if (draft) {
         setSnapshotsOpen(false);
-        pushDocumentState(
-          restoredCanvas,
-          { id: String(Date.now()), kind: "snapshot", label: `Restore: ${snap.name}`, snapshotId: snap.id },
-          snap.crop,
-          undefined,
-          { preserveViewport: true }
-        );
-        setMessage(`Restored checkpoint "${snap.name}" onto working canvas.`);
-      } catch (err) {
-        setStatus("error");
-        setMessage(
-          err instanceof Error ? err.message : "Could not restore checkpoint."
-        );
+        setPendingSwitch({
+          action: {
+            kind: "snapshot-compare",
+            beforeId,
+            afterTarget,
+            snapshotName: beforeSnap.name
+          },
+          draft
+        });
+        return;
       }
-    },
-    [exitSnapshotCompare, pushDocumentState]
-  );
+    }
+    await performSnapshotCompare(beforeId, afterTarget);
+  };
+
+  const performRestoreSnapshot = async (id: string) => {
+    const snap = snapshotsRef.current.find(s => s.id === id);
+    if (!snap) return;
+    try {
+      const restoredCanvas = await blobToCanvas(snap.imageBlob, MAX_SOURCE_PIXELS);
+      if (comparisonSourceRef.current === "snapshot") {
+        exitSnapshotCompare();
+      } else if (showResultRef.current || showResult) {
+        showResultRef.current = false;
+        setShowResult(false);
+        setComparisonSource(null);
+        setHoldingOriginal(false);
+        beforeCanvasRef.current = null;
+        setResultCanvas(null);
+        setCompareRevision(0);
+      }
+      cancelPreviewFrame();
+      clearEditPreviewCanvas();
+      setAdj(DEFAULT_ADJUSTMENTS);
+      selectEditCompareMode("off");
+      setEyedropperTarget(null);
+      setEditMaskTool(null);
+      setTextActive(false);
+      resetGeometryDraft(false);
+      if (annotateItemsRef.current.length > 0) {
+        resetAnnotateStage();
+      }
+      if (redactRegionsRef.current.length > 0) {
+        resetRedactStage();
+      }
+      if (depthMapReady) {
+        clearLensBlurDraft();
+      }
+      setSnapshotsOpen(false);
+      pushDocumentState(
+        restoredCanvas,
+        { id: String(Date.now()), kind: "snapshot", label: `Restore: ${snap.name}`, snapshotId: snap.id },
+        snap.crop,
+        undefined,
+        { preserveViewport: true }
+      );
+      setMessage(`Restored checkpoint "${snap.name}" onto working canvas.`);
+    } catch (err) {
+      setStatus("error");
+      setMessage(
+        err instanceof Error ? err.message : "Could not restore checkpoint."
+      );
+    }
+  };
+
+  const handleRestoreSnapshot = async (id: string) => {
+    const snap = snapshotsRef.current.find(s => s.id === id);
+    if (!snap) return;
+    const activeDraft = getActiveWorkspaceDraft("restore");
+    if (activeDraft) {
+      setSnapshotsOpen(false);
+      setPendingSwitch({
+        action: {
+          kind: "snapshot-restore",
+          snapshotId: id,
+          snapshotName: snap.name
+        },
+        draft: activeDraft
+      });
+      return;
+    }
+    await performRestoreSnapshot(id);
+  };
 
   const comparisonLabel =
     comparisonSource === "snapshot" && snapshotCompare
@@ -16125,6 +16359,11 @@ export default function App() {
     }
     showResultRef.current = false;
     setShowResult(false);
+    setComparisonSource(null);
+    setHoldingOriginal(false);
+    beforeCanvasRef.current = null;
+    setResultCanvas(null);
+    setCompareRevision(0);
     const base = imageCanvas.current;
     if (base && base.width > 0 && base.height > 0) {
       setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
@@ -16135,14 +16374,13 @@ export default function App() {
 
   const goHome = useCallback(() => {
     if (busyRef.current || batchRunningRef.current || prefetchingModel) return;
-    if (docRef.current && docStatesRef.current.length > 0 && !deletedActiveProjectRef.current) {
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-      }
-      const seq = ++autosaveSeqRef.current;
-      void persistActiveSession(seq);
-    }
+    void kickoffSessionFlush(autosaveRefs, {
+      canPersist: () =>
+        Boolean(
+          docRef.current && docStatesRef.current.length > 0 && !deletedActiveProjectRef.current
+        ),
+      persist: persistActiveSession
+    });
     disposePreviewContext();
     disposeCutoutPreviewContext();
     invalidateHistoryNav(historyNavRef.current);
@@ -16185,7 +16423,7 @@ export default function App() {
         window.history.pushState(null, "", homeUrl);
       }
     }
-  }, [disposeCutoutPreviewContext, disposePreviewContext, persistActiveSession, prefetchingModel, setResultCanvas]);
+  }, [autosaveRefs, disposeCutoutPreviewContext, disposePreviewContext, persistActiveSession, prefetchingModel, setResultCanvas]);
 
   const applyRouteCommand = useCallback(
     (cmd: RouteCommand) => {
@@ -17044,6 +17282,9 @@ export default function App() {
                       ? snapshotCompare.afterTarget
                       : null
                   }
+                  hasUncommittedPreview={snapshotUncommittedPreview.hasUncommittedPreview}
+                  uncommittedPreviewLabel={snapshotUncommittedPreview.label}
+                  canApplyBeforeSave={snapshotUncommittedPreview.canApplyBeforeSave}
                   open={snapshotsOpen}
                   fallbackTriggerRef={mobileToolbarTriggerRef}
                   onOpenChange={setSnapshotsOpen}
@@ -17515,6 +17756,7 @@ export default function App() {
             <GenerateWorkspace
               defaultEngine={engine}
               onModelChange={setActiveGenerateModel}
+              webGpuSupported={webGpuSupported}
               refreshToken={generateCacheRefreshToken}
               externalBusy={anyBusy}
               onDownloadModel={downloadModel}
@@ -19588,43 +19830,13 @@ export default function App() {
                         </button>
                       </div>
 
-                      <div className="slider-field">
-                        <span>Edge Fill</span>
-                        <div className="seg-toggle seg-toggle-3" role="group" aria-label="Edge Fill mode">
-                          <button
-                            type="button"
-                            className={edgeFill === "auto-crop" ? "active" : ""}
-                            aria-pressed={edgeFill === "auto-crop"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("auto-crop")}
-                          >
-                            Auto-crop
-                          </button>
-                          <button
-                            type="button"
-                            className={edgeFill === "ai-fill" ? "active" : ""}
-                            aria-pressed={edgeFill === "ai-fill"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("ai-fill")}
-                          >
-                            AI Fill
-                          </button>
-                          <button
-                            type="button"
-                            className={edgeFill === "transparent" ? "active" : ""}
-                            aria-pressed={edgeFill === "transparent"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("transparent")}
-                          >
-                            Transparent
-                          </button>
-                        </div>
-                        {edgeFill === "ai-fill" && hasGeometryDraft && (
-                          <div className="hint-text" role="status">
-                            AI Fill runs when you click Apply; direct Export leaves exposed corners transparent.
-                          </div>
-                        )}
-                      </div>
+                      <EdgeFillControl
+                        ariaLabel="Edge Fill mode"
+                        value={edgeFill}
+                        disabled={!fileName || busy}
+                        showAiFillHint={hasGeometryDraft}
+                        onChange={setEdgeFill}
+                      />
 
                       <div className="geo-subgroup">
                         <span className="geo-subgroup-title">Perspective</span>
@@ -19676,39 +19888,15 @@ export default function App() {
                           </svg>
                           <span>4-Corner Dewarp</span>
                         </button>
-                        {geometryError && (
-                          <div className="geo-error-note" role="alert">
-                            {geometryError}
-                          </div>
-                        )}
+                        <GeometryErrorAlert error={geometryError} />
                       </div>
 
                       <div className="geo-action-bar">
-                        <button
-                          type="button"
-                          className={`subtle small-btn geo-before-btn ${geometryShowBefore ? "active" : ""}`}
-                          aria-pressed={geometryShowBefore}
+                        <GeometryBeforeButton
+                          active={geometryShowBefore}
                           disabled={!fileName || busy || !hasGeometryDraft}
-                          onPointerDown={() => setGeometryShowBefore(true)}
-                          onPointerUp={() => setGeometryShowBefore(false)}
-                          onPointerLeave={() => setGeometryShowBefore(false)}
-                          onPointerCancel={() => setGeometryShowBefore(false)}
-                          onKeyDown={e => {
-                            if (e.key === " " || e.key === "Enter") {
-                              e.preventDefault();
-                              setGeometryShowBefore(true);
-                            }
-                          }}
-                          onKeyUp={e => {
-                            if (e.key === " " || e.key === "Enter") {
-                              e.preventDefault();
-                              setGeometryShowBefore(false);
-                            }
-                          }}
-                          onBlur={() => setGeometryShowBefore(false)}
-                        >
-                          Before
-                        </button>
+                          onShowBeforeChange={setGeometryShowBefore}
+                        />
                         <div className="geo-action-right">
                           <button
                             type="button"
@@ -19718,14 +19906,10 @@ export default function App() {
                           >
                             Reset
                           </button>
-                          <button
-                            type="button"
-                            className="primary small-btn"
+                          <GeometryApplyButton
                             disabled={!fileName || busy || !hasGeometryDraft || Boolean(geometryError)}
-                            onClick={() => { void applyGeometry(); }}
-                          >
-                            Apply
-                          </button>
+                            onApply={() => { void applyGeometry(); }}
+                          />
                         </div>
                       </div>
                     </div>
@@ -19854,77 +20038,23 @@ export default function App() {
                         />
                       </label>
 
-                      <div className="slider-field">
-                        <span>Edge Fill</span>
-                        <div className="seg-toggle seg-toggle-3" role="group" aria-label="Lens Edge Fill mode">
-                          <button
-                            type="button"
-                            className={edgeFill === "auto-crop" ? "active" : ""}
-                            aria-pressed={edgeFill === "auto-crop"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("auto-crop")}
-                          >
-                            Auto-crop
-                          </button>
-                          <button
-                            type="button"
-                            className={edgeFill === "ai-fill" ? "active" : ""}
-                            aria-pressed={edgeFill === "ai-fill"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("ai-fill")}
-                          >
-                            AI Fill
-                          </button>
-                          <button
-                            type="button"
-                            className={edgeFill === "transparent" ? "active" : ""}
-                            aria-pressed={edgeFill === "transparent"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("transparent")}
-                          >
-                            Transparent
-                          </button>
-                        </div>
-                        {edgeFill === "ai-fill" && hasGeometryDraft && (
-                          <div className="hint-text" role="status">
-                            AI Fill runs when you click Apply; direct Export leaves exposed corners transparent.
-                          </div>
-                        )}
-                      </div>
+                      <EdgeFillControl
+                        ariaLabel="Lens Edge Fill mode"
+                        value={edgeFill}
+                        disabled={!fileName || busy}
+                        showAiFillHint={hasGeometryDraft}
+                        onChange={setEdgeFill}
+                      />
 
-                      {geometryError && (
-                        <div className="geo-error-note" role="alert">
-                          {geometryError}
-                        </div>
-                      )}
+                      <GeometryErrorAlert error={geometryError} />
 
                       <div className="geo-action-bar">
                         <div className="geo-action-left">
-                          <button
-                            type="button"
-                            className={`subtle small-btn geo-before-btn ${geometryShowBefore ? "active" : ""}`}
-                            aria-pressed={geometryShowBefore}
+                          <GeometryBeforeButton
+                            active={geometryShowBefore}
                             disabled={!fileName || busy || !hasGeometryDraft}
-                            onPointerDown={() => setGeometryShowBefore(true)}
-                            onPointerUp={() => setGeometryShowBefore(false)}
-                            onPointerLeave={() => setGeometryShowBefore(false)}
-                            onPointerCancel={() => setGeometryShowBefore(false)}
-                            onKeyDown={e => {
-                              if (e.key === " " || e.key === "Enter") {
-                                e.preventDefault();
-                                setGeometryShowBefore(true);
-                              }
-                            }}
-                            onKeyUp={e => {
-                              if (e.key === " " || e.key === "Enter") {
-                                e.preventDefault();
-                                setGeometryShowBefore(false);
-                              }
-                            }}
-                            onBlur={() => setGeometryShowBefore(false)}
-                          >
-                            Before
-                          </button>
+                            onShowBeforeChange={setGeometryShowBefore}
+                          />
                           <button
                             type="button"
                             className="subtle small-btn"
@@ -19934,14 +20064,10 @@ export default function App() {
                             Reset
                           </button>
                         </div>
-                        <button
-                          type="button"
-                          className="primary small-btn"
+                        <GeometryApplyButton
                           disabled={!fileName || busy || !hasGeometryDraft || Boolean(geometryError)}
-                          onClick={() => { void applyGeometry(); }}
-                        >
-                          Apply
-                        </button>
+                          onApply={() => { void applyGeometry(); }}
+                        />
                       </div>
                     </div>
                   )}
@@ -23571,10 +23697,12 @@ export default function App() {
         <DraftSwitchModal
           draft={pendingSwitch.draft}
           currentTab={workspace}
-          targetTab={pendingSwitch.targetTab}
+          action={pendingSwitch.action}
           onStay={handleStayOnWorkspace}
           onDiscardAndSwitch={handleDiscardAndSwitch}
-          onApplyAndSwitch={handleApplyAndSwitch}
+          onApplyAndSwitch={() => {
+            void handleApplyAndSwitch();
+          }}
         />
       )}
 

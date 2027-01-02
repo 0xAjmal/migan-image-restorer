@@ -817,11 +817,6 @@ function evalSpline(spline: MonotoneSpline, x: number): number {
   return Math.max(0, Math.min(255, y));
 }
 
-export function evaluateMonotoneCurve(points: CurvePoint[], x: number): number {
-  const spline = buildMonotoneSpline(points);
-  return evalSpline(spline, Math.max(0, Math.min(255, x)));
-}
-
 export function buildCurveLut(points: CurvePoint[], out?: Uint8Array): Uint8Array {
   const lut = out ?? new Uint8Array(256);
   if (isDefaultCurvePoints(points)) {

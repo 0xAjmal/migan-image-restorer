@@ -1,11 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { checkTargetSizes } from "./check-target-size.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const realCssPath = path.resolve(__dirname, "../src/style.css");
+const realCssPath = path.resolve(import.meta.dirname, "../src/style.css");
 
 const BASE_TOKENS = `
 :root {
