@@ -1,4 +1,8 @@
-import { warpPerspectiveRgba, type Matrix3x3 } from "../utils/perspective";
+import {
+  warpPerspectiveRgba,
+  type LensCorrectionParams,
+  type Matrix3x3
+} from "../utils/perspective";
 
 export type GeometrySourceSlot = "preview" | "apply";
 
@@ -23,6 +27,7 @@ export type GeometryWorkerRequest =
       dstToSrc: Matrix3x3;
       outWidth: number;
       outHeight: number;
+      lens?: LensCorrectionParams;
       recycleBuffer?: ArrayBuffer;
     };
 
@@ -147,7 +152,8 @@ export function createGeometryWorkerHandler(postMessage: GeometryWorkerPostMessa
           msg.dstToSrc,
           outW,
           outH,
-          reusableOut
+          reusableOut,
+          msg.lens
         );
 
         postMessage(

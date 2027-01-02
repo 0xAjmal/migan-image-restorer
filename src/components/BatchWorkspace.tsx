@@ -170,7 +170,7 @@ function summarizeAdjustments(adj: AdjustmentValues): string {
   if (adj.temperature !== 0) parts.push(`Warmth ${adj.temperature > 0 ? `+${adj.temperature}` : adj.temperature}`);
   if (adj.tint !== 0) parts.push(`Tint ${adj.tint > 0 ? `+${adj.tint}` : adj.tint}`);
   if (adj.grayscale) parts.push("Grayscale");
-  if (adj.vignette > 0) parts.push(`Vignette ${adj.vignette}%`);
+  if (adj.vignette !== 0) parts.push(`Vignette ${adj.vignette > 0 ? `+${adj.vignette}` : adj.vignette}%`);
   if (adj.blur > 0) parts.push(`Blur ${adj.blur}px`);
   if (adj.pixelate > 1) parts.push(`Pixelate ${adj.pixelate}px`);
   if (!isDefaultLevels(adj.levels)) parts.push("Levels");
@@ -2300,8 +2300,8 @@ export function BatchWorkspace({
                     <input type="range" min={-100} max={100} value={recipe.color.adjustments.tint} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ tint: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("tint"); }} />
                   </label>
                   <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("vignette")}>
-                    Vignette <b>{recipe.color.adjustments.vignette}%</b>
-                    <input type="range" min={0} max={100} value={recipe.color.adjustments.vignette} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ vignette: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("vignette"); }} />
+                    Vignette <b>{recipe.color.adjustments.vignette > 0 ? `+${recipe.color.adjustments.vignette}` : recipe.color.adjustments.vignette}%</b>
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.vignette} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ vignette: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("vignette"); }} />
                   </label>
                   <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("blur")}>
                     Blur <b>{recipe.color.adjustments.blur}px</b>

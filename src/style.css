@@ -623,8 +623,11 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .geo-subgroup-title { font: 700 10px Manrope, sans-serif; letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted); }
 .geo-error-note { padding: 7px 9px; border-radius: 7px; border: 1px solid var(--status-error-border); background: var(--surface-status-error); color: var(--status-error-text); font-size: 11px; line-height: 1.35; }
 .geo-action-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border-decorative-subtle); }
+.geo-action-left { display: inline-flex; align-items: center; gap: 6px; }
 .geo-action-right { display: inline-flex; align-items: center; gap: 6px; }
 .geo-before-btn.active { border-color: var(--accent-primary); background: var(--accent-primary-soft); color: var(--accent-primary); }
+.lens-grid-toggle-row { display: flex; align-items: center; justify-content: flex-start; }
+.lens-grid-toggle { width: auto; padding: 5px 10px; }
 .check-inline { display: inline-flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-heading); cursor: pointer; user-select: none; }
 .check-inline input { width: 14px; height: 14px; accent-color: var(--accent-primary); cursor: pointer; }
 .mask-action-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }

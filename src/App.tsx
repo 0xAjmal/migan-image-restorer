@@ -426,6 +426,7 @@ import {
   composeGeometryHomography,
   computeHorizonAngleDeg,
   createDefaultDewarpQuad,
+  hasLensCorrection,
   hitTestPerspectiveHandle,
   isAffineHomography,
   isDewarpQuadModified,
@@ -435,6 +436,7 @@ import {
   validateQuad,
   warpPerspectiveCanvas,
   type EdgeFillMode,
+  type LensCorrectionParams,
   type Matrix3x3,
   type PerspectiveCornerKey,
   type Quad,
@@ -645,7 +647,7 @@ const DEFAULT_TONAL_RETOUCH_SETTINGS: TonalRetouchSettings = {
 function isTonalBrushTool(t: Tool): t is TonalBrushTool {
   return t === "dodge" || t === "burn" || t === "sponge";
 }
-type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
+type EditSection = "crop" | "resize" | "rotate" | "lens" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | "snapshot" | null;
@@ -1313,6 +1315,12 @@ export default function App() {
   >(null);
   const [verticalKeystone, setVerticalKeystone] = useState(0);
   const [horizontalKeystone, setHorizontalKeystone] = useState(0);
+  const [lensDistortion, setLensDistortion] = useState(0);
+  const [lensEdgeCurvature, setLensEdgeCurvature] = useState(0);
+  const [lensCaRedCyan, setLensCaRedCyan] = useState(0);
+  const [lensCaBlueYellow, setLensCaBlueYellow] = useState(0);
+  const [lensVignette, setLensVignette] = useState(0);
+  const [lensShowGrid, setLensShowGrid] = useState(false);
   const [edgeFill, setEdgeFill] = useState<EdgeFillMode>("auto-crop");
   const [horizonMode, setHorizonMode] = useState(false);
   const [horizonLine, setHorizonLine] = useState<{ start: Point; end: Point } | null>(null);
@@ -1358,6 +1366,7 @@ export default function App() {
     dstToSrc: Matrix3x3;
     outWidth: number;
     outHeight: number;
+    lens?: LensCorrectionParams;
     baseWidth: number;
     baseHeight: number;
     epoch: number;
@@ -2841,12 +2850,26 @@ export default function App() {
     };
   }, [workspace, showResult, fileName, docVersion, disposePreviewContext, clearEditPreviewCanvas]);
 
+  const resetLensDraft = useCallback(() => {
+    setLensDistortion(0);
+    setLensEdgeCurvature(0);
+    setLensCaRedCyan(0);
+    setLensCaBlueYellow(0);
+    setLensVignette(0);
+    setGeometryShowBefore(false);
+  }, []);
+
   const resetGeometryDraft = useCallback((keepModes = false) => {
     setStraightenDeg(0);
     setStraightenDraft("0");
     setPendingCardinalTransform(null);
     setVerticalKeystone(0);
     setHorizontalKeystone(0);
+    setLensDistortion(0);
+    setLensEdgeCurvature(0);
+    setLensCaRedCyan(0);
+    setLensCaBlueYellow(0);
+    setLensVignette(0);
     setHorizonLine(null);
     setGeometryShowBefore(false);
     setGeometryError(null);
@@ -2872,23 +2895,36 @@ export default function App() {
     geometryProxySourceRef.current = null;
   }, [fileName, docVersion, resetGeometryDraft]);
 
+  const lensParams = useMemo<LensCorrectionParams>(
+    () => ({
+      distortion: lensDistortion,
+      edgeCurvature: lensEdgeCurvature,
+      caRedCyan: lensCaRedCyan,
+      caBlueYellow: lensCaBlueYellow,
+      vignette: lensVignette
+    }),
+    [lensDistortion, lensEdgeCurvature, lensCaRedCyan, lensCaBlueYellow, lensVignette]
+  );
   const committedGeoCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? null;
   const hasModifiedDewarp =
     dewarpEnabled &&
     Boolean(committedGeoCanvas) &&
     isDewarpQuadModified(dewarpQuad, committedGeoCanvas!.width, committedGeoCanvas!.height);
-  const hasGeometryDraft =
+  const hasRotatePerspectiveDraft =
     Boolean(fileName) &&
     (Math.abs(straightenDeg) > 1e-6 ||
       Math.abs(verticalKeystone) > 1e-6 ||
       Math.abs(horizontalKeystone) > 1e-6 ||
       hasModifiedDewarp);
+  const hasLensDraft = Boolean(fileName) && hasLensCorrection(lensParams);
+  const hasGeometryDraft = hasRotatePerspectiveDraft || hasLensDraft;
+  const showLensAlignmentGrid = lensShowGrid && activeEditSection === "lens";
   const showGeometryOverlay =
     workspace === "edit" &&
     !showResult &&
     Boolean(fileName) &&
     !geometryShowBefore &&
-    (hasGeometryDraft || dewarpEnabled || horizonMode);
+    (hasGeometryDraft || dewarpEnabled || horizonMode || showLensAlignmentGrid);
 
   const getGeometryWorker = useCallback((): Worker => {
     if (!geometryWorkerRef.current) {
@@ -2943,6 +2979,7 @@ export default function App() {
       outHeight: number,
       requestId: number,
       recycleBuffer?: ArrayBuffer | null,
+      lens?: LensCorrectionParams,
       retried = false
     ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> => {
       return new Promise((resolve, reject) => {
@@ -2971,6 +3008,7 @@ export default function App() {
                 outHeight,
                 retryId,
                 null,
+                lens,
                 true
               ).then(resolve, reject);
             } else {
@@ -2999,6 +3037,7 @@ export default function App() {
               dstToSrc,
               outWidth: outW,
               outHeight: outH,
+              ...(lens ? { lens } : {}),
               recycleBuffer: recycleBuffer!
             }
           : {
@@ -3008,7 +3047,8 @@ export default function App() {
               sourceKey,
               dstToSrc,
               outWidth: outW,
-              outHeight: outH
+              outHeight: outH,
+              ...(lens ? { lens } : {})
             };
         if (canRecycle) {
           worker.postMessage(payload, [recycleBuffer!]);
@@ -3099,7 +3139,8 @@ export default function App() {
         job.outWidth,
         job.outHeight,
         requestId,
-        passedRecycle
+        passedRecycle,
+        job.lens
       );
       if (job.epoch !== geometryPreviewEpochRef.current) {
         geometryPreviewRecycleBufRef.current = res.rgba;
@@ -3270,13 +3311,15 @@ export default function App() {
         const scaleX = sourceForGeo.width / Math.max(1, currentState.canvas.width);
         const scaleY = sourceForGeo.height / Math.max(1, currentState.canvas.height);
         const proxyQuad = dewarpEnabled && dewarpQuad ? scaleQuad(dewarpQuad, scaleX, scaleY) : null;
+        const activeLens = hasLensDraft ? lensParams : undefined;
         const composed = composeGeometryHomography(sourceForGeo.width, sourceForGeo.height, {
           straightenDeg,
           verticalKeystone,
           horizontalKeystone,
           dewarpEnabled,
           dewarpQuad: proxyQuad,
-          edgeFill
+          edgeFill,
+          lens: activeLens
         });
         if (!composed.valid) {
           setGeometryError(composed.error ?? "Invalid perspective corners.");
@@ -3284,7 +3327,7 @@ export default function App() {
         }
         setGeometryError(null);
 
-        const isPureAffine = isAffineHomography(composed.srcToDst);
+        const isPureAffine = isAffineHomography(composed.srcToDst) && !activeLens;
         if (isPureAffine || typeof Worker === "undefined") {
           // Cancel any stale projective worker preview before painting synchronously
           geometryPreviewEpochRef.current += 1;
@@ -3296,7 +3339,8 @@ export default function App() {
             composed.outHeight,
             {
               srcToDst: composed.srcToDst,
-              scratch: getGeometryPreviewScratch()
+              scratch: getGeometryPreviewScratch(),
+              lens: activeLens
             }
           );
           drawGeometryResultToPreview(
@@ -3308,13 +3352,14 @@ export default function App() {
           return;
         }
 
-        // Projective preview: coalesce in single-flight geometry worker
+        // Projective or optical lens preview: coalesce in single-flight geometry worker
         pendingGeometryPreviewRef.current = {
           sourceCanvas: sourceForGeo,
           sourceKey: geoSourceKey,
           dstToSrc: composed.dstToSrc,
           outWidth: composed.outWidth,
           outHeight: composed.outHeight,
+          lens: activeLens,
           baseWidth: currentState.canvas.width,
           baseHeight: currentState.canvas.height,
           epoch: geometryPreviewEpochRef.current
@@ -3342,6 +3387,8 @@ export default function App() {
     editMaskVersion,
     editShowBefore,
     hasGeometryDraft,
+    hasLensDraft,
+    lensParams,
     geometryShowBefore,
     straightenDeg,
     verticalKeystone,
@@ -6787,6 +6834,32 @@ export default function App() {
         ctx.strokeStyle = "#0b0f15";
         ctx.stroke();
       }
+    } else if (showLensAlignmentGrid) {
+      // Fine rectilinear alignment grid for optical lens distortion calibration
+      const cols = Math.max(6, Math.min(16, Math.round(cw / 72)));
+      const rows = Math.max(6, Math.min(16, Math.round(ch / 72)));
+      ctx.strokeStyle = gridColor;
+      ctx.lineWidth = Math.max(0.75, invScale);
+      ctx.beginPath();
+      for (let i = 1; i < cols; i++) {
+        const gx = (cw * i) / cols;
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, ch);
+      }
+      for (let j = 1; j < rows; j++) {
+        const gy = (ch * j) / rows;
+        ctx.moveTo(0, gy);
+        ctx.lineTo(cw, gy);
+      }
+      ctx.stroke();
+
+      ctx.strokeStyle = crossColor;
+      ctx.beginPath();
+      ctx.moveTo(cw / 2, 0);
+      ctx.lineTo(cw / 2, ch);
+      ctx.moveTo(0, ch / 2);
+      ctx.lineTo(cw, ch / 2);
+      ctx.stroke();
     } else if (hasGeometryDraft || horizonMode) {
       // Alignment grid over the canvas during live straighten/keystone/horizon leveling
       ctx.strokeStyle = gridColor;
@@ -7524,6 +7597,7 @@ export default function App() {
     editShowBefore,
     paintEditMaskOverlay,
     hasGeometryDraft,
+    showLensAlignmentGrid,
     dewarpEnabled,
     dewarpQuad,
     horizonMode,
@@ -11806,13 +11880,15 @@ export default function App() {
     const base = getCommittedCanvas();
     if (!base || !hasGeometryDraft || busy) return false;
 
+    const activeLens = hasLensDraft ? lensParams : undefined;
     const composed = composeGeometryHomography(base.width, base.height, {
       straightenDeg,
       verticalKeystone,
       horizontalKeystone,
       dewarpEnabled,
       dewarpQuad,
-      edgeFill
+      edgeFill,
+      lens: activeLens
     });
     if (!composed.valid) {
       setGeometryError(composed.error ?? "Invalid perspective corners.");
@@ -11827,20 +11903,20 @@ export default function App() {
     let warped: HTMLCanvasElement;
     let setBusyForWarp = false;
 
-    if (isAffineHomography(composed.srcToDst) || typeof Worker === "undefined") {
+    if ((isAffineHomography(composed.srcToDst) && !activeLens) || typeof Worker === "undefined") {
       warped = warpPerspectiveCanvas(
         base,
         composed.dstToSrc,
         composed.outWidth,
         composed.outHeight,
-        { srcToDst: composed.srcToDst }
+        { srcToDst: composed.srcToDst, lens: activeLens }
       );
     } else {
       setBusyForWarp = true;
       setBusy(true);
       setStatus("loading");
       setProgress(null);
-      setMessage("Applying geometry transform…");
+      setMessage(activeLens ? "Applying lens correction…" : "Applying geometry transform…");
       try {
         const applyKey = `apply:${sourceImageVersionRef.current}:${base.width}x${base.height}`;
         const reqId = ++geometryReqIdRef.current;
@@ -11851,7 +11927,9 @@ export default function App() {
           composed.dstToSrc,
           composed.outWidth,
           composed.outHeight,
-          reqId
+          reqId,
+          null,
+          activeLens
         );
         if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) {
           setBusy(false);
@@ -11885,6 +11963,9 @@ export default function App() {
     }
     if (hasModifiedDewarp) {
       parts.push("4-Corner Dewarp");
+    }
+    if (hasLensDraft) {
+      parts.push("Lens correction");
     }
     const opLabel = parts.length > 0 ? parts.join(" + ") : "Geometry transform";
 
@@ -15078,20 +15159,23 @@ export default function App() {
           )
         : base;
     if (hasGeometryPreview) {
+      const activeLens = hasLensDraft ? lensParams : undefined;
       const composed = composeGeometryHomography(output.width, output.height, {
         straightenDeg,
         verticalKeystone,
         horizontalKeystone,
         dewarpEnabled,
         dewarpQuad,
-        edgeFill
+        edgeFill,
+        lens: activeLens
       });
       if (composed.valid) {
         output = warpPerspectiveCanvas(
           output,
           composed.dstToSrc,
           composed.outWidth,
-          composed.outHeight
+          composed.outHeight,
+          { srcToDst: composed.srcToDst, lens: activeLens }
         );
       }
     }
@@ -15115,6 +15199,8 @@ export default function App() {
     dewarpEnabled,
     dewarpQuad,
     edgeFill,
+    hasLensDraft,
+    lensParams,
     redactRegions,
     redactStyle,
     redactStrength,
@@ -18582,7 +18668,7 @@ export default function App() {
                   >
                     <span className="insp-title">
                       Rotate &amp; Perspective
-                      {hasGeometryDraft && <span className="edit-unsaved-dot" style={{ display: "inline-block", marginLeft: 6 }} aria-hidden="true" />}
+                      {hasRotatePerspectiveDraft && <span className="edit-unsaved-dot" style={{ display: "inline-block", marginLeft: 6 }} aria-hidden="true" />}
                     </span>
                     <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "rotate" ? "▾" : "▸"}</span>
                   </button>
@@ -18811,6 +18897,221 @@ export default function App() {
                             Apply
                           </button>
                         </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.lens = el; }}>
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "lens"}
+                    onClick={() => toggleEditSection("lens")}
+                  >
+                    <span className="insp-title">
+                      Lens Correction
+                      {hasLensDraft && <span className="edit-unsaved-dot" style={{ display: "inline-block", marginLeft: 6 }} aria-hidden="true" />}
+                    </span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "lens" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "lens" && (
+                    <div className="accordion-body">
+                      <div className="lens-grid-toggle-row">
+                        <button
+                          type="button"
+                          className={`geo-toggle-btn lens-grid-toggle ${lensShowGrid ? "active" : ""}`}
+                          aria-pressed={lensShowGrid}
+                          disabled={!fileName || busy}
+                          onClick={() => setLensShowGrid(prev => !prev)}
+                        >
+                          Show Grid
+                        </button>
+                      </div>
+
+                      <label className="slider-field">
+                        <span title="Double-click to reset" onDoubleClick={() => setLensDistortion(0)}>
+                          Distortion
+                          <b className={lensDistortion !== 0 ? "changed" : ""}>{formatSignedValue(lensDistortion)}</b>
+                        </span>
+                        <input
+                          id="lens-distortion-slider"
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={lensDistortion}
+                          disabled={!fileName || busy}
+                          title="Double-click to reset"
+                          onChange={e => setLensDistortion(Number(e.target.value))}
+                          onDoubleClick={() => setLensDistortion(0)}
+                        />
+                      </label>
+
+                      <label className="slider-field">
+                        <span title="Double-click to reset" onDoubleClick={() => setLensEdgeCurvature(0)}>
+                          Edge Curvature
+                          <b className={lensEdgeCurvature !== 0 ? "changed" : ""}>{formatSignedValue(lensEdgeCurvature)}</b>
+                        </span>
+                        <input
+                          id="lens-curvature-slider"
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={lensEdgeCurvature}
+                          disabled={!fileName || busy}
+                          title="Double-click to reset"
+                          onChange={e => setLensEdgeCurvature(Number(e.target.value))}
+                          onDoubleClick={() => setLensEdgeCurvature(0)}
+                        />
+                      </label>
+
+                      <label className="slider-field">
+                        <span title="Double-click to reset" onDoubleClick={() => setLensCaRedCyan(0)}>
+                          Red / Cyan
+                          <b className={lensCaRedCyan !== 0 ? "changed" : ""}>{formatSignedValue(lensCaRedCyan)}</b>
+                        </span>
+                        <input
+                          id="lens-ca-red-cyan-slider"
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={lensCaRedCyan}
+                          disabled={!fileName || busy}
+                          title="Double-click to reset"
+                          onChange={e => setLensCaRedCyan(Number(e.target.value))}
+                          onDoubleClick={() => setLensCaRedCyan(0)}
+                        />
+                      </label>
+
+                      <label className="slider-field">
+                        <span title="Double-click to reset" onDoubleClick={() => setLensCaBlueYellow(0)}>
+                          Blue / Yellow
+                          <b className={lensCaBlueYellow !== 0 ? "changed" : ""}>{formatSignedValue(lensCaBlueYellow)}</b>
+                        </span>
+                        <input
+                          id="lens-ca-blue-yellow-slider"
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={lensCaBlueYellow}
+                          disabled={!fileName || busy}
+                          title="Double-click to reset"
+                          onChange={e => setLensCaBlueYellow(Number(e.target.value))}
+                          onDoubleClick={() => setLensCaBlueYellow(0)}
+                        />
+                      </label>
+
+                      <label className="slider-field">
+                        <span title="Double-click to reset" onDoubleClick={() => setLensVignette(0)}>
+                          Optical Vignette
+                          <b className={lensVignette !== 0 ? "changed" : ""}>{formatSignedValue(lensVignette)}</b>
+                        </span>
+                        <input
+                          id="lens-vignette-slider"
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={lensVignette}
+                          disabled={!fileName || busy}
+                          title="Double-click to reset"
+                          onChange={e => setLensVignette(Number(e.target.value))}
+                          onDoubleClick={() => setLensVignette(0)}
+                        />
+                      </label>
+
+                      <div className="slider-field">
+                        <span>Edge Fill</span>
+                        <div className="seg-toggle seg-toggle-3" role="group" aria-label="Lens Edge Fill mode">
+                          <button
+                            type="button"
+                            className={edgeFill === "auto-crop" ? "active" : ""}
+                            aria-pressed={edgeFill === "auto-crop"}
+                            disabled={!fileName || busy}
+                            onClick={() => setEdgeFill("auto-crop")}
+                          >
+                            Auto-crop
+                          </button>
+                          <button
+                            type="button"
+                            className={edgeFill === "ai-fill" ? "active" : ""}
+                            aria-pressed={edgeFill === "ai-fill"}
+                            disabled={!fileName || busy}
+                            onClick={() => setEdgeFill("ai-fill")}
+                          >
+                            AI Fill
+                          </button>
+                          <button
+                            type="button"
+                            className={edgeFill === "transparent" ? "active" : ""}
+                            aria-pressed={edgeFill === "transparent"}
+                            disabled={!fileName || busy}
+                            onClick={() => setEdgeFill("transparent")}
+                          >
+                            Transparent
+                          </button>
+                        </div>
+                        {edgeFill === "ai-fill" && hasGeometryDraft && (
+                          <div className="hint-text" role="status">
+                            AI Fill runs when you click Apply; direct Export leaves exposed corners transparent.
+                          </div>
+                        )}
+                      </div>
+
+                      {geometryError && (
+                        <div className="geo-error-note" role="alert">
+                          {geometryError}
+                        </div>
+                      )}
+
+                      <div className="geo-action-bar">
+                        <div className="geo-action-left">
+                          <button
+                            type="button"
+                            className={`subtle small-btn geo-before-btn ${geometryShowBefore ? "active" : ""}`}
+                            aria-pressed={geometryShowBefore}
+                            disabled={!fileName || busy || !hasGeometryDraft}
+                            onPointerDown={() => setGeometryShowBefore(true)}
+                            onPointerUp={() => setGeometryShowBefore(false)}
+                            onPointerLeave={() => setGeometryShowBefore(false)}
+                            onPointerCancel={() => setGeometryShowBefore(false)}
+                            onKeyDown={e => {
+                              if (e.key === " " || e.key === "Enter") {
+                                e.preventDefault();
+                                setGeometryShowBefore(true);
+                              }
+                            }}
+                            onKeyUp={e => {
+                              if (e.key === " " || e.key === "Enter") {
+                                e.preventDefault();
+                                setGeometryShowBefore(false);
+                              }
+                            }}
+                            onBlur={() => setGeometryShowBefore(false)}
+                          >
+                            Before
+                          </button>
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            disabled={!fileName || busy || !hasLensDraft}
+                            onClick={resetLensDraft}
+                          >
+                            Reset
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          className="primary small-btn"
+                          disabled={!fileName || busy || !hasGeometryDraft || Boolean(geometryError)}
+                          onClick={() => { void applyGeometry(); }}
+                        >
+                          Apply
+                        </button>
                       </div>
                     </div>
                   )}
@@ -19271,8 +19572,8 @@ export default function App() {
                                 <input type="range" min={-100} max={100} value={adj.tint} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("tint")} />
                               </label>
                               <label className="slider-field">
-                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("vignette")}>Vignette <b className={adj.vignette !== 0 ? "changed" : ""}>{adj.vignette}%</b></span>
-                                <input type="range" min={0} max={100} value={adj.vignette} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("vignette")} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("vignette")}>Vignette <b className={adj.vignette !== 0 ? "changed" : ""}>{formatSignedValue(adj.vignette)}%</b></span>
+                                <input type="range" min={-100} max={100} value={adj.vignette} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("vignette")} />
                               </label>
                               <label className="slider-field">
                                 <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("blur")}>Blur <b className={adj.blur !== 0 ? "changed" : ""}>{adj.blur}px</b></span>
