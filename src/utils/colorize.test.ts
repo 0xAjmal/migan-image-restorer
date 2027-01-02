@@ -2,15 +2,70 @@ import { describe, expect, it } from "vitest";
 import {
   applyColorizeAbToRgba,
   COLORIZE_INPUT_SIZE,
-  labToRgb,
+  linearToSrgb,
   prepareColorizeInput,
-  rgbToLab,
-  rgbToLabL
+  rgbToLabL,
+  srgbToLinear
 } from "./colorize";
 import { blendRestoredRgba } from "./faceRestore";
 
-describe("CIE LAB conversion", () => {
-  it("round-trips representative sRGB colors within 1 uint8 step", () => {
+const REF_XN = 0.95047;
+const REF_ZN = 1.08883;
+const REF_LAB_EPSILON = 216 / 24389;
+const REF_LAB_KAPPA = 24389 / 27;
+const REF_LAB_DELTA = 6 / 29;
+
+function refLabF(t: number): number {
+  return t > REF_LAB_EPSILON ? Math.cbrt(t) : (REF_LAB_KAPPA * t + 16) / 116;
+}
+
+function refLabFInv(t: number): number {
+  return t > REF_LAB_DELTA ? t * t * t : (116 * t - 16) / REF_LAB_KAPPA;
+}
+
+/** Test-only float CIE 1976 L*a*b* (D65) reference oracle for applyColorizeAbToRgba assertions. */
+function rgbToLab(r: number, g: number, b: number): [number, number, number] {
+  const rl = srgbToLinear(r / 255);
+  const gl = srgbToLinear(g / 255);
+  const bl = srgbToLinear(b / 255);
+
+  const x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / REF_XN;
+  const y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
+  const z = (0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl) / REF_ZN;
+
+  const fx = refLabF(x);
+  const fy = refLabF(y);
+  const fz = refLabF(z);
+
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+}
+
+/** Test-only float CIE 1976 L*a*b* -> sRGB reference oracle for applyColorizeAbToRgba assertions. */
+function labToRgb(L: number, a: number, b: number): [number, number, number] {
+  const fy = (L + 16) / 116;
+  const fx = fy + a / 500;
+  const fz = fy - b / 200;
+
+  const x = REF_XN * refLabFInv(fx);
+  const y = L > REF_LAB_KAPPA * REF_LAB_EPSILON ? fy * fy * fy : L / REF_LAB_KAPPA;
+  const z = REF_ZN * refLabFInv(fz);
+
+  const rl = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+  const gl = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
+  const bl = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+
+  return [
+    Math.round(linearToSrgb(rl) * 255),
+    Math.round(linearToSrgb(gl) * 255),
+    Math.round(linearToSrgb(bl) * 255)
+  ];
+}
+
+describe("rgbToLabL", () => {
+  it("computes CIE LAB L* luminance accurately across representative sRGB colors", () => {
+    expect(rgbToLabL(0, 0, 0)).toBeCloseTo(0, 6);
+    expect(rgbToLabL(255, 255, 255)).toBeCloseTo(100, 4);
+
     const samples: Array<[number, number, number]> = [
       [0, 0, 0],
       [255, 255, 255],
@@ -25,20 +80,8 @@ describe("CIE LAB conversion", () => {
     ];
 
     for (const [r, g, b] of samples) {
-      const [L, a, bStar] = rgbToLab(r, g, b);
-      const [rr, gg, bb] = labToRgb(L, a, bStar);
-      expect(Math.abs(rr - r)).toBeLessThanOrEqual(1);
-      expect(Math.abs(gg - g)).toBeLessThanOrEqual(1);
-      expect(Math.abs(bb - b)).toBeLessThanOrEqual(1);
-      expect(rgbToLabL(r, g, b)).toBeCloseTo(L, 6);
-    }
-  });
-
-  it("maps neutral grays to a* ≈ 0 and b* ≈ 0", () => {
-    for (const v of [0, 64, 128, 192, 255]) {
-      const [, a, b] = rgbToLab(v, v, v);
-      expect(Math.abs(a)).toBeLessThan(0.05);
-      expect(Math.abs(b)).toBeLessThan(0.05);
+      const [expectedL] = rgbToLab(r, g, b);
+      expect(rgbToLabL(r, g, b)).toBeCloseTo(expectedL, 6);
     }
   });
 });

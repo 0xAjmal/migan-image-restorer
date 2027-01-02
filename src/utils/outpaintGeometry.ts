@@ -1,12 +1,5 @@
-import type { Point } from "../types/document";
 import type { OutpaintBorders } from "./imageOps";
-import {
-  computeHandleHitRadius,
-  cursorForCropTarget,
-  DEFAULT_HANDLE_HIT_SCREEN_PX,
-  getCropHandlePositions,
-  type CropHandle
-} from "./cropGeometry";
+import { cursorForCropTarget, type CropHandle } from "./cropGeometry";
 
 export type OutpaintHandle = CropHandle;
 export type OutpaintHitTarget = OutpaintHandle | "move" | "outside";
@@ -25,13 +18,6 @@ export interface OutpaintOverlayBox {
   frame: { leftPct: number; topPct: number; widthPct: number; heightPct: number };
   source: { leftPct: number; topPct: number; widthPct: number; heightPct: number };
 }
-
-export const ZERO_OUTPAINT_BORDERS: OutpaintBorders = {
-  left: 0,
-  right: 0,
-  top: 0,
-  bottom: 0
-};
 
 export function hasOutpaintPadding(borders: OutpaintBorders): boolean {
   return borders.left + borders.right + borders.top + borders.bottom > 0;
@@ -209,80 +195,6 @@ export function resizeOutpaintBorders(
   if (moveBottom) bottom = activeV;
 
   return { borders: { left, right, top, bottom }, clamped: true };
-}
-
-const CORNER_HANDLES: readonly OutpaintHandle[] = ["nw", "ne", "se", "sw"];
-
-/**
- * Scale-aware hit testing for the 8-handle Outpaint frame and draggable source region.
- * Uses `computeHandleHitRadius` so handle hit targets stay at least 12 screen px wide
- * at any stage zoom level.
- */
-export function hitTestOutpaint(
-  point: Point,
-  canvasW: number,
-  canvasH: number,
-  srcW: number,
-  srcH: number,
-  borders: OutpaintBorders,
-  renderedScale: number,
-  screenHitWidth: number = DEFAULT_HANDLE_HIT_SCREEN_PX
-): OutpaintHitTarget {
-  if (canvasW <= 0 || canvasH <= 0) return "outside";
-
-  const frameRect = { x: 0, y: 0, w: canvasW, h: canvasH };
-  const r = computeHandleHitRadius(renderedScale, screenHitWidth);
-  const handles = getCropHandlePositions(frameRect);
-
-  // 1. Prioritize corners
-  let bestCorner: OutpaintHandle | null = null;
-  let bestCornerDistSq = Infinity;
-  for (const key of CORNER_HANDLES) {
-    const h = handles[key];
-    const dx = Math.abs(point.x - h.x);
-    const dy = Math.abs(point.y - h.y);
-    if (dx <= r && dy <= r) {
-      const distSq = dx * dx + dy * dy;
-      if (distSq < bestCornerDistSq) {
-        bestCornerDistSq = distSq;
-        bestCorner = key;
-      }
-    }
-  }
-  if (bestCorner) return bestCorner;
-
-  // 2. Check edges
-  const edgeCandidates: { target: OutpaintHandle; dist: number }[] = [];
-  if (point.x >= -r && point.x <= canvasW + r) {
-    const dTop = Math.abs(point.y);
-    if (dTop <= r) edgeCandidates.push({ target: "n", dist: dTop });
-    const dBottom = Math.abs(point.y - canvasH);
-    if (dBottom <= r) edgeCandidates.push({ target: "s", dist: dBottom });
-  }
-  if (point.y >= -r && point.y <= canvasH + r) {
-    const dLeft = Math.abs(point.x);
-    if (dLeft <= r) edgeCandidates.push({ target: "w", dist: dLeft });
-    const dRight = Math.abs(point.x - canvasW);
-    if (dRight <= r) edgeCandidates.push({ target: "e", dist: dRight });
-  }
-  if (edgeCandidates.length > 0) {
-    edgeCandidates.sort((a, b) => a.dist - b.dist);
-    return edgeCandidates[0].target;
-  }
-
-  // 3. Source image interior (only draggable when at least one border > 0)
-  const b = sanitizeOutpaintBorders(borders);
-  if (
-    hasOutpaintPadding(b) &&
-    point.x >= b.left &&
-    point.x <= b.left + srcW &&
-    point.y >= b.top &&
-    point.y <= b.top + srcH
-  ) {
-    return "move";
-  }
-
-  return "outside";
 }
 
 export function cursorForOutpaintTarget(target: OutpaintHitTarget, dragging = false): string {

@@ -83,14 +83,14 @@ describe("CollageWorkspace chrome and styling contracts", () => {
     expect(html).toContain("+ Add Images");
   });
 
-  it("keeps .gen-shortcut-badge at 10px monospace with --text-on-accent contrast", () => {
+  it("keeps .gen-shortcut-badge at 12px monospace with --text-on-accent contrast", () => {
     const css = readFileSync(resolve(__dirname, "style.css"), "utf8");
     const match = css.match(/\.gen-shortcut-badge\s*\{([^}]+)\}/);
     expect(match).not.toBeNull();
     const body = match![1];
     expect(body).toContain("color: var(--text-on-accent)");
-    expect(body).toContain("font: 600 10px 'DM Mono', monospace");
+    expect(body).toContain("font: 600 12px 'DM Mono', monospace");
     expect(body).not.toContain("var(--text-secondary)");
-    expect(body).not.toContain("font-size: 12px");
+    expect(body).not.toContain("font-size:");
   });
 });
