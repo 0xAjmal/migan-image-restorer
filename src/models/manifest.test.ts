@@ -42,6 +42,14 @@ describe("model manifest", () => {
 
       expect(typeof entry.sha256, `${key}.sha256`).toBe("string");
       expect(entry.sha256, `${key}.sha256 format`).toMatch(SHA256_HEX_RE);
+
+      if ("remoteOnly" in entry && entry.remoteOnly !== undefined) {
+        expect(typeof entry.remoteOnly, `${key}.remoteOnly`).toBe("boolean");
+      }
     }
+
+    expect(manifest.dl2TextEncoder.remoteOnly).toBe(true);
+    expect(manifest.dl2Transformer.remoteOnly).toBe(true);
+    expect(manifest.dl2VaeDecoder.remoteOnly).toBe(true);
   });
 });

@@ -80,12 +80,18 @@ export async function fetchModels({
   await mkdir(outDir, { recursive: true });
 
   for (const [key, entry] of Object.entries(manifest)) {
-    const { localFile, url, sha256 } = entry;
+    const { localFile, url, sha256, remoteOnly } = entry;
     if (!localFile || path.basename(localFile) !== localFile) {
       throw new Error(`Invalid localFile for model "${key}": ${localFile}`);
     }
 
     const destPath = path.join(outDir, localFile);
+
+    if (remoteOnly === true) {
+      await safeUnlink(destPath);
+      console.log(`[skip] ${localFile} (remoteOnly)`);
+      continue;
+    }
 
     if (await fileExists(destPath)) {
       const existingDigest = await sha256File(destPath);

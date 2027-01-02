@@ -1,4 +1,7 @@
+import { crc32 as computeCrc32, uint8ToBase64 } from "./binaryEncoding";
 import type { ExportFormat } from "./exportImage";
+
+export { computeCrc32 };
 
 export type MetadataPolicy = "strip_gps" | "preserve_all" | "strip_all";
 
@@ -88,27 +91,6 @@ const TIFF_TYPE_SIZES: Record<number, number> = {
   11: 4, // FLOAT
   12: 8 // DOUBLE
 };
-
-// CRC-32 lookup table (IEEE 802.3 polynomial 0xEDB88320)
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-export function computeCrc32(bytes: Uint8Array, start = 0, end = bytes.length): number {
-  let c = 0xffffffff;
-  for (let i = start; i < end; i++) {
-    c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
 
 function readU16BE(bytes: Uint8Array, offset: number): number {
   return (bytes[offset] << 8) | bytes[offset + 1];
@@ -2127,16 +2109,6 @@ export function compactMetadataForPersistence(
     totalBytes: total,
     truncated: truncated || undefined
   };
-}
-
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...chunk);
-  }
-  return btoa(binary);
 }
 
 function base64ToUint8(b64: string): Uint8Array {
