@@ -33,6 +33,7 @@ jobs:
       - run: npm run audit
       - run: npm test
       - run: npm run check:css
+      - run: npm run check:target-size
       - run: npm run check:contrast
       - run: npm run build
       - name: Run benchmark smoke check (Node 22)
@@ -55,6 +56,16 @@ jobs:
       - name: Fetch and verify pinned ONNX models for same-origin hosting
         run: npm run fetch-models
       - run: npm run build
+      - name: Enforce GitHub Pages dist/ size budget (<= 950 MB)
+        run: |
+          MAX_BYTES=950000000
+          DIST_BYTES=$(du -sb dist | awk '{print $1}')
+          DIST_MB=$(awk -v b="$DIST_BYTES" 'BEGIN { printf "%.2f", b / 1000000 }')
+          echo "dist/ uncompressed size: ${DIST_BYTES} bytes (${DIST_MB} MB / limit 950.00 MB)"
+          if [ "$DIST_BYTES" -gt "$MAX_BYTES" ]; then
+            echo "::error::dist/ exceeds the 950 MB GitHub Pages budget (${DIST_BYTES} > ${MAX_BYTES} bytes)."
+            exit 1
+          fi
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: dist

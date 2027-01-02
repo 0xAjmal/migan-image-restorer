@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   parseSvgLength,
   parseSvgViewBox,
@@ -6,7 +6,81 @@ import {
   sanitizeSvgMarkup
 } from "./svgSanitizer";
 
+interface MockAttr {
+  name: string;
+  localName: string;
+  namespaceURI: string | null;
+  value: string;
+}
+
+class MockElement {
+  localName: string;
+  attributes: MockAttr[];
+  children: MockElement[];
+  textContent: string | null = null;
+  parent: MockElement | null = null;
+  removedNS: Array<{ ns: string; localName: string }> = [];
+
+  constructor(localName: string, attributes: MockAttr[] = [], children: MockElement[] = []) {
+    this.localName = localName;
+    this.attributes = attributes.map((a) => ({ ...a }));
+    this.children = children;
+    for (const child of this.children) {
+      child.parent = this;
+    }
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.find((a) => a.name === name)?.value ?? null;
+  }
+
+  setAttribute(name: string, value: string): void {
+    const existing = this.attributes.find((a) => a.name === name);
+    if (existing) {
+      existing.value = value;
+    } else {
+      const colonIdx = name.lastIndexOf(":");
+      this.attributes.push({
+        name,
+        localName: colonIdx >= 0 ? name.slice(colonIdx + 1) : name,
+        namespaceURI: null,
+        value
+      });
+    }
+  }
+
+  removeAttribute(name: string): void {
+    this.attributes = this.attributes.filter((a) => a.name !== name);
+  }
+
+  removeAttributeNS(ns: string | null, localName: string): void {
+    if (ns) {
+      this.removedNS.push({ ns, localName });
+    }
+    this.attributes = this.attributes.filter(
+      (a) => !(a.namespaceURI === ns && a.localName === localName)
+    );
+  }
+
+  remove(): void {
+    if (!this.parent) return;
+    this.parent.children = this.parent.children.filter((c) => c !== this);
+    this.parent = null;
+  }
+
+  serialize(): string {
+    const attrs = this.attributes.map((a) => ` ${a.name}="${a.value}"`).join("");
+    if (this.children.length === 0) {
+      return `<${this.localName}${attrs}/>`;
+    }
+    return `<${this.localName}${attrs}>${this.children.map((c) => c.serialize()).join("")}</${this.localName}>`;
+  }
+}
+
 describe("svgSanitizer", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
   it("strips script elements, inline event handlers, and javascript: URLs", () => {
     const malicious = `
       <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
@@ -100,5 +174,137 @@ describe("svgSanitizer", () => {
     );
     expect(mathRes.sanitizedSvg).not.toMatch(/<math\b/i);
     expect(mathRes.strippedCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it("strips custom-prefixed XLink URL attributes on <a> and <use> in string fallback while preserving safe #id fragments", () => {
+    const anchorUnsafe = sanitizeSvgMarkup(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink" width="100" height="100"><a x:href="https://example.invalid/inert-marker"><rect width="10" height="10"/></a></svg>'
+    );
+    expect(anchorUnsafe.sanitizedSvg).not.toContain("example.invalid/inert-marker");
+    expect(anchorUnsafe.strippedCount).toBeGreaterThanOrEqual(1);
+
+    const anchorMixed = sanitizeSvgMarkup(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink" width="100" height="100"><a href="#safe" x:href="https://example.invalid/inert-marker"><rect width="10" height="10"/></a></svg>'
+    );
+    expect(anchorMixed.sanitizedSvg).not.toContain("example.invalid/inert-marker");
+    expect(anchorMixed.sanitizedSvg).toContain('href="#safe"');
+    expect(anchorMixed.strippedCount).toBeGreaterThanOrEqual(1);
+
+    const useMixed = sanitizeSvgMarkup(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink" width="100" height="100"><defs><circle id="safe" r="5"/></defs><use href="#safe" x:href="https://example.invalid/inert-marker"/></svg>'
+    );
+    expect(useMixed.sanitizedSvg).not.toContain("example.invalid/inert-marker");
+    expect(useMixed.sanitizedSvg).not.toMatch(/<use\b/i);
+    expect(useMixed.strippedCount).toBeGreaterThanOrEqual(1);
+
+    const safeFragments = sanitizeSvgMarkup(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink" width="100" height="100"><defs><circle id="safe" r="5"/></defs><a x:href="#safe"><rect width="10" height="10"/></a><use href="#safe" x:href="#safe"/></svg>'
+    );
+    expect(safeFragments.sanitizedSvg).toContain('x:href="#safe"');
+    expect(safeFragments.sanitizedSvg).toMatch(/<use\b[^>]*href="#safe"[^>]*x:href="#safe"/i);
+    expect(safeFragments.strippedCount).toBe(0);
+  });
+
+  it("strips custom-prefixed XLink URL attributes on <a> and <use> in DOMParser path using localName and removeAttributeNS", () => {
+    const XLINK_NS = "http://www.w3.org/1999/xlink";
+    const stubDom = (root: MockElement) => {
+      vi.stubGlobal(
+        "DOMParser",
+        class {
+          parseFromString() {
+            return {
+              documentElement: root,
+              querySelector: () => null
+            };
+          }
+        }
+      );
+      vi.stubGlobal(
+        "XMLSerializer",
+        class {
+          serializeToString(node: MockElement) {
+            return node.serialize();
+          }
+        }
+      );
+    };
+
+    const unsafeAnchor = new MockElement(
+      "a",
+      [
+        {
+          name: "href",
+          localName: "href",
+          namespaceURI: null,
+          value: "#safe"
+        },
+        {
+          name: "x:href",
+          localName: "href",
+          namespaceURI: XLINK_NS,
+          value: "https://example.invalid/inert-marker"
+        }
+      ],
+      [new MockElement("rect")]
+    );
+    const unsafeUse = new MockElement("use", [
+      {
+        name: "href",
+        localName: "href",
+        namespaceURI: null,
+        value: "#safe"
+      },
+      {
+        name: "x:href",
+        localName: "href",
+        namespaceURI: XLINK_NS,
+        value: "https://example.invalid/inert-marker"
+      }
+    ]);
+    const safeAnchor = new MockElement("a", [
+      {
+        name: "x:href",
+        localName: "href",
+        namespaceURI: XLINK_NS,
+        value: "#safe"
+      }
+    ]);
+    const safeUse = new MockElement("use", [
+      {
+        name: "href",
+        localName: "href",
+        namespaceURI: null,
+        value: "#safe"
+      },
+      {
+        name: "x:href",
+        localName: "href",
+        namespaceURI: XLINK_NS,
+        value: "#also-safe"
+      }
+    ]);
+
+    const root = new MockElement(
+      "svg",
+      [
+        { name: "xmlns", localName: "xmlns", namespaceURI: null, value: "http://www.w3.org/2000/svg" },
+        { name: "xmlns:x", localName: "x", namespaceURI: null, value: XLINK_NS },
+        { name: "width", localName: "width", namespaceURI: null, value: "100" },
+        { name: "height", localName: "height", namespaceURI: null, value: "100" }
+      ],
+      [unsafeAnchor, unsafeUse, safeAnchor, safeUse]
+    );
+    stubDom(root);
+
+    const res = sanitizeSvgMarkup("<svg/>");
+    expect(res.sanitizedSvg).not.toContain("example.invalid/inert-marker");
+    expect(res.strippedCount).toBe(2);
+    expect(unsafeAnchor.removedNS).toEqual([{ ns: XLINK_NS, localName: "href" }]);
+    expect(unsafeAnchor.getAttribute("href")).toBe("#safe");
+    expect(root.children).not.toContain(unsafeUse);
+    expect(root.children).toContain(safeAnchor);
+    expect(root.children).toContain(safeUse);
+    expect(res.sanitizedSvg).toContain('x:href="#safe"');
+    expect(res.sanitizedSvg).toContain('x:href="#also-safe"');
   });
 });

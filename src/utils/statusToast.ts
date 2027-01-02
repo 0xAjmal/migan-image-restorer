@@ -64,7 +64,12 @@ export function getStatusToastTimingModeAnnouncement(mode: StatusToastTimingMode
   return "Notifications set to auto-dismiss after 5 seconds.";
 }
 
-export function shouldShowStatusToast(message: string, showStatusLine: boolean): boolean {
+export function shouldShowStatusToast(
+  message: string,
+  showStatusLine: boolean,
+  showToast = true
+): boolean {
+  if (!showToast) return false;
   if (showStatusLine) return false;
   const trimmed = message.trim();
   if (!trimmed) return false;

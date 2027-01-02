@@ -49,6 +49,9 @@ const VALID_TOOLS = new Set<EditorTool>([
   "colorRange",
   "clone",
   "heal",
+  "dodge",
+  "burn",
+  "sponge",
   "dustScratch",
   "hand"
 ]);
@@ -87,6 +90,9 @@ const SLUG_ALIASES: Record<string, RouteCommand> = {
   "dust-scratches": { workspace: "restore", tool: "dustScratch" },
   clone: { workspace: "restore", tool: "clone" },
   heal: { workspace: "restore", tool: "heal" },
+  dodge: { workspace: "restore", tool: "dodge" },
+  burn: { workspace: "restore", tool: "burn" },
+  sponge: { workspace: "restore", tool: "sponge" },
   edit: { workspace: "edit" },
   crop: { workspace: "edit", editSection: "crop" },
   resize: { workspace: "edit", editSection: "resize" },
@@ -124,7 +130,7 @@ const SLUG_ALIASES: Record<string, RouteCommand> = {
   generate: { workspace: "generate" },
   txt2img: { workspace: "generate" },
   "text-to-image": { workspace: "generate" },
-  nitro: { workspace: "generate" },
+  dreamlite2: { workspace: "generate" },
   batch: { workspace: "batch" },
   collage: { workspace: "collage" },
   "contact-sheet": { workspace: "collage" }
@@ -283,7 +289,7 @@ export function getSeoMetaForState(state: {
   }
   if (state.workspace === "generate") {
     return {
-      title: `Text-to-Image Generator (MiniT2I & Nitro-E) — ${APP_BRAND_NAME}`,
+      title: `Text-to-Image Generator (MiniT2I & DreamLite2) — ${APP_BRAND_NAME}`,
       description: "Generate 512×512 images from text prompts privately in your browser with local WebGPU and WASM."
     };
   }

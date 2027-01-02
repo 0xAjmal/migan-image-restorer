@@ -1,3 +1,4 @@
+import { throwIfAborted } from "./abortError";
 import { MARKETPLACE_CANVAS_PRESETS } from "./cutout";
 import type { AvifEncodingSpeed } from "./avifEncoder";
 import { encodeCanvas, formatBytes, type ExportFormat } from "./exportImage";
@@ -319,25 +320,45 @@ export interface ExportImagePackResult {
   summaryNote: string;
 }
 
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw createAbortError();
-  }
-}
-
 function disposeCanvas(canvas: HTMLCanvasElement, sourceCanvas: HTMLCanvasElement): void {
   if (canvas === sourceCanvas) return;
   canvas.width = 0;
   canvas.height = 0;
+}
+
+export interface OrientedPresetDimensions {
+  w?: number;
+  h?: number;
+  physicalWidth?: number;
+  physicalHeight?: number;
+}
+
+export function resolveOrientedPresetDimensions(
+  preset: ExportPresetDefinition,
+  sourceWidth: number,
+  sourceHeight: number
+): OrientedPresetDimensions {
+  const shouldSwap =
+    preset.category === "print" &&
+    Number.isFinite(sourceWidth) &&
+    Number.isFinite(sourceHeight) &&
+    sourceWidth > 0 &&
+    sourceHeight > 0 &&
+    sourceWidth > sourceHeight;
+  if (shouldSwap) {
+    return {
+      w: preset.h,
+      h: preset.w,
+      physicalWidth: preset.physicalHeight,
+      physicalHeight: preset.physicalWidth
+    };
+  }
+  return {
+    w: preset.w,
+    h: preset.h,
+    physicalWidth: preset.physicalWidth,
+    physicalHeight: preset.physicalHeight
+  };
 }
 
 export function buildPresetVariant(
