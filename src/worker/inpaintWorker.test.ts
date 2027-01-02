@@ -1336,6 +1336,93 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(postedMessages.some(m => m.requestId === 106 && m.type === "error")).toBe(true);
   });
 
+  it("decodes hover previews at native mask resolution and materializes exact full-resolution masks from cached logits without re-running ONNX", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const w = 1024;
+    const h = 512;
+
+    await dispatch({
+      type: "segmentEncode",
+      requestId: 150,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 7,
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+
+    // Hover preview decode capped at 256px longest edge
+    await dispatch({
+      type: "segmentDecode",
+      requestId: 151,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 7,
+      points: [{ x: 512, y: 256, label: 1 }],
+      previewMode: true,
+      maxDecodeDim: 256
+    });
+
+    const previewMsg = postedMessages.find(m => m.requestId === 151 && m.type === "segmentDecoded");
+    expect(previewMsg).toBeDefined();
+    expect(previewMsg!.isPreview).toBe(true);
+    const previewPatch = previewMsg!.patch as { rect: { x: number; y: number; w: number; h: number }; data: ArrayBuffer };
+    const destRect = previewMsg!.destRect as { x: number; y: number; w: number; h: number };
+    expect(previewPatch).not.toBeNull();
+    expect(previewPatch.rect.w).toBeLessThanOrEqual(256);
+    expect(previewPatch.rect.h).toBeLessThanOrEqual(128);
+    expect(destRect.w).toBeGreaterThan(previewPatch.rect.w);
+
+    const decSession = createdSessions.find(s => s.id.includes("samDecoder"))!;
+    expect(decSession.run).toHaveBeenCalledTimes(1);
+
+    // Materialize full resolution from cached logit plane — must NOT re-run ONNX decoder
+    await dispatch({
+      type: "segmentMaterialize",
+      requestId: 152,
+      imageVersion: 7,
+      decodeId: previewMsg!.decodeId
+    });
+    const matMsg = postedMessages.find(m => m.requestId === 152 && m.type === "segmentDecoded");
+    expect(matMsg).toBeDefined();
+    expect(matMsg!.isPreview).toBe(false);
+    expect(decSession.run).toHaveBeenCalledTimes(1);
+
+    const matPatch = matMsg!.patch as { rect: { x: number; y: number; w: number; h: number }; data: ArrayBuffer };
+    expect(matPatch).not.toBeNull();
+
+    // Verify bit-for-bit parity with direct full-resolution segmentDecode
+    await dispatch({
+      type: "segmentDecode",
+      requestId: 153,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      imageVersion: 7,
+      points: [{ x: 512, y: 256, label: 1 }]
+    });
+    const fullMsg = postedMessages.find(m => m.requestId === 153 && m.type === "segmentDecoded");
+    expect(fullMsg).toBeDefined();
+    expect(fullMsg!.isPreview).toBe(false);
+    expect(decSession.run).toHaveBeenCalledTimes(2);
+
+    const fullPatch = fullMsg!.patch as { rect: { x: number; y: number; w: number; h: number }; data: ArrayBuffer };
+    expect(matPatch.rect).toEqual(fullPatch.rect);
+    expect(new Uint8Array(matPatch.data)).toEqual(new Uint8Array(fullPatch.data));
+
+    // Clearing embedding also disposes cached logit plane
+    await dispatch({ type: "clearSegmentEmbedding", requestId: 154 });
+    await workerSelf.onmessage!({
+      data: {
+        type: "segmentMaterialize",
+        requestId: 155,
+        imageVersion: 7,
+        decodeId: fullMsg!.decodeId
+      }
+    } as MessageEvent);
+    expect(postedMessages.some(m => m.requestId === 155 && m.type === "error")).toBe(true);
+  });
+
   it("disposes ONNX tensors cleanly when an in-flight segmentEncode is cancelled", async () => {
     await loadWorker({ webgpuAvailable: true });
     const w = 64;

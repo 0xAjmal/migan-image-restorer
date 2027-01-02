@@ -1,14 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
   computeSamResizeGeometry,
+  computeSegmentHoverDeadbandPx,
+  computeSegmentPreviewDimensions,
   decodeSamLogitsToMaskPatch,
+  decodeSamLogitsToPreviewPatch,
   preprocessRgbaForSam,
   preprocessRgbaForSam2,
   SAM_IMAGE_MEAN,
   SAM_IMAGE_STD,
+  SAM_MASK_SIZE,
   scalePromptPointsForSam,
+  SEGMENT_HOVER_MAX_DEADBAND_PX,
   selectBestMaskIndex,
-  selectBestSamMaskIndex
+  selectBestSamMaskIndex,
+  shouldTriggerSegmentHoverDecode
 } from "./segmentMask";
 
 describe("computeSamResizeGeometry", () => {
@@ -455,5 +461,141 @@ describe("selectBestSamMaskIndex", () => {
       64
     );
     expect(best).toBe(1);
+  });
+});
+
+describe("decodeSamLogitsToPreviewPatch", () => {
+  it("computes aspect-preserving preview dimensions capped at SAM_MASK_SIZE without upscaling", () => {
+    expect(computeSegmentPreviewDimensions(3840, 2160)).toEqual({
+      width: 256,
+      height: 144,
+      isDownscaled: true
+    });
+    expect(computeSegmentPreviewDimensions(6000, 4000)).toEqual({
+      width: 256,
+      height: 171,
+      isDownscaled: true
+    });
+    expect(computeSegmentPreviewDimensions(1000, 2000)).toEqual({
+      width: 128,
+      height: 256,
+      isDownscaled: true
+    });
+    expect(computeSegmentPreviewDimensions(192, 128)).toEqual({
+      width: 192,
+      height: 128,
+      isDownscaled: false
+    });
+    expect(computeSegmentPreviewDimensions(0, 100)).toEqual({
+      width: 0,
+      height: 0,
+      isDownscaled: false
+    });
+  });
+
+  it("decodes a 4K object at native 256x144 preview resolution and maps destRect to full 4K coordinates", () => {
+    const targetW = 3840;
+    const targetH = 2160;
+    const maskW = SAM_MASK_SIZE;
+    const maskH = SAM_MASK_SIZE;
+    const { resizedW, resizedH } = computeSamResizeGeometry(targetW, targetH, 1024);
+    const predMasks = new Float32Array(maskW * maskH).fill(-4);
+
+    for (let y = 52; y < 92; y++) {
+      for (let x = 92; x < 164; x++) {
+        predMasks[y * maskW + x] = 3.5;
+      }
+    }
+
+    const preview = decodeSamLogitsToPreviewPatch(
+      predMasks,
+      0,
+      maskW,
+      maskH,
+      resizedW,
+      resizedH,
+      targetW,
+      targetH
+    );
+    expect(preview).not.toBeNull();
+    expect(preview!.isPreview).toBe(true);
+    expect(preview!.previewWidth).toBe(256);
+    expect(preview!.previewHeight).toBe(144);
+    expect(preview!.patch.rect.w).toBeLessThanOrEqual(256);
+    expect(preview!.patch.rect.h).toBeLessThanOrEqual(144);
+    expect(preview!.patch.data.length).toBe(preview!.patch.rect.w * preview!.patch.rect.h);
+
+    // Destination rect should project accurately into full 3840x2160 coordinates
+    const full = decodeSamLogitsToMaskPatch(
+      predMasks,
+      0,
+      maskW,
+      maskH,
+      resizedW,
+      resizedH,
+      targetW,
+      targetH
+    );
+    expect(full).not.toBeNull();
+    expect(Math.abs(preview!.destRect.x - full!.rect.x)).toBeLessThanOrEqual(20);
+    expect(Math.abs(preview!.destRect.y - full!.rect.y)).toBeLessThanOrEqual(20);
+    expect(Math.abs(preview!.destRect.w - full!.rect.w)).toBeLessThanOrEqual(40);
+    expect(Math.abs(preview!.destRect.h - full!.rect.h)).toBeLessThanOrEqual(40);
+  });
+
+  it("returns isPreview=false when target dimensions are already within maxDim", () => {
+    const maskW = 16;
+    const maskH = 16;
+    const predMasks = new Float32Array(maskW * maskH).fill(-3);
+    predMasks[4 * maskW + 4] = 5;
+    predMasks[4 * maskW + 5] = 5;
+
+    const result = decodeSamLogitsToPreviewPatch(predMasks, 0, maskW, maskH, 64, 64, 128, 128, 256, 0, 64);
+    expect(result).not.toBeNull();
+    expect(result!.isPreview).toBe(false);
+    expect(result!.destRect).toEqual(result!.patch.rect);
+  });
+
+  it("returns null when no logits exceed threshold", () => {
+    const predMasks = new Float32Array(16 * 16).fill(-2);
+    expect(
+      decodeSamLogitsToPreviewPatch(predMasks, 0, 16, 16, 64, 64, 3840, 2160, 256, 0, 64)
+    ).toBeNull();
+  });
+});
+
+describe("shouldTriggerSegmentHoverDecode", () => {
+  it("always triggers on initial hover (lastPt is null) and gates sub-deadband jitter", () => {
+    expect(shouldTriggerSegmentHoverDecode({ x: 100, y: 100 }, null, 3840, 2160)).toBe(true);
+
+    const deadband4k = computeSegmentHoverDeadbandPx(3840, 2160);
+    expect(deadband4k).toBeGreaterThanOrEqual(2);
+    expect(deadband4k).toBeLessThanOrEqual(SEGMENT_HOVER_MAX_DEADBAND_PX);
+    // Must remain strictly below the 6px click-to-lock radius
+    expect(deadband4k).toBeLessThan(6);
+
+    // Sub-deadband jitter is suppressed
+    expect(shouldTriggerSegmentHoverDecode({ x: 101, y: 101 }, { x: 100, y: 100 }, 3840, 2160)).toBe(false);
+    expect(
+      shouldTriggerSegmentHoverDecode({ x: 100 + deadband4k - 0.1, y: 100 }, { x: 100, y: 100 }, 3840, 2160)
+    ).toBe(false);
+
+    // Movement at or above deadband triggers decode
+    expect(
+      shouldTriggerSegmentHoverDecode({ x: 100 + deadband4k, y: 100 }, { x: 100, y: 100 }, 3840, 2160)
+    ).toBe(true);
+  });
+
+  it("keeps deadband strictly below 6px across 256px, 1024px, 4K, and 24MP images", () => {
+    for (const [w, h] of [
+      [256, 256],
+      [1024, 768],
+      [3840, 2160],
+      [6000, 4000]
+    ]) {
+      const db = computeSegmentHoverDeadbandPx(w, h);
+      expect(db).toBeGreaterThanOrEqual(2);
+      expect(db).toBeLessThan(6);
+    }
   });
 });
