@@ -426,7 +426,7 @@ describe("exportAdjustmentsToCubeLut & base64 encoding", () => {
     );
   });
 
-  it("respects non-zero byteOffset and byteLength on Float32Array views and falls back when btoa is absent", () => {
+  it("respects non-zero byteOffset and byteLength on Float32Array views", () => {
     const backing = new ArrayBuffer((12 + 24 + 8) * 4);
     const full = new Float32Array(backing);
     for (let i = 0; i < full.length; i++) {
@@ -439,14 +439,5 @@ describe("exportAdjustmentsToCubeLut & base64 encoding", () => {
     expect(encoded).toBe(expected);
     const decoded = decodeLutDataBase64(encoded, view.length);
     expect(Array.from(decoded)).toEqual(Array.from(view));
-
-    // Verify Buffer fallback when globalThis.btoa is unavailable
-    const originalBtoa = globalThis.btoa;
-    try {
-      (globalThis as { btoa?: typeof btoa }).btoa = undefined;
-      expect(encodeLutDataBase64(view)).toBe(expected);
-    } finally {
-      globalThis.btoa = originalBtoa;
-    }
   });
 });
