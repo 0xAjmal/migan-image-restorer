@@ -10,6 +10,7 @@ import { HiddenFileInput } from "./components/HiddenFileInput";
 import { HistogramView } from "./components/HistogramView";
 import { HslPanel } from "./components/HslPanel";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
+import { InspectorActions } from "./components/InspectorActions";
 import { MetadataInspector } from "./components/MetadataInspector";
 import {
   ModelCachePopover,
@@ -18399,7 +18400,7 @@ export default function App() {
                 )}
                 </div>
 
-                <div className="insp-actions">
+                <InspectorActions>
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : isRetouchEditorTool(tool) ? (
@@ -18416,7 +18417,7 @@ export default function App() {
                       </button>
                     </>
                   )}
-                </div>
+                </InspectorActions>
               </>
             )}
 
@@ -20529,7 +20530,7 @@ export default function App() {
                 </div>
                 </div>
                 {showEditColorChrome && (
-                  <div className="insp-actions edit-insp-actions">
+                  <InspectorActions className="edit-insp-actions">
                     {hasUncommittedAdj && (
                       <div className="edit-unsaved-status" role="status" aria-live="polite">
                         <span className="edit-unsaved-dot" aria-hidden="true" />
@@ -20557,7 +20558,7 @@ export default function App() {
                         Apply
                       </button>
                     </div>
-                  </div>
+                  </InspectorActions>
                 )}
               </>
             )}
@@ -20651,7 +20652,7 @@ export default function App() {
                 </div>
                 </div>
 
-                <div className="insp-actions">
+                <InspectorActions>
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
@@ -20666,7 +20667,7 @@ export default function App() {
                       </button>
                     </>
                   )}
-                </div>
+                </InspectorActions>
               </>
               );
             })()}
@@ -21238,7 +21239,7 @@ export default function App() {
                 </div>
                 </div>
 
-                <div className="insp-actions">
+                <InspectorActions>
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : enhanceMode === "lens_blur" && !depthMapReady ? (
@@ -21301,7 +21302,7 @@ export default function App() {
                       </button>
                     </>
                   )}
-                </div>
+                </InspectorActions>
               </>
             )}
 
@@ -22347,7 +22348,7 @@ export default function App() {
                 )}
                 </div>
 
-                <div className="insp-actions">
+                <InspectorActions>
                   {cutoutActive && !showResult && (
                     <div className="cutout-action-row">
                       <button
@@ -22381,7 +22382,7 @@ export default function App() {
                       </button>
                     </>
                   )}
-                </div>
+                </InspectorActions>
               </>
             )}
           </aside>

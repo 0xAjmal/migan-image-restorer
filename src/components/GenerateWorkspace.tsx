@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { InspectorActions } from "./InspectorActions";
 import type { WorkspaceTab } from "../types/document";
 import type { InferenceEngine } from "../types/inference";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
@@ -1406,7 +1407,7 @@ export function GenerateWorkspace({
           </div>
         </div>
 
-        <div className="insp-actions">
+        <InspectorActions>
           {running ? (
             <button type="button" className="subtle" onClick={handleCancel}>
               Cancel Generation
@@ -1418,7 +1419,7 @@ export function GenerateWorkspace({
               <span className="gen-shortcut-badge">{submitShortcutLabel}</span>
             </button>
           )}
-        </div>
+        </InspectorActions>
       </aside>
     </div>
   );
