@@ -1,4 +1,5 @@
 import type { LibRawSettings } from "libraw-wasm";
+import { createAbortError } from "../utils/abortError";
 
 export type RawWhiteBalanceMode = "camera" | "auto" | "daylight";
 export type RawColorSpace = "srgb" | "display-p3" | "adobe-rgb";
@@ -47,15 +48,6 @@ export class RawOversizedError extends Error {
     this.sourceHeight = sourceHeight;
     this.bitDepth = bitDepth;
   }
-}
-
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
 }
 
 export function buildLibRawSettings(options: RawDevelopOptions): LibRawSettings {

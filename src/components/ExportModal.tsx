@@ -8,6 +8,7 @@ import {
 } from "../utils/avifEncoder";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
 import {
+  DEFAULT_SPLIT_PCT,
   MAX_SPLIT_PCT,
   MIN_SPLIT_PCT,
   clampSplitPercent,
@@ -110,6 +111,178 @@ interface CachedExport {
 
 const PRESET_CATEGORIES: ReadonlyArray<ExportPresetCategory> = ["digital", "print", "id"];
 
+export const SPLIT_COMMIT_DEBOUNCE_MS = 150;
+
+export function resolveEffectiveSplitPct(
+  layout: ComparisonLayout,
+  committedSplitPct: number
+): number {
+  return layout === "split" ? committedSplitPct : DEFAULT_SPLIT_PCT;
+}
+
+export interface ComparisonCompositionInputs {
+  originalCanvas: HTMLCanvasElement;
+  sourceCanvas: HTMLCanvasElement;
+  layout: ComparisonLayout;
+  splitPct: number;
+  showLabels: boolean;
+  bgColor: string;
+}
+
+export function areComparisonInputsEqual(
+  a: ComparisonCompositionInputs | null,
+  b: ComparisonCompositionInputs
+): boolean {
+  return Boolean(
+    a &&
+      a.originalCanvas === b.originalCanvas &&
+      a.sourceCanvas === b.sourceCanvas &&
+      a.layout === b.layout &&
+      a.splitPct === b.splitPct &&
+      a.showLabels === b.showLabels &&
+      a.bgColor === b.bgColor
+  );
+}
+
+export interface ComparisonCanvasSlot {
+  canvas: HTMLCanvasElement | null;
+  inputs: ComparisonCompositionInputs | null;
+}
+
+export function syncComparisonCanvasSlot(
+  slot: ComparisonCanvasSlot,
+  inputs: ComparisonCompositionInputs,
+  exportCache: Pick<ExportCache, "clear"> | null,
+  composeFn: typeof composeComparisonCanvas = composeComparisonCanvas
+): { canvas: HTMLCanvasElement; composed: boolean } {
+  if (slot.canvas && areComparisonInputsEqual(slot.inputs, inputs)) {
+    return { canvas: slot.canvas, composed: false };
+  }
+
+  const nextCanvas = composeFn(inputs.originalCanvas, inputs.sourceCanvas, {
+    layout: inputs.layout,
+    splitPct: inputs.splitPct,
+    showLabels: inputs.showLabels,
+    bgColor: inputs.bgColor
+  });
+
+  const prevCanvas = slot.canvas;
+  slot.canvas = nextCanvas;
+  slot.inputs = inputs;
+  exportCache?.clear();
+  if (prevCanvas) {
+    releaseCanvas(prevCanvas);
+  }
+  return { canvas: nextCanvas, composed: true };
+}
+
+export interface SplitCommitControllerOptions {
+  initialSplitPct: number;
+  debounceMs?: number;
+  onLiveChange: (nextSplitPct: number) => void;
+  onCommit: (committedSplitPct: number) => void;
+}
+
+export interface SplitCommitController {
+  readonly isDragging: boolean;
+  readonly liveSplitPct: number;
+  readonly committedSplitPct: number;
+  handlePointerDown: () => void;
+  handleChange: (rawValue: number) => number;
+  commitNow: () => number;
+  flushForExport: () => { flushed: boolean; splitPct: number };
+  cancelPending: (syncCommitted?: boolean) => void;
+}
+
+export function createSplitCommitController({
+  initialSplitPct,
+  debounceMs = SPLIT_COMMIT_DEBOUNCE_MS,
+  onLiveChange,
+  onCommit
+}: SplitCommitControllerOptions): SplitCommitController {
+  const initial = clampSplitPercent(initialSplitPct);
+  let isDragging = false;
+  let liveSplitPct = initial;
+  let committedSplitPct = initial;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearTimer() {
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+  }
+
+  function handlePointerDown() {
+    isDragging = true;
+    clearTimer();
+  }
+
+  function handleChange(rawValue: number): number {
+    const next = clampSplitPercent(rawValue);
+    liveSplitPct = next;
+    onLiveChange(next);
+    if (!isDragging) {
+      clearTimer();
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        if (committedSplitPct !== liveSplitPct) {
+          committedSplitPct = liveSplitPct;
+          onCommit(committedSplitPct);
+        }
+      }, debounceMs);
+    }
+    return next;
+  }
+
+  function commitNow(): number {
+    clearTimer();
+    isDragging = false;
+    if (committedSplitPct !== liveSplitPct) {
+      committedSplitPct = liveSplitPct;
+      onCommit(committedSplitPct);
+    }
+    return committedSplitPct;
+  }
+
+  function flushForExport(): { flushed: boolean; splitPct: number } {
+    clearTimer();
+    isDragging = false;
+    if (committedSplitPct !== liveSplitPct) {
+      committedSplitPct = liveSplitPct;
+      onCommit(committedSplitPct);
+      return { flushed: true, splitPct: committedSplitPct };
+    }
+    return { flushed: false, splitPct: committedSplitPct };
+  }
+
+  function cancelPending(syncCommitted = false) {
+    clearTimer();
+    isDragging = false;
+    if (syncCommitted && committedSplitPct !== liveSplitPct) {
+      committedSplitPct = liveSplitPct;
+      onCommit(committedSplitPct);
+    }
+  }
+
+  return {
+    get isDragging() {
+      return isDragging;
+    },
+    get liveSplitPct() {
+      return liveSplitPct;
+    },
+    get committedSplitPct() {
+      return committedSplitPct;
+    },
+    handlePointerDown,
+    handleChange,
+    commitNow,
+    flushForExport,
+    cancelPending
+  };
+}
+
 function formatLabel(format: ExportFormat): string {
   if (format === "image/jpeg") return "JPEG";
   if (format === "image/webp") return "WebP";
@@ -155,6 +328,7 @@ export function ExportModal({
       : "side-by-side"
   );
   const [splitPct, setSplitPct] = useState<number>(() => clampSplitPercent(initialSplitPct));
+  const [committedSplitPct, setCommittedSplitPct] = useState<number>(() => clampSplitPercent(initialSplitPct));
   const [showLabels, setShowLabels] = useState<boolean>(true);
   const [originalCanvas, setOriginalCanvas] = useState<HTMLCanvasElement | null>(null);
   const [decodingOriginal, setDecodingOriginal] = useState(false);
@@ -218,8 +392,20 @@ export function ExportModal({
   const lastEditedAxisRef = useRef<"width" | "height" | null>(null);
   const decodedOriginalRef = useRef<{ blob: Blob; canvas: HTMLCanvasElement } | null>(null);
   const comparisonCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const comparisonSlotRef = useRef<ComparisonCanvasSlot>({ canvas: null, inputs: null });
+  const isDraggingSplitRef = useRef(false);
+  const splitDragCleanupRef = useRef<(() => void) | null>(null);
+  const splitControllerRef = useRef<SplitCommitController | null>(null);
+  if (!splitControllerRef.current) {
+    splitControllerRef.current = createSplitCommitController({
+      initialSplitPct,
+      onLiveChange: setSplitPct,
+      onCommit: setCommittedSplitPct
+    });
+  }
 
   const isCompareMode = exportMode === "single" && canCompare && outputMode === "compare";
+  const effectiveSplitPct = resolveEffectiveSplitPct(comparisonLayout, committedSplitPct);
   const activeSourceCanvas = isCompareMode && comparisonCanvas ? comparisonCanvas : sourceCanvas;
   const comparePending = isCompareMode && !comparisonCanvas;
 
@@ -290,7 +476,7 @@ export function ExportModal({
       JSON.stringify([
         isCompareMode ? "compare" : "result",
         isCompareMode ? comparisonLayout : "",
-        isCompareMode ? splitPct : 0,
+        isCompareMode ? effectiveSplitPct : 0,
         isCompareMode ? showLabels : false,
         previewWidth,
         previewHeight,
@@ -306,7 +492,7 @@ export function ExportModal({
     [
       isCompareMode,
       comparisonLayout,
-      splitPct,
+      effectiveSplitPct,
       showLabels,
       previewWidth,
       previewHeight,
@@ -340,10 +526,47 @@ export function ExportModal({
     onClose();
   }, [onClose]);
 
+  const detachWindowSplitDragListeners = useCallback(() => {
+    if (splitDragCleanupRef.current) {
+      splitDragCleanupRef.current();
+      splitDragCleanupRef.current = null;
+    }
+  }, []);
+
+  const commitSplitPct = useCallback(() => {
+    detachWindowSplitDragListeners();
+    isDraggingSplitRef.current = false;
+    splitControllerRef.current?.commitNow();
+  }, [detachWindowSplitDragListeners]);
+
+  const handleSplitPointerDown = useCallback(() => {
+    isDraggingSplitRef.current = true;
+    splitControllerRef.current?.handlePointerDown();
+    detachWindowSplitDragListeners();
+    if (typeof window !== "undefined") {
+      const onWindowPointerEnd = () => {
+        commitSplitPct();
+      };
+      window.addEventListener("pointerup", onWindowPointerEnd);
+      window.addEventListener("pointercancel", onWindowPointerEnd);
+      splitDragCleanupRef.current = () => {
+        window.removeEventListener("pointerup", onWindowPointerEnd);
+        window.removeEventListener("pointercancel", onWindowPointerEnd);
+      };
+    }
+  }, [commitSplitPct, detachWindowSplitDragListeners]);
+
+  const handleSplitChange = useCallback((rawValue: number) => {
+    splitControllerRef.current?.handleChange(rawValue);
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      detachWindowSplitDragListeners();
+      isDraggingSplitRef.current = false;
+      splitControllerRef.current?.cancelPending(false);
       packAbortControllerRef.current?.abort();
       packAbortControllerRef.current = null;
       if (previewUrlRef.current) {
@@ -355,12 +578,21 @@ export function ExportModal({
         releaseCanvas(comparisonCanvasRef.current);
         comparisonCanvasRef.current = null;
       }
+      comparisonSlotRef.current = { canvas: null, inputs: null };
       if (decodedOriginalRef.current) {
         releaseCanvas(decodedOriginalRef.current.canvas);
         decodedOriginalRef.current = null;
       }
     };
-  }, []);
+  }, [detachWindowSplitDragListeners]);
+
+  useEffect(() => {
+    if (!isCompareMode || comparisonLayout !== "split") {
+      detachWindowSplitDragListeners();
+      isDraggingSplitRef.current = false;
+      splitControllerRef.current?.cancelPending(true);
+    }
+  }, [isCompareMode, comparisonLayout, detachWindowSplitDragListeners]);
 
   // Lazily decode originalBlob only when comparison mode is activated.
   useEffect(() => {
@@ -406,7 +638,7 @@ export function ExportModal({
     };
   }, [isCompareMode, originalBlob]);
 
-  // Composite comparison canvas whenever comparison settings change.
+  // Composite comparison canvas whenever committed comparison settings change.
   useEffect(() => {
     if (!isCompareMode || !originalCanvas) {
       if (comparisonCanvasRef.current) {
@@ -414,25 +646,28 @@ export function ExportModal({
         releaseCanvas(comparisonCanvasRef.current);
         comparisonCanvasRef.current = null;
       }
+      comparisonSlotRef.current = { canvas: null, inputs: null };
       setComparisonCanvas(null);
       return;
     }
 
-    const nextCanvas = composeComparisonCanvas(originalCanvas, sourceCanvas, {
-      layout: comparisonLayout,
-      splitPct,
-      showLabels,
-      bgColor: effectiveBg
-    });
-
-    const prevCanvas = comparisonCanvasRef.current;
+    const { canvas: nextCanvas, composed } = syncComparisonCanvasSlot(
+      comparisonSlotRef.current,
+      {
+        originalCanvas,
+        sourceCanvas,
+        layout: comparisonLayout,
+        splitPct: effectiveSplitPct,
+        showLabels,
+        bgColor: effectiveBg
+      },
+      exportCacheRef.current
+    );
     comparisonCanvasRef.current = nextCanvas;
-    exportCacheRef.current?.clear();
-    if (prevCanvas) {
-      releaseCanvas(prevCanvas);
+    if (composed) {
+      setComparisonCanvas(nextCanvas);
     }
-    setComparisonCanvas(nextCanvas);
-  }, [isCompareMode, originalCanvas, sourceCanvas, comparisonLayout, splitPct, showLabels, effectiveBg]);
+  }, [isCompareMode, originalCanvas, sourceCanvas, comparisonLayout, effectiveSplitPct, showLabels, effectiveBg]);
 
   // Keep "Current working size" preset synchronized when switching between Result only and Before / After layouts.
   useEffect(() => {
@@ -849,17 +1084,55 @@ export function ExportModal({
     }
   }
 
+  function resolveLatestComparisonCanvas(): HTMLCanvasElement {
+    detachWindowSplitDragListeners();
+    isDraggingSplitRef.current = false;
+    const flushResult = splitControllerRef.current?.flushForExport();
+    const latestSplitPct = flushResult ? flushResult.splitPct : splitPct;
+    if (
+      !isCompareMode ||
+      comparisonLayout !== "split" ||
+      !originalCanvas ||
+      (!flushResult?.flushed && latestSplitPct === committedSplitPct)
+    ) {
+      return activeSourceCanvas;
+    }
+
+    const { canvas: nextCanvas, composed } = syncComparisonCanvasSlot(
+      comparisonSlotRef.current,
+      {
+        originalCanvas,
+        sourceCanvas,
+        layout: comparisonLayout,
+        splitPct: latestSplitPct,
+        showLabels,
+        bgColor: effectiveBg
+      },
+      exportCacheRef.current
+    );
+    comparisonCanvasRef.current = nextCanvas;
+    if (composed) {
+      setComparisonCanvas(nextCanvas);
+    }
+    return nextCanvas;
+  }
+
   async function handleExport() {
     if (exportMode === "pack") {
       await handlePackExport();
       return;
     }
     if (comparePending) return;
+    const exportSourceCanvas = resolveLatestComparisonCanvas();
     const { width: exportWidth, height: exportHeight } = commitPendingDimensions();
+    const exportSplitPct = resolveEffectiveSplitPct(
+      comparisonLayout,
+      splitControllerRef.current?.liveSplitPct ?? splitPct
+    );
     const exportKey = JSON.stringify([
       isCompareMode ? "compare" : "result",
       isCompareMode ? comparisonLayout : "",
-      isCompareMode ? splitPct : 0,
+      isCompareMode ? exportSplitPct : 0,
       isCompareMode ? showLabels : false,
       exportWidth,
       exportHeight,
@@ -876,12 +1149,12 @@ export function ExportModal({
     try {
       const cached = cachedExportRef.current;
       let result: PrepareExportResult;
-      if (cached && cached.key === exportKey && cached.sourceCanvas === activeSourceCanvas) {
+      if (cached && cached.key === exportKey && cached.sourceCanvas === exportSourceCanvas) {
         result = cached.result;
       } else {
         result = await prepareExportBlob(
           {
-            sourceCanvas: activeSourceCanvas,
+            sourceCanvas: exportSourceCanvas,
             width: exportWidth,
             height: exportHeight,
             resizeMode,
@@ -897,7 +1170,7 @@ export function ExportModal({
           { cache: exportCacheRef.current! }
         );
         if (isMountedRef.current) {
-          applyPreparedResult(exportKey, activeSourceCanvas, result);
+          applyPreparedResult(exportKey, exportSourceCanvas, result);
         }
       }
 
@@ -922,6 +1195,8 @@ export function ExportModal({
 
   async function handleCopyPng() {
     if (exportMode !== "pack" && comparePending) return;
+    const copySourceCanvas =
+      exportMode === "pack" ? activeSourceCanvas : resolveLatestComparisonCanvas();
     const { width: exportWidth, height: exportHeight } =
       exportMode === "pack"
         ? { width: previewWidth, height: previewHeight }
@@ -939,7 +1214,7 @@ export function ExportModal({
           ? "#000000"
           : customBg;
       const outCanvas = exportCacheRef.current!.getPreparedCanvas({
-        sourceCanvas: activeSourceCanvas,
+        sourceCanvas: copySourceCanvas,
         width: exportWidth,
         height: exportHeight,
         resizeMode,
@@ -1203,7 +1478,11 @@ export function ExportModal({
                       min={MIN_SPLIT_PCT}
                       max={MAX_SPLIT_PCT}
                       value={splitPct}
-                      onChange={e => setSplitPct(clampSplitPercent(Number(e.target.value)))}
+                      onPointerDown={handleSplitPointerDown}
+                      onChange={e => handleSplitChange(Number(e.target.value))}
+                      onPointerUp={commitSplitPct}
+                      onPointerCancel={commitSplitPct}
+                      onBlur={commitSplitPct}
                     />
                   </label>
                 )}

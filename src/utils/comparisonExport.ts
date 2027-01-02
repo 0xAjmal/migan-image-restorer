@@ -1,3 +1,4 @@
+import { createAbortError } from "./abortError";
 import { MAX_DIMENSION, MIN_DIMENSION, clampDimension } from "./exportValidation";
 import { classifyImageFile } from "./fileImport";
 import { decodeImageFile, getBatchDefaultImportOptions } from "./imageDecoder";
@@ -379,15 +380,6 @@ export function composeComparisonCanvas(
   }
 
   return out;
-}
-
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
 }
 
 export async function decodeBlobToCanvas(
