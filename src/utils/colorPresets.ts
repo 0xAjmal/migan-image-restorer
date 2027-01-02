@@ -21,6 +21,7 @@ import {
   type LevelsAdjustment,
   type LutReference
 } from "./imageOps";
+import { resolveStorage, type StorageLike } from "./localStorage";
 import {
   computeLutContentHash,
   decodeLutDataBase64,
@@ -44,7 +45,7 @@ export interface ColorPreset {
   adjustments: AdjustmentValues;
 }
 
-export type StorageLike = Pick<Storage, "getItem" | "setItem">;
+export type { StorageLike };
 
 export const BUILT_IN_PRESETS: readonly ColorPreset[] = [
   {
@@ -269,18 +270,6 @@ export function sanitizeAdjustments(raw: unknown): AdjustmentValues {
   const lut = sanitizeLutReference(obj.lut);
   if (lut) base.lut = lut;
   return base;
-}
-
-function resolveStorage(storage?: StorageLike | null): StorageLike | null {
-  if (storage !== undefined) return storage;
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      return window.localStorage;
-    }
-  } catch {
-    return null;
-  }
-  return null;
 }
 
 export function loadCustomPresets(storage?: StorageLike | null): ColorPreset[] {

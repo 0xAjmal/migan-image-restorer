@@ -1,4 +1,5 @@
 import type { Point } from "../types/document";
+import { resolveStorage, type StorageLike } from "./localStorage";
 import type { Rect } from "./maskRoi";
 
 export type CropHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
@@ -543,7 +544,7 @@ export interface CropGuideSegment {
   y2: number;
 }
 
-export type CropGuideStorageLike = Pick<Storage, "getItem" | "setItem">;
+export type CropGuideStorageLike = StorageLike;
 
 export const DEFAULT_CROP_OVERLAY_GUIDE: ActiveCropOverlayGuide = "thirds";
 export const CROP_OVERLAY_GUIDE_STORAGE_KEY = "kroma:crop:overlay-guide:v1";
@@ -563,18 +564,6 @@ const GOLDEN_MINOR = 1 - 1 / PHI; // ~0.381966
 const GOLDEN_MAJOR = 1 / PHI; // ~0.618034
 const FINE_GRID_DIVISIONS = 6;
 
-function resolveCropGuideStorage(storage?: CropGuideStorageLike | null): CropGuideStorageLike | null {
-  if (storage !== undefined) return storage;
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      return window.localStorage;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 export function sanitizeCropOverlayGuide(value: unknown): CropOverlayGuide {
   if (typeof value === "string" && CROP_OVERLAY_GUIDE_SET.has(value as CropOverlayGuide)) {
     return value as CropOverlayGuide;
@@ -583,7 +572,7 @@ export function sanitizeCropOverlayGuide(value: unknown): CropOverlayGuide {
 }
 
 export function loadCropOverlayGuide(storage?: CropGuideStorageLike | null): CropOverlayGuide {
-  const store = resolveCropGuideStorage(storage);
+  const store = resolveStorage(storage);
   if (!store) return DEFAULT_CROP_OVERLAY_GUIDE;
   try {
     return sanitizeCropOverlayGuide(store.getItem(CROP_OVERLAY_GUIDE_STORAGE_KEY));
@@ -596,7 +585,7 @@ export function saveCropOverlayGuide(
   guide: CropOverlayGuide,
   storage?: CropGuideStorageLike | null
 ): void {
-  const store = resolveCropGuideStorage(storage);
+  const store = resolveStorage(storage);
   if (!store) return;
   try {
     store.setItem(CROP_OVERLAY_GUIDE_STORAGE_KEY, sanitizeCropOverlayGuide(guide));
