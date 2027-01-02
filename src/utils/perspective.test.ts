@@ -8,7 +8,6 @@ import {
   computeHorizonAngleDeg,
   computeInscribedRect,
   createDefaultDewarpQuad,
-  DEFAULT_LENS_CORRECTION,
   hasLensCorrection,
   hitTestPerspectiveHandle,
   IDENTITY_MATRIX_3X3,
@@ -21,6 +20,7 @@ import {
   validateQuad,
   warpPerspectiveCanvas,
   warpPerspectiveRgba,
+  type LensCorrectionParams,
   type Matrix3x3,
   type Quad,
   type WarpCanvasScratch
@@ -640,14 +640,22 @@ describe("perspective geometry engine", () => {
   });
 
   describe("optical lens correction (radial distortion, chromatic aberration, optical vignette)", () => {
+    const ZERO_LENS_CORRECTION: LensCorrectionParams = {
+      distortion: 0,
+      edgeCurvature: 0,
+      caRedCyan: 0,
+      caBlueYellow: 0,
+      vignette: 0
+    };
+
     it("detects active lens correction parameters and preserves identity when all zero", () => {
       expect(hasLensCorrection(undefined)).toBe(false);
-      expect(hasLensCorrection(DEFAULT_LENS_CORRECTION)).toBe(false);
-      expect(hasLensCorrection({ ...DEFAULT_LENS_CORRECTION, distortion: -10 })).toBe(true);
-      expect(hasLensCorrection({ ...DEFAULT_LENS_CORRECTION, edgeCurvature: 5 })).toBe(true);
-      expect(hasLensCorrection({ ...DEFAULT_LENS_CORRECTION, caRedCyan: 4 })).toBe(true);
-      expect(hasLensCorrection({ ...DEFAULT_LENS_CORRECTION, caBlueYellow: -3 })).toBe(true);
-      expect(hasLensCorrection({ ...DEFAULT_LENS_CORRECTION, vignette: 20 })).toBe(true);
+      expect(hasLensCorrection(ZERO_LENS_CORRECTION)).toBe(false);
+      expect(hasLensCorrection({ ...ZERO_LENS_CORRECTION, distortion: -10 })).toBe(true);
+      expect(hasLensCorrection({ ...ZERO_LENS_CORRECTION, edgeCurvature: 5 })).toBe(true);
+      expect(hasLensCorrection({ ...ZERO_LENS_CORRECTION, caRedCyan: 4 })).toBe(true);
+      expect(hasLensCorrection({ ...ZERO_LENS_CORRECTION, caBlueYellow: -3 })).toBe(true);
+      expect(hasLensCorrection({ ...ZERO_LENS_CORRECTION, vignette: 20 })).toBe(true);
     });
 
     it("curves straight horizontal lines in opposite directions for negative vs positive Distortion", () => {
@@ -657,22 +665,22 @@ describe("perspective geometry engine", () => {
       const topMidPt = { x: 50, y: 10 };
 
       const negCorner = applyRadialDistortionPoint(cornerPt, w, h, {
-        ...DEFAULT_LENS_CORRECTION,
+        ...ZERO_LENS_CORRECTION,
         distortion: -60
       });
       const negTopMid = applyRadialDistortionPoint(topMidPt, w, h, {
-        ...DEFAULT_LENS_CORRECTION,
+        ...ZERO_LENS_CORRECTION,
         distortion: -60
       });
       // Negative distortion pulls corners closer to center (larger y at top) than top midpoint
       expect(negCorner.y).toBeGreaterThan(negTopMid.y);
 
       const posCorner = applyRadialDistortionPoint(cornerPt, w, h, {
-        ...DEFAULT_LENS_CORRECTION,
+        ...ZERO_LENS_CORRECTION,
         distortion: 60
       });
       const posTopMid = applyRadialDistortionPoint(topMidPt, w, h, {
-        ...DEFAULT_LENS_CORRECTION,
+        ...ZERO_LENS_CORRECTION,
         distortion: 60
       });
       // Positive distortion pushes corners further from center (smaller y at top) than top midpoint
@@ -696,11 +704,11 @@ describe("perspective geometry engine", () => {
       }
 
       const redOnly = warpPerspectiveRgba(src, w, h, IDENTITY_MATRIX_3X3, w, h, undefined, {
-        ...DEFAULT_LENS_CORRECTION,
+        ...ZERO_LENS_CORRECTION,
         caRedCyan: 80
       });
       const blueOnly = warpPerspectiveRgba(src, w, h, IDENTITY_MATRIX_3X3, w, h, undefined, {
-        ...DEFAULT_LENS_CORRECTION,
+        ...ZERO_LENS_CORRECTION,
         caBlueYellow: -80
       });
 
@@ -727,11 +735,11 @@ describe("perspective geometry engine", () => {
       }
 
       const brightened = warpPerspectiveRgba(src, w, h, IDENTITY_MATRIX_3X3, w, h, undefined, {
-        ...DEFAULT_LENS_CORRECTION,
+        ...ZERO_LENS_CORRECTION,
         vignette: 80
       });
       const darkened = warpPerspectiveRgba(src, w, h, IDENTITY_MATRIX_3X3, w, h, undefined, {
-        ...DEFAULT_LENS_CORRECTION,
+        ...ZERO_LENS_CORRECTION,
         vignette: -80
       });
 
@@ -761,9 +769,9 @@ describe("perspective geometry engine", () => {
       }
 
       const lensCases = [
-        { ...DEFAULT_LENS_CORRECTION, distortion: 75 },
-        { ...DEFAULT_LENS_CORRECTION, distortion: 45, edgeCurvature: 60 },
-        { ...DEFAULT_LENS_CORRECTION, distortion: -40, edgeCurvature: 90 }
+        { ...ZERO_LENS_CORRECTION, distortion: 75 },
+        { ...ZERO_LENS_CORRECTION, distortion: 45, edgeCurvature: 60 },
+        { ...ZERO_LENS_CORRECTION, distortion: -40, edgeCurvature: 90 }
       ];
 
       for (const lens of lensCases) {
@@ -803,7 +811,7 @@ describe("perspective geometry engine", () => {
         dewarpEnabled: false,
         dewarpQuad: null,
         edgeFill: "transparent",
-        lens: { ...DEFAULT_LENS_CORRECTION, distortion: 80 }
+        lens: { ...ZERO_LENS_CORRECTION, distortion: 80 }
       });
       const transparentOut = warpPerspectiveRgba(
         src,
@@ -813,7 +821,7 @@ describe("perspective geometry engine", () => {
         transparentComposed.outWidth,
         transparentComposed.outHeight,
         undefined,
-        { ...DEFAULT_LENS_CORRECTION, distortion: 80 }
+        { ...ZERO_LENS_CORRECTION, distortion: 80 }
       );
       expect(transparentOut[3]).toBe(0);
     });

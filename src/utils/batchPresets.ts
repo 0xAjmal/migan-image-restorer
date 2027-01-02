@@ -23,6 +23,7 @@ import { type AvifEncodingSpeed } from "./avifEncoder";
 import { type ExportFormat } from "./exportImage";
 import { DEFAULT_METADATA_POLICY, type MetadataPolicy } from "./imageMetadata";
 import { DEFAULT_ADJUSTMENTS, type ResizeMode } from "./imageOps";
+import { getDefaultStorage } from "./localStorage";
 import { type EmbeddedLutPayload } from "./lut3d";
 import { ensureLutHydrated, type LutStorageOptions } from "./lutStorage";
 import { MAX_NAMING_TEMPLATE_LENGTH } from "./zipPackager";
@@ -405,17 +406,6 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
         : {})
     }
   };
-}
-
-function getDefaultStorage(): Storage | null {
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      return window.localStorage;
-    }
-  } catch {
-    // Ignore storage access errors (private mode / restricted environments)
-  }
-  return null;
 }
 
 export function loadActiveBatchRecipe(storage: Storage | null = getDefaultStorage()): BatchRecipe {

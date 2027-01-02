@@ -3,10 +3,8 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { fileURLToPath } from "node:url";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, "..");
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const DEFAULT_MANIFEST_PATH = path.join(REPO_ROOT, "src", "models", "manifest.json");
 const DEFAULT_OUT_DIR = path.join(REPO_ROOT, "public", "models");
 
@@ -125,8 +123,7 @@ export async function fetchModels({
   }
 }
 
-const isMain =
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename;
 
 if (isMain) {
   fetchModels().catch((err) => {

@@ -20,11 +20,6 @@ export const MM_PER_INCH = 25.4;
 export type ExportBgMode = "transparent" | "white" | "black" | "custom";
 export type PresetSelection = "custom" | string;
 
-export interface ExportPresetDimensions {
-  w?: number;
-  h?: number;
-}
-
 export function clampDpi(value: number, min = MIN_DPI, max = MAX_DPI): number {
   if (!Number.isFinite(value)) return DEFAULT_DPI;
   return Math.max(min, Math.min(max, Math.round(value)));
@@ -225,25 +220,6 @@ export function computeAspectLockedDimensions(
     ? clampDimension(Math.round(height * safeAspect), min, max)
     : clampDimension(currentWidth, min, max);
   return { width, height };
-}
-
-export function matchPresetSelection(
-  width: number,
-  height: number,
-  sourceWidth: number,
-  sourceHeight: number,
-  presets: ReadonlyArray<ExportPresetDimensions>
-): PresetSelection {
-  if (width === sourceWidth && height === sourceHeight && presets.length > 0 && !presets[0].w && !presets[0].h) {
-    return "0";
-  }
-  for (let i = 0; i < presets.length; i++) {
-    const preset = presets[i];
-    if (preset.w === width && preset.h === height) {
-      return String(i);
-    }
-  }
-  return "custom";
 }
 
 export type PrintDpiHeaderBehavior = "jfif" | "phys" | "exif_optional" | "none";

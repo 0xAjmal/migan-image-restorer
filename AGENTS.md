@@ -34,6 +34,12 @@ Run these commands locally before opening or updating a pull request (listed in 
   ```
   Runs `node scripts/check-css.mjs` to check `src/style.css` for merge conflict markers and balanced braces.
 
+- **Pointer target-size audit** (mandatory PR & `main` CI gate):
+  ```bash
+  npm run check:target-size
+  ```
+  Runs `node scripts/check-target-size.mjs` to enforce 24px base and 28px coarse-pointer `--target-min-size` rules in `src/style.css`.
+
 - **Design-token & WCAG contrast audit** (mandatory PR & `main` CI gate):
   ```bash
   npm run check:contrast

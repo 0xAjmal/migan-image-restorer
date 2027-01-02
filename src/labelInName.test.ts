@@ -1,9 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const srcDir = dirname(fileURLToPath(import.meta.url));
+const srcDir = import.meta.dirname;
 const appTsx = readFileSync(resolve(srcDir, "App.tsx"), "utf8");
 const batchWorkspaceTsx = readFileSync(resolve(srcDir, "components/BatchWorkspace.tsx"), "utf8");
 const exportModalTsx = readFileSync(resolve(srcDir, "components/ExportModal.tsx"), "utf8");

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   applyRefinementToCoc,
   buildLensBlurCacheKey,
-  computeCircleOfConfusion,
   computeDepthMapDimensions,
   createLensBlurContext,
   DEFAULT_LENS_BLUR_BRUSH_PARAMS,
@@ -14,7 +13,6 @@ import {
   isDefaultLensBlurParams,
   normalizeDepthMap,
   prepareDepthInput,
-  renderDepthLensBlur,
   renderDepthLensBlurChunked,
   renderDepthMapPreview,
   sampleDepthAt,
@@ -185,7 +183,7 @@ describe("lensBlur depth utilities", () => {
     }
 
     // Focus near -> left sharp, right blurred
-    const nearFocus = renderDepthLensBlur(src, w, h, depth, w, h, {
+    const nearFocus = createLensBlurContext().render(src, w, h, depth, w, h, {
       ...DEFAULT_LENS_BLUR_PARAMS,
       aperturePct: 85,
       focusDepthPct: 10,
@@ -197,7 +195,7 @@ describe("lensBlur depth utilities", () => {
     expect(leftContrastNear).toBeGreaterThan(rightContrastNear * 2);
 
     // Focus far -> right sharp, left blurred
-    const farFocus = renderDepthLensBlur(src, w, h, depth, w, h, {
+    const farFocus = createLensBlurContext().render(src, w, h, depth, w, h, {
       ...DEFAULT_LENS_BLUR_PARAMS,
       aperturePct: 85,
       focusDepthPct: 90,
@@ -236,7 +234,7 @@ describe("lensBlur depth utilities", () => {
 
     // Focus on sharp red foreground -> blue background is blurred,
     // and background pixels right next to the boundary (x = 25) should NOT pick up red halo bleeding.
-    const out = renderDepthLensBlur(src, w, h, depth, w, h, {
+    const out = createLensBlurContext().render(src, w, h, depth, w, h, {
       aperturePct: 90,
       focusDepthPct: 10,
       focusRangePct: 15,
@@ -247,10 +245,7 @@ describe("lensBlur depth utilities", () => {
     expect(out[boundaryBgIdx + 2]).toBeGreaterThan(200); // Blue background intact
   });
 
-  it("computes zero CoC inside focus range and boosts bright bokeh highlights when enabled", () => {
-    expect(computeCircleOfConfusion(0.3, 0.28, 22 / 100, 16)).toBe(0);
-    expect(computeCircleOfConfusion(0.9, 0.28, 22 / 100, 16)).toBeGreaterThan(8);
-
+  it("boosts bright bokeh highlights when enabled", () => {
     const w = 128;
     const h = 128;
     const src = new Uint8ClampedArray(w * h * 4);
@@ -271,13 +266,13 @@ describe("lensBlur depth utilities", () => {
       }
     }
 
-    const noBoost = renderDepthLensBlur(src, w, h, depth, w, h, {
+    const noBoost = createLensBlurContext().render(src, w, h, depth, w, h, {
       aperturePct: 100,
       focusDepthPct: 10,
       focusRangePct: 10,
       bokehBoostPct: 0
     });
-    const withBoost = renderDepthLensBlur(src, w, h, depth, w, h, {
+    const withBoost = createLensBlurContext().render(src, w, h, depth, w, h, {
       aperturePct: 100,
       focusDepthPct: 10,
       focusRangePct: 10,
@@ -393,7 +388,7 @@ describe("lensBlur depth utilities", () => {
     expect(mask[20 * w + 24]).toBe(0);
   });
 
-  it("restores sharpness with Focus refinement and adds bokeh with Blur refinement in renderDepthLensBlur", async () => {
+  it("restores sharpness with Focus refinement and adds bokeh with Blur refinement in createLensBlurContext().render", async () => {
     const w = 64;
     const h = 32;
     const src = makeCheckerboard(w, h);
@@ -415,8 +410,8 @@ describe("lensBlur depth utilities", () => {
       focusRangePct: 15,
       bokehBoostPct: 0
     };
-    const unrefined = renderDepthLensBlur(src, w, h, depth, w, h, params);
-    const refined = renderDepthLensBlur(src, w, h, depth, w, h, params, undefined, refine);
+    const unrefined = createLensBlurContext().render(src, w, h, depth, w, h, params);
+    const refined = createLensBlurContext().render(src, w, h, depth, w, h, params, undefined, refine);
     const refinedChunked = await renderDepthLensBlurChunked(src, w, h, depth, w, h, params, {
       rowsPerChunk: 16,
       refineMask: refine
@@ -465,8 +460,8 @@ describe("lensBlur depth utilities", () => {
     expect(out2).toBe(out1);
     expect(out2).not.toEqual(out1Snapshot);
 
-    // Matches one-shot renderDepthLensBlur bit-for-bit
-    const direct = renderDepthLensBlur(src, w, h, depth, 32, 24, {
+    // Matches a fresh createLensBlurContext().render bit-for-bit
+    const direct = createLensBlurContext().render(src, w, h, depth, 32, 24, {
       aperturePct: 40,
       focusDepthPct: 90,
       focusRangePct: 15,
@@ -524,13 +519,13 @@ describe("lensBlur depth utilities", () => {
       }
     }
 
-    const noBoost = renderDepthLensBlur(src, w, h, depth, w, h, {
+    const noBoost = createLensBlurContext().render(src, w, h, depth, w, h, {
       aperturePct: 100,
       focusDepthPct: 5,
       focusRangePct: 10,
       bokehBoostPct: 0
     });
-    const withBoost = renderDepthLensBlur(src, w, h, depth, w, h, {
+    const withBoost = createLensBlurContext().render(src, w, h, depth, w, h, {
       aperturePct: 100,
       focusDepthPct: 5,
       focusRangePct: 10,
@@ -555,7 +550,7 @@ describe("lensBlur depth utilities", () => {
     // 6x6 (< 8px) falls back to full-res gather cleanly
     const smallSrc = makeCheckerboard(6, 6);
     const smallDepth = new Float32Array(36).fill(0.95);
-    const smallOut = renderDepthLensBlur(smallSrc, 6, 6, smallDepth, 6, 6, {
+    const smallOut = createLensBlurContext().render(smallSrc, 6, 6, smallDepth, 6, 6, {
       aperturePct: 100,
       focusDepthPct: 0,
       focusRangePct: 5,
@@ -564,7 +559,7 @@ describe("lensBlur depth utilities", () => {
     expect(smallOut.length).toBe(6 * 6 * 4);
 
     // aperturePct <= 0.1 returns exact source copy
-    const passthrough = renderDepthLensBlur(smallSrc, 6, 6, smallDepth, 6, 6, {
+    const passthrough = createLensBlurContext().render(smallSrc, 6, 6, smallDepth, 6, 6, {
       aperturePct: 0.1,
       focusDepthPct: 0,
       focusRangePct: 5,
@@ -580,7 +575,7 @@ describe("lensBlur depth utilities", () => {
       oddSrc[i * 4 + 3] = (i & 127) + 100;
     }
     const oddDepth = new Float32Array(ow * oh).fill(0.95);
-    const oddOut = renderDepthLensBlur(oddSrc, ow, oh, oddDepth, ow, oh, {
+    const oddOut = createLensBlurContext().render(oddSrc, ow, oh, oddDepth, ow, oh, {
       aperturePct: 100,
       focusDepthPct: 0,
       focusRangePct: 5,
@@ -592,7 +587,7 @@ describe("lensBlur depth utilities", () => {
     }
   });
 
-  it("matches renderDepthLensBlur bit-for-bit in renderDepthLensBlurChunked, reports monotonic progress, and respects cancellation", async () => {
+  it("matches createLensBlurContext().render bit-for-bit in renderDepthLensBlurChunked, reports monotonic progress, and respects cancellation", async () => {
     const w = 320;
     const h = 160;
     const src = makeCheckerboard(w, h);
@@ -609,7 +604,7 @@ describe("lensBlur depth utilities", () => {
       bokehBoostPct: 45
     };
 
-    const expected = renderDepthLensBlur(src, w, h, depth, w, h, params);
+    const expected = createLensBlurContext().render(src, w, h, depth, w, h, params);
     const progressCalls: Array<{ completed: number; total: number }> = [];
     const chunked = await renderDepthLensBlurChunked(src, w, h, depth, w, h, params, {
       rowsPerChunk: 32,
