@@ -3151,6 +3151,50 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   color: var(--status-warning-text);
 }
 
+.generate-foot-summary {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.generate-foot-divider {
+  color: var(--border-control);
+}
+
+.generate-tech-section {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-decorative-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.generate-tech-panel {
+  gap: 6px;
+}
+
+.generate-tech-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-decorative-subtle);
+}
+
+.generate-tech-label {
+  font: 700 9px Manrope, sans-serif;
+  letter-spacing: 0.5px;
+  color: var(--text-muted);
+}
+
+.generate-tech-note {
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
 .generate-variations-group {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

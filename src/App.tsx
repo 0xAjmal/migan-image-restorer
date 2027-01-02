@@ -17966,8 +17966,9 @@ export default function App() {
             inert={workspace !== "generate" || showProjectsDrawer}
           >
             <GenerateWorkspace
-              defaultEngine={engine}
+              engine={engine}
               webGpuSupported={webGpuSupported}
+              onEngineChange={setEngine}
               refreshToken={generateCacheRefreshToken}
               externalBusy={anyBusy}
               onDownloadModel={downloadModel}

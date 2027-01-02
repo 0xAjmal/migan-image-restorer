@@ -133,7 +133,7 @@ describe("generateHistory", () => {
         totalSteps: 4,
         engineLabel: "WASM"
       })
-    ).toBe("Variation 2 of 4 · Step 3 of 4 (WASM)...");
+    ).toBe("Variation 2 of 4 · Generating image (step 3 of 4)...");
 
     expect(
       formatVariationProgressMessage({
@@ -144,7 +144,7 @@ describe("generateHistory", () => {
         totalSteps: 4,
         engineLabel: "WEBGPU"
       })
-    ).toBe("Generating step 2/4 (WEBGPU)...");
+    ).toBe("Generating image (step 2 of 4)...");
 
     expect(
       formatVariationProgressMessage({
@@ -153,7 +153,16 @@ describe("generateHistory", () => {
         stage: "decoding",
         engineLabel: "WASM"
       })
-    ).toBe("Variation 3 of 4 · Decoding 512×512 image (WASM)...");
+    ).toBe("Variation 3 of 4 · Finishing image...");
+
+    expect(
+      formatVariationProgressMessage({
+        variationIndex: 0,
+        variationTotal: 1,
+        stage: "decoding-retry",
+        engineLabel: "WASM"
+      })
+    ).toBe("Switching to CPU for compatibility...");
 
     const p0 = computeVariationProgressPct({
       variationIndex: 0,

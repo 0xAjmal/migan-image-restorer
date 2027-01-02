@@ -38,6 +38,7 @@ import {
 import { QwenBpeTokenizer, type QwenTokenizerJson } from "../utils/qwenBpeTokenizer";
 import { T5Tokenizer, type T5VocabEntry } from "../utils/t5Tokenizer";
 import { verifyIntegrity } from "../utils/sha256";
+import { GENERATE_COPY } from "../utils/uiCopy";
 
 type GenerateRequest =
   | {
@@ -384,20 +385,18 @@ export function createDownloadProgressTracker(
   const now = options.now ?? (() => performance.now());
   const throttleMs = options.unknownLengthThrottleMs ?? DEFAULT_UNKNOWN_LENGTH_THROTTLE_MS;
 
-  const assets = new Map<string, { label: string; loaded: number; expected: number }>();
+  const assets = new Map<string, { loaded: number; expected: number }>();
   let lastEmittedPct: number | null = null;
   let lastUnknownEmitAt: number | null = null;
 
-  const formatMessage = (activeLabel: string, pct: number | null): string => {
-    const base =
-      assets.size <= 1 ? `Downloading ${activeLabel}` : `Downloading model assets`;
+  const formatMessage = (pct: number | null): string => {
     if (pct === null) {
-      return `${base}...`;
+      return GENERATE_COPY.progress.downloadingModel;
     }
-    return `${base} (${pct}%)`;
+    return `Downloading model files (${pct}%)...`;
   };
 
-  const maybeEmit = (activeLabel: string, forceInitial = false): void => {
+  const maybeEmit = (forceInitial = false): void => {
     let totalLoaded = 0;
     let totalExpected = 0;
     let allTotalsKnown = assets.size > 0;
@@ -415,10 +414,10 @@ export function createDownloadProgressTracker(
       const pct = Math.min(100, Math.max(0, Math.round((totalLoaded / totalExpected) * 100)));
       if (lastEmittedPct === null) {
         lastEmittedPct = pct;
-        options.emit(formatMessage(activeLabel, pct), pct);
+        options.emit(formatMessage(pct), pct);
       } else if (pct > lastEmittedPct) {
         lastEmittedPct = pct;
-        options.emit(formatMessage(activeLabel, pct), pct);
+        options.emit(formatMessage(pct), pct);
       }
       return;
     }
@@ -430,18 +429,18 @@ export function createDownloadProgressTracker(
       currentTime - lastUnknownEmitAt >= throttleMs
     ) {
       lastUnknownEmitAt = currentTime;
-      options.emit(formatMessage(activeLabel, null), null);
+      options.emit(formatMessage(null), null);
     }
   };
 
   return {
-    registerAsset(assetKey: string, label: string, expectedBytes: number): void {
+    registerAsset(assetKey: string, _label: string, expectedBytes: number): void {
       const safeExpected =
         Number.isFinite(expectedBytes) && expectedBytes > 0 ? expectedBytes : 0;
       const wasEmpty = assets.size === 0;
-      assets.set(assetKey, { label, loaded: 0, expected: safeExpected });
+      assets.set(assetKey, { loaded: 0, expected: safeExpected });
       if (wasEmpty) {
-        maybeEmit(label, true);
+        maybeEmit(true);
       }
     },
 
@@ -459,7 +458,7 @@ export function createDownloadProgressTracker(
       if (loadedBytes > entry.loaded) {
         entry.loaded = loadedBytes;
       }
-      maybeEmit(entry.label);
+      maybeEmit();
     },
 
     completeAsset(assetKey: string, finalBytes: number): void {
@@ -469,7 +468,7 @@ export function createDownloadProgressTracker(
         entry.loaded = finalBytes;
         entry.expected = finalBytes;
       }
-      maybeEmit(entry.label);
+      maybeEmit();
     }
   };
 }
@@ -1000,7 +999,7 @@ export async function ensureMiniT2iSession(
   postProgress(
     requestId,
     "loading",
-    `Loading MiniT2I-B-16-MF (${targetEngine.toUpperCase()})...`,
+    GENERATE_COPY.progress.preparingModel,
     null
   );
 
@@ -1041,7 +1040,7 @@ async function handleMiniT2iGenerate(
   const activeEngine = await ensureMiniT2iSession(requestId, engine);
   if (isCancelled(requestId)) return;
 
-  postProgress(requestId, "encoding", "Tokenizing prompt with FLAN-T5...", null);
+  postProgress(requestId, "encoding", GENERATE_COPY.progress.understandingPrompt, null);
   const encoded = minit2iTokenizer!.encodePadded(prompt, MINIT2I_PROMPT_LENGTH);
 
   for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++) {
@@ -1054,7 +1053,7 @@ async function handleMiniT2iGenerate(
     postProgress(
       requestId,
       "sampling",
-      `${prefix}Generating 512×512 (4-step MeanFlow, ${activeEngine.toUpperCase()})...`,
+      `${prefix}${GENERATE_COPY.progress.generatingImage}`,
       pct,
       1,
       1,
@@ -1176,7 +1175,7 @@ async function loadDl2TeSession(
   postProgress(
     requestId,
     "loading",
-    `Loading Qwen3.5-0.8B text encoder (${targetEngine.toUpperCase()})...`,
+    GENERATE_COPY.progress.preparingModel,
     null
   );
   const created = await createSessionWithFallback(
@@ -1241,7 +1240,7 @@ async function loadDl2DitSession(
   postProgress(
     requestId,
     "loading",
-    `Loading DreamLite2 DiT (${targetEngine.toUpperCase()})...`,
+    GENERATE_COPY.progress.preparingModel,
     null
   );
 
@@ -1337,7 +1336,7 @@ async function loadDl2VaeSession(
   postProgress(
     requestId,
     "loading",
-    `Loading TAEF2 FP16 decoder (${targetEngine.toUpperCase()})...`,
+    GENERATE_COPY.progress.preparingModel,
     null
   );
   const created = await createSessionWithFallback(
@@ -1489,7 +1488,7 @@ async function handleDreamLite2Generate(
   postProgress(
     requestId,
     "encoding",
-    `Encoding prompt with Qwen3.5-0.8B (${(dl2TeEngine ?? activeEngine).toUpperCase()})...`,
+    GENERATE_COPY.progress.understandingPrompt,
     null
   );
 
@@ -1521,7 +1520,7 @@ async function handleDreamLite2Generate(
       postProgress(
         requestId,
         "encoding",
-        "WebGPU failed in text encoder — retrying on WASM...",
+        GENERATE_COPY.progress.switchingToCpu,
         null
       );
       await loadDl2TeSession(requestId, "wasm");
@@ -1604,7 +1603,7 @@ async function handleDreamLite2Generate(
             postProgress(
               requestId,
               "sampling",
-              "WebGPU failed in DiT — retrying step on WASM...",
+              GENERATE_COPY.progress.switchingToCpu,
               computeVariationProgressPct({
                 variationIndex,
                 variationTotal,
