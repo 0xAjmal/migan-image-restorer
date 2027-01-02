@@ -93,4 +93,65 @@ describe("MetadataInspector markup", () => {
     expect(flaggedHtml).toContain("Metadata payload was compacted");
     expect(flaggedHtml).not.toContain('aria-label="Close metadata inspector"');
   });
+
+  it("reports GPS as stripped and no DPI header for AVIF even under preserve_all", () => {
+    const avifHtml = renderToStaticMarkup(
+      <MetadataInspector
+        metadata={SAMPLE_METADATA}
+        policy="preserve_all"
+        format="image/avif"
+        dpi={300}
+        collapsible
+        defaultOpen
+      />
+    );
+
+    expect(avifHtml).toContain("GPS detected (will be stripped)");
+    expect(avifHtml).not.toContain("GPS detected (will be preserved)");
+    expect(avifHtml).toContain("300 DPI (no DPI header)");
+  });
+
+  it("formats print resolution headers from format capabilities for JPEG, PNG, and WebP", () => {
+    const jpegHtml = renderToStaticMarkup(
+      <MetadataInspector
+        metadata={SAMPLE_METADATA}
+        policy="preserve_all"
+        format="image/jpeg"
+        dpi={300}
+      />
+    );
+    expect(jpegHtml).toContain("300 DPI (JFIF)");
+    expect(jpegHtml).toContain("GPS detected (will be preserved)");
+
+    const pngHtml = renderToStaticMarkup(
+      <MetadataInspector
+        metadata={SAMPLE_METADATA}
+        policy="strip_gps"
+        format="image/png"
+        dpi={300}
+      />
+    );
+    expect(pngHtml).toContain("300 DPI (pHYs)");
+    expect(pngHtml).toContain("GPS detected (will be stripped)");
+
+    const webpExifHtml = renderToStaticMarkup(
+      <MetadataInspector
+        metadata={SAMPLE_METADATA}
+        policy="strip_gps"
+        format="image/webp"
+        dpi={300}
+      />
+    );
+    expect(webpExifHtml).toContain("300 DPI (EXIF)");
+
+    const webpStrippedHtml = renderToStaticMarkup(
+      <MetadataInspector
+        metadata={SAMPLE_METADATA}
+        policy="strip_all"
+        format="image/webp"
+        dpi={300}
+      />
+    );
+    expect(webpStrippedHtml).toContain("300 DPI (no native header)");
+  });
 });

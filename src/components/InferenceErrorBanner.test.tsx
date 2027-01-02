@@ -95,7 +95,7 @@ describe("InferenceErrorBanner plain-language recovery copy", () => {
     const oomHtml = renderBanner({
       code: "webgpu_oom",
       operation: "generate",
-      modelKey: "dl2Transformer",
+      modelKey: "dreamlite2",
       engine: "webgpu",
       rawMessage: "GPUDevice lost: out of memory"
     });

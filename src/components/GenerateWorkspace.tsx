@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { WorkspaceTab } from "../types/document";
 import type {
   InferenceEngine,
@@ -17,10 +17,18 @@ import {
   type GenerateHistoryItem,
   type VariationCount
 } from "../utils/generateHistory";
-import { formatCacheSize, MODEL_CACHE_NAME } from "../utils/modelCache";
+import {
+  formatCacheSize,
+  inspectModelCache,
+  MODEL_CACHE_NAME,
+  MODEL_CATALOG,
+  type ModelCacheEntryStatus,
+  type ModelKey
+} from "../utils/modelCache";
+import { isAbortError } from "../worker/requestController";
+import type { ModelDownloadOptions, ModelDownloadProgress } from "./ModelCachePopover";
 import {
   DEFAULT_GENERATE_MODEL,
-  MINIT2I_ASSETS,
   MINIT2I_HF_REPO,
   MINIT2I_PROMPT_LENGTH,
   MINIT2I_STEPS,
@@ -28,7 +36,6 @@ import {
   type GenerateModelId
 } from "../utils/minit2iConfig";
 import {
-  DL2_ASSETS,
   DL2_HF_REPO,
   DL2_LICENSE,
   DL2_MAX_PROMPT_TOKENS,
@@ -148,10 +155,24 @@ interface GenerateWorkspaceProps {
   initialVariations?: VariationCount;
   initialError?: InferenceErrorState | null;
   initialFallbackNotice?: string | null;
+  refreshToken?: number;
+  externalBusy?: boolean;
+  onDownloadModel?: (
+    key: ModelKey,
+    onProgress: (info: ModelDownloadProgress) => void,
+    options?: ModelDownloadOptions
+  ) => Promise<number | null | void>;
+  onCancelDownload?: () => void;
+  onModelCacheUpdated?: () => void;
+  initialBundleStatus?: ModelCacheEntryStatus | null;
   initialRunning?: boolean;
   initialStatusMessage?: string | null;
   initialProgressPct?: number | null;
   initialActiveVariationIndex?: number;
+}
+
+export function resolveGenerateBundleKey(model: GenerateModelId): ModelKey {
+  return model === "minit2i" ? "minit2i" : "dreamlite2";
 }
 
 const VALID_ERROR_CODES: ReadonlySet<InferenceErrorCode> = new Set([
@@ -191,7 +212,7 @@ export function buildGenerateInferenceError(input: {
   return {
     code,
     operation: "generate",
-    ...(model === "dreamlite2" ? { modelKey: "dl2Transformer" as const } : {}),
+    modelKey: resolveGenerateBundleKey(model),
     engine,
     rawMessage
   };
@@ -199,8 +220,7 @@ export function buildGenerateInferenceError(input: {
 
 export async function clearGenerateModelCache(model: GenerateModelId): Promise<void> {
   if (typeof caches === "undefined") return;
-  const assets =
-    model === "minit2i" ? Object.values(MINIT2I_ASSETS) : Object.values(DL2_ASSETS);
+  const assets = MODEL_CATALOG[resolveGenerateBundleKey(model)].assets;
   try {
     const cache = await caches.open(MODEL_CACHE_NAME);
     await Promise.all(assets.map(asset => cache.delete(asset.url).catch(() => false)));
@@ -321,6 +341,12 @@ export function GenerateWorkspace({
   initialVariations = 1,
   initialError = null,
   initialFallbackNotice = null,
+  refreshToken = 0,
+  externalBusy = false,
+  onDownloadModel,
+  onCancelDownload,
+  onModelCacheUpdated,
+  initialBundleStatus,
   initialRunning = false,
   initialStatusMessage = null,
   initialProgressPct = null,
@@ -348,6 +374,76 @@ export function GenerateWorkspace({
   const [inferenceError, setInferenceError] = useState<InferenceErrorState | null>(initialError);
   const [promptError, setPromptError] = useState<string | null>(null);
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(initialFallbackNotice);
+  const [bundleStatus, setBundleStatus] = useState<ModelCacheEntryStatus | null>(
+    initialBundleStatus ?? null
+  );
+  const [cacheSupported, setCacheSupported] = useState(true);
+  const [bundleChecking, setBundleChecking] = useState(initialBundleStatus === undefined);
+  const [bundleDownload, setBundleDownload] = useState<{
+    key: ModelKey;
+    loaded: number;
+    total: number;
+    statusText: string;
+  } | null>(null);
+  const [bundleDownloadError, setBundleDownloadError] = useState<string | null>(null);
+  const activeBundleKey = resolveGenerateBundleKey(model);
+  const activeBundleKeyRef = useRef<ModelKey>(activeBundleKey);
+  activeBundleKeyRef.current = activeBundleKey;
+  const onModelCacheUpdatedRef = useRef(onModelCacheUpdated);
+  onModelCacheUpdatedRef.current = onModelCacheUpdated;
+
+  const refreshBundleCache = useCallback(async (targetKey?: ModelKey) => {
+    const key = targetKey ?? activeBundleKeyRef.current;
+    setBundleChecking(true);
+    try {
+      const inspection = await inspectModelCache();
+      if (activeBundleKeyRef.current !== key) return;
+      setCacheSupported(inspection.supported);
+      const entry = inspection.entries.find(e => e.key === key) ?? null;
+      setBundleStatus(entry);
+    } finally {
+      if (activeBundleKeyRef.current === key) {
+        setBundleChecking(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshBundleCache(activeBundleKey);
+  }, [activeBundleKey, refreshToken, refreshBundleCache]);
+
+  const handleDownloadBundle = useCallback(async () => {
+    if (!onDownloadModel) return;
+    const key = activeBundleKey;
+    setBundleDownloadError(null);
+    setBundleDownload({
+      key,
+      loaded: 0,
+      total: MODEL_CATALOG[key].maxBytes,
+      statusText: "Downloading…"
+    });
+    try {
+      await onDownloadModel(key, info => {
+        setBundleDownload(prev => {
+          if (!prev || prev.key !== key) return prev;
+          return {
+            key,
+            loaded: info.loaded >= 0 ? info.loaded : prev.loaded,
+            total: info.total >= 0 ? info.total : prev.total,
+            statusText: info.statusText ?? prev.statusText
+          };
+        });
+      });
+    } catch (err) {
+      if (!isAbortError(err)) {
+        setBundleDownloadError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setBundleDownload(null);
+      await refreshBundleCache(key);
+      onModelCacheUpdatedRef.current?.();
+    }
+  }, [activeBundleKey, onDownloadModel, refreshBundleCache]);
   const [history, setHistory] = useState<GenerateHistoryItem[]>(initialHistory);
   const [selectedId, setSelectedId] = useState<string | null>(initialSelected?.id ?? null);
   const [viewMode, setViewMode] = useState<"grid" | "focus">(
@@ -510,12 +606,16 @@ export function GenerateWorkspace({
               fallbackModel: activeBatchRef.current?.model ?? model
             })
           );
+          void refreshBundleCache();
+          onModelCacheUpdatedRef.current?.();
           return;
         }
 
         if (msg.type === "done") {
           doneReceivedRef.current = true;
           finishIfIdle();
+          void refreshBundleCache();
+          onModelCacheUpdatedRef.current?.();
           return;
         }
 
@@ -712,7 +812,12 @@ export function GenerateWorkspace({
     setEngine,
     clearError: () => setInferenceError(null),
     postClearSessions: () => ensureWorker().postMessage({ type: "clearSessions" }),
-    startGeneration
+    startGeneration,
+    clearCache: async targetModel => {
+      await clearGenerateModelCache(targetModel);
+      await refreshBundleCache(resolveGenerateBundleKey(targetModel));
+      onModelCacheUpdatedRef.current?.();
+    }
   });
 
   const handlePromptKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1335,30 +1440,142 @@ export function GenerateWorkspace({
             </div>
           </div>
 
-          <div className="insp-section">
-            <div className="insp-title">MODEL BUNDLE</div>
-            <div className="generate-bundle-list">
-              {isMiniT2i ? (
+          <div className="insp-section" data-testid="generate-model-bundle">
+            {(() => {
+              const bundleCatalog = MODEL_CATALOG[activeBundleKey];
+              const matchedStatus =
+                bundleStatus && bundleStatus.key === activeBundleKey ? bundleStatus : null;
+              const bundleAssets = matchedStatus
+                ? matchedStatus.assets
+                : bundleCatalog.assets.map(asset => ({
+                    localFile: asset.localFile,
+                    url: asset.url,
+                    label: asset.label,
+                    maxBytes: asset.maxBytes,
+                    cached: false,
+                    sizeBytes: null
+                  }));
+              const isBundleDownloading = bundleDownload?.key === activeBundleKey;
+              const bundleDownloadPct =
+                isBundleDownloading && bundleDownload.total > 0
+                  ? Math.min(100, Math.round((bundleDownload.loaded / bundleDownload.total) * 100))
+                  : null;
+              const isFullyCached = matchedStatus?.status === "cached";
+              const isPartiallyCached = matchedStatus?.status === "partial";
+              const cachedBytes = matchedStatus?.sizeBytes ?? 0;
+              const totalBundleBytes = bundleCatalog.maxBytes;
+
+              return (
                 <>
-                  <div>• {MINIT2I_ASSETS.graph.label}</div>
-                  <div>• {MINIT2I_ASSETS.weights.label}</div>
-                  <div>• {MINIT2I_ASSETS.vocab.label}</div>
-                  <div className="generate-bundle-cache">
-                    Cached locally: {formatCacheSize(MINIT2I_TOTAL_BYTES)}
+                  <div className="generate-bundle-head">
+                    <div className="insp-title">MODEL BUNDLE</div>
+                    <span className="generate-bundle-count">
+                      {bundleAssets.length} {bundleAssets.length === 1 ? "file" : "files"}
+                    </span>
                   </div>
+                  <ul className="generate-bundle-files">
+                    {bundleAssets.map(asset => (
+                      <li className="generate-bundle-file" key={asset.localFile}>
+                        <span className="generate-bundle-file-left">
+                          <span
+                            className={`generate-bundle-dot ${asset.cached ? "cached" : "uncached"}`}
+                            title={asset.cached ? "Cached" : "Not cached"}
+                            aria-label={asset.cached ? "Cached" : "Not cached"}
+                          />
+                          <span className="generate-bundle-file-name" title={asset.label}>
+                            {asset.localFile}
+                          </span>
+                        </span>
+                        <span className="generate-bundle-file-size">
+                          {formatCacheSize(asset.sizeBytes ?? asset.maxBytes)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  {isBundleDownloading ? (
+                    <div className="generate-bundle-progress">
+                      <div className="generate-bundle-footer">
+                        <span className="generate-bundle-status downloading">
+                          {bundleDownloadPct !== null
+                            ? `Downloading… ${bundleDownloadPct}%`
+                            : bundleDownload.statusText}
+                        </span>
+                        {onCancelDownload && (
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            onClick={onCancelDownload}
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                      <div
+                        className="models-row-progress-track"
+                        role="progressbar"
+                        aria-label={`Downloading ${bundleCatalog.displayName}`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={bundleDownloadPct ?? undefined}
+                      >
+                        <div
+                          className={`models-row-progress-fill ${
+                            bundleDownloadPct === null ? "indeterminate" : ""
+                          }`}
+                          style={
+                            bundleDownloadPct !== null
+                              ? { width: `${bundleDownloadPct}%` }
+                              : undefined
+                          }
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="generate-bundle-footer">
+                      <span
+                        className={`generate-bundle-status ${
+                          isFullyCached ? "cached" : isPartiallyCached ? "partial" : "uncached"
+                        }`}
+                      >
+                        {!cacheSupported
+                          ? `Cache Storage unavailable · ${formatCacheSize(totalBundleBytes)}`
+                          : bundleChecking && !matchedStatus
+                          ? `Checking local cache…`
+                          : isFullyCached
+                          ? `Cached locally · ${formatCacheSize(
+                              matchedStatus?.sizeBytes ?? totalBundleBytes
+                            )}`
+                          : isPartiallyCached
+                          ? `Partially cached · ${formatCacheSize(cachedBytes)} / ${formatCacheSize(
+                              totalBundleBytes
+                            )}`
+                          : `Not cached locally · 0 B / ${formatCacheSize(totalBundleBytes)}`}
+                      </span>
+                      {cacheSupported && !isFullyCached && (
+                        <button
+                          type="button"
+                          className="subtle small-btn generate-bundle-download-btn"
+                          onClick={() => void handleDownloadBundle()}
+                          disabled={
+                            !onDownloadModel ||
+                            running ||
+                            externalBusy ||
+                            (bundleChecking && !matchedStatus)
+                          }
+                        >
+                          {isPartiallyCached ? "Resume bundle" : "Download bundle"}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {bundleDownloadError && (
+                    <div className="generate-error-text" role="alert">
+                      {bundleDownloadError}
+                    </div>
+                  )}
                 </>
-              ) : (
-                <>
-                  <div>• {DL2_ASSETS.textEncoderWeights.label}</div>
-                  <div>• {DL2_ASSETS.transformerWeights.label}</div>
-                  <div>• {DL2_ASSETS.vaeDecoder.label}</div>
-                  <div>• {DL2_ASSETS.tokenizer.label}</div>
-                  <div className="generate-bundle-cache">
-                    Cached locally: {formatCacheSize(DL2_TOTAL_BYTES)}
-                  </div>
-                </>
-              )}
-            </div>
+              );
+            })()}
           </div>
 
           {fallbackNotice && (
