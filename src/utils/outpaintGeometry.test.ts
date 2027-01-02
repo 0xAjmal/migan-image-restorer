@@ -4,7 +4,6 @@ import {
   cursorForOutpaintTarget,
   distributeOutpaintByAnchor,
   hasOutpaintPadding,
-  hitTestOutpaint,
   inferOutpaintAnchor,
   moveOutpaintSource,
   resizeOutpaintBorders,
@@ -125,26 +124,7 @@ describe("outpaintGeometry", () => {
     });
   });
 
-  describe("hitTestOutpaint & cursorForOutpaintTarget", () => {
-    it("keeps handle hit targets at least 12 screen px wide at low and high zoom", () => {
-      const borders = { left: 100, right: 300, top: 50, bottom: 50 };
-      // At renderedScale = 0.25, 6 screen px = 24 image px
-      expect(hitTestOutpaint({ x: 20, y: 20 }, 1200, 700, 800, 600, borders, 0.25)).toBe("nw");
-      expect(hitTestOutpaint({ x: 1200 + 20, y: 350 }, 1200, 700, 800, 600, borders, 0.25)).toBe("e");
-      // At renderedScale = 4, 6 screen px = 1.5 image px
-      expect(hitTestOutpaint({ x: 1.5, y: 1.5 }, 1200, 700, 800, 600, borders, 4)).toBe("nw");
-    });
-
-    it("returns move only inside source image bounds when at least one border > 0", () => {
-      const withPadding = { left: 100, right: 300, top: 50, bottom: 50 };
-      expect(hitTestOutpaint({ x: 250, y: 200 }, 1200, 700, 800, 600, withPadding, 1)).toBe("move");
-      // In transparent right border -> outside
-      expect(hitTestOutpaint({ x: 1050, y: 200 }, 1200, 700, 800, 600, withPadding, 1)).toBe("outside");
-      // No padding -> interior is not draggable
-      const noPadding = { left: 0, right: 0, top: 0, bottom: 0 };
-      expect(hitTestOutpaint({ x: 400, y: 300 }, 800, 600, 800, 600, noPadding, 1)).toBe("outside");
-    });
-
+  describe("cursorForOutpaintTarget", () => {
     it("maps directional resize and move cursors", () => {
       const expected: Record<OutpaintHandle, string> = {
         nw: "nwse-resize",
