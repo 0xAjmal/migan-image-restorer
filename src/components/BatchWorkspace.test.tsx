@@ -330,7 +330,9 @@ describe("BatchWorkspace step button target size and responsive wrapping", () =>
     expect(html).toContain("+ W×H");
     expect(html).toContain("+ Format");
     // Sequence controls
-    expect(html).toContain('aria-label="Sequence start"');
+    expect(html).toContain('Start at<span class="sr-only"> sequence number</span>');
+    expect(html).not.toContain('aria-label="Sequence start"');
+    expect(html).not.toContain('aria-label="Background fill"');
     expect(html).toContain('aria-label="Sequence padding"');
     // Live ZIP path preview resolves first queued item's name, sequence, preset, and dimensions
     expect(html).toContain("e-commerce-cutout/sneaker-front_005_1200x900.webp");
@@ -385,7 +387,10 @@ describe("BatchWorkspace step button target size and responsive wrapping", () =>
     expect(scrollRule).toMatch(/padding-bottom\s*:\s*4px/);
 
     expect(styleCss).toMatch(
-      /@media\s*\(\s*max-width\s*:\s*760px\s*\)\s*\{[\s\S]*?\.batch-inspector\s*\{[^}]*padding-bottom\s*:\s*calc\(120px\s*\+\s*env\(safe-area-inset-bottom,\s*0px\)\)/
+      /@media\s*\(\s*max-width\s*:\s*760px\s*\)\s*\{[\s\S]*?\.app-shell\s*\{[^}]*padding\s*:\s*0\s+8px\s+calc\(var\(--mobile-action-bar-height,\s*76px\)\s*\+\s*24px\)/
+    );
+    expect(styleCss).not.toMatch(
+      /@media\s*\(\s*max-width\s*:\s*760px\s*\)\s*\{[\s\S]*?\.batch-inspector\s*\{[^}]*padding-bottom\s*:\s*calc\(120px/
     );
   });
 });
