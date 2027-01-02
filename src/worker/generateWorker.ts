@@ -1,0 +1,1280 @@
+import * as ort from "onnxruntime-web";
+import type { InferenceEngine } from "../types/inference";
+import { MODEL_CACHE_NAME } from "../utils/modelCache";
+import {
+  DL2_ASSETS,
+  DL2_DIT_SEQ_LEN,
+  DL2_DROP_INDEX,
+  DL2_HIDDEN_DIM,
+  DL2_LATENT_SHAPE,
+  DL2_PAD_TOKEN_ID,
+  DL2_RESOLUTION,
+  DL2_SCHEDULER,
+  DL2_T2I_TEMPLATE,
+  DL2_TE_SEQ_LEN,
+  sliceAndPadDl2Embeddings,
+  type BinaryAsset
+} from "../utils/dreamlite2Config";
+import {
+  applyFlowMatchEulerStep,
+  chwToRgba,
+  generateGaussianLatents
+} from "../utils/generateSampler";
+import {
+  computeVariationProgressPct,
+  computeVariationSeeds,
+  formatVariationProgressMessage,
+  sanitizeVariationCount,
+  type VariationCount
+} from "../utils/generateHistory";
+import {
+  DEFAULT_GENERATE_MODEL,
+  MINIT2I_ASSETS,
+  MINIT2I_PROMPT_LENGTH,
+  MINIT2I_RESOLUTION,
+  generateMiniT2iNoise,
+  type GenerateModelId
+} from "../utils/minit2iConfig";
+import { QwenBpeTokenizer, type QwenTokenizerJson } from "../utils/qwenBpeTokenizer";
+import { T5Tokenizer, type T5VocabEntry } from "../utils/t5Tokenizer";
+import { verifyIntegrity } from "../utils/sha256";
+
+type GenerateRequest =
+  | {
+      type: "generate";
+      requestId: number;
+      prompt: string;
+      seed: number;
+      steps?: number;
+      engine: InferenceEngine;
+      model?: GenerateModelId;
+      variations?: VariationCount;
+    }
+  | { type: "validatePrompt"; requestId: number; prompt: string; model?: GenerateModelId }
+  | { type: "cancel"; requestId: number }
+  | { type: "clearSessions" };
+
+type GenerateStage = "downloading" | "loading" | "encoding" | "sampling" | "decoding";
+
+const ORT_BASE = new URL("../ort/", import.meta.url).toString();
+let ortConfigured = false;
+
+function configureOrt(): void {
+  if (ortConfigured) return;
+  ort.env.wasm.wasmPaths = ORT_BASE;
+  ort.env.wasm.numThreads = 1;
+  ortConfigured = true;
+}
+
+export const GENERATE_DOWNLOAD_TIMEOUT_MS = 120_000;
+
+let latestGenerateRequestId = 0;
+const cancelledRequestIds = new Set<number>();
+const activeDownloadControllers = new Map<number, AbortController>();
+const verifiedUrlsInSession = new Set<string>();
+let commandQueue: Promise<void> = Promise.resolve();
+
+export function createSerialCommandQueue() {
+  let tail: Promise<void> = Promise.resolve();
+  return function enqueue(task: () => Promise<void>): Promise<void> {
+    const next = tail.then(task, task);
+    tail = next.catch(() => undefined);
+    return next;
+  };
+}
+
+const enqueueCommand = createSerialCommandQueue();
+
+let minit2iSession: ort.InferenceSession | null = null;
+let minit2iEngine: InferenceEngine | null = null;
+let minit2iTokenizer: T5Tokenizer | null = null;
+let minit2iWebGpuFailed = false;
+
+let dl2Tokenizer: QwenBpeTokenizer | null = null;
+let dl2TeSession: ort.InferenceSession | null = null;
+let dl2TeEngine: InferenceEngine | null = null;
+let dl2DitSession: ort.InferenceSession | null = null;
+let dl2DitEngine: InferenceEngine | null = null;
+let dl2VaeSession: ort.InferenceSession | null = null;
+let dl2VaeEngine: InferenceEngine | null = null;
+let dl2TeWebGpuFailed = false;
+let dl2DitWebGpuFailed = false;
+let dl2VaeWebGpuFailed = false;
+
+/**
+ * Runs a stage operation on the active engine; if it fails at runtime on WebGPU
+ * (and is not cancelled), rebuilds only that stage on WASM and retries once.
+ */
+export async function runWithWebGpuFallback<T>(params: {
+  activeEngine: InferenceEngine;
+  shouldAbort: () => boolean;
+  runPrimary: () => Promise<T>;
+  onFallback: (err: unknown) => Promise<void>;
+  runWasmRetry: () => Promise<T>;
+}): Promise<{ result: T; engineUsed: InferenceEngine }> {
+  try {
+    return { result: await params.runPrimary(), engineUsed: params.activeEngine };
+  } catch (err) {
+    if (params.activeEngine !== "webgpu" || params.shouldAbort()) {
+      throw err;
+    }
+    await params.onFallback(err);
+    if (params.shouldAbort()) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    return { result: await params.runWasmRetry(), engineUsed: "wasm" };
+  }
+}
+
+function isCancelled(requestId: number): boolean {
+  return cancelledRequestIds.has(requestId) || latestGenerateRequestId !== requestId;
+}
+
+function clearCancelledId(requestId: number): void {
+  cancelledRequestIds.delete(requestId);
+}
+
+function postProgress(
+  requestId: number,
+  stage: GenerateStage,
+  message: string,
+  pct: number | null,
+  step?: number,
+  totalSteps?: number,
+  variationIndex?: number,
+  variationTotal?: number
+): void {
+  if (isCancelled(requestId)) return;
+  if (typeof self === "undefined" || typeof self.postMessage !== "function") return;
+  self.postMessage({
+    type: "progress",
+    requestId,
+    stage,
+    message,
+    pct,
+    step,
+    totalSteps,
+    variationIndex,
+    variationTotal
+  });
+}
+
+export type TensorHealth = "ok" | "non_finite" | "flat";
+
+/**
+ * Checks every element of a tensor for NaN/Infinity and verifies standard deviation
+ * exceeds minStd so silent all-zero or constant WebGPU outputs trigger WASM fallback.
+ */
+export function checkTensorHealth(data: Float32Array, minStd: number): TensorHealth {
+  if (data.length === 0) return "flat";
+  let sum = 0;
+  let sumSq = 0;
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i];
+    if (!Number.isFinite(v)) return "non_finite";
+    sum += v;
+    sumSq += v * v;
+  }
+  const mean = sum / data.length;
+  const variance = Math.max(0, sumSq / data.length - mean * mean);
+  return Math.sqrt(variance) < minStd ? "flat" : "ok";
+}
+
+/**
+ * Detects NaN/Inf or flat CHW images (including TAEF2 zero-latent outputs whose
+ * convolution zero-padding creates a faint border ring around a flat interior).
+ */
+export function isDegenerateImage(
+  data: Float32Array,
+  width?: number,
+  height?: number
+): boolean {
+  if (data.length === 0) return true;
+  for (let i = 0; i < data.length; i++) {
+    if (!Number.isFinite(data[i])) return true;
+  }
+
+  let min = Infinity;
+  let max = -Infinity;
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+
+  if (width && height && width >= 20 && height >= 20 && data.length >= width * height * 3) {
+    const plane = width * height;
+    const x0 = Math.floor(width * 0.1);
+    const x1 = Math.ceil(width * 0.9);
+    const y0 = Math.floor(height * 0.1);
+    const y1 = Math.ceil(height * 0.9);
+    for (let c = 0; c < 3; c++) {
+      const cOff = c * plane;
+      for (let y = y0; y < y1; y += 2) {
+        const rowOff = cOff + y * width;
+        for (let x = x0; x < x1; x += 2) {
+          const v = data[rowOff + x];
+          if (v < min) min = v;
+          if (v > max) max = v;
+          sum += v;
+          sumSq += v * v;
+          count += 1;
+        }
+      }
+    }
+  } else {
+    const step = Math.max(1, Math.floor(data.length / 4096));
+    for (let i = 0; i < data.length; i += step) {
+      const v = data[i];
+      if (v < min) min = v;
+      if (v > max) max = v;
+      sum += v;
+      sumSq += v * v;
+      count += 1;
+    }
+  }
+
+  if (count === 0) return true;
+  const mean = sum / count;
+  const std = Math.sqrt(Math.max(0, sumSq / count - mean * mean));
+  return max - min < 0.08 || std < 0.025;
+}
+
+/**
+ * Reads a streaming Fetch Response into a single contiguous Uint8Array while
+ * minimizing transient peak memory and enforcing a hard byte cap.
+ *
+ * When Content-Length is known and reasonable (<= maxBytes), chunks are
+ * copied directly into a single preallocated buffer instead of holding both
+ * `chunks[]` and a concatenated copy simultaneously.
+ */
+export async function readStreamedResponseBytes(
+  res: Response,
+  expectedLength: number,
+  maxBytes: number,
+  shouldAbort: () => boolean,
+  onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal
+): Promise<Uint8Array<ArrayBuffer>> {
+  const hasByteCap = Number.isFinite(maxBytes);
+
+  if (!res.body) {
+    if (shouldAbort() || signal?.aborted) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (shouldAbort() || signal?.aborted) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    if (hasByteCap && buf.byteLength > maxBytes) {
+      throw new Error(`Download exceeds maximum allowed size (${buf.byteLength} > ${maxBytes} bytes)`);
+    }
+    return buf;
+  }
+
+  const reader = res.body.getReader();
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal) {
+    if (signal.aborted) {
+      await reader.cancel().catch(() => undefined);
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  const canPrealloc =
+    Number.isFinite(expectedLength) &&
+    expectedLength > 0 &&
+    (!hasByteCap || expectedLength <= maxBytes);
+
+  let prealloc: Uint8Array<ArrayBuffer> | null = canPrealloc
+    ? new Uint8Array(new ArrayBuffer(expectedLength))
+    : null;
+  const overflowChunks: Uint8Array[] = [];
+  let loaded = 0;
+
+  try {
+    while (true) {
+      if (shouldAbort() || signal?.aborted) {
+        await reader.cancel().catch(() => undefined);
+        prealloc = null;
+        overflowChunks.length = 0;
+        throw new DOMException("Generation cancelled", "AbortError");
+      }
+      const { done, value } = await reader.read();
+      if (shouldAbort() || signal?.aborted) {
+        await reader.cancel().catch(() => undefined);
+        prealloc = null;
+        overflowChunks.length = 0;
+        throw new DOMException("Generation cancelled", "AbortError");
+      }
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      const nextLoaded = loaded + value.byteLength;
+      if (hasByteCap && nextLoaded > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        prealloc = null;
+        overflowChunks.length = 0;
+        throw new Error(`Download exceeds maximum allowed size (> ${maxBytes} bytes)`);
+      }
+
+      if (prealloc && nextLoaded <= prealloc.byteLength) {
+        prealloc.set(value, loaded);
+      } else {
+        if (prealloc) {
+          if (loaded > 0) {
+            overflowChunks.push(prealloc.subarray(0, loaded));
+          }
+          prealloc = null;
+        }
+        overflowChunks.push(value);
+      }
+
+      loaded = nextLoaded;
+      onProgress?.(loaded, expectedLength);
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+
+  if (prealloc) {
+    return loaded === prealloc.byteLength
+      ? prealloc
+      : new Uint8Array(prealloc.buffer, 0, loaded);
+  }
+
+  const out = new Uint8Array(new ArrayBuffer(loaded));
+  let offset = 0;
+  for (const chunk of overflowChunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  overflowChunks.length = 0;
+  return out;
+}
+
+export async function fetchAndCacheAsset(
+  asset: BinaryAsset,
+  requestId: number,
+  options?: {
+    allowSessionVerifiedSkip?: boolean;
+    timeoutMs?: number;
+    shouldAbort?: () => boolean;
+  }
+): Promise<ArrayBuffer> {
+  const shouldAbort = options?.shouldAbort ?? (() => isCancelled(requestId));
+  if (shouldAbort()) {
+    throw new DOMException("Generation cancelled", "AbortError");
+  }
+
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const hit = await cache.match(asset.url);
+      if (hit) {
+        const buf = await hit.arrayBuffer();
+        if (options?.allowSessionVerifiedSkip && verifiedUrlsInSession.has(asset.url)) {
+          return buf;
+        }
+        try {
+          await verifyIntegrity(new Uint8Array(buf), asset.sha256, asset.label);
+          verifiedUrlsInSession.add(asset.url);
+          return buf;
+        } catch {
+          verifiedUrlsInSession.delete(asset.url);
+          await cache.delete(asset.url);
+        }
+      } else {
+        verifiedUrlsInSession.delete(asset.url);
+      }
+    } catch {
+      // CacheStorage unavailable or corrupted; fall through to network
+    }
+  }
+
+  postProgress(requestId, "downloading", `Downloading ${asset.label}...`, 0);
+  const timeoutMs = options?.timeoutMs ?? GENERATE_DOWNLOAD_TIMEOUT_MS;
+  const controller = new AbortController();
+  activeDownloadControllers.set(requestId, controller);
+  let timedOut = false;
+  const timer =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+  let bytes: Uint8Array<ArrayBuffer>;
+  try {
+    const res = await fetch(asset.url, {
+      mode: "cors",
+      credentials: "omit",
+      signal: controller.signal
+    });
+    if (shouldAbort()) {
+      controller.abort();
+      void res.body?.cancel().catch(() => undefined);
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new Error(`Failed to download ${asset.label} (HTTP ${res.status})`);
+    }
+
+    const rawEncoding = res.headers.get("Content-Encoding");
+    const hasContentEncoding = Boolean(
+      rawEncoding && rawEncoding.trim() !== "" && rawEncoding.trim().toLowerCase() !== "identity"
+    );
+    const contentLenHeader = res.headers.get("Content-Length");
+    const parsedLen =
+      contentLenHeader !== null && contentLenHeader.trim() !== ""
+        ? Number(contentLenHeader)
+        : NaN;
+
+    if (!hasContentEncoding && Number.isFinite(parsedLen) && parsedLen > asset.maxBytes) {
+      controller.abort();
+      void res.body?.cancel().catch(() => undefined);
+      throw new Error(
+        `${asset.label} exceeds maximum allowed size (${parsedLen} > ${asset.maxBytes} bytes)`
+      );
+    }
+
+    const expectedLength =
+      !hasContentEncoding && Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : 0;
+    const totalBytes = expectedLength > 0 ? expectedLength : asset.maxBytes;
+
+    bytes = await readStreamedResponseBytes(
+      res,
+      expectedLength,
+      asset.maxBytes,
+      shouldAbort,
+      (loaded) => {
+        const pct = totalBytes > 0 ? Math.min(100, Math.round((loaded / totalBytes) * 100)) : null;
+        postProgress(
+          requestId,
+          "downloading",
+          `Downloading ${asset.label}${pct !== null ? ` (${pct}%)` : ""}`,
+          pct
+        );
+      },
+      controller.signal
+    );
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+    if (shouldAbort()) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    if (timedOut) {
+      throw new Error(`Download timed out for ${asset.label} after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    if (activeDownloadControllers.get(requestId) === controller) {
+      activeDownloadControllers.delete(requestId);
+    }
+  }
+
+  await verifyIntegrity(bytes, asset.sha256, asset.label);
+  verifiedUrlsInSession.add(asset.url);
+
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const cacheBody =
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? bytes
+          : bytes.slice();
+      await cache.put(
+        asset.url,
+        new Response(cacheBody, {
+          headers: {
+            "Content-Type": asset.localFile.endsWith(".json")
+              ? "application/json"
+              : "application/octet-stream",
+            "Content-Length": String(cacheBody.byteLength)
+          }
+        })
+      );
+    } catch {
+      // Non-fatal if CacheStorage quota is full
+    }
+  }
+
+  if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+    return bytes.buffer;
+  }
+  return bytes.slice().buffer;
+}
+
+async function createSessionWithFallback(
+  graphBytes: ArrayBuffer,
+  preferredEngine: InferenceEngine,
+  label: string,
+  options?: {
+    externalData?: { path: string; data: ArrayBuffer };
+    graphOptimizationLevel?: ort.InferenceSession.SessionOptions["graphOptimizationLevel"];
+  }
+): Promise<{ session: ort.InferenceSession; actualEngine: InferenceEngine }> {
+  configureOrt();
+  const attempts: InferenceEngine[] =
+    preferredEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
+  const optLevel = options?.graphOptimizationLevel ?? "all";
+
+  let lastErr: unknown;
+  for (const ep of attempts) {
+    try {
+      const sessionOpts: ort.InferenceSession.SessionOptions = {
+        executionProviders: [ep],
+        graphOptimizationLevel: optLevel
+      };
+      if (options?.externalData) {
+        sessionOpts.externalData = [
+          {
+            path: options.externalData.path,
+            data: new Uint8Array(options.externalData.data)
+          }
+        ];
+      }
+      const session = await ort.InferenceSession.create(new Uint8Array(graphBytes), sessionOpts);
+      return { session, actualEngine: ep };
+    } catch (err) {
+      lastErr = err;
+      if (ep === "webgpu") {
+        continue;
+      }
+    }
+  }
+  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+  throw new Error(`Failed to initialize ${label}: ${msg}`);
+}
+
+async function releaseMiniT2iSession(): Promise<void> {
+  await minit2iSession?.release().catch(() => undefined);
+  minit2iSession = null;
+  minit2iEngine = null;
+}
+
+async function releaseDl2Sessions(): Promise<void> {
+  await dl2TeSession?.release().catch(() => undefined);
+  await dl2DitSession?.release().catch(() => undefined);
+  await dl2VaeSession?.release().catch(() => undefined);
+  dl2TeSession = null;
+  dl2TeEngine = null;
+  dl2DitSession = null;
+  dl2DitEngine = null;
+  dl2VaeSession = null;
+  dl2VaeEngine = null;
+}
+
+async function ensureMiniT2iSession(
+  requestId: number,
+  preferredEngine: InferenceEngine
+): Promise<InferenceEngine> {
+  if (!minit2iTokenizer) {
+    const vocabBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.vocab, requestId);
+    const vocab = JSON.parse(new TextDecoder("utf-8").decode(vocabBuf)) as T5VocabEntry[];
+    minit2iTokenizer = new T5Tokenizer(vocab);
+  }
+
+  const targetEngine: InferenceEngine =
+    preferredEngine === "webgpu" && minit2iWebGpuFailed ? "wasm" : preferredEngine;
+
+  if (minit2iSession && minit2iEngine === targetEngine) {
+    return minit2iEngine;
+  }
+
+  await releaseDl2Sessions();
+  await releaseMiniT2iSession();
+
+  const graphBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.graph, requestId);
+  const weightsBuf = await fetchAndCacheAsset(MINIT2I_ASSETS.weights, requestId);
+  postProgress(
+    requestId,
+    "loading",
+    `Loading MiniT2I-B-16-MF (${targetEngine.toUpperCase()})...`,
+    null
+  );
+
+  const created = await createSessionWithFallback(
+    graphBuf,
+    targetEngine,
+    "MiniT2I-B-16-MF",
+    {
+      externalData: { path: "minit2i.onnx.data", data: weightsBuf },
+      graphOptimizationLevel: "all"
+    }
+  );
+  if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+    minit2iWebGpuFailed = true;
+  }
+  minit2iSession = created.session;
+  minit2iEngine = created.actualEngine;
+  return created.actualEngine;
+}
+
+async function handleMiniT2iGenerate(
+  requestId: number,
+  prompt: string,
+  seed: number,
+  engine: InferenceEngine,
+  variations: VariationCount = 1
+): Promise<void> {
+  const batchStartedAt = performance.now();
+  const variationTotal = sanitizeVariationCount(variations);
+  const variationSeeds = computeVariationSeeds(seed, variationTotal);
+
+  const activeEngine = await ensureMiniT2iSession(requestId, engine);
+  if (isCancelled(requestId)) return;
+
+  postProgress(requestId, "encoding", "Tokenizing prompt with FLAN-T5...", null);
+  const encoded = minit2iTokenizer!.encodePadded(prompt, MINIT2I_PROMPT_LENGTH);
+
+  for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++) {
+    if (isCancelled(requestId)) return;
+
+    const variationStartedAt = performance.now();
+    const variationSeed = variationSeeds[variationIndex];
+    const pct = Math.min(95, Math.max(5, Math.round(((variationIndex + 0.15) / variationTotal) * 100)));
+    const prefix = variationTotal > 1 ? `Variation ${variationIndex + 1} of ${variationTotal} · ` : "";
+    postProgress(
+      requestId,
+      "sampling",
+      `${prefix}Generating 512×512 (4-step MeanFlow, ${activeEngine.toUpperCase()})...`,
+      pct,
+      1,
+      1,
+      variationIndex,
+      variationTotal
+    );
+
+    const idsTensor = new ort.Tensor("int64", encoded.ids, [1, MINIT2I_PROMPT_LENGTH]);
+    const maskTensor = new ort.Tensor("int64", encoded.mask, [1, MINIT2I_PROMPT_LENGTH]);
+    const noiseTensor = new ort.Tensor("float32", generateMiniT2iNoise(variationSeed), [
+      1,
+      3,
+      MINIT2I_RESOLUTION,
+      MINIT2I_RESOLUTION
+    ]);
+    let outTensor: ort.Tensor | undefined;
+    let rgba: Uint8ClampedArray;
+    try {
+      const outputs = await minit2iSession!.run({
+        input_ids: idsTensor,
+        attention_mask: maskTensor,
+        noise: noiseTensor
+      });
+      outTensor = outputs.image ?? outputs[minit2iSession!.outputNames[0]];
+      const rawImage = (await outTensor.getData()) as Float32Array;
+      rgba = chwToRgba(rawImage, MINIT2I_RESOLUTION, MINIT2I_RESOLUTION);
+    } finally {
+      idsTensor.dispose();
+      maskTensor.dispose();
+      noiseTensor.dispose();
+      outTensor?.dispose();
+    }
+
+    if (isCancelled(requestId)) return;
+    const elapsedMs = Math.round(performance.now() - variationStartedAt);
+    const batchElapsedMs = Math.round(performance.now() - batchStartedAt);
+    self.postMessage(
+      {
+        type: "result",
+        requestId,
+        modelUsed: "minit2i",
+        variationIndex,
+        variationTotal,
+        seed: variationSeed,
+        width: MINIT2I_RESOLUTION,
+        height: MINIT2I_RESOLUTION,
+        rgba,
+        engineUsed: activeEngine,
+        vaeEngineUsed: activeEngine,
+        ditMs: elapsedMs,
+        decodeMs: 0,
+        elapsedMs,
+        batchElapsedMs,
+        matchedTokens: encoded.tokenCount,
+        matchedWholeWords: encoded.tokenCount,
+        unmatchedWords: []
+      },
+      { transfer: [rgba.buffer] }
+    );
+  }
+
+  if (isCancelled(requestId)) return;
+  self.postMessage({
+    type: "done",
+    requestId,
+    variationTotal,
+    elapsedMs: Math.round(performance.now() - batchStartedAt)
+  });
+}
+
+async function loadDl2TeSession(
+  requestId: number,
+  targetEngine: InferenceEngine
+): Promise<InferenceEngine> {
+  if (dl2TeSession) {
+    await dl2TeSession.release().catch(() => undefined);
+    dl2TeSession = null;
+    dl2TeEngine = null;
+  }
+  const teGraph = await fetchAndCacheAsset(DL2_ASSETS.textEncoderGraph, requestId);
+  const teWeights = await fetchAndCacheAsset(DL2_ASSETS.textEncoderWeights, requestId);
+  postProgress(
+    requestId,
+    "loading",
+    `Loading Qwen3.5-0.8B text encoder (${targetEngine.toUpperCase()})...`,
+    null
+  );
+  const created = await createSessionWithFallback(
+    teGraph,
+    targetEngine,
+    "DreamLite2 Text Encoder",
+    {
+      externalData: { path: "text_encoder.onnx.data", data: teWeights },
+      graphOptimizationLevel: "all"
+    }
+  );
+  if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+    dl2TeWebGpuFailed = true;
+  }
+  dl2TeSession = created.session;
+  dl2TeEngine = created.actualEngine;
+  return created.actualEngine;
+}
+
+async function loadDl2DitSession(
+  requestId: number,
+  targetEngine: InferenceEngine
+): Promise<InferenceEngine> {
+  if (dl2DitSession) {
+    await dl2DitSession.release().catch(() => undefined);
+    dl2DitSession = null;
+    dl2DitEngine = null;
+  }
+  const ditGraph = await fetchAndCacheAsset(DL2_ASSETS.transformerGraph, requestId);
+  const ditWeights = await fetchAndCacheAsset(DL2_ASSETS.transformerWeights, requestId);
+  postProgress(
+    requestId,
+    "loading",
+    `Loading DreamLite2 DiT (${targetEngine.toUpperCase()})...`,
+    null
+  );
+  // Use "basic" optimization level to avoid ORT SimplifiedLayerNormFusion bug on this graph.
+  const created = await createSessionWithFallback(
+    ditGraph,
+    targetEngine,
+    "DreamLite2 DiT",
+    {
+      externalData: { path: "transformer.onnx.data", data: ditWeights },
+      graphOptimizationLevel: "basic"
+    }
+  );
+  if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+    dl2DitWebGpuFailed = true;
+  }
+  dl2DitSession = created.session;
+  dl2DitEngine = created.actualEngine;
+  return created.actualEngine;
+}
+
+async function loadDl2VaeSession(
+  requestId: number,
+  targetEngine: InferenceEngine,
+  allowSessionVerifiedSkip = false
+): Promise<InferenceEngine> {
+  if (dl2VaeSession) {
+    await dl2VaeSession.release().catch(() => undefined);
+    dl2VaeSession = null;
+    dl2VaeEngine = null;
+  }
+  const vaeBuf = await fetchAndCacheAsset(DL2_ASSETS.vaeDecoder, requestId, {
+    allowSessionVerifiedSkip
+  });
+  postProgress(
+    requestId,
+    "loading",
+    `Loading TAEF2 FP16 decoder (${targetEngine.toUpperCase()})...`,
+    null
+  );
+  const created = await createSessionWithFallback(
+    vaeBuf,
+    targetEngine,
+    "TAEF2 FP16 Decoder",
+    { graphOptimizationLevel: "all" }
+  );
+  if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
+    dl2VaeWebGpuFailed = true;
+  }
+  dl2VaeSession = created.session;
+  dl2VaeEngine = created.actualEngine;
+  return created.actualEngine;
+}
+
+async function ensureDl2Sessions(
+  requestId: number,
+  preferredEngine: InferenceEngine
+): Promise<InferenceEngine> {
+  await releaseMiniT2iSession();
+
+  if (!dl2Tokenizer) {
+    const tokBuf = await fetchAndCacheAsset(DL2_ASSETS.tokenizer, requestId);
+    const tokJson = JSON.parse(new TextDecoder("utf-8").decode(tokBuf)) as QwenTokenizerJson;
+    dl2Tokenizer = new QwenBpeTokenizer(tokJson);
+  }
+
+  const teTarget: InferenceEngine =
+    preferredEngine === "webgpu" && dl2TeWebGpuFailed ? "wasm" : preferredEngine;
+  if (!dl2TeSession || dl2TeEngine !== teTarget) {
+    await loadDl2TeSession(requestId, teTarget);
+  }
+
+  const ditTarget: InferenceEngine =
+    preferredEngine === "webgpu" && dl2DitWebGpuFailed ? "wasm" : preferredEngine;
+  if (!dl2DitSession || dl2DitEngine !== ditTarget) {
+    await loadDl2DitSession(requestId, ditTarget);
+  }
+
+  const vaeTarget: InferenceEngine =
+    preferredEngine === "webgpu" && dl2VaeWebGpuFailed ? "wasm" : preferredEngine;
+  if (!dl2VaeSession || dl2VaeEngine !== vaeTarget) {
+    await loadDl2VaeSession(requestId, vaeTarget);
+  }
+
+  return dl2DitEngine ?? ditTarget;
+}
+
+async function runDl2TextEncoder(
+  encoded: { ids: BigInt64Array; mask: BigInt64Array; tokenCount: number }
+): Promise<ReturnType<typeof sliceAndPadDl2Embeddings>> {
+  const idsTensor = new ort.Tensor("int64", encoded.ids, [1, DL2_TE_SEQ_LEN]);
+  const maskTensor = new ort.Tensor("int64", encoded.mask, [1, DL2_TE_SEQ_LEN]);
+  let hsTensor: ort.Tensor | undefined;
+  try {
+    const teOut = await dl2TeSession!.run({
+      input_ids: idsTensor,
+      attention_mask: maskTensor
+    });
+    hsTensor = teOut.last_hidden_state ?? teOut[dl2TeSession!.outputNames[0]];
+    const hsData = (await hsTensor.getData()) as Float32Array;
+    return sliceAndPadDl2Embeddings(
+      hsData,
+      encoded.tokenCount,
+      DL2_TE_SEQ_LEN,
+      DL2_DIT_SEQ_LEN,
+      DL2_HIDDEN_DIM,
+      DL2_DROP_INDEX
+    );
+  } finally {
+    idsTensor.dispose();
+    maskTensor.dispose();
+    hsTensor?.dispose();
+  }
+}
+
+async function runDl2DitStep(
+  latents: Float32Array,
+  tVal: number,
+  encHiddenTensor: ort.Tensor,
+  encMaskTensor: ort.Tensor
+): Promise<Float32Array> {
+  const [b, c, h, w] = DL2_LATENT_SHAPE;
+  const latentTensor = new ort.Tensor("float32", latents, [b, c, h, w]);
+  const timestepTensor = new ort.Tensor("float32", new Float32Array([tVal]), [1]);
+  let outTensor: ort.Tensor | undefined;
+  try {
+    const outputs = await dl2DitSession!.run({
+      hidden_states: latentTensor,
+      encoder_hidden_states: encHiddenTensor,
+      timestep: timestepTensor,
+      encoder_attention_mask: encMaskTensor
+    });
+    outTensor = outputs.velocity ?? outputs[dl2DitSession!.outputNames[0]];
+    const velocity = (await outTensor.getData()) as Float32Array;
+    return velocity.slice();
+  } finally {
+    latentTensor.dispose();
+    timestepTensor.dispose();
+    outTensor?.dispose();
+  }
+}
+
+async function runDl2VaeDecode(latents: Float32Array): Promise<Float32Array> {
+  const [b, c, h, w] = DL2_LATENT_SHAPE;
+  const decodeInput = new ort.Tensor("float32", latents, [b, c, h, w]);
+  let decodedTensor: ort.Tensor | undefined;
+  try {
+    const outputs = await dl2VaeSession!.run({ latents: decodeInput });
+    decodedTensor = outputs.image ?? outputs[dl2VaeSession!.outputNames[0]];
+    const rawImage = (await decodedTensor.getData()) as Float32Array;
+    return rawImage.slice();
+  } finally {
+    decodeInput.dispose();
+    decodedTensor?.dispose();
+  }
+}
+
+async function handleDreamLite2Generate(
+  requestId: number,
+  prompt: string,
+  seed: number,
+  engine: InferenceEngine,
+  variations: VariationCount = 1
+): Promise<void> {
+  const batchStartedAt = performance.now();
+  const variationTotal = sanitizeVariationCount(variations);
+  const variationSeeds = computeVariationSeeds(seed, variationTotal);
+
+  const activeEngine = await ensureDl2Sessions(requestId, engine);
+  if (isCancelled(requestId)) return;
+
+  postProgress(
+    requestId,
+    "encoding",
+    `Encoding prompt with Qwen3.5-0.8B (${(dl2TeEngine ?? activeEngine).toUpperCase()})...`,
+    null
+  );
+
+  const rendered = DL2_T2I_TEMPLATE.replace("{}", prompt);
+  const encoded = dl2Tokenizer!.encodePadded(rendered, DL2_TE_SEQ_LEN, DL2_PAD_TOKEN_ID);
+  const { result: sliced } = await runWithWebGpuFallback({
+    activeEngine: dl2TeEngine ?? activeEngine,
+    shouldAbort: () => isCancelled(requestId),
+    runPrimary: async () => {
+      const out = await runDl2TextEncoder(encoded);
+      if ((dl2TeEngine ?? activeEngine) === "webgpu") {
+        const validEmb = out.embeddings.subarray(0, out.promptTokenCount * DL2_HIDDEN_DIM);
+        const health = checkTensorHealth(validEmb, 1e-3);
+        if (health !== "ok") {
+          throw new Error(`WebGPU returned ${health} embeddings in Qwen3.5 text encoder`);
+        }
+      }
+      return out;
+    },
+    onFallback: async (err) => {
+      dl2TeWebGpuFailed = true;
+      console.warn("[DreamLite2] Text encoder WebGPU fallback to WASM:", err);
+      postProgress(
+        requestId,
+        "encoding",
+        "WebGPU failed in text encoder — retrying on WASM...",
+        null
+      );
+      await loadDl2TeSession(requestId, "wasm");
+    },
+    runWasmRetry: () => runDl2TextEncoder(encoded)
+  });
+
+  if (isCancelled(requestId)) return;
+
+  const [b, c, h, w] = DL2_LATENT_SHAPE;
+  const totalSteps = DL2_SCHEDULER.timesteps.length;
+  const encHiddenTensor = new ort.Tensor("float32", sliced.embeddings, [
+    1,
+    DL2_DIT_SEQ_LEN,
+    DL2_HIDDEN_DIM
+  ]);
+  const encMaskTensor = new ort.Tensor("int64", sliced.mask, [1, DL2_DIT_SEQ_LEN]);
+
+  try {
+    for (let variationIndex = 0; variationIndex < variationTotal; variationIndex++) {
+      if (isCancelled(requestId)) return;
+
+      const variationStartedAt = performance.now();
+      const variationSeed = variationSeeds[variationIndex];
+      const latents = generateGaussianLatents(b * c * h * w, variationSeed);
+
+      const ditStartedAt = performance.now();
+      for (let step = 0; step < totalSteps; step++) {
+        if (isCancelled(requestId)) return;
+        const tVal = DL2_SCHEDULER.timesteps[step];
+        const sigma = DL2_SCHEDULER.sigmas[step];
+        const sigmaNext = DL2_SCHEDULER.sigmas[step + 1];
+
+        postProgress(
+          requestId,
+          "sampling",
+          formatVariationProgressMessage({
+            variationIndex,
+            variationTotal,
+            stage: "sampling",
+            step: step + 1,
+            totalSteps,
+            engineLabel: (dl2DitEngine ?? activeEngine).toUpperCase()
+          }),
+          computeVariationProgressPct({
+            variationIndex,
+            variationTotal,
+            stage: "sampling",
+            step,
+            totalSteps
+          }),
+          step + 1,
+          totalSteps,
+          variationIndex,
+          variationTotal
+        );
+
+        const { result: velocity } = await runWithWebGpuFallback({
+          activeEngine: dl2DitEngine ?? activeEngine,
+          shouldAbort: () => isCancelled(requestId),
+          runPrimary: async () => {
+            const vel = await runDl2DitStep(latents, tVal, encHiddenTensor, encMaskTensor);
+            if ((dl2DitEngine ?? activeEngine) === "webgpu") {
+              const health = checkTensorHealth(vel, 1e-3);
+              if (health !== "ok") {
+                throw new Error(`WebGPU returned ${health} velocity in DiT step ${step + 1}`);
+              }
+            }
+            return vel;
+          },
+          onFallback: async (err) => {
+            dl2DitWebGpuFailed = true;
+            console.warn("[DreamLite2] DiT WebGPU fallback to WASM:", err);
+            postProgress(
+              requestId,
+              "sampling",
+              "WebGPU failed in DiT — retrying step on WASM...",
+              computeVariationProgressPct({
+                variationIndex,
+                variationTotal,
+                stage: "sampling",
+                step,
+                totalSteps
+              }),
+              step + 1,
+              totalSteps,
+              variationIndex,
+              variationTotal
+            );
+            await loadDl2DitSession(requestId, "wasm");
+          },
+          runWasmRetry: () => runDl2DitStep(latents, tVal, encHiddenTensor, encMaskTensor)
+        });
+        applyFlowMatchEulerStep(latents, velocity, sigma, sigmaNext);
+      }
+      const ditMs = Math.round(performance.now() - ditStartedAt);
+
+      if (isCancelled(requestId)) return;
+      let decodeEngine = dl2VaeEngine ?? activeEngine;
+      postProgress(
+        requestId,
+        "decoding",
+        formatVariationProgressMessage({
+          variationIndex,
+          variationTotal,
+          stage: "decoding",
+          engineLabel: decodeEngine.toUpperCase()
+        }),
+        computeVariationProgressPct({
+          variationIndex,
+          variationTotal,
+          stage: "decoding",
+          totalSteps
+        }),
+        totalSteps,
+        totalSteps,
+        variationIndex,
+        variationTotal
+      );
+
+      const decodeStartedAt = performance.now();
+      const vaeRun = await runWithWebGpuFallback({
+        activeEngine: decodeEngine,
+        shouldAbort: () => isCancelled(requestId),
+        runPrimary: async () => {
+          const img = await runDl2VaeDecode(latents);
+          if (decodeEngine === "webgpu" && isDegenerateImage(img, DL2_RESOLUTION, DL2_RESOLUTION)) {
+            throw new Error("WebGPU returned flat/NaN output in TAEF2 decoder");
+          }
+          return img;
+        },
+        onFallback: async (err) => {
+          dl2VaeWebGpuFailed = true;
+          console.warn("[DreamLite2] TAEF2 decoder WebGPU fallback to WASM:", err);
+          postProgress(
+            requestId,
+            "decoding",
+            formatVariationProgressMessage({
+              variationIndex,
+              variationTotal,
+              stage: "decoding-retry",
+              engineLabel: "WASM"
+            }),
+            computeVariationProgressPct({
+              variationIndex,
+              variationTotal,
+              stage: "decoding",
+              totalSteps
+            }),
+            totalSteps,
+            totalSteps,
+            variationIndex,
+            variationTotal
+          );
+          await loadDl2VaeSession(requestId, "wasm", true);
+        },
+        runWasmRetry: () => runDl2VaeDecode(latents)
+      });
+      const rawImage = vaeRun.result;
+      decodeEngine = vaeRun.engineUsed;
+
+      const rgba = chwToRgba(rawImage, DL2_RESOLUTION, DL2_RESOLUTION);
+      const decodeMs = Math.round(performance.now() - decodeStartedAt);
+
+      if (isCancelled(requestId)) return;
+      const elapsedMs = Math.round(performance.now() - variationStartedAt);
+      const batchElapsedMs = Math.round(performance.now() - batchStartedAt);
+      self.postMessage(
+        {
+          type: "result",
+          requestId,
+          modelUsed: "dreamlite2",
+          variationIndex,
+          variationTotal,
+          seed: variationSeed,
+          width: DL2_RESOLUTION,
+          height: DL2_RESOLUTION,
+          rgba,
+          engineUsed: dl2DitEngine ?? activeEngine,
+          vaeEngineUsed: decodeEngine,
+          ditMs,
+          decodeMs,
+          elapsedMs,
+          batchElapsedMs,
+          matchedTokens: sliced.promptTokenCount,
+          matchedWholeWords: sliced.promptTokenCount,
+          unmatchedWords: []
+        },
+        { transfer: [rgba.buffer] }
+      );
+    }
+  } finally {
+    encHiddenTensor.dispose();
+    encMaskTensor.dispose();
+  }
+
+  if (isCancelled(requestId)) return;
+  self.postMessage({
+    type: "done",
+    requestId,
+    variationTotal,
+    elapsedMs: Math.round(performance.now() - batchStartedAt)
+  });
+}
+
+export interface GenerateWorkerRuntime {
+  enqueue: (task: () => Promise<void>) => Promise<void>;
+  cancel: (requestId: number) => void;
+  markLatestGenerate: (requestId: number) => void;
+  clearSessions: () => Promise<void>;
+  validatePrompt: (requestId: number, prompt: string, model?: GenerateModelId) => Promise<void>;
+  generate: (msg: Extract<GenerateRequest, { type: "generate" }>) => Promise<void>;
+}
+
+export function createGenerateWorkerMessageHandler(runtime: GenerateWorkerRuntime) {
+  return (event: MessageEvent<GenerateRequest>): void => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "cancel") {
+      runtime.cancel(msg.requestId);
+      return;
+    }
+
+    if (msg.type === "clearSessions") {
+      void runtime.enqueue(() => runtime.clearSessions());
+      return;
+    }
+
+    if (msg.type === "validatePrompt") {
+      void runtime.enqueue(() => runtime.validatePrompt(msg.requestId, msg.prompt, msg.model));
+      return;
+    }
+
+    if (msg.type === "generate") {
+      runtime.markLatestGenerate(msg.requestId);
+      void runtime.enqueue(() => runtime.generate(msg));
+    }
+  };
+}
+
+if (typeof self !== "undefined" && typeof self.postMessage === "function") {
+  self.onmessage = createGenerateWorkerMessageHandler({
+    enqueue: (task) => {
+      commandQueue = enqueueCommand(task);
+      return commandQueue;
+    },
+    cancel: (requestId) => {
+      cancelledRequestIds.add(requestId);
+      if (latestGenerateRequestId === requestId) {
+        latestGenerateRequestId = 0;
+      }
+      activeDownloadControllers.get(requestId)?.abort();
+    },
+    markLatestGenerate: (requestId) => {
+      const previousId = latestGenerateRequestId;
+      latestGenerateRequestId = requestId;
+      if (previousId !== 0 && previousId !== requestId) {
+        activeDownloadControllers.get(previousId)?.abort();
+      }
+    },
+    clearSessions: async () => {
+      await releaseMiniT2iSession();
+      await releaseDl2Sessions();
+    },
+    validatePrompt: async (requestId) => {
+      self.postMessage({
+        type: "promptValidation",
+        requestId,
+        available: false,
+        unmatchedWords: [],
+        tokenCount: 0
+      });
+    },
+    generate: async (msg) => {
+      if (isCancelled(msg.requestId)) {
+        clearCancelledId(msg.requestId);
+        return;
+      }
+      try {
+        const model = msg.model ?? DEFAULT_GENERATE_MODEL;
+        if (model === "dreamlite2") {
+          await handleDreamLite2Generate(
+            msg.requestId,
+            msg.prompt,
+            msg.seed,
+            msg.engine,
+            sanitizeVariationCount(msg.variations)
+          );
+        } else {
+          await handleMiniT2iGenerate(
+            msg.requestId,
+            msg.prompt,
+            msg.seed,
+            msg.engine,
+            sanitizeVariationCount(msg.variations)
+          );
+        }
+      } catch (err) {
+        if (isCancelled(msg.requestId)) return;
+        const message = err instanceof Error ? err.message : String(err);
+        self.postMessage({
+          type: "error",
+          requestId: msg.requestId,
+          message
+        });
+      } finally {
+        clearCancelledId(msg.requestId);
+      }
+    }
+  });
+}
