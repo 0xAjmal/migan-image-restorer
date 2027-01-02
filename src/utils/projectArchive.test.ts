@@ -1830,4 +1830,392 @@ describe("projectArchive", () => {
       expect(await readImageBlobDimensions(new Blob([excessiveMarkersJpeg]))).toBeNull();
     });
   });
+
+  describe("binary mask patch entries and compact manifest", () => {
+    async function buildBinaryPatchArchive(
+      commands: unknown[],
+      extraEntries: Array<{ name: string; bytes: Uint8Array }> = [],
+      width = 100,
+      height = 100
+    ): Promise<Blob> {
+      const manifest = {
+        format: KROMA_ARCHIVE_FORMAT,
+        schemaVersion: SESSION_SCHEMA_VERSION,
+        workspace: "restore",
+        document: {
+          id: "1",
+          original: { fileName: "mask-test.png", width, height, format: "image/png" },
+          working: { width, height },
+          operations: [],
+          mask: {
+            commands,
+            commandIdx: commands.length
+          }
+        },
+        editStates: [
+          { file: "states/state-0.png", mimeType: "image/png", width, height }
+        ],
+        editStateIdx: 0
+      };
+      return createZipBlob([
+        { name: KROMA_MANIFEST_NAME, blob: new Blob([JSON.stringify(manifest)], { type: "application/json" }) },
+        { name: "states/state-0.png", blob: new Blob([makePngHeaderBytes(width, height)], { type: "image/png" }) },
+        ...extraEntries.map(e => ({
+          name: e.name,
+          blob: new Blob([e.bytes as BlobPart], { type: "application/octet-stream" })
+        }))
+      ]);
+    }
+
+    it("writes compact manifest JSON and binary ZIP entries for mask patches and round-trips multiple patches including subarrays and empty patches", async () => {
+      const backing = new Uint8Array([99, 10, 20, 30, 40, 88]);
+      const patch0Subarray = backing.subarray(1, 5); // [10, 20, 30, 40]
+      const patch1Bytes = new Uint8Array([255, 0, 127, 64, 32, 16]);
+      const emptyPatchBytes = new Uint8Array(0);
+
+      const session = makeFullSession();
+      session.document.mask.commands = [
+        {
+          kind: "stroke",
+          eraser: false,
+          brush: 16,
+          hardness: 80,
+          opacity: 100,
+          points: [{ x: 4, y: 8 }, { x: 20, y: 24 }]
+        },
+        {
+          kind: "patch",
+          rect: { x: 0, y: 0, w: 2, h: 2 },
+          data: patch0Subarray,
+          mode: "add"
+        },
+        {
+          kind: "patch",
+          rect: { x: 10, y: 10, w: 3, h: 2 },
+          data: patch1Bytes,
+          mode: "subtract"
+        },
+        {
+          kind: "patch",
+          rect: { x: 0, y: 0, w: 0, h: 10 },
+          data: emptyPatchBytes,
+          mode: "add"
+        }
+      ];
+      session.document.mask.commandIdx = 4;
+
+      const archiveBlob = await serializeProjectArchive(session);
+      const entries = await readZipBlobEntries(archiveBlob);
+
+      // Verify compact manifest JSON with no pretty-print indentation and no dataBase64
+      const manifestText = await entries.get(KROMA_MANIFEST_NAME)!.text();
+      expect(manifestText).not.toContain("\n");
+      expect(manifestText).not.toContain("dataBase64");
+
+      const manifest = JSON.parse(manifestText);
+      expect(manifest.document.mask.commands[1]).toEqual({
+        kind: "patch",
+        rect: { x: 0, y: 0, w: 2, h: 2 },
+        file: "mask/patch-0.bin",
+        mode: "add"
+      });
+      expect(manifest.document.mask.commands[2]).toEqual({
+        kind: "patch",
+        rect: { x: 10, y: 10, w: 3, h: 2 },
+        file: "mask/patch-1.bin",
+        mode: "subtract"
+      });
+      expect(manifest.document.mask.commands[3]).toEqual({
+        kind: "patch",
+        rect: { x: 0, y: 0, w: 0, h: 10 },
+        file: "mask/patch-2.bin",
+        mode: "add"
+      });
+
+      // Verify binary ZIP entries contain exact bytes
+      expect(new Uint8Array(await entries.get("mask/patch-0.bin")!.arrayBuffer())).toEqual(
+        new Uint8Array([10, 20, 30, 40])
+      );
+      expect(new Uint8Array(await entries.get("mask/patch-1.bin")!.arrayBuffer())).toEqual(patch1Bytes);
+      expect(entries.get("mask/patch-2.bin")!.size).toBe(0);
+
+      // Verify full round-trip equivalence
+      const restored = await deserializeProjectArchive(archiveBlob);
+      expect(restored.document.mask.commands).toHaveLength(4);
+      const p0 = restored.document.mask.commands[1];
+      const p1 = restored.document.mask.commands[2];
+      const p2 = restored.document.mask.commands[3];
+      expect(p0.kind === "patch" && Array.from(p0.data)).toEqual([10, 20, 30, 40]);
+      expect(p1.kind === "patch" && Array.from(p1.data)).toEqual(Array.from(patch1Bytes));
+      expect(p1.kind === "patch" && p1.mode).toBe("subtract");
+      expect(p2.kind === "patch" && p2.data.byteLength).toBe(0);
+    });
+
+    it("restores legacy dataBase64 mask patches with byte-identical data and cooperative base64 yields", async () => {
+      const patchSize = 1024 * 1024 + 333;
+      const patchBytes = new Uint8Array(patchSize);
+      for (let i = 0; i < patchSize; i += 131) {
+        patchBytes[i] = (i * 29 + 7) & 0xff;
+      }
+      const patchBase64 = Buffer.from(patchBytes).toString("base64");
+      const legacyZip = await buildBinaryPatchArchive(
+        [
+          {
+            kind: "patch",
+            rect: { x: 0, y: 0, w: 1025, h: 1024 },
+            dataBase64: patchBase64,
+            mode: "subtract"
+          }
+        ],
+        [],
+        2048,
+        1536
+      );
+
+      const globalWithScheduler = globalThis as typeof globalThis & {
+        scheduler?: { yield?: () => Promise<void> };
+      };
+      const originalScheduler = globalWithScheduler.scheduler;
+      const yieldSpy = vi.fn<() => Promise<void>>(async () => {});
+      globalWithScheduler.scheduler = { yield: yieldSpy };
+      let fakeNow = 0;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+        fakeNow += YIELD_BUDGET_MS;
+        return fakeNow;
+      });
+
+      try {
+        await readZipBlobEntries(legacyZip);
+        const zipReadYields = yieldSpy.mock.calls.length;
+        yieldSpy.mockClear();
+
+        const restored = await deserializeProjectArchive(legacyZip);
+        const base64DecodeYields = yieldSpy.mock.calls.length - zipReadYields;
+        const minExpectedBase64Chunks = Math.ceil(patchBase64.length / BASE64_CHAR_CHUNK_SIZE);
+        expect(base64DecodeYields).toBeGreaterThanOrEqual(minExpectedBase64Chunks);
+
+        const patchCmd = restored.document.mask.commands[0];
+        expect(patchCmd.kind).toBe("patch");
+        if (patchCmd.kind === "patch") {
+          expect(patchCmd.mode).toBe("subtract");
+          expect(patchCmd.data).toEqual(patchBytes);
+        }
+      } finally {
+        nowSpy.mockRestore();
+        if (originalScheduler === undefined) {
+          delete globalWithScheduler.scheduler;
+        } else {
+          globalWithScheduler.scheduler = originalScheduler;
+        }
+      }
+    });
+
+    it("rejects patch commands specifying both file and dataBase64 or omitting both", async () => {
+      const bothZip = await buildBinaryPatchArchive(
+        [
+          {
+            kind: "patch",
+            rect: { x: 0, y: 0, w: 2, h: 2 },
+            file: "mask/patch-0.bin",
+            dataBase64: "AAAA",
+            mode: "add"
+          }
+        ],
+        [{ name: "mask/patch-0.bin", bytes: new Uint8Array([0, 0, 0, 0]) }]
+      );
+      await expect(deserializeProjectArchive(bothZip)).rejects.toThrow(ProjectArchiveError);
+      await expect(deserializeProjectArchive(bothZip)).rejects.toThrow(/both file and dataBase64/i);
+
+      const neitherZip = await buildBinaryPatchArchive([
+        {
+          kind: "patch",
+          rect: { x: 0, y: 0, w: 2, h: 2 },
+          mode: "add"
+        }
+      ]);
+      await expect(deserializeProjectArchive(neitherZip)).rejects.toThrow(ProjectArchiveError);
+      await expect(deserializeProjectArchive(neitherZip)).rejects.toThrow(/missing patch data/i);
+    });
+
+    it("rejects invalid binary patch paths, missing entries, and duplicate file references", async () => {
+      const invalidPaths: unknown[] = [
+        "",
+        123,
+        null,
+        "../patch-0.bin",
+        "/mask/patch-0.bin",
+        "mask/../states/state-0.png",
+        "mask\\patch-0.bin",
+        "states/state-0.png",
+        "manifest.json",
+        "mask/.",
+        "mask/",
+        "mask/patch\0.bin"
+      ];
+
+      for (const badPath of invalidPaths) {
+        const zip = await buildBinaryPatchArchive([
+          {
+            kind: "patch",
+            rect: { x: 0, y: 0, w: 2, h: 2 },
+            file: badPath,
+            mode: "add"
+          }
+        ]);
+        await expect(deserializeProjectArchive(zip)).rejects.toThrow(ProjectArchiveError);
+        await expect(deserializeProjectArchive(zip)).rejects.toThrow(/invalid mask patch file path/i);
+      }
+
+      // Missing ZIP entry
+      const missingZip = await buildBinaryPatchArchive([
+        {
+          kind: "patch",
+          rect: { x: 0, y: 0, w: 2, h: 2 },
+          file: "mask/patch-missing.bin",
+          mode: "add"
+        }
+      ]);
+      await expect(deserializeProjectArchive(missingZip)).rejects.toThrow(ProjectArchiveError);
+      await expect(deserializeProjectArchive(missingZip)).rejects.toThrow(/missing mask patch payload/i);
+
+      // Duplicate file reference across two patch commands
+      const dupZip = await buildBinaryPatchArchive(
+        [
+          {
+            kind: "patch",
+            rect: { x: 0, y: 0, w: 2, h: 2 },
+            file: "mask/patch-0.bin",
+            mode: "add"
+          },
+          {
+            kind: "patch",
+            rect: { x: 2, y: 2, w: 2, h: 2 },
+            file: "mask/patch-0.bin",
+            mode: "subtract"
+          }
+        ],
+        [{ name: "mask/patch-0.bin", bytes: new Uint8Array([1, 2, 3, 4]) }]
+      );
+      await expect(deserializeProjectArchive(dupZip)).rejects.toThrow(ProjectArchiveError);
+      await expect(deserializeProjectArchive(dupZip)).rejects.toThrow(/duplicate mask patch file reference/i);
+    });
+
+    it("rejects binary patches exceeding rect bounds or MAX_ARCHIVE_MASK_PATCH_BYTES before reading bytes", async () => {
+      const oversizedForRect = new Uint8Array(10_000).fill(1);
+      const rectOverflowZip = await buildBinaryPatchArchive(
+        [
+          {
+            kind: "patch",
+            rect: { x: 0, y: 0, w: 1, h: 1 },
+            file: "mask/patch-0.bin",
+            mode: "add"
+          }
+        ],
+        [{ name: "mask/patch-0.bin", bytes: oversizedForRect }]
+      );
+
+      const originalArrayBuffer = Blob.prototype.arrayBuffer;
+      const readSizes: number[] = [];
+      const abSpy = vi.spyOn(Blob.prototype, "arrayBuffer").mockImplementation(function (this: Blob) {
+        readSizes.push(this.size);
+        return originalArrayBuffer.call(this);
+      });
+
+      try {
+        await expect(deserializeProjectArchive(rectOverflowZip)).rejects.toThrow(ProjectArchiveError);
+        await expect(deserializeProjectArchive(rectOverflowZip)).rejects.toThrow(/rect bounds/i);
+        expect(readSizes).not.toContain(oversizedForRect.byteLength);
+      } finally {
+        abSpy.mockRestore();
+      }
+
+      // 3 binary patches of 3 MiB each = 9 MiB > 8 MiB MAX_ARCHIVE_MASK_PATCH_BYTES
+      const patchW = 2048;
+      const patchH = 1536;
+      const threeMiB = new Uint8Array(patchW * patchH);
+      const budgetOverflowZip = await buildBinaryPatchArchive(
+        [
+          { kind: "patch", rect: { x: 0, y: 0, w: patchW, h: patchH }, file: "mask/patch-0.bin", mode: "add" },
+          { kind: "patch", rect: { x: 0, y: 0, w: patchW, h: patchH }, file: "mask/patch-1.bin", mode: "add" },
+          { kind: "patch", rect: { x: 0, y: 0, w: patchW, h: patchH }, file: "mask/patch-2.bin", mode: "add" }
+        ],
+        [
+          { name: "mask/patch-0.bin", bytes: threeMiB },
+          { name: "mask/patch-1.bin", bytes: threeMiB },
+          { name: "mask/patch-2.bin", bytes: threeMiB }
+        ],
+        patchW,
+        patchH
+      );
+
+      await expect(deserializeProjectArchive(budgetOverflowZip)).rejects.toThrow(ProjectArchiveError);
+      await expect(deserializeProjectArchive(budgetOverflowZip)).rejects.toThrow(/mask patch bytes/i);
+    });
+
+    it("cooperatively yields during serializeProjectArchive for 40x500 strokes and an 8 MiB mask patch", async () => {
+      const patchW = 4096;
+      const patchH = 2048;
+      const patchBytes = new Uint8Array(patchW * patchH);
+      patchBytes[0] = 0xab;
+      patchBytes[patchBytes.byteLength - 1] = 0xcd;
+
+      const strokes: MaskCommand[] = Array.from({ length: 40 }, (_, sIdx) => ({
+        kind: "stroke",
+        eraser: false,
+        brush: 24,
+        hardness: 80,
+        opacity: 100,
+        points: Array.from({ length: 500 }, (_, pIdx) => ({
+          x: (sIdx * 37 + pIdx * 3) % patchW,
+          y: (sIdx * 29 + pIdx * 2) % patchH
+        }))
+      }));
+
+      const session = makeFullSession();
+      session.document.original.width = patchW;
+      session.document.original.height = patchH;
+      session.document.working = { width: patchW, height: patchH };
+      session.document.mask.commands = [
+        ...strokes,
+        {
+          kind: "patch",
+          rect: { x: 0, y: 0, w: patchW, h: patchH },
+          data: patchBytes,
+          mode: "add"
+        }
+      ];
+      session.document.mask.commandIdx = strokes.length + 1;
+
+      const globalWithScheduler = globalThis as typeof globalThis & {
+        scheduler?: { yield?: () => Promise<void> };
+      };
+      const originalScheduler = globalWithScheduler.scheduler;
+      const yieldSpy = vi.fn<() => Promise<void>>(async () => {});
+      globalWithScheduler.scheduler = { yield: yieldSpy };
+      let fakeNow = 0;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+        fakeNow += YIELD_BUDGET_MS;
+        return fakeNow;
+      });
+
+      try {
+        const archiveBlob = await serializeProjectArchive(session);
+        const minExpectedPatchYields = Math.ceil(patchBytes.byteLength / CRC_CHUNK_SIZE);
+        expect(yieldSpy.mock.calls.length).toBeGreaterThanOrEqual(minExpectedPatchYields);
+
+        const entries = await readZipBlobEntries(archiveBlob);
+        const manifestText = await entries.get(KROMA_MANIFEST_NAME)!.text();
+        expect(manifestText).not.toContain("\n");
+        expect(manifestText).not.toContain("dataBase64");
+        expect(entries.get("mask/patch-0.bin")!.size).toBe(patchBytes.byteLength);
+      } finally {
+        nowSpy.mockRestore();
+        if (originalScheduler === undefined) {
+          delete globalWithScheduler.scheduler;
+        } else {
+          globalWithScheduler.scheduler = originalScheduler;
+        }
+      }
+    });
+  });
 });

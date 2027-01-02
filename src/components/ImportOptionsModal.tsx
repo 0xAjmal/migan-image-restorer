@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { MAX_SOURCE_PIXELS } from "../types/document";
 import { getCameraRawLabel, type ImageImportKind } from "../utils/fileImport";
+import { resolveReturnFocusTarget, trapFocusOnTab } from "../utils/focusTrap";
 import {
   createImportSession,
   resolveSvgTargetDimensions,
@@ -20,9 +21,6 @@ export interface ImportOptionsModalProps {
   onCancel: () => void;
   onConfirm: (options: ImageImportOptions) => void;
 }
-
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 const WB_OPTIONS: ReadonlyArray<{ value: RawWhiteBalanceMode; label: string }> = [
   { value: "camera", label: "As Shot" },
@@ -85,9 +83,7 @@ export function ImportOptionsModal({
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     openBtnRef.current?.focus();
     return () => {
-      if (previouslyFocused && document.contains(previouslyFocused)) {
-        previouslyFocused.focus();
-      }
+      resolveReturnFocusTarget(previouslyFocused)?.focus();
     };
   }, []);
 
@@ -100,25 +96,7 @@ export function ImportOptionsModal({
         return;
       }
       if (e.key === "Tab") {
-        const dialog = dialogRef.current;
-        if (!dialog) return;
-        const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-        if (focusables.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement;
-        if (e.shiftKey) {
-          if (active === first || !dialog.contains(active)) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (active === last || !dialog.contains(active)) {
-          e.preventDefault();
-          first.focus();
-        }
+        trapFocusOnTab(e, dialogRef.current);
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
