@@ -37,6 +37,7 @@ export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout" 
 
 export const SESSION_SCHEMA_VERSION = 1;
 export const MAX_SOURCE_PIXELS = 64_000_000;
+export const MAX_RESIZE_DECODE_PIXELS = MAX_SOURCE_PIXELS * 2;
 export const MAX_MASK_COMMANDS = 100;
 export const MAX_EDIT_STATES = 15;
 export const MAX_PROJECT_SNAPSHOTS = 12;

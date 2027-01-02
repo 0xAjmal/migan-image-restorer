@@ -1,4 +1,7 @@
 import UTIF from "utif2";
+import { MAX_SOURCE_PIXELS } from "../types/document";
+
+export const DEFAULT_MAX_TIFF_PIXELS = MAX_SOURCE_PIXELS;
 
 export interface TiffPageSummary {
   index: number;
@@ -160,13 +163,12 @@ workerScope.onmessage = (event: MessageEvent<TiffWorkerRequest>) => {
     const headerW = readTagNumber(ifd, "t256", ifd.width || 0);
     const headerH = readTagNumber(ifd, "t257", ifd.height || 0);
     const bitsPerSample = readTagNumber(ifd, "t258", 8);
+    const effectiveMaxPixels =
+      typeof req.maxPixels === "number" && Number.isFinite(req.maxPixels) && req.maxPixels > 0
+        ? req.maxPixels
+        : DEFAULT_MAX_TIFF_PIXELS;
 
-    if (
-      req.maxPixels &&
-      headerW > 0 &&
-      headerH > 0 &&
-      headerW * headerH > req.maxPixels
-    ) {
+    if (headerW > 0 && headerH > 0 && headerW * headerH > effectiveMaxPixels) {
       workerScope.postMessage({
         id: req.id,
         type: "oversized",
@@ -190,7 +192,7 @@ workerScope.onmessage = (event: MessageEvent<TiffWorkerRequest>) => {
       return;
     }
 
-    if (req.maxPixels && sourceWidth * sourceHeight > req.maxPixels) {
+    if (sourceWidth * sourceHeight > effectiveMaxPixels) {
       workerScope.postMessage({
         id: req.id,
         type: "oversized",
