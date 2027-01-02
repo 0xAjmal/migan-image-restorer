@@ -15,6 +15,7 @@ export interface SanitizedSvgResult {
 
 const DEFAULT_SVG_WIDTH = 300;
 const DEFAULT_SVG_HEIGHT = 150;
+const XLINK_NS = "http://www.w3.org/1999/xlink";
 
 export const MAX_SVG_INPUT_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const MAX_SVG_ELEMENT_COUNT = 10_000;
@@ -288,6 +289,20 @@ function sanitizeCssText(css: string): { css: string; stripped: number } {
   return { css: cleaned, stripped };
 }
 
+function getAttributeLocalName(attr: Attr): string {
+  const raw = attr.localName || attr.name;
+  const colonIdx = raw.lastIndexOf(":");
+  return (colonIdx >= 0 ? raw.slice(colonIdx + 1) : raw).toLowerCase();
+}
+
+function removeAttributeSafely(el: Element, attr: Attr): void {
+  if (attr.namespaceURI) {
+    el.removeAttributeNS(attr.namespaceURI, attr.localName);
+  } else {
+    el.removeAttribute(attr.name);
+  }
+}
+
 function sanitizeSvgWithDomParser(rawSvg: string): SanitizedSvgResult | null {
   if (typeof DOMParser === "undefined" || typeof XMLSerializer === "undefined") {
     return null;
@@ -343,14 +358,9 @@ function sanitizeSvgWithDomParser(rawSvg: string): SanitizedSvgResult | null {
   const getElementUseTargets = (el: Element): string[] => {
     if (el.localName.toLowerCase() !== "use") return [];
     const targets = new Set<string>();
-    const rawValues = [
-      el.getAttribute("href"),
-      el.getAttribute("xlink:href"),
-      el.getAttributeNS("http://www.w3.org/1999/xlink", "href")
-    ];
-    for (const raw of rawValues) {
-      if (!raw) continue;
-      const frag = extractLocalFragmentId(raw);
+    for (const attr of Array.from(el.attributes)) {
+      if (getAttributeLocalName(attr) !== "href" || !attr.value) continue;
+      const frag = extractLocalFragmentId(attr.value);
       if (frag) targets.add(frag);
     }
     return Array.from(targets);
@@ -381,12 +391,17 @@ function sanitizeSvgWithDomParser(rawSvg: string): SanitizedSvgResult | null {
       }
 
       if (tag === "use") {
-        const href =
-          child.getAttribute("href") ??
-          child.getAttribute("xlink:href") ??
-          child.getAttributeNS("http://www.w3.org/1999/xlink", "href") ??
-          "";
-        if (href && isUnsafeUrl(href)) {
+        let hasUnsafeHref = false;
+        for (const attr of Array.from(child.attributes)) {
+          const attrLocalName = getAttributeLocalName(attr);
+          if (attrLocalName === "href" || attr.namespaceURI === XLINK_NS) {
+            if (attr.value && isUnsafeUrl(attr.value)) {
+              hasUnsafeHref = true;
+              break;
+            }
+          }
+        }
+        if (hasUnsafeHref) {
           child.remove();
           strippedCount += 1;
           continue;
@@ -428,9 +443,10 @@ function sanitizeSvgWithDomParser(rawSvg: string): SanitizedSvgResult | null {
         continue;
       }
 
-      if (URL_ATTRS.has(nameLower)) {
+      const localName = getAttributeLocalName(attr);
+      if (URL_ATTRS.has(localName)) {
         if (isUnsafeUrl(val)) {
-          el.removeAttribute(attr.name);
+          removeAttributeSafely(el, attr);
           strippedCount += 1;
         }
         continue;
@@ -644,15 +660,19 @@ function sanitizeSvgWithStringFallback(rawSvg: string): SanitizedSvgResult {
     return "";
   });
 
-  // Strip <use> elements referencing external URLs (non-# href / xlink:href)
+  // Strip <use> elements referencing external URLs (non-# href or any namespaced *:href)
   markup = markup.replace(
     /<\s*(?:[a-z0-9_-]+:)?use\b([^>]*)>(?:[\s\S]*?<\/\s*(?:[a-z0-9_-]+:)?use\s*>)?/gi,
     (full, attrs: string) => {
-      const hrefMatch = attrs.match(/\b(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-      const hrefVal = hrefMatch?.[1] ?? hrefMatch?.[2] ?? "";
-      if (hrefVal && isUnsafeUrl(hrefVal)) {
-        strippedCount += 1;
-        return "";
+      const hrefMatches = attrs.matchAll(
+        /(?:^|[\s/])(?:[a-z0-9_-]+:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi
+      );
+      for (const hrefMatch of hrefMatches) {
+        const hrefVal = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? "";
+        if (hrefVal && isUnsafeUrl(hrefVal)) {
+          strippedCount += 1;
+          return "";
+        }
       }
       return full;
     }
@@ -674,9 +694,9 @@ function sanitizeSvgWithStringFallback(rawSvg: string): SanitizedSvgResult {
     return " ";
   });
 
-  // Strip unsafe href / xlink:href / src / action / animation URL attributes
+  // Strip unsafe href / namespaced href / src / action / animation URL attributes
   markup = markup.replace(
-    /[\s/]+((?:xlink:)?href|src|action|formaction|from|to|by|values|poster)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    /[\s/]+((?:[a-z0-9_-]+:)?(?:href|src|action|formaction|from|to|by|values|poster))\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
     (full, _attr: string, dq?: string, sq?: string, uq?: string) => {
       const val = dq ?? sq ?? uq ?? "";
       if (isUnsafeUrl(val)) {
