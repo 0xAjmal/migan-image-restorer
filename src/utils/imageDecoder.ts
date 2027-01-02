@@ -79,6 +79,35 @@ export interface ImportInspectionResult {
   cameraModel?: string;
 }
 
+export interface PreviewFrameResult {
+  width: number;
+  height: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  kind: Exclude<ImageImportKind, "native">;
+  /** Direct RGBA pixel buffer transferred from the worker (RAW and TIFF). */
+  rgba?: Uint8ClampedArray;
+  /** Rasterized canvas ready to draw directly onto a preview canvas (SVG). */
+  canvas?: HTMLCanvasElement;
+  pageCount?: number;
+  bitDepth?: number;
+}
+
+export interface ImportSession {
+  readonly kind: Exclude<ImageImportKind, "native">;
+  readonly file: File;
+  inspect(signal?: AbortSignal): Promise<ImportInspectionResult>;
+  renderPreview(
+    options?: Omit<DecodeImageOptions, "fileName">,
+    signal?: AbortSignal
+  ): Promise<PreviewFrameResult>;
+  decodeFull(
+    options?: Omit<DecodeImageOptions, "fileName">,
+    signal?: AbortSignal
+  ): Promise<DecodedImageResult>;
+  close(): void;
+}
+
 function releaseTempCanvas(canvas: HTMLCanvasElement): void {
   canvas.width = 0;
   canvas.height = 0;
@@ -257,7 +286,9 @@ async function decodeSvgBlob(
 ): Promise<DecodedImageResult> {
   if (options.signal?.aborted) throw createAbortError();
 
-  const { sanitizeSvgMarkup, prepareSvgForRasterization } = await import("./svgSanitizer");
+  const { assertSvgByteSizeWithinLimit, sanitizeSvgMarkup, prepareSvgForRasterization } =
+    await import("./svgSanitizer");
+  assertSvgByteSizeWithinLimit(blob.size);
   const rawText = await blob.text();
   if (options.signal?.aborted) throw createAbortError();
 
@@ -336,7 +367,8 @@ async function decodeTiffBlob(
       pageIndex: options.tiff?.pageIndex ?? 0,
       maxPixels: effectiveMaxPixels,
       maxDim: options.maxDim,
-      signal: options.signal
+      signal: options.signal,
+      transferBuffer: true
     });
     const canvas = rgbaToCanvas(decoded.rgba, decoded.width, decoded.height);
     return {
@@ -378,7 +410,9 @@ async function decodeRawBlob(
     const decoded = await decodeRawBuffer(buffer, {
       develop: options.raw,
       maxPixels: effectiveMaxPixels,
-      signal: options.signal
+      maxDim: options.maxDim,
+      signal: options.signal,
+      transferBuffer: true
     });
     const fullCanvas = rgbaToCanvas(decoded.rgba, decoded.width, decoded.height);
     const canvas = downscaleCanvasIfNeeded(fullCanvas, options.maxDim);
@@ -466,7 +500,8 @@ export async function inspectImageForImport(
   const kind = classifyImageFile(file);
 
   if (kind === "svg") {
-    const { sanitizeSvgMarkup } = await import("./svgSanitizer");
+    const { assertSvgByteSizeWithinLimit, sanitizeSvgMarkup } = await import("./svgSanitizer");
+    assertSvgByteSizeWithinLimit(file.size);
     const rawText = await file.text();
     if (signal?.aborted) throw createAbortError();
     const sanitized = sanitizeSvgMarkup(rawText);
@@ -483,7 +518,7 @@ export async function inspectImageForImport(
     const { inspectTiffBuffer } = await import("../worker/tiffDecoderClient");
     const buffer = await file.arrayBuffer();
     if (signal?.aborted) throw createAbortError();
-    const info = await inspectTiffBuffer(buffer, signal);
+    const info = await inspectTiffBuffer(buffer, signal, { transferBuffer: true });
     const first = info.pages[0];
     return {
       kind: "tiff",
@@ -499,7 +534,7 @@ export async function inspectImageForImport(
     const { inspectRawBuffer } = await import("../worker/rawDecoderClient");
     const buffer = await file.arrayBuffer();
     if (signal?.aborted) throw createAbortError();
-    const info = await inspectRawBuffer(buffer, signal);
+    const info = await inspectRawBuffer(buffer, signal, { transferBuffer: true });
     return {
       kind: "raw",
       width: info.width,
@@ -554,4 +589,438 @@ export async function renderImagePreviewUrl(
   } finally {
     releaseTempCanvas(decoded.canvas);
   }
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      err => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+let activeImportSession: ImportSession | null = null;
+
+/**
+ * Opens a persistent, single-file import session for the Import Options modal.
+ * Reads `file.arrayBuffer()` (or `file.text()` for SVG) once and shares the
+ * retained worker session across inspection, live direct-canvas previews, and
+ * optional final full-resolution decode.
+ *
+ * At most one session is active at a time; opening a new session closes any
+ * previously active session immediately.
+ */
+export function createImportSession(
+  file: File,
+  explicitKind?: Exclude<ImageImportKind, "native">
+): ImportSession {
+  const detected = explicitKind ?? classifyImageFile(file);
+  if (!detected || detected === "native") {
+    throw new Error(`Unsupported import session format for "${file.name}".`);
+  }
+  const kind: Exclude<ImageImportKind, "native"> = detected;
+
+  if (activeImportSession) {
+    activeImportSession.close();
+    activeImportSession = null;
+  }
+
+  let closed = false;
+  const sessionAbort = new AbortController();
+
+  // Format-specific retained session handles
+  let tiffOpenPromise: Promise<import("../worker/tiffDecoderClient").TiffDecoderSession> | null = null;
+  let tiffSession: import("../worker/tiffDecoderClient").TiffDecoderSession | null = null;
+
+  let rawOpenPromise: Promise<import("../worker/rawDecoderClient").RawDecoderSession> | null = null;
+  let rawSession: import("../worker/rawDecoderClient").RawDecoderSession | null = null;
+
+  let svgSanitizedPromise: Promise<{
+    width: number;
+    height: number;
+    sanitizedSvg: string;
+    strippedCount: number;
+  }> | null = null;
+
+  const ensureTiffSession = (
+    signal?: AbortSignal
+  ): Promise<import("../worker/tiffDecoderClient").TiffDecoderSession> => {
+    if (closed) {
+      return Promise.reject(createAbortError());
+    }
+    if (!tiffOpenPromise) {
+      tiffOpenPromise = (async () => {
+        const [{ openTiffSession }, buffer] = await Promise.all([
+          import("../worker/tiffDecoderClient"),
+          file.arrayBuffer()
+        ]);
+        if (closed || sessionAbort.signal.aborted) {
+          throw createAbortError();
+        }
+        const opened = await openTiffSession(buffer, {
+          signal: sessionAbort.signal,
+          transferBuffer: true
+        });
+        if (closed || sessionAbort.signal.aborted) {
+          opened.close();
+          throw createAbortError();
+        }
+        tiffSession = opened;
+        return opened;
+      })();
+      tiffOpenPromise.catch(() => {
+        // Prevent unhandled rejections if session closes before a caller awaits
+      });
+    }
+    return awaitWithAbort(tiffOpenPromise, signal);
+  };
+
+  const ensureRawSession = (
+    signal?: AbortSignal
+  ): Promise<import("../worker/rawDecoderClient").RawDecoderSession> => {
+    if (closed) {
+      return Promise.reject(createAbortError());
+    }
+    if (!rawOpenPromise) {
+      rawOpenPromise = (async () => {
+        const [{ openRawSession }, buffer] = await Promise.all([
+          import("../worker/rawDecoderClient"),
+          file.arrayBuffer()
+        ]);
+        if (closed || sessionAbort.signal.aborted) {
+          throw createAbortError();
+        }
+        const opened = await openRawSession(buffer, {
+          signal: sessionAbort.signal,
+          transferBuffer: true
+        });
+        if (closed || sessionAbort.signal.aborted) {
+          opened.close();
+          throw createAbortError();
+        }
+        rawSession = opened;
+        return opened;
+      })();
+      rawOpenPromise.catch(() => {
+        // Prevent unhandled rejections if session closes before a caller awaits
+      });
+    }
+    return awaitWithAbort(rawOpenPromise, signal);
+  };
+
+  const ensureSvgSanitized = (signal?: AbortSignal) => {
+    if (closed) {
+      return Promise.reject(createAbortError());
+    }
+    if (!svgSanitizedPromise) {
+      svgSanitizedPromise = (async () => {
+        const [{ sanitizeSvgMarkup }, rawText] = await Promise.all([
+          import("./svgSanitizer"),
+          file.text()
+        ]);
+        if (closed || sessionAbort.signal.aborted) {
+          throw createAbortError();
+        }
+        return sanitizeSvgMarkup(rawText);
+      })();
+      svgSanitizedPromise.catch(() => {
+        // Prevent unhandled rejections if session closes before a caller awaits
+      });
+    }
+    return awaitWithAbort(svgSanitizedPromise, signal);
+  };
+
+  const session: ImportSession = {
+    kind,
+    file,
+
+    async inspect(signal?: AbortSignal): Promise<ImportInspectionResult> {
+      if (signal?.aborted || closed) throw createAbortError();
+
+      if (kind === "tiff") {
+        const s = await ensureTiffSession(signal);
+        const info = await s.inspect(signal);
+        const first = info.pages[0];
+        return {
+          kind: "tiff",
+          width: first?.width ?? 0,
+          height: first?.height ?? 0,
+          bitDepth: first?.bitsPerSample ?? 8,
+          pageCount: info.pageCount,
+          pages: info.pages
+        };
+      }
+
+      if (kind === "raw") {
+        const s = await ensureRawSession(signal);
+        const info = await s.inspect(signal);
+        return {
+          kind: "raw",
+          width: info.width,
+          height: info.height,
+          bitDepth: info.bitDepth,
+          cameraMake: info.make,
+          cameraModel: info.model
+        };
+      }
+
+      const sanitized = await ensureSvgSanitized(signal);
+      return {
+        kind: "svg",
+        width: sanitized.width,
+        height: sanitized.height,
+        sanitizedSvg: sanitized.sanitizedSvg,
+        strippedSvgCount: sanitized.strippedCount
+      };
+    },
+
+    async renderPreview(
+      options: Omit<DecodeImageOptions, "fileName"> = {},
+      signal?: AbortSignal
+    ): Promise<PreviewFrameResult> {
+      const effectiveSignal = signal ?? options.signal;
+      if (effectiveSignal?.aborted || closed) throw createAbortError();
+      const maxDim = options.maxDim ?? 960;
+      const effectiveMaxPixels =
+        typeof options.maxPixels === "number" &&
+        Number.isFinite(options.maxPixels) &&
+        options.maxPixels > 0
+          ? options.maxPixels
+          : MAX_SOURCE_PIXELS;
+
+      if (kind === "tiff") {
+        const [{ TiffOversizedError }, s] = await Promise.all([
+          import("../worker/tiffDecoderClient"),
+          ensureTiffSession(effectiveSignal)
+        ]);
+        try {
+          const decoded = await s.decode({
+            pageIndex: options.tiff?.pageIndex ?? 0,
+            maxPixels: effectiveMaxPixels,
+            maxDim,
+            signal: effectiveSignal
+          });
+          return {
+            kind: "tiff",
+            width: decoded.width,
+            height: decoded.height,
+            sourceWidth: decoded.sourceWidth,
+            sourceHeight: decoded.sourceHeight,
+            rgba: decoded.rgba,
+            pageCount: decoded.pageCount,
+            bitDepth: decoded.bitsPerSample
+          };
+        } catch (err) {
+          if (err instanceof TiffOversizedError) {
+            throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
+          }
+          throw err;
+        }
+      }
+
+      if (kind === "raw") {
+        const [{ RawOversizedError }, s] = await Promise.all([
+          import("../worker/rawDecoderClient"),
+          ensureRawSession(effectiveSignal)
+        ]);
+        try {
+          const decoded = await s.decode({
+            develop: {
+              whiteBalance: "camera",
+              exposureEv: 0,
+              colorSpace: "srgb",
+              halfSize: true,
+              ...options.raw
+            },
+            maxPixels: effectiveMaxPixels,
+            maxDim,
+            signal: effectiveSignal
+          });
+          return {
+            kind: "raw",
+            width: decoded.width,
+            height: decoded.height,
+            sourceWidth: decoded.sourceWidth,
+            sourceHeight: decoded.sourceHeight,
+            rgba: decoded.rgba,
+            bitDepth: decoded.bitDepth
+          };
+        } catch (err) {
+          if (err instanceof RawOversizedError) {
+            throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
+          }
+          throw err;
+        }
+      }
+
+      // SVG preview: rasterize from cached sanitized markup directly to canvas
+      const sanitized = await ensureSvgSanitized(effectiveSignal);
+      const { prepareSvgForRasterization } = await import("./svgSanitizer");
+      if (effectiveSignal?.aborted || closed) throw createAbortError();
+
+      const target = resolveSvgTargetDimensions(
+        sanitized.width,
+        sanitized.height,
+        options.svg,
+        effectiveMaxPixels
+      );
+      let width = target.width;
+      let height = target.height;
+      if (maxDim > 0 && Math.max(width, height) > maxDim) {
+        const scale = maxDim / Math.max(width, height);
+        width = Math.max(1, Math.round(width * scale));
+        height = Math.max(1, Math.round(height * scale));
+      }
+
+      const rasterSvg = prepareSvgForRasterization(sanitized.sanitizedSvg, width, height);
+      const svgBlob = new Blob([rasterSvg], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(svgBlob);
+      try {
+        const img = await loadImageElement(url, effectiveSignal);
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) {
+          releaseTempCanvas(canvas);
+          throw new Error("Could not initialize 2D canvas context.");
+        }
+        const bgFill = resolveSvgFillColor(options.svg);
+        if (bgFill) {
+          ctx.fillStyle = bgFill;
+          ctx.fillRect(0, 0, width, height);
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(img, 0, 0, width, height);
+        return {
+          kind: "svg",
+          width,
+          height,
+          sourceWidth: target.width,
+          sourceHeight: target.height,
+          canvas
+        };
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    },
+
+    async decodeFull(
+      options: Omit<DecodeImageOptions, "fileName"> = {},
+      signal?: AbortSignal
+    ): Promise<DecodedImageResult> {
+      const effectiveSignal = signal ?? options.signal;
+      if (effectiveSignal?.aborted || closed) throw createAbortError();
+
+      const effectiveMaxPixels =
+        typeof options.maxPixels === "number" &&
+        Number.isFinite(options.maxPixels) &&
+        options.maxPixels > 0
+          ? options.maxPixels
+          : MAX_SOURCE_PIXELS;
+
+      if (kind === "tiff") {
+        const [{ TiffOversizedError }, s] = await Promise.all([
+          import("../worker/tiffDecoderClient"),
+          ensureTiffSession(effectiveSignal)
+        ]);
+        try {
+          const decoded = await s.decode({
+            pageIndex: options.tiff?.pageIndex ?? 0,
+            maxPixels: effectiveMaxPixels,
+            maxDim: options.maxDim,
+            signal: effectiveSignal
+          });
+          const canvas = rgbaToCanvas(decoded.rgba, decoded.width, decoded.height);
+          return {
+            canvas,
+            width: decoded.width,
+            height: decoded.height,
+            sourceWidth: decoded.sourceWidth,
+            sourceHeight: decoded.sourceHeight,
+            kind: "tiff",
+            pageCount: decoded.pageCount,
+            bitDepth: decoded.bitsPerSample
+          };
+        } catch (err) {
+          if (err instanceof TiffOversizedError) {
+            throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
+          }
+          throw err;
+        }
+      }
+
+      if (kind === "raw") {
+        const [{ RawOversizedError }, s] = await Promise.all([
+          import("../worker/rawDecoderClient"),
+          ensureRawSession(effectiveSignal)
+        ]);
+        try {
+          const decoded = await s.decode({
+            develop: options.raw,
+            maxPixels: effectiveMaxPixels,
+            maxDim: options.maxDim,
+            signal: effectiveSignal
+          });
+          const fullCanvas = rgbaToCanvas(decoded.rgba, decoded.width, decoded.height);
+          const canvas = downscaleCanvasIfNeeded(fullCanvas, options.maxDim);
+          return {
+            canvas,
+            width: canvas.width,
+            height: canvas.height,
+            sourceWidth: decoded.sourceWidth,
+            sourceHeight: decoded.sourceHeight,
+            kind: "raw",
+            bitDepth: decoded.bitDepth
+          };
+        } catch (err) {
+          if (err instanceof RawOversizedError) {
+            throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
+          }
+          throw err;
+        }
+      }
+
+      return decodeSvgBlob(file, { ...options, signal: effectiveSignal });
+    },
+
+    close(): void {
+      if (closed) return;
+      closed = true;
+      sessionAbort.abort();
+      if (tiffSession) {
+        tiffSession.close();
+        tiffSession = null;
+      }
+      if (rawSession) {
+        rawSession.close();
+        rawSession = null;
+      }
+      tiffOpenPromise = null;
+      rawOpenPromise = null;
+      svgSanitizedPromise = null;
+      if (activeImportSession === session) {
+        activeImportSession = null;
+      }
+    }
+  };
+
+  activeImportSession = session;
+  return session;
 }

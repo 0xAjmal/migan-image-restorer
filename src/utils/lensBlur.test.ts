@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyRefinementToCoc,
+  buildLensBlurCacheKey,
   computeCircleOfConfusion,
   computeDepthMapDimensions,
   createLensBlurContext,
@@ -10,6 +11,7 @@ import {
   findForegroundFocusPoint,
   formatFocusDepthLabel,
   hasNonZeroRefinement,
+  isDefaultLensBlurParams,
   normalizeDepthMap,
   prepareDepthInput,
   renderDepthLensBlur,
@@ -283,6 +285,27 @@ describe("lensBlur depth utilities", () => {
     });
     const ringIdx = (64 * w + 66) * 4;
     expect(withBoost[ringIdx]).toBeGreaterThan(noBoost[ringIdx]);
+  });
+
+  it("builds stable cache keys scoped to document, image version, all four sliders, and refinement version", () => {
+    const k1 = buildLensBlurCacheKey(1, 3, DEFAULT_LENS_BLUR_PARAMS);
+    const k2 = buildLensBlurCacheKey(1, 3, { ...DEFAULT_LENS_BLUR_PARAMS });
+    expect(k1).toBe(k2);
+    expect(buildLensBlurCacheKey(2, 3, DEFAULT_LENS_BLUR_PARAMS)).not.toBe(k1);
+    expect(buildLensBlurCacheKey(1, 4, DEFAULT_LENS_BLUR_PARAMS)).not.toBe(k1);
+    expect(buildLensBlurCacheKey(1, 3, { ...DEFAULT_LENS_BLUR_PARAMS, aperturePct: 50 })).not.toBe(k1);
+    expect(buildLensBlurCacheKey(1, 3, { ...DEFAULT_LENS_BLUR_PARAMS, focusDepthPct: 50 })).not.toBe(k1);
+    expect(buildLensBlurCacheKey(1, 3, { ...DEFAULT_LENS_BLUR_PARAMS, focusRangePct: 50 })).not.toBe(k1);
+    expect(buildLensBlurCacheKey(1, 3, { ...DEFAULT_LENS_BLUR_PARAMS, bokehBoostPct: 50 })).not.toBe(k1);
+    expect(buildLensBlurCacheKey(1, 3, DEFAULT_LENS_BLUR_PARAMS, 1)).not.toBe(k1);
+  });
+
+  it("detects default vs modified Lens Blur parameters", () => {
+    expect(isDefaultLensBlurParams({ ...DEFAULT_LENS_BLUR_PARAMS })).toBe(true);
+    expect(isDefaultLensBlurParams({ ...DEFAULT_LENS_BLUR_PARAMS, aperturePct: 42 })).toBe(false);
+    expect(isDefaultLensBlurParams({ ...DEFAULT_LENS_BLUR_PARAMS, focusDepthPct: 75 })).toBe(false);
+    expect(isDefaultLensBlurParams({ ...DEFAULT_LENS_BLUR_PARAMS, focusRangePct: 10 })).toBe(false);
+    expect(isDefaultLensBlurParams({ ...DEFAULT_LENS_BLUR_PARAMS, bokehBoostPct: 80 })).toBe(false);
   });
 
   it("blends signed refinement values into circle-of-confusion cleanly", () => {
