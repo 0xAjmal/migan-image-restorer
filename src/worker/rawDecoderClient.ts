@@ -1,5 +1,6 @@
 import type { LibRawSettings } from "libraw-wasm";
 import { MAX_SOURCE_PIXELS } from "../types/document";
+import { createAbortError } from "../utils/abortError";
 
 export const DEFAULT_MAX_RAW_PIXELS = MAX_SOURCE_PIXELS;
 export const MAX_RAW_SENSOR_PIXELS = MAX_SOURCE_PIXELS * 4;
@@ -51,15 +52,6 @@ export class RawOversizedError extends Error {
     this.sourceHeight = sourceHeight;
     this.bitDepth = bitDepth;
   }
-}
-
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
 }
 
 export function buildLibRawSettings(options: RawDevelopOptions): LibRawSettings {

@@ -1180,7 +1180,8 @@ export class BatchQueueRunner {
           effectiveBg,
           metadata,
           r.export.metadataPolicy,
-          r.export.avifSpeed
+          r.export.avifSpeed,
+          signal
         ));
 
     const activeEnhancementSteps = recipe.enhancement.enabled

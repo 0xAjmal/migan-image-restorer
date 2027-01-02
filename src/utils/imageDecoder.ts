@@ -1,4 +1,5 @@
 import { MAX_SOURCE_PIXELS } from "../types/document";
+import { createAbortError } from "./abortError";
 import {
   classifyImageFile,
   computeFitDimensions,
@@ -76,15 +77,6 @@ export interface ImportInspectionResult {
   strippedSvgCount?: number;
   cameraMake?: string;
   cameraModel?: string;
-}
-
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
 }
 
 function releaseTempCanvas(canvas: HTMLCanvasElement): void {
