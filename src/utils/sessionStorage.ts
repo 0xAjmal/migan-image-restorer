@@ -178,6 +178,9 @@ function estimateMaskCommandsBytes(commands: MaskCommand[]): number {
       case "patch":
         bytes += (cmd.data?.byteLength ?? 0) + 96;
         break;
+      case "replaceMask":
+        bytes += (cmd.data?.byteLength ?? 0) + 64;
+        break;
       case "stroke":
         bytes += 64 + (cmd.points?.length ?? 0) * 16;
         break;
