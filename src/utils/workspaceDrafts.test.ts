@@ -241,6 +241,27 @@ describe("inspectWorkspaceDraft", () => {
     expect(enhanceDraft?.title).toContain("Enhance");
   });
 
+  it("detects active Edit local mask draft as non-committable (canApply: false) only on Edit workspace", () => {
+    const editMaskDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasEditMask: true
+      })
+    );
+    expect(editMaskDraft).not.toBeNull();
+    expect(editMaskDraft?.kind).toBe("editMask");
+    expect(editMaskDraft?.canApply).toBe(false);
+
+    expect(
+      inspectWorkspaceDraft(
+        baseInput({
+          workspace: "restore",
+          hasEditMask: true
+        })
+      )
+    ).toBeNull();
+  });
+
   it("detects uncommitted Color & Tone adjustments in edit workspace with singular and plural counts", () => {
     const singleDraft = inspectWorkspaceDraft(
       baseInput({
@@ -278,6 +299,18 @@ describe("inspectWorkspaceDraft", () => {
     expect(fallbackDraft?.kind).toBe("color");
     expect(fallbackDraft?.description).toContain("uncommitted Color & Tone adjustments");
     expect(fallbackDraft?.canApply).toBe(true);
+
+    // When both color adjustments and a local mask are present, Color & Tone (canApply: true) takes priority
+    const colorWithMaskDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasColorAdjustments: true,
+        modifiedAdjustmentCount: 2,
+        hasEditMask: true
+      })
+    );
+    expect(colorWithMaskDraft?.kind).toBe("color");
+    expect(colorWithMaskDraft?.canApply).toBe(true);
 
     expect(
       inspectWorkspaceDraft(

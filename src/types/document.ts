@@ -27,6 +27,7 @@ export type MaskCommand =
       inverted?: boolean;
     }
   | { kind: "feather"; radius: number }
+  | { kind: "replaceMask"; width: number; height: number; data: Uint8Array }
   | { kind: "invert" }
   | { kind: "selectAll" }
   | { kind: "clear" };

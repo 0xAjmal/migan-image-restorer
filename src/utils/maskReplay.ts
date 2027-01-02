@@ -271,6 +271,49 @@ export function drawCommand(
   } else if (cmd.kind === "feather") {
     const { dirtyRect, nextBounds } = applyFeatherToCanvas(ctx, w, h, cmd.radius, knownBounds);
     return { dirtyRect, nextBounds };
+  } else if (cmd.kind === "replaceMask") {
+    if (w <= 0 || h <= 0) return { dirtyRect: null, nextBounds: null };
+    const img =
+      typeof ctx.createImageData === "function"
+        ? ctx.createImageData(w, h)
+        : ctx.getImageData(0, 0, w, h);
+    const out = img.data;
+    out.fill(255);
+    const srcW = Math.max(0, Math.floor(cmd.width));
+    const srcH = Math.max(0, Math.floor(cmd.height));
+    const copyW = Math.min(w, srcW);
+    const copyH = Math.min(h, srcH);
+    const src = cmd.data;
+    let minX = w;
+    let minY = h;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < copyH; y++) {
+      const srcRow = y * srcW;
+      const dstRow = y * w;
+      for (let x = 0; x < copyW; x++) {
+        const idx = srcRow + x;
+        if (idx >= src.length) break;
+        const v = src[idx];
+        const off = (dstRow + x) * 4;
+        out[off] = v;
+        out[off + 1] = v;
+        out[off + 2] = v;
+        out[off + 3] = 255;
+        if (v < 250) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    const nextBounds: Rect | null =
+      maxX >= minX && maxY >= minY
+        ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 }
+        : null;
+    return { dirtyRect: { x: 0, y: 0, w, h }, nextBounds };
   }
   return {};
 }
@@ -357,7 +400,7 @@ export function stepMaskCommand(
     return { bounds: res.nextBounds ?? null, known: true, needsRescan: false };
   }
 
-  if (cmd.kind === "linearGradient" || cmd.kind === "radialGradient") {
+  if (cmd.kind === "linearGradient" || cmd.kind === "radialGradient" || cmd.kind === "replaceMask") {
     const res = drawCommand(ctx, cmd, w, h);
     return { bounds: res.nextBounds ?? null, known: true, needsRescan: false };
   }

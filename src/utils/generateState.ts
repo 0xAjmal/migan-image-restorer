@@ -18,6 +18,7 @@ import {
   embedPngParametersBlob,
   type GenerationPngMetadata
 } from "./pngMetadata";
+import { GENERATE_COPY } from "./uiCopy";
 
 export const GENERATE_SEED_MAX = 1_000_000;
 
@@ -208,16 +209,12 @@ export function selectCanvasHeaderInfo(params: {
     steps = model === "dreamlite2" ? DL2_SCHEDULER.steps : MINIT2I_STEPS;
   }
 
-  const maxDim = Math.max(width, height);
-  const title =
+  const title = `GENERATE · ${width}×${height}`;
+  const modelLabel =
     model === "dreamlite2"
-      ? `GENERATE · DREAMLITE2 ${maxDim}PX`
-      : `GENERATE · MINIT2I ${maxDim}PX`;
-  const stepLabel =
-    model === "dreamlite2"
-      ? `${steps} steps CFG-free`
-      : `${steps} steps MeanFlow`;
-  const metaText = `${width} × ${height} · ${stepLabel} · On-device`;
+      ? GENERATE_COPY.modelBackupName
+      : GENERATE_COPY.modelDefaultName;
+  const metaText = `${width} × ${height} · ${modelLabel} · ${GENERATE_COPY.canvasHeaderOnDevice}`;
 
   return {
     model,

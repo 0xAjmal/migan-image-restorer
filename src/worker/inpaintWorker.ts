@@ -60,6 +60,7 @@ import {
   type SegmentPromptPoint
 } from "../utils/segmentMask";
 import { MAX_OUTPUT_PIXELS } from "../utils/upscaleSizing";
+import { LAMA_INPUT_SIZE } from "../utils/maskRoi";
 import {
   DEFAULT_SESSION_CACHE_CAPACITY,
   DEFAULT_SESSION_CACHE_MAX_BYTES,
@@ -134,7 +135,7 @@ export const MIGAN_MODEL: ModelAsset = {
   label: MODEL_CATALOG.migan.label
 };
 
-export const LAMA_INPUT_SIZE = 512;
+export { LAMA_INPUT_SIZE };
 
 export const LAMA_MODEL: ModelAsset = {
   localFile: MODEL_CATALOG.lama.localFile,
@@ -1010,7 +1011,7 @@ async function runWithWasmFallback<T>(
   }
 }
 
-function buildLamaInputTensor(
+export function buildLamaInputTensor(
   imageData: Uint8ClampedArray,
   maskData: Uint8ClampedArray,
   srcW: number,
@@ -1019,6 +1020,22 @@ function buildLamaInputTensor(
 ): Float32Array {
   const plane = dstSize * dstSize;
   const out = new Float32Array(4 * plane);
+  if (srcW === dstSize && srcH === dstSize) {
+    const inv255 = 1 / 255;
+    for (let idx = 0; idx < plane; idx++) {
+      const p = idx * 4;
+      if (maskData[p] < 128) {
+        // LaMa expects masked region RGB zeroed out
+        out[3 * plane + idx] = 1.0;
+        continue;
+      }
+      out[idx] = imageData[p] * inv255;
+      out[plane + idx] = imageData[p + 1] * inv255;
+      out[2 * plane + idx] = imageData[p + 2] * inv255;
+    }
+    return out;
+  }
+
   const scaleX = srcW / dstSize;
   const scaleY = srcH / dstSize;
 
@@ -1062,7 +1079,7 @@ function buildLamaInputTensor(
   return out;
 }
 
-function lamaOutputToRgba(
+export function lamaOutputToRgba(
   chw: Float32Array,
   srcSize: number,
   dstW: number,
@@ -1070,6 +1087,22 @@ function lamaOutputToRgba(
 ): Uint8ClampedArray {
   const srcPlane = srcSize * srcSize;
   const out = new Uint8ClampedArray(dstW * dstH * 4);
+  if (dstW === srcSize && dstH === srcSize) {
+    const gOff = srcPlane;
+    const bOff = 2 * srcPlane;
+    for (let idx = 0; idx < srcPlane; idx++) {
+      const dst = idx * 4;
+      const r = chw[idx];
+      const g = chw[gOff + idx];
+      const b = chw[bOff + idx];
+      out[dst] = Number.isFinite(r) ? Math.round((r <= 0 ? 0 : r >= 1 ? 1 : r) * 255) : 0;
+      out[dst + 1] = Number.isFinite(g) ? Math.round((g <= 0 ? 0 : g >= 1 ? 1 : g) * 255) : 0;
+      out[dst + 2] = Number.isFinite(b) ? Math.round((b <= 0 ? 0 : b >= 1 ? 1 : b) * 255) : 0;
+      out[dst + 3] = 255;
+    }
+    return out;
+  }
+
   const scaleX = srcSize / dstW;
   const scaleY = srcSize / dstH;
 
@@ -1173,10 +1206,15 @@ async function handleLamaInpaint(msg: InpaintRequest, onEngineResolved?: (engine
       );
     }
 
-    const outRgba = lamaOutputToRgba(outTensor.data as Float32Array, LAMA_INPUT_SIZE, w, h);
+    const outRgba = lamaOutputToRgba(
+      outTensor.data as Float32Array,
+      LAMA_INPUT_SIZE,
+      LAMA_INPUT_SIZE,
+      LAMA_INPUT_SIZE
+    );
     throwIfCancelled(requestId);
     self.postMessage(
-      { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h },
+      { type: "result", requestId, rgba: outRgba.buffer, width: LAMA_INPUT_SIZE, height: LAMA_INPUT_SIZE },
       { transfer: [outRgba.buffer] }
     );
   } finally {
