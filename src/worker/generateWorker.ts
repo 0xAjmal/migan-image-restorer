@@ -1817,6 +1817,7 @@ export function createDefaultGenerateWorkerRuntime(): GenerateWorkerRuntime {
       await releaseMiniT2iSession();
       await releaseDl2Sessions();
       resetWebGpuFallbackFlags();
+      self.postMessage({ type: "sessionsCleared" });
     },
     validatePrompt: async (requestId) => {
       self.postMessage({

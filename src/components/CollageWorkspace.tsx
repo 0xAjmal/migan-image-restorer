@@ -9,6 +9,9 @@ import {
   applyCollageDividerDrag,
   computeCollageCanvasDimensions,
   computeCollageDividers,
+  findFittingCollagePreset,
+  getCollageActiveSlotCapacity,
+  getCollagePresetMeta,
   hasCustomCollageSplits,
   hitTestCollageCell,
   hitTestCollageDivider,
@@ -338,6 +341,10 @@ export function CollageWorkspace({
 
   const selectedItem = selectedIndex >= 0 && selectedIndex < items.length ? items[selectedIndex] : null;
   const previewDims = computeCollageCanvasDimensions(options.aspectRatio, 2400);
+  const activePresetMeta = getCollagePresetMeta(options.preset);
+  const activeSlotCapacity = getCollageActiveSlotCapacity(options, items.length);
+  const overflowCount = Math.max(0, items.length - activeSlotCapacity);
+  const fittingPreset = overflowCount > 0 ? findFittingCollagePreset(items.length, options.preset) : null;
   const hasCustomSplits = hasCustomCollageSplits(options);
   const dividerCursorClass =
     (activeDivider ?? hoveredDivider)?.orientation === "vertical"
@@ -421,7 +428,7 @@ export function CollageWorkspace({
             >
               <strong>Drop 2 to 16 images here, or click to browse</strong>
               <span>
-                Assemble grids, hero strips, or contact sheets locally in your browser · PNG, JPG, WEBP
+                Assemble grids, hero strips, or contact sheets locally in your browser · PNG, JPG, WEBP, BMP, RAW, TIFF, SVG
               </span>
               <button
                 type="button"
@@ -471,15 +478,45 @@ export function CollageWorkspace({
                 </button>
               </div>
             </div>
+            {overflowCount > 0 && (
+              <div className="collage-tray-overflow-notice" role="status">
+                <span>
+                  {overflowCount} {overflowCount === 1 ? "photo is" : "photos are"} outside the{" "}
+                  {activePresetMeta.label} ({activeSlotCapacity}-slot) limit and hidden from export.
+                </span>
+                {fittingPreset && (
+                  <button
+                    type="button"
+                    className="subtle small-btn collage-tray-switch-btn"
+                    onClick={() =>
+                      onOptionsChange({
+                        preset: fittingPreset.id,
+                        colWeights: undefined,
+                        rowWeights: undefined,
+                        heroSplit: undefined
+                      })
+                    }
+                  >
+                    Switch to {fittingPreset.label}
+                  </button>
+                )}
+              </div>
+            )}
             <div className="collage-tray-list" role="list" aria-label="Photo tray items">
-              {items.map((item, idx) => (
+              {items.map((item, idx) => {
+                const isOverflow = idx >= activeSlotCapacity;
+                return (
                 <AccessibleSelectableRow
                   key={item.id}
                   selected={idx === selectedIndex}
                   onSelect={() => selectCell(idx)}
                   selectLabel={`Select cell ${idx + 1}: ${item.name}`}
-                  selectTitle={`Select cell ${idx + 1}: ${item.name}`}
-                  className={`collage-tray-item${dragSourceIdx === idx ? " dragging" : ""}`}
+                  selectTitle={
+                    isOverflow
+                      ? `${item.name} — hidden from export (outside ${activePresetMeta.label} ${activeSlotCapacity}-slot limit)`
+                      : `Select cell ${idx + 1}: ${item.name}`
+                  }
+                  className={`collage-tray-item${dragSourceIdx === idx ? " dragging" : ""}${isOverflow ? " overflow" : ""}`}
                   selectButtonClassName="collage-tray-select"
                   actionsClassName="collage-tray-item-actions"
                   draggable
@@ -549,8 +586,12 @@ export function CollageWorkspace({
                       {idx + 1}
                     </span>
                   </span>
+                  {isOverflow && (
+                    <span className="collage-tray-overflow-badge">Hidden</span>
+                  )}
                 </AccessibleSelectableRow>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}

@@ -13,12 +13,15 @@ import {
   computeCollageGridCells,
   computeCollageProxyDimensions,
   computeContactSheetGrid,
+  findFittingCollagePreset,
+  getCollageActiveSlotCapacity,
   hasCustomCollageSplits,
   hitTestCollageCell,
   hitTestCollageDivider,
   normalizeHeroSplit,
   normalizeTrackWeights,
   renderCollageFullResCanvas,
+  renderCollagePreviewToCanvas,
   resetCollageDivider,
   swapCollageItems,
   type CollageItemMeta,
@@ -441,5 +444,136 @@ describe("collageLayout", () => {
     } finally {
       globalThis.document = origDocument;
     }
+  });
+
+  it("does not draw dashed wireframe strokes or tinted empty-slot fills in renderCollageFullResCanvas when fewer items exist than preset cells", async () => {
+    const mockCtx = {
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      font: "",
+      textBaseline: "alphabetic",
+      textAlign: "start",
+      save: vi.fn(),
+      restore: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      stroke: vi.fn(),
+      beginPath: vi.fn(),
+      rect: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      closePath: vi.fn(),
+      clip: vi.fn(),
+      setLineDash: vi.fn(),
+      drawImage: vi.fn(),
+      measureText: vi.fn(() => ({ width: 40 })),
+      fillText: vi.fn()
+    };
+
+    const fakeOutCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => mockCtx)
+    } as unknown as HTMLCanvasElement;
+
+    const origDocument = globalThis.document;
+    globalThis.document = {
+      createElement: vi.fn(() => fakeOutCanvas)
+    } as unknown as Document;
+
+    // Default 3x2 preset has 6 slots; provide only 3 photos so 3 slots are empty
+    const items = [makeItem("one"), makeItem("two"), makeItem("three")];
+    try {
+      await renderCollageFullResCanvas(
+        items,
+        { ...DEFAULT_COLLAGE_OPTIONS, preset: "3x2" },
+        1500,
+        async () => {
+          const tempCanvas = { width: 800, height: 600 } as HTMLCanvasElement;
+          return {
+            source: tempCanvas,
+            width: 800,
+            height: 600,
+            tempCanvas
+          };
+        }
+      );
+
+      expect(mockCtx.drawImage).toHaveBeenCalledTimes(3);
+      // Zero dashed wireframe borders on export
+      expect(mockCtx.setLineDash).not.toHaveBeenCalled();
+      expect(mockCtx.strokeRect).not.toHaveBeenCalled();
+      // 1 full-canvas background fill + 3 populated cell backdrops = 4 fillRect calls (0 for the 3 empty slots)
+      expect(mockCtx.fillRect).toHaveBeenCalledTimes(4);
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
+
+  it("still draws empty-slot wireframe guides in renderCollagePreviewToCanvas while preserving selection highlights", () => {
+    const mockCtx = {
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      font: "",
+      textBaseline: "alphabetic",
+      textAlign: "start",
+      save: vi.fn(),
+      restore: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      stroke: vi.fn(),
+      beginPath: vi.fn(),
+      rect: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      closePath: vi.fn(),
+      clip: vi.fn(),
+      setLineDash: vi.fn(),
+      drawImage: vi.fn(),
+      measureText: vi.fn(() => ({ width: 40 })),
+      fillText: vi.fn()
+    };
+
+    const previewCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => mockCtx)
+    } as unknown as HTMLCanvasElement;
+
+    const fakeProxy = { width: 400, height: 300 } as HTMLCanvasElement;
+    const items = [makeItem("one"), makeItem("two"), makeItem("three")];
+    const cells = renderCollagePreviewToCanvas(
+      previewCanvas,
+      items,
+      { ...DEFAULT_COLLAGE_OPTIONS, preset: "3x2" },
+      () => ({ source: fakeProxy, width: 400, height: 300 }),
+      0,
+      -1
+    );
+
+    expect(cells).toHaveLength(6);
+    expect(mockCtx.drawImage).toHaveBeenCalledTimes(3);
+    // 3 empty slots receive dashed wireframe guides in live preview
+    expect(mockCtx.strokeRect).toHaveBeenCalledTimes(3);
+    expect(mockCtx.setLineDash).toHaveBeenCalledTimes(6); // set + reset per empty slot
+    // Selected populated cell receives highlight stroke
+    expect(mockCtx.stroke).toHaveBeenCalledTimes(1);
+  });
+
+  it("computes active slot capacity and recommends the smallest fitting preset on overflow", () => {
+    expect(getCollageActiveSlotCapacity({ ...DEFAULT_COLLAGE_OPTIONS, preset: "2x2" }, 6)).toBe(4);
+    expect(getCollageActiveSlotCapacity({ ...DEFAULT_COLLAGE_OPTIONS, preset: "3x2" }, 3)).toBe(6);
+    expect(getCollageActiveSlotCapacity({ ...DEFAULT_COLLAGE_OPTIONS, preset: "hero-strip" }, 8)).toBe(6);
+    expect(getCollageActiveSlotCapacity({ ...DEFAULT_COLLAGE_OPTIONS, preset: "contact-sheet" }, 12)).toBe(12);
+
+    expect(findFittingCollagePreset(6, "2x2")?.id).toBe("3x2");
+    expect(findFittingCollagePreset(8, "3x2")?.id).toBe("3x3");
+    expect(findFittingCollagePreset(10, "3x3")?.id).toBe("contact-sheet");
+    expect(findFittingCollagePreset(4, "2x2")).toBeNull();
+    expect(findFittingCollagePreset(16, "contact-sheet")).toBeNull();
   });
 });
