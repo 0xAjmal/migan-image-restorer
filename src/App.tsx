@@ -190,6 +190,13 @@ import {
   compositeMaskedRegion
 } from "./utils/compositing";
 import {
+  applyTonalDabToTileCache,
+  applyTonalStrokeSegmentToTileCache,
+  type SpongeMode,
+  type TonalBrushTool,
+  type TonalRange
+} from "./utils/tonalBrush";
+import {
   type DefectDetectionOptions,
   type DefectDetectionResult,
   type DefectPolarity
@@ -445,6 +452,7 @@ import {
   isEditableTarget,
   isExportShortcut,
   isInteractiveSpaceTarget,
+  isRetouchTool as isRetouchEditorTool,
   loadSingleKeyShortcutMode,
   resolveBeforeAfterShortcut,
   resolveBrushShortcut,
@@ -553,7 +561,8 @@ type CutoutBrushMode = "keep" | "remove";
 type CutoutMaskTarget = "edit" | "restore" | "enhance";
 type Status = "idle" | "loading" | "ready" | "running" | "error";
 type Tool = EditorTool;
-type RetouchTool = "clone" | "heal";
+type SourceRetouchTool = "clone" | "heal";
+type RetouchTool = SourceRetouchTool | TonalBrushTool;
 interface RetouchToolSettings {
   brush: number;
   hardness: number;
@@ -561,10 +570,37 @@ interface RetouchToolSettings {
   aligned: boolean;
   blendMode: HealBlendMode;
 }
-const DEFAULT_RETOUCH_SETTINGS: Record<RetouchTool, RetouchToolSettings> = {
+const DEFAULT_RETOUCH_SETTINGS: Record<SourceRetouchTool, RetouchToolSettings> = {
   clone: { brush: 24, hardness: 75, opacity: 100, aligned: true, blendMode: "normal" },
   heal: { brush: 24, hardness: 65, opacity: 100, aligned: true, blendMode: "normal" }
 };
+interface DodgeBurnSettings {
+  brush: number;
+  hardness: number;
+  exposure: number;
+  range: TonalRange;
+  protectTones: boolean;
+}
+interface SpongeSettings {
+  brush: number;
+  hardness: number;
+  flow: number;
+  mode: SpongeMode;
+  vibrance: boolean;
+}
+interface TonalRetouchSettings {
+  dodge: DodgeBurnSettings;
+  burn: DodgeBurnSettings;
+  sponge: SpongeSettings;
+}
+const DEFAULT_TONAL_RETOUCH_SETTINGS: TonalRetouchSettings = {
+  dodge: { brush: 32, hardness: 35, exposure: 25, range: "midtones", protectTones: true },
+  burn: { brush: 32, hardness: 35, exposure: 25, range: "midtones", protectTones: true },
+  sponge: { brush: 32, hardness: 40, flow: 50, mode: "desaturate", vibrance: true }
+};
+function isTonalBrushTool(t: Tool): t is TonalBrushTool {
+  return t === "dodge" || t === "burn" || t === "sponge";
+}
 type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
@@ -621,6 +657,9 @@ const RESTORE_TOOLS: readonly RestoreToolMeta[] = [
   { id: "dustScratch", label: "Dust", fullName: "Dust & Scratches", hint: "Auto-detect dust specks and scratches" },
   { id: "clone", label: "Clone", fullName: "Clone Stamp", hint: "Alt+click source, then paint pixels" },
   { id: "heal", label: "Heal", fullName: "Healing Brush", hint: "Alt+click source, then seamlessly blend" },
+  { id: "dodge", label: "Dodge", fullName: "Dodge Brush", hint: "Paint to lighten shadows, midtones, or highlights" },
+  { id: "burn", label: "Burn", fullName: "Burn Brush", hint: "Paint to darken shadows, midtones, or highlights" },
+  { id: "sponge", label: "Sponge", fullName: "Sponge Brush", hint: "Paint to saturate or desaturate local color" },
   { id: "hand", label: "Hand", fullName: "Hand Pan", hint: "Drag to pan around zoomed canvas" }
 ];
 
@@ -702,6 +741,31 @@ function RestoreToolIcon({ tool }: { tool: Tool }) {
         <svg {...common}>
           <path d="m18.5 5.5-13 13a3.54 3.54 0 0 1-5-5l13-13a3.54 3.54 0 0 1 5 5z" />
           <path d="M10 10h.01M14 14h.01M14 10h.01M10 14h.01" />
+        </svg>
+      );
+    case "dodge":
+      return (
+        <svg {...common}>
+          <circle cx="14.5" cy="9.5" r="5" />
+          <path d="M11 13 4 20" />
+          <path d="M14.5 2.5v1M21.5 9.5h-1M19.4 4.6l-.7.7" />
+        </svg>
+      );
+    case "burn":
+      return (
+        <svg {...common}>
+          <path d="M12 3c.5 3.2-3 5.2-3 9a5 5 0 0 0 10 0c0-3-2-5.5-3.5-7-.2 1.8-1.3 2.8-2.5 3 1-1.8 1-3.5-1-5z" />
+          <path d="M12 17a2 2 0 0 1-2-2" />
+        </svg>
+      );
+    case "sponge":
+      return (
+        <svg {...common}>
+          <rect x="3.5" y="6.5" width="17" height="11" rx="4" />
+          <circle cx="8.5" cy="10.5" r="0.9" fill="currentColor" stroke="none" />
+          <circle cx="12.5" cy="13.5" r="0.9" fill="currentColor" stroke="none" />
+          <circle cx="15.5" cy="10" r="0.9" fill="currentColor" stroke="none" />
+          <circle cx="10" cy="14" r="0.7" fill="currentColor" stroke="none" />
         </svg>
       );
     case "hand":
@@ -1139,7 +1203,8 @@ export default function App() {
     onDismiss: dismissMetadataInspector
   });
   const [tool, setTool] = useState<Tool>(initialRouteCmd?.tool ?? "brush");
-  const [retouchSettings, setRetouchSettings] = useState<Record<RetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
+  const [retouchSettings, setRetouchSettings] = useState<Record<SourceRetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
+  const [tonalSettings, setTonalSettings] = useState<TonalRetouchSettings>(DEFAULT_TONAL_RETOUCH_SETTINGS);
   const [retouchSource, setRetouchSource] = useState<Point | null>(null);
   const [pickingRetouchSource, setPickingRetouchSource] = useState(false);
   const [altDown, setAltDown] = useState(false);
@@ -1603,17 +1668,26 @@ export default function App() {
   const [webGpuSupported, setWebGpuSupported] = useState(false);
   const [engine, setEngine] = useState<Engine>("wasm");
   const [status, setStatus] = useState<Status>("idle");
-  const [messageState, setMessageState] = useState<{ text: string; seq: number }>({
+  const [messageState, setMessageState] = useState<{
+    text: string;
+    seq: number;
+    showToast: boolean;
+  }>({
     text: INITIAL_STATUS_MESSAGE,
-    seq: 0
+    seq: 0,
+    showToast: true
   });
   const message = messageState.text;
-  const setMessage = useCallback((next: string | ((prev: string) => string)) => {
-    setMessageState(prev => {
-      const text = typeof next === "function" ? next(prev.text) : next;
-      return { text, seq: prev.seq + 1 };
-    });
-  }, []);
+  const setMessage = useCallback(
+    (next: string | ((prev: string) => string), options?: { showToast?: boolean }) => {
+      const showToast = options?.showToast ?? true;
+      setMessageState(prev => {
+        const text = typeof next === "function" ? next(prev.text) : next;
+        return { text, seq: prev.seq + 1, showToast };
+      });
+    },
+    []
+  );
   const [statusToast, setStatusToast] = useState<{
     id: number;
     message: string;
@@ -4050,8 +4124,7 @@ export default function App() {
           setMessage("No more stage steps to undo. Apply or cancel Overlay/Annotate/Redact drafts before undoing document edits.");
         } else if (
           workspace === "restore" &&
-          tool !== "clone" &&
-          tool !== "heal" &&
+          !isRetouchEditorTool(tool) &&
           !e.altKey &&
           direction === "undo" &&
           !(busy || batchRunning) &&
@@ -4071,6 +4144,10 @@ export default function App() {
         e.preventDefault();
         setShowShortcuts(s => !s);
       } else if (e.key === "Escape") {
+        if (retouchActiveRef.current) {
+          cancelAccidentalStrokeRef.current();
+          setMessage("Cancelled active retouch stroke.");
+        }
         setEyedropperTarget(null);
         setPresetEditorMode(null);
       } else if (!showExport && !showProjectsDrawer && workspace !== "batch" && !textActive) {
@@ -4127,6 +4204,15 @@ export default function App() {
                 [activeRetouch]: {
                   ...prev[activeRetouch],
                   brush: adjustBrushSize(prev[activeRetouch].brush, brushDir)
+                }
+              }));
+            } else if (isTonalBrushTool(tool)) {
+              const activeTonal = tool;
+              setTonalSettings(prev => ({
+                ...prev,
+                [activeTonal]: {
+                  ...prev[activeTonal],
+                  brush: adjustBrushSize(prev[activeTonal].brush, brushDir)
                 }
               }));
             } else {
@@ -4542,7 +4628,7 @@ export default function App() {
         pushDocumentState(docCanvas);
         setFileName(file.name);
         setStatus("ready");
-        setMessage("Image loaded. Use Restore, Edit, Outpaint, Enhance, or Cutout tabs above.");
+        setMessage("Image loaded.", { showToast: false });
       })
       .catch(err => {
         if (abortController.signal.aborted || isAbortError(err)) return;
@@ -7741,19 +7827,28 @@ export default function App() {
       paintOverlay(null);
     } else if (!canPaintCutout && (tool === "box" || tool === "lasso")) {
       paintOverlay(null);
-    } else if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+    } else if (!canPaintCutout && isRetouchEditorTool(tool)) {
       const active = retouchActiveRef.current;
       retouchActiveRef.current = null;
       if (active && imageCanvas.current) {
         restoreRetouchRegion(imageCanvas.current, active.committedCanvas, active.strokeBounds);
       }
-      renderRetouchOverlay();
+      if (tool === "clone" || tool === "heal") {
+        renderRetouchOverlay();
+      }
     }
   };
 
-  const isRetouchTool = workspace === "restore" && (tool === "clone" || tool === "heal");
+  const isSourceRetouchTool = workspace === "restore" && (tool === "clone" || tool === "heal");
+  const isTonalRetouchTool = workspace === "restore" && isTonalBrushTool(tool);
+  const isRetouchTool = isSourceRetouchTool || isTonalRetouchTool;
   const activeRetouchSettings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
-  const activeBrushSize = tool === "clone" || tool === "heal" ? activeRetouchSettings.brush : brush;
+  const activeBrushSize =
+    tool === "clone" || tool === "heal"
+      ? activeRetouchSettings.brush
+      : isTonalBrushTool(tool)
+        ? tonalSettings[tool].brush
+        : brush;
 
   const renderRetouchOverlay = useCallback(
     (targetPt?: Point | null) => {
@@ -9034,6 +9129,78 @@ export default function App() {
       return;
     }
 
+    if (!canPaintCutout && !canEditMask && canPaint && isTonalBrushTool(tool)) {
+      const base = imageCanvas.current;
+      if (!base) return;
+      const bctx = base.getContext("2d");
+      if (!bctx) return;
+
+      const w = base.width;
+      const h = base.height;
+      if (w <= 0 || h <= 0) return;
+
+      let committedCanvas = getCommittedCanvas();
+      if (!committedCanvas || committedCanvas === base) {
+        const clone = document.createElement("canvas");
+        clone.width = w;
+        clone.height = h;
+        clone.getContext("2d")!.drawImage(base, 0, 0);
+        committedCanvas = clone;
+      }
+      const committedCtx = committedCanvas.getContext("2d", { willReadFrequently: true });
+      if (!committedCtx) return;
+
+      clearActiveSeed();
+      drawingRef.current = true;
+      strokeStartTimeRef.current = performance.now();
+      activeDrawingPointerIdRef.current = e.pointerId;
+      e.currentTarget.setPointerCapture(e.pointerId);
+
+      const tileCache = new RetouchTileCache(w, h, createCanvasTileReader(committedCtx));
+      const dirty =
+        tool === "sponge"
+          ? applyTonalDabToTileCache(tileCache, {
+              tool: "sponge",
+              dstX: p.x,
+              dstY: p.y,
+              radius: Math.max(0.5, tonalSettings.sponge.brush / 2),
+              hardness: tonalSettings.sponge.hardness,
+              strength: tonalSettings.sponge.flow,
+              spongeMode: tonalSettings.sponge.mode,
+              vibrance: tonalSettings.sponge.vibrance
+            })
+          : applyTonalDabToTileCache(tileCache, {
+              tool,
+              dstX: p.x,
+              dstY: p.y,
+              radius: Math.max(0.5, tonalSettings[tool].brush / 2),
+              hardness: tonalSettings[tool].hardness,
+              strength: tonalSettings[tool].exposure,
+              range: tonalSettings[tool].range,
+              protectTones: tonalSettings[tool].protectTones
+            });
+
+      if (dirty) {
+        const patch = new ImageData(dirty.w, dirty.h);
+        tileCache.readWorkingRect(dirty, patch.data);
+        bctx.putImageData(patch, dirty.x, dirty.y);
+      }
+
+      retouchActiveRef.current = {
+        tool,
+        width: w,
+        height: h,
+        offsetX: 0,
+        offsetY: 0,
+        committedCanvas,
+        tileCache,
+        strokeBounds: dirty,
+        lastPt: p,
+        docId: docIdRef.current
+      };
+      return;
+    }
+
     clearActiveSeed();
     drawingRef.current = true;
     strokeStartTimeRef.current = performance.now();
@@ -9513,6 +9680,55 @@ export default function App() {
       return;
     }
 
+    if (!canPaintCutout && !canEditMask && isTonalBrushTool(tool)) {
+      const active = retouchActiveRef.current;
+      const base = imageCanvas.current;
+      if (!active || !base || !isTonalBrushTool(active.tool)) return;
+      const prev = active.lastPt;
+      const dx = p.x - prev.x;
+      const dy = p.y - prev.y;
+      if (dx * dx + dy * dy < 2) return;
+
+      const dirty =
+        active.tool === "sponge"
+          ? applyTonalStrokeSegmentToTileCache(active.tileCache, {
+              tool: "sponge",
+              x0: prev.x,
+              y0: prev.y,
+              x1: p.x,
+              y1: p.y,
+              brushDiameter: tonalSettings.sponge.brush,
+              hardness: tonalSettings.sponge.hardness,
+              strength: tonalSettings.sponge.flow,
+              spongeMode: tonalSettings.sponge.mode,
+              vibrance: tonalSettings.sponge.vibrance
+            })
+          : applyTonalStrokeSegmentToTileCache(active.tileCache, {
+              tool: active.tool,
+              x0: prev.x,
+              y0: prev.y,
+              x1: p.x,
+              y1: p.y,
+              brushDiameter: tonalSettings[active.tool].brush,
+              hardness: tonalSettings[active.tool].hardness,
+              strength: tonalSettings[active.tool].exposure,
+              range: tonalSettings[active.tool].range,
+              protectTones: tonalSettings[active.tool].protectTones
+            });
+
+      active.lastPt = p;
+      if (dirty) {
+        active.strokeBounds = mergeBounds(active.strokeBounds, dirty);
+        const bctx = base.getContext("2d");
+        if (bctx) {
+          const patch = new ImageData(dirty.w, dirty.h);
+          active.tileCache.readWorkingRect(dirty, patch.data);
+          bctx.putImageData(patch, dirty.x, dirty.y);
+        }
+      }
+      return;
+    }
+
     if (canTransformCutout) {
       const drag = cutoutTransformDragRef.current;
       if (!drag) return;
@@ -9948,6 +10164,10 @@ export default function App() {
       return;
     }
     if (!drawingRef.current || !maskCanvas.current) return;
+    if (e.type === "pointercancel" && retouchActiveRef.current) {
+      cancelAccidentalStrokeRef.current();
+      return;
+    }
     drawingRef.current = false;
     const p = pointerPosition(e);
 
@@ -10181,11 +10401,13 @@ export default function App() {
       return;
     }
 
-    if (!canPaintCutout && (tool === "clone" || tool === "heal")) {
+    if (!canPaintCutout && isRetouchEditorTool(tool)) {
       const active = retouchActiveRef.current;
       retouchActiveRef.current = null;
       if (!active || !active.strokeBounds) {
-        renderRetouchOverlay(p);
+        if (tool === "clone" || tool === "heal") {
+          renderRetouchOverlay(p);
+        }
         return;
       }
 
@@ -10211,6 +10433,26 @@ export default function App() {
           setMessage("Committed Clone Stamp stroke to Edit History.");
         }
         renderRetouchOverlay(p);
+        return;
+      }
+
+      if (isTonalBrushTool(active.tool)) {
+        if (imageCanvas.current) {
+          const opLabel =
+            active.tool === "dodge"
+              ? "Dodge Brush"
+              : active.tool === "burn"
+                ? "Burn Brush"
+                : "Sponge Brush";
+          pushDocumentState(
+            imageCanvas.current,
+            { id: String(Date.now()), kind: "retouch", label: opLabel, tool: active.tool },
+            currentCrop,
+            existingMaskCopy,
+            { preserveViewport: true }
+          );
+          setMessage(`Committed ${opLabel} stroke to Edit History.`);
+        }
         return;
       }
 
@@ -10598,7 +10840,8 @@ export default function App() {
       setStatus("idle");
     }
     setMessage(
-      getWorkspaceReadyMessage(nextTab, Boolean(fileName), Boolean(fileName) && !isDefaultAdj(adj))
+      getWorkspaceReadyMessage(nextTab, Boolean(fileName), Boolean(fileName) && !isDefaultAdj(adj)),
+      { showToast: false }
     );
     if (docRef.current) scheduleAutosave(400);
   }
@@ -14607,7 +14850,7 @@ export default function App() {
     }
     if (messageState.seq === lastToastSeqRef.current) return;
     lastToastSeqRef.current = messageState.seq;
-    if (shouldShowStatusToast(messageState.text, false)) {
+    if (shouldShowStatusToast(messageState.text, false, messageState.showToast)) {
       setStatusToast({
         id: messageState.seq,
         message: messageState.text,
@@ -14839,7 +15082,7 @@ export default function App() {
           <div className="shortcuts-row">
             <span>
               <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
-                {formatShortcutBarCombo("O / W / B / E / M / L / C / H / D / S / J", singleKeyShortcutMode)}
+                {formatShortcutBarCombo("O / W / B / E / M / L / C / H / D / S / J / G / U / P", singleKeyShortcutMode)}
               </b>{" "}
               Switch tools
             </span>
@@ -15822,7 +16065,7 @@ export default function App() {
                   <canvas
                     ref={overlayCanvas}
                     className={`overlay-canvas ${
-                      (eyedropperTarget || (isRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
+                      (eyedropperTarget || (isSourceRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
                         : spaceDown || isHandPan || (!canPaint && !canInteractiveEdit && !canOutpaint && !canGeometry && !canTransformCutout && !isLensBlurOverlayActive)
                           ? "panning"
@@ -15891,7 +16134,7 @@ export default function App() {
                     onPointerLeave={() => {
                       handleOverlayPointerLeave();
                       if (canCrop && !drawingRef.current) setCropCursor("crosshair");
-                      if (isRetouchTool && !drawingRef.current) {
+                      if (isSourceRetouchTool && !drawingRef.current) {
                         retouchHoverPtRef.current = null;
                         renderRetouchOverlay(null);
                       }
@@ -16568,6 +16811,201 @@ export default function App() {
                       </div>
                     )}
                   </div>
+                ) : tool === "dodge" || tool === "burn" ? (
+                  <div className="insp-section">
+                    <div className="insp-title">{tool === "dodge" ? "Dodge Brush Options" : "Burn Brush Options"}</div>
+                    {(() => {
+                      const brushHint = formatCharacterShortcutHint("[ / ]", singleKeyShortcutMode);
+                      const activeTonal = tonalSettings[tool];
+                      return (
+                        <label className="slider-field" title={brushHint ? `Brush size (${brushHint})` : "Brush size"}>
+                          <span>
+                            <span className="slider-label-text">
+                              Brush size {brushHint && <kbd className="slider-key-hint" aria-hidden="true">{brushHint}</kbd>}
+                            </span>
+                            <b>{activeTonal.brush}px</b>
+                          </span>
+                          <input
+                            aria-label="Tonal Brush size"
+                            type="range"
+                            min={4}
+                            max={160}
+                            value={activeTonal.brush}
+                            onChange={e => {
+                              const val = Number(e.target.value);
+                              setTonalSettings(prev => ({ ...prev, [tool]: { ...prev[tool], brush: val } }));
+                            }}
+                            disabled={!fileName || busy || showResult}
+                          />
+                        </label>
+                      );
+                    })()}
+                    <label className="slider-field">
+                      <span>Hardness <b>{tonalSettings[tool].hardness}%</b></span>
+                      <input
+                        aria-label="Tonal Brush Hardness"
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={tonalSettings[tool].hardness}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setTonalSettings(prev => ({ ...prev, [tool]: { ...prev[tool], hardness: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <label className="slider-field">
+                      <span>Exposure <b>{tonalSettings[tool].exposure}%</b></span>
+                      <input
+                        aria-label="Tonal Brush Exposure"
+                        type="range"
+                        min={1}
+                        max={100}
+                        value={tonalSettings[tool].exposure}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setTonalSettings(prev => ({ ...prev, [tool]: { ...prev[tool], exposure: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <div className="insp-sub">
+                      <div className="insp-subtitle">Range</div>
+                      <div className="seg-toggle seg-toggle-3" role="group" aria-label="Tonal range">
+                        {(
+                          [
+                            { id: "shadows", label: "Shadows" },
+                            { id: "midtones", label: "Midtones" },
+                            { id: "highlights", label: "Highlights" }
+                          ] as const
+                        ).map(opt => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={tonalSettings[tool].range === opt.id ? "active" : ""}
+                            aria-pressed={tonalSettings[tool].range === opt.id}
+                            onClick={() =>
+                              setTonalSettings(prev => ({ ...prev, [tool]: { ...prev[tool], range: opt.id } }))
+                            }
+                            disabled={!fileName || busy || showResult}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <label className="check-inline">
+                      <input
+                        type="checkbox"
+                        checked={tonalSettings[tool].protectTones}
+                        onChange={e => {
+                          const checked = e.target.checked;
+                          setTonalSettings(prev => ({ ...prev, [tool]: { ...prev[tool], protectTones: checked } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                      <span>Protect tones</span>
+                    </label>
+                  </div>
+                ) : tool === "sponge" ? (
+                  <div className="insp-section">
+                    <div className="insp-title">Sponge Brush Options</div>
+                    {(() => {
+                      const brushHint = formatCharacterShortcutHint("[ / ]", singleKeyShortcutMode);
+                      return (
+                        <label className="slider-field" title={brushHint ? `Brush size (${brushHint})` : "Brush size"}>
+                          <span>
+                            <span className="slider-label-text">
+                              Brush size {brushHint && <kbd className="slider-key-hint" aria-hidden="true">{brushHint}</kbd>}
+                            </span>
+                            <b>{tonalSettings.sponge.brush}px</b>
+                          </span>
+                          <input
+                            aria-label="Sponge Brush size"
+                            type="range"
+                            min={4}
+                            max={160}
+                            value={tonalSettings.sponge.brush}
+                            onChange={e => {
+                              const val = Number(e.target.value);
+                              setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, brush: val } }));
+                            }}
+                            disabled={!fileName || busy || showResult}
+                          />
+                        </label>
+                      );
+                    })()}
+                    <label className="slider-field">
+                      <span>Hardness <b>{tonalSettings.sponge.hardness}%</b></span>
+                      <input
+                        aria-label="Sponge Brush Hardness"
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={tonalSettings.sponge.hardness}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, hardness: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <label className="slider-field">
+                      <span>Flow <b>{tonalSettings.sponge.flow}%</b></span>
+                      <input
+                        aria-label="Sponge Brush Flow"
+                        type="range"
+                        min={1}
+                        max={100}
+                        value={tonalSettings.sponge.flow}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, flow: val } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                    </label>
+                    <div className="insp-sub">
+                      <div className="insp-subtitle">Mode</div>
+                      <div className="seg-toggle" role="group" aria-label="Sponge mode">
+                        <button
+                          type="button"
+                          className={tonalSettings.sponge.mode === "desaturate" ? "active" : ""}
+                          aria-pressed={tonalSettings.sponge.mode === "desaturate"}
+                          onClick={() =>
+                            setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, mode: "desaturate" } }))
+                          }
+                          disabled={!fileName || busy || showResult}
+                        >
+                          Desaturate
+                        </button>
+                        <button
+                          type="button"
+                          className={tonalSettings.sponge.mode === "saturate" ? "active" : ""}
+                          aria-pressed={tonalSettings.sponge.mode === "saturate"}
+                          onClick={() =>
+                            setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, mode: "saturate" } }))
+                          }
+                          disabled={!fileName || busy || showResult}
+                        >
+                          Saturate
+                        </button>
+                      </div>
+                    </div>
+                    <label className="check-inline">
+                      <input
+                        type="checkbox"
+                        checked={tonalSettings.sponge.vibrance}
+                        onChange={e => {
+                          const checked = e.target.checked;
+                          setTonalSettings(prev => ({ ...prev, sponge: { ...prev.sponge, vibrance: checked } }));
+                        }}
+                        disabled={!fileName || busy || showResult}
+                      />
+                      <span>Vibrance</span>
+                    </label>
+                  </div>
                 ) : tool === "object" ? (
                   <div className="insp-section">
                     <div className="insp-title">Object Select</div>
@@ -16887,7 +17325,7 @@ export default function App() {
                   </div>
                 )}
 
-                {tool !== "clone" && tool !== "heal" && (
+                {!isRetouchEditorTool(tool) && (
                 <>
                 <div className="insp-section">
                   <label className="slider-field">
@@ -16954,7 +17392,7 @@ export default function App() {
                 <div className="insp-actions">
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
-                  ) : tool === "clone" || tool === "heal" ? (
+                  ) : isRetouchEditorTool(tool) ? (
                     <div className="retouch-footer-note">Strokes commit directly to Edit History</div>
                   ) : (
                     <>

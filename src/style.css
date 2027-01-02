@@ -2092,9 +2092,10 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   .modal-foot .row-inputs button { width: 100%; }
   .modal-foot .row-inputs .primary { grid-column: 1 / -1; }
   .toast-stack {
+    top: calc(56px + env(safe-area-inset-top, 0px));
+    bottom: auto;
     left: 12px;
     right: 12px;
-    bottom: calc(74px + env(safe-area-inset-bottom, 0px));
     max-width: none;
   }
   .toast-stack .status-toast,
@@ -3265,6 +3266,18 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   border-right: 1px solid var(--border-decorative);
 }
 
+.collage-stage-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.collage-reset-splits-btn {
+  font-size: 11px;
+  padding: 4px 10px;
+  min-height: 26px;
+}
+
 .collage-mode-toggle {
   display: inline-flex;
   gap: 4px;
@@ -3354,6 +3367,16 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 
 .collage-preview-canvas.mode-swap {
   cursor: pointer;
+}
+
+.collage-preview-canvas.cursor-col-resize,
+.collage-preview-canvas.cursor-col-resize:active {
+  cursor: col-resize;
+}
+
+.collage-preview-canvas.cursor-row-resize,
+.collage-preview-canvas.cursor-row-resize:active {
+  cursor: row-resize;
 }
 
 .collage-tray-bar {
@@ -3494,7 +3517,7 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 }
 
 .collage-aspect-grid {
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .collage-chip.active {
