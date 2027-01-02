@@ -18,6 +18,7 @@ import {
   GenerateHandoffDock,
   GenerateWorkspace,
   buildGenerateInferenceError,
+  clampProgressValue,
   clearGenerateModelCache,
   createGenerateRecoveryHandlers,
   generateRandomSeed,
@@ -71,7 +72,7 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("10 / 256 tokens");
     expect(html).toContain('aria-label="Generation model"');
     expect(html).toContain("MiniT2I-B-16-MF (Default · ~314 MB · MIT)");
-    expect(html).toContain("DreamLite2-mobile v2 (HQ Backup · ~656 MB · NC)");
+    expect(html).toContain("DreamLite2-mobile (HQ Backup · ~727 MB · NC)");
     expect(html).toContain("Pine Greenhouse");
     expect(html).toContain("Sunset Lighthouse");
     expect(html).toContain("Lavender Teacup");
@@ -528,5 +529,119 @@ describe("GenerateWorkspace error recovery and WebGPU capability checks", () => 
     vi.stubGlobal("caches", undefined);
     await handlers.onClearCacheAndRetry();
     expect(events).toEqual(["clearSessions", "start:current"]);
+  });
+});
+
+describe("GenerateWorkspace accessibility semantics", () => {
+  it("omits nested role=main and aria-label on studio-body", () => {
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace defaultEngine="wasm" onHandoffToWorkspace={() => {}} />
+    );
+
+    expect(html).toContain('<div class="studio-body">');
+    expect(html).not.toContain('role="main"');
+    expect(html).not.toContain('aria-label="Text-to-Image Generator"');
+  });
+
+  it("exposes role=status and aria-live=polite on post-generation OOV warnings", () => {
+    const history = makeBatchHistory(1, "batch-oov", 99);
+    history[0].unmatchedWords = ["cyberpunk", "vaporwave"];
+
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={history}
+        initialVariations={1}
+      />
+    );
+
+    expect(html).toContain(
+      '<span class="generate-oov-warning" role="status" aria-live="polite">Skipped OOV: cyberpunk, vaporwave</span>'
+    );
+  });
+
+  it("exposes progressbar ARIA attributes and polite status live region in focus view", () => {
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialVariations={1}
+        initialRunning={true}
+        initialStatusMessage="Sampling step 2 of 4..."
+        initialProgressPct={47.6}
+      />
+    );
+
+    expect(html).toContain(
+      '<div class="generate-progress-text" role="status" aria-live="polite">Sampling step 2 of 4...</div>'
+    );
+    expect(html).toContain(
+      '<div class="generate-progress-bar" role="progressbar" aria-label="Image generation progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="48">'
+    );
+    expect(html).toContain('style="width:48%"');
+  });
+
+  it("applies role=status and progressbar only to the active pending slot in variation grid", () => {
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialVariations={4}
+        initialRunning={true}
+        initialActiveVariationIndex={1}
+        initialStatusMessage="Variation 2 of 4 · Step 3/4"
+        initialProgressPct={125}
+      />
+    );
+
+    // Active slot (index 1 => Variation 2 of 4) gets live status and clamped progressbar
+    expect(html).toContain(
+      '<div class="generate-tile-pending-title" role="status" aria-live="polite">Variation 2 of 4 · Step 3/4</div>'
+    );
+    expect(html).toContain(
+      '<div class="generate-progress-bar" role="progressbar" aria-label="Generation progress for variation 2 of 4" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">'
+    );
+    // Queued slots do not expose role="status"
+    expect(html).toContain('<div class="generate-tile-pending-title">Queued · Variation 1</div>');
+    expect(html).toContain('<div class="generate-tile-pending-title">Queued · Variation 3</div>');
+    expect(html).toContain('<div class="generate-tile-pending-title">Queued · Variation 4</div>');
+    expect(html.match(/role="status"/g)).toHaveLength(1);
+    expect(html.match(/role="progressbar"/g)).toHaveLength(1);
+  });
+
+  it("clamps progress values to integers between 0 and 100", () => {
+    expect(clampProgressValue(-15)).toBe(0);
+    expect(clampProgressValue(0)).toBe(0);
+    expect(clampProgressValue(33.4)).toBe(33);
+    expect(clampProgressValue(33.6)).toBe(34);
+    expect(clampProgressValue(140)).toBe(100);
+    expect(clampProgressValue(Number.NaN)).toBe(0);
+    expect(clampProgressValue(Number.POSITIVE_INFINITY)).toBe(0);
+  });
+
+  it("keeps a persistent role=alert container when idle and wraps InferenceErrorBanner when an error occurs", () => {
+    const idleHtml = renderToStaticMarkup(
+      <GenerateWorkspace defaultEngine="wasm" onHandoffToWorkspace={() => {}} />
+    );
+
+    expect(idleHtml).toContain('<div role="alert" class="sr-only"></div>');
+    expect(idleHtml).not.toContain("inference-error-banner");
+
+    const errorHtml = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialError={{
+          code: "network_error",
+          operation: "generate",
+          engine: "wasm",
+          rawMessage: "Failed to fetch model weights"
+        }}
+      />
+    );
+
+    expect(errorHtml).toContain('<div role="alert" class="generate-error-banner-wrap">');
+    expect(errorHtml).toContain("inference-error-banner");
   });
 });

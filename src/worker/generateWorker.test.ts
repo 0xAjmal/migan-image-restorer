@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as ort from "onnxruntime-web";
+import { sha256Hex } from "../utils/sha256";
 import type { BinaryAsset } from "../utils/dreamlite2Config";
 import { MINIT2I_ASSETS } from "../utils/minit2iConfig";
 import {
@@ -11,6 +12,7 @@ import {
   createSerialCommandQueue,
   ensureMiniT2iSession,
   fetchAndCacheAsset,
+  GENERATE_DOWNLOAD_TIMEOUT_MS,
   getWebGpuFallbackFlags,
   isDegenerateImage,
   markLatestGenerateRequest,
@@ -178,6 +180,322 @@ describe("readStreamedResponseBytes", () => {
     await expect(
       readStreamedResponseBytes(res, 0, 1024, () => reads >= 1)
     ).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("rejects and cancels reader when streamed bytes exceed maxBytes", async () => {
+    let chunksEmitted = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunksEmitted++ >= 10) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(32).fill(0x41));
+      },
+      cancel() {
+        cancelled = true;
+      }
+    });
+    const res = new Response(stream, { headers: { "Content-Length": "32" } });
+
+    await expect(
+      readStreamedResponseBytes(res, 32, 64, () => false)
+    ).rejects.toThrow(/max|limit|size|exceed|bytes/i);
+    expect(cancelled).toBe(true);
+    expect(chunksEmitted).toBeLessThanOrEqual(4);
+  });
+
+  it("allows streams whose exact byte length matches maxBytes", async () => {
+    const c1 = new Uint8Array(32).fill(0x11);
+    const c2 = new Uint8Array(32).fill(0x22);
+    const res = makeStreamResponse([c1, c2], { "Content-Length": "64" });
+
+    const out = await readStreamedResponseBytes(res, 64, 64, () => false);
+    expect(out.byteLength).toBe(64);
+    expect(out[0]).toBe(0x11);
+    expect(out[63]).toBe(0x22);
+  });
+
+  it("enforces maxBytes on the !res.body arrayBuffer fallback path", async () => {
+    const oversizedPayload = new Uint8Array(128).fill(0x55).buffer;
+    const oversizedRes = {
+      body: null,
+      arrayBuffer: () => Promise.resolve(oversizedPayload)
+    } as unknown as Response;
+
+    await expect(
+      readStreamedResponseBytes(oversizedRes, 0, 64, () => false)
+    ).rejects.toThrow(/max|limit|size|exceed|bytes/i);
+
+    const exactPayload = new Uint8Array(64).fill(0x77).buffer;
+    const exactRes = {
+      body: null,
+      arrayBuffer: () => Promise.resolve(exactPayload)
+    } as unknown as Response;
+
+    const out = await readStreamedResponseBytes(exactRes, 0, 64, () => false);
+    expect(out.byteLength).toBe(64);
+    expect(out[0]).toBe(0x77);
+  });
+});
+
+describe("fetchAndCacheAsset", () => {
+  const originalFetch = globalThis.fetch;
+  const originalSelf = (globalThis as { self?: unknown }).self;
+  const originalCaches = (globalThis as { caches?: unknown }).caches;
+  let postedMessages: unknown[];
+
+  beforeEach(() => {
+    postedMessages = [];
+    (globalThis as { self?: unknown }).self = {
+      postMessage: (msg: unknown) => {
+        postedMessages.push(msg);
+      }
+    };
+    delete (globalThis as { caches?: unknown }).caches;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    if (originalSelf === undefined) {
+      delete (globalThis as { self?: unknown }).self;
+    } else {
+      (globalThis as { self?: unknown }).self = originalSelf;
+    }
+    if (originalCaches === undefined) {
+      delete (globalThis as { caches?: unknown }).caches;
+    } else {
+      (globalThis as { caches?: unknown }).caches = originalCaches;
+    }
+    vi.restoreAllMocks();
+  });
+
+  it("exports a positive default download timeout matching inpaintWorker", () => {
+    expect(GENERATE_DOWNLOAD_TIMEOUT_MS).toBe(120_000);
+  });
+
+  it("downloads and verifies an asset whose exact size matches asset.maxBytes", async () => {
+    const payload = new Uint8Array(64).fill(0x2a);
+    const sha256 = await sha256Hex(payload);
+    const asset: BinaryAsset = {
+      localFile: "exact.bin",
+      url: "https://example.test/exact.bin",
+      sha256,
+      maxBytes: 64,
+      label: "Exact Asset"
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      makeStreamResponse([payload.slice(0, 32), payload.slice(32)], {
+        "Content-Length": "64"
+      })
+    );
+
+    const buf = await fetchAndCacheAsset(asset, 0, { shouldAbort: () => false });
+    expect(buf.byteLength).toBe(64);
+    expect(new Uint8Array(buf)).toEqual(payload);
+  });
+
+  it("rejects immediately when Content-Length exceeds asset.maxBytes without reading body", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let pullCalls = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pullCalls += 1;
+        controller.enqueue(new Uint8Array(64));
+      },
+      cancel() {
+        cancelled = true;
+      }
+    });
+
+    globalThis.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return Promise.resolve(
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Length": "1024" }
+        })
+      );
+    });
+
+    const asset: BinaryAsset = {
+      localFile: "oversized.bin",
+      url: "https://example.test/oversized.bin",
+      sha256: "0".repeat(64),
+      maxBytes: 128,
+      label: "Oversized Asset"
+    };
+
+    await expect(
+      fetchAndCacheAsset(asset, 0, { shouldAbort: () => false })
+    ).rejects.toThrow(/exceeds maximum allowed size/i);
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(cancelled).toBe(true);
+    expect(pullCalls).toBeLessThanOrEqual(1);
+  });
+
+  it("rejects upfront when Content-Encoding is identity and Content-Length exceeds asset.maxBytes", async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(32));
+      },
+      cancel() {
+        cancelled = true;
+      }
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Encoding": "identity",
+          "Content-Length": "512"
+        }
+      })
+    );
+
+    const asset: BinaryAsset = {
+      localFile: "identity.bin",
+      url: "https://example.test/identity.bin",
+      sha256: "0".repeat(64),
+      maxBytes: 128,
+      label: "Identity Asset"
+    };
+
+    await expect(
+      fetchAndCacheAsset(asset, 0, { shouldAbort: () => false })
+    ).rejects.toThrow(/exceeds maximum allowed size/i);
+    expect(cancelled).toBe(true);
+  });
+
+  it("ignores Content-Length when Content-Encoding is compressed while enforcing maxBytes on streamed chunks", async () => {
+    const validPayload = new Uint8Array(48).fill(0x33);
+    const validSha = await sha256Hex(validPayload);
+    const validAsset: BinaryAsset = {
+      localFile: "gzip-ok.bin",
+      url: "https://example.test/gzip-ok.bin",
+      sha256: validSha,
+      maxBytes: 64,
+      label: "Compressed OK Asset"
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      makeStreamResponse([validPayload], {
+        "Content-Encoding": "gzip",
+        "Content-Length": "9999"
+      })
+    );
+
+    const okBuf = await fetchAndCacheAsset(validAsset, 0, { shouldAbort: () => false });
+    expect(new Uint8Array(okBuf)).toEqual(validPayload);
+
+    let cancelled = false;
+    let capturedSignal: AbortSignal | undefined;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(40).fill(0x44));
+      },
+      cancel() {
+        cancelled = true;
+      }
+    });
+
+    globalThis.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return Promise.resolve(
+        new Response(oversizedStream, {
+          status: 200,
+          headers: {
+            "Content-Encoding": "gzip",
+            "Content-Length": "16"
+          }
+        })
+      );
+    });
+
+    const oversizedAsset: BinaryAsset = {
+      localFile: "gzip-bomb.bin",
+      url: "https://example.test/gzip-bomb.bin",
+      sha256: "0".repeat(64),
+      maxBytes: 64,
+      label: "Compressed Oversized Asset"
+    };
+
+    await expect(
+      fetchAndCacheAsset(oversizedAsset, 0, { shouldAbort: () => false })
+    ).rejects.toThrow(/exceeds maximum allowed size/i);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(cancelled).toBe(true);
+  });
+
+  it("aborts and throws a timeout error when fetch stalls past timeoutMs", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    globalThis.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        });
+      });
+    });
+
+    const asset: BinaryAsset = {
+      localFile: "stalled.bin",
+      url: "https://example.test/stalled.bin",
+      sha256: "0".repeat(64),
+      maxBytes: 1024,
+      label: "Stalled Asset"
+    };
+
+    await expect(
+      fetchAndCacheAsset(asset, 0, { timeoutMs: 30, shouldAbort: () => false })
+    ).rejects.toThrow(/timed out/i);
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it("aborts and cancels reader when chunk reads stall past timeoutMs", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(16));
+      },
+      pull() {
+        return new Promise<void>(() => {});
+      },
+      cancel() {
+        cancelled = true;
+      }
+    });
+
+    globalThis.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return Promise.resolve(
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "application/octet-stream" }
+        })
+      );
+    });
+
+    const asset: BinaryAsset = {
+      localFile: "stalled-stream.bin",
+      url: "https://example.test/stalled-stream.bin",
+      sha256: "0".repeat(64),
+      maxBytes: 1024,
+      label: "Stalled Stream Asset"
+    };
+
+    await expect(
+      fetchAndCacheAsset(asset, 0, { timeoutMs: 40, shouldAbort: () => false })
+    ).rejects.toThrow(/timed out/i);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(cancelled).toBe(true);
   });
 });
 

@@ -307,33 +307,52 @@ export function isDegenerateImage(
 
 /**
  * Reads a streaming Fetch Response into a single contiguous Uint8Array while
- * minimizing transient peak memory.
+ * minimizing transient peak memory and enforcing a hard byte cap.
+ *
+ * When Content-Length is known and reasonable (<= maxBytes), chunks are
+ * copied directly into a single preallocated buffer instead of holding both
+ * `chunks[]` and a concatenated copy simultaneously.
  */
 export async function readStreamedResponseBytes(
   res: Response,
   expectedLength: number,
-  maxPreallocBytes: number,
+  maxBytes: number,
   shouldAbort: () => boolean,
   onProgress?: (loaded: number, total: number) => void,
   signal?: AbortSignal
 ): Promise<Uint8Array<ArrayBuffer>> {
+  const hasByteCap = Number.isFinite(maxBytes);
+
   if (!res.body) {
     if (shouldAbort() || signal?.aborted) {
       throw new DOMException("Generation cancelled", "AbortError");
     }
-    return new Uint8Array(await res.arrayBuffer());
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (shouldAbort() || signal?.aborted) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    if (hasByteCap && buf.byteLength > maxBytes) {
+      throw new Error(`Download exceeds maximum allowed size (${buf.byteLength} > ${maxBytes} bytes)`);
+    }
+    return buf;
   }
 
   const reader = res.body.getReader();
-  const onSignalAbort = () => {
+  const onAbort = () => {
     void reader.cancel().catch(() => undefined);
   };
-  signal?.addEventListener("abort", onSignalAbort, { once: true });
+  if (signal) {
+    if (signal.aborted) {
+      await reader.cancel().catch(() => undefined);
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
 
   const canPrealloc =
     Number.isFinite(expectedLength) &&
     expectedLength > 0 &&
-    expectedLength <= maxPreallocBytes;
+    (!hasByteCap || expectedLength <= maxBytes);
 
   let prealloc: Uint8Array<ArrayBuffer> | null = canPrealloc
     ? new Uint8Array(new ArrayBuffer(expectedLength))
@@ -359,7 +378,15 @@ export async function readStreamedResponseBytes(
       if (done) break;
       if (!value || value.byteLength === 0) continue;
 
-      if (prealloc && loaded + value.byteLength <= prealloc.byteLength) {
+      const nextLoaded = loaded + value.byteLength;
+      if (hasByteCap && nextLoaded > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        prealloc = null;
+        overflowChunks.length = 0;
+        throw new Error(`Download exceeds maximum allowed size (> ${maxBytes} bytes)`);
+      }
+
+      if (prealloc && nextLoaded <= prealloc.byteLength) {
         prealloc.set(value, loaded);
       } else {
         if (prealloc) {
@@ -371,11 +398,11 @@ export async function readStreamedResponseBytes(
         overflowChunks.push(value);
       }
 
-      loaded += value.byteLength;
+      loaded = nextLoaded;
       onProgress?.(loaded, expectedLength);
     }
   } finally {
-    signal?.removeEventListener("abort", onSignalAbort);
+    signal?.removeEventListener("abort", onAbort);
   }
 
   if (prealloc) {
@@ -397,9 +424,14 @@ export async function readStreamedResponseBytes(
 export async function fetchAndCacheAsset(
   asset: BinaryAsset,
   requestId: number,
-  options?: { allowSessionVerifiedSkip?: boolean; timeoutMs?: number }
+  options?: {
+    allowSessionVerifiedSkip?: boolean;
+    timeoutMs?: number;
+    shouldAbort?: () => boolean;
+  }
 ): Promise<ArrayBuffer> {
-  if (isCancelled(requestId)) {
+  const shouldAbort = options?.shouldAbort ?? (() => isCancelled(requestId));
+  if (shouldAbort()) {
     throw new DOMException("Generation cancelled", "AbortError");
   }
 
@@ -428,20 +460,22 @@ export async function fetchAndCacheAsset(
     }
   }
 
-  if (isCancelled(requestId)) {
+  if (shouldAbort()) {
     throw new DOMException("Generation cancelled", "AbortError");
   }
 
   postProgress(requestId, "downloading", `Downloading ${asset.label}...`, 0);
-
   const timeoutMs = options?.timeoutMs ?? GENERATE_DOWNLOAD_TIMEOUT_MS;
   const controller = new AbortController();
   activeDownloadControllers.set(requestId, controller);
   let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
+  const timer =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
 
   let bytes: Uint8Array<ArrayBuffer>;
   try {
@@ -450,23 +484,43 @@ export async function fetchAndCacheAsset(
       credentials: "omit",
       signal: controller.signal
     });
-    if (isCancelled(requestId)) {
+    if (shouldAbort()) {
+      controller.abort();
+      void res.body?.cancel().catch(() => undefined);
       throw new DOMException("Generation cancelled", "AbortError");
     }
     if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
       throw new Error(`Failed to download ${asset.label} (HTTP ${res.status})`);
     }
 
+    const rawEncoding = res.headers.get("Content-Encoding");
+    const hasContentEncoding = Boolean(
+      rawEncoding && rawEncoding.trim() !== "" && rawEncoding.trim().toLowerCase() !== "identity"
+    );
     const contentLenHeader = res.headers.get("Content-Length");
-    const parsedLen = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : 0;
-    const totalBytes = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : asset.maxBytes;
-    const maxPreallocBytes = Math.max(asset.maxBytes * 2, 16 * 1024 * 1024);
+    const parsedLen =
+      contentLenHeader !== null && contentLenHeader.trim() !== ""
+        ? Number(contentLenHeader)
+        : NaN;
+
+    if (!hasContentEncoding && Number.isFinite(parsedLen) && parsedLen > asset.maxBytes) {
+      controller.abort();
+      void res.body?.cancel().catch(() => undefined);
+      throw new Error(
+        `${asset.label} exceeds maximum allowed size (${parsedLen} > ${asset.maxBytes} bytes)`
+      );
+    }
+
+    const expectedLength =
+      !hasContentEncoding && Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : 0;
+    const totalBytes = expectedLength > 0 ? expectedLength : asset.maxBytes;
 
     bytes = await readStreamedResponseBytes(
       res,
-      Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : 0,
-      maxPreallocBytes,
-      () => isCancelled(requestId) || timedOut,
+      expectedLength,
+      asset.maxBytes,
+      () => shouldAbort() || timedOut,
       (loaded) => {
         const pct = totalBytes > 0 ? Math.min(100, Math.round((loaded / totalBytes) * 100)) : null;
         postProgress(
@@ -478,15 +532,17 @@ export async function fetchAndCacheAsset(
       },
       controller.signal
     );
-
-    if (isCancelled(requestId)) {
+    if (shouldAbort()) {
       throw new DOMException("Generation cancelled", "AbortError");
     }
     if (timedOut) {
       throw new Error(`Download timed out for ${asset.label} after ${timeoutMs}ms`);
     }
   } catch (err) {
-    if (isCancelled(requestId)) {
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+    if (shouldAbort()) {
       throw new DOMException("Generation cancelled", "AbortError");
     }
     if (timedOut) {
@@ -494,7 +550,9 @@ export async function fetchAndCacheAsset(
     }
     throw err;
   } finally {
-    clearTimeout(timer);
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
     if (activeDownloadControllers.get(requestId) === controller) {
       activeDownloadControllers.delete(requestId);
     }
