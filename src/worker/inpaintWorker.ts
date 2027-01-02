@@ -41,7 +41,7 @@ import {
   DEPTH_INPUT_SIZE,
   normalizeDepthMap,
   prepareDepthInput,
-  renderDepthLensBlur
+  renderDepthLensBlurChunked
 } from "../utils/lensBlur";
 import { verifyIntegrity } from "../utils/sha256";
 import {
@@ -113,6 +113,7 @@ export interface ModelAsset {
   sha256: string;
   maxBytes: number;
   label: string;
+  remoteOnly?: boolean;
 }
 
 export const MIGAN_MODEL: ModelAsset = {
@@ -334,6 +335,7 @@ interface LensBlurRequest {
   focusDepthPct: number;
   focusRangePct: number;
   bokehBoostPct: number;
+  rowsPerChunk?: number;
 }
 
 interface SharpenRequest {
@@ -680,24 +682,31 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
     }
   }
 
-  // Prefer same-origin hosted models (e.g. GitHub Pages ./models/) before falling back to Hugging Face.
-  const sameOriginUrl = new URL(`../models/${asset.localFile}`, ortPath).href;
   let merged: Uint8Array<ArrayBuffer> | null = null;
 
   self.postMessage({ type: "status", requestId, message: `Downloading ${asset.label}…` });
-  try {
-    const candidate = await streamDownload(requestId, sameOriginUrl, asset.label, asset.maxBytes);
-    throwIfCancelled(requestId);
-    await verifyIntegrity(candidate, asset.sha256, asset.label);
-    merged = candidate;
-  } catch (err) {
-    if (err instanceof WorkerCancelledError || isCancelled(requestId)) {
-      throw new WorkerCancelledError(requestId);
-    }
+  if (asset.remoteOnly) {
     merged = await streamDownload(requestId, asset.url, asset.label, asset.maxBytes);
     throwIfCancelled(requestId);
     self.postMessage({ type: "status", requestId, message: `Verifying ${asset.label} SHA-256…` });
     await verifyIntegrity(merged, asset.sha256, asset.label);
+  } else {
+    // Prefer same-origin hosted models (e.g. GitHub Pages ./models/) before falling back to Hugging Face.
+    const sameOriginUrl = new URL(`../models/${asset.localFile}`, ortPath).href;
+    try {
+      const candidate = await streamDownload(requestId, sameOriginUrl, asset.label, asset.maxBytes);
+      throwIfCancelled(requestId);
+      await verifyIntegrity(candidate, asset.sha256, asset.label);
+      merged = candidate;
+    } catch (err) {
+      if (err instanceof WorkerCancelledError || isCancelled(requestId)) {
+        throw new WorkerCancelledError(requestId);
+      }
+      merged = await streamDownload(requestId, asset.url, asset.label, asset.maxBytes);
+      throwIfCancelled(requestId);
+      self.postMessage({ type: "status", requestId, message: `Verifying ${asset.label} SHA-256…` });
+      await verifyIntegrity(merged, asset.sha256, asset.label);
+    }
   }
 
   throwIfCancelled(requestId);
@@ -1958,7 +1967,8 @@ async function handleLensBlur(msg: LensBlurRequest) {
     aperturePct,
     focusDepthPct,
     focusRangePct,
-    bokehBoostPct
+    bokehBoostPct,
+    rowsPerChunk
   } = msg;
   throwIfCancelled(requestId);
   if (w <= 0 || h <= 0) {
@@ -1979,21 +1989,43 @@ async function handleLensBlur(msg: LensBlurRequest) {
 
   const srcRgba = new Uint8ClampedArray(msg.imageRgba);
   const depth = new Float32Array(msg.depthMap);
-  const outRgba = renderDepthLensBlur(
-    srcRgba,
-    w,
-    h,
-    depth,
-    depthWidth,
-    depthHeight,
-    { aperturePct, focusDepthPct, focusRangePct, bokehBoostPct },
-    () => isCancelled(requestId)
-  );
-  throwIfCancelled(requestId);
-  self.postMessage(
-    { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h },
-    { transfer: [outRgba.buffer] }
-  );
+
+  try {
+    const outRgba = await renderDepthLensBlurChunked(
+      srcRgba,
+      w,
+      h,
+      depth,
+      depthWidth,
+      depthHeight,
+      { aperturePct, focusDepthPct, focusRangePct, bokehBoostPct },
+      {
+        rowsPerChunk,
+        shouldCancel: () => isCancelled(requestId),
+        onProgress: (completedRows, totalRows) => {
+          if (isCancelled(requestId)) return;
+          const pct = totalRows > 0 ? Math.min(100, Math.round((completedRows / totalRows) * 100)) : 100;
+          self.postMessage({
+            type: "tileProgress",
+            requestId,
+            current: completedRows,
+            total: Math.max(1, totalRows),
+            message: `Applying Lens Blur… ${pct}%`
+          });
+        }
+      }
+    );
+    throwIfCancelled(requestId);
+    self.postMessage(
+      { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h },
+      { transfer: [outRgba.buffer] }
+    );
+  } catch (err) {
+    if (isCancelled(requestId) || (err instanceof Error && err.name === "AbortError")) {
+      throw new WorkerCancelledError(requestId);
+    }
+    throw err;
+  }
 }
 
 async function handleSharpen(msg: SharpenRequest) {
@@ -2664,7 +2696,8 @@ async function handlePrefetchModel(msg: PrefetchModelRequest) {
     url: entry.url,
     sha256: entry.sha256,
     maxBytes: entry.maxBytes,
-    label: entry.label
+    label: entry.label,
+    remoteOnly: entry.remoteOnly
   });
   throwIfCancelled(msg.requestId);
   self.postMessage({
