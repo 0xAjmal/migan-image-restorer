@@ -449,7 +449,14 @@ export function CollageWorkspace({
                   <button
                     type="button"
                     className="subtle small-btn collage-tray-switch-btn"
-                    onClick={() => onOptionsChange({ preset: fittingPreset.id })}
+                    onClick={() =>
+                      onOptionsChange({
+                        preset: fittingPreset.id,
+                        colWeights: undefined,
+                        rowWeights: undefined,
+                        heroSplit: undefined
+                      })
+                    }
                   >
                     Switch to {fittingPreset.label}
                   </button>
