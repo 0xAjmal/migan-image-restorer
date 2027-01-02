@@ -1,5 +1,11 @@
 import { type RefObject, useEffect } from "react";
-import { isElementFocusable, resolveReturnFocusTarget, type FocusableElementLike } from "./focusTrap";
+import {
+  getFocusableElements,
+  isElementFocusable,
+  resolveReturnFocusTarget,
+  type FocusContainerLike,
+  type FocusableElementLike
+} from "./focusTrap";
 
 export interface PopoverContainerLike {
   contains: (node: Node | null) => boolean;
@@ -17,6 +23,7 @@ export interface PopoverKeyEventLike {
 
 export interface HandlePopoverKeyDownOptions {
   trigger?: FocusableElementLike | null;
+  fallbackTrigger?: FocusableElementLike | null;
   onDismiss: () => void;
   onBeforeEscape?: () => boolean;
 }
@@ -26,13 +33,20 @@ export interface HandlePopoverOutsidePointerDownOptions {
   onDismiss: () => void;
 }
 
+export interface FocusPopoverInitialTargetOptions {
+  initialFocus?: FocusableElementLike | FocusContainerLike | null;
+  container?: FocusableElementLike | FocusContainerLike | null;
+}
+
 export interface UsePopoverDismissOptions {
   open: boolean;
   containerRef: RefObject<HTMLElement | null>;
   triggerRef: RefObject<HTMLElement | null>;
+  fallbackTriggerRef?: RefObject<HTMLElement | null>;
+  initialFocusRef?: RefObject<HTMLElement | null>;
+  focusOnOpen?: boolean;
   onDismiss: () => void;
   onBeforeEscape?: () => boolean;
-  initialFocusRef?: RefObject<HTMLElement | null>;
 }
 
 export function isProgrammaticallyFocusable(
@@ -66,14 +80,6 @@ export function isProgrammaticallyFocusable(
   return typeof el.tabIndex === "number" && el.tabIndex >= -1;
 }
 
-export function focusPopoverInitialTarget(
-  target: FocusableElementLike | null | undefined
-): boolean {
-  if (!isProgrammaticallyFocusable(target)) return false;
-  target.focus();
-  return true;
-}
-
 export function resolvePopoverFocusTarget<
   P extends FocusableElementLike = HTMLElement,
   F extends FocusableElementLike = HTMLElement
@@ -94,9 +100,54 @@ export function resolvePopoverFocusTarget<
   return null;
 }
 
+function isFocusContainerLike(
+  el: FocusableElementLike | FocusContainerLike | null | undefined
+): el is FocusContainerLike {
+  return Boolean(el && "querySelectorAll" in el && typeof el.querySelectorAll === "function");
+}
+
+export function focusPopoverInitialTarget({
+  initialFocus,
+  container
+}: FocusPopoverInitialTargetOptions): FocusableElementLike | null {
+  if (initialFocus) {
+    if (isElementFocusable(initialFocus)) {
+      initialFocus.focus();
+      return initialFocus;
+    }
+    if (isFocusContainerLike(initialFocus)) {
+      const firstInInitial = getFocusableElements(initialFocus)[0];
+      if (firstInInitial) {
+        firstInInitial.focus();
+        return firstInInitial;
+      }
+    }
+    if (isProgrammaticallyFocusable(initialFocus)) {
+      initialFocus.focus();
+      return initialFocus;
+    }
+  }
+
+  if (container) {
+    if (isFocusContainerLike(container)) {
+      const firstInContainer = getFocusableElements(container)[0];
+      if (firstInContainer) {
+        firstInContainer.focus();
+        return firstInContainer;
+      }
+    }
+    if (isProgrammaticallyFocusable(container)) {
+      container.focus();
+      return container;
+    }
+  }
+
+  return null;
+}
+
 export function handlePopoverKeyDown(
   event: PopoverKeyEventLike,
-  { trigger, onDismiss, onBeforeEscape }: HandlePopoverKeyDownOptions
+  { trigger, fallbackTrigger, onDismiss, onBeforeEscape }: HandlePopoverKeyDownOptions
 ): boolean {
   if (event.key !== "Escape") return false;
   event.preventDefault();
@@ -107,7 +158,7 @@ export function handlePopoverKeyDown(
   }
 
   onDismiss();
-  resolveReturnFocusTarget(trigger)?.focus();
+  resolveReturnFocusTarget(trigger, fallbackTrigger)?.focus();
   return true;
 }
 
@@ -125,14 +176,21 @@ export function usePopoverDismiss({
   open,
   containerRef,
   triggerRef,
+  fallbackTriggerRef,
+  initialFocusRef,
+  focusOnOpen = false,
   onDismiss,
-  onBeforeEscape,
-  initialFocusRef
+  onBeforeEscape
 }: UsePopoverDismissOptions): void {
   useEffect(() => {
-    if (!open || !initialFocusRef) return;
-    focusPopoverInitialTarget(initialFocusRef.current);
-  }, [open, initialFocusRef]);
+    if (!open) return;
+    if (!initialFocusRef && !focusOnOpen) return;
+
+    focusPopoverInitialTarget({
+      initialFocus: initialFocusRef?.current,
+      container: containerRef.current
+    });
+  }, [open, initialFocusRef, containerRef, focusOnOpen]);
 
   useEffect(() => {
     if (!open) return;
@@ -147,6 +205,7 @@ export function usePopoverDismiss({
     const onKeyDown = (event: KeyboardEvent) => {
       handlePopoverKeyDown(event, {
         trigger: triggerRef.current,
+        fallbackTrigger: fallbackTriggerRef?.current,
         onDismiss,
         onBeforeEscape
       });
@@ -158,5 +217,5 @@ export function usePopoverDismiss({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, containerRef, triggerRef, onDismiss, onBeforeEscape]);
+  }, [open, containerRef, triggerRef, fallbackTriggerRef, onDismiss, onBeforeEscape]);
 }

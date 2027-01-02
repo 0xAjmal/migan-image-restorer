@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { FocusableElementLike } from "./focusTrap";
+import type { FocusContainerLike, FocusableElementLike } from "./focusTrap";
 import {
   focusPopoverInitialTarget,
   handlePopoverKeyDown,
@@ -113,6 +113,108 @@ describe("handlePopoverKeyDown", () => {
     expect(handlePopoverKeyDown(createKeyEvent("Escape"), { trigger: null, onDismiss })).toBe(true);
     expect(onDismiss).toHaveBeenCalledTimes(3);
   });
+
+  it("restores focus to fallbackTrigger when primary trigger is hidden or disconnected", () => {
+    const hiddenTrigger = createMockTrigger({ hidden: true });
+    const fallbackTrigger = createMockTrigger();
+    const onDismiss = vi.fn<() => void>();
+
+    expect(
+      handlePopoverKeyDown(createKeyEvent("Escape"), {
+        trigger: hiddenTrigger,
+        fallbackTrigger,
+        onDismiss
+      })
+    ).toBe(true);
+    expect(hiddenTrigger.focus).not.toHaveBeenCalled();
+    expect(fallbackTrigger.focus).toHaveBeenCalledTimes(1);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("focusPopoverInitialTarget", () => {
+  function createMockFocusContainer(
+    children: MockTrigger[],
+    opts: { hidden?: boolean; isConnected?: boolean } = {}
+  ): FocusContainerLike & { focus: ReturnType<typeof vi.fn<() => void>> } {
+    const focus = vi.fn<() => void>();
+    const container: FocusContainerLike & { focus: ReturnType<typeof vi.fn<() => void>> } = {
+      isConnected: opts.isConnected ?? true,
+      hidden: opts.hidden ?? false,
+      tabIndex: -1,
+      focus,
+      querySelectorAll() {
+        return children;
+      },
+      contains(node: Node | null) {
+        return (node as unknown) === container || children.includes(node as unknown as MockTrigger);
+      }
+    };
+    return container;
+  }
+
+  it("focuses initialFocus directly when it is tabbable", () => {
+    const initialBtn = createMockTrigger();
+    const containerBtn = createMockTrigger();
+    const container = createMockFocusContainer([containerBtn]);
+
+    expect(focusPopoverInitialTarget({ initialFocus: initialBtn, container })).toBe(initialBtn);
+    expect(initialBtn.focus).toHaveBeenCalledTimes(1);
+    expect(containerBtn.focus).not.toHaveBeenCalled();
+  });
+
+  it("focuses first focusable descendant when initialFocus is a dialog container (tabIndex=-1)", () => {
+    const disabledSave = createMockTrigger({ disabled: true });
+    const closeBtn = createMockTrigger();
+    const dialog = createMockFocusContainer([disabledSave, closeBtn]);
+
+    expect(focusPopoverInitialTarget({ initialFocus: dialog })).toBe(closeBtn);
+    expect(disabledSave.focus).not.toHaveBeenCalled();
+    expect(closeBtn.focus).toHaveBeenCalledTimes(1);
+    expect(dialog.focus).not.toHaveBeenCalled();
+  });
+
+  it("falls back to focusing dialog container itself when it has no enabled focusable descendants", () => {
+    const disabledBtn = createMockTrigger({ disabled: true });
+    const dialog = createMockFocusContainer([disabledBtn]);
+
+    expect(focusPopoverInitialTarget({ initialFocus: dialog })).toBe(dialog);
+    expect(dialog.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to container when initialFocus is disabled or null", () => {
+    const disabledInitial = createMockTrigger({ disabled: true });
+    const firstInContainer = createMockTrigger();
+    const container = createMockFocusContainer([firstInContainer]);
+
+    expect(focusPopoverInitialTarget({ initialFocus: disabledInitial, container })).toBe(
+      firstInContainer
+    );
+    expect(disabledInitial.focus).not.toHaveBeenCalled();
+    expect(firstInContainer.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("focuses a programmatically focusable non-container element (tabIndex = -1)", () => {
+    const dialog = createMockTrigger({ tabIndex: -1 });
+    expect(focusPopoverInitialTarget({ initialFocus: dialog })).toBe(dialog);
+    expect(dialog.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips disabled, hidden, disconnected, or null targets when no container fallback is available", () => {
+    const disabled = createMockTrigger({ disabled: true });
+    const hidden = createMockTrigger({ hidden: true });
+    const disconnected = createMockTrigger({ isConnected: false });
+
+    expect(focusPopoverInitialTarget({ initialFocus: disabled })).toBeNull();
+    expect(focusPopoverInitialTarget({ initialFocus: hidden })).toBeNull();
+    expect(focusPopoverInitialTarget({ initialFocus: disconnected })).toBeNull();
+    expect(focusPopoverInitialTarget({ initialFocus: null })).toBeNull();
+    expect(focusPopoverInitialTarget({})).toBeNull();
+
+    expect(disabled.focus).not.toHaveBeenCalled();
+    expect(hidden.focus).not.toHaveBeenCalled();
+    expect(disconnected.focus).not.toHaveBeenCalled();
+  });
 });
 
 describe("handlePopoverOutsidePointerDown", () => {
@@ -146,36 +248,6 @@ describe("handlePopoverOutsidePointerDown", () => {
       handlePopoverOutsidePointerDown({ target: {} as EventTarget }, { container: null, onDismiss })
     ).toBe(false);
     expect(onDismiss).not.toHaveBeenCalled();
-  });
-});
-
-describe("focusPopoverInitialTarget", () => {
-  it("focuses a connected, enabled button target", () => {
-    const closeBtn = createMockTrigger();
-    expect(focusPopoverInitialTarget(closeBtn)).toBe(true);
-    expect(closeBtn.focus).toHaveBeenCalledTimes(1);
-  });
-
-  it("focuses a programmatically focusable dialog container (tabIndex = -1)", () => {
-    const dialog = createMockTrigger({ tabIndex: -1 });
-    expect(focusPopoverInitialTarget(dialog)).toBe(true);
-    expect(dialog.focus).toHaveBeenCalledTimes(1);
-  });
-
-  it("skips disabled, hidden, disconnected, or null targets", () => {
-    const disabled = createMockTrigger({ disabled: true });
-    const hidden = createMockTrigger({ hidden: true });
-    const disconnected = createMockTrigger({ isConnected: false });
-
-    expect(focusPopoverInitialTarget(disabled)).toBe(false);
-    expect(focusPopoverInitialTarget(hidden)).toBe(false);
-    expect(focusPopoverInitialTarget(disconnected)).toBe(false);
-    expect(focusPopoverInitialTarget(null)).toBe(false);
-    expect(focusPopoverInitialTarget(undefined)).toBe(false);
-
-    expect(disabled.focus).not.toHaveBeenCalled();
-    expect(hidden.focus).not.toHaveBeenCalled();
-    expect(disconnected.focus).not.toHaveBeenCalled();
   });
 });
 
