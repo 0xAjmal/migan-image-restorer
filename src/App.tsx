@@ -238,6 +238,7 @@ import {
   type HealBlendMode
 } from "./utils/healing";
 import {
+  buildLensBlurCacheKey,
   createLensBlurContext,
   DEFAULT_LENS_BLUR_BRUSH_PARAMS,
   DEFAULT_LENS_BLUR_PARAMS,
@@ -1684,6 +1685,7 @@ export default function App() {
   const [lensBlurFocusRange, setLensBlurFocusRange] = useState(DEFAULT_LENS_BLUR_PARAMS.focusRangePct);
   const [lensBlurBokehBoost, setLensBlurBokehBoost] = useState(DEFAULT_LENS_BLUR_PARAMS.bokehBoostPct);
   const [lensBlurShowDepthMap, setLensBlurShowDepthMap] = useState(false);
+  const [lensBlurShowBefore, setLensBlurShowBefore] = useState(false);
   const [lensBlurFocusPoint, setLensBlurFocusPoint] = useState<{ x: number; y: number } | null>(null);
   const [lensBlurTool, setLensBlurTool] = useState<LensBlurTool>("rack");
   const [lensBlurBrushAmount, setLensBlurBrushAmount] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.amountPct);
@@ -1694,6 +1696,7 @@ export default function App() {
   const [lensBlurHasRefinements, setLensBlurHasRefinements] = useState(false);
   const [lensBlurRefineVersion, setLensBlurRefineVersion] = useState(0);
   const [depthMapReady, setDepthMapReady] = useState(false);
+  const [lensBlurExportCanvas, setLensBlurExportCanvas] = useState<HTMLCanvasElement | null>(null);
   const depthMapRef = useRef<{
     depth: Float32Array;
     width: number;
@@ -1710,6 +1713,12 @@ export default function App() {
     context: LensBlurContext;
     outputImageData: ImageData | null;
   } | null>(null);
+  const lensBlurExportCacheRef = useRef<{
+    canvas: HTMLCanvasElement;
+    key: string;
+  } | null>(null);
+  const lensBlurMaterializeSeqRef = useRef(0);
+  const handleOpenLensBlurExportRef = useRef<() => Promise<void>>(async () => {});
   const lensBlurRafRef = useRef<number | null>(null);
   const lensBlurDraggingRef = useRef(false);
 
@@ -2072,6 +2081,37 @@ export default function App() {
     }
   }, []);
 
+  const releaseLensBlurExportCache = useCallback(() => {
+    const cached = lensBlurExportCacheRef.current;
+    if (cached) {
+      releaseCanvas(cached.canvas);
+      lensBlurExportCacheRef.current = null;
+    }
+    setLensBlurExportCanvas(null);
+  }, []);
+
+  const clearLensBlurDraft = useCallback(() => {
+    if (lensBlurRafRef.current !== null) {
+      cancelAnimationFrame(lensBlurRafRef.current);
+      lensBlurRafRef.current = null;
+    }
+    lensBlurMaterializeSeqRef.current += 1;
+    depthMapRef.current = null;
+    lensBlurRefineMaskRef.current = null;
+    lensBlurLastBrushPtRef.current = null;
+    lensBlurProxyRef.current?.context.reset();
+    lensBlurProxyRef.current = null;
+    lensBlurDraggingRef.current = false;
+    releaseLensBlurExportCache();
+    setDepthMapReady(false);
+    setLensBlurFocusPoint(null);
+    setLensBlurShowDepthMap(false);
+    setLensBlurShowBefore(false);
+    setLensBlurTool("rack");
+    setLensBlurHasRefinements(false);
+    setLensBlurRefineVersion(0);
+  }, [releaseLensBlurExportCache]);
+
   const invalidateSourceImageCache = useCallback(() => {
     sourceImageVersionRef.current += 1;
     workerImageVersionRef.current = -1;
@@ -2094,21 +2134,11 @@ export default function App() {
     setFocusedFaceId(null);
     setHoveredFaceId(null);
     setShowGlobalFaceDefaults(false);
-    if (lensBlurRafRef.current !== null) {
-      cancelAnimationFrame(lensBlurRafRef.current);
-      lensBlurRafRef.current = null;
-    }
-    depthMapRef.current = null;
-    lensBlurRefineMaskRef.current = null;
-    lensBlurLastBrushPtRef.current = null;
-    lensBlurProxyRef.current = null;
-    lensBlurDraggingRef.current = false;
-    setDepthMapReady(false);
-    setLensBlurFocusPoint(null);
-    setLensBlurShowDepthMap(false);
-    setLensBlurTool("rack");
-    setLensBlurHasRefinements(false);
-    setLensBlurRefineVersion(0);
+    clearLensBlurDraft();
+    setLensBlurAperture(DEFAULT_LENS_BLUR_PARAMS.aperturePct);
+    setLensBlurFocusDepth(DEFAULT_LENS_BLUR_PARAMS.focusDepthPct);
+    setLensBlurFocusRange(DEFAULT_LENS_BLUR_PARAMS.focusRangePct);
+    setLensBlurBokehBoost(DEFAULT_LENS_BLUR_PARAMS.bokehBoostPct);
     requestControllerRef.current?.postNotification({ type: "clearSegmentEmbedding" });
     if (maskWorkerRef.current) {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
@@ -2119,7 +2149,7 @@ export default function App() {
     if (geometryWorkerRef.current) {
       geometryWorkerRef.current.postMessage({ type: "clearSourceImage" });
     }
-  }, []);
+  }, [clearLensBlurDraft]);
 
   const setCheckpointMask = useCallback((next: HTMLCanvasElement | null, seededBlob?: Blob) => {
     checkpointMaskRef.current = next;
@@ -4003,6 +4033,10 @@ export default function App() {
       geometryWorkerRef.current = null;
       beforeCanvasRef.current = null;
       setResultCanvas(null);
+      if (lensBlurExportCacheRef.current) {
+        releaseCanvas(lensBlurExportCacheRef.current.canvas);
+        lensBlurExportCacheRef.current = null;
+      }
       for (const item of batchItemsRef.current) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.outputThumbnailUrl) URL.revokeObjectURL(item.outputThumbnailUrl);
@@ -4042,9 +4076,22 @@ export default function App() {
     }
   }, [showResult, showExport, pendingSwitch]);
 
+  const hasLensBlurPreview =
+    workspace === "enhance" &&
+    enhanceMode === "lens_blur" &&
+    !showResult &&
+    Boolean(fileName) &&
+    depthMapReady;
+
+  const isLensBlurOverlayActive = hasLensBlurPreview && !lensBlurShowBefore;
+
   const openExportModal = useCallback(() => {
     if (workspace === "collage") {
       void handleOpenCollageExportRef.current();
+      return;
+    }
+    if (hasLensBlurPreview && !lensBlurShowBefore) {
+      void handleOpenLensBlurExportRef.current();
       return;
     }
     if (workspace === "cutout" && cutoutActive) {
@@ -4056,6 +4103,8 @@ export default function App() {
     setShowExport(true);
   }, [
     workspace,
+    hasLensBlurPreview,
+    lensBlurShowBefore,
     cutoutActive,
     materializeFullResCutout,
     cutoutFeather,
@@ -4409,13 +4458,15 @@ export default function App() {
         if (
           Boolean(fileName) &&
           !busy &&
-          ((workspace === "edit" && !showResult) || showResult) &&
+          ((workspace === "edit" && !showResult) || hasLensBlurPreview || showResult) &&
           resolveBeforeAfterShortcut(e, singleKeyShortcutMode)
         ) {
           e.preventDefault();
           if (e.repeat) return;
           if (showResult) {
             setHoldingOriginal(v => !v);
+          } else if (hasLensBlurPreview) {
+            setLensBlurShowBefore(v => !v);
           } else {
             setEditCompareMode(prev => {
               if (prev !== "before") {
@@ -4574,6 +4625,7 @@ export default function App() {
     workspace,
     activeEditSection,
     cutoutActive,
+    hasLensBlurPreview,
     showResult,
     eyedropperTarget,
     presetEditorMode,
@@ -5286,6 +5338,9 @@ export default function App() {
     if (cutoutActive) {
       clearCutoutState(true);
     }
+    if (depthMapReady) {
+      clearLensBlurDraft();
+    }
   }
 
   function commitActiveDrafts() {
@@ -5346,11 +5401,15 @@ export default function App() {
     switchWorkspace(targetTab, { skipDraftCleanup: true });
   }
 
-  function handleConfirmPendingOpenGuard(mode: "commit" | "discard") {
+  async function handleConfirmPendingOpenGuard(mode: "commit" | "discard") {
     const target = pendingOpenGuard;
     if (!target) return;
     setPendingOpenGuard(null);
     if (mode === "commit") {
+      if (depthMapReady) {
+        const committed = await commitLensBlurDraft();
+        if (!committed) return;
+      }
       commitActiveDrafts();
     } else {
       discardActiveDrafts();
@@ -5558,7 +5617,10 @@ export default function App() {
 
   async function copyActiveImage(sourceLabel?: string) {
     if (busy || !fileName) return;
-    const targetCanvas = getActiveStudioCanvas();
+    const targetCanvas =
+      hasLensBlurPreview && !lensBlurShowBefore
+        ? await materializeFullResLensBlur("Rendering full-resolution Lens Blur for clipboard…")
+        : getActiveStudioCanvas();
     if (!targetCanvas) return;
     try {
       await writeCanvasToClipboard(targetCanvas);
@@ -6360,16 +6422,40 @@ export default function App() {
     Boolean(fileName) &&
     detectedFaces.length > 0;
 
-  const isLensBlurOverlayActive =
-    workspace === "enhance" &&
-    enhanceMode === "lens_blur" &&
-    !showResult &&
-    Boolean(fileName) &&
-    depthMapReady;
+  useEffect(() => {
+    if (!hasLensBlurPreview) {
+      setLensBlurShowBefore(false);
+    }
+  }, [hasLensBlurPreview]);
+
+  useEffect(() => {
+    const cached = lensBlurExportCacheRef.current;
+    if (!cached) return;
+    const currentKey = buildLensBlurCacheKey(
+      docIdRef.current,
+      sourceImageVersionRef.current,
+      {
+        aperturePct: lensBlurAperture,
+        focusDepthPct: lensBlurFocusDepth,
+        focusRangePct: lensBlurFocusRange,
+        bokehBoostPct: lensBlurBokehBoost
+      },
+      lensBlurRefineVersion
+    );
+    if (!hasLensBlurPreview || cached.key !== currentKey) {
+      releaseLensBlurExportCache();
+    }
+  }, [
+    hasLensBlurPreview,
+    lensBlurAperture,
+    lensBlurFocusDepth,
+    lensBlurFocusRange,
+    lensBlurBokehBoost,
+    lensBlurRefineVersion,
+    releaseLensBlurExportCache
+  ]);
 
   const isLensBlurBrushActive = isLensBlurOverlayActive && lensBlurTool !== "rack";
-
-  const hasLensBlurPreview = isLensBlurOverlayActive;
 
   const ensureLensBlurProxy = useCallback(() => {
     const baseCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
@@ -11757,6 +11843,7 @@ export default function App() {
       overlayCount: overlayItems.length,
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
       canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy,
+      hasLensBlurDraft: depthMapReady,
       hasColorAdjustments: !isDefaultAdj(adj),
       modifiedAdjustmentCount: changedAdjCount
     });
@@ -11791,6 +11878,15 @@ export default function App() {
     if (!pendingSwitch) return;
     const { targetTab, draft } = pendingSwitch;
     setPendingSwitch(null);
+    if (draft.kind === "lensBlur") {
+      void (async () => {
+        const committed = await commitLensBlurDraft();
+        if (committed) {
+          switchWorkspace(targetTab, { skipDraftCleanup: true });
+        }
+      })();
+      return;
+    }
     if (draft.kind === "comparison" || draft.kind === "cutout") {
       useResultAsInput();
     } else if (draft.kind === "crop") {
@@ -11824,6 +11920,7 @@ export default function App() {
     setEyedropperTarget(null);
     setPresetEditorMode(null);
     if (nextTab !== "edit") selectEditCompareMode("off");
+    if (nextTab !== "enhance") setLensBlurShowBefore(false);
 
     cancelPreviewFrame();
     clearEditPreviewCanvas();
@@ -11857,6 +11954,10 @@ export default function App() {
 
       if (workspace === "cutout" && nextTab !== "cutout" && cutoutActive) {
         clearCutoutState(true);
+      }
+
+      if (workspace === "enhance" && nextTab !== "enhance" && depthMapReady) {
+        clearLensBlurDraft();
       }
     }
 
@@ -14604,6 +14705,7 @@ export default function App() {
         }
 
         const depthArray = new Float32Array(res.depth);
+        releaseLensBlurExportCache();
         depthMapRef.current = {
           depth: depthArray,
           width: res.width,
@@ -14617,6 +14719,7 @@ export default function App() {
         const fg = findForegroundFocusPoint(depthArray, res.width, res.height);
         setLensBlurFocusPoint({ x: fg.x, y: fg.y });
         setLensBlurFocusDepth(Math.round(fg.depth * 100));
+        setLensBlurShowBefore(false);
         setDepthMapReady(true);
         setInferenceError(null);
         setModelCacheRefreshToken(t => t + 1);
@@ -14625,6 +14728,151 @@ export default function App() {
         setMessage("Depth map ready. Click anywhere on the canvas to shift focus, then apply Lens Blur.");
       }
     );
+  }
+
+  async function materializeFullResLensBlur(
+    statusMessage = "Rendering full-resolution Lens Blur…"
+  ): Promise<HTMLCanvasElement | null> {
+    const source = getCommittedCanvas();
+    const cachedDepth = depthMapRef.current;
+    if (!source || !fileName || !cachedDepth || cachedDepth.imageVersion !== sourceImageVersionRef.current) {
+      return null;
+    }
+
+    const params = {
+      aperturePct: lensBlurAperture,
+      focusDepthPct: lensBlurFocusDepth,
+      focusRangePct: lensBlurFocusRange,
+      bokehBoostPct: lensBlurBokehBoost
+    };
+    const activeDocId = docIdRef.current;
+    const startImageVersion = sourceImageVersionRef.current;
+    const cacheKey = buildLensBlurCacheKey(activeDocId, startImageVersion, params, lensBlurRefineVersion);
+
+    const existing = lensBlurExportCacheRef.current;
+    if (existing && existing.key === cacheKey && existing.canvas.width > 0 && existing.canvas.height > 0) {
+      setLensBlurExportCanvas(existing.canvas);
+      return existing.canvas;
+    }
+
+    if (busy) return null;
+
+    releaseLensBlurExportCache();
+    const requestId = ++lensBlurMaterializeSeqRef.current;
+    const startCancelEpoch = cancelEpochRef.current;
+
+    setInferenceError(null);
+    setBusy(true);
+    setStatus("running");
+    setProgress(null);
+    setMessage(statusMessage);
+
+    const w = source.width;
+    const h = source.height;
+    const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
+    const depthCopy = new Float32Array(cachedDepth.depth);
+    const activeRefine = lensBlurRefineMaskRef.current;
+    const refineCopy =
+      activeRefine &&
+      activeRefine.length === cachedDepth.width * cachedDepth.height &&
+      hasNonZeroRefinement(activeRefine)
+        ? new Float32Array(activeRefine)
+        : null;
+    const transferables: Transferable[] = [imgBuf, depthCopy.buffer];
+    if (refineCopy) {
+      transferables.push(refineCopy.buffer);
+    }
+    let materializedCanvas: HTMLCanvasElement | null = null;
+
+    await runSingleImageInference(
+      activeDocId,
+      {
+        operation: "enhance",
+        defaultEngine: "wasm",
+        handleAbort: true,
+        reportBannerError: true,
+        formatFailureMessage: detail => `Lens Blur failed: ${detail}`
+      },
+      async () => {
+        const res = await runWorkerTask(
+          {
+            type: "lensBlur",
+            width: w,
+            height: h,
+            imageRgba: imgBuf,
+            depthMap: depthCopy.buffer,
+            depthWidth: cachedDepth.width,
+            depthHeight: cachedDepth.height,
+            aperturePct: params.aperturePct,
+            focusDepthPct: params.focusDepthPct,
+            focusRangePct: params.focusRangePct,
+            bokehBoostPct: params.bokehBoostPct,
+            ...(refineCopy ? { refineMask: refineCopy.buffer } : {})
+          },
+          transferables
+        );
+        if (
+          docIdRef.current !== activeDocId ||
+          sourceImageVersionRef.current !== startImageVersion ||
+          lensBlurMaterializeSeqRef.current !== requestId ||
+          cancelEpochRef.current !== startCancelEpoch
+        ) {
+          return;
+        }
+
+        const outCanvas = document.createElement("canvas");
+        outCanvas.width = res.width;
+        outCanvas.height = res.height;
+        outCanvas
+          .getContext("2d")!
+          .putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+
+        lensBlurExportCacheRef.current = { canvas: outCanvas, key: cacheKey };
+        setLensBlurExportCanvas(outCanvas);
+        setStatus("ready");
+        setProgress(null);
+        setMessage("Full-resolution Lens Blur ready.");
+        materializedCanvas = outCanvas;
+      }
+    );
+
+    return materializedCanvas;
+  }
+
+  async function handleOpenLensBlurExport() {
+    const outCanvas = await materializeFullResLensBlur("Rendering full-resolution Lens Blur for export…");
+    if (!outCanvas) return;
+    setLensBlurExportCanvas(outCanvas);
+    setShowExport(true);
+  }
+  handleOpenLensBlurExportRef.current = handleOpenLensBlurExport;
+
+  async function commitLensBlurDraft(): Promise<boolean> {
+    const outCanvas = await materializeFullResLensBlur("Applying full-resolution Lens Blur (Depth)…");
+    if (!outCanvas) return false;
+    // Detach ownership from the export cache before pushDocumentState invalidates caches.
+    if (lensBlurExportCacheRef.current?.canvas === outCanvas) {
+      lensBlurExportCacheRef.current = null;
+    }
+    setLensBlurExportCanvas(null);
+    pushDocumentState(
+      outCanvas,
+      { id: String(Date.now()), kind: "enhance", label: "Lens Blur (Depth)", scale: 1 },
+      undefined,
+      undefined,
+      { preserveViewport: true }
+    );
+    setMessage("Lens Blur (Depth) committed to document history.");
+    return true;
+  }
+
+  function handleResetLensBlur() {
+    setLensBlurAperture(DEFAULT_LENS_BLUR_PARAMS.aperturePct);
+    setLensBlurFocusDepth(DEFAULT_LENS_BLUR_PARAMS.focusDepthPct);
+    setLensBlurFocusRange(DEFAULT_LENS_BLUR_PARAMS.focusRangePct);
+    setLensBlurBokehBoost(DEFAULT_LENS_BLUR_PARAMS.bokehBoostPct);
+    setLensBlurFocusPoint(null);
+    setLensBlurShowDepthMap(false);
   }
 
   async function enhance(overrides?: { engine?: Engine }) {
@@ -15344,9 +15592,10 @@ export default function App() {
         hasRedactDraft: redactRegions.length > 0,
         hasOverlayDraft: overlayItems.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
-        hasCutoutDraft: cutoutActive
+        hasCutoutDraft: cutoutActive,
+        hasLensBlurDraft: depthMapReady
       }),
-    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, overlayItems.length, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
+    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, overlayItems.length, expandLeft, expandRight, expandTop, expandBottom, cutoutActive, depthMapReady]
   );
 
   const hasUnsavedChanges = useMemo(
@@ -15362,6 +15611,7 @@ export default function App() {
         hasOverlayDraft: overlayItems.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive,
+        hasLensBlurDraft: depthMapReady,
         busy,
         batchRunning,
         importingArchive,
@@ -15384,6 +15634,7 @@ export default function App() {
       expandTop,
       expandBottom,
       cutoutActive,
+      depthMapReady,
       busy,
       batchRunning,
       importingArchive,
@@ -15477,6 +15728,9 @@ export default function App() {
     if (showResult && resultCanvasRef.current) {
       return resultCanvasRef.current;
     }
+    if (showExport && hasLensBlurPreview && !lensBlurShowBefore && lensBlurExportCanvas) {
+      return lensBlurExportCanvas;
+    }
     if (showExport && hasLiveEditOutput) {
       return buildLiveEditExportCanvas();
     }
@@ -15487,6 +15741,9 @@ export default function App() {
     cutoutActive,
     showResult,
     showExport,
+    hasLensBlurPreview,
+    lensBlurShowBefore,
+    lensBlurExportCanvas,
     hasLiveEditOutput,
     docVersion,
     maskVersion,
@@ -17195,6 +17452,8 @@ export default function App() {
                     ? "EDIT · SPLIT"
                     : workspace === "edit" && editCompareMode === "side"
                     ? "EDIT · SIDE-BY-SIDE"
+                    : hasLensBlurPreview && lensBlurShowBefore
+                    ? "ENHANCE · BEFORE"
                     : workspace === "cutout"
                     ? "CUTOUT · PREVIEW"
                     : canEditMask && editMaskTool
@@ -17266,6 +17525,29 @@ export default function App() {
                           {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
                         </button>
                       </div>
+                    );
+                  })()}
+                  {hasLensBlurPreview && fileName && !showResult && (() => {
+                    const beforeAfterHint = formatCharacterShortcutHint("\\", singleKeyShortcutMode);
+                    return (
+                      <button
+                        type="button"
+                        className={`subtle small-btn header-toggle-btn ${lensBlurShowBefore ? "active" : ""}`}
+                        aria-pressed={lensBlurShowBefore}
+                        onClick={() => setLensBlurShowBefore(v => !v)}
+                        disabled={busy}
+                        title={
+                          beforeAfterHint
+                            ? `Toggle between original committed image and live preview (${beforeAfterHint})`
+                            : "Toggle between original committed image and live preview"
+                        }
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
+                        </svg>
+                        Before / After
+                        {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
+                      </button>
                     );
                   })()}
                   {workspace === "cutout" && cutoutActive && !showResult && (
@@ -17438,7 +17720,7 @@ export default function App() {
                         ref={previewCanvas}
                         className="preview-canvas"
                         style={{
-                          display: hasEditPreview || hasLensBlurPreview ? "block" : "none",
+                          display: hasEditPreview || (hasLensBlurPreview && !lensBlurShowBefore) ? "block" : "none",
                           clipPath: isEditSplitActive ? `inset(0 0 0 ${editSplit}%)` : undefined
                         }}
                       />
@@ -21334,6 +21616,18 @@ export default function App() {
                               onChange={e => setLensBlurBokehBoost(Number(e.target.value))}
                             />
                           </label>
+                          <div className="face-picker-mode-head">
+                            <span className="lens-blur-section-title">Lens Controls</span>
+                            <button
+                              type="button"
+                              className="subtle small-btn"
+                              onClick={handleResetLensBlur}
+                              disabled={!fileName || busy}
+                              title="Reset Lens Blur sliders and focus point without clearing the cached depth map"
+                            >
+                              Reset
+                            </button>
+                          </div>
                           <div className="lens-blur-toggle-row">
                             <div className="lens-blur-toggle-copy">
                               <span className="lens-blur-toggle-title">Visualize Depth</span>
@@ -23142,6 +23436,7 @@ export default function App() {
             onMetadataPolicyChange={setMetadataPolicy}
             onClose={() => {
               setShowExport(false);
+              releaseLensBlurExportCache();
               setCollageExportCanvas(prev => {
                 if (prev) releaseCanvas(prev);
                 return null;

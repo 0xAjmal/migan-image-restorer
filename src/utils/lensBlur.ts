@@ -52,6 +52,32 @@ export const DEFAULT_LENS_BLUR_BRUSH_PARAMS: LensBlurBrushParams = {
   autoMask: true
 };
 
+/**
+ * Builds a deterministic cache key for a full-resolution materialized Lens Blur canvas
+ * scoped to the active document, source image version, all four blur sliders, and
+ * optional depth refinement revision.
+ */
+export function buildLensBlurCacheKey(
+  docId: number | string | null,
+  imageVersion: number,
+  params: LensBlurParams,
+  refineVersion = 0
+): string {
+  return `${docId ?? ""}:${imageVersion}:${params.aperturePct}:${params.focusDepthPct}:${params.focusRangePct}:${params.bokehBoostPct}:${refineVersion}`;
+}
+
+/**
+ * Returns true when all four Lens Blur parameters match DEFAULT_LENS_BLUR_PARAMS.
+ */
+export function isDefaultLensBlurParams(params: LensBlurParams): boolean {
+  return (
+    params.aperturePct === DEFAULT_LENS_BLUR_PARAMS.aperturePct &&
+    params.focusDepthPct === DEFAULT_LENS_BLUR_PARAMS.focusDepthPct &&
+    params.focusRangePct === DEFAULT_LENS_BLUR_PARAMS.focusRangePct &&
+    params.bokehBoostPct === DEFAULT_LENS_BLUR_PARAMS.bokehBoostPct
+  );
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
