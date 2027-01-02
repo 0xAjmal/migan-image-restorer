@@ -42,7 +42,7 @@ export function drawDab(
   opacityPct: number
 ) {
   const val = eraser ? 255 : 0;
-  const alpha = opacityPct / 100;
+  const alpha = Math.max(0, Math.min(100, opacityPct)) / 100;
   if (hardnessPct >= 98) {
     ctx.fillStyle = `rgba(${val},${val},${val},${alpha})`;
     ctx.beginPath();
@@ -66,7 +66,8 @@ export function drawStrokePath(
   brush: number,
   eraser: boolean,
   hardness: number,
-  opacity: number
+  opacity: number,
+  skipStartDab = false
 ) {
   if (
     !Array.isArray(points) ||
@@ -82,6 +83,7 @@ export function drawStrokePath(
     p => p != null && Number.isFinite(p.x) && Number.isFinite(p.y)
   );
   if (validPoints.length === 0) return;
+  if (skipStartDab && validPoints.length < 2) return;
 
   const safeHardness = Math.max(0, Math.min(100, hardness));
   const safeOpacity = Math.max(0, Math.min(100, opacity));
@@ -107,7 +109,9 @@ export function drawStrokePath(
   }
 
   const step = Math.max(1, radius * 0.35);
-  drawDab(ctx, validPoints[0].x, validPoints[0].y, radius, eraser, safeHardness, safeOpacity);
+  if (!skipStartDab) {
+    drawDab(ctx, validPoints[0].x, validPoints[0].y, radius, eraser, safeHardness, safeOpacity);
+  }
   let totalSteps = 0;
   for (let i = 1; i < validPoints.length; i++) {
     const remaining = MAX_STROKE_TOTAL_STEPS - totalSteps;

@@ -41,7 +41,7 @@ import {
   DEPTH_INPUT_SIZE,
   normalizeDepthMap,
   prepareDepthInput,
-  renderDepthLensBlur
+  renderDepthLensBlurChunked
 } from "../utils/lensBlur";
 import { verifyIntegrity } from "../utils/sha256";
 import {
@@ -333,6 +333,7 @@ interface LensBlurRequest {
   focusDepthPct: number;
   focusRangePct: number;
   bokehBoostPct: number;
+  rowsPerChunk?: number;
 }
 
 interface SharpenRequest {
@@ -1970,7 +1971,8 @@ async function handleLensBlur(msg: LensBlurRequest) {
     aperturePct,
     focusDepthPct,
     focusRangePct,
-    bokehBoostPct
+    bokehBoostPct,
+    rowsPerChunk
   } = msg;
   throwIfCancelled(requestId);
   if (w <= 0 || h <= 0) {
@@ -1991,21 +1993,43 @@ async function handleLensBlur(msg: LensBlurRequest) {
 
   const srcRgba = new Uint8ClampedArray(msg.imageRgba);
   const depth = new Float32Array(msg.depthMap);
-  const outRgba = renderDepthLensBlur(
-    srcRgba,
-    w,
-    h,
-    depth,
-    depthWidth,
-    depthHeight,
-    { aperturePct, focusDepthPct, focusRangePct, bokehBoostPct },
-    () => isCancelled(requestId)
-  );
-  throwIfCancelled(requestId);
-  self.postMessage(
-    { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h },
-    { transfer: [outRgba.buffer] }
-  );
+
+  try {
+    const outRgba = await renderDepthLensBlurChunked(
+      srcRgba,
+      w,
+      h,
+      depth,
+      depthWidth,
+      depthHeight,
+      { aperturePct, focusDepthPct, focusRangePct, bokehBoostPct },
+      {
+        rowsPerChunk,
+        shouldCancel: () => isCancelled(requestId),
+        onProgress: (completedRows, totalRows) => {
+          if (isCancelled(requestId)) return;
+          const pct = totalRows > 0 ? Math.min(100, Math.round((completedRows / totalRows) * 100)) : 100;
+          self.postMessage({
+            type: "tileProgress",
+            requestId,
+            current: completedRows,
+            total: Math.max(1, totalRows),
+            message: `Applying Lens Blur… ${pct}%`
+          });
+        }
+      }
+    );
+    throwIfCancelled(requestId);
+    self.postMessage(
+      { type: "result", requestId, rgba: outRgba.buffer, width: w, height: h },
+      { transfer: [outRgba.buffer] }
+    );
+  } catch (err) {
+    if (isCancelled(requestId) || (err instanceof Error && err.name === "AbortError")) {
+      throw new WorkerCancelledError(requestId);
+    }
+    throw err;
+  }
 }
 
 async function handleSharpen(msg: SharpenRequest) {
