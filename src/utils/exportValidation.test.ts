@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  EXPORT_FORMAT_CAPABILITIES,
   MAX_DIMENSION,
   MAX_DPI,
   MIN_DIMENSION,
@@ -11,6 +12,11 @@ import {
   evaluatePrintQualityWarning,
   formatDimensionValue,
   formatPhysicalDimensions,
+  formatTargetSizeSupportedFormatsList,
+  getExportFormatCapabilities,
+  getPrintDpiHint,
+  getTargetSizeSupportedFormats,
+  isEmbeddedMetadataSupported,
   isTargetSizeSupported,
   isTransparencySupported,
   matchPresetSelection,
@@ -19,7 +25,9 @@ import {
   parseDpiDraft,
   parsePhysicalDimensionDraft,
   physicalToPixels,
-  pixelsToPhysical
+  pixelsToPhysical,
+  resolveEffectiveBgColor,
+  resolveEffectiveBgMode
 } from "./exportValidation";
 
 describe("clampDimension", () => {
@@ -103,6 +111,47 @@ describe("format option normalization", () => {
     expect(isTransparencySupported("image/jpeg")).toBe(false);
     expect(isTransparencySupported("image/webp")).toBe(true);
     expect(isTransparencySupported("image/avif")).toBe(true);
+
+    expect(isEmbeddedMetadataSupported("image/png")).toBe(true);
+    expect(isEmbeddedMetadataSupported("image/jpeg")).toBe(true);
+    expect(isEmbeddedMetadataSupported("image/webp")).toBe(true);
+    expect(isEmbeddedMetadataSupported("image/avif")).toBe(false);
+
+    expect(getExportFormatCapabilities("image/png")).toBe(EXPORT_FORMAT_CAPABILITIES["image/png"]);
+    expect(getExportFormatCapabilities("image/png").printDpiHeader).toBe("phys");
+    expect(getExportFormatCapabilities("image/jpeg").printDpiHeader).toBe("jfif");
+    expect(getExportFormatCapabilities("image/webp").printDpiHeader).toBe("exif_optional");
+    expect(getExportFormatCapabilities("image/avif").printDpiHeader).toBe("none");
+
+    expect(getTargetSizeSupportedFormats()).toEqual(["image/jpeg", "image/webp", "image/avif"]);
+    expect(formatTargetSizeSupportedFormatsList()).toBe("JPEG, WebP, or AVIF");
+  });
+
+  it("provides capability-driven print-lab DPI hints for WebP and AVIF only", () => {
+    expect(getPrintDpiHint("image/jpeg")).toBeNull();
+    expect(getPrintDpiHint("image/png")).toBeNull();
+    expect(getPrintDpiHint("image/webp")).toContain("WebP");
+    expect(getPrintDpiHint("image/webp")).toContain("JPEG or PNG");
+    expect(getPrintDpiHint("image/avif")).toContain("AVIF");
+    expect(getPrintDpiHint("image/avif")).toContain("JPEG or PNG");
+  });
+
+  it("derives effective white fill for JPEG while preserving transparent intent across format round-trips", () => {
+    const userIntentBg = "transparent" as const;
+    expect(resolveEffectiveBgMode("image/png", userIntentBg)).toBe("transparent");
+    expect(resolveEffectiveBgColor("image/png", userIntentBg, "#112233")).toBe("transparent");
+
+    expect(resolveEffectiveBgMode("image/jpeg", userIntentBg)).toBe("white");
+    expect(resolveEffectiveBgColor("image/jpeg", userIntentBg, "#112233")).toBe("#ffffff");
+
+    expect(resolveEffectiveBgMode("image/webp", userIntentBg)).toBe("transparent");
+    expect(resolveEffectiveBgColor("image/webp", userIntentBg, "#112233")).toBe("transparent");
+    expect(resolveEffectiveBgMode("image/avif", userIntentBg)).toBe("transparent");
+    expect(resolveEffectiveBgColor("image/avif", userIntentBg, "#112233")).toBe("transparent");
+
+    expect(resolveEffectiveBgMode("image/jpeg", "black")).toBe("black");
+    expect(resolveEffectiveBgColor("image/jpeg", "black", "#112233")).toBe("#000000");
+    expect(resolveEffectiveBgColor("image/jpeg", "custom", "#112233")).toBe("#112233");
   });
 
   it("preserves both targetKb and transparent background when switching to AVIF", () => {

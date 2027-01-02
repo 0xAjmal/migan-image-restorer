@@ -2877,8 +2877,11 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
       }))
     });
 
+    const bundleAssets = MODEL_CATALOG.dreamlite2.assets;
+    let assetIndex = 0;
     vi.spyOn(crypto.subtle, "digest").mockImplementation(async () => {
-      return hexToBytes(MODEL_CATALOG.dl2TextEncoder.sha256).buffer;
+      const asset = bundleAssets[assetIndex++];
+      return hexToBytes(asset.sha256).buffer;
     });
 
     const requestedUrls: string[] = [];
@@ -2913,18 +2916,18 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
         type: "prefetchModel",
         requestId: 102,
         ortPath: "https://example.test/ort/",
-        modelKey: "dl2TextEncoder"
+        modelKey: "dreamlite2"
       }
     } as MessageEvent);
 
-    expect(requestedUrls).toEqual([MODEL_CATALOG.dl2TextEncoder.url]);
-    expect(cachePut).toHaveBeenCalledTimes(1);
-    expect(cachePut.mock.calls[0][0]).toBe(MODEL_CATALOG.dl2TextEncoder.url);
+    expect(requestedUrls).toEqual(bundleAssets.map(asset => asset.url));
+    expect(cachePut).toHaveBeenCalledTimes(bundleAssets.length);
+    expect(cachePut.mock.calls.map(call => call[0])).toEqual(bundleAssets.map(asset => asset.url));
     expect(posted).toContainEqual({
       type: "modelPrefetched",
       requestId: 102,
-      modelKey: "dl2TextEncoder",
-      sizeBytes: payload.byteLength
+      modelKey: "dreamlite2",
+      sizeBytes: payload.byteLength * bundleAssets.length
     });
   });
 

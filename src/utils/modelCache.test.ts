@@ -107,7 +107,7 @@ describe("modelCache Cache Storage helpers", () => {
     vi.restoreAllMocks();
   });
 
-  it("exposes all manifest models in MODEL_CATALOG_LIST", () => {
+  it("exposes all manifest models and multi-file bundles in MODEL_CATALOG_LIST", () => {
     const expectedKeys = [
       "migan",
       "lama",
@@ -121,21 +121,27 @@ describe("modelCache Cache Storage helpers", () => {
       "samDecoder",
       "colorize",
       "depth",
-      "dl2TextEncoder",
-      "dl2Transformer",
-      "dl2VaeDecoder"
+      "minit2i",
+      "dreamlite2"
     ];
     expect(MODEL_CATALOG_LIST.map(e => e.key)).toEqual(expectedKeys);
     expect(MODEL_CATALOG_LIST.map(e => e.key).sort()).toEqual(Object.keys(modelManifest).sort());
+    expect(MODEL_CATALOG.minit2i.assets).toHaveLength(3);
+    expect(MODEL_CATALOG.dreamlite2.assets).toHaveLength(6);
     for (const entry of MODEL_CATALOG_LIST) {
       const manifestEntry = modelManifest[entry.key];
-      expect(entry.url).toBe(manifestEntry.url);
-      expect(entry.localFile).toBe(manifestEntry.localFile);
-      expect(entry.sha256).toBe(manifestEntry.sha256);
+      const expectedAssets = "assets" in manifestEntry ? manifestEntry.assets : [manifestEntry];
+      expect(entry.assets).toHaveLength(expectedAssets.length);
+      for (let i = 0; i < expectedAssets.length; i++) {
+        expect(entry.assets[i].url).toBe(expectedAssets[i].url);
+        expect(entry.assets[i].localFile).toBe(expectedAssets[i].localFile);
+        expect(entry.assets[i].sha256).toBe(expectedAssets[i].sha256);
+      }
       expect(entry.displayName.trim().length).toBeGreaterThan(0);
       expect(entry.taskSummary.trim().length).toBeGreaterThan(10);
       expect(entry.technicalName.trim().length).toBeGreaterThan(0);
       expect(entry.displayName).not.toMatch(/MI-GAN|SPAN|ClearReality|ORMBG|RealPLKSR|YuNet|CodeFormer|SlimSAM/);
+      expect(entry.displayName).not.toMatch(/\.(onnx|json|bin|data)\b/);
     }
   });
 
@@ -157,11 +163,10 @@ describe("modelCache Cache Storage helpers", () => {
       "samDecoder",
       "colorize",
       "depth",
-      "dl2TextEncoder",
-      "dl2Transformer",
-      "dl2VaeDecoder"
+      "minit2i",
+      "dreamlite2"
     ]);
-    expect(result.entries.every(e => !e.cached)).toBe(true);
+    expect(result.entries.every(e => !e.cached && e.status === "uncached")).toBe(true);
     expect(result.entries.every(e => e.maxBytes === MODEL_CATALOG[e.key].maxBytes)).toBe(true);
     expect(result.entries.every(e => e.description === MODEL_CATALOG[e.key].description)).toBe(true);
     expect(MODEL_CATALOG.samEncoder.maxBytes + MODEL_CATALOG.samDecoder.maxBytes).toBeLessThan(20 * 1024 * 1024);
@@ -218,7 +223,7 @@ describe("modelCache Cache Storage helpers", () => {
 
     const initial = await inspectModelCache();
     expect(initial.supported).toBe(true);
-    expect(initial.entries).toHaveLength(15);
+    expect(initial.entries).toHaveLength(14);
     expect(initial.totalCachedBytes).toBe(
       1024 * 1024 + 512 * 1024 + 256 * 1024 + 64 * 1024 + 2 * 1024 * 1024
     );
@@ -277,24 +282,28 @@ describe("modelCache Cache Storage helpers", () => {
     expect(after.entries.every(e => !e.cached)).toBe(true);
   });
 
-  it("reads zero response bodies when all 10 catalog entries have Content-Length headers and looks up entries in parallel", async () => {
+  it("reads zero response bodies when all catalog assets have Content-Length headers and looks up entries in parallel", async () => {
     const blobSpies: Array<ReturnType<typeof vi.fn>> = [];
     const arrayBufferSpies: Array<ReturnType<typeof vi.fn>> = [];
     const store = new Map<string, Response>();
+    let totalAssetCount = 0;
 
     for (const entry of MODEL_CATALOG_LIST) {
-      const blobSpy = vi.fn(async () => new Blob([new Uint8Array(entry.maxBytes)]));
-      const arrayBufferSpy = vi.fn(async () => new ArrayBuffer(entry.maxBytes));
-      blobSpies.push(blobSpy);
-      arrayBufferSpies.push(arrayBufferSpy);
-      store.set(entry.url, {
-        headers: new Headers({
-          "Content-Type": "application/octet-stream",
-          "Content-Length": String(entry.maxBytes)
-        }),
-        blob: blobSpy,
-        arrayBuffer: arrayBufferSpy
-      } as unknown as Response);
+      for (const asset of entry.assets) {
+        totalAssetCount += 1;
+        const blobSpy = vi.fn(async () => new Blob([new Uint8Array(asset.maxBytes)]));
+        const arrayBufferSpy = vi.fn(async () => new ArrayBuffer(asset.maxBytes));
+        blobSpies.push(blobSpy);
+        arrayBufferSpies.push(arrayBufferSpy);
+        store.set(asset.url, {
+          headers: new Headers({
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(asset.maxBytes)
+          }),
+          blob: blobSpy,
+          arrayBuffer: arrayBufferSpy
+        } as unknown as Response);
+      }
     }
 
     let inFlight = 0;
@@ -323,9 +332,9 @@ describe("modelCache Cache Storage helpers", () => {
 
     expect(result.supported).toBe(true);
     expect(result.entries.map(e => e.key)).toEqual(MODEL_CATALOG_LIST.map(e => e.key));
-    expect(result.entries.every(e => e.cached && e.sizeBytes === e.maxBytes)).toBe(true);
+    expect(result.entries.every(e => e.cached && e.status === "cached" && e.sizeBytes === e.maxBytes)).toBe(true);
     expect(result.totalCachedBytes).toBe(expectedTotal);
-    expect(maxConcurrent).toBe(MODEL_CATALOG_LIST.length);
+    expect(maxConcurrent).toBe(totalAssetCount);
     expect(cachePut).not.toHaveBeenCalled();
     for (const spy of blobSpies) {
       expect(spy).not.toHaveBeenCalled();
@@ -401,5 +410,89 @@ describe("modelCache Cache Storage helpers", () => {
     expect(result.entries.find(e => e.key === "span2x")?.sizeBytes).toBe(2048);
     expect(result.totalCachedBytes).toBe(2048);
     expect(failingPut).toHaveBeenCalledTimes(1);
+  });
+
+  it("distinguishes uncached, partial, and cached multi-file bundles and deletes bundle assets atomically without touching other models", async () => {
+    const store = new Map<string, Response>();
+    // Seed an unrelated model that must remain untouched
+    store.set(
+      MODEL_CATALOG.migan.url,
+      new Response(new Uint8Array(1000), { headers: { "content-length": "1000" } })
+    );
+    // Seed only 1 of 3 MiniT2I files -> partial state
+    const [graphAsset, weightsAsset, vocabAsset] = MODEL_CATALOG.minit2i.assets;
+    store.set(
+      graphAsset.url,
+      new Response(new Uint8Array(2000), { headers: { "content-length": "2000" } })
+    );
+
+    const cacheDelete = vi.fn(async (url: string) => store.delete(url));
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => [MODEL_CACHE_NAME]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => store.get(url)),
+        delete: cacheDelete
+      }))
+    });
+
+    const partialResult = await inspectModelCache();
+    const miniPartial = partialResult.entries.find(e => e.key === "minit2i");
+    expect(miniPartial).toMatchObject({
+      status: "partial",
+      cached: false,
+      sizeBytes: 2000,
+      assetCount: 3,
+      cachedAssetCount: 1
+    });
+    expect(partialResult.totalCachedBytes).toBe(3000);
+
+    // Remaining download bytes for partial MiniT2I should only count the 2 missing files
+    const remaining = summarizeUncachedModels([miniPartial!]);
+    expect(remaining).toEqual({
+      count: 1,
+      totalBytes: weightsAsset.maxBytes + vocabAsset.maxBytes
+    });
+
+    // Seed remaining 2 MiniT2I files -> fully cached
+    store.set(
+      weightsAsset.url,
+      new Response(new Uint8Array(5000), { headers: { "content-length": "5000" } })
+    );
+    store.set(
+      vocabAsset.url,
+      new Response(new Uint8Array(500), { headers: { "content-length": "500" } })
+    );
+
+    const fullResult = await inspectModelCache();
+    const miniFull = fullResult.entries.find(e => e.key === "minit2i");
+    expect(miniFull).toMatchObject({
+      status: "cached",
+      cached: true,
+      sizeBytes: 7500,
+      assetCount: 3,
+      cachedAssetCount: 3
+    });
+    expect(fullResult.totalCachedBytes).toBe(8500);
+
+    // Atomic deletion removes all 3 MiniT2I files and leaves migan intact
+    expect(await deleteCachedModel("minit2i")).toBe(true);
+    expect(cacheDelete).toHaveBeenCalledWith(graphAsset.url);
+    expect(cacheDelete).toHaveBeenCalledWith(weightsAsset.url);
+    expect(cacheDelete).toHaveBeenCalledWith(vocabAsset.url);
+
+    const afterDelete = await inspectModelCache();
+    expect(afterDelete.entries.find(e => e.key === "minit2i")).toMatchObject({
+      status: "uncached",
+      cached: false,
+      sizeBytes: null,
+      cachedAssetCount: 0
+    });
+    expect(afterDelete.entries.find(e => e.key === "migan")).toMatchObject({
+      status: "cached",
+      cached: true,
+      sizeBytes: 1000
+    });
+    expect(afterDelete.totalCachedBytes).toBe(1000);
   });
 });
