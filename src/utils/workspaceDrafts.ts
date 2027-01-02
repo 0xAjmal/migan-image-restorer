@@ -3,6 +3,7 @@ import type { WorkspaceTab } from "../types/document";
 export type WorkspaceDraftKind =
   | "comparison"
   | "segment"
+  | "lensBlur"
   | "cutout"
   | "outpaint"
   | "crop"
@@ -44,6 +45,7 @@ export interface WorkspaceDraftInspectionInput {
   hasEditMask?: boolean;
   hasSegmentDraft?: boolean;
   canApplySegmentDraft?: boolean;
+  hasLensBlurDraft?: boolean;
   hasColorAdjustments?: boolean;
   modifiedAdjustmentCount?: number;
 }
@@ -98,6 +100,16 @@ export function inspectWorkspaceDraft(
         ? "You have an unapplied object selection draft on the canvas. Apply it to the mask or discard it before switching tabs."
         : "Your object selection is still encoding. Wait for the preview to finish or discard it before switching tabs.",
       canApply
+    };
+  }
+
+  if (input.workspace === "enhance" && input.hasLensBlurDraft) {
+    return {
+      kind: "lensBlur",
+      title: "Uncommitted Lens Blur preview",
+      description:
+        "You have an active Lens Blur depth session on the canvas. Apply Lens Blur or discard the depth map before switching tabs.",
+      canApply: true
     };
   }
 

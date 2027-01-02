@@ -1,6 +1,13 @@
+import type LibRawType from "libraw-wasm";
 import type { LibRawSettings } from "libraw-wasm";
 import { MAX_SOURCE_PIXELS } from "../types/document";
 import { createAbortError } from "../utils/abortError";
+import {
+  downscaleRgbaBox,
+  rgbToRgba,
+  type RawWorkerRequest,
+  type RawWorkerResponse
+} from "./rawDecoderWorker";
 
 export const DEFAULT_MAX_RAW_PIXELS = MAX_SOURCE_PIXELS;
 export const MAX_RAW_SENSOR_PIXELS = MAX_SOURCE_PIXELS * 4;
@@ -40,6 +47,17 @@ export interface RawDecodeResult {
   rgba: Uint8ClampedArray;
 }
 
+export interface RawDecoderSession {
+  inspect(signal?: AbortSignal): Promise<RawInspectResult>;
+  decode(options?: {
+    develop?: Partial<RawDevelopOptions>;
+    maxPixels?: number;
+    maxDim?: number;
+    signal?: AbortSignal;
+  }): Promise<RawDecodeResult>;
+  close(): void;
+}
+
 export class RawOversizedError extends Error {
   readonly sourceWidth: number;
   readonly sourceHeight: number;
@@ -74,96 +92,363 @@ export function buildLibRawSettings(options: RawDevelopOptions): LibRawSettings 
   };
 }
 
-function rgbToRgba(
-  data: Uint8Array | Uint16Array,
-  width: number,
-  height: number,
-  colors: number,
-  bits: number
-): Uint8ClampedArray {
-  const pixelCount = width * height;
-  const rgba = new Uint8ClampedArray(pixelCount * 4);
-  const shift = bits > 8 ? bits - 8 : 0;
-
-  if (colors === 4) {
-    if (shift === 0 && data instanceof Uint8Array) {
-      rgba.set(data.subarray(0, pixelCount * 4));
-      return rgba;
-    }
-    for (let i = 0; i < pixelCount * 4; i++) {
-      rgba[i] = data[i] >> shift;
-    }
-    return rgba;
-  }
-
-  if (colors === 1) {
-    for (let p = 0; p < pixelCount; p++) {
-      const v = data[p] >> shift;
-      const di = p * 4;
-      rgba[di] = v;
-      rgba[di + 1] = v;
-      rgba[di + 2] = v;
-      rgba[di + 3] = 255;
-    }
-    return rgba;
-  }
-
-  // Standard 3-channel RGB from LibRaw
-  for (let p = 0; p < pixelCount; p++) {
-    const si = p * 3;
-    const di = p * 4;
-    rgba[di] = data[si] >> shift;
-    rgba[di + 1] = data[si + 1] >> shift;
-    rgba[di + 2] = data[si + 2] >> shift;
-    rgba[di + 3] = 255;
-  }
-  return rgba;
+interface QueuedRawWorkerJob {
+  id: number;
+  request: RawWorkerRequest;
+  transfer: Transferable[];
+  signal?: AbortSignal;
+  onAbort?: () => void;
+  onAbortedSettled?: (resp: RawWorkerResponse) => void;
+  resolve: (resp: RawWorkerResponse) => void;
+  reject: (err: unknown) => void;
 }
 
-export async function decodeRawBuffer(
-  buffer: ArrayBuffer,
-  options: {
-    develop?: Partial<RawDevelopOptions>;
-    maxPixels?: number;
-    signal?: AbortSignal;
-  } = {}
-): Promise<RawDecodeResult> {
-  if (options.signal?.aborted) {
+const IDLE_TERMINATE_MS = 30_000;
+
+let workerInstance: Worker | null = null;
+let nextRequestId = 1;
+let nextSessionId = 1;
+let activeJob: QueuedRawWorkerJob | null = null;
+const pendingQueue: QueuedRawWorkerJob[] = [];
+let activeSessionId: number | null = null;
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+// Persistent LibRaw instance & serialized execution tail
+let sharedLibRaw: LibRawType | null = null;
+let libRawQueueTail: Promise<void> = Promise.resolve();
+let activeLibRawOps = 0;
+
+function clearIdleTimer(): void {
+  if (idleTimer !== null) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+function scheduleIdleTerminate(): void {
+  clearIdleTimer();
+  if (
+    activeJob ||
+    pendingQueue.length > 0 ||
+    activeSessionId !== null ||
+    activeLibRawOps > 0
+  ) {
+    return;
+  }
+  if (!workerInstance && !sharedLibRaw) {
+    return;
+  }
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    if (
+      !activeJob &&
+      pendingQueue.length === 0 &&
+      activeSessionId === null &&
+      activeLibRawOps === 0
+    ) {
+      if (workerInstance) {
+        workerInstance.terminate();
+        workerInstance = null;
+      }
+      if (sharedLibRaw) {
+        sharedLibRaw.dispose();
+        sharedLibRaw = null;
+      }
+    }
+  }, IDLE_TERMINATE_MS);
+  if (typeof idleTimer === "object" && idleTimer !== null && "unref" in idleTimer) {
+    (idleTimer as { unref?: () => void }).unref?.();
+  }
+}
+
+function cleanupJobListener(job: QueuedRawWorkerJob): void {
+  if (job.signal && job.onAbort) {
+    job.signal.removeEventListener("abort", job.onAbort);
+    job.onAbort = undefined;
+  }
+}
+
+function getWorker(): Worker {
+  clearIdleTimer();
+  if (!workerInstance) {
+    workerInstance = new Worker(new URL("./rawDecoderWorker.ts", import.meta.url), {
+      type: "module"
+    });
+    workerInstance.onmessage = (event: MessageEvent<RawWorkerResponse>) => {
+      const resp = event.data;
+      if (activeJob && activeJob.id === resp.id) {
+        const job = activeJob;
+        activeJob = null;
+        cleanupJobListener(job);
+        if (job.signal?.aborted) {
+          job.onAbortedSettled?.(resp);
+        } else {
+          job.resolve(resp);
+        }
+      }
+      pumpQueue();
+      scheduleIdleTerminate();
+    };
+    workerInstance.onerror = (event: ErrorEvent) => {
+      const err = new Error(event.message || "RAW pixel worker failed.");
+      activeSessionId = null;
+      clearIdleTimer();
+      if (activeJob) {
+        const job = activeJob;
+        activeJob = null;
+        cleanupJobListener(job);
+        if (!job.signal?.aborted) {
+          job.reject(err);
+        }
+      }
+      workerInstance?.terminate();
+      workerInstance = null;
+      while (pendingQueue.length > 0) {
+        const queued = pendingQueue.shift()!;
+        cleanupJobListener(queued);
+        if (!queued.signal?.aborted) {
+          queued.reject(err);
+        }
+      }
+    };
+  }
+  return workerInstance;
+}
+
+function pumpQueue(): void {
+  if (activeJob) return;
+  while (pendingQueue.length > 0) {
+    const next = pendingQueue.shift()!;
+    if (next.signal?.aborted) {
+      cleanupJobListener(next);
+      continue;
+    }
+    activeJob = next;
+    try {
+      const worker = getWorker();
+      worker.postMessage(next.request, next.transfer);
+    } catch (err) {
+      activeJob = null;
+      cleanupJobListener(next);
+      next.reject(err);
+      continue;
+    }
+    return;
+  }
+}
+
+function enqueueWorkerRequest(
+  buildRequest: (id: number) => RawWorkerRequest,
+  transfer: Transferable[],
+  signal?: AbortSignal,
+  onAbortedSettled?: (resp: RawWorkerResponse) => void
+): Promise<RawWorkerResponse> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  if (typeof Worker === "undefined") {
+    return Promise.reject(new Error("Web Workers are not available for RAW pixel processing."));
+  }
+
+  return new Promise<RawWorkerResponse>((resolve, reject) => {
+    const id = nextRequestId++;
+    const job: QueuedRawWorkerJob = {
+      id,
+      request: buildRequest(id),
+      transfer,
+      signal,
+      onAbortedSettled,
+      resolve,
+      reject
+    };
+
+    if (signal) {
+      const onAbort = () => {
+        cleanupJobListener(job);
+        const idx = pendingQueue.indexOf(job);
+        if (idx >= 0) {
+          pendingQueue.splice(idx, 1);
+        }
+        job.reject(createAbortError());
+      };
+      job.onAbort = onAbort;
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    pendingQueue.push(job);
+    pumpQueue();
+  });
+}
+
+function enqueueSessionClose(sessionId: number): void {
+  if (activeSessionId === sessionId) {
+    activeSessionId = null;
+  }
+  if (!workerInstance) {
+    scheduleIdleTerminate();
+    return;
+  }
+  void enqueueWorkerRequest(
+    id => ({ id, type: "close", sessionId }),
+    []
+  ).catch(() => {
+    // Ignore close errors if worker crashed or terminated
+  });
+}
+
+async function getSharedLibRaw(): Promise<LibRawType> {
+  clearIdleTimer();
+  if (!sharedLibRaw) {
+    const { default: LibRaw } = await import("libraw-wasm");
+    if (!sharedLibRaw) {
+      sharedLibRaw = new LibRaw();
+    }
+  }
+  return sharedLibRaw;
+}
+
+function disposeSharedLibRaw(): void {
+  if (sharedLibRaw) {
+    const instance = sharedLibRaw;
+    sharedLibRaw = null;
+    instance.dispose();
+  }
+}
+
+function runSerializedLibRaw<T>(
+  task: (raw: LibRawType, isAborted: () => boolean) => Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
+  const run = async (): Promise<T> => {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    clearIdleTimer();
+    activeLibRawOps += 1;
+    let aborted = false;
+
+    const onAbort = () => {
+      aborted = true;
+      disposeSharedLibRaw();
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    try {
+      const raw = await getSharedLibRaw();
+      if (aborted || signal?.aborted) {
+        throw createAbortError();
+      }
+      return await task(raw, () => aborted || Boolean(signal?.aborted));
+    } catch (err) {
+      if (aborted || signal?.aborted) {
+        throw createAbortError();
+      }
+      throw err;
+    } finally {
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      activeLibRawOps = Math.max(0, activeLibRawOps - 1);
+      scheduleIdleTerminate();
+    }
+  };
+
+  const next = libRawQueueTail.then(run, run);
+  libRawQueueTail = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+async function convertRgbToRgbaOffMainThread(params: {
+  data: Uint8Array | Uint16Array;
+  width: number;
+  height: number;
+  colors: number;
+  bits: number;
+  maxDim?: number;
+  signal?: AbortSignal;
+}): Promise<{ width: number; height: number; rgba: Uint8ClampedArray }> {
+  if (params.signal?.aborted) {
     throw createAbortError();
   }
 
+  if (typeof Worker === "undefined") {
+    let rgba = rgbToRgba(params.data, params.width, params.height, params.colors, params.bits);
+    let outW = params.width;
+    let outH = params.height;
+    if (params.maxDim && params.maxDim > 0 && Math.max(outW, outH) > params.maxDim) {
+      const scale = params.maxDim / Math.max(outW, outH);
+      outW = Math.max(1, Math.round(outW * scale));
+      outH = Math.max(1, Math.round(outH * scale));
+      rgba = downscaleRgbaBox(rgba, params.width, params.height, outW, outH);
+    }
+    return { width: outW, height: outH, rgba };
+  }
+
+  const rawBuffer = params.data.buffer as ArrayBuffer;
+  const resp = await enqueueWorkerRequest(
+    id => ({
+      id,
+      type: "convert-rgba",
+      data: rawBuffer,
+      byteOffset: params.data.byteOffset,
+      byteLength: params.data.byteLength,
+      isUint16: params.data instanceof Uint16Array,
+      width: params.width,
+      height: params.height,
+      colors: params.colors,
+      bits: params.bits,
+      maxDim: params.maxDim
+    }),
+    [rawBuffer],
+    params.signal
+  );
+
+  if (resp.type === "error") {
+    throw new Error(resp.message);
+  }
+  if (resp.type !== "converted-rgba") {
+    throw new Error("Unexpected RAW pixel worker response.");
+  }
+  return {
+    width: resp.width,
+    height: resp.height,
+    rgba: new Uint8ClampedArray(resp.rgba)
+  };
+}
+
+async function decodeOwnedRawBuffer(
+  ownedBuffer: ArrayBuffer,
+  options: {
+    develop?: Partial<RawDevelopOptions>;
+    maxPixels?: number;
+    maxDim?: number;
+    signal?: AbortSignal;
+  }
+): Promise<RawDecodeResult> {
   const develop: RawDevelopOptions = {
     ...DEFAULT_RAW_DEVELOP_OPTIONS,
     ...options.develop
   };
 
-  const { default: LibRaw } = await import("libraw-wasm");
-  if (options.signal?.aborted) {
-    throw createAbortError();
-  }
-
-  const raw = new LibRaw();
-  let aborted = false;
-
-  const onAbort = () => {
-    aborted = true;
-    raw.dispose();
-  };
-
-  if (options.signal) {
-    options.signal.addEventListener("abort", onAbort, { once: true });
-  }
-
-  try {
+  const demosaiced = await runSerializedLibRaw(async (raw, isAborted) => {
     const settings = buildLibRawSettings(develop);
-    // Pass a copy because LibRaw transfers the underlying ArrayBuffer to its worker
-    await raw.open(new Uint8Array(buffer.slice(0)), settings);
-    if (aborted || options.signal?.aborted) {
+    await raw.open(new Uint8Array(ownedBuffer), settings);
+    if (isAborted()) {
       throw createAbortError();
     }
 
     const meta = await raw.metadata(false).catch(() => undefined);
-    if (aborted || options.signal?.aborted) {
+    if (isAborted()) {
       throw createAbortError();
     }
 
@@ -191,7 +476,7 @@ export async function decodeRawBuffer(
     }
 
     const img = await raw.imageData();
-    if (aborted || options.signal?.aborted) {
+    if (isAborted()) {
       throw createAbortError();
     }
     if (!img || !img.data || img.width <= 0 || img.height <= 0) {
@@ -205,67 +490,49 @@ export async function decodeRawBuffer(
       throw new RawOversizedError(img.width, img.height, bitDepth);
     }
 
-    const rgba = rgbToRgba(
-      img.data,
-      img.width,
-      img.height,
-      img.colors || 3,
-      img.bits || 8
-    );
-
     return {
+      data: img.data,
       width: img.width,
       height: img.height,
+      colors: img.colors || 3,
+      bits: img.bits || 8,
       sourceWidth,
       sourceHeight,
-      bitDepth,
-      rgba
+      bitDepth
     };
-  } catch (err) {
-    if (aborted || options.signal?.aborted) {
-      throw createAbortError();
-    }
-    throw err;
-  } finally {
-    if (options.signal) {
-      options.signal.removeEventListener("abort", onAbort);
-    }
-    raw.dispose();
-  }
+  }, options.signal);
+
+  const converted = await convertRgbToRgbaOffMainThread({
+    data: demosaiced.data,
+    width: demosaiced.width,
+    height: demosaiced.height,
+    colors: demosaiced.colors,
+    bits: demosaiced.bits,
+    maxDim: options.maxDim,
+    signal: options.signal
+  });
+
+  return {
+    width: converted.width,
+    height: converted.height,
+    sourceWidth: demosaiced.sourceWidth,
+    sourceHeight: demosaiced.sourceHeight,
+    bitDepth: demosaiced.bitDepth,
+    rgba: converted.rgba
+  };
 }
 
-export async function inspectRawBuffer(
-  buffer: ArrayBuffer,
+async function inspectOwnedRawBuffer(
+  ownedBuffer: ArrayBuffer,
   signal?: AbortSignal
 ): Promise<RawInspectResult> {
-  if (signal?.aborted) {
-    throw createAbortError();
-  }
-
-  const { default: LibRaw } = await import("libraw-wasm");
-  if (signal?.aborted) {
-    throw createAbortError();
-  }
-
-  const raw = new LibRaw();
-  let aborted = false;
-
-  const onAbort = () => {
-    aborted = true;
-    raw.dispose();
-  };
-
-  if (signal) {
-    signal.addEventListener("abort", onAbort, { once: true });
-  }
-
-  try {
-    await raw.open(new Uint8Array(buffer.slice(0)), { halfSize: true, outputBps: 8 });
-    if (aborted || signal?.aborted) {
+  return runSerializedLibRaw(async (raw, isAborted) => {
+    await raw.open(new Uint8Array(ownedBuffer), { halfSize: true, outputBps: 8 });
+    if (isAborted()) {
       throw createAbortError();
     }
     const meta = await raw.metadata(false);
-    if (aborted || signal?.aborted) {
+    if (isAborted()) {
       throw createAbortError();
     }
     return {
@@ -275,15 +542,167 @@ export async function inspectRawBuffer(
       make: typeof meta?.make === "string" && meta.make.trim() ? meta.make.trim() : undefined,
       model: typeof meta?.model === "string" && meta.model.trim() ? meta.model.trim() : undefined
     };
+  }, signal);
+}
+
+export async function openRawSession(
+  buffer: ArrayBuffer,
+  options: {
+    signal?: AbortSignal;
+    transferBuffer?: boolean;
+  } = {}
+): Promise<RawDecoderSession> {
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
+
+  if (activeSessionId !== null) {
+    enqueueSessionClose(activeSessionId);
+  }
+
+  const sessionId = nextSessionId++;
+  activeSessionId = sessionId;
+  const payload = options.transferBuffer ? buffer : buffer.slice(0);
+
+  let closed = false;
+  let cachedInspect: RawInspectResult | null = null;
+
+  try {
+    const resp = await enqueueWorkerRequest(
+      id => ({ id, type: "open", sessionId, buffer: payload }),
+      [payload],
+      options.signal,
+      abortedResp => {
+        if (abortedResp.type === "opened") {
+          enqueueSessionClose(sessionId);
+        }
+      }
+    );
+    if (resp.type === "error") {
+      throw new Error(resp.message);
+    }
+    if (resp.type !== "opened") {
+      throw new Error("Unexpected RAW pixel worker response.");
+    }
   } catch (err) {
-    if (aborted || signal?.aborted) {
-      throw createAbortError();
+    if (activeSessionId === sessionId) {
+      activeSessionId = null;
+      scheduleIdleTerminate();
     }
     throw err;
-  } finally {
-    if (signal) {
-      signal.removeEventListener("abort", onAbort);
-    }
-    raw.dispose();
   }
+
+  const cloneSessionBufferOffMainThread = async (signal?: AbortSignal): Promise<ArrayBuffer> => {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    if (closed || activeSessionId !== sessionId) {
+      throw new Error("RAW decoder session is closed.");
+    }
+    const resp = await enqueueWorkerRequest(
+      id => ({ id, type: "clone-buffer", sessionId }),
+      [],
+      signal
+    );
+    if (resp.type === "error") {
+      throw new Error(resp.message);
+    }
+    if (resp.type !== "cloned-buffer") {
+      throw new Error("Unexpected RAW pixel worker response.");
+    }
+    return resp.buffer;
+  };
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    cachedInspect = null;
+    enqueueSessionClose(sessionId);
+  };
+
+  return {
+    async inspect(signal?: AbortSignal): Promise<RawInspectResult> {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      if (closed || activeSessionId !== sessionId) {
+        throw new Error("RAW decoder session is closed.");
+      }
+      if (cachedInspect) {
+        return cachedInspect;
+      }
+      const cloned = await cloneSessionBufferOffMainThread(signal);
+      const info = await inspectOwnedRawBuffer(cloned, signal);
+      cachedInspect = info;
+      return info;
+    },
+
+    async decode(decodeOptions: {
+      develop?: Partial<RawDevelopOptions>;
+      maxPixels?: number;
+      maxDim?: number;
+      signal?: AbortSignal;
+    } = {}): Promise<RawDecodeResult> {
+      if (decodeOptions.signal?.aborted) {
+        throw createAbortError();
+      }
+      if (closed || activeSessionId !== sessionId) {
+        throw new Error("RAW decoder session is closed.");
+      }
+      const cloned = await cloneSessionBufferOffMainThread(decodeOptions.signal);
+      return decodeOwnedRawBuffer(cloned, decodeOptions);
+    },
+
+    close
+  };
+}
+
+export async function decodeRawBuffer(
+  buffer: ArrayBuffer,
+  options: {
+    develop?: Partial<RawDevelopOptions>;
+    maxPixels?: number;
+    maxDim?: number;
+    signal?: AbortSignal;
+    transferBuffer?: boolean;
+  } = {}
+): Promise<RawDecodeResult> {
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
+  const payload = options.transferBuffer ? buffer : buffer.slice(0);
+  return decodeOwnedRawBuffer(payload, options);
+}
+
+export async function inspectRawBuffer(
+  buffer: ArrayBuffer,
+  signal?: AbortSignal,
+  options: { transferBuffer?: boolean } = {}
+): Promise<RawInspectResult> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+  const payload = options.transferBuffer ? buffer : buffer.slice(0);
+  return inspectOwnedRawBuffer(payload, signal);
+}
+
+/** @internal Reset persistent worker and LibRaw state in unit tests. */
+export function __resetRawWorkerForTests(): void {
+  clearIdleTimer();
+  activeSessionId = null;
+  if (activeJob) {
+    cleanupJobListener(activeJob);
+    activeJob = null;
+  }
+  while (pendingQueue.length > 0) {
+    const queued = pendingQueue.shift()!;
+    cleanupJobListener(queued);
+  }
+  if (workerInstance) {
+    workerInstance.terminate();
+    workerInstance = null;
+  }
+  disposeSharedLibRaw();
+  activeLibRawOps = 0;
+  libRawQueueTail = Promise.resolve();
 }

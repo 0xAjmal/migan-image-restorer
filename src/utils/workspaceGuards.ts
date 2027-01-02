@@ -11,7 +11,8 @@ export type ActiveDraftKind =
   | "redact"
   | "overlay"
   | "outpaint"
-  | "cutout";
+  | "cutout"
+  | "lensBlur";
 
 export interface DraftStateInput {
   hasDocument: boolean;
@@ -25,6 +26,7 @@ export interface DraftStateInput {
   hasOverlayDraft?: boolean;
   hasOutpaintDraft: boolean;
   hasCutoutDraft: boolean;
+  hasLensBlurDraft?: boolean;
 }
 
 export interface UnsavedChangesInput extends DraftStateInput {
@@ -50,7 +52,8 @@ const DRAFT_LABELS: Record<ActiveDraftKind, string> = {
   redact: "Redact",
   overlay: "Image Overlay",
   outpaint: "Outpaint",
-  cutout: "Cutout"
+  cutout: "Cutout",
+  lensBlur: "Lens Blur"
 };
 
 export function getActiveDraftKinds(input: DraftStateInput): ActiveDraftKind[] {
@@ -66,6 +69,7 @@ export function getActiveDraftKinds(input: DraftStateInput): ActiveDraftKind[] {
   if (input.hasOverlayDraft) drafts.push("overlay");
   if (input.hasOutpaintDraft) drafts.push("outpaint");
   if (input.hasCutoutDraft) drafts.push("cutout");
+  if (input.hasLensBlurDraft) drafts.push("lensBlur");
   return drafts;
 }
 

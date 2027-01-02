@@ -426,6 +426,45 @@ describe("replayMaskCommands and drawCommand bounds tracking", () => {
     }
   });
 
+  it("replays rotated elliptical radialGradient commands and preserves legacy scalar radius fallback", () => {
+    const width = 100;
+    const height = 100;
+    const canvas = createMockMaskCanvas(width, height);
+    (canvas.ctx as unknown as { createImageData: (w: number, h: number) => ImageData }).createImageData = (
+      w: number,
+      h: number
+    ) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }) as ImageData;
+
+    // 1. Legacy scalar-only radialGradient command (no radiusX, radiusY, rotationDeg)
+    const legacyBounds = replayMaskCommands(canvas.ctx, width, height, [
+      { kind: "radialGradient", center: { x: 50, y: 50 }, radius: 15, feather: 10 }
+    ]);
+    expect(legacyBounds).not.toBeNull();
+    // Symmetric circle: (50+12, 50) and (50, 50+12) are both inside (0); (50+20, 50) and (50, 50+20) are both mid-feather (128)
+    expect(canvas.data[(50 * width + 62) * 4]).toBe(0);
+    expect(canvas.data[(62 * width + 50) * 4]).toBe(0);
+    expect(canvas.data[(50 * width + 70) * 4]).toBe(128);
+    expect(canvas.data[(70 * width + 50) * 4]).toBe(128);
+
+    // 2. Elliptical rotated radialGradient command (rx=25, ry=8, rotated 90 deg -> vertical major axis)
+    const ellipseBounds = replayMaskCommands(canvas.ctx, width, height, [
+      {
+        kind: "radialGradient",
+        center: { x: 50, y: 50 },
+        radius: 25,
+        radiusX: 25,
+        radiusY: 8,
+        rotationDeg: 90,
+        feather: 10
+      }
+    ]);
+    expect(ellipseBounds).not.toBeNull();
+    // Vertical offset 20 is inside rotated major axis (20 <= 25) -> 0
+    expect(canvas.data[(70 * width + 50) * 4]).toBe(0);
+    // Horizontal offset 20 is outside rotated minor axis + feather (20 > 8 + 10) -> 255
+    expect(canvas.data[(50 * width + 70) * 4]).toBe(255);
+  });
+
   it("renders partial alpha for brush and eraser strokes when opacity is below 100", () => {
     interface RecordedDab {
       x: number;

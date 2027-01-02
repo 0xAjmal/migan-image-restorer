@@ -10,6 +10,7 @@ import { HiddenFileInput } from "./components/HiddenFileInput";
 import { HistogramView } from "./components/HistogramView";
 import { HslPanel } from "./components/HslPanel";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
+import { InspectorActions } from "./components/InspectorActions";
 import { MetadataInspector } from "./components/MetadataInspector";
 import {
   ModelCachePopover,
@@ -20,6 +21,7 @@ import { ProjectsDrawer, RecentProjectsStrip } from "./components/ProjectsDrawer
 import { AccessibleSelectableRow } from "./components/AccessibleSelectableRow";
 import { SrOnly } from "./components/SrOnly";
 import { resolveReturnFocusTarget } from "./utils/focusTrap";
+import { computeHorizontalScrollCueState } from "./utils/navScrollCue";
 import { usePopoverDismiss } from "./utils/usePopoverDismiss";
 import { useTabList } from "./utils/useTabList";
 
@@ -236,6 +238,7 @@ import {
   type HealBlendMode
 } from "./utils/healing";
 import {
+  buildLensBlurCacheKey,
   createLensBlurContext,
   DEFAULT_LENS_BLUR_BRUSH_PARAMS,
   DEFAULT_LENS_BLUR_PARAMS,
@@ -377,9 +380,15 @@ import {
 } from "./utils/fileImport";
 import {
   decodeImageFile,
+  getBatchDefaultImportOptions,
   OversizedImageError,
   type ImageImportOptions
 } from "./utils/imageDecoder";
+import {
+  COLLAGE_CLEAR_UNDO_MS,
+  releaseCollageUndoSnapshot,
+  type CollageClearUndoSnapshot
+} from "./utils/collageUndo";
 import { getPrimaryModifierLabel } from "./utils/platform";
 import {
   applyCanvasAdjustments,
@@ -528,10 +537,14 @@ import {
   type SegmentPromptPoint
 } from "./utils/segmentMask";
 import {
+  canvasToRadialLocal,
   drawLinearGradientOverlay,
   drawRadialGradientOverlay,
   hitTestLinearGradientHandle,
   hitTestRadialGradientHandle,
+  MIN_RADIAL_RADIUS,
+  normalizeRotationDeg,
+  resolveRadialGeometry,
   type EditMaskTool,
   type LinearGradientSpec,
   type LinearHandleTarget,
@@ -1141,6 +1154,14 @@ export default function App() {
   const urlSyncReadyRef = useRef(false);
 
   const [workspace, setWorkspace] = useState<WorkspaceTab>(initialRouteCmd?.workspace ?? "restore");
+  const [generateVisited, setGenerateVisited] = useState<boolean>(
+    () => (initialRouteCmd?.workspace ?? "restore") === "generate"
+  );
+  useEffect(() => {
+    if (workspace === "generate") {
+      setGenerateVisited(true);
+    }
+  }, [workspace]);
   const [stageDragOver, setStageDragOver] = useState(false);
   const [loadingSampleId, setLoadingSampleId] = useState<string | null>(null);
   const [loadingUrl, setLoadingUrl] = useState(false);
@@ -1189,6 +1210,14 @@ export default function App() {
   const [mobileToolbarMenuOpen, setMobileToolbarMenuOpen] = useState(false);
   const mobileToolbarMenuRef = useRef<HTMLDivElement>(null);
   const mobileToolbarTriggerRef = useRef<HTMLButtonElement>(null);
+  const [secondaryToolbarMenuOpen, setSecondaryToolbarMenuOpen] = useState(false);
+  const secondaryToolbarMenuRef = useRef<HTMLDivElement>(null);
+  const secondaryToolbarTriggerRef = useRef<HTMLButtonElement>(null);
+  const navTabsRef = useRef<HTMLElement>(null);
+  const [navScrollState, setNavScrollState] = useState({
+    canScrollLeft: false,
+    canScrollRight: false
+  });
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projectBusyId, setProjectBusyId] = useState<string | null>(null);
   const [importingArchive, setImportingArchive] = useState(false);
@@ -1246,7 +1275,11 @@ export default function App() {
   const closeMetadataInspector = useCallback((restoreFocus = false) => {
     setShowMetadataInspector(false);
     if (restoreFocus) {
-      resolveReturnFocusTarget(metadataTriggerRef.current)?.focus();
+      const preferredTrigger =
+        metadataTriggerRef.current && metadataTriggerRef.current.offsetParent !== null
+          ? metadataTriggerRef.current
+          : mobileToolbarTriggerRef.current;
+      resolveReturnFocusTarget(preferredTrigger)?.focus();
     }
   }, []);
   const dismissMetadataInspector = useCallback(() => {
@@ -1523,6 +1556,10 @@ export default function App() {
   const [addingToCollage, setAddingToCollage] = useState(false);
   const collageFileRef = useRef<HTMLInputElement | null>(null);
   const collageProxiesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const collageClearUndoRef = useRef<CollageClearUndoSnapshot<CollageWorkspaceItem> | null>(null);
+  const collageClearUndoTimerRef = useRef<number | null>(null);
+  const collageClearUndoIdRef = useRef(0);
+  const [collageClearUndo, setCollageClearUndo] = useState<{ id: number; count: number } | null>(null);
   const handleOpenCollageExportRef = useRef<() => Promise<void>>(async () => {});
 
   // Edit Annotate states
@@ -1649,6 +1686,7 @@ export default function App() {
   const [lensBlurFocusRange, setLensBlurFocusRange] = useState(DEFAULT_LENS_BLUR_PARAMS.focusRangePct);
   const [lensBlurBokehBoost, setLensBlurBokehBoost] = useState(DEFAULT_LENS_BLUR_PARAMS.bokehBoostPct);
   const [lensBlurShowDepthMap, setLensBlurShowDepthMap] = useState(false);
+  const [lensBlurShowBefore, setLensBlurShowBefore] = useState(false);
   const [lensBlurFocusPoint, setLensBlurFocusPoint] = useState<{ x: number; y: number } | null>(null);
   const [lensBlurTool, setLensBlurTool] = useState<LensBlurTool>("rack");
   const [lensBlurBrushAmount, setLensBlurBrushAmount] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.amountPct);
@@ -1659,6 +1697,7 @@ export default function App() {
   const [lensBlurHasRefinements, setLensBlurHasRefinements] = useState(false);
   const [lensBlurRefineVersion, setLensBlurRefineVersion] = useState(0);
   const [depthMapReady, setDepthMapReady] = useState(false);
+  const [lensBlurExportCanvas, setLensBlurExportCanvas] = useState<HTMLCanvasElement | null>(null);
   const depthMapRef = useRef<{
     depth: Float32Array;
     width: number;
@@ -1675,6 +1714,12 @@ export default function App() {
     context: LensBlurContext;
     outputImageData: ImageData | null;
   } | null>(null);
+  const lensBlurExportCacheRef = useRef<{
+    canvas: HTMLCanvasElement;
+    key: string;
+  } | null>(null);
+  const lensBlurMaterializeSeqRef = useRef(0);
+  const handleOpenLensBlurExportRef = useRef<() => Promise<void>>(async () => {});
   const lensBlurRafRef = useRef<number | null>(null);
   const lensBlurDraggingRef = useRef(false);
 
@@ -2037,6 +2082,37 @@ export default function App() {
     }
   }, []);
 
+  const releaseLensBlurExportCache = useCallback(() => {
+    const cached = lensBlurExportCacheRef.current;
+    if (cached) {
+      releaseCanvas(cached.canvas);
+      lensBlurExportCacheRef.current = null;
+    }
+    setLensBlurExportCanvas(null);
+  }, []);
+
+  const clearLensBlurDraft = useCallback(() => {
+    if (lensBlurRafRef.current !== null) {
+      cancelAnimationFrame(lensBlurRafRef.current);
+      lensBlurRafRef.current = null;
+    }
+    lensBlurMaterializeSeqRef.current += 1;
+    depthMapRef.current = null;
+    lensBlurRefineMaskRef.current = null;
+    lensBlurLastBrushPtRef.current = null;
+    lensBlurProxyRef.current?.context.reset();
+    lensBlurProxyRef.current = null;
+    lensBlurDraggingRef.current = false;
+    releaseLensBlurExportCache();
+    setDepthMapReady(false);
+    setLensBlurFocusPoint(null);
+    setLensBlurShowDepthMap(false);
+    setLensBlurShowBefore(false);
+    setLensBlurTool("rack");
+    setLensBlurHasRefinements(false);
+    setLensBlurRefineVersion(0);
+  }, [releaseLensBlurExportCache]);
+
   const invalidateSourceImageCache = useCallback(() => {
     sourceImageVersionRef.current += 1;
     workerImageVersionRef.current = -1;
@@ -2059,21 +2135,11 @@ export default function App() {
     setFocusedFaceId(null);
     setHoveredFaceId(null);
     setShowGlobalFaceDefaults(false);
-    if (lensBlurRafRef.current !== null) {
-      cancelAnimationFrame(lensBlurRafRef.current);
-      lensBlurRafRef.current = null;
-    }
-    depthMapRef.current = null;
-    lensBlurRefineMaskRef.current = null;
-    lensBlurLastBrushPtRef.current = null;
-    lensBlurProxyRef.current = null;
-    lensBlurDraggingRef.current = false;
-    setDepthMapReady(false);
-    setLensBlurFocusPoint(null);
-    setLensBlurShowDepthMap(false);
-    setLensBlurTool("rack");
-    setLensBlurHasRefinements(false);
-    setLensBlurRefineVersion(0);
+    clearLensBlurDraft();
+    setLensBlurAperture(DEFAULT_LENS_BLUR_PARAMS.aperturePct);
+    setLensBlurFocusDepth(DEFAULT_LENS_BLUR_PARAMS.focusDepthPct);
+    setLensBlurFocusRange(DEFAULT_LENS_BLUR_PARAMS.focusRangePct);
+    setLensBlurBokehBoost(DEFAULT_LENS_BLUR_PARAMS.bokehBoostPct);
     requestControllerRef.current?.postNotification({ type: "clearSegmentEmbedding" });
     if (maskWorkerRef.current) {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
@@ -2084,7 +2150,7 @@ export default function App() {
     if (geometryWorkerRef.current) {
       geometryWorkerRef.current.postMessage({ type: "clearSourceImage" });
     }
-  }, []);
+  }, [clearLensBlurDraft]);
 
   const setCheckpointMask = useCallback((next: HTMLCanvasElement | null, seededBlob?: Blob) => {
     checkpointMaskRef.current = next;
@@ -3969,6 +4035,10 @@ export default function App() {
       geometryWorkerRef.current = null;
       beforeCanvasRef.current = null;
       setResultCanvas(null);
+      if (lensBlurExportCacheRef.current) {
+        releaseCanvas(lensBlurExportCacheRef.current.canvas);
+        lensBlurExportCacheRef.current = null;
+      }
       for (const item of batchItemsRef.current) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.outputThumbnailUrl) URL.revokeObjectURL(item.outputThumbnailUrl);
@@ -3984,6 +4054,21 @@ export default function App() {
         }
         batchRemoveUndoRef.current = null;
       }
+      if (collageClearUndoTimerRef.current !== null) {
+        window.clearTimeout(collageClearUndoTimerRef.current);
+        collageClearUndoTimerRef.current = null;
+      }
+      if (collageClearUndoRef.current) {
+        releaseCollageUndoSnapshot(collageClearUndoRef.current);
+        collageClearUndoRef.current = null;
+      }
+      for (const proxy of collageProxiesRef.current.values()) {
+        releaseCanvas(proxy);
+      }
+      collageProxiesRef.current.clear();
+      for (const item of collageItemsRef.current) {
+        if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
+      }
     };
   }, [disposeCutoutPreviewContext, disposePreviewContext]);
 
@@ -3993,9 +4078,22 @@ export default function App() {
     }
   }, [showResult, showExport, pendingSwitch]);
 
+  const hasLensBlurPreview =
+    workspace === "enhance" &&
+    enhanceMode === "lens_blur" &&
+    !showResult &&
+    Boolean(fileName) &&
+    depthMapReady;
+
+  const isLensBlurOverlayActive = hasLensBlurPreview && !lensBlurShowBefore;
+
   const openExportModal = useCallback(() => {
     if (workspace === "collage") {
       void handleOpenCollageExportRef.current();
+      return;
+    }
+    if (hasLensBlurPreview && !lensBlurShowBefore) {
+      void handleOpenLensBlurExportRef.current();
       return;
     }
     if (workspace === "cutout" && cutoutActive) {
@@ -4007,6 +4105,8 @@ export default function App() {
     setShowExport(true);
   }, [
     workspace,
+    hasLensBlurPreview,
+    lensBlurShowBefore,
     cutoutActive,
     materializeFullResCutout,
     cutoutFeather,
@@ -4363,13 +4463,15 @@ export default function App() {
         if (
           Boolean(fileName) &&
           !busy &&
-          ((workspace === "edit" && !showResult) || showResult) &&
+          ((workspace === "edit" && !showResult) || hasLensBlurPreview || showResult) &&
           resolveBeforeAfterShortcut(e, singleKeyShortcutMode)
         ) {
           e.preventDefault();
           if (e.repeat) return;
           if (showResult) {
             setHoldingOriginal(v => !v);
+          } else if (hasLensBlurPreview) {
+            setLensBlurShowBefore(v => !v);
           } else {
             setEditCompareMode(prev => {
               if (prev !== "before") {
@@ -4530,6 +4632,7 @@ export default function App() {
     editMaskTool,
     hasEditMask,
     cutoutActive,
+    hasLensBlurPreview,
     showResult,
     eyedropperTarget,
     presetEditorMode,
@@ -5245,6 +5348,9 @@ export default function App() {
     if (cutoutActive) {
       clearCutoutState(true);
     }
+    if (depthMapReady) {
+      clearLensBlurDraft();
+    }
   }
 
   function commitActiveDrafts() {
@@ -5305,11 +5411,15 @@ export default function App() {
     switchWorkspace(targetTab, { skipDraftCleanup: true });
   }
 
-  function handleConfirmPendingOpenGuard(mode: "commit" | "discard") {
+  async function handleConfirmPendingOpenGuard(mode: "commit" | "discard") {
     const target = pendingOpenGuard;
     if (!target) return;
     setPendingOpenGuard(null);
     if (mode === "commit") {
+      if (depthMapReady) {
+        const committed = await commitLensBlurDraft();
+        if (!committed) return;
+      }
       commitActiveDrafts();
     } else {
       discardActiveDrafts();
@@ -5517,7 +5627,10 @@ export default function App() {
 
   async function copyActiveImage(sourceLabel?: string) {
     if (busy || !fileName) return;
-    const targetCanvas = getActiveStudioCanvas();
+    const targetCanvas =
+      hasLensBlurPreview && !lensBlurShowBefore
+        ? await materializeFullResLensBlur("Rendering full-resolution Lens Blur for clipboard…")
+        : getActiveStudioCanvas();
     if (!targetCanvas) return;
     try {
       await writeCanvasToClipboard(targetCanvas);
@@ -5874,6 +5987,19 @@ export default function App() {
     setMessage("Image overlay stage cleared.");
   }
 
+  function finalizeCollageClearUndo(releaseResources: boolean) {
+    if (collageClearUndoTimerRef.current !== null) {
+      window.clearTimeout(collageClearUndoTimerRef.current);
+      collageClearUndoTimerRef.current = null;
+    }
+    const pending = collageClearUndoRef.current;
+    if (pending && releaseResources) {
+      releaseCollageUndoSnapshot(pending);
+    }
+    collageClearUndoRef.current = null;
+    setCollageClearUndo(null);
+  }
+
   async function addCollageFiles(fileList: FileList | File[]) {
     const existingCount = collageItemsRef.current.length;
     const remainingSlots = COLLAGE_MAX_IMAGES - existingCount;
@@ -5881,12 +6007,10 @@ export default function App() {
       setMessage(`Collage tray is full (maximum ${COLLAGE_MAX_IMAGES} images). Remove an image to add more.`);
       return;
     }
-    const candidates = Array.from(fileList).filter(f =>
-      /^image\/(png|jpeg|jpg|webp|bmp)$/i.test(f.type) || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)
-    );
+    const candidates = Array.from(fileList).filter(isSupportedImageFile);
     if (candidates.length === 0) {
       setStatus("error");
-      setMessage("Please add PNG, JPEG, WebP, or BMP images to the collage.");
+      setMessage("Please add supported image files (PNG, JPG, WebP, BMP, RAW, TIFF, or SVG) to the collage.");
       return;
     }
 
@@ -5895,27 +6019,41 @@ export default function App() {
     const added: CollageWorkspaceItem[] = [];
 
     for (const file of toProcess) {
-      let decoded: HTMLCanvasElement | null = null;
+      let decodedCanvas: HTMLCanvasElement | null = null;
+      let proxyCanvas: HTMLCanvasElement | null = null;
       try {
-        decoded = await decodeBlobToCanvas(file);
-        const natW = decoded.width;
-        const natH = decoded.height;
+        const importKind = classifyImageFile(file) ?? "native";
+        const decoded = await decodeImageFile(file, {
+          ...getBatchDefaultImportOptions(importKind),
+          maxPixels: MAX_SOURCE_PIXELS
+        });
+        decodedCanvas = decoded.canvas;
+        const natW = decoded.sourceWidth;
+        const natH = decoded.sourceHeight;
         const proxyDims = computeCollageProxyDimensions(natW, natH, totalAfter, MAX_SOURCE_PIXELS);
-        const proxyCanvas = document.createElement("canvas");
+        proxyCanvas = document.createElement("canvas");
         proxyCanvas.width = proxyDims.width;
         proxyCanvas.height = proxyDims.height;
         const pctx = proxyCanvas.getContext("2d");
         if (pctx) {
           pctx.imageSmoothingEnabled = true;
           pctx.imageSmoothingQuality = "high";
-          pctx.drawImage(decoded, 0, 0, proxyDims.width, proxyDims.height);
+          pctx.drawImage(decodedCanvas, 0, 0, proxyDims.width, proxyDims.height);
         }
-        releaseCanvas(decoded);
-        decoded = null;
+        releaseCanvas(decodedCanvas);
+        decodedCanvas = null;
+
+        let thumbUrl: string;
+        if (decoded.kind !== "native") {
+          const thumbBlob = await canvasToBlob(proxyCanvas, "image/png");
+          thumbUrl = URL.createObjectURL(thumbBlob);
+        } else {
+          thumbUrl = URL.createObjectURL(file);
+        }
 
         const id = `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const thumbUrl = URL.createObjectURL(file);
         collageProxiesRef.current.set(id, proxyCanvas);
+        proxyCanvas = null;
         added.push({
           id,
           name: file.name || "image.png",
@@ -5929,13 +6067,15 @@ export default function App() {
           thumbUrl
         });
       } catch (err) {
-        if (decoded) releaseCanvas(decoded);
+        if (decodedCanvas) releaseCanvas(decodedCanvas);
+        if (proxyCanvas) releaseCanvas(proxyCanvas);
         setStatus("error");
         setMessage(err instanceof Error ? err.message : `Could not decode "${file.name}" for collage.`);
       }
     }
 
     if (added.length > 0) {
+      finalizeCollageClearUndo(true);
       const next = [...collageItemsRef.current, ...added];
       collageItemsRef.current = next;
       setCollageItems(next);
@@ -5991,15 +6131,44 @@ export default function App() {
   }
 
   function clearCollageItems() {
-    for (const proxy of collageProxiesRef.current.values()) {
-      releaseCanvas(proxy);
-    }
+    const currentItems = collageItemsRef.current;
+    if (currentItems.length === 0) return;
+
+    finalizeCollageClearUndo(true);
+
+    const snapshot: CollageClearUndoSnapshot<CollageWorkspaceItem> = {
+      id: ++collageClearUndoIdRef.current,
+      items: [...currentItems],
+      proxies: new Map(collageProxiesRef.current)
+    };
     collageProxiesRef.current.clear();
-    for (const item of collageItemsRef.current) {
-      URL.revokeObjectURL(item.thumbUrl);
-    }
     collageItemsRef.current = [];
     setCollageItems([]);
+
+    collageClearUndoRef.current = snapshot;
+    setCollageClearUndo({ id: snapshot.id, count: snapshot.items.length });
+    collageClearUndoTimerRef.current = window.setTimeout(() => {
+      finalizeCollageClearUndo(true);
+    }, COLLAGE_CLEAR_UNDO_MS);
+  }
+
+  function undoClearCollageItems() {
+    const pending = collageClearUndoRef.current;
+    if (!pending) return;
+    finalizeCollageClearUndo(false);
+    for (const [id, proxy] of pending.proxies.entries()) {
+      collageProxiesRef.current.set(id, proxy);
+    }
+    collageItemsRef.current = pending.items;
+    setCollageItems(pending.items);
+    setStatus("ready");
+    setMessage(
+      `Restored ${pending.items.length} ${pending.items.length === 1 ? "photo" : "photos"} to Collage.`
+    );
+  }
+
+  function dismissCollageClearUndo() {
+    finalizeCollageClearUndo(true);
   }
 
   function handleSwapCollageItems(fromIndex: number, toIndex: number) {
@@ -6031,12 +6200,16 @@ export default function App() {
         async meta => {
           const entry = items.find(i => i.id === meta.id);
           if (!entry) return null;
-          const decoded = await decodeBlobToCanvas(entry.file);
+          const importKind = classifyImageFile(entry.file) ?? "native";
+          const decoded = await decodeImageFile(entry.file, {
+            ...getBatchDefaultImportOptions(importKind),
+            maxPixels: MAX_SOURCE_PIXELS
+          });
           return {
-            source: decoded,
+            source: decoded.canvas,
             width: decoded.width,
             height: decoded.height,
-            tempCanvas: decoded
+            tempCanvas: decoded.canvas
           };
         },
         MAX_SOURCE_PIXELS
@@ -6259,16 +6432,40 @@ export default function App() {
     Boolean(fileName) &&
     detectedFaces.length > 0;
 
-  const isLensBlurOverlayActive =
-    workspace === "enhance" &&
-    enhanceMode === "lens_blur" &&
-    !showResult &&
-    Boolean(fileName) &&
-    depthMapReady;
+  useEffect(() => {
+    if (!hasLensBlurPreview) {
+      setLensBlurShowBefore(false);
+    }
+  }, [hasLensBlurPreview]);
+
+  useEffect(() => {
+    const cached = lensBlurExportCacheRef.current;
+    if (!cached) return;
+    const currentKey = buildLensBlurCacheKey(
+      docIdRef.current,
+      sourceImageVersionRef.current,
+      {
+        aperturePct: lensBlurAperture,
+        focusDepthPct: lensBlurFocusDepth,
+        focusRangePct: lensBlurFocusRange,
+        bokehBoostPct: lensBlurBokehBoost
+      },
+      lensBlurRefineVersion
+    );
+    if (!hasLensBlurPreview || cached.key !== currentKey) {
+      releaseLensBlurExportCache();
+    }
+  }, [
+    hasLensBlurPreview,
+    lensBlurAperture,
+    lensBlurFocusDepth,
+    lensBlurFocusRange,
+    lensBlurBokehBoost,
+    lensBlurRefineVersion,
+    releaseLensBlurExportCache
+  ]);
 
   const isLensBlurBrushActive = isLensBlurOverlayActive && lensBlurTool !== "rack";
-
-  const hasLensBlurPreview = isLensBlurOverlayActive;
 
   const ensureLensBlurProxy = useCallback(() => {
     const baseCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
@@ -7177,15 +7374,21 @@ export default function App() {
 
     if (editRadialGradientRef.current) {
       const rg = editRadialGradientRef.current;
+      const geom = resolveRadialGeometry(rg);
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
       const res = applyRadialGradientToCanvas(
         bctx,
         canvases.base.width,
         canvases.base.height,
         rg.center,
-        rg.radius,
-        rg.feather,
-        Boolean(rg.inverted)
+        Math.max(geom.rx, geom.ry),
+        geom.feather,
+        Boolean(rg.inverted),
+        {
+          radiusX: geom.rx,
+          radiusY: geom.ry,
+          rotationDeg: geom.rotationDeg
+        }
       );
       editMaskBaseBakedFeatherRef.current = rg.feather > 0;
       editMaskProxyBaseSyncedRef.current = false;
@@ -7285,9 +7488,14 @@ export default function App() {
             targetFeather = linFeather;
             hasBakedGradientFeather = linFeather > 0;
           } else if (cmd.kind === "radialGradient") {
+            const rx = Math.max(MIN_RADIAL_RADIUS, cmd.radiusX ?? cmd.radius);
+            const ry = Math.max(MIN_RADIAL_RADIUS, cmd.radiusY ?? cmd.radius);
             lastRadial = {
               center: cmd.center,
-              radius: cmd.radius,
+              radius: Math.max(rx, ry),
+              radiusX: rx,
+              radiusY: ry,
+              rotationDeg: normalizeRotationDeg(cmd.rotationDeg ?? 0),
               feather: cmd.feather,
               inverted: Boolean(cmd.inverted)
             };
@@ -7486,7 +7694,12 @@ export default function App() {
             nextRad.center,
             nextRad.radius,
             nextRad.feather,
-            Boolean(nextRad.inverted)
+            Boolean(nextRad.inverted),
+            {
+              radiusX: nextRad.radiusX,
+              radiusY: nextRad.radiusY,
+              rotationDeg: nextRad.rotationDeg
+            }
           );
           editMaskBaseBakedFeatherRef.current = nextRad.feather > 0;
           editMaskBoundsRef.current = res.nativeBounds;
@@ -7565,10 +7778,14 @@ export default function App() {
     editMaskFeatherCommittedRef.current = val;
     if (editRadialGradientRef.current) {
       const rg = editRadialGradientRef.current;
+      const geom = resolveRadialGeometry(rg);
       pushEditMaskCommand({
         kind: "radialGradient",
         center: rg.center,
-        radius: rg.radius,
+        radius: Math.max(geom.rx, geom.ry),
+        radiusX: geom.rx,
+        radiusY: geom.ry,
+        rotationDeg: geom.rotationDeg,
         feather: val,
         inverted: Boolean(rg.inverted)
       });
@@ -7585,6 +7802,54 @@ export default function App() {
       pushEditMaskCommand({ kind: "feather", radius: val });
     }
   }, [flushPendingEditMaskFullResCommit, pushEditMaskCommand]);
+
+  const resetEditRadialRotation = useCallback(() => {
+    const cur = editRadialGradientRef.current;
+    const img = imageCanvas.current;
+    if (!cur || !img || img.width <= 0 || img.height <= 0) return;
+    const geom = resolveRadialGeometry(cur);
+    if (Math.abs(geom.rotationDeg) < 1e-4) return;
+    const nextRad: RadialGradientSpec = {
+      ...cur,
+      radius: Math.max(geom.rx, geom.ry),
+      radiusX: geom.rx,
+      radiusY: geom.ry,
+      rotationDeg: 0
+    };
+    editRadialGradientRef.current = nextRad;
+    setEditRadialGradient(nextRad);
+    const canvases = ensureEditMaskCanvases(img.width, img.height);
+    if (!canvases) return;
+    const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+    const res = applyRadialGradientToCanvas(
+      bctx,
+      canvases.base.width,
+      canvases.base.height,
+      nextRad.center,
+      nextRad.radius,
+      nextRad.feather,
+      Boolean(nextRad.inverted),
+      {
+        radiusX: geom.rx,
+        radiusY: geom.ry,
+        rotationDeg: 0
+      }
+    );
+    pushEditMaskCommand({
+      kind: "radialGradient",
+      center: nextRad.center,
+      radius: nextRad.radius,
+      radiusX: geom.rx,
+      radiusY: geom.ry,
+      rotationDeg: 0,
+      feather: nextRad.feather,
+      inverted: Boolean(nextRad.inverted)
+    });
+    editMaskBaseBakedFeatherRef.current = nextRad.feather > 0;
+    editMaskProxyBaseSyncedRef.current = false;
+    editMaskFullResDirtyRef.current = false;
+    syncEditMaskOutput(0, res.nextBounds);
+  }, [ensureEditMaskCanvases, pushEditMaskCommand, syncEditMaskOutput]);
 
   const showEditMaskOverlay =
     workspace === "edit" &&
@@ -9980,14 +10245,18 @@ export default function App() {
       if (editMaskTool === "radial") {
         const hit = hitTestRadialGradientHandle(p, editRadialGradientRef.current, renderedScale);
         if (hit && editRadialGradientRef.current) {
+          const geom = resolveRadialGeometry(editRadialGradientRef.current);
           editMaskDragRef.current = {
             kind: "radial",
             target: hit,
             startPt: p,
             origGrad: {
               center: { ...editRadialGradientRef.current.center },
-              radius: editRadialGradientRef.current.radius,
-              feather: editRadialGradientRef.current.feather,
+              radius: Math.max(geom.rx, geom.ry),
+              radiusX: geom.rx,
+              radiusY: geom.ry,
+              rotationDeg: geom.rotationDeg,
+              feather: geom.feather,
               inverted: Boolean(editRadialGradientRef.current.inverted)
             }
           };
@@ -9995,7 +10264,10 @@ export default function App() {
         } else {
           const initial: RadialGradientSpec = {
             center: p,
-            radius: 4,
+            radius: MIN_RADIAL_RADIUS,
+            radiusX: MIN_RADIAL_RADIUS,
+            radiusY: MIN_RADIAL_RADIUS,
+            rotationDeg: 0,
             feather: editMaskFeatherRef.current,
             inverted: false
           };
@@ -10667,25 +10939,86 @@ export default function App() {
       if (editMaskTool === "radial") {
         const drag = editMaskDragRef.current;
         if (!drag || drag.kind !== "radial" || !drag.origGrad) return;
+        const orig = drag.origGrad;
+        const geom = resolveRadialGeometry(orig);
+        const localPt = canvasToRadialLocal(p, orig.center, geom.rotationRad);
         let nextGrad: RadialGradientSpec;
-        if (drag.target === "create" || drag.target === "radius") {
-          const r = Math.max(4, Math.hypot(p.x - drag.origGrad.center.x, p.y - drag.origGrad.center.y));
-          nextGrad = { ...drag.origGrad, radius: r };
+
+        if (drag.target === "create") {
+          if (e.shiftKey) {
+            const r = Math.max(MIN_RADIAL_RADIUS, Math.hypot(p.x - orig.center.x, p.y - orig.center.y));
+            nextGrad = { ...orig, radius: r, radiusX: r, radiusY: r, rotationDeg: 0 };
+          } else {
+            const rx = Math.max(MIN_RADIAL_RADIUS, Math.abs(p.x - orig.center.x));
+            const ry = Math.max(MIN_RADIAL_RADIUS, Math.abs(p.y - orig.center.y));
+            nextGrad = { ...orig, radius: Math.max(rx, ry), radiusX: rx, radiusY: ry, rotationDeg: 0 };
+          }
+        } else if (drag.target === "axis-left" || drag.target === "axis-right") {
+          const nextRx = Math.max(MIN_RADIAL_RADIUS, Math.abs(localPt.x));
+          const nextRy = e.shiftKey ? nextRx : geom.ry;
+          nextGrad = {
+            ...orig,
+            radius: Math.max(nextRx, nextRy),
+            radiusX: nextRx,
+            radiusY: nextRy
+          };
+        } else if (drag.target === "axis-top" || drag.target === "axis-bottom") {
+          const nextRy = Math.max(MIN_RADIAL_RADIUS, Math.abs(localPt.y));
+          const nextRx = e.shiftKey ? nextRy : geom.rx;
+          nextGrad = {
+            ...orig,
+            radius: Math.max(nextRx, nextRy),
+            radiusX: nextRx,
+            radiusY: nextRy
+          };
+        } else if (drag.target === "radius") {
+          if (e.shiftKey) {
+            const r = Math.max(MIN_RADIAL_RADIUS, Math.hypot(localPt.x, localPt.y));
+            nextGrad = { ...orig, radius: r, radiusX: r, radiusY: r };
+          } else {
+            const startLocal = canvasToRadialLocal(drag.startPt, orig.center, geom.rotationRad);
+            const startK = Math.max(0.05, Math.hypot(startLocal.x / geom.rx, startLocal.y / geom.ry));
+            const curK = Math.hypot(localPt.x / geom.rx, localPt.y / geom.ry);
+            const scale = curK / startK;
+            const nextRx = Math.max(MIN_RADIAL_RADIUS, geom.rx * scale);
+            const nextRy = Math.max(MIN_RADIAL_RADIUS, geom.ry * scale);
+            nextGrad = {
+              ...orig,
+              radius: Math.max(nextRx, nextRy),
+              radiusX: nextRx,
+              radiusY: nextRy
+            };
+          }
         } else if (drag.target === "center") {
           const dx = p.x - drag.startPt.x;
           const dy = p.y - drag.startPt.y;
           nextGrad = {
-            ...drag.origGrad,
-            center: { x: drag.origGrad.center.x + dx, y: drag.origGrad.center.y + dy }
+            ...orig,
+            center: { x: orig.center.x + dx, y: orig.center.y + dy }
+          };
+        } else if (drag.target === "rotate") {
+          const startAngle = Math.atan2(drag.startPt.y - orig.center.y, drag.startPt.x - orig.center.x);
+          const curAngle = Math.atan2(p.y - orig.center.y, p.x - orig.center.x);
+          const deltaDeg = ((curAngle - startAngle) * 180) / Math.PI;
+          let nextDeg = normalizeRotationDeg(geom.rotationDeg + deltaDeg);
+          if (e.shiftKey) {
+            nextDeg = normalizeRotationDeg(Math.round(nextDeg / 15) * 15);
+          }
+          nextGrad = {
+            ...orig,
+            rotationDeg: nextDeg
           };
         } else {
-          // Dragging outer feather ring updates radial feather span & slider in sync
-          const dist = Math.hypot(p.x - drag.origGrad.center.x, p.y - drag.origGrad.center.y);
-          const nextFeather = Math.max(0, Math.min(100, Math.round(dist - drag.origGrad.radius)));
+          // Dragging outer feather pin/ring updates radial feather span & slider in sync
+          const dist = Math.hypot(localPt.x, localPt.y);
+          const k = Math.hypot(localPt.x / geom.rx, localPt.y / geom.ry);
+          const innerRayR = k > 1e-6 ? dist / k : Math.min(geom.rx, geom.ry);
+          const nextFeather = Math.max(0, Math.min(100, Math.round(dist - innerRayR)));
           editMaskFeatherRef.current = nextFeather;
           setEditMaskFeather(nextFeather);
-          nextGrad = { ...drag.origGrad, feather: nextFeather };
+          nextGrad = { ...orig, feather: nextFeather };
         }
+
         editRadialGradientRef.current = nextGrad;
         setEditRadialGradient(nextGrad);
         editMaskFullResDirtyRef.current = true;
@@ -10707,7 +11040,12 @@ export default function App() {
               cur.center,
               cur.radius,
               cur.feather,
-              Boolean(cur.inverted)
+              Boolean(cur.inverted),
+              {
+                radiusX: cur.radiusX,
+                radiusY: cur.radiusY,
+                rotationDeg: cur.rotationDeg
+              }
             );
             editMaskBaseBakedFeatherRef.current = cur.feather > 0;
             editMaskBoundsRef.current = res.nativeBounds;
@@ -11076,25 +11414,34 @@ export default function App() {
         editMaskDragRef.current = null;
         const cur = editRadialGradientRef.current;
         if (drag && cur && canvases) {
+          const geom = resolveRadialGeometry(cur);
           const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
           const res = applyRadialGradientToCanvas(
             bctx,
             canvases.base.width,
             canvases.base.height,
             cur.center,
-            cur.radius,
-            cur.feather,
-            Boolean(cur.inverted)
+            Math.max(geom.rx, geom.ry),
+            geom.feather,
+            Boolean(cur.inverted),
+            {
+              radiusX: geom.rx,
+              radiusY: geom.ry,
+              rotationDeg: geom.rotationDeg
+            }
           );
           pushEditMaskCommand({
             kind: "radialGradient",
             center: cur.center,
-            radius: cur.radius,
-            feather: cur.feather,
+            radius: Math.max(geom.rx, geom.ry),
+            radiusX: geom.rx,
+            radiusY: geom.ry,
+            rotationDeg: geom.rotationDeg,
+            feather: geom.feather,
             inverted: Boolean(cur.inverted)
           });
-          editMaskFeatherCommittedRef.current = cur.feather;
-          editMaskBaseBakedFeatherRef.current = cur.feather > 0;
+          editMaskFeatherCommittedRef.current = geom.feather;
+          editMaskBaseBakedFeatherRef.current = geom.feather > 0;
           editMaskProxyBaseSyncedRef.current = false;
           editMaskFullResDirtyRef.current = false;
           syncEditMaskOutput(0, res.nextBounds);
@@ -11543,6 +11890,7 @@ export default function App() {
       hasEditMask: hasEditMask && isDefaultAdj(adj),
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
       canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy,
+      hasLensBlurDraft: depthMapReady,
       hasColorAdjustments: !isDefaultAdj(adj),
       modifiedAdjustmentCount: changedAdjCount
     });
@@ -11577,6 +11925,15 @@ export default function App() {
     if (!pendingSwitch) return;
     const { targetTab, draft } = pendingSwitch;
     setPendingSwitch(null);
+    if (draft.kind === "lensBlur") {
+      void (async () => {
+        const committed = await commitLensBlurDraft();
+        if (committed) {
+          switchWorkspace(targetTab, { skipDraftCleanup: true });
+        }
+      })();
+      return;
+    }
     if (draft.kind === "comparison" || draft.kind === "cutout") {
       useResultAsInput();
     } else if (draft.kind === "crop") {
@@ -11610,6 +11967,7 @@ export default function App() {
     setEyedropperTarget(null);
     setPresetEditorMode(null);
     if (nextTab !== "edit") selectEditCompareMode("off");
+    if (nextTab !== "enhance") setLensBlurShowBefore(false);
 
     cancelPreviewFrame();
     clearEditPreviewCanvas();
@@ -11643,6 +12001,10 @@ export default function App() {
 
       if (workspace === "cutout" && nextTab !== "cutout" && cutoutActive) {
         clearCutoutState(true);
+      }
+
+      if (workspace === "enhance" && nextTab !== "enhance" && depthMapReady) {
+        clearLensBlurDraft();
       }
     }
 
@@ -14393,6 +14755,7 @@ export default function App() {
         }
 
         const depthArray = new Float32Array(res.depth);
+        releaseLensBlurExportCache();
         depthMapRef.current = {
           depth: depthArray,
           width: res.width,
@@ -14406,6 +14769,7 @@ export default function App() {
         const fg = findForegroundFocusPoint(depthArray, res.width, res.height);
         setLensBlurFocusPoint({ x: fg.x, y: fg.y });
         setLensBlurFocusDepth(Math.round(fg.depth * 100));
+        setLensBlurShowBefore(false);
         setDepthMapReady(true);
         setInferenceError(null);
         setModelCacheRefreshToken(t => t + 1);
@@ -14414,6 +14778,151 @@ export default function App() {
         setMessage("Depth map ready. Click anywhere on the canvas to shift focus, then apply Lens Blur.");
       }
     );
+  }
+
+  async function materializeFullResLensBlur(
+    statusMessage = "Rendering full-resolution Lens Blur…"
+  ): Promise<HTMLCanvasElement | null> {
+    const source = getCommittedCanvas();
+    const cachedDepth = depthMapRef.current;
+    if (!source || !fileName || !cachedDepth || cachedDepth.imageVersion !== sourceImageVersionRef.current) {
+      return null;
+    }
+
+    const params = {
+      aperturePct: lensBlurAperture,
+      focusDepthPct: lensBlurFocusDepth,
+      focusRangePct: lensBlurFocusRange,
+      bokehBoostPct: lensBlurBokehBoost
+    };
+    const activeDocId = docIdRef.current;
+    const startImageVersion = sourceImageVersionRef.current;
+    const cacheKey = buildLensBlurCacheKey(activeDocId, startImageVersion, params, lensBlurRefineVersion);
+
+    const existing = lensBlurExportCacheRef.current;
+    if (existing && existing.key === cacheKey && existing.canvas.width > 0 && existing.canvas.height > 0) {
+      setLensBlurExportCanvas(existing.canvas);
+      return existing.canvas;
+    }
+
+    if (busy) return null;
+
+    releaseLensBlurExportCache();
+    const requestId = ++lensBlurMaterializeSeqRef.current;
+    const startCancelEpoch = cancelEpochRef.current;
+
+    setInferenceError(null);
+    setBusy(true);
+    setStatus("running");
+    setProgress(null);
+    setMessage(statusMessage);
+
+    const w = source.width;
+    const h = source.height;
+    const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
+    const depthCopy = new Float32Array(cachedDepth.depth);
+    const activeRefine = lensBlurRefineMaskRef.current;
+    const refineCopy =
+      activeRefine &&
+      activeRefine.length === cachedDepth.width * cachedDepth.height &&
+      hasNonZeroRefinement(activeRefine)
+        ? new Float32Array(activeRefine)
+        : null;
+    const transferables: Transferable[] = [imgBuf, depthCopy.buffer];
+    if (refineCopy) {
+      transferables.push(refineCopy.buffer);
+    }
+    let materializedCanvas: HTMLCanvasElement | null = null;
+
+    await runSingleImageInference(
+      activeDocId,
+      {
+        operation: "enhance",
+        defaultEngine: "wasm",
+        handleAbort: true,
+        reportBannerError: true,
+        formatFailureMessage: detail => `Lens Blur failed: ${detail}`
+      },
+      async () => {
+        const res = await runWorkerTask(
+          {
+            type: "lensBlur",
+            width: w,
+            height: h,
+            imageRgba: imgBuf,
+            depthMap: depthCopy.buffer,
+            depthWidth: cachedDepth.width,
+            depthHeight: cachedDepth.height,
+            aperturePct: params.aperturePct,
+            focusDepthPct: params.focusDepthPct,
+            focusRangePct: params.focusRangePct,
+            bokehBoostPct: params.bokehBoostPct,
+            ...(refineCopy ? { refineMask: refineCopy.buffer } : {})
+          },
+          transferables
+        );
+        if (
+          docIdRef.current !== activeDocId ||
+          sourceImageVersionRef.current !== startImageVersion ||
+          lensBlurMaterializeSeqRef.current !== requestId ||
+          cancelEpochRef.current !== startCancelEpoch
+        ) {
+          return;
+        }
+
+        const outCanvas = document.createElement("canvas");
+        outCanvas.width = res.width;
+        outCanvas.height = res.height;
+        outCanvas
+          .getContext("2d")!
+          .putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+
+        lensBlurExportCacheRef.current = { canvas: outCanvas, key: cacheKey };
+        setLensBlurExportCanvas(outCanvas);
+        setStatus("ready");
+        setProgress(null);
+        setMessage("Full-resolution Lens Blur ready.");
+        materializedCanvas = outCanvas;
+      }
+    );
+
+    return materializedCanvas;
+  }
+
+  async function handleOpenLensBlurExport() {
+    const outCanvas = await materializeFullResLensBlur("Rendering full-resolution Lens Blur for export…");
+    if (!outCanvas) return;
+    setLensBlurExportCanvas(outCanvas);
+    setShowExport(true);
+  }
+  handleOpenLensBlurExportRef.current = handleOpenLensBlurExport;
+
+  async function commitLensBlurDraft(): Promise<boolean> {
+    const outCanvas = await materializeFullResLensBlur("Applying full-resolution Lens Blur (Depth)…");
+    if (!outCanvas) return false;
+    // Detach ownership from the export cache before pushDocumentState invalidates caches.
+    if (lensBlurExportCacheRef.current?.canvas === outCanvas) {
+      lensBlurExportCacheRef.current = null;
+    }
+    setLensBlurExportCanvas(null);
+    pushDocumentState(
+      outCanvas,
+      { id: String(Date.now()), kind: "enhance", label: "Lens Blur (Depth)", scale: 1 },
+      undefined,
+      undefined,
+      { preserveViewport: true }
+    );
+    setMessage("Lens Blur (Depth) committed to document history.");
+    return true;
+  }
+
+  function handleResetLensBlur() {
+    setLensBlurAperture(DEFAULT_LENS_BLUR_PARAMS.aperturePct);
+    setLensBlurFocusDepth(DEFAULT_LENS_BLUR_PARAMS.focusDepthPct);
+    setLensBlurFocusRange(DEFAULT_LENS_BLUR_PARAMS.focusRangePct);
+    setLensBlurBokehBoost(DEFAULT_LENS_BLUR_PARAMS.bokehBoostPct);
+    setLensBlurFocusPoint(null);
+    setLensBlurShowDepthMap(false);
   }
 
   async function enhance(overrides?: { engine?: Engine }) {
@@ -15134,9 +15643,10 @@ export default function App() {
         hasRedactDraft: redactRegions.length > 0,
         hasOverlayDraft: overlayItems.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
-        hasCutoutDraft: cutoutActive
+        hasCutoutDraft: cutoutActive,
+        hasLensBlurDraft: depthMapReady
       }),
-    [fileName, adj, hasEditMask, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, overlayItems.length, expandLeft, expandRight, expandTop, expandBottom, cutoutActive]
+    [fileName, adj, hasEditMask, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, overlayItems.length, expandLeft, expandRight, expandTop, expandBottom, cutoutActive, depthMapReady]
   );
 
   const hasUnsavedChanges = useMemo(
@@ -15153,6 +15663,7 @@ export default function App() {
         hasOverlayDraft: overlayItems.length > 0,
         hasOutpaintDraft: expandLeft + expandRight + expandTop + expandBottom > 0,
         hasCutoutDraft: cutoutActive,
+        hasLensBlurDraft: depthMapReady,
         busy,
         batchRunning,
         importingArchive,
@@ -15176,6 +15687,7 @@ export default function App() {
       expandTop,
       expandBottom,
       cutoutActive,
+      depthMapReady,
       busy,
       batchRunning,
       importingArchive,
@@ -15269,6 +15781,9 @@ export default function App() {
     if (showResult && resultCanvasRef.current) {
       return resultCanvasRef.current;
     }
+    if (showExport && hasLensBlurPreview && !lensBlurShowBefore && lensBlurExportCanvas) {
+      return lensBlurExportCanvas;
+    }
     if (showExport && hasLiveEditOutput) {
       return buildLiveEditExportCanvas();
     }
@@ -15279,6 +15794,9 @@ export default function App() {
     cutoutActive,
     showResult,
     showExport,
+    hasLensBlurPreview,
+    lensBlurShowBefore,
+    lensBlurExportCanvas,
     hasLiveEditOutput,
     docVersion,
     maskVersion,
@@ -15804,6 +16322,69 @@ export default function App() {
     };
   }, [mobileToolbarMenuOpen]);
 
+  useEffect(() => {
+    if (!secondaryToolbarMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (secondaryToolbarMenuRef.current && !secondaryToolbarMenuRef.current.contains(event.target as Node)) {
+        setSecondaryToolbarMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSecondaryToolbarMenuOpen(false);
+        secondaryToolbarTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [secondaryToolbarMenuOpen]);
+
+  const updateNavScrollState = useCallback(() => {
+    const el = navTabsRef.current;
+    if (!el) return;
+    const next = computeHorizontalScrollCueState({
+      scrollLeft: el.scrollLeft,
+      clientWidth: el.clientWidth,
+      scrollWidth: el.scrollWidth
+    });
+    setNavScrollState(prev =>
+      prev.canScrollLeft === next.canScrollLeft && prev.canScrollRight === next.canScrollRight
+        ? prev
+        : next
+    );
+  }, []);
+
+  useEffect(() => {
+    const el = navTabsRef.current;
+    if (!el) return;
+    updateNavScrollState();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(updateNavScrollState);
+      observer.observe(el);
+    }
+    window.addEventListener("resize", updateNavScrollState);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", updateNavScrollState);
+    };
+  }, [updateNavScrollState]);
+
+  useEffect(() => {
+    const el = navTabsRef.current;
+    if (!el) return;
+    if (el.scrollWidth > el.clientWidth + 2) {
+      const activeBtn = el.querySelector<HTMLButtonElement>(".nav-tab.active");
+      activeBtn?.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "center" });
+    }
+    updateNavScrollState();
+  }, [workspace, updateNavScrollState]);
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -15820,28 +16401,58 @@ export default function App() {
             <span aria-hidden="true">LOCAL IMAGE EDITOR · ON-DEVICE AI</span>
           </div>
         </button>
-        <nav className="nav-tabs" aria-label="Workspace modes">
-          {(["restore", "edit", "expand", "enhance", "cutout", "generate", "batch", "collage"] as WorkspaceTab[]).map(tab => {
-            const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;
-            return (
-              <button
-                key={tab}
-                className={`nav-tab ${workspace === tab ? "active" : ""}`}
-                onClick={() => requestWorkspaceSwitch(tab)}
-                disabled={anyBusy}
-                title={showEditPendingDot ? "Edit (unapplied Color & Tone adjustments)" : undefined}
-              >
-                {getWorkspaceTabLabel(tab)}
-                {showEditPendingDot && (
-                  <>
-                    <span className="nav-tab-dot" aria-hidden="true" />
-                    <span className="sr-only"> (unapplied adjustments)</span>
-                  </>
-                )}
-              </button>
-            );
-          })}
-        </nav>
+        <div
+          className="nav-tabs-wrap"
+          data-scroll-left={navScrollState.canScrollLeft ? "true" : "false"}
+          data-scroll-right={navScrollState.canScrollRight ? "true" : "false"}
+        >
+          <nav
+            ref={navTabsRef}
+            className="nav-tabs"
+            aria-label="Workspace modes"
+            onScroll={updateNavScrollState}
+          >
+            {(["restore", "edit", "expand", "enhance", "cutout", "generate", "batch", "collage"] as WorkspaceTab[]).map(tab => {
+              const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;
+              return (
+                <button
+                  key={tab}
+                  className={`nav-tab ${workspace === tab ? "active" : ""}`}
+                  onClick={() => requestWorkspaceSwitch(tab)}
+                  onFocus={event => {
+                    const nav = navTabsRef.current;
+                    if (nav && nav.scrollWidth > nav.clientWidth + 2) {
+                      event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+                      updateNavScrollState();
+                    }
+                  }}
+                  disabled={anyBusy}
+                  title={showEditPendingDot ? "Edit (unapplied Color & Tone adjustments)" : undefined}
+                >
+                  {getWorkspaceTabLabel(tab)}
+                  {showEditPendingDot && (
+                    <>
+                      <span className="nav-tab-dot" aria-hidden="true" />
+                      <span className="sr-only"> (unapplied adjustments)</span>
+                    </>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+          <span
+            className={`nav-tabs-fade nav-tabs-fade--left${navScrollState.canScrollLeft ? " visible" : ""}`}
+            aria-hidden="true"
+          >
+            ‹
+          </span>
+          <span
+            className={`nav-tabs-fade nav-tabs-fade--right${navScrollState.canScrollRight ? " visible" : ""}`}
+            aria-hidden="true"
+          >
+            ›
+          </span>
+        </div>
         <div className="topbar-right">
           {(() => {
             const helpHint = formatCharacterShortcutHint("?", singleKeyShortcutMode);
@@ -16123,7 +16734,7 @@ export default function App() {
               <HiddenFileInput
                 ref={collageFileRef}
                 multiple
-                accept="image/png,image/jpeg,image/webp,image/bmp"
+                accept={SUPPORTED_RASTER_IMAGE_ACCEPT}
                 onChange={e => {
                   if (e.target.files && e.target.files.length > 0) {
                     void addCollageFiles(e.target.files);
@@ -16137,18 +16748,86 @@ export default function App() {
                     ? `${collageItems.length} / ${COLLAGE_MAX_IMAGES} ${collageItems.length === 1 ? "image" : "images"} in collage`
                     : "Add 2 to 16 images"}
                 </strong>
-                <span>PNG · JPG · WEBP · 100% Local</span>
+                <span>PNG · JPG · WEBP · BMP · RAW · TIFF · SVG · 100% Local</span>
               </div>
             </div>
           ) : (
             <div className="file-control">
               <button className="primary toolbar-open-btn" onClick={() => fileRef.current?.click()} disabled={busy}>＋ Open image</button>
-              <button className="subtle toolbar-desktop-only" onClick={() => void handlePasteImage()} disabled={busy} title={`Paste image from clipboard (${primaryMod}+V)`}>Paste</button>
+              <div className="toolbar-secondary-wrap toolbar-desktop-only" ref={secondaryToolbarMenuRef}>
+                <button
+                  ref={secondaryToolbarTriggerRef}
+                  type="button"
+                  className={`subtle small-btn toolbar-secondary-btn${secondaryToolbarMenuOpen ? " active" : ""}`}
+                  aria-haspopup="menu"
+                  aria-expanded={secondaryToolbarMenuOpen}
+                  aria-controls="toolbar-secondary-menu"
+                  title="Paste image, Add to Batch, or Add to Collage"
+                  onClick={() => setSecondaryToolbarMenuOpen(open => !open)}
+                >
+                  <span>More</span>
+                  <span className="toolbar-secondary-caret" aria-hidden="true">▾</span>
+                </button>
+                {secondaryToolbarMenuOpen && (
+                  <div
+                    id="toolbar-secondary-menu"
+                    className="toolbar-overflow-menu toolbar-secondary-menu"
+                    role="menu"
+                    aria-label="More file actions"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="toolbar-overflow-item"
+                      disabled={busy}
+                      title={`Paste image from clipboard (${primaryMod}+V)`}
+                      onClick={() => {
+                        setSecondaryToolbarMenuOpen(false);
+                        void handlePasteImage();
+                      }}
+                    >
+                      <span>Paste image</span>
+                      <span className="toolbar-menu-kbd" aria-hidden="true">{primaryMod}+V</span>
+                    </button>
+                    {fileName && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={busy || batchRunning || addingToBatch}
+                          title="Append current Studio image to the batch queue"
+                          onClick={() => {
+                            setSecondaryToolbarMenuOpen(false);
+                            void handleAddStudioToBatch();
+                          }}
+                        >
+                          <span>Add to Batch</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-overflow-item"
+                          disabled={busy || addingToCollage || collageItems.length >= COLLAGE_MAX_IMAGES}
+                          title="Append current Studio canvas to the Collage tray"
+                          onClick={() => {
+                            setSecondaryToolbarMenuOpen(false);
+                            void handleAddStudioToCollage();
+                          }}
+                        >
+                          <span>Add to Collage</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+              <button className="subtle toolbar-desktop-only toolbar-wide-only" onClick={() => void handlePasteImage()} disabled={busy} title={`Paste image from clipboard (${primaryMod}+V)`}>Paste</button>
               {fileName && (
                 <>
                   <button
                     type="button"
-                    className="subtle toolbar-desktop-only"
+                    className="subtle toolbar-desktop-only toolbar-wide-only"
                     onClick={() => void handleAddStudioToBatch()}
                     disabled={busy || batchRunning || addingToBatch}
                     title="Append current Studio image to the batch queue"
@@ -16157,7 +16836,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    className="subtle toolbar-desktop-only"
+                    className="subtle toolbar-desktop-only toolbar-wide-only"
                     onClick={() => void handleAddStudioToCollage()}
                     disabled={busy || addingToCollage || collageItems.length >= COLLAGE_MAX_IMAGES}
                     title="Append current Studio canvas to the Collage tray"
@@ -16224,7 +16903,7 @@ export default function App() {
                       <button
                         ref={metadataTriggerRef}
                         type="button"
-                        className={`metadata-trigger-btn${showMetadataInspector ? " active" : ""}`}
+                        className={`metadata-trigger-btn toolbar-desktop-only${showMetadataInspector ? " active" : ""}`}
                         aria-expanded={showMetadataInspector}
                         aria-controls="metadata-inspector-popover"
                         aria-label="Inspect image metadata"
@@ -16410,6 +17089,23 @@ export default function App() {
                         </button>
                       </>
                     )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="toolbar-overflow-item"
+                      disabled={!fileName}
+                      onClick={() => {
+                        setMobileToolbarMenuOpen(false);
+                        setShowMetadataInspector(true);
+                      }}
+                    >
+                      <span className="toolbar-overflow-item-label">
+                        {sourceMetadata?.summary.hasGps && (
+                          <span className="metadata-trigger-dot" aria-hidden="true" />
+                        )}
+                        Metadata
+                      </span>
+                    </button>
                     <button
                       type="button"
                       role="menuitem"
@@ -16764,23 +17460,30 @@ export default function App() {
           />
         )}
 
-        {workspace === "generate" && (
-          <GenerateWorkspace
-            defaultEngine={engine}
-            refreshToken={generateCacheRefreshToken}
-            externalBusy={anyBusy}
-            onDownloadModel={downloadModel}
-            onCancelDownload={cancelModelDownload}
-            onModelCacheUpdated={() => {
-              setModelCacheRefreshToken(t => t + 1);
-              setGenerateCacheRefreshToken(t => t + 1);
-            }}
-            onHandoffToWorkspace={(file, targetTab) => {
-              if (openImage(file, false, targetTab)) {
-                applyWorkspaceHandoffTarget(targetTab);
-              }
-            }}
-          />
+        {(generateVisited || workspace === "generate") && (
+          <div
+            className="generate-workspace-host"
+            data-testid="generate-workspace-host"
+            style={{ display: workspace === "generate" ? "contents" : "none" }}
+            inert={workspace !== "generate" || showProjectsDrawer}
+          >
+            <GenerateWorkspace
+              defaultEngine={engine}
+              refreshToken={generateCacheRefreshToken}
+              externalBusy={anyBusy}
+              onDownloadModel={downloadModel}
+              onCancelDownload={cancelModelDownload}
+              onModelCacheUpdated={() => {
+                setModelCacheRefreshToken(t => t + 1);
+                setGenerateCacheRefreshToken(t => t + 1);
+              }}
+              onHandoffToWorkspace={(file, targetTab) => {
+                if (openImage(file, false, targetTab)) {
+                  applyWorkspaceHandoffTarget(targetTab);
+                }
+              }}
+            />
+          </div>
         )}
 
         {/* Main Studio Grid: Canvas (left) + Inspector Sidebar (right) — kept mounted to preserve single-image refs */}
@@ -16804,8 +17507,12 @@ export default function App() {
                     ? "EDIT · SPLIT"
                     : workspace === "edit" && editCompareMode === "side"
                     ? "EDIT · SIDE-BY-SIDE"
+                    : hasLensBlurPreview && lensBlurShowBefore
+                    ? "ENHANCE · BEFORE"
                     : workspace === "cutout"
                     ? "CUTOUT · PREVIEW"
+                    : canEditMask && editMaskTool
+                    ? `${getWorkspaceTabLabel(workspace).toUpperCase()} · ${editMaskTool.toUpperCase()}`
                     : `${getWorkspaceTabLabel(workspace).toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool === "dustScratch" ? "DUST & SCRATCHES" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
@@ -16873,6 +17580,29 @@ export default function App() {
                           {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
                         </button>
                       </div>
+                    );
+                  })()}
+                  {hasLensBlurPreview && fileName && !showResult && (() => {
+                    const beforeAfterHint = formatCharacterShortcutHint("\\", singleKeyShortcutMode);
+                    return (
+                      <button
+                        type="button"
+                        className={`subtle small-btn header-toggle-btn ${lensBlurShowBefore ? "active" : ""}`}
+                        aria-pressed={lensBlurShowBefore}
+                        onClick={() => setLensBlurShowBefore(v => !v)}
+                        disabled={busy}
+                        title={
+                          beforeAfterHint
+                            ? `Toggle between original committed image and live preview (${beforeAfterHint})`
+                            : "Toggle between original committed image and live preview"
+                        }
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
+                        </svg>
+                        Before / After
+                        {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
+                      </button>
                     );
                   })()}
                   {workspace === "cutout" && cutoutActive && !showResult && (
@@ -17045,7 +17775,7 @@ export default function App() {
                         ref={previewCanvas}
                         className="preview-canvas"
                         style={{
-                          display: hasEditPreview || hasLensBlurPreview ? "block" : "none",
+                          display: hasEditPreview || (hasLensBlurPreview && !lensBlurShowBefore) ? "block" : "none",
                           clipPath: isEditSplitActive ? `inset(0 0 0 ${editSplit}%)` : undefined
                         }}
                       />
@@ -18453,7 +19183,7 @@ export default function App() {
                 )}
                 </div>
 
-                <div className="insp-actions">
+                <InspectorActions>
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : isRetouchEditorTool(tool) ? (
@@ -18470,7 +19200,7 @@ export default function App() {
                       </button>
                     </>
                   )}
-                </div>
+                </InspectorActions>
               </>
             )}
 
@@ -19506,6 +20236,29 @@ export default function App() {
                                 onBlur={commitEditMaskFeather}
                               />
                             </label>
+
+                            {editMaskTool === "radial" && (() => {
+                              const rawDeg = editRadialGradient?.rotationDeg ?? 0;
+                              const roundedDeg = Math.round(rawDeg);
+                              const displayDeg = Object.is(roundedDeg, -0) ? 0 : roundedDeg;
+                              const isRotated = Math.abs(rawDeg) >= 0.01;
+                              return (
+                                <div className="local-mask-angle-row" aria-label="Radial mask rotation angle">
+                                  <span className="local-mask-angle-label">Angle</span>
+                                  <span className={`local-mask-angle-value ${isRotated ? "changed" : ""}`}>
+                                    {displayDeg}&deg;
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="local-mask-btn local-mask-angle-reset"
+                                    disabled={!fileName || busy || !editRadialGradient || !isRotated}
+                                    onClick={resetEditRadialRotation}
+                                  >
+                                    Reset
+                                  </button>
+                                </div>
+                              );
+                            })()}
 
                             <div className="local-mask-actions">
                               <button
@@ -20583,7 +21336,7 @@ export default function App() {
                 </div>
                 </div>
                 {showEditColorChrome && (
-                  <div className="insp-actions edit-insp-actions">
+                  <InspectorActions className="edit-insp-actions">
                     {hasUncommittedAdj && (
                       <div className="edit-unsaved-status" role="status" aria-live="polite">
                         <span className="edit-unsaved-dot" aria-hidden="true" />
@@ -20611,7 +21364,7 @@ export default function App() {
                         Apply
                       </button>
                     </div>
-                  </div>
+                  </InspectorActions>
                 )}
               </>
             )}
@@ -20705,7 +21458,7 @@ export default function App() {
                 </div>
                 </div>
 
-                <div className="insp-actions">
+                <InspectorActions>
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : (
@@ -20720,7 +21473,7 @@ export default function App() {
                       </button>
                     </>
                   )}
-                </div>
+                </InspectorActions>
               </>
               );
             })()}
@@ -20821,7 +21574,7 @@ export default function App() {
                                   step={1}
                                   value={upscaleCustomWidthDraft}
                                   disabled={!fileName || busy}
-                                  aria-label="Custom output width in pixels"
+                                  aria-label="Custom output width (px)"
                                   onChange={e => setUpscaleCustomWidthDraft(e.target.value)}
                                   onBlur={() => setUpscaleCustomWidthDraft(String(upscalePlan.targetWidth))}
                                 />
@@ -20918,6 +21671,18 @@ export default function App() {
                               onChange={e => setLensBlurBokehBoost(Number(e.target.value))}
                             />
                           </label>
+                          <div className="face-picker-mode-head">
+                            <span className="lens-blur-section-title">Lens Controls</span>
+                            <button
+                              type="button"
+                              className="subtle small-btn"
+                              onClick={handleResetLensBlur}
+                              disabled={!fileName || busy}
+                              title="Reset Lens Blur sliders and focus point without clearing the cached depth map"
+                            >
+                              Reset
+                            </button>
+                          </div>
                           <div className="lens-blur-toggle-row">
                             <div className="lens-blur-toggle-copy">
                               <span className="lens-blur-toggle-title">Visualize Depth</span>
@@ -21292,7 +22057,7 @@ export default function App() {
                 </div>
                 </div>
 
-                <div className="insp-actions">
+                <InspectorActions>
                   {busy ? (
                     <button className="subtle full-btn" onClick={cancelInference}>✕ Cancel</button>
                   ) : enhanceMode === "lens_blur" && !depthMapReady ? (
@@ -21355,7 +22120,7 @@ export default function App() {
                       </button>
                     </>
                   )}
-                </div>
+                </InspectorActions>
               </>
             )}
 
@@ -21768,7 +22533,7 @@ export default function App() {
                         <span>Bokeh blur <b>{cutoutBlurRadius}px</b></span>
                         <input
                           type="range"
-                          aria-label="Blur original radius"
+                          aria-label="Bokeh blur radius"
                           min={2}
                           max={40}
                           value={cutoutBlurRadius}
@@ -21896,7 +22661,7 @@ export default function App() {
                             <span>Offset X <b>{ox > 0 ? `+${ox}` : ox}px</b></span>
                             <input
                               type="range"
-                              aria-label="Subject X offset"
+                              aria-label="Subject Offset X"
                               min={-maxOffX}
                               max={maxOffX}
                               value={Math.max(-maxOffX, Math.min(maxOffX, ox))}
@@ -21911,7 +22676,7 @@ export default function App() {
                             <span>Offset Y <b>{oy > 0 ? `+${oy}` : oy}px</b></span>
                             <input
                               type="range"
-                              aria-label="Subject Y offset"
+                              aria-label="Subject Offset Y"
                               min={-maxOffY}
                               max={maxOffY}
                               value={Math.max(-maxOffY, Math.min(maxOffY, oy))}
@@ -22148,7 +22913,7 @@ export default function App() {
                               <span>Offset X <b>{cutoutShadowOffsetX}px</b></span>
                               <input
                                 type="range"
-                                aria-label="Drop shadow X offset"
+                                aria-label="Drop shadow Offset X"
                                 min={-48}
                                 max={48}
                                 value={cutoutShadowOffsetX}
@@ -22160,7 +22925,7 @@ export default function App() {
                               <span>Offset Y <b>{cutoutShadowOffsetY}px</b></span>
                               <input
                                 type="range"
-                                aria-label="Drop shadow Y offset"
+                                aria-label="Drop shadow Offset Y"
                                 min={-48}
                                 max={48}
                                 value={cutoutShadowOffsetY}
@@ -22401,7 +23166,7 @@ export default function App() {
                 )}
                 </div>
 
-                <div className="insp-actions">
+                <InspectorActions>
                   {cutoutActive && !showResult && (
                     <div className="cutout-action-row">
                       <button
@@ -22435,7 +23200,7 @@ export default function App() {
                       </button>
                     </>
                   )}
-                </div>
+                </InspectorActions>
               </>
             )}
           </aside>
@@ -22547,7 +23312,8 @@ export default function App() {
       {((!showStatusLine && statusToast) ||
         (deletedProjectUndo && !showProjectsDrawer) ||
         Boolean(discardedBranchTip) ||
-        (batchRemoveUndo && workspace === "batch")) && (
+        (batchRemoveUndo && workspace === "batch") ||
+        (collageClearUndo && workspace === "collage")) && (
         <div className="toast-stack">
           {discardedBranchTip && (
             <div
@@ -22627,6 +23393,41 @@ export default function App() {
               </div>
             </div>
           )}
+          {collageClearUndo && workspace === "collage" && (
+            <div
+              className="undo-toast batch-undo-toast"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              <div className="undo-toast-body">
+                <div className="undo-toast-msg">
+                  <span className="batch-undo-icon" aria-hidden="true">i</span>
+                  <span className="undo-toast-name">
+                    Cleared {collageClearUndo.count}{" "}
+                    {collageClearUndo.count === 1 ? "photo" : "photos"} from Collage
+                  </span>
+                </div>
+                <div className="undo-toast-actions">
+                  <button
+                    type="button"
+                    className="undo-toast-btn"
+                    onClick={undoClearCollageItems}
+                  >
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    className="status-toast-close"
+                    aria-label="Dismiss notification"
+                    onClick={dismissCollageClearUndo}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
           {deletedProjectUndo && !showProjectsDrawer && (
             <div
               className="undo-toast"
@@ -22690,6 +23491,7 @@ export default function App() {
             onMetadataPolicyChange={setMetadataPolicy}
             onClose={() => {
               setShowExport(false);
+              releaseLensBlurExportCache();
               setCollageExportCanvas(prev => {
                 if (prev) releaseCanvas(prev);
                 return null;

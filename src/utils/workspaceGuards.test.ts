@@ -48,10 +48,11 @@ describe("workspaceGuards", () => {
         hasAnnotateDraft: true,
         hasRedactDraft: true,
         hasOutpaintDraft: true,
-        hasCutoutDraft: true
+        hasCutoutDraft: true,
+        hasLensBlurDraft: true
       });
-      expect(drafts).toEqual(["edit", "crop", "text", "annotate", "redact", "outpaint", "cutout"]);
-      expect(formatDraftList(drafts)).toBe("Edit, Crop, Text, Annotate, Redact, Outpaint, and Cutout");
+      expect(drafts).toEqual(["edit", "crop", "text", "annotate", "redact", "outpaint", "cutout", "lensBlur"]);
+      expect(formatDraftList(drafts)).toBe("Edit, Crop, Text, Annotate, Redact, Outpaint, Cutout, and Lens Blur");
     });
 
     it("identifies whether drafts are synchronously committable", () => {
@@ -62,6 +63,7 @@ describe("workspaceGuards", () => {
       expect(hasCommittableDrafts(["edit", "editMask"])).toBe(true);
       expect(hasCommittableDrafts(["annotate"])).toBe(true);
       expect(hasCommittableDrafts(["redact"])).toBe(true);
+      expect(hasCommittableDrafts(["lensBlur"])).toBe(true);
       expect(hasCommittableDrafts(["outpaint", "crop"])).toBe(true);
     });
 
@@ -118,6 +120,7 @@ describe("workspaceGuards", () => {
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasRedactDraft: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasOutpaintDraft: true })).toBe(true);
       expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasCutoutDraft: true })).toBe(true);
+      expect(computeHasUnsavedChanges({ ...BASE_SAVED_INPUT, hasLensBlurDraft: true })).toBe(true);
     });
   });
 

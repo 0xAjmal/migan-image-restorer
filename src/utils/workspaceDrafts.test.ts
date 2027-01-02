@@ -59,6 +59,39 @@ describe("inspectWorkspaceDraft", () => {
     expect(draft?.canApply).toBe(true);
   });
 
+  it("detects active Enhance Lens Blur depth session with Apply & switch enabled", () => {
+    const draft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "enhance",
+        hasLensBlurDraft: true
+      })
+    );
+    expect(draft).not.toBeNull();
+    expect(draft?.kind).toBe("lensBlur");
+    expect(draft?.canApply).toBe(true);
+
+    // Non-enhance workspaces ignore hasLensBlurDraft
+    expect(
+      inspectWorkspaceDraft(
+        baseInput({
+          workspace: "edit",
+          hasLensBlurDraft: true
+        })
+      )
+    ).toBeNull();
+
+    // Comparison preview takes precedence over Lens Blur draft
+    const comparisonDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "enhance",
+        showResult: true,
+        comparisonSource: "enhance",
+        hasLensBlurDraft: true
+      })
+    );
+    expect(comparisonDraft?.kind).toBe("comparison");
+  });
+
   it("detects active Crop selection with Apply & switch enabled", () => {
     const draft = inspectWorkspaceDraft(
       baseInput({
