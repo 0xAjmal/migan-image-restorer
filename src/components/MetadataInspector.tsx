@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { ExportFormat } from "../utils/exportImage";
+import {
+  getExportFormatCapabilities,
+  isEmbeddedMetadataSupported
+} from "../utils/exportValidation";
 import type { ExtractedMetadata, MetadataPolicy } from "../utils/imageMetadata";
 
 interface MetadataInspectorProps {
@@ -20,12 +24,14 @@ function formatPrintResolutionValue(
   policy: MetadataPolicy | undefined,
   hasExif: boolean
 ): string {
-  if (format === "image/jpeg") return `${dpi} DPI (JFIF)`;
-  if (format === "image/png") return `${dpi} DPI (pHYs)`;
-  if (format === "image/webp") {
+  if (!format) return `${dpi} DPI`;
+  const { printDpiHeader } = getExportFormatCapabilities(format);
+  if (printDpiHeader === "jfif") return `${dpi} DPI (JFIF)`;
+  if (printDpiHeader === "phys") return `${dpi} DPI (pHYs)`;
+  if (printDpiHeader === "exif_optional") {
     return policy !== "strip_all" && hasExif ? `${dpi} DPI (EXIF)` : `${dpi} DPI (no native header)`;
   }
-  return `${dpi} DPI`;
+  return `${dpi} DPI (no DPI header)`;
 }
 
 export function MetadataInspector({
@@ -61,11 +67,12 @@ export function MetadataInspector({
         summary.hasXmp)
   );
 
+  const embeddedMetadataSupported = format ? isEmbeddedMetadataSupported(format) : true;
   let locationText = "No GPS data";
   let locationTone: "muted" | "warn" = "muted";
   if (summary?.hasGps) {
     locationTone = "warn";
-    if (policy === "strip_gps" || policy === "strip_all") {
+    if (!embeddedMetadataSupported || policy === "strip_gps" || policy === "strip_all") {
       locationText = "GPS detected (will be stripped)";
     } else if (policy === "preserve_all") {
       locationText = "GPS detected (will be preserved)";

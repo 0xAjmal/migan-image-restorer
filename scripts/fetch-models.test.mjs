@@ -96,7 +96,50 @@ describe("fetchModels", () => {
     await expect(stat(path.join(outDir, "missing.onnx"))).rejects.toThrow();
   });
 
-  it("skips remoteOnly models without fetching and deletes any stale local file", async () => {
+  it("downloads and verifies every asset in a multi-asset bundle entry", async () => {
+    const dir = await makeTempDir();
+    const graphPayload = Buffer.from("graph-bytes");
+    const vocabPayload = Buffer.from('{"vocab":true}');
+    const graphDigest = createHash("sha256").update(graphPayload).digest("hex");
+    const vocabDigest = createHash("sha256").update(vocabPayload).digest("hex");
+
+    const manifestPath = path.join(dir, "manifest.json");
+    const outDir = path.join(dir, "public", "models");
+    await writeFile(
+      manifestPath,
+      JSON.stringify({
+        bundleModel: {
+          assets: [
+            {
+              localFile: "bundle.onnx",
+              url: "https://example.com/bundle.onnx",
+              sha256: graphDigest
+            },
+            {
+              localFile: "bundle_vocab.json",
+              url: "https://example.com/bundle_vocab.json",
+              sha256: vocabDigest
+            }
+          ]
+        }
+      })
+    );
+
+    const fetchImpl = vi.fn(async (url) => {
+      if (url.endsWith("bundle.onnx")) {
+        return new Response(graphPayload, { status: 200 });
+      }
+      return new Response(vocabPayload, { status: 200 });
+    });
+
+    await fetchModels({ manifestPath, outDir, fetchImpl });
+
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect((await readFile(path.join(outDir, "bundle.onnx"))).equals(graphPayload)).toBe(true);
+    expect((await readFile(path.join(outDir, "bundle_vocab.json"))).equals(vocabPayload)).toBe(true);
+  });
+
+  it("skips remoteOnly models and bundles without fetching and deletes any stale local files", async () => {
     const dir = await makeTempDir();
     const payload = Buffer.from("bundled-model-payload");
     const digest = createHash("sha256").update(payload).digest("hex");
@@ -105,7 +148,9 @@ describe("fetchModels", () => {
     const outDir = path.join(dir, "public", "models");
     await mkdir(outDir, { recursive: true });
     const stalePath = path.join(outDir, "remote-only.onnx");
+    const staleBundlePath = path.join(outDir, "remote-bundle.onnx");
     await writeFile(stalePath, Buffer.from("stale-local-copy"));
+    await writeFile(staleBundlePath, Buffer.from("stale-bundle-copy"));
 
     await writeFile(
       manifestPath,
@@ -115,6 +160,16 @@ describe("fetchModels", () => {
           url: "https://example.com/remote-only.onnx",
           sha256: "b".repeat(64),
           remoteOnly: true
+        },
+        remoteBundle: {
+          remoteOnly: true,
+          assets: [
+            {
+              localFile: "remote-bundle.onnx",
+              url: "https://example.com/remote-bundle.onnx",
+              sha256: "c".repeat(64)
+            }
+          ]
         },
         bundledModel: {
           localFile: "bundled.onnx",
@@ -131,6 +186,7 @@ describe("fetchModels", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(fetchImpl).toHaveBeenCalledWith("https://example.com/bundled.onnx");
     await expect(stat(stalePath)).rejects.toThrow();
+    await expect(stat(staleBundlePath)).rejects.toThrow();
     const written = await readFile(path.join(outDir, "bundled.onnx"));
     expect(written.equals(payload)).toBe(true);
   });
