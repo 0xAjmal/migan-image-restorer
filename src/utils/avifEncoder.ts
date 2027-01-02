@@ -1,3 +1,5 @@
+import { createAbortError } from "./abortError";
+
 export type AvifEncodingSpeed = "fast" | "balanced" | "smallest";
 export type AvifEncoderBackend = "native" | "wasm";
 
@@ -28,15 +30,6 @@ export type AvifWorkerEncodeFn = (params: AvifWorkerEncodeParams) => Promise<Blo
 let nativeSupportPromise: Promise<boolean> | null = null;
 let cachedNativeSupport: boolean | null = null;
 let workerEncodeOverride: AvifWorkerEncodeFn | null = null;
-
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
-}
 
 function encodeCanvasNative(
   canvas: HTMLCanvasElement,
