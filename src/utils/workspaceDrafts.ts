@@ -314,3 +314,89 @@ export function getWorkspaceReadyMessage(
       return "Cutout ready. Run Remove background to extract the subject.";
   }
 }
+
+export interface EditDraftDiscardHandlers {
+  hasAnnotate: boolean;
+  resetAnnotate: () => void;
+  hasRedact: boolean;
+  resetRedact: () => void;
+  hasOverlay: boolean;
+  cancelOverlay: () => void;
+  hasEditMask?: boolean;
+  clearEditMask?: () => void;
+}
+
+/**
+ * Shared Edit draft discard helper invoked on workspace switch when draft
+ * cleanup is not skipped, ensuring Annotate, Redact, Overlay, and local Edit
+ * mask stages all release their state and resources consistently.
+ */
+export function discardEditDraftStages(handlers: EditDraftDiscardHandlers): void {
+  if (handlers.hasAnnotate) {
+    handlers.resetAnnotate();
+  }
+  if (handlers.hasRedact) {
+    handlers.resetRedact();
+  }
+  if (handlers.hasOverlay) {
+    handlers.cancelOverlay();
+  }
+  if (handlers.hasEditMask && handlers.clearEditMask) {
+    handlers.clearEditMask();
+  }
+}
+
+export interface ApplyDraftHandlers {
+  applyComparisonOrCutout: () => void | boolean | Promise<void | boolean>;
+  applyLensBlur: () => boolean | Promise<boolean>;
+  applyCrop: () => void | boolean | Promise<void | boolean>;
+  applyGeometry: () => boolean | Promise<boolean>;
+  applyText: () => void | boolean | Promise<void | boolean>;
+  applyAnnotate: () => void | boolean | Promise<void | boolean>;
+  applyRedact: () => void | boolean | Promise<void | boolean>;
+  applyOverlay: () => boolean | Promise<boolean>;
+  applySegment: () => void | boolean | Promise<void | boolean>;
+  applyColor: () => boolean | Promise<boolean>;
+}
+
+/**
+ * Awaits the active draft commit before invoking `onSwitch`. Aborts the
+ * workspace switch and returns `false` if an async commit returns `false` or throws.
+ */
+export async function executeApplyAndSwitch(
+  draftKind: WorkspaceDraftKind,
+  handlers: ApplyDraftHandlers,
+  onSwitch: () => void
+): Promise<boolean> {
+  let applied: void | boolean = true;
+  try {
+    if (draftKind === "comparison" || draftKind === "cutout") {
+      applied = await handlers.applyComparisonOrCutout();
+    } else if (draftKind === "lensBlur") {
+      applied = await handlers.applyLensBlur();
+    } else if (draftKind === "crop") {
+      applied = await handlers.applyCrop();
+    } else if (draftKind === "geometry") {
+      applied = await handlers.applyGeometry();
+    } else if (draftKind === "text") {
+      applied = await handlers.applyText();
+    } else if (draftKind === "annotate") {
+      applied = await handlers.applyAnnotate();
+    } else if (draftKind === "redact") {
+      applied = await handlers.applyRedact();
+    } else if (draftKind === "overlay") {
+      applied = await handlers.applyOverlay();
+    } else if (draftKind === "segment") {
+      applied = await handlers.applySegment();
+    } else if (draftKind === "color") {
+      applied = await handlers.applyColor();
+    }
+  } catch {
+    return false;
+  }
+  if (applied === false) {
+    return false;
+  }
+  onSwitch();
+  return true;
+}

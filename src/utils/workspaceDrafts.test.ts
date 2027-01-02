@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  discardEditDraftStages,
+  executeApplyAndSwitch,
   getWorkspaceReadyMessage,
   getWorkspaceTabLabel,
   inspectWorkspaceDraft,
@@ -490,5 +492,174 @@ describe("getWorkspaceReadyMessage & getWorkspaceTabLabel", () => {
     expect(getWorkspaceReadyMessage("expand", false)).toContain("Open an image");
     expect(getWorkspaceReadyMessage("enhance", false)).toContain("Open an image");
     expect(getWorkspaceReadyMessage("cutout", false)).toContain("Open an image");
+  });
+});
+
+describe("discardEditDraftStages", () => {
+  it("invokes cancelOverlay and clearEditMask alongside annotate and redact cleanup when drafts are active", () => {
+    const resetAnnotate = vi.fn();
+    const resetRedact = vi.fn();
+    const cancelOverlay = vi.fn();
+    const clearEditMask = vi.fn();
+
+    discardEditDraftStages({
+      hasAnnotate: true,
+      resetAnnotate,
+      hasRedact: true,
+      resetRedact,
+      hasOverlay: true,
+      cancelOverlay,
+      hasEditMask: true,
+      clearEditMask
+    });
+
+    expect(resetAnnotate).toHaveBeenCalledTimes(1);
+    expect(resetRedact).toHaveBeenCalledTimes(1);
+    expect(cancelOverlay).toHaveBeenCalledTimes(1);
+    expect(clearEditMask).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips cleanup callbacks for inactive stages", () => {
+    const resetAnnotate = vi.fn();
+    const resetRedact = vi.fn();
+    const cancelOverlay = vi.fn();
+
+    discardEditDraftStages({
+      hasAnnotate: false,
+      resetAnnotate,
+      hasRedact: false,
+      resetRedact,
+      hasOverlay: true,
+      cancelOverlay
+    });
+
+    expect(resetAnnotate).not.toHaveBeenCalled();
+    expect(resetRedact).not.toHaveBeenCalled();
+    expect(cancelOverlay).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("executeApplyAndSwitch", () => {
+  function makeHandlers(overrides: Partial<Parameters<typeof executeApplyAndSwitch>[1]> = {}) {
+    return {
+      applyComparisonOrCutout: vi.fn(),
+      applyLensBlur: vi.fn(async () => true),
+      applyCrop: vi.fn(),
+      applyGeometry: vi.fn(async () => true),
+      applyText: vi.fn(),
+      applyAnnotate: vi.fn(),
+      applyRedact: vi.fn(),
+      applyOverlay: vi.fn(async () => true),
+      applySegment: vi.fn(),
+      applyColor: vi.fn(() => true),
+      ...overrides
+    };
+  }
+
+  it("awaits async applyOverlays commit before switching workspace", async () => {
+    const events: string[] = [];
+    let resolveApply!: (value: boolean) => void;
+    const applyOverlay = vi.fn(
+      () =>
+        new Promise<boolean>(resolve => {
+          events.push("apply:start");
+          resolveApply = value => {
+            events.push("apply:commit");
+            resolve(value);
+          };
+        })
+    );
+    const onSwitch = vi.fn(() => {
+      events.push("switch");
+    });
+
+    const pending = executeApplyAndSwitch("overlay", makeHandlers({ applyOverlay }), onSwitch);
+    expect(onSwitch).not.toHaveBeenCalled();
+
+    resolveApply(true);
+    const switched = await pending;
+
+    expect(switched).toBe(true);
+    expect(events).toEqual(["apply:start", "apply:commit", "switch"]);
+    expect(onSwitch).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts workspace switch when applyOverlays returns false or throws", async () => {
+    const onSwitchFalse = vi.fn();
+    const switchedFalse = await executeApplyAndSwitch(
+      "overlay",
+      makeHandlers({ applyOverlay: vi.fn(async () => false) }),
+      onSwitchFalse
+    );
+    expect(switchedFalse).toBe(false);
+    expect(onSwitchFalse).not.toHaveBeenCalled();
+
+    const onSwitchThrow = vi.fn();
+    const switchedThrow = await executeApplyAndSwitch(
+      "overlay",
+      makeHandlers({
+        applyOverlay: vi.fn(async () => {
+          throw new Error("Decode failed");
+        })
+      }),
+      onSwitchThrow
+    );
+    expect(switchedThrow).toBe(false);
+    expect(onSwitchThrow).not.toHaveBeenCalled();
+  });
+
+  it("awaits async applyGeometry and aborts switch if it returns false", async () => {
+    const onSwitch = vi.fn();
+    const switched = await executeApplyAndSwitch(
+      "geometry",
+      makeHandlers({ applyGeometry: vi.fn(async () => false) }),
+      onSwitch
+    );
+    expect(switched).toBe(false);
+    expect(onSwitch).not.toHaveBeenCalled();
+  });
+
+  it("invokes applyColor for color drafts and aborts switch if it returns false", async () => {
+    const onSwitchSuccess = vi.fn();
+    const applyColorOk = vi.fn(() => true);
+    const switchedOk = await executeApplyAndSwitch(
+      "color",
+      makeHandlers({ applyColor: applyColorOk }),
+      onSwitchSuccess
+    );
+    expect(switchedOk).toBe(true);
+    expect(applyColorOk).toHaveBeenCalledTimes(1);
+    expect(onSwitchSuccess).toHaveBeenCalledTimes(1);
+
+    const onSwitchFail = vi.fn();
+    const switchedFail = await executeApplyAndSwitch(
+      "color",
+      makeHandlers({ applyColor: vi.fn(() => false) }),
+      onSwitchFail
+    );
+    expect(switchedFail).toBe(false);
+    expect(onSwitchFail).not.toHaveBeenCalled();
+  });
+
+  it("awaits async applyLensBlur and aborts switch if it returns false", async () => {
+    const onSwitchSuccess = vi.fn();
+    const applyLensBlurOk = vi.fn(async () => true);
+    const switchedOk = await executeApplyAndSwitch(
+      "lensBlur",
+      makeHandlers({ applyLensBlur: applyLensBlurOk }),
+      onSwitchSuccess
+    );
+    expect(switchedOk).toBe(true);
+    expect(applyLensBlurOk).toHaveBeenCalledTimes(1);
+    expect(onSwitchSuccess).toHaveBeenCalledTimes(1);
+
+    const onSwitchFail = vi.fn();
+    const switchedFail = await executeApplyAndSwitch(
+      "lensBlur",
+      makeHandlers({ applyLensBlur: vi.fn(async () => false) }),
+      onSwitchFail
+    );
+    expect(switchedFail).toBe(false);
+    expect(onSwitchFail).not.toHaveBeenCalled();
   });
 });
