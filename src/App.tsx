@@ -22,7 +22,6 @@ import { usePopoverDismiss } from "./utils/usePopoverDismiss";
 
 const ImportOptionsModal = lazy(() => import("./components/ImportOptionsModal"));
 import {
-  APP_BRAND_NAME,
   APP_BRAND_UPPERCASE,
   APP_FOOTER_COPY,
   ENHANCE_MODE_ORDER,
@@ -1075,8 +1074,6 @@ export default function App() {
     [userBatchPresets]
   );
 
-  const [canUndo, setCanUndo] = useState(false);
-  const [canRedo, setCanRedo] = useState(false);
   const [canUndoEdit, setCanUndoEdit] = useState(false);
   const [canRedoEdit, setCanRedoEdit] = useState(false);
   const [undoEditLabel, setUndoEditLabel] = useState<string | null>(null);
@@ -1677,8 +1674,6 @@ export default function App() {
   const handleBackToEditorRef = useRef<() => void>(() => {});
 
   const syncHistoryFlags = useCallback(() => {
-    setCanUndo(commandIdxRef.current > 0);
-    setCanRedo(commandIdxRef.current < commandsRef.current.length);
     setCanUndoCutout(cutoutCommandIdxRef.current > 0);
     setCanRedoCutout(cutoutCommandIdxRef.current < cutoutCommandsRef.current.length);
     const canUndoDoc = docStateIdxRef.current > 0;

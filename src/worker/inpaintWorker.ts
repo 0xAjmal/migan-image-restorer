@@ -111,6 +111,7 @@ export interface ModelAsset {
   sha256: string;
   maxBytes: number;
   label: string;
+  remoteOnly?: boolean;
 }
 
 export const MIGAN_MODEL: ModelAsset = {
@@ -652,24 +653,31 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
     }
   }
 
-  // Prefer same-origin hosted models (e.g. GitHub Pages ./models/) before falling back to Hugging Face.
-  const sameOriginUrl = new URL(`../models/${asset.localFile}`, ortPath).href;
   let merged: Uint8Array<ArrayBuffer> | null = null;
 
   self.postMessage({ type: "status", requestId, message: `Downloading ${asset.label}…` });
-  try {
-    const candidate = await streamDownload(requestId, sameOriginUrl, asset.label, asset.maxBytes);
-    throwIfCancelled(requestId);
-    await verifyIntegrity(candidate, asset.sha256, asset.label);
-    merged = candidate;
-  } catch (err) {
-    if (err instanceof WorkerCancelledError || isCancelled(requestId)) {
-      throw new WorkerCancelledError(requestId);
-    }
+  if (asset.remoteOnly) {
     merged = await streamDownload(requestId, asset.url, asset.label, asset.maxBytes);
     throwIfCancelled(requestId);
     self.postMessage({ type: "status", requestId, message: `Verifying ${asset.label} SHA-256…` });
     await verifyIntegrity(merged, asset.sha256, asset.label);
+  } else {
+    // Prefer same-origin hosted models (e.g. GitHub Pages ./models/) before falling back to Hugging Face.
+    const sameOriginUrl = new URL(`../models/${asset.localFile}`, ortPath).href;
+    try {
+      const candidate = await streamDownload(requestId, sameOriginUrl, asset.label, asset.maxBytes);
+      throwIfCancelled(requestId);
+      await verifyIntegrity(candidate, asset.sha256, asset.label);
+      merged = candidate;
+    } catch (err) {
+      if (err instanceof WorkerCancelledError || isCancelled(requestId)) {
+        throw new WorkerCancelledError(requestId);
+      }
+      merged = await streamDownload(requestId, asset.url, asset.label, asset.maxBytes);
+      throwIfCancelled(requestId);
+      self.postMessage({ type: "status", requestId, message: `Verifying ${asset.label} SHA-256…` });
+      await verifyIntegrity(merged, asset.sha256, asset.label);
+    }
   }
 
   throwIfCancelled(requestId);
@@ -2513,7 +2521,8 @@ async function handlePrefetchModel(msg: PrefetchModelRequest) {
     url: entry.url,
     sha256: entry.sha256,
     maxBytes: entry.maxBytes,
-    label: entry.label
+    label: entry.label,
+    remoteOnly: entry.remoteOnly
   });
   throwIfCancelled(msg.requestId);
   self.postMessage({
