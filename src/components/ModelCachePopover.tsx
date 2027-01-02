@@ -38,13 +38,20 @@ export function applyDownloadedModelToInspection(
     changed = true;
     return {
       ...entry,
+      status: "cached" as const,
       cached: true,
+      cachedAssetCount: entry.assetCount,
+      assets: entry.assets.map(asset => ({
+        ...asset,
+        cached: true,
+        sizeBytes: asset.sizeBytes ?? asset.maxBytes
+      })),
       sizeBytes: normalizedSize ?? entry.sizeBytes
     };
   });
   if (!changed) return prev;
   const totalCachedBytes = entries.reduce(
-    (sum, entry) => (entry.cached && typeof entry.sizeBytes === "number" ? sum + entry.sizeBytes : sum),
+    (sum, entry) => (typeof entry.sizeBytes === "number" ? sum + entry.sizeBytes : sum),
     0
   );
   return {
@@ -228,6 +235,7 @@ export function resolvePopoverEscapeAction(
 
 export type ModelRowAction =
   | "download"
+  | "resume"
   | "clear"
   | "clearing"
   | "cancel-download"
@@ -242,6 +250,8 @@ export function formatModelRowActionAriaLabel(
   switch (action) {
     case "download":
       return `Download ${displayName}`;
+    case "resume":
+      return `Resume ${displayName}`;
     case "clear":
       return `Clear ${displayName}`;
     case "clearing":
@@ -276,8 +286,9 @@ interface ModelCachePopoverProps {
     options?: ModelDownloadOptions
   ) => Promise<number | null | void>;
   onCancelDownload: () => void;
-  defaultOpen?: boolean;
+  initialOpen?: boolean;
   initialInspection?: ModelCacheInspection | null;
+  initialShowTechnicalDetails?: boolean;
   initialConfirmingClear?: ConfirmingClearTarget;
   initialActiveDownload?: ActiveModelDownload | null;
 }
@@ -294,12 +305,13 @@ export function ModelCachePopover({
   onClearAll,
   onDownloadModel,
   onCancelDownload,
-  defaultOpen = false,
+  initialOpen = false,
   initialInspection = null,
+  initialShowTechnicalDetails = false,
   initialConfirmingClear = null,
   initialActiveDownload = null
 }: ModelCachePopoverProps) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useState(initialOpen);
   const [loading, setLoading] = useState(false);
   const [clearingKey, setClearingKey] = useState<ModelKey | "all" | null>(null);
   const [confirmingClear, setConfirmingClear] = useState<ConfirmingClearTarget>(initialConfirmingClear);
@@ -308,7 +320,7 @@ export function ModelCachePopover({
   const [downloadingAll, setDownloadingAll] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [inspection, setInspection] = useState<ModelCacheInspection | null>(initialInspection);
-  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(initialShowTechnicalDetails);
   const [mobilePopoverStyle, setMobilePopoverStyle] = useState<CSSProperties | undefined>(undefined);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -352,14 +364,14 @@ export function ModelCachePopover({
   useEffect(() => {
     if (!open || !confirmingClear || !inspection) return;
     if (confirmingClear === "all") {
-      if (!inspection.entries.some(e => e.cached)) {
+      if (!inspection.entries.some(e => e.status !== "uncached")) {
         pendingFocusTargetRef.current = "all";
         setConfirmingClear(null);
       }
       return;
     }
     const target = inspection.entries.find(e => e.key === confirmingClear);
-    if (!target || !target.cached) {
+    if (!target || target.status === "uncached") {
       pendingFocusTargetRef.current = confirmingClear;
       setConfirmingClear(null);
     }
@@ -557,6 +569,9 @@ export function ModelCachePopover({
 
   const totalCount = inspection?.entries.length ?? 0;
   const cachedCount = inspection ? inspection.entries.filter(e => e.cached).length : 0;
+  const clearableCount = inspection
+    ? inspection.entries.filter(e => e.status !== "uncached").length
+    : 0;
   const { count: uncachedCount, totalBytes: remainingDownloadBytes } = summarizeUncachedModels(
     inspection?.entries ?? []
   );
@@ -641,7 +656,7 @@ export function ModelCachePopover({
                   ? "Checking Cache Storage…"
                   : !inspection.supported
                   ? "Browser Cache Storage unavailable"
-                  : cachedCount > 0
+                  : cachedCount > 0 || clearableCount > 0
                   ? `${cachedCount}/${totalCount} cached · ${formatCacheSize(inspection.totalCachedBytes)}`
                   : `0/${totalCount} cached · No models cached yet`}
               </span>
@@ -714,11 +729,24 @@ export function ModelCachePopover({
             {(inspection?.entries ?? []).map(entry => {
               const isRowDownloading = activeDownload?.key === entry.key;
               const isRowConfirming = confirmingClear === entry.key;
-              const sizeText = entry.cached
-                ? entry.sizeBytes !== null
-                  ? formatCacheSize(entry.sizeBytes)
-                  : entry.approxSize
-                : entry.approxSize;
+              const isBundle = entry.assetCount > 1;
+              const isPartial = entry.status === "partial";
+              const summaryText = isBundle
+                ? `${entry.taskSummary} · ${entry.assetCount} files`
+                : entry.taskSummary;
+              const technicalText = isBundle
+                ? `${entry.technicalName} · ${entry.assetCount} files (${entry.assets
+                    .map(asset => asset.localFile)
+                    .join(", ")})`
+                : entry.technicalName;
+              const sizeText =
+                entry.status === "cached"
+                  ? entry.sizeBytes !== null
+                    ? formatCacheSize(entry.sizeBytes)
+                    : entry.approxSize
+                  : isPartial
+                  ? `${formatCacheSize(entry.sizeBytes ?? 0)} / ${formatCacheSize(entry.maxBytes)}`
+                  : entry.approxSize;
               const pct =
                 isRowDownloading && activeDownload.total > 0
                   ? Math.min(100, Math.round((activeDownload.loaded / activeDownload.total) * 100))
@@ -739,24 +767,34 @@ export function ModelCachePopover({
                   <div className="models-row-top">
                     <div className="models-row-meta">
                       <span className="models-row-name">{entry.displayName}</span>
-                      <span className="models-row-summary" title={entry.taskSummary}>
-                        {entry.taskSummary}
+                      <span className="models-row-summary" title={summaryText}>
+                        {summaryText}
                       </span>
                       {showTechnicalDetails && (
-                        <span className="models-row-tech">{entry.technicalName}</span>
+                        <span className="models-row-tech" title={technicalText}>
+                          {technicalText}
+                        </span>
                       )}
                       <span className="models-row-info">
                         <span
                           className={`models-status-pill ${
-                            isRowDownloading ? "downloading" : entry.cached ? "cached" : "uncached"
+                            isRowDownloading
+                              ? "downloading"
+                              : entry.status === "cached"
+                              ? "cached"
+                              : isPartial
+                              ? "partial"
+                              : "uncached"
                           }`}
                         >
                           {isRowDownloading
                             ? pct !== null
                               ? `${pct}%`
                               : "Downloading"
-                            : entry.cached
+                            : entry.status === "cached"
                             ? "Cached"
+                            : isPartial
+                            ? `Partially cached (${entry.cachedAssetCount}/${entry.assetCount})`
                             : "Not cached"}
                         </span>
                         <span>{sizeText}</span>
@@ -773,31 +811,61 @@ export function ModelCachePopover({
                         >
                           Cancel
                         </button>
-                      ) : entry.cached ? (
-                        isRowConfirming ? (
-                          <>
-                            <button
-                              type="button"
-                              className="small-btn models-confirm-clear-btn"
-                              onClick={() => void handleClearOne(entry.key)}
-                              disabled={isActionLocked}
-                              aria-label={formatModelRowActionAriaLabel("confirm-clear", entry.displayName, sizeText)}
-                              title={`Free ${sizeText} from local cache`}
-                            >
-                              Confirm clear
-                            </button>
-                            <button
-                              ref={confirmCancelBtnRef}
-                              type="button"
-                              className="subtle small-btn models-confirm-cancel-btn"
-                              onClick={() => cancelClearConfirmation(entry.key)}
-                              disabled={isActionLocked}
-                              aria-label={formatModelRowActionAriaLabel("cancel-clear", entry.displayName)}
-                            >
-                              Cancel
-                            </button>
-                          </>
-                        ) : (
+                      ) : isRowConfirming ? (
+                        <>
+                          <button
+                            type="button"
+                            className="small-btn models-confirm-clear-btn"
+                            onClick={() => void handleClearOne(entry.key)}
+                            disabled={isActionLocked}
+                            aria-label={formatModelRowActionAriaLabel(
+                              "confirm-clear",
+                              entry.displayName,
+                              isBundle ? `${entry.assetCount} files, ${sizeText}` : sizeText
+                            )}
+                            title={`Free ${
+                              isBundle ? `${entry.assetCount} files (${sizeText})` : sizeText
+                            } from local cache`}
+                          >
+                            Confirm clear
+                          </button>
+                          <button
+                            ref={confirmCancelBtnRef}
+                            type="button"
+                            className="subtle small-btn models-confirm-cancel-btn"
+                            onClick={() => cancelClearConfirmation(entry.key)}
+                            disabled={isActionLocked}
+                            aria-label={formatModelRowActionAriaLabel("cancel-clear", entry.displayName)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : entry.status === "cached" ? (
+                        <button
+                          ref={setRowActionBtnRef(entry.key)}
+                          type="button"
+                          className="subtle small-btn models-clear-btn"
+                          onClick={() => setConfirmingClear(entry.key)}
+                          disabled={isActionLocked}
+                          aria-label={formatModelRowActionAriaLabel(
+                            clearingKey === entry.key ? "clearing" : "clear",
+                            entry.displayName
+                          )}
+                        >
+                          {clearingKey === entry.key ? "Clearing…" : "Clear"}
+                        </button>
+                      ) : isPartial ? (
+                        <>
+                          <button
+                            type="button"
+                            className="subtle small-btn models-download-btn"
+                            onClick={() => void handleDownloadOne(entry.key)}
+                            disabled={!inspection?.supported || isActionLocked}
+                            aria-label={formatModelRowActionAriaLabel("resume", entry.displayName)}
+                            title={`Resume downloading missing files for ${entry.displayName}`}
+                          >
+                            Resume
+                          </button>
                           <button
                             ref={setRowActionBtnRef(entry.key)}
                             type="button"
@@ -811,7 +879,7 @@ export function ModelCachePopover({
                           >
                             {clearingKey === entry.key ? "Clearing…" : "Clear"}
                           </button>
-                        )
+                        </>
                       ) : (
                         <button
                           ref={setRowActionBtnRef(entry.key)}
@@ -890,14 +958,14 @@ export function ModelCachePopover({
             {confirmingClear === "all" ? (
               <>
                 <span className="models-confirm-prompt">
-                  {formatClearAllPrompt(cachedCount, inspection?.totalCachedBytes ?? 0)}
+                  {formatClearAllPrompt(clearableCount, inspection?.totalCachedBytes ?? 0)}
                 </span>
                 <div className="models-popover-foot-actions">
                   <button
                     type="button"
                     className="small-btn models-confirm-clear-btn"
                     onClick={() => void handleClearAll()}
-                    disabled={cachedCount === 0 || isActionLocked}
+                    disabled={clearableCount === 0 || isActionLocked}
                   >
                     Confirm clear
                   </button>
@@ -931,7 +999,7 @@ export function ModelCachePopover({
                     type="button"
                     className="subtle small-btn models-clear-all-btn"
                     onClick={() => setConfirmingClear("all")}
-                    disabled={cachedCount === 0 || isActionLocked}
+                    disabled={clearableCount === 0 || isActionLocked}
                   >
                     {clearingKey === "all" ? "Clearing…" : "Clear all"}
                   </button>

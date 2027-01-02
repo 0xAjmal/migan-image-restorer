@@ -147,8 +147,19 @@ describe("ModelCachePopover helpers", () => {
         label: entry.label,
         url: entry.url,
         maxBytes: entry.maxBytes,
+        status: "uncached",
         cached: false,
-        sizeBytes: null
+        sizeBytes: null,
+        assetCount: entry.assets.length,
+        cachedAssetCount: 0,
+        assets: entry.assets.map(asset => ({
+          localFile: asset.localFile,
+          url: asset.url,
+          label: asset.label,
+          maxBytes: asset.maxBytes,
+          cached: false,
+          sizeBytes: null
+        }))
       })),
       totalCachedBytes: 0
     };
@@ -187,8 +198,19 @@ describe("ModelCachePopover helpers", () => {
         label: entry.label,
         url: entry.url,
         maxBytes: entry.maxBytes,
+        status: "uncached",
         cached: false,
-        sizeBytes: null
+        sizeBytes: null,
+        assetCount: entry.assets.length,
+        cachedAssetCount: 0,
+        assets: entry.assets.map(asset => ({
+          localFile: asset.localFile,
+          url: asset.url,
+          label: asset.label,
+          maxBytes: asset.maxBytes,
+          cached: false,
+          sizeBytes: null
+        }))
       })),
       totalCachedBytes: 0
     };
@@ -273,6 +295,11 @@ describe("ModelCachePopover markup", () => {
         expected: `Download ${displayName}`
       },
       {
+        visibleText: "Resume",
+        actual: formatModelRowActionAriaLabel("resume", displayName),
+        expected: `Resume ${displayName}`
+      },
+      {
         visibleText: "Clear",
         actual: formatModelRowActionAriaLabel("clear", displayName),
         expected: `Clear ${displayName}`
@@ -319,8 +346,19 @@ describe("ModelCachePopover markup", () => {
         label: entry.label,
         url: entry.url,
         maxBytes: entry.maxBytes,
+        status: idx < 2 ? "cached" : "uncached",
         cached: idx < 2,
-        sizeBytes: idx < 2 ? entry.maxBytes : null
+        sizeBytes: idx < 2 ? entry.maxBytes : null,
+        assetCount: entry.assets.length,
+        cachedAssetCount: idx < 2 ? entry.assets.length : 0,
+        assets: entry.assets.map(asset => ({
+          localFile: asset.localFile,
+          url: asset.url,
+          label: asset.label,
+          maxBytes: asset.maxBytes,
+          cached: idx < 2,
+          sizeBytes: idx < 2 ? asset.maxBytes : null
+        }))
       })),
       totalCachedBytes: MODEL_CATALOG_LIST[0].maxBytes + MODEL_CATALOG_LIST[1].maxBytes
     };
@@ -338,7 +376,7 @@ describe("ModelCachePopover markup", () => {
         onClearAll={async () => {}}
         onDownloadModel={async () => {}}
         onCancelDownload={() => {}}
-        defaultOpen={true}
+        initialOpen
         initialInspection={inspection}
         initialConfirmingClear={inspection.entries[0].key}
       />
@@ -380,7 +418,7 @@ describe("ModelCachePopover markup", () => {
         onClearAll={async () => {}}
         onDownloadModel={async () => {}}
         onCancelDownload={() => {}}
-        defaultOpen={true}
+        initialOpen
         initialInspection={inspection}
         initialActiveDownload={{
           key: inspection.entries[2].key,
@@ -394,5 +432,98 @@ describe("ModelCachePopover markup", () => {
     expect(downloadingHtml).toContain(
       `aria-label="Cancel ${inspection.entries[2].displayName} download"`
     );
+  });
+
+  it("renders MiniT2I and DreamLite2 as single logical rows with file counts, partial Resume+Clear actions, and filenames hidden until technical details are toggled", () => {
+    const inspection: ModelCacheInspection = {
+      supported: true,
+      entries: [
+        {
+          ...MODEL_CATALOG.minit2i,
+          status: "partial",
+          cached: false,
+          sizeBytes: 2_336_435,
+          assetCount: MODEL_CATALOG.minit2i.assets.length,
+          cachedAssetCount: 1,
+          assets: MODEL_CATALOG.minit2i.assets.map((asset, idx) => ({
+            localFile: asset.localFile,
+            url: asset.url,
+            label: asset.label,
+            maxBytes: asset.maxBytes,
+            cached: idx === 0,
+            sizeBytes: idx === 0 ? asset.maxBytes : null
+          }))
+        },
+        {
+          ...MODEL_CATALOG.dreamlite2,
+          status: "uncached",
+          cached: false,
+          sizeBytes: null,
+          assetCount: MODEL_CATALOG.dreamlite2.assets.length,
+          cachedAssetCount: 0,
+          assets: MODEL_CATALOG.dreamlite2.assets.map(asset => ({
+            localFile: asset.localFile,
+            url: asset.url,
+            label: asset.label,
+            maxBytes: asset.maxBytes,
+            cached: false,
+            sizeBytes: null
+          }))
+        }
+      ],
+      totalCachedBytes: 2_336_435
+    };
+
+    const htmlDefault = renderToStaticMarkup(
+      <ModelCachePopover
+        busy={false}
+        refreshToken={0}
+        engine="wasm"
+        webGpuSupported={false}
+        onEngineChange={() => {}}
+        procRes="2048"
+        onProcResChange={() => {}}
+        onClearModel={async () => {}}
+        onClearAll={async () => {}}
+        onDownloadModel={async () => {}}
+        onCancelDownload={() => {}}
+        initialOpen
+        initialInspection={inspection}
+      />
+    );
+
+    expect(htmlDefault).toContain("MiniT2I Generator (Default)");
+    expect(htmlDefault).toContain("DreamLite2 Generator (Backup)");
+    expect(htmlDefault).toContain("3 files");
+    expect(htmlDefault).toContain("6 files");
+    expect(htmlDefault).toContain("Partially cached (1/3)");
+    expect(htmlDefault).toContain(">Resume</button>");
+    expect(htmlDefault).toContain(">Clear</button>");
+    expect(htmlDefault).toContain(`aria-label="Resume ${MODEL_CATALOG.minit2i.displayName}"`);
+    expect(htmlDefault).toContain(`aria-label="Clear ${MODEL_CATALOG.minit2i.displayName}"`);
+    expect(htmlDefault).toContain("Not cached");
+    expect(htmlDefault).not.toContain("minit2i.onnx.data");
+
+    const htmlTech = renderToStaticMarkup(
+      <ModelCachePopover
+        busy={false}
+        refreshToken={0}
+        engine="wasm"
+        webGpuSupported={false}
+        onEngineChange={() => {}}
+        procRes="2048"
+        onProcResChange={() => {}}
+        onClearModel={async () => {}}
+        onClearAll={async () => {}}
+        onDownloadModel={async () => {}}
+        onCancelDownload={() => {}}
+        initialOpen
+        initialInspection={inspection}
+        initialShowTechnicalDetails
+      />
+    );
+
+    expect(htmlTech).toContain("minit2i.onnx, minit2i.onnx.data, minit2i_vocab.json");
+    expect(htmlTech).toContain("text_encoder.onnx");
   });
 });
