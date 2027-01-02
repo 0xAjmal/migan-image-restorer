@@ -482,6 +482,8 @@ import {
 } from "./utils/lut3d";
 import {
   deleteLut3D,
+  ensureLutHydrated,
+  getCachedLut3D,
   hydrateLutCache,
   importCubeLutToStorage,
   listLut3Ds,
@@ -3475,7 +3477,7 @@ export default function App() {
     getGeometryPreviewScratch
   ]);
 
-  // Hydrate persistent IndexedDB 3D LUT library into synchronous memory cache on startup
+  // Load persistent IndexedDB 3D LUT metadata library on startup (payloads hydrate on demand)
   useEffect(() => {
     let cancelled = false;
     void hydrateLutCache().then(list => {
@@ -3487,6 +3489,21 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Lazily hydrate the active 3D LUT payload on demand whenever adj.lut?.id changes
+  const activeLutId = adj.lut?.id ?? null;
+  useEffect(() => {
+    if (!activeLutId) return;
+    if (getCachedLut3D(activeLutId)) return;
+    let cancelled = false;
+    void ensureLutHydrated(activeLutId).then(record => {
+      if (cancelled || !record) return;
+      setLutCacheVersion(v => v + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeLutId]);
 
   const clearCutoutState = useCallback(
     (restoreBase: boolean, preserveResult = false) => {
