@@ -9789,6 +9789,94 @@ export default function App() {
     }
   }
 
+  function blitRetouchTilePatch(
+    ctx: CanvasRenderingContext2D,
+    tileCache: RetouchTileCache,
+    dirty: Rect
+  ) {
+    const patch = new ImageData(dirty.w, dirty.h);
+    tileCache.readWorkingRect(dirty, patch.data);
+    ctx.putImageData(patch, dirty.x, dirty.y);
+  }
+
+  function beginRetouchStroke(
+    e: React.PointerEvent<HTMLCanvasElement>,
+    strokeTool: RetouchTool,
+    p: Point,
+    applyInitialDab: (tileCache: RetouchTileCache) => { dirty: Rect | null; offsetX?: number; offsetY?: number }
+  ): boolean {
+    const base = imageCanvas.current;
+    if (!base) return false;
+    const bctx = base.getContext("2d");
+    if (!bctx) return false;
+
+    const w = base.width;
+    const h = base.height;
+    if (w <= 0 || h <= 0) return false;
+
+    let committedCanvas = getCommittedCanvas();
+    if (!committedCanvas || committedCanvas === base) {
+      const clone = document.createElement("canvas");
+      clone.width = w;
+      clone.height = h;
+      clone.getContext("2d")!.drawImage(base, 0, 0);
+      committedCanvas = clone;
+    }
+    const committedCtx = committedCanvas.getContext("2d", { willReadFrequently: true });
+    if (!committedCtx) return false;
+
+    clearActiveSeed();
+    drawingRef.current = true;
+    strokeStartTimeRef.current = performance.now();
+    activeDrawingPointerIdRef.current = e.pointerId;
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    const tileCache = new RetouchTileCache(w, h, createCanvasTileReader(committedCtx));
+    const { dirty, offsetX = 0, offsetY = 0 } = applyInitialDab(tileCache);
+    if (dirty) {
+      blitRetouchTilePatch(bctx, tileCache, dirty);
+    }
+
+    retouchActiveRef.current = {
+      tool: strokeTool,
+      width: w,
+      height: h,
+      offsetX,
+      offsetY,
+      committedCanvas,
+      tileCache,
+      strokeBounds: dirty,
+      lastPt: p,
+      docId: docIdRef.current
+    };
+    return true;
+  }
+
+  function continueRetouchStroke(
+    p: Point,
+    applySegment: (active: NonNullable<typeof retouchActiveRef.current>, prev: Point) => Rect | null,
+    guard?: (active: NonNullable<typeof retouchActiveRef.current>) => boolean
+  ): boolean {
+    const active = retouchActiveRef.current;
+    const base = imageCanvas.current;
+    if (!active || !base || (guard && !guard(active))) return false;
+    const prev = active.lastPt;
+    const dx = p.x - prev.x;
+    const dy = p.y - prev.y;
+    if (dx * dx + dy * dy < 2) return false;
+
+    const dirty = applySegment(active, prev);
+    active.lastPt = p;
+    if (dirty) {
+      active.strokeBounds = mergeBounds(active.strokeBounds, dirty);
+      const bctx = base.getContext("2d");
+      if (bctx) {
+        blitRetouchTilePatch(bctx, active.tileCache, dirty);
+      }
+    }
+    return true;
+  }
+
   function startPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (e.pointerType === "touch") {
       brushCursorHoverRef.current.active = false;
@@ -9973,150 +10061,64 @@ export default function App() {
         return;
       }
 
-      const base = imageCanvas.current;
-      if (!base) return;
-      const bctx = base.getContext("2d");
-      if (!bctx) return;
-
-      const w = base.width;
-      const h = base.height;
-      if (w <= 0 || h <= 0) return;
-
-      let committedCanvas = getCommittedCanvas();
-      if (!committedCanvas || committedCanvas === base) {
-        const clone = document.createElement("canvas");
-        clone.width = w;
-        clone.height = h;
-        clone.getContext("2d")!.drawImage(base, 0, 0);
-        committedCanvas = clone;
-      }
-      const committedCtx = committedCanvas.getContext("2d", { willReadFrequently: true });
-      if (!committedCtx) return;
-
-      clearActiveSeed();
-      drawingRef.current = true;
-      strokeStartTimeRef.current = performance.now();
-      activeDrawingPointerIdRef.current = e.pointerId;
-      e.currentTarget.setPointerCapture(e.pointerId);
-
-      const settings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
       const anchor = retouchSourceRef.current;
-      let offsetX: number;
-      let offsetY: number;
-      if (settings.aligned && retouchAlignedOffsetRef.current) {
-        offsetX = retouchAlignedOffsetRef.current.x;
-        offsetY = retouchAlignedOffsetRef.current.y;
-      } else {
-        offsetX = anchor.x - p.x;
-        offsetY = anchor.y - p.y;
-        if (settings.aligned) {
-          retouchAlignedOffsetRef.current = { x: offsetX, y: offsetY };
+      const settings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+      const started = beginRetouchStroke(e, tool, p, tileCache => {
+        let offsetX: number;
+        let offsetY: number;
+        if (settings.aligned && retouchAlignedOffsetRef.current) {
+          offsetX = retouchAlignedOffsetRef.current.x;
+          offsetY = retouchAlignedOffsetRef.current.y;
+        } else {
+          offsetX = anchor.x - p.x;
+          offsetY = anchor.y - p.y;
+          if (settings.aligned) {
+            retouchAlignedOffsetRef.current = { x: offsetX, y: offsetY };
+          }
         }
-      }
-
-      const tileCache = new RetouchTileCache(w, h, createCanvasTileReader(committedCtx));
-      const dirty = applyCloneDabToTileCache(tileCache, {
-        dstX: p.x,
-        dstY: p.y,
-        srcX: p.x + offsetX,
-        srcY: p.y + offsetY,
-        radius: Math.max(0.5, settings.brush / 2),
-        hardness: settings.hardness,
-        opacity: settings.opacity
+        const dirty = applyCloneDabToTileCache(tileCache, {
+          dstX: p.x,
+          dstY: p.y,
+          srcX: p.x + offsetX,
+          srcY: p.y + offsetY,
+          radius: Math.max(0.5, settings.brush / 2),
+          hardness: settings.hardness,
+          opacity: settings.opacity
+        });
+        return { dirty, offsetX, offsetY };
       });
-
-      if (dirty) {
-        const patch = new ImageData(dirty.w, dirty.h);
-        tileCache.readWorkingRect(dirty, patch.data);
-        bctx.putImageData(patch, dirty.x, dirty.y);
+      if (started) {
+        retouchHoverPtRef.current = p;
+        renderRetouchOverlay(p);
       }
-
-      retouchActiveRef.current = {
-        tool,
-        width: w,
-        height: h,
-        offsetX,
-        offsetY,
-        committedCanvas,
-        tileCache,
-        strokeBounds: dirty,
-        lastPt: p,
-        docId: docIdRef.current
-      };
-      retouchHoverPtRef.current = p;
-      renderRetouchOverlay(p);
       return;
     }
 
     if (!canPaintCutout && !canEditMask && canPaint && isTonalBrushTool(tool)) {
-      const base = imageCanvas.current;
-      if (!base) return;
-      const bctx = base.getContext("2d");
-      if (!bctx) return;
-
-      const w = base.width;
-      const h = base.height;
-      if (w <= 0 || h <= 0) return;
-
-      let committedCanvas = getCommittedCanvas();
-      if (!committedCanvas || committedCanvas === base) {
-        const clone = document.createElement("canvas");
-        clone.width = w;
-        clone.height = h;
-        clone.getContext("2d")!.drawImage(base, 0, 0);
-        committedCanvas = clone;
-      }
-      const committedCtx = committedCanvas.getContext("2d", { willReadFrequently: true });
-      if (!committedCtx) return;
-
-      clearActiveSeed();
-      drawingRef.current = true;
-      strokeStartTimeRef.current = performance.now();
-      activeDrawingPointerIdRef.current = e.pointerId;
-      e.currentTarget.setPointerCapture(e.pointerId);
-
-      const tileCache = new RetouchTileCache(w, h, createCanvasTileReader(committedCtx));
-      const dirty =
-        tool === "sponge"
-          ? applyTonalDabToTileCache(tileCache, {
-              tool: "sponge",
-              dstX: p.x,
-              dstY: p.y,
-              radius: Math.max(0.5, tonalSettings.sponge.brush / 2),
-              hardness: tonalSettings.sponge.hardness,
-              strength: tonalSettings.sponge.flow,
-              spongeMode: tonalSettings.sponge.mode,
-              vibrance: tonalSettings.sponge.vibrance
-            })
-          : applyTonalDabToTileCache(tileCache, {
-              tool,
-              dstX: p.x,
-              dstY: p.y,
-              radius: Math.max(0.5, tonalSettings[tool].brush / 2),
-              hardness: tonalSettings[tool].hardness,
-              strength: tonalSettings[tool].exposure,
-              range: tonalSettings[tool].range,
-              protectTones: tonalSettings[tool].protectTones
-            });
-
-      if (dirty) {
-        const patch = new ImageData(dirty.w, dirty.h);
-        tileCache.readWorkingRect(dirty, patch.data);
-        bctx.putImageData(patch, dirty.x, dirty.y);
-      }
-
-      retouchActiveRef.current = {
-        tool,
-        width: w,
-        height: h,
-        offsetX: 0,
-        offsetY: 0,
-        committedCanvas,
-        tileCache,
-        strokeBounds: dirty,
-        lastPt: p,
-        docId: docIdRef.current
-      };
+      beginRetouchStroke(e, tool, p, tileCache => ({
+        dirty:
+          tool === "sponge"
+            ? applyTonalDabToTileCache(tileCache, {
+                tool: "sponge",
+                dstX: p.x,
+                dstY: p.y,
+                radius: Math.max(0.5, tonalSettings.sponge.brush / 2),
+                hardness: tonalSettings.sponge.hardness,
+                strength: tonalSettings.sponge.flow,
+                spongeMode: tonalSettings.sponge.mode,
+                vibrance: tonalSettings.sponge.vibrance
+              })
+            : applyTonalDabToTileCache(tileCache, {
+                tool,
+                dstX: p.x,
+                dstY: p.y,
+                radius: Math.max(0.5, tonalSettings[tool].brush / 2),
+                hardness: tonalSettings[tool].hardness,
+                strength: tonalSettings[tool].exposure,
+                range: tonalSettings[tool].range,
+                protectTones: tonalSettings[tool].protectTones
+              })
+      }));
       return;
     }
 
@@ -10647,88 +10649,61 @@ export default function App() {
     const p = pointerPosition(e);
 
     if (!canPaintCutout && !canEditMask && (tool === "clone" || tool === "heal")) {
-      const active = retouchActiveRef.current;
-      const base = imageCanvas.current;
-      if (!active || !base) return;
-      const prev = active.lastPt;
-      const dx = p.x - prev.x;
-      const dy = p.y - prev.y;
-      if (dx * dx + dy * dy < 2) return;
-
-      const settings = active.tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
-      const dirty = applyCloneStrokeSegmentToTileCache(
-        active.tileCache,
-        prev.x,
-        prev.y,
-        p.x,
-        p.y,
-        active.offsetX,
-        active.offsetY,
-        settings.brush,
-        settings.hardness,
-        settings.opacity
-      );
-      active.lastPt = p;
-      retouchHoverPtRef.current = p;
-      if (dirty) {
-        active.strokeBounds = mergeBounds(active.strokeBounds, dirty);
-        const bctx = base.getContext("2d");
-        if (bctx) {
-          const patch = new ImageData(dirty.w, dirty.h);
-          active.tileCache.readWorkingRect(dirty, patch.data);
-          bctx.putImageData(patch, dirty.x, dirty.y);
-        }
+      const moved = continueRetouchStroke(p, (active, prev) => {
+        const settings = active.tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
+        return applyCloneStrokeSegmentToTileCache(
+          active.tileCache,
+          prev.x,
+          prev.y,
+          p.x,
+          p.y,
+          active.offsetX,
+          active.offsetY,
+          settings.brush,
+          settings.hardness,
+          settings.opacity
+        );
+      });
+      if (moved) {
+        retouchHoverPtRef.current = p;
+        renderRetouchOverlay(p);
       }
-      renderRetouchOverlay(p);
       return;
     }
 
     if (!canPaintCutout && !canEditMask && isTonalBrushTool(tool)) {
-      const active = retouchActiveRef.current;
-      const base = imageCanvas.current;
-      if (!active || !base || !isTonalBrushTool(active.tool)) return;
-      const prev = active.lastPt;
-      const dx = p.x - prev.x;
-      const dy = p.y - prev.y;
-      if (dx * dx + dy * dy < 2) return;
-
-      const dirty =
-        active.tool === "sponge"
-          ? applyTonalStrokeSegmentToTileCache(active.tileCache, {
-              tool: "sponge",
-              x0: prev.x,
-              y0: prev.y,
-              x1: p.x,
-              y1: p.y,
-              brushDiameter: tonalSettings.sponge.brush,
-              hardness: tonalSettings.sponge.hardness,
-              strength: tonalSettings.sponge.flow,
-              spongeMode: tonalSettings.sponge.mode,
-              vibrance: tonalSettings.sponge.vibrance
-            })
-          : applyTonalStrokeSegmentToTileCache(active.tileCache, {
-              tool: active.tool,
-              x0: prev.x,
-              y0: prev.y,
-              x1: p.x,
-              y1: p.y,
-              brushDiameter: tonalSettings[active.tool].brush,
-              hardness: tonalSettings[active.tool].hardness,
-              strength: tonalSettings[active.tool].exposure,
-              range: tonalSettings[active.tool].range,
-              protectTones: tonalSettings[active.tool].protectTones
-            });
-
-      active.lastPt = p;
-      if (dirty) {
-        active.strokeBounds = mergeBounds(active.strokeBounds, dirty);
-        const bctx = base.getContext("2d");
-        if (bctx) {
-          const patch = new ImageData(dirty.w, dirty.h);
-          active.tileCache.readWorkingRect(dirty, patch.data);
-          bctx.putImageData(patch, dirty.x, dirty.y);
-        }
-      }
+      continueRetouchStroke(
+        p,
+        (active, prev) => {
+          if (!isTonalBrushTool(active.tool)) return null;
+          return active.tool === "sponge"
+            ? applyTonalStrokeSegmentToTileCache(active.tileCache, {
+                tool: "sponge",
+                x0: prev.x,
+                y0: prev.y,
+                x1: p.x,
+                y1: p.y,
+                brushDiameter: tonalSettings.sponge.brush,
+                hardness: tonalSettings.sponge.hardness,
+                strength: tonalSettings.sponge.flow,
+                spongeMode: tonalSettings.sponge.mode,
+                vibrance: tonalSettings.sponge.vibrance
+              })
+            : applyTonalStrokeSegmentToTileCache(active.tileCache, {
+                tool: active.tool,
+                x0: prev.x,
+                y0: prev.y,
+                x1: p.x,
+                y1: p.y,
+                brushDiameter: tonalSettings[active.tool].brush,
+                hardness: tonalSettings[active.tool].hardness,
+                strength: tonalSettings[active.tool].exposure,
+                range: tonalSettings[active.tool].range,
+                protectTones: tonalSettings[active.tool].protectTones
+              });
+        },
+        active => isTonalBrushTool(active.tool)
+      );
       return;
     }
 
