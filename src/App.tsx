@@ -15925,6 +15925,10 @@ export default function App() {
       labels.push("Cutout matte");
       canApply = true;
     }
+    if (workspace === "enhance" && depthMapReady) {
+      labels.push("Lens Blur");
+      canApply = true;
+    }
     if (hasPendingEditAdjustments) {
       labels.push("Color & Tone");
       canApply = true;
@@ -15967,6 +15971,7 @@ export default function App() {
     comparisonSource,
     workspace,
     cutoutActive,
+    depthMapReady,
     hasPendingEditAdjustments,
     hasEditMask,
     hasGeometryDraft,
@@ -15988,6 +15993,9 @@ export default function App() {
         useResultAsInput();
       } else if (workspace === "cutout" && cutoutActive) {
         useResultAsInput();
+      } else if (workspace === "enhance" && depthMapReady) {
+        const committed = await commitLensBlurDraft();
+        if (!committed) return;
       } else {
         if (fileName && !isDefaultAdj(adj)) {
           applyAdjustments();

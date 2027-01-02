@@ -353,6 +353,17 @@ describe("inspectWorkspaceDraft", () => {
       })
     );
     expect(restoreDraft?.description).toContain("before restoring this checkpoint");
+
+    const lensBlurRestoreDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "enhance",
+        hasLensBlurDraft: true,
+        context: "restore"
+      })
+    );
+    expect(lensBlurRestoreDraft?.kind).toBe("lensBlur");
+    expect(lensBlurRestoreDraft?.canApply).toBe(true);
+    expect(lensBlurRestoreDraft?.description).toContain("before restoring this checkpoint");
   });
 });
 
