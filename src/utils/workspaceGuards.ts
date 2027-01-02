@@ -3,6 +3,7 @@ import type { Rect } from "./maskRoi";
 
 export type ActiveDraftKind =
   | "edit"
+  | "editMask"
   | "crop"
   | "geometry"
   | "text"
@@ -16,6 +17,7 @@ export type ActiveDraftKind =
 export interface DraftStateInput {
   hasDocument: boolean;
   hasEditAdjustments: boolean;
+  hasEditMask?: boolean;
   hasCropDraft: boolean;
   hasGeometryDraft?: boolean;
   hasTextDraft: boolean;
@@ -42,6 +44,7 @@ export interface DocHistoryEntryLike {
 
 const DRAFT_LABELS: Record<ActiveDraftKind, string> = {
   edit: "Edit",
+  editMask: "Local Mask",
   crop: "Crop",
   geometry: "Rotate & Perspective",
   text: "Text",
@@ -57,6 +60,7 @@ export function getActiveDraftKinds(input: DraftStateInput): ActiveDraftKind[] {
   if (!input.hasDocument) return [];
   const drafts: ActiveDraftKind[] = [];
   if (input.hasEditAdjustments) drafts.push("edit");
+  if (input.hasEditMask) drafts.push("editMask");
   if (input.hasCropDraft) drafts.push("crop");
   if (input.hasGeometryDraft) drafts.push("geometry");
   if (input.hasTextDraft) drafts.push("text");
@@ -78,7 +82,7 @@ export function formatDraftList(drafts: ActiveDraftKind[]): string {
 }
 
 export function hasCommittableDrafts(drafts: ActiveDraftKind[]): boolean {
-  return drafts.some(d => d !== "outpaint");
+  return drafts.some(d => d !== "outpaint" && d !== "editMask");
 }
 
 export function computeHasUnsavedChanges(input: UnsavedChangesInput): boolean {

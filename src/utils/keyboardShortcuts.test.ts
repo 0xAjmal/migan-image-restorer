@@ -743,6 +743,137 @@ describe("resolveUndoRedoAction", () => {
     ).toBe("undo-edit");
   });
 
+  it("routes Ctrl+Z and Ctrl+Y to Edit local mask history when tool, mask, or mask history is active", () => {
+    // Active mask tool with mask commands
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          editMaskActive: true,
+          editMaskCommandIdx: 2,
+          editMaskCommandCount: 3,
+          editMaskHasMask: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-edit-mask");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          editMaskActive: true,
+          editMaskCommandIdx: 2,
+          editMaskCommandCount: 3,
+          editMaskHasMask: true,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("redo-edit-mask");
+
+    // Mask tool closed (editMaskActive=false), but hasEditMask=true and commands exist
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          editMaskActive: false,
+          editMaskCommandIdx: 1,
+          editMaskCommandCount: 2,
+          editMaskHasMask: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-edit-mask");
+
+    // Mask tool closed, hasEditMask=false (undid all strokes), but redoable mask history exists
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          editMaskActive: false,
+          editMaskCommandIdx: 0,
+          editMaskCommandCount: 2,
+          editMaskHasMask: false,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("redo-edit-mask");
+  });
+
+  it("returns none instead of falling through to undo-edit at local mask index 0 or when local mask exists with tool closed", () => {
+    // At index 0 with mask tool open -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          editMaskActive: true,
+          editMaskCommandIdx: 0,
+          editMaskCommandCount: 2,
+          editMaskHasMask: false,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // At index 0 with mask tool closed and hasEditMask=true -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          editMaskActive: false,
+          editMaskCommandIdx: 0,
+          editMaskCommandCount: 0,
+          editMaskHasMask: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // At end of mask history with redo -> blocked (never falls through to redo-edit)
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          editMaskActive: false,
+          editMaskCommandIdx: 2,
+          editMaskCommandCount: 2,
+          editMaskHasMask: true,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // When mask tool is closed, no mask exists, and no mask history exists -> falls through to document undo/redo
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          editMaskActive: false,
+          editMaskCommandIdx: 0,
+          editMaskCommandCount: 0,
+          editMaskHasMask: false,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-edit");
+  });
+
   it("routes Ctrl+Z and Ctrl+Y to Image Overlay stage history when active", () => {
     expect(
       resolveUndoRedoAction(

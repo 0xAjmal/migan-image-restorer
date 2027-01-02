@@ -89,6 +89,41 @@ export const RUNTIME_COPY = {
   cacheKeyLabel: "Cache key"
 } as const;
 
+export const GENERATE_COPY = {
+  canvasHeaderTitle: "GENERATE · 512×512",
+  canvasHeaderOnDevice: "On-device",
+  emptyStateTitle: "On-device Image Generator",
+  emptyStateDescriptionDefault:
+    "Describe a scene to generate 512×512 images privately in your browser. Models download once and stay cached locally.",
+  emptyStateDescriptionBackup:
+    "Describe a scene to generate 512×512 images privately in your browser using the alternate local model. Models download once and stay cached locally.",
+  modelDefaultName: "Fast Local Model",
+  modelDefaultOption: "Fast Local Model (Default · ~314 MB)",
+  modelBackupName: "Alternate Local Model",
+  modelBackupOption: "Alternate Local Model (Backup · ~727 MB)",
+  firstRunDownloadDefault: "First run downloads ~314 MB and caches locally.",
+  firstRunDownloadBackup: "First run downloads ~727 MB and caches locally.",
+  unrecognizedWordsPrefix: "Some words are not recognized by this model:",
+  runtimePrefix: "Processing locally",
+  runtimeGpu: "GPU",
+  runtimeCpu: "CPU",
+  unloadModelTitle: "Release loaded generator model from memory without clearing history",
+  workerErrorFallback: "Image generation encountered an error.",
+  progress: {
+    preparingModel: "Preparing model...",
+    downloadingModel: "Downloading model files...",
+    understandingPrompt: "Understanding prompt...",
+    generatingImage: "Generating image...",
+    finishingImage: "Finishing image...",
+    switchingToCpu: "Switching to CPU for compatibility..."
+  }
+} as const;
+
+export function formatGenerateRuntimeStatus(engine: "webgpu" | "wasm"): string {
+  const hardware = engine === "webgpu" ? GENERATE_COPY.runtimeGpu : GENERATE_COPY.runtimeCpu;
+  return `${GENERATE_COPY.runtimePrefix} · ${hardware}`;
+}
+
 export const ERROR_ACTION_COPY = {
   switchToCpuAndRetry: "Switch to CPU mode & Retry",
   use1024LimitAndRetry: "Use 1024px limit & Retry",

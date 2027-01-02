@@ -1,4 +1,5 @@
 import type { InferenceEngine } from "../types/inference";
+import { GENERATE_COPY } from "./uiCopy";
 
 export const VARIATION_COUNTS = [1, 2, 4] as const;
 export type VariationCount = (typeof VARIATION_COUNTS)[number];
@@ -102,25 +103,21 @@ export function formatVariationProgressMessage(params: {
   stage: "sampling" | "decoding" | "decoding-retry";
   step?: number;
   totalSteps?: number;
-  engineLabel: string;
+  engineLabel?: string;
 }): string {
-  const { variationIndex, variationTotal, stage, step, totalSteps, engineLabel } = params;
+  const { variationIndex, variationTotal, stage, step, totalSteps } = params;
   const prefix =
     variationTotal > 1 ? `Variation ${variationIndex + 1} of ${variationTotal} · ` : "";
 
   if (stage === "sampling") {
-    const stepText =
-      variationTotal > 1
-        ? `Step ${step ?? 1} of ${totalSteps ?? 4}`
-        : `Generating step ${step ?? 1}/${totalSteps ?? 4}`;
-    return `${prefix}${stepText} (${engineLabel})...`;
+    return `${prefix}Generating image (step ${step ?? 1} of ${totalSteps ?? 4})...`;
   }
 
   if (stage === "decoding-retry") {
-    return `${prefix}WebGPU decode returned flat/NaN output — retrying on WASM...`;
+    return `${prefix}${GENERATE_COPY.progress.switchingToCpu}`;
   }
 
-  return `${prefix}Decoding 512×512 image (${engineLabel})...`;
+  return `${prefix}${GENERATE_COPY.progress.finishingImage}`;
 }
 
 export function computeVariationProgressPct(params: {

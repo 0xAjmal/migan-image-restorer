@@ -39,16 +39,13 @@ import {
   MINIT2I_HF_REPO,
   MINIT2I_PROMPT_LENGTH,
   MINIT2I_STEPS,
-  MINIT2I_TOTAL_BYTES,
   type GenerateModelId
 } from "../utils/minit2iConfig";
 import {
   DL2_HF_REPO,
-  DL2_LICENSE,
   DL2_MAX_PROMPT_TOKENS,
   DL2_RESOLUTION,
   DL2_SCHEDULER,
-  DL2_TOTAL_BYTES,
   GENERATE_PROMPT_PRESETS,
   GENERATE_STYLE_PRESETS,
   estimatePromptTokens,
@@ -57,7 +54,7 @@ import {
 } from "../utils/dreamlite2Config";
 import { formatPrimaryShortcut } from "../utils/platform";
 import { embedPngParametersBlob } from "../utils/pngMetadata";
-import { RUNTIME_COPY } from "../utils/uiCopy";
+import { GENERATE_COPY, RUNTIME_COPY, formatGenerateRuntimeStatus } from "../utils/uiCopy";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import { InferenceErrorBanner } from "./InferenceErrorBanner";
 
@@ -155,12 +152,14 @@ export function GenerateHandoffDock({
 }
 
 interface GenerateWorkspaceProps {
-  defaultEngine: InferenceEngine;
+  engine: InferenceEngine;
   webGpuSupported?: boolean;
+  onEngineChange?: (engine: InferenceEngine) => void;
   onHandoffToWorkspace: (file: File, targetTab: GenerateHandoffTab) => void;
   onModelChange?: (model: GenerateModelId) => void;
   initialHistory?: GenerateHistoryItem[];
   initialVariations?: VariationCount;
+  initialShowTechnicalDetails?: boolean;
   initialError?: InferenceErrorState | null;
   initialFallbackNotice?: string | null;
   initialModelLoaded?: boolean;
@@ -343,12 +342,14 @@ function rgbaToPngBlob(
 }
 
 export function GenerateWorkspace({
-  defaultEngine,
+  engine,
   webGpuSupported = true,
+  onEngineChange,
   onHandoffToWorkspace,
   onModelChange,
   initialHistory = [],
   initialVariations = 1,
+  initialShowTechnicalDetails = false,
   initialError = null,
   initialFallbackNotice = null,
   initialModelLoaded = false,
@@ -376,8 +377,9 @@ export function GenerateWorkspace({
   const [seed, setSeed] = useState<number>(() => initialSelected?.seed ?? generateRandomSeed());
   const [seedLocked, setSeedLocked] = useState<boolean>(false);
   const [variations, setVariations] = useState<VariationCount>(sanitizedInitialVariations);
-  const [engine, setEngine] = useState<InferenceEngine>(() =>
-    webGpuSupported ? defaultEngine : "wasm"
+  const effectiveEngine: InferenceEngine = webGpuSupported ? engine : "wasm";
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState<boolean>(
+    initialShowTechnicalDetails
   );
   const [running, setRunning] = useState(initialRunning);
   const [statusMessage, setStatusMessage] = useState<string | null>(initialStatusMessage);
@@ -470,7 +472,7 @@ export function GenerateWorkspace({
           baseSeed: initialSelected?.seed ?? 42,
           steps: DEFAULT_GENERATE_MODEL === "minit2i" ? MINIT2I_STEPS : DL2_SCHEDULER.steps,
           model: DEFAULT_GENERATE_MODEL,
-          engine: webGpuSupported ? defaultEngine : "wasm",
+          engine: effectiveEngine,
           total: sanitizedInitialVariations,
           prompt: initialSelected?.prompt ?? GENERATE_PROMPT_PRESETS[0].prompt,
           currentVariationIndex: initialActiveVariationIndex
@@ -493,12 +495,6 @@ export function GenerateWorkspace({
   const doneReceivedRef = useRef<boolean>(false);
   const activeBatchRef = useRef<ActiveBatchState | null>(null);
   const copyResetTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (!webGpuSupported && engine === "webgpu") {
-      setEngine("wasm");
-    }
-  }, [webGpuSupported, engine]);
 
   const revokeUrl = (url: string) => {
     if (objectUrlsRef.current.has(url)) {
@@ -685,7 +681,7 @@ export function GenerateWorkspace({
               engine: msg.engine,
               model: msg.model,
               message: msg.message,
-              fallbackEngine: activeBatchRef.current?.engine ?? engine,
+              fallbackEngine: activeBatchRef.current?.engine ?? effectiveEngine,
               fallbackModel: activeBatchRef.current?.model ?? model
             })
           );
@@ -744,10 +740,10 @@ export function GenerateWorkspace({
               setInferenceError(
                 buildGenerateInferenceError({
                   code: "inference_error",
-                  engine: batchSnapshot?.engine ?? engine,
+                  engine: batchSnapshot?.engine ?? effectiveEngine,
                   model: batchSnapshot?.model ?? model,
                   message: "Failed to encode generated image.",
-                  fallbackEngine: engine,
+                  fallbackEngine: effectiveEngine,
                   fallbackModel: model
                 })
               );
@@ -827,10 +823,10 @@ export function GenerateWorkspace({
         setInferenceError(
           buildGenerateInferenceError({
             code: "inference_error",
-            engine: activeBatchRef.current?.engine ?? engine,
+            engine: activeBatchRef.current?.engine ?? effectiveEngine,
             model: activeBatchRef.current?.model ?? model,
-            message: err.message || "Image generator worker error.",
-            fallbackEngine: engine,
+            message: err.message || GENERATE_COPY.workerErrorFallback,
+            fallbackEngine: effectiveEngine,
             fallbackModel: model
           })
         );
@@ -849,8 +845,7 @@ export function GenerateWorkspace({
     }
     setPromptError(null);
     clearCopyFeedback();
-    const effectiveEngine: InferenceEngine =
-      override?.engine ?? (webGpuSupported ? engine : "wasm");
+    const runEngine: InferenceEngine = override?.engine ?? effectiveEngine;
     setConfirmingClearHistory(false);
     const baseSeed = resolveRunSeed(seed, seedLocked);
     if (!seedLocked) {
@@ -868,7 +863,7 @@ export function GenerateWorkspace({
       baseSeed,
       steps: activeSteps,
       model,
-      engine: effectiveEngine,
+      engine: runEngine,
       total: variations,
       prompt: trimmed,
       currentVariationIndex: 0
@@ -882,10 +877,8 @@ export function GenerateWorkspace({
     setProgressPct(null);
     setStatusMessage(
       variations > 1
-        ? `Starting ${variations} variations (Seeds ${baseSeed}–${baseSeed + variations - 1})...`
-        : isMiniT2i
-          ? "Starting MiniT2I-B-16-MF generator..."
-          : "Starting DreamLite2-mobile generator..."
+        ? `Starting ${variations} variations...`
+        : GENERATE_COPY.progress.preparingModel
     );
 
     ensureWorker().postMessage({
@@ -894,7 +887,7 @@ export function GenerateWorkspace({
       prompt: trimmed,
       seed: baseSeed,
       steps: activeSteps,
-      engine: effectiveEngine,
+      engine: runEngine,
       model,
       variations
     });
@@ -908,7 +901,7 @@ export function GenerateWorkspace({
     getModel: () => model,
     isBusy: () => running,
     isMounted: () => mountedRef.current,
-    setEngine,
+    setEngine: nextEngine => onEngineChange?.(nextEngine),
     clearError: () => setInferenceError(null),
     postClearSessions: () => ensureWorker().postMessage({ type: "clearSessions" }),
     startGeneration,
@@ -1080,26 +1073,37 @@ export function GenerateWorkspace({
       ? computeVariationSeeds(activeBatch.baseSeed, activeBatch.total)
       : [];
 
-  const miniT2iSizeLabel = formatCacheSize(MINIT2I_TOTAL_BYTES);
-  const dl2SizeLabel = formatCacheSize(DL2_TOTAL_BYTES);
   const hasPreviewContent = Boolean(selectedItem) || running || history.length > 0;
+  const runtimeStatusText = useMemo(
+    () => formatGenerateRuntimeStatus(effectiveEngine),
+    [effectiveEngine]
+  );
 
   const batchSummaryText = useMemo(() => {
     if (!selectedItem) {
       return isMiniT2i
-        ? `First run downloads ${miniT2iSizeLabel} from ${MINIT2I_HF_REPO} (SHA-256 verified)`
-        : `First run downloads ${dl2SizeLabel} from ${DL2_HF_REPO} (SHA-256 verified · ${DL2_LICENSE})`;
+        ? GENERATE_COPY.firstRunDownloadDefault
+        : GENERATE_COPY.firstRunDownloadBackup;
     }
-    const baseStats =
-      selectedItem.modelUsed === "dreamlite2"
-        ? `Active: Seed ${selectedItem.seed} · DiT: ${(selectedItem.ditMs / 1000).toFixed(1)}s (${selectedItem.engineUsed.toUpperCase()}) · Decode: ${(selectedItem.decodeMs / 1000).toFixed(1)}s (${selectedItem.vaeEngineUsed.toUpperCase()}) · Qwen3.5-0.8B · ${selectedItem.matchedTokens} tokens`
-        : `Active: Seed ${selectedItem.seed} · Total: ${(selectedItem.elapsedMs / 1000).toFixed(2)}s (${selectedItem.engineUsed.toUpperCase()}) · FLAN-T5-Large · ${selectedItem.matchedTokens} tokens`;
+    const baseStats = `Active: Seed ${selectedItem.seed} · ${(selectedItem.elapsedMs / 1000).toFixed(1)}s`;
     const warmSuffix = modelLoaded ? " · Model warm in memory" : "";
     if (batchItems.length > 1) {
       return `${batchItems.length} variations · ${baseStats}${warmSuffix}`;
     }
     return `${baseStats}${warmSuffix}`;
-  }, [selectedItem, batchItems.length, isMiniT2i, miniT2iSizeLabel, dl2SizeLabel, modelLoaded]);
+  }, [selectedItem, batchItems.length, isMiniT2i, modelLoaded]);
+
+  const technicalRunStats = useMemo(() => {
+    if (!selectedItem) return null;
+    const baseStats =
+      selectedItem.modelUsed === "dreamlite2"
+        ? `Seed ${selectedItem.seed} · DiT: ${(selectedItem.ditMs / 1000).toFixed(1)}s (${selectedItem.engineUsed.toUpperCase()}) · Decode: ${(selectedItem.decodeMs / 1000).toFixed(1)}s (${selectedItem.vaeEngineUsed.toUpperCase()}) · Qwen3.5-0.8B · ${selectedItem.matchedTokens} tokens`
+        : `Seed ${selectedItem.seed} · Total: ${(selectedItem.elapsedMs / 1000).toFixed(2)}s (${selectedItem.engineUsed.toUpperCase()}) · FLAN-T5-Large · ${selectedItem.matchedTokens} tokens`;
+    if (batchItems.length > 1) {
+      return `${batchItems.length} variations · ${baseStats}`;
+    }
+    return baseStats;
+  }, [selectedItem, batchItems.length]);
 
   const clampedProgressPct = progressPct === null ? null : clampProgressValue(progressPct);
 
@@ -1110,11 +1114,14 @@ export function GenerateWorkspace({
       <div className="studio-main">
         <div className="canvas-frame">
           <div className="canvas-head">
-            <span>{isMiniT2i ? "GENERATE · MINIT2I 512PX" : "GENERATE · DREAMLITE2 512PX"}</span>
+            <span>{GENERATE_COPY.canvasHeaderTitle}</span>
             <div className="head-right">
               <span>
                 {DL2_RESOLUTION} × {DL2_RESOLUTION} ·{" "}
-                {isMiniT2i ? `${MINIT2I_STEPS} steps MeanFlow` : `${DL2_SCHEDULER.steps} steps CFG-free`} · On-device
+                {isMiniT2i
+                  ? GENERATE_COPY.modelDefaultName
+                  : GENERATE_COPY.modelBackupName}{" "}
+                · {GENERATE_COPY.canvasHeaderOnDevice}
               </span>
               {canShowGrid && (
                 <div
@@ -1146,7 +1153,7 @@ export function GenerateWorkspace({
                   className="generate-unload-btn"
                   disabled={running}
                   onClick={handleUnloadModel}
-                  title="Release loaded generator model from GPU/WASM memory without clearing history"
+                  title={GENERATE_COPY.unloadModelTitle}
                 >
                   Unload Model
                 </button>
@@ -1281,14 +1288,12 @@ export function GenerateWorkspace({
                       </div>
                       <div className="generate-empty-copy">
                         <div className="generate-empty-title">
-                          {isMiniT2i
-                            ? "On-device MiniT2I Generator"
-                            : "On-device DreamLite2-mobile Generator"}
+                          {GENERATE_COPY.emptyStateTitle}
                         </div>
                         <div>
                           {isMiniT2i
-                            ? `Generates 512×512 images locally on your device (${miniT2iSizeLabel} first-run download).`
-                            : `Generates 512×512 images locally on your device (${dl2SizeLabel} first-run download · ${DL2_LICENSE}).`}
+                            ? GENERATE_COPY.emptyStateDescriptionDefault
+                            : GENERATE_COPY.emptyStateDescriptionBackup}
                         </div>
                       </div>
                     </div>
@@ -1437,14 +1442,19 @@ export function GenerateWorkspace({
           )}
 
           <div className="canvas-foot">
-            <span>{batchSummaryText}</span>
+            <span className="generate-foot-summary">
+              <span>{runtimeStatusText}</span>
+              <span className="generate-foot-divider" aria-hidden="true">|</span>
+              <span>{batchSummaryText}</span>
+            </span>
             {selectedItem && selectedItem.unmatchedWords.length > 0 && (
               <span
                 className="generate-oov-warning"
                 role="status"
                 aria-live="polite"
               >
-                Skipped OOV: {selectedItem.unmatchedWords.slice(0, 6).join(", ")}
+                {GENERATE_COPY.unrecognizedWordsPrefix}{" "}
+                {selectedItem.unmatchedWords.slice(0, 6).join(", ")}
               </span>
             )}
           </div>
@@ -1541,25 +1551,8 @@ export function GenerateWorkspace({
                 }}
                 disabled={running}
               >
-                <option value="minit2i">MiniT2I-B-16-MF (Default · {miniT2iSizeLabel} · MIT)</option>
-                <option value="dreamlite2">DreamLite2-mobile (HQ Backup · {dl2SizeLabel} · NC)</option>
-              </select>
-            </label>
-            <label className="slider-field">
-              <span>Execution Engine</span>
-              <select
-                className="gen-engine-select"
-                aria-label="Execution engine"
-                value={engine}
-                onChange={e => setEngine(e.target.value as InferenceEngine)}
-                disabled={running}
-              >
-                <option value="webgpu" disabled={!webGpuSupported}>
-                  {webGpuSupported
-                    ? (isMiniT2i ? "WebGPU (recommended)" : "WebGPU (Qwen3.5 + DiT + TAEF2)")
-                    : RUNTIME_COPY.engineGpuUnavailable}
-                </option>
-                <option value="wasm">WASM (CPU fallback)</option>
+                <option value="minit2i">{GENERATE_COPY.modelDefaultOption}</option>
+                <option value="dreamlite2">{GENERATE_COPY.modelBackupOption}</option>
               </select>
             </label>
             <div className="slider-field">
@@ -1646,149 +1639,190 @@ export function GenerateWorkspace({
                   : "Auto-randomizes each run. Lock to reuse seed."}
               </div>
             </div>
-            <div style={{ fontSize: "11px", color: "var(--text-muted)", lineHeight: 1.4 }}>
-              {isMiniT2i
-                ? "Fixed 4-step MeanFlow · FLAN-T5-Large · guidance 12 · MIT license."
-                : "Fixed 4-step CFG-free · GPTQ Q4 Qwen3.5-0.8B + 0.39B DiT · Non-commercial (CC BY-NC 4.0) · English only."}
-            </div>
-          </div>
-
-          <div className="insp-section gen-bundle-section" data-testid="generate-model-bundle">
-            {(() => {
-              const bundleCatalog = MODEL_CATALOG[activeBundleKey];
-              const matchedStatus =
-                bundleStatus && bundleStatus.key === activeBundleKey ? bundleStatus : null;
-              const bundleAssets = matchedStatus
-                ? matchedStatus.assets
-                : bundleCatalog.assets.map(asset => ({
-                    localFile: asset.localFile,
-                    url: asset.url,
-                    label: asset.label,
-                    maxBytes: asset.maxBytes,
-                    cached: false,
-                    sizeBytes: null
-                  }));
-              const isBundleDownloading = bundleDownload?.key === activeBundleKey;
-              const bundleDownloadPct =
-                isBundleDownloading && bundleDownload.total > 0
-                  ? Math.min(100, Math.round((bundleDownload.loaded / bundleDownload.total) * 100))
-                  : null;
-              const isFullyCached = matchedStatus?.status === "cached";
-              const isPartiallyCached = matchedStatus?.status === "partial";
-              const cachedBytes = matchedStatus?.sizeBytes ?? 0;
-              const totalBundleBytes = bundleCatalog.maxBytes;
-
-              return (
-                <>
-                  <div className="generate-bundle-head">
-                    <div className="insp-title">MODEL BUNDLE</div>
-                    <span className="generate-bundle-count">
-                      {bundleAssets.length} {bundleAssets.length === 1 ? "file" : "files"}
-                    </span>
+            <div className="generate-tech-section">
+              <button
+                type="button"
+                className="models-tech-toggle"
+                aria-expanded={showTechnicalDetails}
+                onClick={() => setShowTechnicalDetails(v => !v)}
+              >
+                <svg
+                  className={`models-tech-chevron ${showTechnicalDetails ? "open" : ""}`}
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <polyline points="9 18 15 12 9 6" />
+                </svg>
+                <span>{RUNTIME_COPY.technicalDetailsToggle}</span>
+              </button>
+              {showTechnicalDetails && (
+                <div className="models-tech-panel generate-tech-panel">
+                  <div className="generate-tech-note">
+                    {isMiniT2i
+                      ? "Fixed 4-step MeanFlow · FLAN-T5-Large · guidance 12 · MIT license."
+                      : "Fixed 4-step CFG-free · GPTQ Q4 Qwen3.5-0.8B + 0.39B DiT · Non-commercial (CC BY-NC 4.0) · English only."}
                   </div>
-                  <ul className="generate-bundle-files">
-                    {bundleAssets.map(asset => (
-                      <li className="generate-bundle-file" key={asset.localFile}>
-                        <span className="generate-bundle-file-left">
-                          <span
-                            className={`generate-bundle-dot ${asset.cached ? "cached" : "uncached"}`}
-                            title={asset.cached ? "Cached" : "Not cached"}
-                            aria-label={asset.cached ? "Cached" : "Not cached"}
-                          />
-                          <span className="generate-bundle-file-name" title={asset.label}>
-                            {asset.localFile}
-                          </span>
-                        </span>
-                        <span className="generate-bundle-file-size">
-                          {formatCacheSize(asset.sizeBytes ?? asset.maxBytes)}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                  {isBundleDownloading ? (
-                    <div className="generate-bundle-progress">
-                      <div className="generate-bundle-footer">
-                        <span className="generate-bundle-status downloading">
-                          {bundleDownloadPct !== null
-                            ? `Downloading… ${bundleDownloadPct}%`
-                            : bundleDownload.statusText}
-                        </span>
-                        {onCancelDownload && (
-                          <button
-                            type="button"
-                            className="subtle small-btn"
-                            onClick={onCancelDownload}
-                          >
-                            Cancel
-                          </button>
-                        )}
-                      </div>
-                      <div
-                        className="models-row-progress-track"
-                        role="progressbar"
-                        aria-label={`Downloading ${bundleCatalog.displayName}`}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={bundleDownloadPct ?? undefined}
-                      >
-                        <div
-                          className={`models-row-progress-fill ${
-                            bundleDownloadPct === null ? "indeterminate" : ""
-                          }`}
-                          style={
-                            bundleDownloadPct !== null
-                              ? { width: `${bundleDownloadPct}%` }
-                              : undefined
-                          }
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="generate-bundle-footer">
-                      <span
-                        className={`generate-bundle-status ${
-                          isFullyCached ? "cached" : isPartiallyCached ? "partial" : "uncached"
-                        }`}
-                      >
-                        {!cacheSupported
-                          ? `Cache Storage unavailable · ${formatCacheSize(totalBundleBytes)}`
-                          : bundleChecking && !matchedStatus
-                          ? `Checking local cache…`
-                          : isFullyCached
-                          ? `Cached locally · ${formatCacheSize(
-                              matchedStatus?.sizeBytes ?? totalBundleBytes
-                            )}`
-                          : isPartiallyCached
-                          ? `Partially cached · ${formatCacheSize(cachedBytes)} / ${formatCacheSize(
-                              totalBundleBytes
-                            )}`
-                          : `Not cached locally · 0 B / ${formatCacheSize(totalBundleBytes)}`}
-                      </span>
-                      {cacheSupported && !isFullyCached && (
-                        <button
-                          type="button"
-                          className="subtle small-btn generate-bundle-download-btn"
-                          onClick={() => void handleDownloadBundle()}
-                          disabled={
-                            !onDownloadModel ||
-                            running ||
-                            externalBusy ||
-                            (bundleChecking && !matchedStatus)
-                          }
-                        >
-                          {isPartiallyCached ? "Resume bundle" : "Download bundle"}
-                        </button>
-                      )}
+                  <div className="models-tech-row">
+                    <span>Repository</span>
+                    <code>{isMiniT2i ? MINIT2I_HF_REPO : DL2_HF_REPO}</code>
+                  </div>
+                  <div className="models-tech-row">
+                    <span>Engine key</span>
+                    <code>{effectiveEngine}</code>
+                  </div>
+                  <div className="generate-tech-group" data-testid="generate-model-bundle">
+                    {(() => {
+                      const bundleCatalog = MODEL_CATALOG[activeBundleKey];
+                      const matchedStatus =
+                        bundleStatus && bundleStatus.key === activeBundleKey ? bundleStatus : null;
+                      const bundleAssets = matchedStatus
+                        ? matchedStatus.assets
+                        : bundleCatalog.assets.map(asset => ({
+                            localFile: asset.localFile,
+                            url: asset.url,
+                            label: asset.label,
+                            maxBytes: asset.maxBytes,
+                            cached: false,
+                            sizeBytes: null
+                          }));
+                      const isBundleDownloading = bundleDownload?.key === activeBundleKey;
+                      const bundleDownloadPct =
+                        isBundleDownloading && bundleDownload.total > 0
+                          ? Math.min(100, Math.round((bundleDownload.loaded / bundleDownload.total) * 100))
+                          : null;
+                      const isFullyCached = matchedStatus?.status === "cached";
+                      const isPartiallyCached = matchedStatus?.status === "partial";
+                      const cachedBytes = matchedStatus?.sizeBytes ?? 0;
+                      const totalBundleBytes = bundleCatalog.maxBytes;
+
+                      return (
+                        <>
+                          <div className="generate-bundle-head">
+                            <div className="generate-tech-label">MODEL BUNDLE</div>
+                            <span className="generate-bundle-count">
+                              {bundleAssets.length} {bundleAssets.length === 1 ? "file" : "files"}
+                            </span>
+                          </div>
+                          <ul className="generate-bundle-files">
+                            {bundleAssets.map(asset => (
+                              <li className="generate-bundle-file" key={asset.localFile}>
+                                <span className="generate-bundle-file-left">
+                                  <span
+                                    className={`generate-bundle-dot ${asset.cached ? "cached" : "uncached"}`}
+                                    title={asset.cached ? "Cached" : "Not cached"}
+                                    aria-label={asset.cached ? "Cached" : "Not cached"}
+                                  />
+                                  <span className="generate-bundle-file-name" title={asset.label}>
+                                    {asset.localFile}
+                                  </span>
+                                </span>
+                                <span className="generate-bundle-file-size">
+                                  {formatCacheSize(asset.sizeBytes ?? asset.maxBytes)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                          {isBundleDownloading ? (
+                            <div className="generate-bundle-progress">
+                              <div className="generate-bundle-footer">
+                                <span className="generate-bundle-status downloading">
+                                  {bundleDownloadPct !== null
+                                    ? `Downloading… ${bundleDownloadPct}%`
+                                    : bundleDownload.statusText}
+                                </span>
+                                {onCancelDownload && (
+                                  <button
+                                    type="button"
+                                    className="subtle small-btn"
+                                    onClick={onCancelDownload}
+                                  >
+                                    Cancel
+                                  </button>
+                                )}
+                              </div>
+                              <div
+                                className="models-row-progress-track"
+                                role="progressbar"
+                                aria-label={`Downloading ${bundleCatalog.displayName}`}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={bundleDownloadPct ?? undefined}
+                              >
+                                <div
+                                  className={`models-row-progress-fill ${
+                                    bundleDownloadPct === null ? "indeterminate" : ""
+                                  }`}
+                                  style={
+                                    bundleDownloadPct !== null
+                                      ? { width: `${bundleDownloadPct}%` }
+                                      : undefined
+                                  }
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="generate-bundle-footer">
+                              <span
+                                className={`generate-bundle-status ${
+                                  isFullyCached ? "cached" : isPartiallyCached ? "partial" : "uncached"
+                                }`}
+                              >
+                                {!cacheSupported
+                                  ? `Cache Storage unavailable · ${formatCacheSize(totalBundleBytes)}`
+                                  : bundleChecking && !matchedStatus
+                                  ? `Checking local cache…`
+                                  : isFullyCached
+                                  ? `Cached locally · ${formatCacheSize(
+                                      matchedStatus?.sizeBytes ?? totalBundleBytes
+                                    )}`
+                                  : isPartiallyCached
+                                  ? `Partially cached · ${formatCacheSize(cachedBytes)} / ${formatCacheSize(
+                                      totalBundleBytes
+                                    )}`
+                                  : `Not cached locally · 0 B / ${formatCacheSize(totalBundleBytes)}`}
+                              </span>
+                              {cacheSupported && !isFullyCached && (
+                                <button
+                                  type="button"
+                                  className="subtle small-btn generate-bundle-download-btn"
+                                  onClick={() => void handleDownloadBundle()}
+                                  disabled={
+                                    !onDownloadModel ||
+                                    running ||
+                                    externalBusy ||
+                                    (bundleChecking && !matchedStatus)
+                                  }
+                                >
+                                  {isPartiallyCached ? "Resume bundle" : "Download bundle"}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                          {bundleDownloadError && (
+                            <div className="generate-error-text" role="alert">
+                              {bundleDownloadError}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                  {technicalRunStats && (
+                    <div className="generate-tech-group">
+                      <div className="generate-tech-label">RUN TIMINGS</div>
+                      <div className="generate-tech-note">{technicalRunStats}</div>
                     </div>
                   )}
-                  {bundleDownloadError && (
-                    <div className="generate-error-text" role="alert">
-                      {bundleDownloadError}
-                    </div>
-                  )}
-                </>
-              );
-            })()}
+                </div>
+              )}
+            </div>
           </div>
 
           {fallbackNotice && (
