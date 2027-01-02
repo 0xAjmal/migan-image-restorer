@@ -1462,3 +1462,40 @@ describe("expandCanvasForOutpaint", () => {
   });
 });
 
+describe("bidirectional vignette in applyPixelAdjustments", () => {
+  it("darkens corners for positive vignette and smoothly brightens corners for negative vignette while clamping RGB and preserving alpha", () => {
+    const w = 16;
+    const h = 16;
+    const src = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      src[i * 4] = 160;
+      src[i * 4 + 1] = 140;
+      src[i * 4 + 2] = 120;
+      src[i * 4 + 3] = 200;
+    }
+
+    const darkened = applyPixelAdjustments(src, w, h, { ...DEFAULT_ADJUSTMENTS, vignette: 60 });
+    const brightened = applyPixelAdjustments(src, w, h, { ...DEFAULT_ADJUSTMENTS, vignette: -60 });
+    const clamped = applyPixelAdjustments(src, w, h, { ...DEFAULT_ADJUSTMENTS, vignette: -100 });
+
+    const cornerIdx = 0;
+    const centerIdx = (8 * w + 8) * 4;
+
+    // Positive vignette darkens corners more than center
+    expect(darkened[cornerIdx]).toBeLessThan(160);
+    expect(darkened[centerIdx]).toBeGreaterThan(darkened[cornerIdx]);
+
+    // Negative vignette brightens corners smoothly and leaves center unchanged
+    expect(brightened[cornerIdx]).toBeGreaterThan(160);
+    expect(brightened[cornerIdx + 1]).toBeGreaterThan(140);
+    expect(brightened[cornerIdx + 2]).toBeGreaterThan(120);
+    expect(brightened[centerIdx]).toBe(160);
+
+    // Clamps brightened RGB to 255 and preserves original alpha
+    expect(clamped[cornerIdx]).toBe(255);
+    expect(clamped[cornerIdx + 3]).toBe(200);
+    expect(brightened[cornerIdx + 3]).toBe(200);
+    expect(darkened[cornerIdx + 3]).toBe(200);
+  });
+});
+

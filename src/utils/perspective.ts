@@ -22,6 +22,27 @@ export interface QuadValidationResult {
   reason?: string;
 }
 
+export interface LensCorrectionParams {
+  /** Primary radial distortion (-100..100). Negative corrects barrel distortion, positive corrects pincushion distortion. */
+  distortion: number;
+  /** Secondary r^4 edge curvature (-100..100). */
+  edgeCurvature: number;
+  /** Lateral chromatic aberration Red/Cyan radial shift (-100..100). Shifts red channel radially from image center. */
+  caRedCyan: number;
+  /** Lateral chromatic aberration Blue/Yellow radial shift (-100..100). Shifts blue channel radially from image center. */
+  caBlueYellow: number;
+  /** Optical vignette compensation (-100..100). Positive brightens dark corners, negative darkens corners. */
+  vignette: number;
+}
+
+export const DEFAULT_LENS_CORRECTION: LensCorrectionParams = {
+  distortion: 0,
+  edgeCurvature: 0,
+  caRedCyan: 0,
+  caBlueYellow: 0,
+  vignette: 0
+};
+
 export interface GeometryTransformParams {
   straightenDeg: number;
   verticalKeystone: number;
@@ -29,6 +50,7 @@ export interface GeometryTransformParams {
   dewarpEnabled: boolean;
   dewarpQuad: Quad | null;
   edgeFill: EdgeFillMode;
+  lens?: LensCorrectionParams;
 }
 
 export interface ComposedGeometryResult {
@@ -48,6 +70,64 @@ const EPS = 1e-10;
 const MIN_EDGE_LEN = 4;
 const MIN_QUAD_AREA = 64;
 const MAX_KEYSTONE_FRACTION = 0.25;
+const LENS_K1_SCALE = 0.25;
+const LENS_K2_SCALE = 0.048;
+const LENS_CA_SCALE = 0.02;
+const LENS_VIGNETTE_GAIN = 0.9;
+
+function clampLensSlider(val: number | undefined): number {
+  if (typeof val !== "number" || !Number.isFinite(val)) return 0;
+  return Math.max(-100, Math.min(100, val));
+}
+
+export function hasLensCorrection(lens?: LensCorrectionParams | null): boolean {
+  if (!lens) return false;
+  return (
+    Math.abs(clampLensSlider(lens.distortion)) > 1e-6 ||
+    Math.abs(clampLensSlider(lens.edgeCurvature)) > 1e-6 ||
+    Math.abs(clampLensSlider(lens.caRedCyan)) > 1e-6 ||
+    Math.abs(clampLensSlider(lens.caBlueYellow)) > 1e-6 ||
+    Math.abs(clampLensSlider(lens.vignette)) > 1e-6
+  );
+}
+
+export function hasRadialLensDistortion(lens?: LensCorrectionParams | null): boolean {
+  if (!lens) return false;
+  return (
+    Math.abs(clampLensSlider(lens.distortion)) > 1e-6 ||
+    Math.abs(clampLensSlider(lens.edgeCurvature)) > 1e-6
+  );
+}
+
+/**
+ * Applies the Brown-Conrady radial distortion mapping from undistorted source-space
+ * coordinates `(pt.x, pt.y)` to distorted source image coordinates.
+ */
+export function applyRadialDistortionPoint(
+  pt: Point,
+  width: number,
+  height: number,
+  lens?: LensCorrectionParams | null
+): Point {
+  if (!lens) return pt;
+  const k1 = (clampLensSlider(lens.distortion) / 100) * LENS_K1_SCALE;
+  const k2 = (clampLensSlider(lens.edgeCurvature) / 100) * LENS_K2_SCALE;
+  if (Math.abs(k1) <= 1e-9 && Math.abs(k2) <= 1e-9) return pt;
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const normR = Math.max(1, Math.hypot(cx, cy));
+  const invNormR = 1 / normR;
+  const dx = pt.x - cx;
+  const dy = pt.y - cy;
+  const nx = dx * invNormR;
+  const ny = dy * invNormR;
+  const r2 = nx * nx + ny * ny;
+  const radialScale = 1 + k1 * r2 + k2 * r2 * r2;
+  return {
+    x: cx + dx * radialScale,
+    y: cy + dy * radialScale
+  };
+}
 
 export function createDefaultDewarpQuad(width: number, height: number): Quad {
   const w = Math.max(1, width);
@@ -425,35 +505,72 @@ function makeKeystoneHomography(
 
 /**
  * Finds the largest centered axis-aligned rectangle (preserving source aspect ratio
- * or bounded by [width, height]) whose four corners map strictly inside [0, width] x [0, height]
- * under `dstToSrc`.
+ * or bounded by [width, height]) whose perimeter maps strictly inside [0, width] x [0, height]
+ * under `dstToSrc` and optional Brown-Conrady radial distortion.
  */
 function findLargestInscribedRectForHomography(
   width: number,
   height: number,
-  dstToSrc: Matrix3x3
+  dstToSrc: Matrix3x3,
+  lens?: LensCorrectionParams | null
 ): Rect {
   const cx = width / 2;
   const cy = height / 2;
   const margin = 0.5;
+  const checkRadial = hasRadialLensDistortion(lens);
+  const edgeSteps = checkRadial ? 16 : 1;
+
+  const pointFits = (pt: Point): boolean => {
+    const mapped = applyHomographyPoint(dstToSrc, pt);
+    if (!mapped) return false;
+    const srcPt = checkRadial ? applyRadialDistortionPoint(mapped, width, height, lens) : mapped;
+    return (
+      srcPt.x >= margin &&
+      srcPt.x <= width - margin &&
+      srcPt.y >= margin &&
+      srcPt.y <= height - margin
+    );
+  };
+
+  const rectFits = (rw: number, rh: number): boolean => {
+    const x0 = Math.floor((width - rw) / 2);
+    const y0 = Math.floor((height - rh) / 2);
+    const left = x0 + 0.5;
+    const right = x0 + rw - 0.5;
+    const top = y0 + 0.5;
+    const bottom = y0 + rh - 0.5;
+    for (let i = 0; i <= edgeSteps; i++) {
+      const t = i / edgeSteps;
+      const x = left + (right - left) * t;
+      const y = top + (bottom - top) * t;
+      if (
+        !pointFits({ x, y: top }) ||
+        !pointFits({ x, y: bottom }) ||
+        !pointFits({ x: left, y }) ||
+        !pointFits({ x: right, y })
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
 
   const fits = (scale: number): boolean => {
     const hw = (width * scale) / 2;
     const hh = (height * scale) / 2;
-    const corners: Point[] = [
-      { x: cx - hw, y: cy - hh },
-      { x: cx + hw, y: cy - hh },
-      { x: cx + hw, y: cy + hh },
-      { x: cx - hw, y: cy + hh }
-    ];
-    for (const pt of corners) {
-      const mapped = applyHomographyPoint(dstToSrc, pt);
-      if (!mapped) return false;
+    const left = cx - hw;
+    const right = cx + hw;
+    const top = cy - hh;
+    const bottom = cy + hh;
+    for (let i = 0; i <= edgeSteps; i++) {
+      const t = i / edgeSteps;
+      const x = left + (right - left) * t;
+      const y = top + (bottom - top) * t;
       if (
-        mapped.x < margin ||
-        mapped.x > width - margin ||
-        mapped.y < margin ||
-        mapped.y > height - margin
+        !pointFits({ x, y: top }) ||
+        !pointFits({ x, y: bottom }) ||
+        !pointFits({ x: left, y }) ||
+        !pointFits({ x: right, y })
       ) {
         return false;
       }
@@ -476,13 +593,18 @@ function findLargestInscribedRectForHomography(
     }
   }
 
-  const rw = Math.max(1, Math.min(width, Math.floor(width * lo)));
-  const rh = Math.max(1, Math.min(height, Math.floor(height * lo)));
+  let rw = Math.max(1, Math.min(width, Math.floor(width * lo)));
+  let rh = Math.max(1, Math.min(height, Math.floor(height * lo)));
+  while (rw > 1 && rh > 1 && !rectFits(rw, rh)) {
+    rw -= 1;
+    rh -= 1;
+  }
+
   return {
     x: Math.floor((width - rw) / 2),
     y: Math.floor((height - rh) / 2),
-    w: rw,
-    h: rh
+    w: Math.max(1, rw),
+    h: Math.max(1, rh)
   };
 }
 
@@ -503,6 +625,7 @@ export function composeGeometryHomography(
 
   const hasRot = Math.abs(angleDeg) > 1e-6;
   const hasKeystone = Math.abs(vKey) > 1e-6 || Math.abs(hKey) > 1e-6;
+  const hasRadialLens = hasRadialLensDistortion(params.lens);
   const useDewarp = Boolean(params.dewarpEnabled && params.dewarpQuad);
 
   let baseSrcToDst: Matrix3x3 = IDENTITY_MATRIX_3X3;
@@ -565,8 +688,8 @@ export function composeGeometryHomography(
     };
   }
 
-  // Pure rotation with Auto-crop uses exact analytical inscribed rectangle
-  if (!useDewarp && !hasKeystone && hasRot) {
+  // Pure rotation with Auto-crop uses exact analytical inscribed rectangle (when no radial distortion)
+  if (!useDewarp && !hasKeystone && !hasRadialLens && hasRot) {
     const inscribed = computeInscribedRect(w, h, angleDeg);
     if (params.edgeFill === "auto-crop") {
       // Shift output so (0, 0) corresponds to (inscribed.x, inscribed.y) in rotated center frame
@@ -602,9 +725,9 @@ export function composeGeometryHomography(
     };
   }
 
-  // Combined rotation + keystone (without dewarp) with Auto-crop
-  if (!useDewarp && (hasRot || hasKeystone) && params.edgeFill === "auto-crop") {
-    const inscribed = findLargestInscribedRectForHomography(w, h, baseDstToSrc);
+  // Combined rotation, keystone, and/or radial lens distortion (without dewarp) with Auto-crop
+  if (!useDewarp && (hasRot || hasKeystone || hasRadialLens) && params.edgeFill === "auto-crop") {
+    const inscribed = findLargestInscribedRectForHomography(w, h, baseDstToSrc, params.lens);
     const cropShift = makeTranslationMatrix(-inscribed.x, -inscribed.y);
     const srcToDst = multiplyMatrix3x3(cropShift, baseSrcToDst);
     const dstToSrc = invertMatrix3x3(srcToDst) ?? baseDstToSrc;
@@ -651,11 +774,44 @@ export interface WarpPerspectiveCanvasOptions {
   srcToDst?: Matrix3x3;
   /** Optional reusable scratch canvas and ImageData buffer to avoid per-frame allocations. */
   scratch?: WarpCanvasScratch;
+  /** Optional optical lens correction parameters (radial distortion, chromatic aberration, vignette). */
+  lens?: LensCorrectionParams;
+}
+
+function sampleChannelBilinear(
+  srcRgba: Uint8ClampedArray,
+  srcW: number,
+  maxX: number,
+  maxY: number,
+  sx: number,
+  sy: number,
+  channelOffset: number
+): number {
+  const cx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
+  const cy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
+  const x0 = cx | 0;
+  const y0 = cy | 0;
+  const x1 = x0 < maxX ? x0 + 1 : maxX;
+  const y1 = y0 < maxY ? y0 + 1 : maxY;
+  const fx = cx - x0;
+  const fy = cy - y0;
+  const invFx = 1 - fx;
+  const invFy = 1 - fy;
+  const row0 = y0 * srcW;
+  const row1 = y1 * srcW;
+  return (
+    srcRgba[((row0 + x0) << 2) + channelOffset] * (invFx * invFy) +
+    srcRgba[((row0 + x1) << 2) + channelOffset] * (fx * invFy) +
+    srcRgba[((row1 + x0) << 2) + channelOffset] * (invFx * fy) +
+    srcRgba[((row1 + x1) << 2) + channelOffset] * (fx * fy)
+  );
 }
 
 /**
  * Resamples an RGBA buffer using inverse projective homography (`dstToSrc`) with
- * bilinear interpolation. Out-of-bounds pixels are written as transparent `(0,0,0,0)`.
+ * bilinear interpolation, optional Brown-Conrady radial undistortion, per-channel
+ * lateral chromatic aberration, and optical vignette compensation.
+ * Out-of-bounds pixels are written as transparent `(0,0,0,0)`.
  * Accepts an optional reusable `outBuffer` of length `outW * outH * 4`.
  */
 export function warpPerspectiveRgba(
@@ -665,7 +821,8 @@ export function warpPerspectiveRgba(
   dstToSrc: Matrix3x3,
   outW: number,
   outH: number,
-  outBuffer?: Uint8ClampedArray
+  outBuffer?: Uint8ClampedArray,
+  lens?: LensCorrectionParams
 ): Uint8ClampedArray {
   const requiredLen = outW * outH * 4;
   const reused = Boolean(outBuffer && outBuffer.length === requiredLen);
@@ -675,6 +832,172 @@ export function warpPerspectiveRgba(
   const maxY = srcH - 1;
   const maxXBound = maxX + 0.5;
   const maxYBound = maxY + 0.5;
+
+  if (hasLensCorrection(lens)) {
+    const k1 = (clampLensSlider(lens?.distortion) / 100) * LENS_K1_SCALE;
+    const k2 = (clampLensSlider(lens?.edgeCurvature) / 100) * LENS_K2_SCALE;
+    const hasRadial = Math.abs(k1) > 1e-9 || Math.abs(k2) > 1e-9;
+    const caRedSlider = clampLensSlider(lens?.caRedCyan);
+    const caBlueSlider = clampLensSlider(lens?.caBlueYellow);
+    const hasCaRed = Math.abs(caRedSlider) > 1e-6;
+    const hasCaBlue = Math.abs(caBlueSlider) > 1e-6;
+    const caRedScale = 1 + (caRedSlider / 100) * LENS_CA_SCALE;
+    const caBlueScale = 1 + (caBlueSlider / 100) * LENS_CA_SCALE;
+    const vigStrength = clampLensSlider(lens?.vignette) / 100;
+    const hasVignette = Math.abs(vigStrength) > 1e-6;
+
+    const cx = srcW * 0.5;
+    const cy = srcH * 0.5;
+    const normR = Math.max(1, Math.hypot(cx, cy));
+    const invNormR2 = 1 / (normR * normR);
+    const isAffine = Math.abs(h8) > EPS && Math.abs(h6) <= EPS && Math.abs(h7) <= EPS;
+    const invH8 = isAffine ? 1 / h8 : 1;
+    const a0 = h0 * invH8;
+    const a1 = h1 * invH8;
+    const a2 = h2 * invH8;
+    const a3 = h3 * invH8;
+    const a4 = h4 * invH8;
+    const a5 = h5 * invH8;
+
+    for (let dy = 0; dy < outH; dy++) {
+      const py = dy + 0.5;
+      let pNumX = isAffine ? a0 * 0.5 + a1 * py + a2 : h0 * 0.5 + h1 * py + h2;
+      let pNumY = isAffine ? a3 * 0.5 + a4 * py + a5 : h3 * 0.5 + h4 * py + h5;
+      let den = isAffine ? 1 : h6 * 0.5 + h7 * py + h8;
+      let outIdx = dy * outW * 4;
+
+      for (let dx = 0; dx < outW; dx++) {
+        let validDen = true;
+        let ux: number;
+        let uy: number;
+        if (isAffine) {
+          ux = pNumX;
+          uy = pNumY;
+        } else if (den > EPS || den < -EPS) {
+          const invDen = 1 / den;
+          ux = pNumX * invDen;
+          uy = pNumY * invDen;
+        } else {
+          validDen = false;
+          ux = 0;
+          uy = 0;
+        }
+
+        if (validDen) {
+          const relX = ux - cx;
+          const relY = uy - cy;
+          const r2 = (relX * relX + relY * relY) * invNormR2;
+
+          let gxRel = relX;
+          let gyRel = relY;
+          if (hasRadial) {
+            const radialScale = 1 + k1 * r2 + k2 * r2 * r2;
+            gxRel = relX * radialScale;
+            gyRel = relY * radialScale;
+          }
+
+          const gSx = cx + gxRel - 0.5;
+          const gSy = cy + gyRel - 0.5;
+
+          if (gSx >= -0.5 && gSx <= maxXBound && gSy >= -0.5 && gSy <= maxYBound) {
+            const clampGx = gSx < 0 ? 0 : gSx > maxX ? maxX : gSx;
+            const clampGy = gSy < 0 ? 0 : gSy > maxY ? maxY : gSy;
+            const x0 = clampGx | 0;
+            const y0 = clampGy | 0;
+            const x1 = x0 < maxX ? x0 + 1 : maxX;
+            const y1 = y0 < maxY ? y0 + 1 : maxY;
+            const fx = clampGx - x0;
+            const fy = clampGy - y0;
+            const invFx = 1 - fx;
+            const invFy = 1 - fy;
+            const w00 = invFx * invFy;
+            const w10 = fx * invFy;
+            const w01 = invFx * fy;
+            const w11 = fx * fy;
+            const row0 = y0 * srcW;
+            const row1 = y1 * srcW;
+            const i00 = (row0 + x0) << 2;
+            const i10 = (row0 + x1) << 2;
+            const i01 = (row1 + x0) << 2;
+            const i11 = (row1 + x1) << 2;
+
+            let rVal = hasCaRed
+              ? sampleChannelBilinear(
+                  srcRgba,
+                  srcW,
+                  maxX,
+                  maxY,
+                  cx + gxRel * caRedScale - 0.5,
+                  cy + gyRel * caRedScale - 0.5,
+                  0
+                )
+              : srcRgba[i00] * w00 + srcRgba[i10] * w10 + srcRgba[i01] * w01 + srcRgba[i11] * w11;
+
+            let gVal =
+              srcRgba[i00 + 1] * w00 +
+              srcRgba[i10 + 1] * w10 +
+              srcRgba[i01 + 1] * w01 +
+              srcRgba[i11 + 1] * w11;
+
+            let bVal = hasCaBlue
+              ? sampleChannelBilinear(
+                  srcRgba,
+                  srcW,
+                  maxX,
+                  maxY,
+                  cx + gxRel * caBlueScale - 0.5,
+                  cy + gyRel * caBlueScale - 0.5,
+                  2
+                )
+              : srcRgba[i00 + 2] * w00 +
+                srcRgba[i10 + 2] * w10 +
+                srcRgba[i01 + 2] * w01 +
+                srcRgba[i11 + 2] * w11;
+
+            const aVal =
+              srcRgba[i00 + 3] * w00 +
+              srcRgba[i10 + 3] * w10 +
+              srcRgba[i01 + 3] * w01 +
+              srcRgba[i11 + 3] * w11;
+
+            if (hasVignette) {
+              const factor = Math.max(0, 1 + vigStrength * r2 * LENS_VIGNETTE_GAIN);
+              rVal *= factor;
+              gVal *= factor;
+              bVal *= factor;
+            }
+
+            dst[outIdx] = rVal <= 0 ? 0 : rVal >= 255 ? 255 : (rVal + 0.5) | 0;
+            dst[outIdx + 1] = gVal <= 0 ? 0 : gVal >= 255 ? 255 : (gVal + 0.5) | 0;
+            dst[outIdx + 2] = bVal <= 0 ? 0 : bVal >= 255 ? 255 : (bVal + 0.5) | 0;
+            dst[outIdx + 3] = aVal <= 0 ? 0 : aVal >= 255 ? 255 : (aVal + 0.5) | 0;
+          } else if (reused) {
+            dst[outIdx] = 0;
+            dst[outIdx + 1] = 0;
+            dst[outIdx + 2] = 0;
+            dst[outIdx + 3] = 0;
+          }
+        } else if (reused) {
+          dst[outIdx] = 0;
+          dst[outIdx + 1] = 0;
+          dst[outIdx + 2] = 0;
+          dst[outIdx + 3] = 0;
+        }
+
+        if (isAffine) {
+          pNumX += a0;
+          pNumY += a3;
+        } else {
+          pNumX += h0;
+          pNumY += h3;
+          den += h6;
+        }
+        outIdx += 4;
+      }
+    }
+
+    return dst;
+  }
 
   if (Math.abs(h8) > EPS && Math.abs(h6) <= EPS && Math.abs(h7) <= EPS) {
     // Pure affine specialization: constant denominator h8, zero per-pixel divisions
@@ -844,14 +1167,17 @@ export function warpPerspectiveCanvas(
 
   const outCtx = out.getContext("2d", { willReadFrequently: true })!;
 
+  const hasActiveLens = hasLensCorrection(options?.lens);
   const affineSrcToDst =
-    options?.srcToDst !== undefined
-      ? isAffineHomography(options.srcToDst)
-        ? options.srcToDst
-        : null
-      : isAffineHomography(dstToSrc)
-        ? invertMatrix3x3(dstToSrc)
-        : null;
+    hasActiveLens
+      ? null
+      : options?.srcToDst !== undefined
+        ? isAffineHomography(options.srcToDst)
+          ? options.srcToDst
+          : null
+        : isAffineHomography(dstToSrc)
+          ? invertMatrix3x3(dstToSrc)
+          : null;
 
   if (
     affineSrcToDst &&
@@ -900,7 +1226,8 @@ export function warpPerspectiveCanvas(
       dstToSrc,
       outW,
       outH,
-      outImageData.data
+      outImageData.data,
+      options?.lens
     );
   } else {
     const warpedRgba = warpPerspectiveRgba(
@@ -909,7 +1236,9 @@ export function warpPerspectiveCanvas(
       src.height,
       dstToSrc,
       outW,
-      outH
+      outH,
+      undefined,
+      options?.lens
     );
     outImageData = new ImageData(warpedRgba, outW, outH);
   }
