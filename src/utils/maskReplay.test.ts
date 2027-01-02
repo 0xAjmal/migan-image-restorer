@@ -3,6 +3,7 @@ import { MAX_MASK_COMMANDS, type MaskCommand } from "../types/document";
 import type { Rect } from "./maskRoi";
 import {
   drawCommand,
+  drawDab,
   drawStrokePath,
   MAX_STROKE_SEGMENT_STEPS,
   MAX_STROKE_TOTAL_STEPS,
@@ -423,5 +424,225 @@ describe("replayMaskCommands and drawCommand bounds tracking", () => {
     for (let i = 0; i < direct.data.length; i += 4) {
       expect(inverted.data[i]).toBe(255 - direct.data[i]);
     }
+  });
+
+  it("renders partial alpha for brush and eraser strokes when opacity is below 100", () => {
+    interface RecordedDab {
+      x: number;
+      y: number;
+      r: number;
+      val: number;
+      alpha: number;
+    }
+
+    function createAlphaCompositingCanvas(width: number, height: number) {
+      const data = new Uint8ClampedArray(width * height * 4);
+      data.fill(255);
+      const dabs: RecordedDab[] = [];
+      let fillStyle: string | { innerR: number; outerR: number; val: number; alpha: number } = "white";
+      let pendingArc: { x: number; y: number; r: number } | null = null;
+
+      const parseRgba = (style: string): { val: number; alpha: number } => {
+        if (style === "black") return { val: 0, alpha: 1 };
+        if (style === "white") return { val: 255, alpha: 1 };
+        const m = /^rgba\((\d+),\s*(\d+),\s*(\d+),\s*([0-9.]+)\)$/.exec(style);
+        if (!m) return { val: 255, alpha: 1 };
+        return { val: Number(m[1]), alpha: Number(m[4]) };
+      };
+
+      const ctx = {
+        get fillStyle() {
+          return fillStyle;
+        },
+        set fillStyle(val: string | { innerR: number; outerR: number; val: number; alpha: number }) {
+          fillStyle = val;
+        },
+        fillRect(x: number, y: number, w: number, h: number) {
+          const { val } = typeof fillStyle === "string" ? parseRgba(fillStyle) : { val: fillStyle.val };
+          const x0 = Math.max(0, Math.floor(x));
+          const y0 = Math.max(0, Math.floor(y));
+          const x1 = Math.min(width, Math.ceil(x + w));
+          const y1 = Math.min(height, Math.ceil(y + h));
+          for (let py = y0; py < y1; py++) {
+            for (let px = x0; px < x1; px++) {
+              const off = (py * width + px) * 4;
+              data[off] = data[off + 1] = data[off + 2] = val;
+              data[off + 3] = 255;
+            }
+          }
+        },
+        createRadialGradient(_x0: number, _y0: number, r0: number, _x1: number, _y1: number, r1: number) {
+          const grad = {
+            innerR: r0,
+            outerR: r1,
+            val: 0,
+            alpha: 0,
+            addColorStop(offset: number, color: string) {
+              if (offset === 0) {
+                const parsed = parseRgba(color);
+                grad.val = parsed.val;
+                grad.alpha = parsed.alpha;
+              }
+            }
+          };
+          return grad;
+        },
+        beginPath() {
+          pendingArc = null;
+        },
+        arc(x: number, y: number, r: number) {
+          pendingArc = { x, y, r };
+        },
+        fill() {
+          if (!pendingArc) return;
+          const { x, y, r } = pendingArc;
+          const style = fillStyle;
+          const isGrad = typeof style !== "string";
+          const { val, alpha } = typeof style !== "string" ? style : parseRgba(style);
+          const innerR = typeof style !== "string" ? style.innerR : r;
+          dabs.push({ x, y, r, val, alpha });
+
+          const x0 = Math.max(0, Math.floor(x - r));
+          const y0 = Math.max(0, Math.floor(y - r));
+          const x1 = Math.min(width - 1, Math.ceil(x + r));
+          const y1 = Math.min(height - 1, Math.ceil(y + r));
+          for (let py = y0; py <= y1; py++) {
+            for (let px = x0; px <= x1; px++) {
+              const dist = Math.hypot(px - x, py - y);
+              if (dist > r) continue;
+              const falloff =
+                isGrad && r > innerR && dist > innerR ? Math.max(0, 1 - (dist - innerR) / (r - innerR)) : 1;
+              const a = alpha * falloff;
+              const off = (py * width + px) * 4;
+              const blended = Math.round(data[off] * (1 - a) + val * a);
+              data[off] = data[off + 1] = data[off + 2] = blended;
+              data[off + 3] = 255;
+            }
+          }
+        },
+        getImageData(x: number, y: number, w: number, h: number) {
+          const out = new Uint8ClampedArray(w * h * 4);
+          const rowBytes = w * 4;
+          for (let py = 0; py < h; py++) {
+            const start = ((y + py) * width + x) * 4;
+            out.set(data.subarray(start, start + rowBytes), py * rowBytes);
+          }
+          return { data: out, width: w, height: h };
+        }
+      } as unknown as CanvasRenderingContext2D;
+
+      return { data, dabs, ctx };
+    }
+
+    // 1. Brush stroke at 35% flow (even with 100% hardness) writes partial alpha, not binary black
+    const brushCanvas = createAlphaCompositingCanvas(64, 64);
+    replayMaskCommands(brushCanvas.ctx, 64, 64, [
+      {
+        kind: "stroke",
+        eraser: false,
+        brush: 16,
+        hardness: 100,
+        opacity: 35,
+        points: [{ x: 32, y: 32 }]
+      }
+    ]);
+    expect(brushCanvas.dabs).toHaveLength(1);
+    expect(brushCanvas.dabs[0].val).toBe(0);
+    expect(brushCanvas.dabs[0].alpha).toBeCloseTo(0.35, 5);
+    const brushCenter = brushCanvas.data[(32 * 64 + 32) * 4];
+    expect(brushCenter).toBeGreaterThan(140);
+    expect(brushCenter).toBeLessThan(190);
+
+    // 2. Partial-flow eraser gradually reveals a masked region instead of clearing to 255 in one pass
+    const eraserCanvas = createAlphaCompositingCanvas(64, 64);
+    replayMaskCommands(eraserCanvas.ctx, 64, 64, [
+      { kind: "selectAll" },
+      {
+        kind: "stroke",
+        eraser: true,
+        brush: 16,
+        hardness: 100,
+        opacity: 35,
+        points: [{ x: 32, y: 32 }]
+      }
+    ]);
+    const afterOneErase = eraserCanvas.data[(32 * 64 + 32) * 4];
+    expect(afterOneErase).toBeGreaterThan(70);
+    expect(afterOneErase).toBeLessThan(120);
+
+    drawStrokePath(eraserCanvas.ctx, [{ x: 32, y: 32 }], 16, true, 100, 35);
+    const afterTwoErases = eraserCanvas.data[(32 * 64 + 32) * 4];
+    expect(afterTwoErases).toBeGreaterThan(afterOneErase);
+    expect(afterTwoErases).toBeLessThan(200);
+  });
+
+  it("matches single-call polyline replay when live-painting continuation segments with skipStartDab", () => {
+    interface DabCall {
+      x: number;
+      y: number;
+      r: number;
+      style: string;
+    }
+
+    function createDabRecorder() {
+      const calls: DabCall[] = [];
+      let fillStyle = "";
+      let lastArc: { x: number; y: number; r: number } | null = null;
+      const ctx = {
+        get fillStyle() {
+          return fillStyle;
+        },
+        set fillStyle(val: string | { stop0?: string }) {
+          fillStyle = typeof val === "string" ? val : (val.stop0 ?? "");
+        },
+        createRadialGradient() {
+          const grad = {
+            stop0: "",
+            addColorStop(offset: number, color: string) {
+              if (offset === 0) grad.stop0 = color;
+            }
+          };
+          return grad;
+        },
+        beginPath() {
+          lastArc = null;
+        },
+        arc(x: number, y: number, r: number) {
+          lastArc = { x, y, r };
+        },
+        fill() {
+          if (lastArc) {
+            calls.push({ x: lastArc.x, y: lastArc.y, r: lastArc.r, style: fillStyle });
+          }
+        }
+      } as unknown as CanvasRenderingContext2D;
+      return { calls, ctx };
+    }
+
+    const pts = [
+      { x: 10, y: 10 },
+      { x: 24, y: 14 },
+      { x: 40, y: 22 },
+      { x: 52, y: 18 }
+    ];
+
+    for (const hardness of [100, 60]) {
+      const live = createDabRecorder();
+      drawDab(live.ctx, pts[0].x, pts[0].y, 24 / 2, false, hardness, 35);
+      for (let i = 1; i < pts.length; i++) {
+        drawStrokePath(live.ctx, [pts[i - 1], pts[i]], 24, false, hardness, 35, true);
+      }
+
+      const replayed = createDabRecorder();
+      drawStrokePath(replayed.ctx, pts, 24, false, hardness, 35);
+
+      expect(live.calls).toEqual(replayed.calls);
+      expect(live.calls.length).toBeGreaterThan(pts.length);
+    }
+
+    // skipStartDab with a single point emits zero dabs
+    const singlePt = createDabRecorder();
+    drawStrokePath(singlePt.ctx, [{ x: 10, y: 10 }], 24, false, 100, 35, true);
+    expect(singlePt.calls).toHaveLength(0);
   });
 });

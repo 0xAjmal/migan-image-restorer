@@ -1,15 +1,25 @@
 import { describe, expect, it, vi } from "vitest";
 import { MAX_SOURCE_PIXELS } from "../types/document";
 import {
+  COLLAGE_ASPECT_RATIOS,
+  COLLAGE_DEFAULT_HERO_SPLIT,
   COLLAGE_MAX_IMAGES,
+  COLLAGE_MIN_TRACK_SHARE,
   DEFAULT_COLLAGE_OPTIONS,
+  applyCollageDividerDrag,
   computeCollageCanvasDimensions,
   computeCollageCellDrawRect,
+  computeCollageDividers,
   computeCollageGridCells,
   computeCollageProxyDimensions,
   computeContactSheetGrid,
+  hasCustomCollageSplits,
   hitTestCollageCell,
+  hitTestCollageDivider,
+  normalizeHeroSplit,
+  normalizeTrackWeights,
   renderCollageFullResCanvas,
+  resetCollageDivider,
   swapCollageItems,
   type CollageItemMeta,
   type CollageLayoutOptions,
@@ -40,11 +50,24 @@ describe("collageLayout", () => {
     const a4 = computeCollageCanvasDimensions("a4", 2970);
     expect(a4).toEqual({ width: 2100, height: 2970 });
 
-    // Exceeds 64 MP -> capped cleanly
+    // Vertical social ratios 9:16 and 2:3
+    expect(COLLAGE_ASPECT_RATIOS.map(r => r.id)).toEqual(["1:1", "4:5", "16:9", "9:16", "3:2", "2:3", "a4"]);
+    expect(computeCollageCanvasDimensions("9:16", 2400)).toEqual({ width: 1350, height: 2400 });
+    expect(computeCollageCanvasDimensions("2:3", 2400)).toEqual({ width: 1600, height: 2400 });
+
+    // Exceeds 64 MP -> capped cleanly for 1:1, 9:16, and 2:3
     const huge = computeCollageCanvasDimensions("1:1", 12000, MAX_SOURCE_PIXELS);
     expect(huge.width * huge.height).toBeLessThanOrEqual(MAX_SOURCE_PIXELS);
     expect(huge.width).toBe(8000);
     expect(huge.height).toBe(8000);
+
+    const hugeVertical = computeCollageCanvasDimensions("9:16", 20000, MAX_SOURCE_PIXELS);
+    expect(hugeVertical.width * hugeVertical.height).toBeLessThanOrEqual(MAX_SOURCE_PIXELS);
+    expect(hugeVertical.height).toBeGreaterThan(hugeVertical.width);
+
+    const hugePortrait = computeCollageCanvasDimensions("2:3", 20000, MAX_SOURCE_PIXELS);
+    expect(hugePortrait.width * hugePortrait.height).toBeLessThanOrEqual(MAX_SOURCE_PIXELS);
+    expect(hugePortrait.height).toBeGreaterThan(hugePortrait.width);
   });
 
   it("downscales 16 high-resolution proxies to stay well within the 64 MP memory budget", () => {
@@ -197,6 +220,224 @@ describe("collageLayout", () => {
         expect(c.height).toBe(0);
       }
       expect(mockCtx.drawImage).toHaveBeenCalledTimes(4);
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
+
+  it("applies normalized column/row weights and enforces the 12% minimum track share", () => {
+    const normalized = normalizeTrackWeights([0.02, 0.5, 0.48], 3);
+    expect(normalized[0]).toBeGreaterThanOrEqual(COLLAGE_MIN_TRACK_SHARE - 1e-6);
+    expect(normalized.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 6);
+
+    const opts: CollageLayoutOptions = {
+      ...DEFAULT_COLLAGE_OPTIONS,
+      preset: "3x2",
+      padding: 20,
+      gutter: 10,
+      colWeights: [0.5, 0.3, 0.2],
+      rowWeights: [0.7, 0.3]
+    };
+    const cells = computeCollageGridCells(1000, 1000, opts, 6);
+    expect(cells).toHaveLength(6);
+
+    // Row 0 columns follow 50% / 30% / 20% proportions and never overlap
+    expect(cells[0].w).toBeGreaterThan(cells[1].w);
+    expect(cells[1].w).toBeGreaterThan(cells[2].w);
+    expect(cells[0].x + cells[0].w).toBeLessThan(cells[1].x);
+    expect(cells[1].x + cells[1].w).toBeLessThan(cells[2].x);
+    expect(cells[2].x + cells[2].w).toBe(980);
+
+    // Row 0 height > Row 1 height according to 70% / 30% row weights
+    expect(cells[0].h).toBeGreaterThan(cells[3].h);
+    expect(cells[0].y + cells[0].h).toBeLessThan(cells[3].y);
+    expect(cells[3].y + cells[3].h).toBe(980);
+  });
+
+  it("supports custom hero-strip splits in landscape and portrait orientations with clamping", () => {
+    expect(normalizeHeroSplit(undefined)).toBe(COLLAGE_DEFAULT_HERO_SPLIT);
+    expect(normalizeHeroSplit(0.02)).toBe(COLLAGE_MIN_TRACK_SHARE);
+    expect(normalizeHeroSplit(0.99)).toBe(1 - COLLAGE_MIN_TRACK_SHARE);
+
+    // Portrait 9:16 Hero Strip at 68% / 32%
+    const portraitOpts: CollageLayoutOptions = {
+      ...DEFAULT_COLLAGE_OPTIONS,
+      preset: "hero-strip",
+      aspectRatio: "9:16",
+      padding: 20,
+      gutter: 10,
+      heroSplit: 0.68
+    };
+    const portraitCells = computeCollageGridCells(1350, 2400, portraitOpts, 3);
+    expect(portraitCells).toHaveLength(3);
+    const totalInnerH = portraitCells[0].h + portraitCells[1].h;
+    expect(portraitCells[0].h / totalInnerH).toBeCloseTo(0.68, 2);
+    expect(portraitCells[1].h / totalInnerH).toBeCloseTo(0.32, 2);
+
+    // Landscape 16:9 Hero Strip at 50% / 50%
+    const landscapeOpts: CollageLayoutOptions = {
+      ...DEFAULT_COLLAGE_OPTIONS,
+      preset: "hero-strip",
+      aspectRatio: "16:9",
+      padding: 20,
+      gutter: 10,
+      heroSplit: 0.5
+    };
+    const landscapeCells = computeCollageGridCells(1600, 900, landscapeOpts, 3);
+    expect(landscapeCells[0].w).toBeCloseTo(landscapeCells[1].w, -1);
+  });
+
+  it("computes divider geometry, hit-tests with 0px gutter, snaps drags, and resets splits", () => {
+    const zeroGutterOpts: CollageLayoutOptions = {
+      ...DEFAULT_COLLAGE_OPTIONS,
+      preset: "hero-strip",
+      aspectRatio: "9:16",
+      padding: 0,
+      gutter: 0
+    };
+    const dividers = computeCollageDividers(900, 1600, zeroGutterOpts, 3);
+    const heroDivider = dividers.find(d => d.kind === "hero");
+    expect(heroDivider).toBeDefined();
+    expect(heroDivider?.orientation).toBe("horizontal");
+
+    // Hit-test succeeds within 12px hit band even when gutter is 0px
+    const hit = hitTestCollageDivider(
+      { x: heroDivider!.x, y: heroDivider!.y + 5 },
+      dividers,
+      12
+    );
+    expect(hit?.id).toBe("hero");
+
+    // Misses far away from any divider
+    expect(hitTestCollageDivider({ x: 100, y: 100 }, dividers, 12)).toBeNull();
+
+    // Drag near center (50.8%) snaps cleanly to 50% center split
+    const centerSnapPatch = applyCollageDividerDrag(
+      heroDivider!,
+      { x: heroDivider!.x, y: heroDivider!.axisOrigin + heroDivider!.axisAvailableSpan * 0.508 },
+      [],
+      true
+    );
+    expect(centerSnapPatch.heroSplit).toBeCloseTo(0.5, 4);
+
+    // Drag near 70% (70.5%) snaps cleanly to 70% (5% increment)
+    const stepSnapPatch = applyCollageDividerDrag(
+      heroDivider!,
+      { x: heroDivider!.x, y: heroDivider!.axisOrigin + heroDivider!.axisAvailableSpan * 0.705 },
+      [],
+      true
+    );
+    expect(stepSnapPatch.heroSplit).toBeCloseTo(0.7, 4);
+
+    // Dragging extreme top clamps at 12% minimum share
+    const clampedPatch = applyCollageDividerDrag(
+      heroDivider!,
+      { x: heroDivider!.x, y: 0 },
+      [],
+      true
+    );
+    expect(clampedPatch.heroSplit).toBe(COLLAGE_MIN_TRACK_SHARE);
+
+    // hasCustomCollageSplits & resetCollageDivider
+    expect(hasCustomCollageSplits(zeroGutterOpts)).toBe(false);
+    expect(hasCustomCollageSplits({ ...zeroGutterOpts, heroSplit: 0.68 })).toBe(true);
+    expect(resetCollageDivider(heroDivider!)).toEqual({ heroSplit: undefined });
+
+    // Grid column divider drag keeps non-adjacent column fixed and enforces 12% min share
+    const gridOpts: CollageLayoutOptions = {
+      ...DEFAULT_COLLAGE_OPTIONS,
+      preset: "3x2",
+      padding: 0,
+      gutter: 0
+    };
+    const gridDividers = computeCollageDividers(1200, 800, gridOpts, 6);
+    const firstColDivider = gridDividers.find(d => d.id === "col-0")!;
+    const gridPatch = applyCollageDividerDrag(
+      firstColDivider,
+      { x: 600, y: 400 },
+      [1 / 3, 1 / 3, 1 / 3],
+      true
+    );
+    expect(gridPatch.colWeights).toHaveLength(3);
+    expect(gridPatch.colWeights![0]).toBeCloseTo(0.5, 2);
+    expect(gridPatch.colWeights![2]).toBeCloseTo(1 / 3, 2);
+    expect(resetCollageDivider(firstColDivider)).toEqual({ colWeights: undefined });
+  });
+
+  it("preserves custom 9:16 hero-strip proportions identically between preview and full-res export", async () => {
+    const drawCalls: Array<{ dx: number; dy: number; dw: number; dh: number }> = [];
+    const mockCtx = {
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      font: "",
+      textBaseline: "alphabetic",
+      textAlign: "start",
+      save: vi.fn(),
+      restore: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      rect: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      closePath: vi.fn(),
+      clip: vi.fn(),
+      setLineDash: vi.fn(),
+      drawImage: vi.fn(
+        (
+          _src: unknown,
+          _sx: number,
+          _sy: number,
+          _sw: number,
+          _sh: number,
+          dx: number,
+          dy: number,
+          dw: number,
+          dh: number
+        ) => {
+          drawCalls.push({ dx, dy, dw, dh });
+        }
+      ),
+      measureText: vi.fn(() => ({ width: 40 })),
+      fillText: vi.fn()
+    };
+
+    const fakeOutCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => mockCtx)
+    } as unknown as HTMLCanvasElement;
+
+    const origDocument = globalThis.document;
+    globalThis.document = {
+      createElement: vi.fn(() => fakeOutCanvas)
+    } as unknown as Document;
+
+    const opts: CollageLayoutOptions = {
+      ...DEFAULT_COLLAGE_OPTIONS,
+      preset: "hero-strip",
+      aspectRatio: "9:16",
+      heroSplit: 0.68
+    };
+    const items = [makeItem("hero"), makeItem("left"), makeItem("right")];
+
+    try {
+      const out = await renderCollageFullResCanvas(items, opts, 2400, async () => ({
+        source: { width: 1000, height: 1000 } as HTMLCanvasElement,
+        width: 1000,
+        height: 1000
+      }));
+      expect(out.width).toBe(1350);
+      expect(out.height).toBe(2400);
+      expect(drawCalls).toHaveLength(3);
+
+      const previewDims = computeCollageCanvasDimensions("9:16", 1400);
+      const previewCells = computeCollageGridCells(previewDims.width, previewDims.height, opts, items.length);
+      const exportHeroRatio = drawCalls[0].dh / out.height;
+      const previewHeroRatio = previewCells[0].h / previewDims.height;
+      expect(exportHeroRatio).toBeCloseTo(previewHeroRatio, 2);
     } finally {
       globalThis.document = origDocument;
     }
