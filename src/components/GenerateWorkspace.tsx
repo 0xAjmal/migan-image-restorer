@@ -156,6 +156,11 @@ interface GenerateWorkspaceProps {
   onHandoffToWorkspace: (file: File, targetTab: GenerateHandoffTab) => void;
   initialHistory?: GenerateHistoryItem[];
   initialVariations?: VariationCount;
+  initialRunning?: boolean;
+  initialStatusMessage?: string | null;
+  initialProgressPct?: number | null;
+  initialErrorMsg?: string | null;
+  initialActiveVariationIndex?: number;
 }
 
 interface ActiveBatchState {
@@ -170,6 +175,11 @@ interface ActiveBatchState {
 }
 
 export { GENERATE_SEED_MAX, generateRandomSeed, resolveRunSeed };
+
+export function clampProgressValue(progressPct: number): number {
+  if (!Number.isFinite(progressPct)) return 0;
+  return Math.max(0, Math.min(100, Math.round(progressPct)));
+}
 
 export function shouldTriggerPromptSubmit(
   event: { key: string; ctrlKey: boolean; metaKey: boolean },
@@ -208,12 +218,18 @@ export function GenerateWorkspace({
   defaultEngine,
   onHandoffToWorkspace,
   initialHistory = [],
-  initialVariations = 1
+  initialVariations = 1,
+  initialRunning = false,
+  initialStatusMessage = null,
+  initialProgressPct = null,
+  initialErrorMsg = null,
+  initialActiveVariationIndex = 0
 }: GenerateWorkspaceProps) {
   const initialSelected = initialHistory[0] ?? null;
   const initialBatchItems = initialSelected
     ? getBatchHistoryItems(initialHistory, initialSelected.batchId)
     : [];
+  const sanitizedInitialVariations = sanitizeVariationCount(initialVariations);
 
   const [prompt, setPrompt] = useState<string>(
     initialSelected?.prompt ?? GENERATE_PROMPT_PRESETS[0].prompt
@@ -223,20 +239,33 @@ export function GenerateWorkspace({
     createInitialSeedState(initialSelected?.seed)
   );
   const seedLocked = seedState.mode === "locked";
-  const [variations, setVariations] = useState<VariationCount>(
-    sanitizeVariationCount(initialVariations)
-  );
+  const [variations, setVariations] = useState<VariationCount>(sanitizedInitialVariations);
   const [engine, setEngine] = useState<InferenceEngine>(defaultEngine);
-  const [running, setRunning] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [progressPct, setProgressPct] = useState<number | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [running, setRunning] = useState(initialRunning);
+  const [statusMessage, setStatusMessage] = useState<string | null>(initialStatusMessage);
+  const [progressPct, setProgressPct] = useState<number | null>(initialProgressPct);
+  const [errorMsg, setErrorMsg] = useState<string | null>(initialErrorMsg);
   const [history, setHistory] = useState<GenerateHistoryItem[]>(initialHistory);
   const [selectedId, setSelectedId] = useState<string | null>(initialSelected?.id ?? null);
   const [viewMode, setViewMode] = useState<"grid" | "focus">(
-    initialBatchItems.length > 1 ? "grid" : "focus"
+    initialBatchItems.length > 1 || (initialRunning && sanitizedInitialVariations > 1)
+      ? "grid"
+      : "focus"
   );
-  const [activeBatch, setActiveBatch] = useState<ActiveBatchState | null>(null);
+  const [activeBatch, setActiveBatch] = useState<ActiveBatchState | null>(
+    initialRunning && sanitizedInitialVariations > 1
+      ? {
+          id: "initial-batch",
+          requestId: 0,
+          baseSeed: initialSelected?.seed ?? 42,
+          steps: DEFAULT_GENERATE_MODEL === "minit2i" ? MINIT2I_STEPS : DL2_SCHEDULER.steps,
+          model: DEFAULT_GENERATE_MODEL,
+          total: sanitizedInitialVariations,
+          prompt: initialSelected?.prompt ?? GENERATE_PROMPT_PRESETS[0].prompt,
+          currentVariationIndex: initialActiveVariationIndex
+        }
+      : null
+  );
   const [copyState, setCopyState] = useState<CopyFeedbackState>("idle");
   const [copyError, setCopyError] = useState<string | null>(null);
 
@@ -695,8 +724,10 @@ export function GenerateWorkspace({
     return baseStats;
   }, [selectedItem, batchItems.length, isMiniT2i]);
 
+  const clampedProgressPct = progressPct === null ? null : clampProgressValue(progressPct);
+
   return (
-    <div className="studio-body" role="main" aria-label="Text-to-Image Generator">
+    <div className="studio-body">
       <div className="studio-main">
         <div className="canvas-frame">
           <div className="canvas-head">
@@ -779,16 +810,27 @@ export function GenerateWorkspace({
                       className={`generate-tile generate-tile-pending${isCurrentSlot ? " active" : ""}`}
                     >
                       <div className="generate-tile-pending-body">
-                        <div className="generate-tile-pending-title">
+                        <div
+                          className="generate-tile-pending-title"
+                          role={isCurrentSlot ? "status" : undefined}
+                          aria-live={isCurrentSlot ? "polite" : undefined}
+                        >
                           {isCurrentSlot
                             ? (statusMessage ?? `Variation ${slotIdx + 1} of ${gridSlotCount}...`)
                             : `Queued · Variation ${slotIdx + 1}`}
                         </div>
-                        {isCurrentSlot && progressPct !== null && (
-                          <div className="generate-progress-bar">
+                        {isCurrentSlot && clampedProgressPct !== null && (
+                          <div
+                            className="generate-progress-bar"
+                            role="progressbar"
+                            aria-label={`Generation progress for variation ${slotIdx + 1} of ${gridSlotCount}`}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={clampedProgressPct}
+                          >
                             <div
                               className="generate-progress-fill"
-                              style={{ width: `${progressPct}%` }}
+                              style={{ width: `${clampedProgressPct}%` }}
                             />
                           </div>
                         )}
@@ -836,26 +878,33 @@ export function GenerateWorkspace({
                       <div>
                         {isMiniT2i
                           ? "Generates 512×512 images locally in a single 4-step MeanFlow graph with a real FLAN-T5-Large text encoder (~314 MB, MIT, no VAE)."
-                          : "Higher-quality 4-step CFG-free generator using GPTQ 4-bit Qwen3.5-0.8B, 0.39B hybrid DiT, and TAEF2 FP16 decoder (~656 MB, English-only, non-commercial CC BY-NC 4.0)."}
+                          : "Higher-quality 4-step CFG-free generator using GPTQ 4-bit Qwen3.5-0.8B, 0.39B hybrid DiT, and TAEF2 FP16 decoder (~727 MB, English-only, non-commercial CC BY-NC 4.0)."}
                       </div>
                     </div>
                   )
                 )}
 
                 {focusProgressMode === "banner" && (
-                  <div
-                    className="generate-progress-banner"
-                    role="status"
-                    aria-live="polite"
-                  >
-                    <div className="generate-progress-text">
+                  <div className="generate-progress-banner">
+                    <div
+                      className="generate-progress-text"
+                      role="status"
+                      aria-live="polite"
+                    >
                       {statusMessage ?? "Generating..."}
                     </div>
-                    {progressPct !== null && (
-                      <div className="generate-progress-bar">
+                    {clampedProgressPct !== null && (
+                      <div
+                        className="generate-progress-bar"
+                        role="progressbar"
+                        aria-label="Image generation progress"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={clampedProgressPct}
+                      >
                         <div
                           className="generate-progress-fill"
-                          style={{ width: `${progressPct}%` }}
+                          style={{ width: `${clampedProgressPct}%` }}
                         />
                       </div>
                     )}
@@ -863,19 +912,26 @@ export function GenerateWorkspace({
                 )}
 
                 {focusProgressMode === "overlay" && (
-                  <div
-                    className="generate-progress-overlay"
-                    role="status"
-                    aria-live="polite"
-                  >
-                    <div className="generate-progress-text">
+                  <div className="generate-progress-overlay">
+                    <div
+                      className="generate-progress-text"
+                      role="status"
+                      aria-live="polite"
+                    >
                       {statusMessage ?? "Generating..."}
                     </div>
-                    {progressPct !== null && (
-                      <div className="generate-progress-bar">
+                    {clampedProgressPct !== null && (
+                      <div
+                        className="generate-progress-bar"
+                        role="progressbar"
+                        aria-label="Image generation progress"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={clampedProgressPct}
+                      >
                         <div
                           className="generate-progress-fill"
-                          style={{ width: `${progressPct}%` }}
+                          style={{ width: `${clampedProgressPct}%` }}
                         />
                       </div>
                     )}
@@ -959,7 +1015,11 @@ export function GenerateWorkspace({
           <div className="canvas-foot">
             <span>{batchSummaryText}</span>
             {selectedItem && selectedItem.unmatchedWords.length > 0 && (
-              <span className="generate-oov-warning">
+              <span
+                className="generate-oov-warning"
+                role="status"
+                aria-live="polite"
+              >
                 Skipped OOV: {selectedItem.unmatchedWords.slice(0, 6).join(", ")}
               </span>
             )}
@@ -1045,7 +1105,7 @@ export function GenerateWorkspace({
                 disabled={running}
               >
                 <option value="minit2i">MiniT2I-B-16-MF (Default · ~314 MB · MIT)</option>
-                <option value="dreamlite2">DreamLite2-mobile v2 (HQ Backup · ~656 MB · NC)</option>
+                <option value="dreamlite2">DreamLite2-mobile (HQ Backup · ~727 MB · NC)</option>
               </select>
             </label>
             <label className="slider-field">
@@ -1180,11 +1240,17 @@ export function GenerateWorkspace({
             </div>
           </div>
 
-          {errorMsg && (
-            <div className="insp-section generate-error-card">
-              <div className="generate-error-text">{errorMsg}</div>
-            </div>
-          )}
+          <div
+            role="alert"
+            className={errorMsg ? undefined : "sr-only"}
+            style={errorMsg ? { flexShrink: 0 } : undefined}
+          >
+            {errorMsg && (
+              <div className="insp-section generate-error-card">
+                <div className="generate-error-text">{errorMsg}</div>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="insp-actions">

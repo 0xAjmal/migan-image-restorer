@@ -1,3 +1,4 @@
+import { createAbortError } from "./abortError";
 import type { RetouchTileCache } from "./retouchTileCache";
 
 /**
@@ -731,15 +732,6 @@ export interface SharpenAndGrainChunkedOptions {
   shouldCancel?: () => boolean;
   onProgress?: (completedRows: number, totalRows: number) => void;
   rowsPerChunk?: number;
-}
-
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
 }
 
 function yieldToEventLoop(): Promise<void> {

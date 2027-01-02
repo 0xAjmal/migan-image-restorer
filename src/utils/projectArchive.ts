@@ -14,6 +14,7 @@ import {
   type SelectionMode,
   type WorkspaceTab
 } from "../types/document";
+import { uint8ToBase64 } from "./binaryEncoding";
 import {
   deserializeExtractedMetadata,
   serializeExtractedMetadata,
@@ -120,16 +121,6 @@ export function buildKromaFileName(originalName: string): string {
     .replace(/[\x00-\x1f<>:"/\\|?*]+/g, "_")
     .trim();
   return `${stem || "kroma-project"}${KROMA_ARCHIVE_EXTENSION}`;
-}
-
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...chunk);
-  }
-  return btoa(binary);
 }
 
 export const BASE64_CHAR_CHUNK_SIZE = 512 * 1024; // Must be a multiple of 4
