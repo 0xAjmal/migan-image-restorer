@@ -180,7 +180,6 @@ import {
   hitTestOverlay,
   moveOverlayItem,
   renderOverlaySelectionHandles,
-  renderOverlaysToContext,
   reorderOverlayItem,
   resetOverlaySize,
   resizeOverlayItem,
@@ -191,6 +190,15 @@ import {
   type OverlayHandle,
   type OverlayItem
 } from "./utils/overlayCompositing";
+import {
+  createOverlayRenderScheduler,
+  ensureOverlayBaseProxy,
+  releaseOverlayBaseProxy,
+  renderOverlayPreviewToCanvas,
+  type OverlayBaseProxyCache,
+  type OverlayRenderScheduleOptions,
+  type OverlayRenderScheduler
+} from "./utils/overlayPreview";
 import {
   computeBrushCursorDiameter,
   isBrushCursorClamped,
@@ -1167,6 +1175,8 @@ export default function App() {
   const [urlError, setUrlError] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [docVersion, setDocVersion] = useState(0);
+  const docVersionRef = useRef(docVersion);
+  docVersionRef.current = docVersion;
   const [maskVersion, setMaskVersion] = useState(0);
   const [clearingSession, setClearingSession] = useState(false);
   const [confirmClearAllStorage, setConfirmClearAllStorage] = useState(false);
@@ -1522,16 +1532,49 @@ export default function App() {
   const [overlayCanUndo, setOverlayCanUndo] = useState(false);
   const [overlayCanRedo, setOverlayCanRedo] = useState(false);
   const overlaySliderDirtyRef = useRef(false);
+  const overlayKeyDirtyRef = useRef(false);
+  const overlayKeyCommitTimerRef = useRef<number | null>(null);
+  const overlayBaseProxyRef = useRef<OverlayBaseProxyCache | null>(null);
+  const overlayRenderSchedulerRef = useRef<OverlayRenderScheduler | null>(null);
+  const overlayRenderHandlersRef = useRef<{ preview: () => void; handles: () => void }>({
+    preview: () => {},
+    handles: () => {}
+  });
+  const overlaySliderDomRefs = useRef<{
+    xInput: HTMLInputElement | null;
+    xLabel: HTMLElement | null;
+    yInput: HTMLInputElement | null;
+    yLabel: HTMLElement | null;
+    scaleInput: HTMLInputElement | null;
+    scaleLabel: HTMLElement | null;
+    opacityInput: HTMLInputElement | null;
+    opacityLabel: HTMLElement | null;
+    rotationInput: HTMLInputElement | null;
+    rotationLabel: HTMLElement | null;
+  }>({
+    xInput: null,
+    xLabel: null,
+    yInput: null,
+    yLabel: null,
+    scaleInput: null,
+    scaleLabel: null,
+    opacityInput: null,
+    opacityLabel: null,
+    rotationInput: null,
+    rotationLabel: null
+  });
   const overlayActionsRef = useRef<{
     undoOverlay: () => void;
     redoOverlay: () => void;
     deleteOverlay: () => void;
     nudgeOverlay: (dx: number, dy: number) => void;
+    commitPendingKey: () => void;
   }>({
     undoOverlay: () => {},
     redoOverlay: () => {},
     deleteOverlay: () => {},
-    nudgeOverlay: () => {}
+    nudgeOverlay: () => {},
+    commitPendingKey: () => {}
   });
   const [overlayCursor, setOverlayCursor] = useState("default");
   const [overlayApplying, setOverlayApplying] = useState(false);
@@ -1982,6 +2025,8 @@ export default function App() {
 
   const disposePreviewContext = useCallback(() => {
     cancelPreviewFrame();
+    overlayRenderSchedulerRef.current?.cancel();
+    overlayBaseProxyRef.current = releaseOverlayBaseProxy(overlayBaseProxyRef.current);
     if (previewCtxRef.current) {
       previewCtxRef.current.dispose();
       previewCtxRef.current = null;
@@ -4129,6 +4174,7 @@ export default function App() {
       editSlidingRef.current = false;
       setHoldingOriginal(false);
       setAltDown(false);
+      overlayActionsRef.current.commitPendingKey();
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (pendingSwitch) return;
@@ -4592,6 +4638,16 @@ export default function App() {
         resetSpacePan();
       } else if (e.key === "Alt") {
         setAltDown(false);
+      } else if (
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowRight" ||
+        e.key === "ArrowUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "+" ||
+        e.key === "=" ||
+        e.key === "-"
+      ) {
+        overlayActionsRef.current.commitPendingKey();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -5743,8 +5799,72 @@ export default function App() {
     setOverlayCanRedo(overlayHistoryIdxRef.current < overlayHistoryRef.current.length - 1);
   }
 
+  function clearPendingOverlayKeyTimer() {
+    if (overlayKeyCommitTimerRef.current !== null) {
+      window.clearTimeout(overlayKeyCommitTimerRef.current);
+      overlayKeyCommitTimerRef.current = null;
+    }
+  }
+
+  function syncOverlaySliderDom(item: OverlayItem | null) {
+    if (!item) return;
+    const refs = overlaySliderDomRefs.current;
+    const roundedX = Math.round(item.x);
+    const roundedY = Math.round(item.y);
+    const scalePct = getOverlayScalePercent(item);
+    const roundedOpacity = Math.round(item.opacity);
+    const roundedRotation = Math.round(item.rotationDeg);
+    if (refs.xInput && refs.xInput.value !== String(roundedX)) {
+      refs.xInput.value = String(roundedX);
+    }
+    if (refs.xLabel) {
+      refs.xLabel.textContent = `${roundedX} px`;
+    }
+    if (refs.yInput && refs.yInput.value !== String(roundedY)) {
+      refs.yInput.value = String(roundedY);
+    }
+    if (refs.yLabel) {
+      refs.yLabel.textContent = `${roundedY} px`;
+    }
+    if (refs.scaleInput) {
+      const minScale = Number(refs.scaleInput.min) || 1;
+      const maxScale = Number(refs.scaleInput.max) || scalePct;
+      const clampedScale = Math.max(minScale, Math.min(maxScale, scalePct));
+      if (refs.scaleInput.value !== String(clampedScale)) {
+        refs.scaleInput.value = String(clampedScale);
+      }
+    }
+    if (refs.scaleLabel) {
+      refs.scaleLabel.textContent = `${scalePct}%`;
+    }
+    if (refs.opacityInput && refs.opacityInput.value !== String(roundedOpacity)) {
+      refs.opacityInput.value = String(roundedOpacity);
+    }
+    if (refs.opacityLabel) {
+      refs.opacityLabel.textContent = `${roundedOpacity}%`;
+    }
+    if (refs.rotationInput && refs.rotationInput.value !== String(roundedRotation)) {
+      refs.rotationInput.value = String(roundedRotation);
+    }
+    if (refs.rotationLabel) {
+      refs.rotationLabel.textContent = `${roundedRotation}°`;
+    }
+  }
+
+  function scheduleOverlayRenderFromRef(opts: OverlayRenderScheduleOptions) {
+    if (!overlayRenderSchedulerRef.current) {
+      overlayRenderSchedulerRef.current = createOverlayRenderScheduler(
+        () => overlayRenderHandlersRef.current.preview(),
+        () => overlayRenderHandlersRef.current.handles()
+      );
+    }
+    overlayRenderSchedulerRef.current.schedule(opts);
+  }
+
   function commitOverlayStage(nextItems: OverlayItem[], nextSelectedId: string | null) {
     overlaySliderDirtyRef.current = false;
+    overlayKeyDirtyRef.current = false;
+    clearPendingOverlayKeyTimer();
     const snapshot = nextItems.map(item => ({ ...item }));
     const nextStack = overlayHistoryRef.current.slice(0, overlayHistoryIdxRef.current + 1);
     nextStack.push(snapshot);
@@ -5764,9 +5884,25 @@ export default function App() {
     commitOverlayStage(overlayItemsRef.current, overlaySelectedIdRef.current);
   }
 
+  function commitPendingOverlayKey() {
+    clearPendingOverlayKeyTimer();
+    if (!overlayKeyDirtyRef.current) return;
+    overlayKeyDirtyRef.current = false;
+    const selId = overlaySelectedIdRef.current;
+    commitOverlayStage(overlayItemsRef.current, selId);
+    const updated = selId ? overlayItemsRef.current.find(i => i.id === selId) : null;
+    if (updated) {
+      setOverlayAnnouncement(
+        `Updated ${updated.name} to X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px, scale ${getOverlayScalePercent(updated)}%.`
+      );
+    }
+  }
+
   function undoOverlayStage() {
     if (overlayHistoryIdxRef.current <= 0) return;
     overlaySliderDirtyRef.current = false;
+    overlayKeyDirtyRef.current = false;
+    clearPendingOverlayKeyTimer();
     overlayHistoryIdxRef.current -= 1;
     const snap = (overlayHistoryRef.current[overlayHistoryIdxRef.current] ?? []).map(item => ({ ...item }));
     overlayItemsRef.current = snap;
@@ -5786,6 +5922,8 @@ export default function App() {
   function redoOverlayStage() {
     if (overlayHistoryIdxRef.current >= overlayHistoryRef.current.length - 1) return;
     overlaySliderDirtyRef.current = false;
+    overlayKeyDirtyRef.current = false;
+    clearPendingOverlayKeyTimer();
     overlayHistoryIdxRef.current += 1;
     const snap = (overlayHistoryRef.current[overlayHistoryIdxRef.current] ?? []).map(item => ({ ...item }));
     overlayItemsRef.current = snap;
@@ -5818,14 +5956,22 @@ export default function App() {
     const moved = moveOverlayItem(target, dx, dy, base.width, base.height);
     if (moved.x === target.x && moved.y === target.y) return;
     const next = overlayItemsRef.current.map(i => (i.id === selId ? moved : i));
-    commitOverlayStage(next, selId);
+    overlayItemsRef.current = next;
+    overlayKeyDirtyRef.current = true;
+    syncOverlaySliderDom(moved);
+    scheduleOverlayRenderFromRef({ preview: true, handles: true });
+    clearPendingOverlayKeyTimer();
+    overlayKeyCommitTimerRef.current = window.setTimeout(() => {
+      overlayActionsRef.current.commitPendingKey();
+    }, 350);
   }
 
   overlayActionsRef.current = {
     undoOverlay: undoOverlayStage,
     redoOverlay: redoOverlayStage,
     deleteOverlay: deleteSelectedOverlay,
-    nudgeOverlay: nudgeSelectedOverlay
+    nudgeOverlay: nudgeSelectedOverlay,
+    commitPendingKey: commitPendingOverlayKey
   };
 
   async function handlePasteOverlayImage() {
@@ -5869,28 +6015,40 @@ export default function App() {
     if (!updatedItem) return;
     if (commit) {
       commitOverlayStage(next, selId);
+      if (announcement) {
+        setOverlayAnnouncement(announcement(updatedItem));
+      }
     } else {
       overlayItemsRef.current = next;
-      setOverlayItems(next);
       overlaySliderDirtyRef.current = true;
-    }
-    if (announcement) {
-      setOverlayAnnouncement(announcement(updatedItem));
+      syncOverlaySliderDom(updatedItem);
+      scheduleOverlayRenderFromRef({ preview: true, handles: true });
     }
   }
 
   function updateSelectedOverlay(patch: Partial<OverlayItem>, commit = true) {
     const selId = overlaySelectedIdRef.current;
     if (!selId) return;
-    const next = overlayItemsRef.current.map(item =>
-      item.id === selId ? { ...item, ...patch } : item
-    );
+    let updatedItem: OverlayItem | null = null;
+    const next = overlayItemsRef.current.map(item => {
+      if (item.id !== selId) return item;
+      updatedItem = { ...item, ...patch };
+      return updatedItem;
+    });
+    if (!updatedItem) return;
     if (commit) {
       commitOverlayStage(next, selId);
     } else {
       overlayItemsRef.current = next;
-      setOverlayItems(next);
       overlaySliderDirtyRef.current = true;
+      syncOverlaySliderDom(updatedItem);
+      const affectsHandles =
+        patch.x !== undefined ||
+        patch.y !== undefined ||
+        patch.width !== undefined ||
+        patch.height !== undefined ||
+        patch.rotationDeg !== undefined;
+      scheduleOverlayRenderFromRef({ preview: true, handles: affectsHandles });
     }
   }
 
@@ -5933,16 +6091,27 @@ export default function App() {
   });
   overlayKeyActionsRef.current = {
     nudge: (dx, dy) => {
-      transformSelectedOverlay(
-        (item, cw, ch) => moveOverlayItem(item, dx, dy, cw, ch),
-        updated => `Moved ${updated.name} to X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px.`
-      );
+      nudgeSelectedOverlay(dx, dy);
     },
     scaleByDelta: deltaPercent => {
-      transformSelectedOverlay(
-        (item, cw, ch) => scaleOverlayItem(item, getOverlayScalePercent(item) + deltaPercent, cw, ch),
-        updated => `Scaled ${updated.name} to ${getOverlayScalePercent(updated)}%.`
-      );
+      const selId = overlaySelectedIdRef.current;
+      if (!selId) return;
+      const { width: canvasW, height: canvasH } = getOverlayCanvasDimensions();
+      let updatedItem: OverlayItem | null = null;
+      const next = overlayItemsRef.current.map(item => {
+        if (item.id !== selId) return item;
+        updatedItem = scaleOverlayItem(item, getOverlayScalePercent(item) + deltaPercent, canvasW, canvasH);
+        return updatedItem;
+      });
+      if (!updatedItem) return;
+      overlayItemsRef.current = next;
+      overlayKeyDirtyRef.current = true;
+      syncOverlaySliderDom(updatedItem);
+      scheduleOverlayRenderFromRef({ preview: true, handles: true });
+      clearPendingOverlayKeyTimer();
+      overlayKeyCommitTimerRef.current = window.setTimeout(() => {
+        overlayActionsRef.current.commitPendingKey();
+      }, 350);
     },
     removeSelected: () => {
       const selId = overlaySelectedIdRef.current;
@@ -5955,6 +6124,10 @@ export default function App() {
   function cancelOverlayStage() {
     overlayDragRef.current = null;
     overlaySliderDirtyRef.current = false;
+    overlayKeyDirtyRef.current = false;
+    clearPendingOverlayKeyTimer();
+    overlayRenderSchedulerRef.current?.cancel();
+    overlayBaseProxyRef.current = releaseOverlayBaseProxy(overlayBaseProxyRef.current);
     for (const asset of overlayAssetsRef.current.values()) {
       releaseCanvas(asset.proxyCanvas);
       URL.revokeObjectURL(asset.thumbUrl);
@@ -5969,6 +6142,14 @@ export default function App() {
     syncOverlayHistoryFlags();
     if (isDefaultAdj(adj)) {
       clearEditPreviewCanvas();
+      const pCanvas = previewCanvas.current;
+      const base = getCommittedCanvas();
+      if (pCanvas && base && base.width > 0 && base.height > 0) {
+        if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
+          pCanvas.width = base.width;
+          pCanvas.height = base.height;
+        }
+      }
     }
     const overlay = overlayCanvas.current;
     if (overlay) {
@@ -8523,26 +8704,61 @@ export default function App() {
     deleteRedaction: deleteSelectedRedaction
   };
 
-  const renderImageOverlayStage = useCallback((items: readonly OverlayItem[], selectedId: string | null) => {
+  const cancelOverlayRenderFrame = useCallback(() => {
+    overlayRenderSchedulerRef.current?.cancel();
+  }, []);
+
+  const releaseOverlayProxy = useCallback(() => {
+    overlayBaseProxyRef.current = releaseOverlayBaseProxy(overlayBaseProxyRef.current);
+  }, []);
+
+  const renderOverlayPreview = useCallback((items: readonly OverlayItem[]) => {
     const pCanvas = previewCanvas.current;
     const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
-    if (pCanvas && base && base.width > 0 && base.height > 0) {
-      if (items.length > 0) {
+    if (!pCanvas || !base || base.width <= 0 || base.height <= 0) return;
+
+    if (items.length === 0) {
+      overlayBaseProxyRef.current = releaseOverlayBaseProxy(overlayBaseProxyRef.current);
+      if (isDefaultAdj(adjRef.current)) {
+        pCanvas.getContext("2d")?.clearRect(0, 0, pCanvas.width, pCanvas.height);
         if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
           pCanvas.width = base.width;
           pCanvas.height = base.height;
         }
-        const pctx = pCanvas.getContext("2d");
-        if (pctx) {
-          pctx.clearRect(0, 0, pCanvas.width, pCanvas.height);
-          pctx.drawImage(base, 0, 0);
-          renderOverlaysToContext(pctx, items, item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null);
-        }
-      } else if (isDefaultAdj(adj)) {
-        pCanvas.getContext("2d")?.clearRect(0, 0, pCanvas.width, pCanvas.height);
       }
+      return;
     }
 
+    const stage = stageRef.current;
+    const { width: proxyW, height: proxyH } = computePreviewProxyDimensions(
+      base.width,
+      base.height,
+      stage?.clientWidth,
+      stage?.clientHeight,
+      window.devicePixelRatio || 1
+    );
+
+    const cached = ensureOverlayBaseProxy(
+      overlayBaseProxyRef.current,
+      base,
+      docVersionRef.current,
+      proxyW,
+      proxyH
+    );
+    overlayBaseProxyRef.current = cached;
+    if (!cached) return;
+
+    renderOverlayPreviewToCanvas(
+      pCanvas,
+      base.width,
+      base.height,
+      cached.canvas,
+      items,
+      item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null
+    );
+  }, []);
+
+  const renderOverlayHandles = useCallback((items: readonly OverlayItem[], selectedId: string | null) => {
     const overlay = overlayCanvas.current;
     if (!overlay) return;
     const octx = overlay.getContext("2d");
@@ -8554,29 +8770,63 @@ export default function App() {
         renderOverlaySelectionHandles(octx, sel, getOverlayRenderedScale());
       }
     }
-  }, [adj, getOverlayRenderedScale]);
+  }, [getOverlayRenderedScale]);
+
+  overlayRenderHandlersRef.current = {
+    preview: () => renderOverlayPreview(overlayItemsRef.current),
+    handles: () => renderOverlayHandles(overlayItemsRef.current, overlaySelectedIdRef.current)
+  };
 
   useEffect(() => {
-    if (canOverlay) {
-      renderImageOverlayStage(overlayItems, overlaySelectedId);
-    } else if (canAnnotate) {
+    if (!canOverlay) {
+      const hadProxy = overlayBaseProxyRef.current !== null;
+      cancelOverlayRenderFrame();
+      releaseOverlayProxy();
+      if (hadProxy && isDefaultAdj(adjRef.current)) {
+        const pCanvas = previewCanvas.current;
+        const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+        if (pCanvas && base && base.width > 0 && base.height > 0) {
+          pCanvas.getContext("2d")?.clearRect(0, 0, pCanvas.width, pCanvas.height);
+          if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
+            pCanvas.width = base.width;
+            pCanvas.height = base.height;
+          }
+        }
+      }
+      return;
+    }
+    renderOverlayPreview(overlayItems);
+    return () => {
+      cancelOverlayRenderFrame();
+    };
+  }, [canOverlay, overlayItems, docVersion, renderOverlayPreview, cancelOverlayRenderFrame, releaseOverlayProxy]);
+
+  useEffect(() => {
+    if (!canOverlay) return;
+    renderOverlayHandles(overlayItemsRef.current, overlaySelectedId);
+  }, [canOverlay, overlayItems, overlaySelectedId, canvasDisplayScale, zoom, renderOverlayHandles]);
+
+  useEffect(() => {
+    if (!canOverlay) return;
+    const sel = overlayItems.find(i => i.id === overlaySelectedId) ?? null;
+    syncOverlaySliderDom(sel);
+  }, [canOverlay, overlayItems, overlaySelectedId]);
+
+  useEffect(() => {
+    if (canAnnotate) {
       renderAnnotateOverlay(annotateItems, annotateSelectedId);
     } else if (canRedact) {
       renderRedactOverlayCanvas(redactRegions, redactSelectedId);
     }
   }, [
-    canOverlay,
     canAnnotate,
     canRedact,
-    overlayItems,
-    overlaySelectedId,
     annotateItems,
     annotateSelectedId,
     redactRegions,
     redactSelectedId,
     canvasDisplayScale,
     zoom,
-    renderImageOverlayStage,
     renderAnnotateOverlay,
     renderRedactOverlayCanvas
   ]);
@@ -10353,13 +10603,11 @@ export default function App() {
             overlayDragRef.current = { mode: "resize", id: hit.id, handle: hit.handle, origItem: targetItem };
             setOverlayCursor(hit.handle === "nw" || hit.handle === "se" ? "nwse-resize" : "nesw-resize");
           }
-          renderImageOverlayStage(overlayItemsRef.current, hit.id);
           return;
         }
       }
       overlaySelectedIdRef.current = null;
       setOverlaySelectedId(null);
-      renderImageOverlayStage(overlayItemsRef.current, null);
       return;
     }
 
@@ -11150,7 +11398,8 @@ export default function App() {
       }
       const next = overlayItemsRef.current.map(i => (i.id === drag.id ? updated : i));
       overlayItemsRef.current = next;
-      renderImageOverlayStage(next, drag.id);
+      syncOverlaySliderDom(updated);
+      scheduleOverlayRenderFromRef({ preview: true, handles: true });
       return;
     }
 
@@ -11485,6 +11734,7 @@ export default function App() {
       const drag = overlayDragRef.current;
       overlayDragRef.current = null;
       if (!drag) return;
+      cancelOverlayRenderFrame();
       const finalItem = overlayItemsRef.current.find(i => i.id === drag.id);
       const changed = Boolean(
         finalItem &&
@@ -11496,8 +11746,6 @@ export default function App() {
       );
       if (changed) {
         commitOverlayStage(overlayItemsRef.current, drag.id);
-      } else {
-        setOverlayItems([...overlayItemsRef.current]);
       }
       setOverlayCursor("default");
       return;
@@ -12576,7 +12824,16 @@ export default function App() {
         }
       });
       const count = items.length;
+      clearPendingOverlayKeyTimer();
+      overlayKeyDirtyRef.current = false;
+      cancelOverlayRenderFrame();
+      overlayBaseProxyRef.current = releaseOverlayBaseProxy(overlayBaseProxyRef.current);
       clearEditPreviewCanvas();
+      const pCanvas = previewCanvas.current;
+      if (pCanvas && (pCanvas.width !== base.width || pCanvas.height !== base.height)) {
+        pCanvas.width = base.width;
+        pCanvas.height = base.height;
+      }
       for (const asset of overlayAssetsRef.current.values()) {
         releaseCanvas(asset.proxyCanvas);
         URL.revokeObjectURL(asset.thumbUrl);
@@ -20730,12 +20987,14 @@ export default function App() {
                             <>
                               <div className="adj-sliders-col">
                                 <label className="slider-field">
-                                  <span>Position X <b>{Math.round(selectedOverlay.x)} px</b></span>
+                                  <span>Position X <b ref={el => { overlaySliderDomRefs.current.xLabel = el; }}>{Math.round(selectedOverlay.x)} px</b></span>
                                   <input
+                                    key={`overlay-x-${selectedOverlay.id}`}
+                                    ref={el => { overlaySliderDomRefs.current.xInput = el; }}
                                     type="range"
                                     min={bounds.minX}
                                     max={bounds.maxX}
-                                    value={Math.round(selectedOverlay.x)}
+                                    defaultValue={Math.round(selectedOverlay.x)}
                                     onChange={e => {
                                       const nextX = Number(e.target.value);
                                       transformSelectedOverlay(
@@ -20751,12 +21010,14 @@ export default function App() {
                                   />
                                 </label>
                                 <label className="slider-field">
-                                  <span>Position Y <b>{Math.round(selectedOverlay.y)} px</b></span>
+                                  <span>Position Y <b ref={el => { overlaySliderDomRefs.current.yLabel = el; }}>{Math.round(selectedOverlay.y)} px</b></span>
                                   <input
+                                    key={`overlay-y-${selectedOverlay.id}`}
+                                    ref={el => { overlaySliderDomRefs.current.yInput = el; }}
                                     type="range"
                                     min={bounds.minY}
                                     max={bounds.maxY}
-                                    value={Math.round(selectedOverlay.y)}
+                                    defaultValue={Math.round(selectedOverlay.y)}
                                     onChange={e => {
                                       const nextY = Number(e.target.value);
                                       transformSelectedOverlay(
@@ -20772,12 +21033,14 @@ export default function App() {
                                   />
                                 </label>
                                 <label className="slider-field">
-                                  <span>Scale <b>{scalePct}%</b></span>
+                                  <span>Scale <b ref={el => { overlaySliderDomRefs.current.scaleLabel = el; }}>{scalePct}%</b></span>
                                   <input
+                                    key={`overlay-scale-${selectedOverlay.id}`}
+                                    ref={el => { overlaySliderDomRefs.current.scaleInput = el; }}
                                     type="range"
                                     min={scaleRange.min}
                                     max={scaleRange.max}
-                                    value={clampedScale}
+                                    defaultValue={clampedScale}
                                     onChange={e => {
                                       const nextScale = Number(e.target.value);
                                       transformSelectedOverlay(
@@ -20823,12 +21086,14 @@ export default function App() {
 
                               <div className="adj-sliders-col">
                                 <label className="slider-field">
-                                  <span>Opacity <b>{Math.round(selectedOverlay.opacity)}%</b></span>
+                                  <span>Opacity <b ref={el => { overlaySliderDomRefs.current.opacityLabel = el; }}>{Math.round(selectedOverlay.opacity)}%</b></span>
                                   <input
+                                    key={`overlay-opacity-${selectedOverlay.id}`}
+                                    ref={el => { overlaySliderDomRefs.current.opacityInput = el; }}
                                     type="range"
                                     min={0}
                                     max={100}
-                                    value={Math.round(selectedOverlay.opacity)}
+                                    defaultValue={Math.round(selectedOverlay.opacity)}
                                     onChange={e => updateSelectedOverlay({ opacity: Number(e.target.value) }, false)}
                                     onPointerUp={commitPendingOverlaySlider}
                                     onPointerCancel={commitPendingOverlaySlider}
@@ -20837,12 +21102,14 @@ export default function App() {
                                   />
                                 </label>
                                 <label className="slider-field">
-                                  <span>Rotation <b>{Math.round(selectedOverlay.rotationDeg)}°</b></span>
+                                  <span>Rotation <b ref={el => { overlaySliderDomRefs.current.rotationLabel = el; }}>{Math.round(selectedOverlay.rotationDeg)}°</b></span>
                                   <input
+                                    key={`overlay-rotation-${selectedOverlay.id}`}
+                                    ref={el => { overlaySliderDomRefs.current.rotationInput = el; }}
                                     type="range"
                                     min={-180}
                                     max={180}
-                                    value={Math.round(selectedOverlay.rotationDeg)}
+                                    defaultValue={Math.round(selectedOverlay.rotationDeg)}
                                     onChange={e => updateSelectedOverlay({ rotationDeg: Number(e.target.value) }, false)}
                                     onPointerUp={commitPendingOverlaySlider}
                                     onPointerCancel={commitPendingOverlaySlider}
