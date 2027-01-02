@@ -1586,17 +1586,26 @@ export default function App() {
   const [webGpuSupported, setWebGpuSupported] = useState(false);
   const [engine, setEngine] = useState<Engine>("wasm");
   const [status, setStatus] = useState<Status>("idle");
-  const [messageState, setMessageState] = useState<{ text: string; seq: number }>({
+  const [messageState, setMessageState] = useState<{
+    text: string;
+    seq: number;
+    showToast: boolean;
+  }>({
     text: INITIAL_STATUS_MESSAGE,
-    seq: 0
+    seq: 0,
+    showToast: true
   });
   const message = messageState.text;
-  const setMessage = useCallback((next: string | ((prev: string) => string)) => {
-    setMessageState(prev => {
-      const text = typeof next === "function" ? next(prev.text) : next;
-      return { text, seq: prev.seq + 1 };
-    });
-  }, []);
+  const setMessage = useCallback(
+    (next: string | ((prev: string) => string), options?: { showToast?: boolean }) => {
+      const showToast = options?.showToast ?? true;
+      setMessageState(prev => {
+        const text = typeof next === "function" ? next(prev.text) : next;
+        return { text, seq: prev.seq + 1, showToast };
+      });
+    },
+    []
+  );
   const [statusToast, setStatusToast] = useState<{
     id: number;
     message: string;
@@ -4513,7 +4522,7 @@ export default function App() {
         pushDocumentState(docCanvas);
         setFileName(file.name);
         setStatus("ready");
-        setMessage("Image loaded. Use Restore, Edit, Outpaint, Enhance, or Cutout tabs above.");
+        setMessage("Image loaded.", { showToast: false });
       })
       .catch(err => {
         if (abortController.signal.aborted || isAbortError(err)) return;
@@ -10533,7 +10542,8 @@ export default function App() {
       setStatus("idle");
     }
     setMessage(
-      getWorkspaceReadyMessage(nextTab, Boolean(fileName), Boolean(fileName) && !isDefaultAdj(adj))
+      getWorkspaceReadyMessage(nextTab, Boolean(fileName), Boolean(fileName) && !isDefaultAdj(adj)),
+      { showToast: false }
     );
     if (docRef.current) scheduleAutosave(400);
   }
@@ -14427,7 +14437,7 @@ export default function App() {
     }
     if (messageState.seq === lastToastSeqRef.current) return;
     lastToastSeqRef.current = messageState.seq;
-    if (shouldShowStatusToast(messageState.text, false)) {
+    if (shouldShowStatusToast(messageState.text, false, messageState.showToast)) {
       setStatusToast({
         id: messageState.seq,
         message: messageState.text,

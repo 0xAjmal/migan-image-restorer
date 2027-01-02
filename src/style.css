@@ -2092,9 +2092,10 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   .modal-foot .row-inputs button { width: 100%; }
   .modal-foot .row-inputs .primary { grid-column: 1 / -1; }
   .toast-stack {
+    top: calc(56px + env(safe-area-inset-top, 0px));
+    bottom: auto;
     left: 12px;
     right: 12px;
-    bottom: calc(74px + env(safe-area-inset-bottom, 0px));
     max-width: none;
   }
   .toast-stack .status-toast,
