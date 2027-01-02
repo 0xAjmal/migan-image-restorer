@@ -3,6 +3,7 @@ import manifest from "./manifest.json";
 
 const REQUIRED_MODELS = [
   "migan",
+  "lama",
   "span2x",
   "span4x",
   "cutout",
@@ -13,8 +14,9 @@ const REQUIRED_MODELS = [
   "samDecoder",
   "colorize",
   "depth",
-  "nitroDit",
-  "nitroVae"
+  "dl2TextEncoder",
+  "dl2Transformer",
+  "dl2VaeDecoder"
 ] as const;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
@@ -40,6 +42,14 @@ describe("model manifest", () => {
 
       expect(typeof entry.sha256, `${key}.sha256`).toBe("string");
       expect(entry.sha256, `${key}.sha256 format`).toMatch(SHA256_HEX_RE);
+
+      if ("remoteOnly" in entry && entry.remoteOnly !== undefined) {
+        expect(typeof entry.remoteOnly, `${key}.remoteOnly`).toBe("boolean");
+      }
     }
+
+    expect(manifest.dl2TextEncoder.remoteOnly).toBe(true);
+    expect(manifest.dl2Transformer.remoteOnly).toBe(true);
+    expect(manifest.dl2VaeDecoder.remoteOnly).toBe(true);
   });
 });
