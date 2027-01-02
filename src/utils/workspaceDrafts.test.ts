@@ -3,6 +3,7 @@ import {
   getWorkspaceReadyMessage,
   getWorkspaceTabLabel,
   inspectWorkspaceDraft,
+  resolveComparisonExportTarget,
   type WorkspaceDraftInspectionInput
 } from "./workspaceDrafts";
 
@@ -309,6 +310,120 @@ describe("inspectWorkspaceDraft", () => {
       })
     );
     expect(overlayDraft?.kind).toBe("overlay");
+  });
+
+  it("detects active Edit local mask with canApply disabled when no adjustments are active", () => {
+    const maskOnlyDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasEditMask: true
+      })
+    );
+    expect(maskOnlyDraft).not.toBeNull();
+    expect(maskOnlyDraft?.kind).toBe("editMask");
+    expect(maskOnlyDraft?.canApply).toBe(false);
+
+    const combinedDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasColorAdjustments: true,
+        hasEditMask: true
+      })
+    );
+    expect(combinedDraft?.kind).toBe("color");
+    expect(combinedDraft?.canApply).toBe(true);
+  });
+
+  it("tailors draft descriptions for checkpoint compare and restore contexts", () => {
+    const compareDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "restore",
+        showResult: true,
+        comparisonSource: "restore",
+        context: "compare"
+      })
+    );
+    expect(compareDraft?.description).toContain("before comparing checkpoints");
+
+    const restoreDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "edit",
+        hasColorAdjustments: true,
+        context: "restore"
+      })
+    );
+    expect(restoreDraft?.description).toContain("before restoring this checkpoint");
+
+    const lensBlurRestoreDraft = inspectWorkspaceDraft(
+      baseInput({
+        workspace: "enhance",
+        hasLensBlurDraft: true,
+        context: "restore"
+      })
+    );
+    expect(lensBlurRestoreDraft?.kind).toBe("lensBlur");
+    expect(lensBlurRestoreDraft?.canApply).toBe(true);
+    expect(lensBlurRestoreDraft?.description).toContain("before restoring this checkpoint");
+  });
+});
+
+describe("resolveComparisonExportTarget", () => {
+  it("routes non-snapshot AI comparisons to result canvas when populated", () => {
+    expect(
+      resolveComparisonExportTarget({
+        showResult: true,
+        comparisonSource: "restore",
+        snapshotAfterTarget: null,
+        hasResultCanvas: true,
+        hasSnapshotAfterCanvas: false
+      })
+    ).toBe("result");
+  });
+
+  it("never routes Snapshot Compare to stale result canvas when comparing against current", () => {
+    expect(
+      resolveComparisonExportTarget({
+        showResult: true,
+        comparisonSource: "snapshot",
+        snapshotAfterTarget: "current",
+        hasResultCanvas: true,
+        hasSnapshotAfterCanvas: true
+      })
+    ).toBe("working");
+  });
+
+  it("routes Snapshot Compare to snapshot-after canvas when comparing against another checkpoint", () => {
+    expect(
+      resolveComparisonExportTarget({
+        showResult: true,
+        comparisonSource: "snapshot",
+        snapshotAfterTarget: "snap-2",
+        hasResultCanvas: true,
+        hasSnapshotAfterCanvas: true
+      })
+    ).toBe("snapshot-after");
+  });
+
+  it("falls back to working canvas when snapshot-after canvas is missing or showResult is false", () => {
+    expect(
+      resolveComparisonExportTarget({
+        showResult: true,
+        comparisonSource: "snapshot",
+        snapshotAfterTarget: "snap-2",
+        hasResultCanvas: true,
+        hasSnapshotAfterCanvas: false
+      })
+    ).toBe("working");
+
+    expect(
+      resolveComparisonExportTarget({
+        showResult: false,
+        comparisonSource: "restore",
+        snapshotAfterTarget: null,
+        hasResultCanvas: true,
+        hasSnapshotAfterCanvas: true
+      })
+    ).toBe("working");
   });
 });
 

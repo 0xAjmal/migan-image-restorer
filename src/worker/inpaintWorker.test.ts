@@ -8,11 +8,17 @@ import {
   FACE_DETECT_MODEL,
   FACE_RESTORE_MODEL,
   MIGAN_MODEL,
+  PROGRESS_THROTTLE_INTERVAL_MS,
   SAM_DECODER_MODEL,
   SAM_ENCODER_MODEL,
   streamDownload
 } from "./inpaintWorker";
-import { DEFAULT_SESSION_CACHE_CAPACITY, LruSessionCache, type ReleasableSession } from "./sessionCache";
+import {
+  DEFAULT_SESSION_CACHE_CAPACITY,
+  DEFAULT_SESSION_CACHE_MAX_BYTES,
+  LruSessionCache,
+  type ReleasableSession
+} from "./sessionCache";
 import { RequestCancelledError, WorkerRequestController, type WorkerLike } from "./requestController";
 
 function hexToBytes(hex: string): Uint8Array {
@@ -223,8 +229,9 @@ describe("LruSessionCache", () => {
     return { name, release: vi.fn<() => Promise<void>>(async () => {}) };
   }
 
-  it("defaults to capacity >= 2 and evicts the least recently used session on overflow", async () => {
-    expect(DEFAULT_SESSION_CACHE_CAPACITY).toBeGreaterThanOrEqual(2);
+  it("defaults to capacity 4 and 256 MiB budget and evicts the least recently used session on overflow", async () => {
+    expect(DEFAULT_SESSION_CACHE_CAPACITY).toBe(4);
+    expect(DEFAULT_SESSION_CACHE_MAX_BYTES).toBe(256 * 1024 * 1024);
     const cache = new LruSessionCache<ReturnType<typeof createSession>>(2);
     const migan = createSession("migan");
     const span2x = createSession("span2x");
@@ -247,6 +254,78 @@ describe("LruSessionCache", () => {
     expect(cache.has("webgpu:span2x")).toBe(false);
     expect(cache.get("webgpu:migan")).toBe(migan);
     expect(cache.get("webgpu:span4x")).toBe(span4x);
+  });
+
+  it("retains 4 sessions within budget and evicts oldest sessions when either slot count or maxBytes is exceeded", async () => {
+    const cache = new LruSessionCache<ReturnType<typeof createSession>>(4, 200);
+    const s1 = createSession("s1");
+    const s2 = createSession("s2");
+    const s3 = createSession("s3");
+    const s4 = createSession("s4");
+    const s5 = createSession("s5");
+
+    await cache.set("webgpu:s1", s1, 40);
+    await cache.set("webgpu:s2", s2, 50);
+    await cache.set("webgpu:s3", s3, 45);
+    await cache.set("webgpu:s4", s4, 60);
+
+    // All 4 sessions fit within 4 slots and 195 <= 200 bytes.
+    expect(cache.size).toBe(4);
+    expect(cache.totalBytes).toBe(195);
+    expect(s1.release).not.toHaveBeenCalled();
+
+    // Refresh s1 so s2 becomes the oldest; inserting s5 (100 bytes) requires evicting s2 (50) and s3 (45) to stay <= 200.
+    expect(cache.get("webgpu:s1")).toBe(s1);
+    await cache.set("webgpu:s5", s5, 100);
+
+    expect(s2.release).toHaveBeenCalledTimes(1);
+    expect(s3.release).toHaveBeenCalledTimes(1);
+    expect(s4.release).not.toHaveBeenCalled();
+    expect(s1.release).not.toHaveBeenCalled();
+    expect(s5.release).not.toHaveBeenCalled();
+    expect(cache.keys()).toEqual(["webgpu:s4", "webgpu:s1", "webgpu:s5"]);
+    expect(cache.totalBytes).toBe(200);
+  });
+
+  it("always keeps at least the newest session even when its byte size exceeds maxBytes", async () => {
+    const cache = new LruSessionCache<ReturnType<typeof createSession>>(4, 100);
+    const small1 = createSession("small1");
+    const small2 = createSession("small2");
+    const huge = createSession("huge");
+
+    await cache.set("webgpu:small1", small1, 40);
+    await cache.set("webgpu:small2", small2, 50);
+    await cache.set("webgpu:huge", huge, 150);
+
+    expect(small1.release).toHaveBeenCalledTimes(1);
+    expect(small2.release).toHaveBeenCalledTimes(1);
+    expect(huge.release).not.toHaveBeenCalled();
+    expect(cache.size).toBe(1);
+    expect(cache.totalBytes).toBe(150);
+    expect(cache.get("webgpu:huge")).toBe(huge);
+  });
+
+  it("tracks totalBytes accurately across replacement, engine eviction, predicate deletion, and clear", async () => {
+    const cache = new LruSessionCache<ReturnType<typeof createSession>>(4, 300);
+    const a = createSession("a");
+    const a2 = createSession("a2");
+    const b = createSession("b");
+
+    await cache.set("webgpu:a", a, 80);
+    await cache.set("webgpu:b", b, 70);
+    expect(cache.totalBytes).toBe(150);
+
+    await cache.set("webgpu:a", a2, 50);
+    expect(a.release).toHaveBeenCalledTimes(1);
+    expect(cache.totalBytes).toBe(120);
+
+    await cache.deleteByPredicate(k => k === "webgpu:b");
+    expect(b.release).toHaveBeenCalledTimes(1);
+    expect(cache.totalBytes).toBe(50);
+
+    await cache.evictOtherEngines("wasm");
+    expect(a2.release).toHaveBeenCalledTimes(1);
+    expect(cache.totalBytes).toBe(0);
   });
 
   it("evicts only sessions from other execution providers", async () => {
@@ -548,10 +627,17 @@ describe("inpaintWorker LRU session cache integration", () => {
   function makeCutoutMsg(
     requestId: number,
     engine: "webgpu" | "wasm" = "webgpu",
-    extras?: { inferenceTimeoutMs?: number; sessionCreateTimeoutMs?: number }
+    extras?: {
+      width?: number;
+      height?: number;
+      imageRgba?: ArrayBuffer;
+      postProcess?: import("../utils/cutout").CutoutPostProcessOptions;
+      inferenceTimeoutMs?: number;
+      sessionCreateTimeoutMs?: number;
+    }
   ) {
-    const w = 8;
-    const h = 8;
+    const w = extras?.width ?? 8;
+    const h = extras?.height ?? 8;
     return {
       type: "cutout" as const,
       requestId,
@@ -559,8 +645,14 @@ describe("inpaintWorker LRU session cache integration", () => {
       engine,
       width: w,
       height: h,
-      imageRgba: new Uint8ClampedArray(w * h * 4).buffer,
-      ...extras
+      imageRgba: extras?.imageRgba ?? new Uint8ClampedArray(w * h * 4).buffer,
+      ...(extras?.postProcess ? { postProcess: extras.postProcess } : {}),
+      ...(extras?.inferenceTimeoutMs !== undefined
+        ? { inferenceTimeoutMs: extras.inferenceTimeoutMs }
+        : {}),
+      ...(extras?.sessionCreateTimeoutMs !== undefined
+        ? { sessionCreateTimeoutMs: extras.sessionCreateTimeoutMs }
+        : {})
     };
   }
 
@@ -608,23 +700,103 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(createdSessions[1].release).not.toHaveBeenCalled();
   });
 
-  it("evicts only the least recently used session when switching across MIGAN, span2x, and span4x", async () => {
+  it("retains 4 warm sessions within budget and evicts only the least recently used session on a 5th model", async () => {
     await loadWorker({ webgpuAvailable: true });
 
     await dispatch(makeInpaintMsg(1, "webgpu")); // [migan]
     await dispatch(makeEnhanceMsg(2, "span2x", "webgpu")); // [migan, span2x]
     await dispatch(makeInpaintMsg(3, "webgpu")); // hit -> [span2x, migan]
-    await dispatch(makeEnhanceMsg(4, "span4x", "webgpu")); // evicts span2x -> [migan, span4x]
+    await dispatch(makeEnhanceMsg(4, "span4x", "webgpu")); // [span2x, migan, span4x]
+    await dispatch(makeEnhanceMsg(5, "denoise", "webgpu")); // [span2x, migan, span4x, denoise]
 
-    const [miganSession, span2xSession, span4xSession] = createdSessions;
+    const [miganSession, span2xSession, span4xSession, denoiseSession] = createdSessions;
+    expect(span2xSession.release).not.toHaveBeenCalled();
+    expect(miganSession.release).not.toHaveBeenCalled();
+    expect(span4xSession.release).not.toHaveBeenCalled();
+    expect(denoiseSession.release).not.toHaveBeenCalled();
+
+    // 5th distinct model evicts only the least recently used session (span2x).
+    await dispatch(makeCutoutMsg(6, "webgpu")); // evicts span2x -> [migan, span4x, denoise, cutout]
+    const cutoutSession = createdSessions[4];
     expect(span2xSession.release).toHaveBeenCalledTimes(1);
     expect(miganSession.release).not.toHaveBeenCalled();
     expect(span4xSession.release).not.toHaveBeenCalled();
+    expect(denoiseSession.release).not.toHaveBeenCalled();
+    expect(cutoutSession.release).not.toHaveBeenCalled();
 
     // Returning to Restore (MIGAN) is still a warm hit.
     createMock.mockClear();
-    await dispatch(makeInpaintMsg(5, "webgpu"));
+    await dispatch(makeInpaintMsg(7, "webgpu"));
     expect(createMock).not.toHaveBeenCalled();
+  });
+
+  it("calls caches.keys() at most once per worker lifetime and skips repeat verifyIntegrity on subsequent cache hits until clearCache or byteLength change", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const cachesKeysMock = vi.fn(async () => ["migan-model-v1", "migan-model-v2"]);
+    const cachesDeleteMock = vi.fn(async () => true);
+    const cacheStore = new Map<string, Uint8Array>([
+      [MIGAN_URL, MODEL_BYTES[MIGAN_URL].slice()],
+      [SPAN2X_URL, MODEL_BYTES[SPAN2X_URL].slice()],
+      [SPAN4X_URL, MODEL_BYTES[SPAN4X_URL].slice()],
+      [DENOISE_URL, MODEL_BYTES[DENOISE_URL].slice()],
+      [CUTOUT_MODEL.url, MODEL_BYTES[CUTOUT_MODEL.url].slice()]
+    ]);
+    const cacheOpenMock = vi.fn(async () => ({
+      match: vi.fn(async (url: string) => {
+        const bytes = cacheStore.get(url);
+        if (!bytes) return undefined;
+        return new Response(bytes.slice(), {
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(bytes.byteLength)
+          }
+        });
+      }),
+      put: vi.fn(async () => {}),
+      delete: vi.fn(async (url: string) => cacheStore.delete(url))
+    }));
+    vi.stubGlobal("caches", {
+      keys: cachesKeysMock,
+      delete: cachesDeleteMock,
+      open: cacheOpenMock
+    });
+
+    // Load 5 models so migan gets evicted from the 4-slot session cache.
+    await dispatch(makeInpaintMsg(1, "webgpu"));
+    await dispatch(makeEnhanceMsg(2, "span2x", "webgpu"));
+    await dispatch(makeEnhanceMsg(3, "span4x", "webgpu"));
+    await dispatch(makeEnhanceMsg(4, "denoise", "webgpu"));
+    await dispatch(makeCutoutMsg(5, "webgpu"));
+
+    // Legacy cache cleanup ran exactly once across all 5 model loads.
+    expect(cachesKeysMock).toHaveBeenCalledTimes(1);
+    expect(cachesDeleteMock).toHaveBeenCalledTimes(1);
+    expect(cachesDeleteMock).toHaveBeenCalledWith("migan-model-v1");
+    expect(digestSpy).toHaveBeenCalledTimes(5);
+
+    // Reloading evicted migan hits Cache API but skips repeat verifyIntegrity() because it was verified in this worker.
+    digestSpy.mockClear();
+    await dispatch(makeInpaintMsg(6, "webgpu"));
+    expect(cachesKeysMock).toHaveBeenCalledTimes(1);
+    expect(digestSpy).not.toHaveBeenCalled();
+
+    // Clearing cache for migan invalidates its verified entry, so the next cache hit re-verifies SHA-256.
+    await dispatch({ type: "clearCache", requestId: 7, modelKey: "migan" });
+    cacheStore.set(MIGAN_URL, MODEL_BYTES[MIGAN_URL].slice());
+    await dispatch(makeInpaintMsg(8, "webgpu"));
+    expect(digestSpy).toHaveBeenCalledTimes(1);
+
+    // If the cached entry's byteLength changes, verifyIntegrity() must run again even without clearCache.
+    digestSpy.mockClear();
+    await dispatch(makeEnhanceMsg(9, "span2x", "webgpu"));
+    await dispatch(makeEnhanceMsg(10, "span4x", "webgpu"));
+    await dispatch(makeEnhanceMsg(11, "denoise", "webgpu"));
+    await dispatch(makeCutoutMsg(12, "webgpu"));
+    // migan is evicted again; mutate its cached length (still tag=1 so mock digest returns matching hash).
+    cacheStore.set(MIGAN_URL, new Uint8Array([1, 0, 1, 2, 99]));
+    await dispatch(makeInpaintMsg(13, "webgpu"));
+    expect(digestSpy).toHaveBeenCalledTimes(1);
+    expect(cachesKeysMock).toHaveBeenCalledTimes(1);
   });
 
   it("evicts sessions from a previous execution provider on engine switch", async () => {
@@ -1776,6 +1948,266 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(postedMessages.some(m => m.requestId === 206 && m.type === "error")).toBe(false);
   });
 
+  it("keeps handleCutout backward-compatible without postProcess and transfers alpha buffer", async () => {
+    await loadWorker({ webgpuAvailable: false });
+
+    await dispatch(makeCutoutMsg(207, "wasm"));
+
+    const resultCall = workerSelf.postMessage.mock.calls.find(
+      ([msg]) => msg.requestId === 207 && msg.type === "cutoutResult"
+    );
+    expect(resultCall).toBeDefined();
+    const [resultMsg, transferOpts] = resultCall!;
+    expect(resultMsg.alpha).toBeInstanceOf(ArrayBuffer);
+    expect(resultMsg.rgba).toBeUndefined();
+    expect(resultMsg.width).toBe(8);
+    expect(resultMsg.height).toBe(8);
+    expect(resultMsg.engine).toBe("wasm");
+    expect(transferOpts).toEqual({ transfer: [resultMsg.alpha] });
+  });
+
+  it("runs cutout post-processing inside handleCutout with bit-for-bit RGBA parity and transferable output", async () => {
+    const cutoutUtils = await import("../utils/cutout");
+    await loadWorker({ webgpuAvailable: false });
+
+    const w = 16;
+    const h = 16;
+    // Build a deterministic 16x16 synthetic image with foreground (warm red) and background (cool blue)
+    const srcPixels = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const inSubject = x >= 5 && x <= 10 && y >= 5 && y <= 10;
+        const onEdge = !inSubject && x >= 4 && x <= 11 && y >= 4 && y <= 11;
+        srcPixels[idx] = inSubject ? 220 : onEdge ? 140 : 30;
+        srcPixels[idx + 1] = inSubject ? 70 : onEdge ? 110 : 80;
+        srcPixels[idx + 2] = inSubject ? 50 : onEdge ? 160 : 210;
+        srcPixels[idx + 3] = 255;
+      }
+    }
+
+    // Build a deterministic 16x16 float32 matte with soft transition around the subject
+    const rawMatte = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (x >= 5 && x <= 10 && y >= 5 && y <= 10) {
+          rawMatte[y * w + x] = 0.98;
+        } else if (x >= 4 && x <= 11 && y >= 4 && y <= 11) {
+          rawMatte[y * w + x] = 0.52;
+        } else {
+          rawMatte[y * w + x] = 0.04;
+        }
+      }
+    }
+
+    const defaultCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes: Uint8Array, opts?: { executionProviders?: string[] }) => {
+      const session = await defaultCreate(bytes, opts);
+      if (session.id.includes("cutout")) {
+        session.run.mockImplementation(async () => ({
+          output: {
+            type: "float32",
+            dims: [1, 1, h, w],
+            data: new Float32Array(rawMatte),
+            dispose: vi.fn()
+          }
+        }));
+      }
+      return session;
+    });
+
+    const recipes: Array<{ name: string; postProcess: import("../utils/cutout").CutoutPostProcessOptions }> = [
+      {
+        name: "default",
+        postProcess: { threshold: 50, feather: 1 }
+      },
+      {
+        name: "edge-shifted",
+        postProcess: { threshold: 50, feather: 0, shiftEdge: 2 }
+      },
+      {
+        name: "decontaminated",
+        postProcess: { threshold: 50, feather: 1, shiftEdge: 1, decontaminate: 85 }
+      },
+      {
+        name: "outlined",
+        postProcess: {
+          threshold: 50,
+          feather: 0,
+          outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+        }
+      },
+      {
+        name: "trimmed",
+        postProcess: {
+          threshold: 50,
+          feather: 0,
+          outline: { enabled: true, width: 2, color: "#22aaee", opacity: 100 },
+          trimToSubject: { enabled: true, padding: 2 }
+        }
+      }
+    ];
+
+    const fullAlphaRef = cutoutUtils.resizeAlphaFloat32ToUint8(rawMatte, w, h, w, h);
+
+    for (let i = 0; i < recipes.length; i++) {
+      const { postProcess } = recipes[i];
+      const reqId = 220 + i;
+
+      await dispatch(
+        makeCutoutMsg(reqId, "wasm", {
+          width: w,
+          height: h,
+          imageRgba: srcPixels.buffer.slice(0),
+          postProcess
+        })
+      );
+
+      const resultCall = workerSelf.postMessage.mock.calls.find(
+        ([msg]) => msg.requestId === reqId && msg.type === "cutoutResult"
+      );
+      expect(resultCall).toBeDefined();
+      const [resultMsg, transferOpts] = resultCall!;
+      expect(resultMsg.rgba).toBeInstanceOf(ArrayBuffer);
+      expect(resultMsg.alpha).toBeUndefined();
+      expect(transferOpts).toEqual({ transfer: [resultMsg.rgba] });
+
+      // Compute reference output via main-thread cutout.ts helpers
+      const refined = cutoutUtils.refineAlphaMatte(
+        fullAlphaRef,
+        w,
+        h,
+        postProcess.threshold,
+        postProcess.feather,
+        undefined,
+        postProcess.shiftEdge ?? 0
+      );
+      const fg =
+        (postProcess.decontaminate ?? 0) > 0
+          ? cutoutUtils.decontaminateForegroundRgba(srcPixels, refined, w, h, postProcess.decontaminate!)
+          : srcPixels;
+      const outlineActive = Boolean(
+        postProcess.outline &&
+          postProcess.outline.enabled &&
+          postProcess.outline.width > 0 &&
+          postProcess.outline.opacity > 0
+      );
+      const trimActive = Boolean(postProcess.trimToSubject && postProcess.trimToSubject.enabled);
+
+      let expectedRgba: Uint8ClampedArray;
+      let expectedW = w;
+      let expectedH = h;
+      if (outlineActive || trimActive) {
+        const composited = cutoutUtils.compositeCutoutResult(fg, refined, w, h, {
+          backdrop: { mode: "transparent" },
+          outline: outlineActive ? postProcess.outline : undefined,
+          trim: trimActive ? postProcess.trimToSubject : undefined
+        });
+        expectedRgba = composited.rgba;
+        expectedW = composited.width;
+        expectedH = composited.height;
+      } else {
+        expectedRgba = cutoutUtils.applyAlphaMatteToRgba(fg, refined);
+      }
+
+      expect(resultMsg.width).toBe(expectedW);
+      expect(resultMsg.height).toBe(expectedH);
+      expect(Array.from(new Uint8ClampedArray(resultMsg.rgba as ArrayBuffer))).toEqual(
+        Array.from(expectedRgba)
+      );
+    }
+  });
+
+  it("aborts handleCutout cleanly between post-processing stages when cancelled", async () => {
+    const actualCutout = await vi.importActual<typeof import("../utils/cutout")>("../utils/cutout");
+    let cancelOnStage: "afterRefine" | "afterDecontaminate" = "afterRefine";
+    let activeReqId = 0;
+
+    const refineSpy = vi.fn((...args: Parameters<typeof actualCutout.refineAlphaMatte>) => {
+      const res = actualCutout.refineAlphaMatte(...args);
+      if (cancelOnStage === "afterRefine") {
+        void workerSelf.onmessage!({ data: { type: "cancel", requestId: activeReqId } } as MessageEvent);
+      }
+      return res;
+    });
+    const decontaminateSpy = vi.fn(
+      (...args: Parameters<typeof actualCutout.decontaminateForegroundRgba>) => {
+        const res = actualCutout.decontaminateForegroundRgba(...args);
+        if (cancelOnStage === "afterDecontaminate") {
+          void workerSelf.onmessage!({ data: { type: "cancel", requestId: activeReqId } } as MessageEvent);
+        }
+        return res;
+      }
+    );
+    const compositeSpy = vi.fn((...args: Parameters<typeof actualCutout.compositeCutoutResult>) =>
+      actualCutout.compositeCutoutResult(...args)
+    );
+    const applyAlphaSpy = vi.fn((...args: Parameters<typeof actualCutout.applyAlphaMatteToRgba>) =>
+      actualCutout.applyAlphaMatteToRgba(...args)
+    );
+
+    vi.doMock("../utils/cutout", () => ({
+      ...actualCutout,
+      refineAlphaMatte: refineSpy,
+      decontaminateForegroundRgba: decontaminateSpy,
+      compositeCutoutResult: compositeSpy,
+      applyAlphaMatteToRgba: applyAlphaSpy
+    }));
+
+    try {
+      await loadWorker({ webgpuAvailable: false });
+
+      // Stage 1: Cancel immediately after refineAlphaMatte -> skips decontamination and compositing
+      activeReqId = 230;
+      cancelOnStage = "afterRefine";
+      await workerSelf.onmessage!({
+        data: makeCutoutMsg(activeReqId, "wasm", {
+          postProcess: {
+            threshold: 50,
+            feather: 1,
+            decontaminate: 80,
+            outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+          }
+        })
+      } as MessageEvent);
+
+      expect(refineSpy).toHaveBeenCalledTimes(1);
+      expect(decontaminateSpy).not.toHaveBeenCalled();
+      expect(compositeSpy).not.toHaveBeenCalled();
+      expect(applyAlphaSpy).not.toHaveBeenCalled();
+      expect(postedMessages.some(m => m.requestId === 230 && m.type === "cancelled")).toBe(true);
+      expect(postedMessages.some(m => m.requestId === 230 && m.type === "cutoutResult")).toBe(false);
+
+      // Stage 2: Cancel immediately after decontaminateForegroundRgba -> skips compositing
+      refineSpy.mockClear();
+      decontaminateSpy.mockClear();
+      compositeSpy.mockClear();
+      applyAlphaSpy.mockClear();
+
+      activeReqId = 231;
+      cancelOnStage = "afterDecontaminate";
+      await workerSelf.onmessage!({
+        data: makeCutoutMsg(activeReqId, "wasm", {
+          postProcess: {
+            threshold: 50,
+            feather: 1,
+            decontaminate: 80,
+            outline: { enabled: true, width: 2, color: "#ffffff", opacity: 100 }
+          }
+        })
+      } as MessageEvent);
+
+      expect(refineSpy).toHaveBeenCalledTimes(1);
+      expect(decontaminateSpy).toHaveBeenCalledTimes(1);
+      expect(compositeSpy).not.toHaveBeenCalled();
+      expect(applyAlphaSpy).not.toHaveBeenCalled();
+      expect(postedMessages.some(m => m.requestId === 231 && m.type === "cancelled")).toBe(true);
+      expect(postedMessages.some(m => m.requestId === 231 && m.type === "cutoutResult")).toBe(false);
+    } finally {
+      vi.doUnmock("../utils/cutout");
+    }
+  });
+
   it("cancels handleFaceRestore cooperatively during YuNet face detection, disposes tensors, and keeps YuNet warm", async () => {
     await loadWorker({ webgpuAvailable: true, detectFace: true });
 
@@ -2733,6 +3165,100 @@ describe("streamDownload", () => {
 
     expect(capturedSignal?.aborted).toBe(true);
     expect(cancelled).toBe(true);
+  });
+
+  it("throttles progress messages for 100+ chunk downloads with known Content-Length to at most 101 events including first chunk and final total", async () => {
+    const chunkCount = 500;
+    const chunkSize = 10;
+    const totalBytes = chunkCount * chunkSize;
+    vi.spyOn(performance, "now").mockReturnValue(1000);
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < chunkCount; i++) {
+          controller.enqueue(new Uint8Array(chunkSize).fill(i & 0xff));
+        }
+        controller.close();
+      }
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(stream, {
+        status: 200,
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-length": String(totalBytes)
+        }
+      })
+    );
+
+    const bytes = await streamDownload(8, "https://example.test/many-chunks.onnx", "LaMa", totalBytes);
+    expect(bytes.byteLength).toBe(totalBytes);
+    expect(postedMessages.length).toBeGreaterThanOrEqual(2);
+    expect(postedMessages.length).toBeLessThanOrEqual(101);
+    expect(postedMessages[0]).toEqual({
+      type: "progress",
+      requestId: 8,
+      loaded: chunkSize,
+      total: totalBytes,
+      label: "LaMa"
+    });
+    expect(postedMessages[postedMessages.length - 1]).toEqual({
+      type: "progress",
+      requestId: 8,
+      loaded: totalBytes,
+      total: totalBytes,
+      label: "LaMa"
+    });
+  });
+
+  it("throttles progress messages by 100ms interval when Content-Length is unknown and always emits final loaded total", async () => {
+    const chunkCount = 120;
+    const chunkSize = 16;
+    const totalBytes = chunkCount * chunkSize;
+    let fakeNow = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => fakeNow);
+
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent >= chunkCount) {
+          controller.close();
+          return;
+        }
+        // Advance 25ms per chunk -> 4 chunks per 100ms interval.
+        fakeNow += 25;
+        sent += 1;
+        controller.enqueue(new Uint8Array(chunkSize));
+      }
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" }
+      })
+    );
+
+    const bytes = await streamDownload(9, "https://example.test/chunked-progress.onnx", "Chunked", totalBytes);
+    expect(bytes.byteLength).toBe(totalBytes);
+    expect(PROGRESS_THROTTLE_INTERVAL_MS).toBe(100);
+    // 120 chunks * 25ms = 3000ms -> ~30-31 throttled emits, far fewer than 120.
+    expect(postedMessages.length).toBeLessThanOrEqual(32);
+    expect(postedMessages[0]).toEqual({
+      type: "progress",
+      requestId: 9,
+      loaded: chunkSize,
+      total: 0,
+      label: "Chunked"
+    });
+    expect(postedMessages[postedMessages.length - 1]).toEqual({
+      type: "progress",
+      requestId: 9,
+      loaded: totalBytes,
+      total: 0,
+      label: "Chunked"
+    });
   });
 });
 

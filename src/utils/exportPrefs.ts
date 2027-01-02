@@ -1,6 +1,7 @@
 import type { ExportFormat } from "./exportImage";
 import { isTargetSizeSupported, type ExportBgMode } from "./exportValidation";
 import type { ResizeMode } from "./imageOps";
+import { getDefaultStorage } from "./localStorage";
 
 export const EXPORT_PREFS_STORAGE_KEY = "kroma:export:prefs:v1";
 
@@ -58,10 +59,6 @@ export function areExportPrefsEqual(a: ExportPrefs, b: ExportPrefs): boolean {
   );
 }
 
-export function isDefaultExportPrefs(prefs: ExportPrefs): boolean {
-  return areExportPrefsEqual(prefs, DEFAULT_EXPORT_PREFS);
-}
-
 export function sanitizeExportPrefs(raw: unknown): ExportPrefs {
   const root = isRecord(raw) ? raw : {};
 
@@ -93,17 +90,6 @@ export function sanitizeExportPrefs(raw: unknown): ExportPrefs {
     resizeMode,
     targetKb
   };
-}
-
-function getDefaultStorage(): Storage | null {
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      return window.localStorage;
-    }
-  } catch {
-    // Ignore storage access errors (private mode / restricted environments)
-  }
-  return null;
 }
 
 export function loadExportPrefs(storage: Storage | null = getDefaultStorage()): ExportPrefs {

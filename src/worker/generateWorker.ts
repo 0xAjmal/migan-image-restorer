@@ -1,5 +1,5 @@
 import * as ort from "onnxruntime-web";
-import type { InferenceEngine } from "../types/inference";
+import type { InferenceEngine, InferenceErrorCode } from "../types/inference";
 import { MODEL_CACHE_NAME } from "../utils/modelCache";
 import {
   DL2_ASSETS,
@@ -58,6 +58,7 @@ type GenerateRequest =
 type GenerateStage = "downloading" | "loading" | "encoding" | "sampling" | "decoding";
 
 const ORT_BASE = new URL("../ort/", import.meta.url).toString();
+export const GENERATE_DOWNLOAD_TIMEOUT_MS = 120_000;
 let ortConfigured = false;
 
 function configureOrt(): void {
@@ -67,12 +68,37 @@ function configureOrt(): void {
   ortConfigured = true;
 }
 
+export function classifyGenerateWorkerError(err: unknown, engine: InferenceEngine): InferenceErrorCode {
+  const detail = err instanceof Error ? err.message : String(err);
+  if (/timed out|timeout/i.test(detail)) {
+    return "download_timeout";
+  }
+  if (/integrity check failed|sha-256 mismatch|exceeds maximum allowed size|received html instead of/i.test(detail)) {
+    return "integrity_mismatch";
+  }
+  if (/failed to download .*\(http \d+\)|^http \d+|failed to fetch|networkerror|network error|load failed|err_network|fetch failed/i.test(detail)) {
+    return "network_error";
+  }
+  if (
+    engine === "webgpu" &&
+    /out of memory|\boom\b|allocation failed|device lost|gpudevice|createbuffer|buffer.*size|webgpu|vk_error_out_of_device_memory|storage buffer/i.test(detail)
+  ) {
+    return "webgpu_oom";
+  }
+  return "inference_error";
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
 export interface VerifiedAssetEntry {
   sha256: string;
   byteLength: number;
 }
-
-export const GENERATE_DOWNLOAD_TIMEOUT_MS = 120_000;
 
 let latestGenerateRequestId = 0;
 const cancelledRequestIds = new Set<number>();
@@ -129,6 +155,26 @@ function abortActiveBatches(requestId: number): void {
   }
 }
 
+export function abortActiveDownload(requestId: number): void {
+  abortActiveBatches(requestId);
+  activeBatchControllers.delete(requestId);
+}
+
+export function cancelGenerateRequest(requestId: number): void {
+  cancelledRequestIds.add(requestId);
+  abortActiveBatches(requestId);
+  if (latestGenerateRequestId === requestId) {
+    latestGenerateRequestId = 0;
+  }
+}
+
+export function markLatestGenerateRequest(requestId: number): void {
+  const previousId = latestGenerateRequestId;
+  latestGenerateRequestId = requestId;
+  if (previousId !== 0 && previousId !== requestId) {
+    abortActiveBatches(previousId);
+  }
+}
 export function createSerialCommandQueue() {
   let tail: Promise<void> = Promise.resolve();
   return function enqueue(task: () => Promise<void>): Promise<void> {
@@ -215,6 +261,25 @@ function postProgress(
   });
 }
 
+function postFallbackNotice(
+  requestId: number,
+  model: GenerateModelId,
+  reason: string,
+  message: string
+): void {
+  if (isCancelled(requestId)) return;
+  if (typeof self === "undefined" || typeof self.postMessage !== "function") return;
+  self.postMessage({
+    type: "fallback",
+    requestId,
+    fromEngine: "webgpu",
+    toEngine: "wasm",
+    model,
+    reason,
+    message
+  });
+}
+
 export type TensorHealth = "ok" | "non_finite" | "flat";
 
 /**
@@ -249,7 +314,6 @@ export function isDegenerateImage(
   for (let i = 0; i < data.length; i++) {
     if (!Number.isFinite(data[i])) return true;
   }
-
   let min = Infinity;
   let max = -Infinity;
   let sum = 0;
@@ -710,12 +774,18 @@ export async function fetchAndCacheAsset(
       res,
       expectedLength,
       asset.maxBytes,
-      checkAbort,
+      () => checkAbort() || timedOut,
       (loaded) => {
         tracker.updateAssetLoaded(asset.url, loaded);
       },
       controller.signal
     );
+    if (checkAbort()) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    if (timedOut) {
+      throw new Error(`Download timed out for ${asset.label} after ${timeoutMs}ms`);
+    }
   } catch (err) {
     if (!controller.signal.aborted) {
       controller.abort();
@@ -780,13 +850,14 @@ async function createSessionWithFallback(
     externalData?: { path: string; data: ArrayBuffer };
     graphOptimizationLevel?: ort.InferenceSession.SessionOptions["graphOptimizationLevel"];
   }
-): Promise<{ session: ort.InferenceSession; actualEngine: InferenceEngine }> {
+): Promise<{ session: ort.InferenceSession; actualEngine: InferenceEngine; fallbackReason?: string }> {
   configureOrt();
   const attempts: InferenceEngine[] =
     preferredEngine === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
   const optLevel = options?.graphOptimizationLevel ?? "all";
 
   let lastErr: unknown;
+  let webGpuErrorReason: string | undefined;
   for (const ep of attempts) {
     try {
       const sessionOpts: ort.InferenceSession.SessionOptions = {
@@ -802,10 +873,17 @@ async function createSessionWithFallback(
         ];
       }
       const session = await ort.InferenceSession.create(new Uint8Array(graphBytes), sessionOpts);
-      return { session, actualEngine: ep };
+      return {
+        session,
+        actualEngine: ep,
+        ...(preferredEngine === "webgpu" && ep === "wasm" && webGpuErrorReason
+          ? { fallbackReason: webGpuErrorReason }
+          : {})
+      };
     } catch (err) {
       lastErr = err;
       if (ep === "webgpu") {
+        webGpuErrorReason = err instanceof Error ? err.message : String(err);
         continue;
       }
     }
@@ -814,13 +892,35 @@ async function createSessionWithFallback(
   throw new Error(`Failed to initialize ${label}: ${msg}`);
 }
 
-async function releaseMiniT2iSession(): Promise<void> {
+export function resetWebGpuFallbackFlags(): void {
+  minit2iWebGpuFailed = false;
+  dl2TeWebGpuFailed = false;
+  dl2DitWebGpuFailed = false;
+  dl2VaeWebGpuFailed = false;
+}
+
+export function getWebGpuFallbackFlags(): {
+  minit2i: boolean;
+  dl2Te: boolean;
+  dl2Dit: boolean;
+  dl2Vae: boolean;
+} {
+  return {
+    minit2i: minit2iWebGpuFailed,
+    dl2Te: dl2TeWebGpuFailed,
+    dl2Dit: dl2DitWebGpuFailed,
+    dl2Vae: dl2VaeWebGpuFailed
+  };
+}
+
+export async function releaseMiniT2iSession(): Promise<void> {
   await minit2iSession?.release().catch(() => undefined);
   minit2iSession = null;
   minit2iEngine = null;
+  minit2iWebGpuFailed = false;
 }
 
-async function releaseDl2Sessions(): Promise<void> {
+export async function releaseDl2Sessions(): Promise<void> {
   await dl2TeSession?.release().catch(() => undefined);
   await dl2DitSession?.release().catch(() => undefined);
   await dl2VaeSession?.release().catch(() => undefined);
@@ -830,14 +930,20 @@ async function releaseDl2Sessions(): Promise<void> {
   dl2DitEngine = null;
   dl2VaeSession = null;
   dl2VaeEngine = null;
+  dl2TeWebGpuFailed = false;
+  dl2DitWebGpuFailed = false;
+  dl2VaeWebGpuFailed = false;
 }
 
 export async function ensureMiniT2iSession(
   requestId: number,
   preferredEngine: InferenceEngine
 ): Promise<InferenceEngine> {
-  const targetEngine: InferenceEngine =
-    preferredEngine === "webgpu" && minit2iWebGpuFailed ? "wasm" : preferredEngine;
+  // Do not silently latch WebGPU failure across later runs when the user chooses WebGPU again.
+  if (preferredEngine === "webgpu") {
+    minit2iWebGpuFailed = false;
+  }
+  const targetEngine: InferenceEngine = preferredEngine;
 
   if (minit2iSession && minit2iEngine === targetEngine) {
     if (!minit2iTokenizer) {
@@ -908,6 +1014,12 @@ export async function ensureMiniT2iSession(
   );
   if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
     minit2iWebGpuFailed = true;
+    postFallbackNotice(
+      requestId,
+      "minit2i",
+      created.fallbackReason ?? "WebGPU session initialization failed",
+      "WebGPU initialization failed for MiniT2I; switched to CPU (WASM) mode for this run."
+    );
   }
   minit2iSession = created.session;
   minit2iEngine = created.actualEngine;
@@ -1077,6 +1189,12 @@ async function loadDl2TeSession(
   );
   if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
     dl2TeWebGpuFailed = true;
+    postFallbackNotice(
+      requestId,
+      "dreamlite2",
+      created.fallbackReason ?? "WebGPU text encoder initialization failed",
+      "WebGPU initialization failed for DreamLite2 text encoder; switched to CPU (WASM) mode for this run."
+    );
   }
   dl2TeSession = created.session;
   dl2TeEngine = created.actualEngine;
@@ -1187,6 +1305,12 @@ async function loadDl2DitSession(
   });
   if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
     dl2DitWebGpuFailed = true;
+    postFallbackNotice(
+      requestId,
+      "dreamlite2",
+      created.fallbackReason ?? "WebGPU DiT initialization failed",
+      "WebGPU initialization failed for DreamLite2 DiT; switched to CPU (WASM) mode for this run."
+    );
   }
   dl2DitSession = created.session;
   dl2DitEngine = created.actualEngine;
@@ -1223,6 +1347,12 @@ async function loadDl2VaeSession(
   );
   if (targetEngine === "webgpu" && created.actualEngine === "wasm") {
     dl2VaeWebGpuFailed = true;
+    postFallbackNotice(
+      requestId,
+      "dreamlite2",
+      created.fallbackReason ?? "WebGPU decoder initialization failed",
+      "WebGPU initialization failed for DreamLite2 decoder; switched to CPU (WASM) mode for this run."
+    );
   }
   dl2VaeSession = created.session;
   dl2VaeEngine = created.actualEngine;
@@ -1235,8 +1365,14 @@ export async function ensureDl2Sessions(
 ): Promise<InferenceEngine> {
   await releaseMiniT2iSession();
 
-  const teTarget: InferenceEngine =
-    preferredEngine === "webgpu" && dl2TeWebGpuFailed ? "wasm" : preferredEngine;
+  // Do not silently latch WebGPU failure across later runs when the user chooses WebGPU again.
+  if (preferredEngine === "webgpu") {
+    dl2TeWebGpuFailed = false;
+    dl2DitWebGpuFailed = false;
+    dl2VaeWebGpuFailed = false;
+  }
+
+  const teTarget: InferenceEngine = preferredEngine;
   if (!dl2TeSession || dl2TeEngine !== teTarget) {
     await loadDl2TeSession(requestId, teTarget, { loadTokenizer: true });
   } else if (!dl2Tokenizer) {
@@ -1247,10 +1383,8 @@ export async function ensureDl2Sessions(
     dl2Tokenizer = new QwenBpeTokenizer(tokJson);
   }
 
-  const ditTarget: InferenceEngine =
-    preferredEngine === "webgpu" && dl2DitWebGpuFailed ? "wasm" : preferredEngine;
-  const vaeTarget: InferenceEngine =
-    preferredEngine === "webgpu" && dl2VaeWebGpuFailed ? "wasm" : preferredEngine;
+  const ditTarget: InferenceEngine = preferredEngine;
+  const vaeTarget: InferenceEngine = preferredEngine;
 
   let prefetchedVaeBuf: ArrayBuffer | null = null;
   if (!dl2DitSession || dl2DitEngine !== ditTarget) {
@@ -1260,7 +1394,6 @@ export async function ensureDl2Sessions(
     });
     prefetchedVaeBuf = ditResult.prefetchedVaeBuf;
   }
-
   if (!dl2VaeSession || dl2VaeEngine !== vaeTarget) {
     await loadDl2VaeSession(requestId, vaeTarget, true, prefetchedVaeBuf);
   }
@@ -1378,6 +1511,12 @@ async function handleDreamLite2Generate(
     onFallback: async (err) => {
       dl2TeWebGpuFailed = true;
       console.warn("[DreamLite2] Text encoder WebGPU fallback to WASM:", err);
+      postFallbackNotice(
+        requestId,
+        "dreamlite2",
+        "WebGPU runtime error in text encoder",
+        "WebGPU failed in DreamLite2 text encoder; switched to CPU (WASM) mode for this run."
+      );
       postProgress(
         requestId,
         "encoding",
@@ -1455,6 +1594,12 @@ async function handleDreamLite2Generate(
           onFallback: async (err) => {
             dl2DitWebGpuFailed = true;
             console.warn("[DreamLite2] DiT WebGPU fallback to WASM:", err);
+            postFallbackNotice(
+              requestId,
+              "dreamlite2",
+              "WebGPU runtime error in DiT",
+              "WebGPU failed in DreamLite2 DiT; switched to CPU (WASM) mode for this run."
+            );
             postProgress(
               requestId,
               "sampling",
@@ -1516,6 +1661,12 @@ async function handleDreamLite2Generate(
         onFallback: async (err) => {
           dl2VaeWebGpuFailed = true;
           console.warn("[DreamLite2] TAEF2 decoder WebGPU fallback to WASM:", err);
+          postFallbackNotice(
+            requestId,
+            "dreamlite2",
+            "WebGPU runtime error in TAEF2 decoder",
+            "WebGPU failed in DreamLite2 decoder; switched to CPU (WASM) mode for this run."
+          );
           postProgress(
             requestId,
             "decoding",
@@ -1623,29 +1774,48 @@ export function createGenerateWorkerMessageHandler(runtime: GenerateWorkerRuntim
   };
 }
 
-if (typeof self !== "undefined" && typeof self.postMessage === "function") {
-  self.onmessage = createGenerateWorkerMessageHandler({
+export function resetGenerateWorkerStateForTests(): void {
+  for (const set of activeBatchControllers.values()) {
+    for (const controller of set) {
+      controller.abort();
+    }
+  }
+  activeBatchControllers.clear();
+  cancelledRequestIds.clear();
+  verifiedUrlsInSession.clear();
+  latestGenerateRequestId = 0;
+  dl2Tokenizer = null;
+  dl2TeSession = null;
+  dl2TeEngine = null;
+  dl2DitSession = null;
+  dl2DitEngine = null;
+  dl2VaeSession = null;
+  dl2VaeEngine = null;
+  dl2TeWebGpuFailed = false;
+  dl2DitWebGpuFailed = false;
+  dl2VaeWebGpuFailed = false;
+  minit2iSession = null;
+  minit2iEngine = null;
+  minit2iTokenizer = null;
+  minit2iWebGpuFailed = false;
+}
+
+export function createDefaultGenerateWorkerRuntime(): GenerateWorkerRuntime {
+  return {
     enqueue: (task) => {
       commandQueue = enqueueCommand(task);
       return commandQueue;
     },
     cancel: (requestId) => {
-      cancelledRequestIds.add(requestId);
-      abortActiveBatches(requestId);
-      if (latestGenerateRequestId === requestId) {
-        latestGenerateRequestId = 0;
-      }
+      cancelGenerateRequest(requestId);
     },
     markLatestGenerate: (requestId) => {
-      const previousId = latestGenerateRequestId;
-      latestGenerateRequestId = requestId;
-      if (previousId !== 0 && previousId !== requestId) {
-        abortActiveBatches(previousId);
-      }
+      markLatestGenerateRequest(requestId);
     },
     clearSessions: async () => {
       await releaseMiniT2iSession();
       await releaseDl2Sessions();
+      resetWebGpuFallbackFlags();
       self.postMessage({ type: "sessionsCleared" });
     },
     validatePrompt: async (requestId) => {
@@ -1662,8 +1832,8 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
         clearCancelledId(msg.requestId);
         return;
       }
+      const model = msg.model ?? DEFAULT_GENERATE_MODEL;
       try {
-        const model = msg.model ?? DEFAULT_GENERATE_MODEL;
         if (model === "dreamlite2") {
           await handleDreamLite2Generate(
             msg.requestId,
@@ -1682,16 +1852,29 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
           );
         }
       } catch (err) {
-        if (isCancelled(msg.requestId)) return;
+        if (isCancelled(msg.requestId) || isAbortLikeError(err)) {
+          return;
+        }
+        const code = classifyGenerateWorkerError(err, msg.engine);
         const message = err instanceof Error ? err.message : String(err);
-        self.postMessage({
-          type: "error",
-          requestId: msg.requestId,
-          message
-        });
+        if (typeof self !== "undefined" && typeof self.postMessage === "function") {
+          self.postMessage({
+            type: "error",
+            requestId: msg.requestId,
+            code,
+            engine: msg.engine,
+            model,
+            message
+          });
+        }
       } finally {
+        activeBatchControllers.delete(msg.requestId);
         clearCancelledId(msg.requestId);
       }
     }
-  });
+  };
+}
+
+if (typeof self !== "undefined" && typeof self.postMessage === "function") {
+  self.onmessage = createGenerateWorkerMessageHandler(createDefaultGenerateWorkerRuntime());
 }

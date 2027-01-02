@@ -5,8 +5,11 @@ import { MINIT2I_ASSETS } from "../utils/minit2iConfig";
 import * as sha256Module from "../utils/sha256";
 import { sha256Hex } from "../utils/sha256";
 import {
+  cancelGenerateRequest,
   checkTensorHealth,
+  classifyGenerateWorkerError,
   clearVerifiedSessionCacheForTesting,
+  createDefaultGenerateWorkerRuntime,
   createDownloadProgressTracker,
   createGenerateWorkerMessageHandler,
   createSerialCommandQueue,
@@ -15,8 +18,11 @@ import {
   fetchAndCacheAsset,
   GENERATE_DOWNLOAD_TIMEOUT_MS,
   getVerifiedSessionEntryForTesting,
+  getWebGpuFallbackFlags,
   isDegenerateImage,
+  markLatestGenerateRequest,
   readStreamedResponseBytes,
+  resetGenerateWorkerStateForTests,
   resetWorkerStateForTesting,
   runConcurrentBatch,
   runWithWebGpuFallback
@@ -497,6 +503,246 @@ describe("fetchAndCacheAsset", () => {
     ).rejects.toThrow(/timed out/i);
     expect(capturedSignal?.aborted).toBe(true);
     expect(cancelled).toBe(true);
+  });
+});
+
+describe("classifyGenerateWorkerError", () => {
+  it("classifies download_timeout, integrity_mismatch, network_error, webgpu_oom, and inference_error", () => {
+    expect(
+      classifyGenerateWorkerError(new Error("Download timed out for MiniT2I Graph after 120000ms"), "webgpu")
+    ).toBe("download_timeout");
+    expect(
+      classifyGenerateWorkerError(new Error("Integrity check failed for DreamLite2 DiT (SHA-256 mismatch)"), "wasm")
+    ).toBe("integrity_mismatch");
+    expect(
+      classifyGenerateWorkerError(new Error("Failed to download DreamLite2 DiT (HTTP 503)"), "webgpu")
+    ).toBe("network_error");
+    expect(
+      classifyGenerateWorkerError(new Error("TypeError: Failed to fetch"), "wasm")
+    ).toBe("network_error");
+    expect(
+      classifyGenerateWorkerError(new Error("GPUDevice lost: out of memory"), "webgpu")
+    ).toBe("webgpu_oom");
+    expect(
+      classifyGenerateWorkerError(new Error("GPUDevice lost: out of memory"), "wasm")
+    ).toBe("inference_error");
+    expect(
+      classifyGenerateWorkerError(new Error("Unexpected tensor shape"), "webgpu")
+    ).toBe("inference_error");
+  });
+});
+
+describe("fetchAndCacheAsset abort and timeout handling", () => {
+  const testAsset: BinaryAsset = {
+    localFile: "test.bin",
+    url: "https://example.com/test.bin",
+    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    maxBytes: 1024,
+    label: "Test Model (~1 KB)"
+  };
+
+  afterEach(() => {
+    resetGenerateWorkerStateForTests();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("aborts a stalled fetch before response headers arrive when cancelled", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          });
+        });
+      })
+    );
+
+    markLatestGenerateRequest(101);
+    const promise = fetchAndCacheAsset(testAsset, 101, { timeoutMs: 30_000 });
+    await Promise.resolve();
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    cancelGenerateRequest(101);
+    expect(capturedSignal?.aborted).toBe(true);
+    await expect(promise).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("aborts and classifies a timed-out fetch as download_timeout", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          });
+        });
+      })
+    );
+
+    markLatestGenerateRequest(102);
+    const promise = fetchAndCacheAsset(testAsset, 102, { timeoutMs: 500 });
+    const caughtPromise = promise.catch(err => err);
+    await vi.advanceTimersByTimeAsync(500);
+
+    const err = await caughtPromise;
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("Download timed out for Test Model (~1 KB) after 500ms");
+    expect(classifyGenerateWorkerError(err, "webgpu")).toBe("download_timeout");
+  });
+});
+
+describe("generateWorker structured error payloads and WebGPU fallback reset", () => {
+  afterEach(() => {
+    resetGenerateWorkerStateForTests();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("posts structured error payload with code, engine, and model and suppresses AbortError on cancel", async () => {
+    const posted: unknown[] = [];
+    vi.stubGlobal("self", {
+      postMessage: (msg: unknown) => {
+        posted.push(msg);
+      }
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("Service Unavailable", { status: 503 }))
+    );
+
+    const runtime = createDefaultGenerateWorkerRuntime();
+    runtime.markLatestGenerate(201);
+    await runtime.generate({
+      type: "generate",
+      requestId: 201,
+      prompt: "a pine forest",
+      seed: 42,
+      engine: "webgpu",
+      model: "minit2i"
+    });
+
+    const errMsg = posted.find(
+      (m): m is Record<string, unknown> =>
+        typeof m === "object" && m !== null && (m as Record<string, unknown>).type === "error"
+    );
+    expect(errMsg).toMatchObject({
+      type: "error",
+      requestId: 201,
+      code: "network_error",
+      engine: "webgpu",
+      model: "minit2i"
+    });
+
+    // Now verify intentional cancel suppresses error posting
+    posted.length = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      })
+    );
+
+    runtime.markLatestGenerate(202);
+    const genPromise = runtime.generate({
+      type: "generate",
+      requestId: 202,
+      prompt: "a lighthouse",
+      seed: 7,
+      engine: "webgpu",
+      model: "minit2i"
+    });
+    await Promise.resolve();
+    runtime.cancel(202);
+    await genPromise;
+
+    expect(
+      posted.some(
+        m => typeof m === "object" && m !== null && (m as Record<string, unknown>).type === "error"
+      )
+    ).toBe(false);
+  });
+
+  it("posts a fallback notice when WebGPU fails and retries WebGPU on later runs or after clearSessions", async () => {
+    const posted: Array<Record<string, unknown>> = [];
+    vi.stubGlobal("self", {
+      postMessage: (msg: Record<string, unknown>) => {
+        posted.push(msg);
+      }
+    });
+
+    const vocabBytes = new TextEncoder().encode(JSON.stringify([["<pad>", 0], ["</s>", 0], ["<unk>", 0]]));
+    const dummyBytes = new Uint8Array([1, 2, 3, 4]);
+    const cacheMap = new Map<string, ArrayBuffer>([
+      [MINIT2I_ASSETS.vocab.url, vocabBytes.buffer],
+      [MINIT2I_ASSETS.graph.url, dummyBytes.buffer],
+      [MINIT2I_ASSETS.weights.url, dummyBytes.buffer]
+    ]);
+
+    vi.stubGlobal("caches", {
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => {
+          const buf = cacheMap.get(url);
+          return buf ? { arrayBuffer: async () => buf.slice(0) } : undefined;
+        }),
+        delete: vi.fn(async () => true),
+        put: vi.fn(async () => undefined)
+      }))
+    });
+    vi.spyOn(sha256Module, "verifyIntegrity").mockResolvedValue(true);
+
+    let webGpuCalls = 0;
+    const createSpy = vi.spyOn(ort.InferenceSession, "create").mockImplementation(async (_buf, opts) => {
+      const ep = opts?.executionProviders?.[0];
+      if (ep === "webgpu") {
+        webGpuCalls += 1;
+        if (webGpuCalls === 1) {
+          throw new Error("GPUDevice lost: out of memory");
+        }
+      }
+      return {
+        inputNames: [],
+        outputNames: ["image"],
+        run: vi.fn(),
+        release: vi.fn(async () => undefined)
+      } as unknown as ort.InferenceSession;
+    });
+
+    markLatestGenerateRequest(301);
+    const engine1 = await ensureMiniT2iSession(301, "webgpu");
+    expect(engine1).toBe("wasm");
+    expect(getWebGpuFallbackFlags().minit2i).toBe(true);
+    expect(posted.some(m => m.type === "fallback" && m.fromEngine === "webgpu" && m.toEngine === "wasm")).toBe(
+      true
+    );
+
+    // Choosing WebGPU again on a later run must retry WebGPU instead of staying permanently latched to WASM.
+    markLatestGenerateRequest(302);
+    const engine2 = await ensureMiniT2iSession(302, "webgpu");
+    expect(engine2).toBe("webgpu");
+    expect(webGpuCalls).toBe(2);
+    expect(getWebGpuFallbackFlags().minit2i).toBe(false);
+
+    // clearSessions also resets fallback flags cleanly.
+    const runtime = createDefaultGenerateWorkerRuntime();
+    await runtime.clearSessions();
+    expect(getWebGpuFallbackFlags()).toEqual({
+      minit2i: false,
+      dl2Te: false,
+      dl2Dit: false,
+      dl2Vae: false
+    });
+    expect(createSpy).toHaveBeenCalled();
   });
 });
 

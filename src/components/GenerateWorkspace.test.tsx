@@ -1,20 +1,29 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GenerateHistoryItem } from "../utils/generateHistory";
+import { MINIT2I_ASSETS } from "../utils/minit2iConfig";
 import {
+  MODEL_CACHE_NAME,
+  MODEL_CATALOG,
+  type ModelCacheEntryStatus
+} from "../utils/modelCache";
+import {
+  DL2_ASSETS,
   GENERATE_STYLE_PRESETS,
   hasStyleInPrompt,
   toggleStyleInPrompt
 } from "../utils/dreamlite2Config";
-import { MODEL_CATALOG, type ModelCacheEntryStatus } from "../utils/modelCache";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import {
   GENERATE_HANDOFF_ACTIONS,
   GenerateHandoffDock,
   GenerateWorkspace,
+  buildGenerateInferenceError,
   clampProgressValue,
+  clearGenerateModelCache,
+  createGenerateRecoveryHandlers,
   generateRandomSeed,
   resolveRunSeed,
   shouldTriggerPromptSubmit
@@ -548,6 +557,205 @@ describe("GenerateWorkspace initial layout", () => {
   });
 });
 
+describe("GenerateWorkspace error recovery and WebGPU capability checks", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("clamps effective engine to CPU when webGpuSupported is false and uses GPU when supported", () => {
+    const unsupportedHtml = renderToStaticMarkup(
+      <GenerateWorkspace
+        engine="webgpu"
+        webGpuSupported={false}
+        initialShowTechnicalDetails={true}
+        onHandoffToWorkspace={() => {}}
+      />
+    );
+
+    expect(unsupportedHtml).toContain("Processing locally · CPU");
+    expect(unsupportedHtml).toContain("<code>wasm</code>");
+    expect(unsupportedHtml).not.toContain("Execution Engine");
+
+    const supportedHtml = renderToStaticMarkup(
+      <GenerateWorkspace
+        engine="webgpu"
+        webGpuSupported={true}
+        initialShowTechnicalDetails={true}
+        onHandoffToWorkspace={() => {}}
+      />
+    );
+
+    expect(supportedHtml).toContain("Processing locally · GPU");
+    expect(supportedHtml).toContain("<code>webgpu</code>");
+    expect(supportedHtml).not.toContain("Execution Engine");
+  });
+
+  it("renders InferenceErrorBanner with recovery actions and fallback notice instead of static generate-error-card", () => {
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        engine="webgpu"
+        webGpuSupported={true}
+        onHandoffToWorkspace={() => {}}
+        initialError={{
+          code: "webgpu_oom",
+          operation: "generate",
+          modelKey: "dreamlite2",
+          engine: "webgpu",
+          rawMessage: "GPUDevice lost: out of memory"
+        }}
+        initialFallbackNotice="WebGPU initialization failed for MiniT2I; switched to CPU (WASM) mode for this run."
+      />
+    );
+
+    expect(html).toContain("inference-error-banner");
+    expect(html).toContain("Graphics memory limit reached");
+    expect(html).toContain("Your prompt and settings are preserved.");
+    expect(html).toContain("Switch to CPU mode &amp; Retry");
+    expect(html).toContain("Retry");
+    expect(html).toContain("Technical details");
+    expect(html).toContain('aria-label="Dismiss error banner"');
+    expect(html).toContain("generate-fallback-notice");
+    expect(html).not.toContain("generate-error-card");
+  });
+
+  it("renders Clear cache & Retry action for download and integrity errors in GenerateWorkspace", () => {
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        engine="wasm"
+        webGpuSupported={false}
+        onHandoffToWorkspace={() => {}}
+        initialError={{
+          code: "download_timeout",
+          operation: "generate",
+          engine: "wasm",
+          rawMessage: "Download timed out for MiniT2I Graph after 120000ms"
+        }}
+      />
+    );
+
+    expect(html).toContain("Model download timed out");
+    expect(html).toContain("Clear cache &amp; Retry");
+    expect(html).toContain("Retry");
+    expect(html).not.toContain("Switch to CPU mode &amp; Retry");
+  });
+
+  it("normalizes structured worker error payloads via buildGenerateInferenceError", () => {
+    const dl2Err = buildGenerateInferenceError({
+      code: "webgpu_oom",
+      engine: "webgpu",
+      model: "dreamlite2",
+      message: "GPUDevice lost",
+      fallbackEngine: "wasm",
+      fallbackModel: "minit2i"
+    });
+    expect(dl2Err).toEqual({
+      code: "webgpu_oom",
+      operation: "generate",
+      modelKey: "dreamlite2",
+      engine: "webgpu",
+      rawMessage: "GPUDevice lost"
+    });
+
+    const fallbackErr = buildGenerateInferenceError({
+      code: "unknown_code",
+      engine: undefined,
+      model: "minit2i",
+      message: "",
+      fallbackEngine: "wasm",
+      fallbackModel: "minit2i"
+    });
+    expect(fallbackErr).toEqual({
+      code: "inference_error",
+      operation: "generate",
+      modelKey: "minit2i",
+      engine: "wasm",
+      rawMessage: "Generation failed."
+    });
+  });
+
+  it("deletes active model assets from CacheStorage in clearGenerateModelCache and tolerates missing CacheStorage", async () => {
+    const deleted: string[] = [];
+    const openSpy = vi.fn(async (name: string) => {
+      expect(name).toBe(MODEL_CACHE_NAME);
+      return {
+        delete: vi.fn(async (url: string) => {
+          deleted.push(url);
+          return true;
+        })
+      };
+    });
+    vi.stubGlobal("caches", { open: openSpy });
+
+    await clearGenerateModelCache("minit2i");
+    expect(deleted).toEqual(Object.values(MINIT2I_ASSETS).map(a => a.url));
+
+    deleted.length = 0;
+    await clearGenerateModelCache("dreamlite2");
+    expect(deleted).toEqual(Object.values(DL2_ASSETS).map(a => a.url));
+
+    // When CacheStorage is unavailable, clearGenerateModelCache resolves cleanly without throwing.
+    vi.stubGlobal("caches", undefined);
+    await expect(clearGenerateModelCache("minit2i")).resolves.toBeUndefined();
+  });
+
+  it("wires recovery callbacks for retry, switch to CPU mode & retry, clear cache & retry, and dismiss", async () => {
+    const events: string[] = [];
+    const setEngine = vi.fn((next: "webgpu" | "wasm") => {
+      events.push(`setEngine:${next}`);
+    });
+    const clearError = vi.fn(() => {
+      events.push("clearError");
+    });
+    const postClearSessions = vi.fn(() => {
+      events.push("clearSessions");
+    });
+    const startGeneration = vi.fn((override?: { engine?: "webgpu" | "wasm" }) => {
+      events.push(`start:${override?.engine ?? "current"}`);
+    });
+    const deleted: string[] = [];
+    vi.stubGlobal("caches", {
+      open: vi.fn(async () => ({
+        delete: vi.fn(async (url: string) => {
+          deleted.push(url);
+          return true;
+        })
+      }))
+    });
+
+    const handlers = createGenerateRecoveryHandlers({
+      getModel: () => "dreamlite2",
+      isBusy: () => false,
+      isMounted: () => true,
+      setEngine,
+      clearError,
+      postClearSessions,
+      startGeneration
+    });
+
+    handlers.onRetry();
+    handlers.onSwitchToWasmAndRetry();
+    await handlers.onClearCacheAndRetry();
+    handlers.onDismiss();
+
+    expect(deleted).toEqual(Object.values(DL2_ASSETS).map(a => a.url));
+    expect(events).toEqual([
+      "start:current",
+      "setEngine:wasm",
+      "start:wasm",
+      "clearSessions",
+      "start:current",
+      "clearError"
+    ]);
+
+    // When CacheStorage is unavailable, Clear cache & Retry still clears worker sessions and retries.
+    events.length = 0;
+    vi.stubGlobal("caches", undefined);
+    await handlers.onClearCacheAndRetry();
+    expect(events).toEqual(["clearSessions", "start:current"]);
+  });
+});
+
 describe("GenerateWorkspace accessibility semantics", () => {
   it("omits nested role=main and aria-label on studio-body", () => {
     const html = renderToStaticMarkup(
@@ -636,24 +844,28 @@ describe("GenerateWorkspace accessibility semantics", () => {
     expect(clampProgressValue(Number.POSITIVE_INFINITY)).toBe(0);
   });
 
-  it("keeps a persistent role=alert container when idle and wraps error cards when an error occurs", () => {
+  it("keeps a persistent role=alert container when idle and wraps InferenceErrorBanner when an error occurs", () => {
     const idleHtml = renderToStaticMarkup(
       <GenerateWorkspace engine="wasm" onHandoffToWorkspace={() => {}} />
     );
 
     expect(idleHtml).toContain('<div role="alert" class="sr-only"></div>');
-    expect(idleHtml).not.toContain("generate-error-card");
+    expect(idleHtml).not.toContain("inference-error-banner");
 
     const errorHtml = renderToStaticMarkup(
       <GenerateWorkspace
         engine="wasm"
         onHandoffToWorkspace={() => {}}
-        initialErrorMsg="Enter a prompt first."
+        initialError={{
+          code: "network_error",
+          operation: "generate",
+          engine: "wasm",
+          rawMessage: "Failed to fetch model weights"
+        }}
       />
     );
 
-    expect(errorHtml).toContain(
-      '<div role="alert" style="flex-shrink:0"><div class="insp-section generate-error-card"><div class="generate-error-text">Enter a prompt first.</div></div></div>'
-    );
+    expect(errorHtml).toContain('<div role="alert" class="generate-error-banner-wrap">');
+    expect(errorHtml).toContain("inference-error-banner");
   });
 });
