@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type KeyboardEvent
+} from "react";
 import { InspectorActions } from "./InspectorActions";
 import type { WorkspaceTab } from "../types/document";
 import type {
@@ -52,6 +61,7 @@ import {
   type ModelKey
 } from "../utils/modelCache";
 import { isAbortError } from "../worker/requestController";
+import { HiddenFileInput } from "./HiddenFileInput";
 import type { ModelDownloadOptions, ModelDownloadProgress } from "./ModelCachePopover";
 import {
   DEFAULT_GENERATE_MODEL,
@@ -71,6 +81,11 @@ import {
   toggleStyleInPrompt
 } from "../utils/dreamlite2Config";
 import { formatPrimaryShortcut } from "../utils/platform";
+import {
+  isValidPngSignature,
+  parseAutomatic1111Parameters,
+  readPngTextChunks
+} from "../utils/pngMetadata";
 import { GENERATE_COPY, RUNTIME_COPY, formatGenerateRuntimeStatus } from "../utils/uiCopy";
 import { WORKSPACE_TAB_LABELS } from "../utils/workspaceDrafts";
 import { InferenceErrorBanner } from "./InferenceErrorBanner";
@@ -317,6 +332,191 @@ export function shouldTriggerPromptSubmit(
   return !running && event.key === "Enter" && (event.ctrlKey || event.metaKey);
 }
 
+export interface GenerateImportBanner {
+  tone: "success" | "notice" | "error";
+  fileName: string;
+  summary?: string;
+  skipped?: string;
+  message?: string;
+}
+
+export type PngParameterImportResult =
+  | {
+      kind: "imported";
+      prompt?: string;
+      seed?: number;
+      seedLocked?: true;
+      steps?: number;
+      model?: GenerateModelId;
+      importedFields: string[];
+      skippedFields: string[];
+      banner: GenerateImportBanner;
+    }
+  | {
+      kind: "notice" | "error";
+      banner: GenerateImportBanner;
+    };
+
+export function resolveModelFromMetadata(
+  modelName: string | undefined
+): { modelId: GenerateModelId; label: string } | null {
+  if (!modelName) return null;
+  const normalized = modelName.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === MINIT2I_HF_REPO.toLowerCase()) {
+    return { modelId: "minit2i", label: "MiniT2I-B-16-MF" };
+  }
+  if (normalized === DL2_HF_REPO.toLowerCase()) {
+    return { modelId: "dreamlite2", label: "DreamLite2-mobile v2" };
+  }
+  return null;
+}
+
+/**
+ * Validates PNG signature bytes, reads `parameters` tEXt metadata, and resolves
+ * supported Generate workspace settings without mutating state on invalid files.
+ */
+export function importPngParametersFromBytes(
+  bytes: Uint8Array,
+  fileName: string,
+  currentModel: GenerateModelId
+): PngParameterImportResult {
+  const safeName = fileName.trim() || "image.png";
+  if (!isValidPngSignature(bytes)) {
+    return {
+      kind: "error",
+      banner: {
+        tone: "error",
+        fileName: safeName,
+        message: "is not a valid PNG file. Current settings were kept unchanged."
+      }
+    };
+  }
+
+  const chunks = readPngTextChunks(bytes);
+  const rawParameters = chunks.parameters;
+  if (!rawParameters) {
+    return {
+      kind: "notice",
+      banner: {
+        tone: "notice",
+        fileName: safeName,
+        message: "has no generation parameters metadata. Current settings were kept unchanged."
+      }
+    };
+  }
+
+  const parsed = parseAutomatic1111Parameters(rawParameters);
+  if (!parsed) {
+    return {
+      kind: "notice",
+      banner: {
+        tone: "notice",
+        fileName: safeName,
+        message: "has unrecognized generation parameters metadata. Current settings were kept unchanged."
+      }
+    };
+  }
+
+  const importedFields: string[] = [];
+  const skippedFields: string[] = [];
+
+  let nextPrompt: string | undefined;
+  let nextSeed: number | undefined;
+  let nextSteps: number | undefined;
+  let nextModel: GenerateModelId | undefined;
+
+  if (parsed.prompt !== undefined && parsed.prompt.length > 0) {
+    nextPrompt = parsed.prompt;
+    importedFields.push("Prompt");
+  }
+
+  if (typeof parsed.seed === "number" && Number.isFinite(parsed.seed) && parsed.seed >= 0) {
+    nextSeed = Math.floor(parsed.seed);
+    importedFields.push(`Seed ${nextSeed} (locked)`);
+  }
+
+  const resolvedModel = resolveModelFromMetadata(parsed.model);
+  const effectiveModel: GenerateModelId = resolvedModel ? resolvedModel.modelId : currentModel;
+
+  const supportedSteps = effectiveModel === "minit2i" ? MINIT2I_STEPS : DL2_SCHEDULER.steps;
+  if (typeof parsed.steps === "number" && Number.isFinite(parsed.steps) && parsed.steps > 0) {
+    if (parsed.steps === supportedSteps) {
+      nextSteps = supportedSteps;
+      importedFields.push(`${supportedSteps} steps`);
+    } else {
+      skippedFields.push(`steps (${parsed.steps})`);
+    }
+  }
+
+  if (resolvedModel) {
+    nextModel = resolvedModel.modelId;
+    importedFields.push(resolvedModel.label);
+  } else if (parsed.model) {
+    skippedFields.push(`model (${parsed.model})`);
+  }
+
+  if (parsed.negativePrompt) {
+    skippedFields.push("negative prompt");
+  }
+
+  if (importedFields.length === 0) {
+    return {
+      kind: "notice",
+      banner: {
+        tone: "notice",
+        fileName: safeName,
+        message:
+          skippedFields.length > 0
+            ? `contained no supported parameters (skipped: ${skippedFields.join(", ")}). Current settings were kept unchanged.`
+            : "has no supported generation parameters. Current settings were kept unchanged."
+      }
+    };
+  }
+
+  return {
+    kind: "imported",
+    prompt: nextPrompt,
+    seed: nextSeed,
+    seedLocked: nextSeed !== undefined ? true : undefined,
+    steps: nextSteps,
+    model: nextModel,
+    importedFields,
+    skippedFields,
+    banner: {
+      tone: "success",
+      fileName: safeName,
+      summary: importedFields.join(", "),
+      skipped: skippedFields.length > 0 ? skippedFields.join(", ") : undefined
+    }
+  };
+}
+
+export function resolveReuseHistoryItem(item: GenerateHistoryItem): {
+  prompt: string;
+  seed: number;
+  seedLocked: true;
+  model?: GenerateModelId;
+  steps?: number;
+} {
+  return {
+    prompt: item.prompt,
+    seed: item.seed,
+    seedLocked: true,
+    model:
+      item.modelUsed === "minit2i" || item.modelUsed === "dreamlite2"
+        ? item.modelUsed
+        : undefined,
+    steps: typeof item.steps === "number" ? item.steps : undefined
+  };
+}
+
+function hasDraggedFiles(dataTransfer: DataTransfer | null): boolean {
+  if (!dataTransfer) return false;
+  if (dataTransfer.files && dataTransfer.files.length > 0) return true;
+  return Array.from(dataTransfer.types || []).includes("Files");
+}
+
 const COPY_CONFIRM_MS = 2500;
 
 function rgbaToPngBlob(
@@ -485,6 +685,8 @@ export function GenerateWorkspace({
   );
   const [copyState, setCopyState] = useState<CopyFeedbackState>("idle");
   const [copyError, setCopyError] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState<boolean>(false);
+  const [importBanner, setImportBanner] = useState<GenerateImportBanner | null>(null);
   const [modelLoaded, setModelLoaded] = useState<boolean>(initialModelLoaded);
   const [confirmingClearHistory, setConfirmingClearHistory] = useState<boolean>(false);
   const [historySavedLocally, setHistorySavedLocally] = useState<boolean>(true);
@@ -499,6 +701,8 @@ export function GenerateWorkspace({
   const doneReceivedRef = useRef<boolean>(false);
   const activeBatchRef = useRef<ActiveBatchState | null>(null);
   const copyResetTimerRef = useRef<number | null>(null);
+  const pngInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef<number>(0);
 
   const revokeUrl = (url: string) => {
     if (objectUrlsRef.current.has(url)) {
@@ -983,6 +1187,97 @@ export function GenerateWorkspace({
     setModel(next.model);
   };
 
+  const handleImportPngFile = async (file: File | null | undefined) => {
+    if (!file || running) return;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (!mountedRef.current) return;
+      const result = importPngParametersFromBytes(bytes, file.name || "image.png", model);
+      if (result.kind === "imported") {
+        if (result.prompt !== undefined || result.seed !== undefined) {
+          userEditedPromptOrSeedRef.current = true;
+        }
+        if (result.prompt !== undefined) {
+          setPrompt(result.prompt);
+        }
+        if (result.seed !== undefined) {
+          setSeedState({
+            seedInput: String(result.seed),
+            mode: "locked"
+          });
+        }
+        if (result.model !== undefined) {
+          setModel(result.model);
+        }
+        setInferenceError(null);
+      }
+      setImportBanner(result.banner);
+    } catch {
+      if (!mountedRef.current) return;
+      setImportBanner({
+        tone: "error",
+        fileName: file.name || "image.png",
+        message: "could not be read. Current settings were kept unchanged."
+      });
+    }
+  };
+
+  const handleOpenPngPicker = () => {
+    if (running) return;
+    pngInputRef.current?.click();
+  };
+
+  const handlePngFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || running) return;
+    void handleImportPngFile(file);
+  };
+
+  const handleStageDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (running) return;
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+
+  const handleStageDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = running ? "none" : "copy";
+    }
+    if (!running && !dragOver) {
+      setDragOver(true);
+    }
+  };
+
+  const handleStageDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragOver(false);
+    }
+  };
+
+  const handleStageDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    if (running) return;
+    const file = e.dataTransfer?.files?.[0];
+    if (file) {
+      void handleImportPngFile(file);
+    }
+  };
+
   const handleSelectHistoryItem = (item: GenerateHistoryItem) => {
     clearCopyFeedback();
     setConfirmingClearHistory(false);
@@ -1180,6 +1475,37 @@ export function GenerateWorkspace({
                   </button>
                 </div>
               )}
+              <button
+                type="button"
+                className="generate-import-btn"
+                disabled={running}
+                onClick={handleOpenPngPicker}
+                title="Import generation parameters from a PNG file"
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+                  <path d="M12 12V3" />
+                  <path d="m8 7 4-4 4 4" />
+                </svg>
+                <span>Import PNG</span>
+              </button>
+              <HiddenFileInput
+                ref={pngInputRef}
+                accept=".png,image/png"
+                disabled={running}
+                onChange={handlePngFileInputChange}
+                data-testid="generate-png-input"
+              />
               {modelLoaded && (
                 <button
                   type="button"
@@ -1194,7 +1520,55 @@ export function GenerateWorkspace({
             </div>
           </div>
 
-          <div className="canvas-stage generate-stage">
+          <div
+            className={`canvas-stage generate-stage${dragOver && !running ? " drag-over" : ""}`}
+            data-testid="generate-stage"
+            onDragEnter={handleStageDragEnter}
+            onDragOver={handleStageDragOver}
+            onDragLeave={handleStageDragLeave}
+            onDrop={handleStageDrop}
+          >
+            {importBanner && (
+              <div
+                className={`generate-import-banner${
+                  importBanner.tone === "error"
+                    ? " is-error"
+                    : importBanner.tone === "notice"
+                      ? " is-notice"
+                      : ""
+                }`}
+                role={importBanner.tone === "error" ? "alert" : "status"}
+                aria-live="polite"
+                data-testid="generate-import-banner"
+              >
+                <span className="generate-import-banner-text">
+                  {importBanner.tone === "success" ? (
+                    <>
+                      Imported parameters from{" "}
+                      <span className="generate-import-filename">{importBanner.fileName}</span>
+                      {" · "}
+                      {importBanner.summary}
+                      {importBanner.skipped ? ` · Skipped: ${importBanner.skipped}` : ""}
+                    </>
+                  ) : (
+                    <>
+                      <span className="generate-import-filename">{importBanner.fileName}</span>{" "}
+                      {importBanner.message}
+                    </>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="generate-import-dismiss"
+                  aria-label="Dismiss notification"
+                  onClick={() => setImportBanner(null)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            <div className="generate-stage-body">
             {effectiveViewMode === "grid" && canShowGrid ? (
               <div
                 className={`generate-grid${gridSlotCount === 2 ? " generate-grid--two" : ""}`}
@@ -1329,6 +1703,19 @@ export function GenerateWorkspace({
                             : GENERATE_COPY.emptyStateDescriptionBackup}
                         </div>
                       </div>
+                      <div className="generate-empty-drop-hint">
+                        <p className="generate-empty-drop-text">
+                          Drop a generated PNG anywhere on the canvas to restore prompt, seed, steps, and model
+                        </p>
+                        <button
+                          type="button"
+                          className="generate-choose-png-btn"
+                          disabled={running}
+                          onClick={handleOpenPngPicker}
+                        >
+                          Choose PNG
+                        </button>
+                      </div>
                     </div>
                   )
                 )}
@@ -1400,6 +1787,34 @@ export function GenerateWorkspace({
                 copyState={copyState}
                 copyError={copyError}
               />
+            )}
+            </div>
+
+            {dragOver && !running && (
+              <div
+                className="generate-drop-overlay"
+                aria-hidden="true"
+                data-testid="generate-drop-overlay"
+              >
+                <div className="generate-drop-overlay-card">
+                  <svg
+                    width="20"
+                    height="20"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+                    <path d="M12 12V3" />
+                    <path d="m8 7 4-4 4 4" />
+                  </svg>
+                  <strong>Drop PNG to restore generation parameters</strong>
+                  <span>Reads Automatic1111 parameters locally in your browser</span>
+                </div>
+              </div>
             )}
           </div>
 

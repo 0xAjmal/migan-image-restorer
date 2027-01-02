@@ -5,7 +5,7 @@ export { crc32 };
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const TEXT_CHUNK_TYPE = new Uint8Array([0x74, 0x45, 0x58, 0x74]); // "tEXt"
 
-function isValidPngSignature(bytes: Uint8Array): boolean {
+export function isValidPngSignature(bytes: Uint8Array): boolean {
   if (bytes.length < PNG_SIGNATURE.length) return false;
   for (let i = 0; i < PNG_SIGNATURE.length; i++) {
     if (bytes[i] !== PNG_SIGNATURE[i]) return false;
@@ -200,6 +200,165 @@ export interface GenerationPngMetadata {
   width: number;
   height: number;
   model: string;
+}
+
+export interface ParsedAutomatic1111Parameters {
+  prompt?: string;
+  negativePrompt?: string;
+  steps?: number;
+  seed?: number;
+  width?: number;
+  height?: number;
+  model?: string;
+  extras?: Record<string, string>;
+}
+
+const KNOWN_A1111_DETAIL_KEY_RE =
+  /(?:^|,\s*)(?:Steps|Sampler|CFG scale|Seed|Size|Model|Model hash|Schedule type|Denoising strength|Clip skip)\s*:/i;
+
+function splitParameterPairs(detailsLine: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < detailsLine.length; i++) {
+    const ch = detailsLine[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+    } else if (ch === "," && !inQuotes) {
+      parts.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.length > 0) {
+    parts.push(current);
+  }
+  return parts;
+}
+
+function stripSurroundingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Parses Automatic1111-compatible `parameters` PNG tEXt metadata produced by
+ * `formatAutomatic1111Parameters` or standard Automatic1111 WebUI exports.
+ * Returns `null` if the text does not contain recognizable generation parameters.
+ */
+export function parseAutomatic1111Parameters(
+  raw: string
+): ParsedAutomatic1111Parameters | null {
+  if (typeof raw !== "string") return null;
+  const normalized = raw.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return null;
+
+  const lines = normalized.split("\n");
+  let detailsLineIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const candidate = lines[i].trim();
+    if (!candidate) continue;
+    if (KNOWN_A1111_DETAIL_KEY_RE.test(candidate)) {
+      detailsLineIdx = i;
+    }
+    break;
+  }
+
+  if (detailsLineIdx === -1) {
+    return null;
+  }
+
+  const detailsLine = lines[detailsLineIdx].trim();
+  const promptSectionLines = lines.slice(0, detailsLineIdx);
+
+  let prompt: string | undefined;
+  let negativePrompt: string | undefined;
+
+  if (promptSectionLines.length > 0) {
+    const negIdx = promptSectionLines.findIndex(line => /^Negative prompt:/i.test(line.trimStart()));
+    if (negIdx === -1) {
+      const joined = promptSectionLines.join("\n").trim();
+      if (joined) prompt = joined;
+    } else {
+      const posJoined = promptSectionLines.slice(0, negIdx).join("\n").trim();
+      if (posJoined) prompt = posJoined;
+
+      const firstNeg = promptSectionLines[negIdx].replace(/^\s*Negative prompt:\s*/i, "");
+      const negJoined = [firstNeg, ...promptSectionLines.slice(negIdx + 1)].join("\n").trim();
+      if (negJoined) negativePrompt = negJoined;
+    }
+  }
+
+  const parsed: ParsedAutomatic1111Parameters = {};
+  if (prompt !== undefined) parsed.prompt = prompt;
+  if (negativePrompt !== undefined) parsed.negativePrompt = negativePrompt;
+
+  const extras: Record<string, string> = {};
+  let hasDetailField = false;
+
+  for (const rawPair of splitParameterPairs(detailsLine)) {
+    const colonIdx = rawPair.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const key = rawPair.slice(0, colonIdx).trim();
+    const value = stripSurroundingQuotes(rawPair.slice(colonIdx + 1));
+    if (!key || !value) continue;
+
+    const lowerKey = key.toLowerCase();
+    if (lowerKey === "steps") {
+      if (/^\d+$/.test(value)) {
+        const steps = Number.parseInt(value, 10);
+        if (steps > 0) {
+          parsed.steps = steps;
+          hasDetailField = true;
+        }
+      }
+    } else if (lowerKey === "seed") {
+      if (/^-?\d+$/.test(value)) {
+        const seed = Number.parseInt(value, 10);
+        if (Number.isSafeInteger(seed) && seed >= 0) {
+          parsed.seed = seed;
+          hasDetailField = true;
+        }
+      }
+    } else if (lowerKey === "size") {
+      const sizeMatch = value.match(/^(\d+)\s*[x×]\s*(\d+)$/i);
+      if (sizeMatch) {
+        const width = Number.parseInt(sizeMatch[1], 10);
+        const height = Number.parseInt(sizeMatch[2], 10);
+        if (width > 0 && height > 0) {
+          parsed.width = width;
+          parsed.height = height;
+          hasDetailField = true;
+        }
+      }
+    } else if (lowerKey === "model") {
+      parsed.model = value;
+      hasDetailField = true;
+    } else {
+      extras[key] = value;
+      hasDetailField = true;
+    }
+  }
+
+  if (Object.keys(extras).length > 0) {
+    parsed.extras = extras;
+  }
+
+  if (
+    !hasDetailField &&
+    parsed.prompt === undefined &&
+    parsed.negativePrompt === undefined
+  ) {
+    return null;
+  }
+
+  return parsed;
 }
 
 /**
