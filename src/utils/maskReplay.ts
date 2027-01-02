@@ -42,7 +42,7 @@ export function drawDab(
   opacityPct: number
 ) {
   const val = eraser ? 255 : 0;
-  const alpha = opacityPct / 100;
+  const alpha = Math.max(0, Math.min(100, opacityPct)) / 100;
   if (hardnessPct >= 98) {
     ctx.fillStyle = `rgba(${val},${val},${val},${alpha})`;
     ctx.beginPath();
@@ -66,7 +66,8 @@ export function drawStrokePath(
   brush: number,
   eraser: boolean,
   hardness: number,
-  opacity: number
+  opacity: number,
+  skipStartDab = false
 ) {
   if (
     !Array.isArray(points) ||
@@ -82,6 +83,7 @@ export function drawStrokePath(
     p => p != null && Number.isFinite(p.x) && Number.isFinite(p.y)
   );
   if (validPoints.length === 0) return;
+  if (skipStartDab && validPoints.length < 2) return;
 
   const safeHardness = Math.max(0, Math.min(100, hardness));
   const safeOpacity = Math.max(0, Math.min(100, opacity));
@@ -107,7 +109,9 @@ export function drawStrokePath(
   }
 
   const step = Math.max(1, radius * 0.35);
-  drawDab(ctx, validPoints[0].x, validPoints[0].y, radius, eraser, safeHardness, safeOpacity);
+  if (!skipStartDab) {
+    drawDab(ctx, validPoints[0].x, validPoints[0].y, radius, eraser, safeHardness, safeOpacity);
+  }
   let totalSteps = 0;
   for (let i = 1; i < validPoints.length; i++) {
     const remaining = MAX_STROKE_TOTAL_STEPS - totalSteps;
@@ -157,13 +161,31 @@ export function drawCommand(
     return { dirtyRect: full, nextBounds: full };
   } else if (cmd.kind === "invert") {
     const img = ctx.getImageData(0, 0, w, h);
-    for (let i = 0; i < img.data.length; i += 4) {
-      const v = 255 - img.data[i];
-      img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
-      img.data[i + 3] = 255;
+    let minX = w;
+    let minY = h;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = (row + x) * 4;
+        const v = 255 - img.data[i];
+        img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
+        img.data[i + 3] = 255;
+        if (v < 250) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
     }
     ctx.putImageData(img, 0, 0);
-    return { dirtyRect: w > 0 && h > 0 ? { x: 0, y: 0, w, h } : null };
+    const nextBounds =
+      maxX >= minX && maxY >= minY
+        ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 }
+        : null;
+    return { dirtyRect: w > 0 && h > 0 ? { x: 0, y: 0, w, h } : null, nextBounds };
   } else if (cmd.kind === "box") {
     ctx.fillStyle = "black";
     ctx.fillRect(cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h);
@@ -306,11 +328,11 @@ export function stepMaskCommand(
   }
 
   if (cmd.kind === "invert") {
-    drawCommand(ctx, cmd, w, h);
+    const res = drawCommand(ctx, cmd, w, h);
     return {
-      bounds: w > 0 && h > 0 ? { x: 0, y: 0, w, h } : null,
+      bounds: res.nextBounds ?? null,
       known: true,
-      needsRescan: true
+      needsRescan: false
     };
   }
 

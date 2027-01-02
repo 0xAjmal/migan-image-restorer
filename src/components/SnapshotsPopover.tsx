@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import {
   MAX_PROJECT_SNAPSHOTS,
   type ProjectSnapshot
 } from "../types/document";
+import { resolveReturnFocusTarget } from "../utils/focusTrap";
 import { isSafeRasterMimeType } from "../utils/projectArchive";
 import {
   DEFAULT_STORAGE_BUDGET_BYTES,
@@ -75,6 +76,7 @@ export interface SnapshotsPopoverProps {
   activeCompareBeforeId: string | null;
   activeCompareAfterId: string | null;
   open: boolean;
+  fallbackTriggerRef?: RefObject<HTMLElement | null>;
   onOpenChange: (open: boolean) => void;
   onCreateSnapshot: (options: { name: string; pinned: boolean; note?: string }) => Promise<void> | void;
   onRenameSnapshot: (id: string, name: string) => void;
@@ -94,6 +96,7 @@ export function SnapshotsPopover({
   activeCompareBeforeId,
   activeCompareAfterId,
   open,
+  fallbackTriggerRef,
   onOpenChange,
   onCreateSnapshot,
   onRenameSnapshot,
@@ -112,9 +115,13 @@ export function SnapshotsPopover({
   const [now, setNow] = useState<number>(() => Date.now());
 
   const wrapRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
   const createInputRef = useRef<HTMLInputElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const renameButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const renameEndedRef = useRef(false);
 
   useEffect(() => {
     if (!open) {
@@ -141,27 +148,66 @@ export function SnapshotsPopover({
     }
   }, [renamingId]);
 
+  const restoreFocusToSaveButton = useCallback(() => {
+    const target = resolveReturnFocusTarget(saveButtonRef.current);
+    if (target) {
+      target.focus();
+    } else {
+      dialogRef.current?.focus();
+    }
+  }, []);
+
+  const restoreFocusToRenameButton = useCallback((id: string) => {
+    const target = resolveReturnFocusTarget(renameButtonRefs.current.get(id) ?? null);
+    if (target) {
+      target.focus();
+    } else {
+      dialogRef.current?.focus();
+    }
+  }, []);
+
+  const cancelCreate = useCallback(() => {
+    setCreating(false);
+    restoreFocusToSaveButton();
+  }, [restoreFocusToSaveButton]);
+
+  const cancelRename = useCallback(
+    (id: string) => {
+      renameEndedRef.current = true;
+      setRenamingId(null);
+      restoreFocusToRenameButton(id);
+    },
+    [restoreFocusToRenameButton]
+  );
+
   const dismissPopover = useCallback(() => {
     onOpenChange(false);
   }, [onOpenChange]);
 
+  const closeAndRestoreFocus = useCallback(() => {
+    onOpenChange(false);
+    resolveReturnFocusTarget(triggerRef.current, fallbackTriggerRef?.current)?.focus();
+  }, [onOpenChange, fallbackTriggerRef]);
+
   const handleBeforeEscape = useCallback(() => {
     const action = resolveSnapshotsEscapeAction({ creating, renamingId });
     if (action === "cancel-create") {
-      setCreating(false);
+      cancelCreate();
       return true;
     }
-    if (action === "cancel-rename") {
-      setRenamingId(null);
+    if (action === "cancel-rename" && renamingId !== null) {
+      cancelRename(renamingId);
       return true;
     }
     return false;
-  }, [creating, renamingId]);
+  }, [creating, renamingId, cancelCreate, cancelRename]);
 
   usePopoverDismiss({
     open,
     containerRef: wrapRef,
     triggerRef,
+    fallbackTriggerRef,
+    initialFocusRef: dialogRef,
     onDismiss: dismissPopover,
     onBeforeEscape: handleBeforeEscape
   });
@@ -193,20 +239,26 @@ export function SnapshotsPopover({
       setCreating(false);
       setDraftName("");
       setDraftNote("");
+      restoreFocusToSaveButton();
     } finally {
       setSaving(false);
     }
-  }, [saving, atCap, hasDocument, draftName, draftNote, draftPinned, defaultCheckpointName, snapshots.length, onCreateSnapshot]);
+  }, [saving, atCap, hasDocument, draftName, draftNote, draftPinned, defaultCheckpointName, snapshots.length, onCreateSnapshot, restoreFocusToSaveButton]);
 
   const commitRename = useCallback(
-    (id: string) => {
+    (id: string, restoreFocus = true) => {
+      if (renameEndedRef.current) return;
+      renameEndedRef.current = true;
       const next = renameDraft.trim();
       if (next) {
         onRenameSnapshot(id, next);
       }
       setRenamingId(null);
+      if (restoreFocus) {
+        restoreFocusToRenameButton(id);
+      }
     },
-    [renameDraft, onRenameSnapshot]
+    [renameDraft, onRenameSnapshot, restoreFocusToRenameButton]
   );
 
   return (
@@ -242,26 +294,40 @@ export function SnapshotsPopover({
 
       {open && (
         <div
+          ref={dialogRef}
           id="snapshots-popover"
           className="snapshots-popover"
           role="dialog"
           aria-label="Project Snapshots"
+          tabIndex={-1}
         >
           <div className="snapshots-popover-head">
             <h2 className="snapshots-popover-title">Project Snapshots</h2>
-            <button
-              type="button"
-              className="primary small-btn snapshots-save-btn"
-              disabled={disabled || !hasDocument || atCap || saving}
-              title={
-                atCap
-                  ? `Maximum of ${MAX_PROJECT_SNAPSHOTS} checkpoints reached`
-                  : "Save current canvas state as a named checkpoint"
-              }
-              onClick={startCreate}
-            >
-              + Save checkpoint
-            </button>
+            <div className="snapshots-popover-head-actions">
+              <button
+                ref={saveButtonRef}
+                type="button"
+                className="primary small-btn snapshots-save-btn"
+                disabled={disabled || !hasDocument || atCap || saving}
+                title={
+                  atCap
+                    ? `Maximum of ${MAX_PROJECT_SNAPSHOTS} checkpoints reached`
+                    : "Save current canvas state as a named checkpoint"
+                }
+                onClick={startCreate}
+              >
+                + Save checkpoint
+              </button>
+              <button
+                type="button"
+                className="snapshots-popover-close"
+                onClick={closeAndRestoreFocus}
+                aria-label="Close project snapshots popover"
+                title="Close"
+              >
+                ×
+              </button>
+            </div>
           </div>
 
           {creating && (
@@ -307,7 +373,7 @@ export function SnapshotsPopover({
                   <button
                     type="button"
                     className="subtle small-btn"
-                    onClick={() => setCreating(false)}
+                    onClick={cancelCreate}
                     disabled={saving}
                   >
                     Cancel
@@ -383,7 +449,7 @@ export function SnapshotsPopover({
                           className="snapshot-rename-form"
                           onSubmit={e => {
                             e.preventDefault();
-                            commitRename(snap.id);
+                            commitRename(snap.id, true);
                           }}
                         >
                           <input
@@ -394,7 +460,7 @@ export function SnapshotsPopover({
                             aria-label="Rename checkpoint"
                             value={renameDraft}
                             onChange={e => setRenameDraft(e.target.value)}
-                            onBlur={() => commitRename(snap.id)}
+                            onBlur={() => commitRename(snap.id, false)}
                           />
                         </form>
                       ) : (
@@ -494,12 +560,20 @@ export function SnapshotsPopover({
                         </svg>
                       </button>
                       <button
+                        ref={el => {
+                          if (el) {
+                            renameButtonRefs.current.set(snap.id, el);
+                          } else {
+                            renameButtonRefs.current.delete(snap.id);
+                          }
+                        }}
                         type="button"
                         className="snapshot-icon-btn"
                         aria-label={`Rename ${snap.name}`}
                         title="Rename checkpoint"
                         disabled={disabled}
                         onClick={() => {
+                          renameEndedRef.current = false;
                           setCreating(false);
                           setRenamingId(snap.id);
                           setRenameDraft(snap.name);
