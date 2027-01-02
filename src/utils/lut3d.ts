@@ -2,7 +2,6 @@ import { applyPixelAdjustments, type AdjustmentValues } from "./imageOps";
 
 export type Lut3DSize = 17 | 33 | 65;
 
-export const SUPPORTED_LUT_3D_SIZES: readonly Lut3DSize[] = [17, 33, 65];
 export const MAX_CUBE_LUT_FILE_BYTES = 16 * 1024 * 1024;
 export const MAX_LUT_3D_ROWS = 65 * 65 * 65;
 

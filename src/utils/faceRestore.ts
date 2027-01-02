@@ -605,23 +605,6 @@ export function doesAlignedFaceOverlapMask(
 }
 
 /**
- * Convenience wrapper that computes the 5-point similarity alignment for a `DetectedFace`
- * and checks whether its inverse-warp footprint overlaps any masked pixel (`maskRgba[i] < 255`).
- */
-export function faceOverlapsMask(
-  face: DetectedFace,
-  maskRgba: Uint8ClampedArray,
-  width: number,
-  height: number,
-  cropSize = FACE_RESTORE_INPUT_SIZE,
-  maskOffsetX = 0,
-  maskOffsetY = 0
-): boolean {
-  const srcToAligned = estimateSimilarityTransform(face.landmarks, FFHQ_TEMPLATE_512, face, cropSize);
-  return doesAlignedFaceOverlapMask(srcToAligned, maskRgba, width, height, cropSize, maskOffsetX, maskOffsetY);
-}
-
-/**
  * Hit-tests a point in image pixel coordinates against detected face bounding boxes
  * (including their top-left numbered badge area). When multiple boxes overlap, prefers
  * the smallest bounding box area so smaller/foreground faces remain selectable.
