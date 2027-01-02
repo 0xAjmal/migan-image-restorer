@@ -6,6 +6,7 @@ import { createBatchEnhanceStep, DEFAULT_BATCH_RECIPE, type BatchQueueItem, type
 import { type BatchStatusFilter } from "../utils/batchSelection";
 import {
   BatchWorkspace,
+  bindPreviewAfterObjectUrl,
   handleBatchClearConfirmKeyDown,
   type BatchConfirmKeyEventLike
 } from "./BatchWorkspace";
@@ -687,5 +688,65 @@ describe("BatchWorkspace inline selection, status filter bar, and scoped footer 
     expect(html).toContain("Add folder");
     expect(html).toContain("Choose images");
     expect(html).toContain("Choose folder");
+  });
+});
+
+describe("BatchWorkspace queue thumbnails and on-demand preview After URL", () => {
+  it("renders outputThumbnailUrl in queue rows for done items and falls back to thumbnailUrl when empty", () => {
+    const html = renderWorkspace([
+      makeItem("1", "done-with-thumb.png", "done", {
+        thumbnailUrl: "blob:input-1",
+        outputThumbnailUrl: "blob:output-thumb-96-1"
+      }),
+      makeItem("2", "done-no-output-thumb.png", "done", {
+        thumbnailUrl: "blob:input-2",
+        outputThumbnailUrl: undefined
+      })
+    ]);
+
+    expect(html).toContain('src="blob:output-thumb-96-1"');
+    expect(html).toContain('alt="done-with-thumb.png output thumbnail"');
+    expect(html).toContain('src="blob:input-2"');
+    expect(html).toContain('alt="done-no-output-thumb.png output thumbnail"');
+    expect(html).not.toContain("batch-preview-modal");
+  });
+
+  it("creates an on-demand object URL from outputBlob when preview opens and revokes it on cleanup", () => {
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const created: Blob[] = [];
+    const revoked: string[] = [];
+
+    URL.createObjectURL = (obj: Blob | MediaSource) => {
+      created.push(obj as Blob);
+      return `blob:preview-after-${created.length}`;
+    };
+    URL.revokeObjectURL = (url: string) => {
+      revoked.push(url);
+    };
+
+    try {
+      const received: Array<string | null> = [];
+
+      // Closed state: no object URL created
+      const noopCleanup = bindPreviewAfterObjectUrl(null, url => received.push(url));
+      expect(received).toEqual([null]);
+      expect(created).toHaveLength(0);
+      noopCleanup();
+      expect(revoked).toHaveLength(0);
+
+      // Opened state: object URL created from outputBlob and revoked on close/unmount
+      const outputBlob = new Blob(["full-res-4k-output"], { type: "image/png" });
+      const cleanup = bindPreviewAfterObjectUrl(outputBlob, url => received.push(url));
+      expect(created).toEqual([outputBlob]);
+      expect(received).toEqual([null, "blob:preview-after-1"]);
+      expect(revoked).toHaveLength(0);
+
+      cleanup();
+      expect(revoked).toEqual(["blob:preview-after-1"]);
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
   });
 });

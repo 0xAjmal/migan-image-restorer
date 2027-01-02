@@ -15,6 +15,7 @@ export const COLLAGE_MIN_IMAGES = 2;
 export const COLLAGE_MAX_IMAGES = 16;
 export const COLLAGE_PREVIEW_MAX_DIM = 1400;
 export const COLLAGE_PROXY_MAX_DIM = 768;
+export const COLLAGE_THUMB_MAX_DIM = 128;
 export const COLLAGE_DEFAULT_EXPORT_LONG_EDGE = 2400;
 export const COLLAGE_DEFAULT_HERO_SPLIT = 0.62;
 export const COLLAGE_MIN_TRACK_SHARE = 0.12;
@@ -154,6 +155,11 @@ export interface CollageDivider {
 export interface CollagePreviewDividerOverlay {
   hoveredId?: string | null;
   activeId?: string | null;
+}
+
+export interface CollagePreviewBaseResult {
+  cells: CollageCellRect[];
+  dividers: CollageDivider[];
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -349,6 +355,25 @@ export function computeCollageProxyDimensions(
     width: Math.max(1, Math.floor(safeW * scale)),
     height: Math.max(1, Math.floor(safeH * scale)),
     scale
+  };
+}
+
+/**
+ * Computes aspect-preserving tray thumbnail dimensions capped at `maxDim`
+ * (defaults to 128x128 px, 2x Retina for 64x64 px tray slots) without upscaling.
+ */
+export function computeCollageThumbDimensions(
+  sourceW: number,
+  sourceH: number,
+  maxDim = COLLAGE_THUMB_MAX_DIM
+): { width: number; height: number } {
+  const safeW = Math.max(1, Math.round(Number.isFinite(sourceW) ? sourceW : 1));
+  const safeH = Math.max(1, Math.round(Number.isFinite(sourceH) ? sourceH : 1));
+  const safeMax = Math.max(1, Math.round(Number.isFinite(maxDim) ? maxDim : COLLAGE_THUMB_MAX_DIM));
+  const scale = Math.min(1, safeMax / Math.max(safeW, safeH));
+  return {
+    width: Math.min(safeMax, Math.max(1, Math.round(safeW * scale))),
+    height: Math.min(safeMax, Math.max(1, Math.round(safeH * scale)))
   };
 }
 
@@ -1139,51 +1164,22 @@ function drawPreviewDividerHandle(
   ctx.restore();
 }
 
-export function renderCollagePreviewToCanvas(
-  canvas: HTMLCanvasElement,
-  items: readonly CollageItemMeta[],
-  options: CollageLayoutOptions,
-  getProxySource: (item: CollageItemMeta) => { source: CanvasImageSource; width: number; height: number } | null,
+function drawCollagePreviewOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  cells: readonly CollageCellRect[],
+  dividers: readonly CollageDivider[],
+  cornerRadius: number,
   selectedIndex = -1,
   dragTargetIndex = -1,
   dividerOverlay?: CollagePreviewDividerOverlay
-): CollageCellRect[] {
-  const { width, height } = computeCollageCanvasDimensions(
-    options.aspectRatio,
-    COLLAGE_PREVIEW_MAX_DIM,
-    MAX_SOURCE_PIXELS
-  );
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = width;
-    canvas.height = height;
-  }
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return [];
-
-  ctx.save();
-  ctx.fillStyle = options.bgColor || "#111720";
-  ctx.fillRect(0, 0, width, height);
-
+): void {
   const scaleFactor = Math.min(width, height) / 1000;
-  const { cells, dividers } = computeCollageGeometry(width, height, options, items.length);
+  const radius = Math.max(0, Math.round(cornerRadius * scaleFactor));
 
   for (const cell of cells) {
-    const item = items[cell.index];
-    const proxy = item ? getProxySource(item) : null;
-    drawCellImageAndCaption(
-      ctx,
-      cell,
-      proxy?.source ?? null,
-      proxy?.width ?? item?.naturalWidth ?? 1,
-      proxy?.height ?? item?.naturalHeight ?? 1,
-      item,
-      options,
-      scaleFactor,
-      true
-    );
-
     if (cell.index === selectedIndex || cell.index === dragTargetIndex) {
-      const radius = Math.max(0, Math.round(options.cornerRadius * scaleFactor));
       ctx.save();
       drawRoundedRectPath(ctx, cell.x, cell.y, cell.w, cell.imageH, radius);
       ctx.strokeStyle = cell.index === dragTargetIndex ? "#fcd34d" : "#70dfb9";
@@ -1206,7 +1202,121 @@ export function renderCollagePreviewToCanvas(
       );
     }
   }
+}
 
+export function renderCollagePreviewBaseToCanvas(
+  canvas: HTMLCanvasElement,
+  items: readonly CollageItemMeta[],
+  options: CollageLayoutOptions,
+  getProxySource: (item: CollageItemMeta) => { source: CanvasImageSource; width: number; height: number } | null
+): CollagePreviewBaseResult {
+  const { width, height } = computeCollageCanvasDimensions(
+    options.aspectRatio,
+    COLLAGE_PREVIEW_MAX_DIM,
+    MAX_SOURCE_PIXELS
+  );
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return { cells: [], dividers: [] };
+
+  ctx.save();
+  ctx.fillStyle = options.bgColor || "#111720";
+  ctx.fillRect(0, 0, width, height);
+
+  const scaleFactor = Math.min(width, height) / 1000;
+  const { cells, dividers } = computeCollageGeometry(width, height, options, items.length);
+
+  for (const cell of cells) {
+    const item = items[cell.index];
+    const proxy = item ? getProxySource(item) : null;
+    drawCellImageAndCaption(
+      ctx,
+      cell,
+      proxy?.source ?? null,
+      proxy?.width ?? item?.naturalWidth ?? 1,
+      proxy?.height ?? item?.naturalHeight ?? 1,
+      item,
+      options,
+      scaleFactor,
+      true
+    );
+  }
+
+  ctx.restore();
+  return { cells, dividers };
+}
+
+export function renderCollagePreviewOverlayToCanvas(
+  canvas: HTMLCanvasElement,
+  width: number,
+  height: number,
+  cells: readonly CollageCellRect[],
+  dividers: readonly CollageDivider[],
+  options: Pick<CollageLayoutOptions, "cornerRadius">,
+  selectedIndex = -1,
+  dragTargetIndex = -1,
+  dividerOverlay?: CollagePreviewDividerOverlay
+): void {
+  const safeW = Math.max(0, Math.round(width));
+  const safeH = Math.max(0, Math.round(height));
+  if (canvas.width !== safeW || canvas.height !== safeH) {
+    canvas.width = safeW;
+    canvas.height = safeH;
+  }
+  if (safeW === 0 || safeH === 0) return;
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  ctx.save();
+  ctx.clearRect(0, 0, safeW, safeH);
+  drawCollagePreviewOverlay(
+    ctx,
+    safeW,
+    safeH,
+    cells,
+    dividers,
+    options.cornerRadius,
+    selectedIndex,
+    dragTargetIndex,
+    dividerOverlay
+  );
+  ctx.restore();
+}
+
+export function renderCollagePreviewToCanvas(
+  canvas: HTMLCanvasElement,
+  items: readonly CollageItemMeta[],
+  options: CollageLayoutOptions,
+  getProxySource: (item: CollageItemMeta) => { source: CanvasImageSource; width: number; height: number } | null,
+  selectedIndex = -1,
+  dragTargetIndex = -1,
+  dividerOverlay?: CollagePreviewDividerOverlay
+): CollageCellRect[] {
+  const { cells, dividers } = renderCollagePreviewBaseToCanvas(
+    canvas,
+    items,
+    options,
+    getProxySource
+  );
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return cells;
+
+  ctx.save();
+  drawCollagePreviewOverlay(
+    ctx,
+    canvas.width,
+    canvas.height,
+    cells,
+    dividers,
+    options.cornerRadius,
+    selectedIndex,
+    dragTargetIndex,
+    dividerOverlay
+  );
   ctx.restore();
   return cells;
 }

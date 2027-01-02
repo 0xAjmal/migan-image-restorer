@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   compositeHexOver,
@@ -9,8 +8,7 @@ import {
   parseRootTokens,
 } from "./check-contrast.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const styleCssPath = path.resolve(__dirname, "../src/style.css");
+const styleCssPath = path.resolve(import.meta.dirname, "../src/style.css");
 
 describe("findDuplicateColorDeclarations", () => {
   it("flags duplicate color, background, and background-color declarations in a rule block", () => {

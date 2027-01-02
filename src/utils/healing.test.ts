@@ -330,36 +330,104 @@ describe("poissonHealRoi", () => {
       }
     }
 
+    for (const blendMode of ["normal", "luminance"] as const) {
+      expect(() =>
+        poissonHealRoi({
+          targetRgba: target,
+          sourceRgba: source,
+          maskAlpha,
+          width: w,
+          height: h,
+          blendMode,
+          shouldCancel: () => true
+        })
+      ).toThrow(HealCancelledError);
+
+      await expect(
+        poissonHealRoiChunked({
+          targetRgba: target,
+          sourceRgba: source,
+          maskAlpha,
+          width: w,
+          height: h,
+          blendMode,
+          shouldCancel: () => true
+        })
+      ).rejects.toThrow(HealCancelledError);
+
+      let cancelFlag = false;
+      let progressCalls = 0;
+      await expect(
+        poissonHealRoiChunked({
+          targetRgba: target,
+          sourceRgba: source,
+          maskAlpha,
+          width: w,
+          height: h,
+          blendMode,
+          maxIterations: 320,
+          shouldCancel: () => cancelFlag,
+          onProgress: () => {
+            progressCalls++;
+            cancelFlag = true;
+          }
+        })
+      ).rejects.toThrow(HealCancelledError);
+      expect(progressCalls).toBe(1);
+    }
+  });
+
+  it("preserves upfront cancel in chunked mode and no-op return in sync mode for empty or zero-sized ROIs", async () => {
+    const emptyMask = new Uint8Array(16);
+    const target = makeSolidRgba(4, 4, 100, 110, 120, 255);
+    const source = makeSolidRgba(4, 4, 30, 40, 50, 255);
+
+    expect(
+      poissonHealRoi({
+        targetRgba: target,
+        sourceRgba: source,
+        maskAlpha: emptyMask,
+        width: 4,
+        height: 4,
+        blendMode: "luminance",
+        shouldCancel: () => true
+      })
+    ).toEqual(target);
+
+    expect(
+      poissonHealRoi({
+        targetRgba: new Uint8ClampedArray(0),
+        sourceRgba: new Uint8ClampedArray(0),
+        maskAlpha: new Uint8Array(0),
+        width: 0,
+        height: 0,
+        blendMode: "normal",
+        shouldCancel: () => true
+      })
+    ).toEqual(new Uint8ClampedArray(0));
+
     await expect(
       poissonHealRoiChunked({
         targetRgba: target,
         sourceRgba: source,
-        maskAlpha,
-        width: w,
-        height: h,
-        blendMode: "normal",
+        maskAlpha: emptyMask,
+        width: 4,
+        height: 4,
+        blendMode: "luminance",
         shouldCancel: () => true
       })
     ).rejects.toThrow(HealCancelledError);
 
-    let cancelFlag = false;
-    let progressCalls = 0;
     await expect(
       poissonHealRoiChunked({
-        targetRgba: target,
-        sourceRgba: source,
-        maskAlpha,
-        width: w,
-        height: h,
+        targetRgba: new Uint8ClampedArray(0),
+        sourceRgba: new Uint8ClampedArray(0),
+        maskAlpha: new Uint8Array(0),
+        width: 0,
+        height: 0,
         blendMode: "normal",
-        maxIterations: 320,
-        shouldCancel: () => cancelFlag,
-        onProgress: () => {
-          progressCalls++;
-          cancelFlag = true;
-        }
+        shouldCancel: () => true
       })
     ).rejects.toThrow(HealCancelledError);
-    expect(progressCalls).toBe(1);
   });
 });

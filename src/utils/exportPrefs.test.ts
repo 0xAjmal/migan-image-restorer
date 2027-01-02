@@ -3,7 +3,6 @@ import {
   DEFAULT_EXPORT_PREFS,
   EXPORT_PREFS_STORAGE_KEY,
   areExportPrefsEqual,
-  isDefaultExportPrefs,
   loadExportPrefs,
   resetExportPrefs,
   sanitizeExportPrefs,
@@ -262,14 +261,16 @@ describe("exportPrefs localStorage persistence", () => {
     expect(loadExportPrefs(storage)).toEqual(DEFAULT_EXPORT_PREFS);
   });
 
-  it("detects equality with defaults", () => {
-    expect(isDefaultExportPrefs({ ...DEFAULT_EXPORT_PREFS })).toBe(true);
+  it("detects equality between export preference objects", () => {
     expect(areExportPrefsEqual({ ...DEFAULT_EXPORT_PREFS }, DEFAULT_EXPORT_PREFS)).toBe(true);
     expect(
-      isDefaultExportPrefs({
-        ...DEFAULT_EXPORT_PREFS,
-        format: "image/webp"
-      })
+      areExportPrefsEqual(
+        {
+          ...DEFAULT_EXPORT_PREFS,
+          format: "image/webp"
+        },
+        DEFAULT_EXPORT_PREFS
+      )
     ).toBe(false);
   });
 });
