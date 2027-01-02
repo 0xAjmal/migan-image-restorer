@@ -28,6 +28,7 @@
   --surface-overlay: #0b0f15cc;
   --surface-text-overlay: #0b0f1555;
   --surface-backdrop: #05070bcc;
+  --surface-accent-badge: #0a191429;
 
   /* Text */
   --text-white: #ffffff;
@@ -3460,12 +3461,10 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
   flex-shrink: 0;
   padding: 2px 6px;
   border-radius: 5px;
-  background: rgba(10, 25, 20, 0.16);
+  background: var(--surface-accent-badge);
   color: var(--text-on-accent);
-  font: 600 10px 'DM Mono', monospace;
+  font: 600 12px 'DM Mono', monospace;
   white-space: nowrap;
-  font-size: 12px;
-  color: var(--text-secondary);
 }
 
 .collage-tray-actions {

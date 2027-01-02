@@ -9,7 +9,7 @@ A local-first browser image editor, restoration suite, and on-device AI studio p
 3. **Outpaint (`expand`)**: Expand canvas borders independently (`Left / Right / Top / Bottom`), `3×3` anchor grid, fill modes (`Edge Extend`, `Solid Color`, `Transparent`), automatic border masking, and **LaMa 512 FP16** structural outpainting (with MI-GAN fallback).
 4. **Enhance**: **Sharpen (CPU, No Grain)**, **Sharpen + Grain (CPU, Non-AI)** with mask-only option, **AI Denoise (RealPLKSR)**, **Face Restoration (YuNet + GFPGAN 1.4 W8)**, **AI Photo Colorizer (DDColor Tiny INT8)**, **Depth-guided Lens Blur (Depth Anything V2 Small Q4F16)**, and **2× / 4× AI Upscale (SPAN / 4xPurePhoto-Span)** with tiled inference, source alpha preservation, and `64 MP` memory guard.
 5. **Cutout**: One-click on-device background removal (ORMBG), live **Backdrop Preview** (Transparent, White, Black, Custom color), **Edge Refinement** (feather, alpha threshold, cached distance field), **Touch-up Brush** (Keep / Remove), in-editor canvas size presets with native output compositing, Before/After comparison, and undoable commit.
-6. **Generate**: On-device 512×512 text-to-image studio powered by **MiniT2I-B-16-MF (Default · ~314 MB · MIT, 4-step MeanFlow, FLAN-T5-Large)** with **DreamLite2-mobile v2 (HQ Backup · ~656 MB · Non-Commercial `CC BY-NC 4.0`, GPTQ Q4 Qwen3.5-0.8B + 0.39B hybrid DiT + TAEF2 FP16, English only)**, style presets, auto-random / locked seed, variation batching (`1 / 2 / 4`), in-session history strip, inline canvas handoff toolbar, and PNG metadata embedding.
+6. **Generate**: On-device 512×512 text-to-image studio powered by **MiniT2I-B-16-MF (Default · ~314 MB · MIT, 4-step MeanFlow, FLAN-T5-Large)** with **DreamLite2-mobile (HQ Backup · ~727 MB · Non-Commercial `CC BY-NC 4.0`, real-data GPTQ Q4 Qwen3.5-0.8B `bs=32` + 0.39B hybrid DiT `bs=16` + TAEF2 FP16, English only)**, style presets, auto-random / locked seed, variation batching (`1 / 2 / 4`), in-session history strip, inline canvas handoff toolbar, and PNG metadata embedding.
 7. **Batch**: Bounded-concurrency `createImageBitmap` import decoding, reusable batch presets, inline selection checkboxes, status filters, bulk remove with undo, naming templates & ZIP subfolder builder, and batch export (including AVIF).
 8. **Collage**: Dedicated multi-image collage layout workspace.
 
@@ -45,13 +45,13 @@ Kroma Studio uses **15 pinned, SHA-256-verified ONNX models** defined in [`src/m
 
 **Generator bundles (downloaded lazily on first Generate run):**
 - **MiniT2I-B-16-MF (Default · MIT · ~314.0 MB):** `minit2i.onnx` (~2.3 MB) + `minit2i.onnx.data` (~310.5 MB) + `vocab.json` (~1.1 MB) from `cfahlgren1/MiniT2I-B-16-MF-compact-webgpu-int8`.
-- **DreamLite2-mobile v2 (HQ Backup · Non-Commercial `CC BY-NC 4.0` · ~655.7 MB):** `text_encoder.onnx` (~5.9 MB) + `text_encoder.onnx.data` (~357.7 MB) + `transformer.onnx` (~2.1 MB) + `transformer.onnx.data` (~283.6 MB) + `taef2_decoder_fp16.onnx` (~2.7 MB) + `tokenizer.json` (~3.8 MB) from `ajmalpy575/dreamlite2-mobile-webgpu-onnx`.
+- **DreamLite2-mobile (HQ Backup · Non-Commercial `CC BY-NC 4.0` · ~726.5 MB):** `text_encoder.onnx` (~5.9 MB) + `text_encoder.onnx.data` (~401.5 MB) + `transformer.onnx` (~2.1 MB) + `transformer.onnx.data` (~310.6 MB) + `taef2_decoder_fp16.onnx` (~2.7 MB) + `tokenizer.json` (~3.8 MB) from `ajmalpy575/dreamlite2-mobile-webgpu-onnx`.
 
 **Network requirement**: Internet access (or self-hosted `public/models/` via `npm run fetch-models`) is required only once per model to download and verify its SHA-256 digest. After caching, inference runs offline in the browser.
 
 ## Browser & WebGPU Requirements
 
-- **Recommended**: Recent Chromium-based browser (Chrome/Edge) with **WebGPU** enabled for hardware-accelerated ONNX inference (especially Generate: MiniT2I ~314 MB, DreamLite2-mobile v2 ~656 MB).
+- **Recommended**: Recent Chromium-based browser (Chrome/Edge) with **WebGPU** enabled for hardware-accelerated ONNX inference (especially Generate: MiniT2I ~314 MB, DreamLite2-mobile ~727 MB).
 - **Fallback**: Automatic fallback to single-/multi-threaded **WASM** (`onnxruntime-web`) when WebGPU is unavailable or initialization fails. Multi-threaded WASM requires cross-origin isolation (`COOP`/`COEP` headers).
 - **Troubleshooting**:
   - Clear corrupted or outdated cached models from the **Model Cache** popover in the app header (or clear site storage for `migan-model-v2`).
