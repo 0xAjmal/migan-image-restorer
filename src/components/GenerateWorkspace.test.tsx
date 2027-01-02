@@ -81,6 +81,8 @@ describe("GenerateWorkspace", () => {
     expect(html).toContain("First run downloads ~314 MB and caches locally.");
     expect(html).toContain("Technical details");
     expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain("MeanFlow graph");
+    expect(html).toContain("generate-studio-body--idle");
     expect(html).toContain("Pine Greenhouse");
     expect(html).toContain("Sunset Lighthouse");
     expect(html).toContain("Lavender Teacup");
@@ -762,7 +764,9 @@ describe("GenerateWorkspace accessibility semantics", () => {
       <GenerateWorkspace engine="wasm" onHandoffToWorkspace={() => {}} />
     );
 
-    expect(html).toContain('<div class="studio-body">');
+    expect(html).toContain(
+      '<div class="studio-body generate-studio-body generate-studio-body--idle">'
+    );
     expect(html).not.toContain('role="main"');
     expect(html).not.toContain('aria-label="Text-to-Image Generator"');
   });

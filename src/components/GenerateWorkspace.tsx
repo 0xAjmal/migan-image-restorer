@@ -156,6 +156,7 @@ interface GenerateWorkspaceProps {
   webGpuSupported?: boolean;
   onEngineChange?: (engine: InferenceEngine) => void;
   onHandoffToWorkspace: (file: File, targetTab: GenerateHandoffTab) => void;
+  onModelChange?: (model: GenerateModelId) => void;
   initialHistory?: GenerateHistoryItem[];
   initialVariations?: VariationCount;
   initialShowTechnicalDetails?: boolean;
@@ -345,6 +346,7 @@ export function GenerateWorkspace({
   webGpuSupported = true,
   onEngineChange,
   onHandoffToWorkspace,
+  onModelChange,
   initialHistory = [],
   initialVariations = 1,
   initialShowTechnicalDetails = false,
@@ -1071,6 +1073,7 @@ export function GenerateWorkspace({
       ? computeVariationSeeds(activeBatch.baseSeed, activeBatch.total)
       : [];
 
+  const hasPreviewContent = Boolean(selectedItem) || running || history.length > 0;
   const runtimeStatusText = useMemo(
     () => formatGenerateRuntimeStatus(effectiveEngine),
     [effectiveEngine]
@@ -1105,7 +1108,9 @@ export function GenerateWorkspace({
   const clampedProgressPct = progressPct === null ? null : clampProgressValue(progressPct);
 
   return (
-    <div className="studio-body">
+    <div
+      className={`studio-body generate-studio-body${hasPreviewContent ? " generate-studio-body--active" : " generate-studio-body--idle"}`}
+    >
       <div className="studio-main">
         <div className="canvas-frame">
           <div className="canvas-head">
@@ -1265,13 +1270,31 @@ export function GenerateWorkspace({
                 ) : (
                   !running && (
                     <div className="generate-empty-state">
-                      <div className="generate-empty-title">
-                        {GENERATE_COPY.emptyStateTitle}
+                      <div className="generate-empty-icon" aria-hidden="true">
+                        <svg
+                          width="18"
+                          height="18"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                          <circle cx="8.5" cy="8.5" r="1.5" />
+                          <polyline points="21 15 16 10 5 21" />
+                        </svg>
                       </div>
-                      <div>
-                        {isMiniT2i
-                          ? GENERATE_COPY.emptyStateDescriptionDefault
-                          : GENERATE_COPY.emptyStateDescriptionBackup}
+                      <div className="generate-empty-copy">
+                        <div className="generate-empty-title">
+                          {GENERATE_COPY.emptyStateTitle}
+                        </div>
+                        <div>
+                          {isMiniT2i
+                            ? GENERATE_COPY.emptyStateDescriptionDefault
+                            : GENERATE_COPY.emptyStateDescriptionBackup}
+                        </div>
                       </div>
                     </div>
                   )
@@ -1440,7 +1463,7 @@ export function GenerateWorkspace({
 
       <aside className="inspector" aria-label="Generator settings">
         <div className="insp-scroll">
-          <div className="insp-section">
+          <div className="insp-section gen-prompt-section">
             <div className="gen-prompt-header">
               <div className="insp-title">PROMPT</div>
               <span
@@ -1513,7 +1536,7 @@ export function GenerateWorkspace({
             </div>
           </div>
 
-          <div className="insp-section">
+          <div className="insp-section gen-settings-section">
             <div className="insp-title">GENERATION SETTINGS</div>
             <label className="slider-field">
               <span>Model</span>
@@ -1524,6 +1547,7 @@ export function GenerateWorkspace({
                 onChange={e => {
                   const next = e.target.value as GenerateModelId;
                   setModel(next);
+                  onModelChange?.(next);
                 }}
                 disabled={running}
               >

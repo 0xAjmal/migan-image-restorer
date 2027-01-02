@@ -36,7 +36,6 @@ export interface CollageWorkspaceItem extends CollageItemMeta {
 export interface CollageWorkspaceProps {
   items: CollageWorkspaceItem[];
   options: CollageLayoutOptions;
-  exporting: boolean;
   getProxySource: (item: CollageItemMeta) => { source: CanvasImageSource; width: number; height: number } | null;
   onAddFiles: (files: FileList | File[]) => void;
   onRemoveItem: (id: string) => void;
@@ -45,7 +44,6 @@ export interface CollageWorkspaceProps {
   onUpdateItem: (id: string, patch: Partial<Pick<CollageItemMeta, "fit" | "zoom" | "panX" | "panY">>) => void;
   onOptionsChange: (patch: Partial<CollageLayoutOptions>) => void;
   onOpenFilePicker: () => void;
-  onExportCollage: () => void;
 }
 
 const BG_SWATCHES = [
@@ -60,7 +58,6 @@ type StageInteractionMode = "pan" | "swap";
 export function CollageWorkspace({
   items,
   options,
-  exporting,
   getProxySource,
   onAddFiles,
   onRemoveItem,
@@ -68,8 +65,7 @@ export function CollageWorkspace({
   onSwapItems,
   onUpdateItem,
   onOptionsChange,
-  onOpenFilePicker,
-  onExportCollage
+  onOpenFilePicker
 }: CollageWorkspaceProps) {
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -969,17 +965,6 @@ export function CollageWorkspace({
           ) : (
             <p className="hint-text">Add images and click a cell to adjust fit, zoom, and pan.</p>
           )}
-        </div>
-
-        <div className="insp-section collage-export-footer">
-          <button
-            type="button"
-            className="primary full-width-btn"
-            disabled={items.length === 0 || exporting}
-            onClick={onExportCollage}
-          >
-            {exporting ? "Preparing Export…" : "↓ Export Collage"}
-          </button>
         </div>
       </aside>
     </div>
