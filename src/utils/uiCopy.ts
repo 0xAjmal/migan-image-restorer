@@ -107,6 +107,7 @@ export const GENERATE_COPY = {
   runtimePrefix: "Processing locally",
   runtimeGpu: "GPU",
   runtimeCpu: "CPU",
+  unloadModelTitle: "Release loaded generator model from memory without clearing history",
   workerErrorFallback: "Image generation encountered an error.",
   progress: {
     preparingModel: "Preparing model...",

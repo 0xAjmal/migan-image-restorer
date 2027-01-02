@@ -978,7 +978,7 @@ export function GenerateWorkspace({
                   className="generate-unload-btn"
                   disabled={running}
                   onClick={handleUnloadModel}
-                  title="Release loaded generator model from GPU/WASM memory without clearing history"
+                  title={GENERATE_COPY.unloadModelTitle}
                 >
                   Unload Model
                 </button>

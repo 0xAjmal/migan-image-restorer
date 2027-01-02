@@ -370,6 +370,7 @@ describe("GenerateWorkspace initial layout", () => {
 
     expect(html).toContain(">Unload Model</button>");
     expect(html).toContain("Model warm in memory");
+    expect(html).not.toContain("GPU/WASM");
   });
 
   it("lazy-mounts GenerateWorkspace in App.tsx and keeps it mounted with display: none and inert across tab switches", () => {
