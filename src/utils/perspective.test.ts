@@ -1,13 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   applyHomographyPoint,
+  applyRadialDistortionPoint,
   clampStraightenDeg,
   commitStraightenDraft,
   composeGeometryHomography,
   computeHorizonAngleDeg,
   computeInscribedRect,
   createDefaultDewarpQuad,
+  DEFAULT_LENS_CORRECTION,
+  hasLensCorrection,
   hitTestPerspectiveHandle,
+  IDENTITY_MATRIX_3X3,
   invertMatrix3x3,
   isAffineHomography,
   isDewarpQuadModified,
@@ -632,6 +636,186 @@ describe("perspective geometry engine", () => {
       expect(commitStraightenDraft("-", 4.2)).toEqual({ value: 4.2, draft: "4.2" });
       expect(commitStraightenDraft("", -6.5)).toEqual({ value: -6.5, draft: "-6.5" });
       expect(clampStraightenDeg(Number.NaN)).toBe(0);
+    });
+  });
+
+  describe("optical lens correction (radial distortion, chromatic aberration, optical vignette)", () => {
+    it("detects active lens correction parameters and preserves identity when all zero", () => {
+      expect(hasLensCorrection(undefined)).toBe(false);
+      expect(hasLensCorrection(DEFAULT_LENS_CORRECTION)).toBe(false);
+      expect(hasLensCorrection({ ...DEFAULT_LENS_CORRECTION, distortion: -10 })).toBe(true);
+      expect(hasLensCorrection({ ...DEFAULT_LENS_CORRECTION, edgeCurvature: 5 })).toBe(true);
+      expect(hasLensCorrection({ ...DEFAULT_LENS_CORRECTION, caRedCyan: 4 })).toBe(true);
+      expect(hasLensCorrection({ ...DEFAULT_LENS_CORRECTION, caBlueYellow: -3 })).toBe(true);
+      expect(hasLensCorrection({ ...DEFAULT_LENS_CORRECTION, vignette: 20 })).toBe(true);
+    });
+
+    it("curves straight horizontal lines in opposite directions for negative vs positive Distortion", () => {
+      const w = 100;
+      const h = 100;
+      const cornerPt = { x: 90, y: 10 };
+      const topMidPt = { x: 50, y: 10 };
+
+      const negCorner = applyRadialDistortionPoint(cornerPt, w, h, {
+        ...DEFAULT_LENS_CORRECTION,
+        distortion: -60
+      });
+      const negTopMid = applyRadialDistortionPoint(topMidPt, w, h, {
+        ...DEFAULT_LENS_CORRECTION,
+        distortion: -60
+      });
+      // Negative distortion pulls corners closer to center (larger y at top) than top midpoint
+      expect(negCorner.y).toBeGreaterThan(negTopMid.y);
+
+      const posCorner = applyRadialDistortionPoint(cornerPt, w, h, {
+        ...DEFAULT_LENS_CORRECTION,
+        distortion: 60
+      });
+      const posTopMid = applyRadialDistortionPoint(topMidPt, w, h, {
+        ...DEFAULT_LENS_CORRECTION,
+        distortion: 60
+      });
+      // Positive distortion pushes corners further from center (smaller y at top) than top midpoint
+      expect(posCorner.y).toBeLessThan(posTopMid.y);
+    });
+
+    it("shifts only red for Red/Cyan and only blue for Blue/Yellow without moving the green channel", () => {
+      const w = 64;
+      const h = 64;
+      const src = new Uint8ClampedArray(w * h * 4);
+      // Horizontal smooth ramp across x so radial shifts produce clear channel deltas
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          const v = Math.round((x / (w - 1)) * 255);
+          src[i] = v;
+          src[i + 1] = v;
+          src[i + 2] = v;
+          src[i + 3] = 255;
+        }
+      }
+
+      const redOnly = warpPerspectiveRgba(src, w, h, IDENTITY_MATRIX_3X3, w, h, undefined, {
+        ...DEFAULT_LENS_CORRECTION,
+        caRedCyan: 80
+      });
+      const blueOnly = warpPerspectiveRgba(src, w, h, IDENTITY_MATRIX_3X3, w, h, undefined, {
+        ...DEFAULT_LENS_CORRECTION,
+        caBlueYellow: -80
+      });
+
+      // Sample near right edge (x=58, y=32): radial scale shifts x outward/inward
+      const probeIdx = (32 * w + 58) * 4;
+      expect(redOnly[probeIdx]).not.toBe(src[probeIdx]);
+      expect(redOnly[probeIdx + 1]).toBe(src[probeIdx + 1]);
+      expect(redOnly[probeIdx + 2]).toBe(src[probeIdx + 2]);
+
+      expect(blueOnly[probeIdx]).toBe(src[probeIdx]);
+      expect(blueOnly[probeIdx + 1]).toBe(src[probeIdx + 1]);
+      expect(blueOnly[probeIdx + 2]).not.toBe(src[probeIdx + 2]);
+    });
+
+    it("brightens corners for positive Optical Vignette, darkens for negative, clamps RGB to [0,255], and preserves alpha", () => {
+      const w = 32;
+      const h = 32;
+      const src = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        src[i * 4] = 180;
+        src[i * 4 + 1] = 150;
+        src[i * 4 + 2] = 120;
+        src[i * 4 + 3] = 210;
+      }
+
+      const brightened = warpPerspectiveRgba(src, w, h, IDENTITY_MATRIX_3X3, w, h, undefined, {
+        ...DEFAULT_LENS_CORRECTION,
+        vignette: 80
+      });
+      const darkened = warpPerspectiveRgba(src, w, h, IDENTITY_MATRIX_3X3, w, h, undefined, {
+        ...DEFAULT_LENS_CORRECTION,
+        vignette: -80
+      });
+
+      const cornerIdx = 0;
+      const centerIdx = (16 * w + 16) * 4;
+
+      expect(brightened[cornerIdx]).toBe(255); // clamped
+      expect(brightened[cornerIdx + 1]).toBeGreaterThan(150);
+      expect(brightened[cornerIdx + 2]).toBeGreaterThan(120);
+      expect(brightened[centerIdx]).toBe(180);
+      expect(brightened[cornerIdx + 3]).toBe(210);
+
+      expect(darkened[cornerIdx]).toBeLessThan(180);
+      expect(darkened[centerIdx]).toBe(180);
+      expect(darkened[cornerIdx + 3]).toBe(210);
+    });
+
+    it("auto-crops curved pincushion/barrel boundaries with zero transparent corner or edge wedges", () => {
+      const w = 80;
+      const h = 60;
+      const src = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        src[i * 4] = 120;
+        src[i * 4 + 1] = 180;
+        src[i * 4 + 2] = 220;
+        src[i * 4 + 3] = 255;
+      }
+
+      const lensCases = [
+        { ...DEFAULT_LENS_CORRECTION, distortion: 75 },
+        { ...DEFAULT_LENS_CORRECTION, distortion: 45, edgeCurvature: 60 },
+        { ...DEFAULT_LENS_CORRECTION, distortion: -40, edgeCurvature: 90 }
+      ];
+
+      for (const lens of lensCases) {
+        const composed = composeGeometryHomography(w, h, {
+          straightenDeg: 0,
+          verticalKeystone: 0,
+          horizontalKeystone: 0,
+          dewarpEnabled: false,
+          dewarpQuad: null,
+          edgeFill: "auto-crop",
+          lens
+        });
+        expect(composed.valid).toBe(true);
+        const out = warpPerspectiveRgba(
+          src,
+          w,
+          h,
+          composed.dstToSrc,
+          composed.outWidth,
+          composed.outHeight,
+          undefined,
+          lens
+        );
+
+        let transparentPixels = 0;
+        for (let i = 3; i < out.length; i += 4) {
+          if (out[i] < 250) transparentPixels += 1;
+        }
+        expect(transparentPixels).toBe(0);
+      }
+
+      // Transparent mode leaves curved exposed corners transparent for positive distortion
+      const transparentComposed = composeGeometryHomography(w, h, {
+        straightenDeg: 0,
+        verticalKeystone: 0,
+        horizontalKeystone: 0,
+        dewarpEnabled: false,
+        dewarpQuad: null,
+        edgeFill: "transparent",
+        lens: { ...DEFAULT_LENS_CORRECTION, distortion: 80 }
+      });
+      const transparentOut = warpPerspectiveRgba(
+        src,
+        w,
+        h,
+        transparentComposed.dstToSrc,
+        transparentComposed.outWidth,
+        transparentComposed.outHeight,
+        undefined,
+        { ...DEFAULT_LENS_CORRECTION, distortion: 80 }
+      );
+      expect(transparentOut[3]).toBe(0);
     });
   });
 });
