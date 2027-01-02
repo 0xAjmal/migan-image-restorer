@@ -1,3 +1,4 @@
+import { throwIfAborted } from "./abortError";
 import { MARKETPLACE_CANVAS_PRESETS } from "./cutout";
 import type { AvifEncodingSpeed } from "./avifEncoder";
 import { encodeCanvas, formatBytes, type ExportFormat } from "./exportImage";
@@ -317,21 +318,6 @@ export interface ExportImagePackResult {
   entries: ExportPackEntryResult[];
   totalBytes: number;
   summaryNote: string;
-}
-
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw createAbortError();
-  }
 }
 
 function disposeCanvas(canvas: HTMLCanvasElement, sourceCanvas: HTMLCanvasElement): void {
