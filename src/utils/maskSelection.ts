@@ -491,12 +491,13 @@ function boxBlurGray(src: Uint8Array, w: number, h: number, radius: number, maxR
     const rowOff = y * w;
     let sum = 0;
     let count = 0;
-    for (let x = 0; x <= Math.min(r, w - 1); x++) {
+    const initEnd = r < w ? r : w - 1;
+    for (let x = 0; x <= initEnd; x++) {
       sum += src[rowOff + x];
       count++;
     }
     for (let x = 0; x < w; x++) {
-      tmp[rowOff + x] = Math.round(sum / count);
+      tmp[rowOff + x] = ((sum + (count >> 1)) / count) | 0;
       const addX = x + r + 1;
       if (addX < w) {
         sum += src[rowOff + addX];
@@ -510,26 +511,40 @@ function boxBlurGray(src: Uint8Array, w: number, h: number, radius: number, maxR
     }
   }
 
-  // Vertical pass
-  for (let x = 0; x < w; x++) {
-    let sum = 0;
-    let count = 0;
-    for (let y = 0; y <= Math.min(r, h - 1); y++) {
-      sum += tmp[y * w + x];
+  // Vertical pass (row-major traversal over column accumulators for L1 cache locality)
+  const colSums = new Int32Array(w);
+  const initRows = r < h ? r : h - 1;
+  let count = initRows + 1;
+  for (let y = 0; y <= initRows; y++) {
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      colSums[x] += tmp[rowOff + x];
+    }
+  }
+
+  for (let y = 0; y < h; y++) {
+    const outOff = y * w;
+    const half = count >> 1;
+    const invCount = 1 / count;
+    // Fast exact integer rounding using precomputed half
+    for (let x = 0; x < w; x++) {
+      out[outOff + x] = ((colSums[x] + half) * invCount) | 0;
+    }
+    const addY = y + r + 1;
+    if (addY < h) {
+      const addOff = addY * w;
+      for (let x = 0; x < w; x++) {
+        colSums[x] += tmp[addOff + x];
+      }
       count++;
     }
-    for (let y = 0; y < h; y++) {
-      out[y * w + x] = Math.round(sum / count);
-      const addY = y + r + 1;
-      if (addY < h) {
-        sum += tmp[addY * w + x];
-        count++;
+    const remY = y - r;
+    if (remY >= 0) {
+      const remOff = remY * w;
+      for (let x = 0; x < w; x++) {
+        colSums[x] -= tmp[remOff + x];
       }
-      const remY = y - r;
-      if (remY >= 0) {
-        sum -= tmp[remY * w + x];
-        count--;
-      }
+      count--;
     }
   }
 
@@ -1022,20 +1037,17 @@ export function applyFeatherToCanvas(
   return { dirtyRect, nextBounds };
 }
 
-/**
- * Generates a continuous 0..255 grayscale linear gradient mask RGBA buffer.
- * Convention: 0 = fully selected (at `start`), 255 = unmasked (at `end`).
- * Smoothstep interpolation creates natural feathered transitions with no binary 128 edges.
- */
-export function generateLinearGradientMaskRgba(
+function generateLinearGradientMaskWithBounds(
   width: number,
   height: number,
   start: Point,
   end: Point,
   feather = 0,
   inverted = false
-): Uint8ClampedArray {
-  if (width <= 0 || height <= 0) return new Uint8ClampedArray(0);
+): { rgba: Uint8ClampedArray; nextBounds: Rect | null } {
+  if (width <= 0 || height <= 0) {
+    return { rgba: new Uint8ClampedArray(0), nextBounds: null };
+  }
   const out = new Uint8ClampedArray(width * height * 4);
 
   const dx = end.x - start.x;
@@ -1051,7 +1063,10 @@ export function generateLinearGradientMaskRgba(
       out[i + 2] = v;
       out[i + 3] = 255;
     }
-    return out;
+    return {
+      rgba: out,
+      nextBounds: v < 250 ? { x: 0, y: 0, w: width, h: height } : null
+    };
   }
 
   const ux = dx / len;
@@ -1060,6 +1075,11 @@ export function generateLinearGradientMaskRgba(
   const tStart = -safeFeather;
   const tSpan = Math.max(1e-4, len + safeFeather * 2);
   const invSpan = 1 / tSpan;
+
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
 
   for (let y = 0; y < height; y++) {
     const relY = y - start.y;
@@ -1077,10 +1097,37 @@ export function generateLinearGradientMaskRgba(
       out[off + 1] = val;
       out[off + 2] = val;
       out[off + 3] = 255;
+      if (val < 250) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
     }
   }
 
-  return out;
+  const nextBounds =
+    maxX >= minX && maxY >= minY
+      ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 }
+      : null;
+
+  return { rgba: out, nextBounds };
+}
+
+/**
+ * Generates a continuous 0..255 grayscale linear gradient mask RGBA buffer.
+ * Convention: 0 = fully selected (at `start`), 255 = unmasked (at `end`).
+ * Smoothstep interpolation creates natural feathered transitions with no binary 128 edges.
+ */
+export function generateLinearGradientMaskRgba(
+  width: number,
+  height: number,
+  start: Point,
+  end: Point,
+  feather = 0,
+  inverted = false
+): Uint8ClampedArray {
+  return generateLinearGradientMaskWithBounds(width, height, start, end, feather, inverted).rgba;
 }
 
 /**
@@ -1098,12 +1145,18 @@ export function applyLinearGradientToCanvas(
   if (width <= 0 || height <= 0) {
     return { dirtyRect: null, nextBounds: null };
   }
-  const rgba = generateLinearGradientMaskRgba(width, height, start, end, feather, inverted);
+  const { rgba, nextBounds } = generateLinearGradientMaskWithBounds(
+    width,
+    height,
+    start,
+    end,
+    feather,
+    inverted
+  );
   const img = ctx.createImageData(width, height);
   img.data.set(rgba);
   ctx.putImageData(img, 0, 0);
   const full: Rect = { x: 0, y: 0, w: width, h: height };
-  const nextBounds = computeMaskBoundsFromRgba(rgba, width, height);
   return { dirtyRect: full, nextBounds };
 }
 
@@ -1113,14 +1166,7 @@ export interface RadialGradientEllipseOptions {
   rotationDeg?: number;
 }
 
-/**
- * Generates a continuous 0..255 grayscale radial gradient mask RGBA buffer.
- * Supports elliptical radii (`radiusX`, `radiusY`) and clockwise rotation (`rotationDeg`),
- * falling back to circular `radius` with `0°` rotation when `ellipse` options are omitted.
- * Convention: 0 = fully selected inside the rotated inner ellipse, smoothstep falloff across
- * the feather band to the outer ellipse `(rx + feather, ry + feather)`, 255 = unmasked outside.
- */
-export function generateRadialGradientMaskRgba(
+function generateRadialGradientMaskWithBounds(
   width: number,
   height: number,
   center: Point,
@@ -1128,8 +1174,10 @@ export function generateRadialGradientMaskRgba(
   feather: number,
   inverted = false,
   ellipse?: RadialGradientEllipseOptions
-): Uint8ClampedArray {
-  if (width <= 0 || height <= 0) return new Uint8ClampedArray(0);
+): { rgba: Uint8ClampedArray; nextBounds: Rect | null } {
+  if (width <= 0 || height <= 0) {
+    return { rgba: new Uint8ClampedArray(0), nextBounds: null };
+  }
   const out = new Uint8ClampedArray(width * height * 4);
 
   const baseR = Math.max(0, Number.isFinite(radius) ? radius : 0);
@@ -1149,6 +1197,11 @@ export function generateRadialGradientMaskRgba(
   const hasOuter = outerRx > 1e-4 && outerRy > 1e-4;
   const invOuterRx = hasOuter ? 1 / outerRx : 0;
   const invOuterRy = hasOuter ? 1 / outerRy : 0;
+
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
 
   for (let y = 0; y < height; y++) {
     const dy = y - center.y;
@@ -1204,10 +1257,48 @@ export function generateRadialGradientMaskRgba(
       out[off + 1] = val;
       out[off + 2] = val;
       out[off + 3] = 255;
+      if (val < 250) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
     }
   }
 
-  return out;
+  const nextBounds =
+    maxX >= minX && maxY >= minY
+      ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 }
+      : null;
+
+  return { rgba: out, nextBounds };
+}
+
+/**
+ * Generates a continuous 0..255 grayscale radial gradient mask RGBA buffer.
+ * Supports elliptical radii (`radiusX`, `radiusY`) and clockwise rotation (`rotationDeg`),
+ * falling back to circular `radius` with `0°` rotation when `ellipse` options are omitted.
+ * Convention: 0 = fully selected inside the rotated inner ellipse, smoothstep falloff across
+ * the feather band to the outer ellipse `(rx + feather, ry + feather)`, 255 = unmasked outside.
+ */
+export function generateRadialGradientMaskRgba(
+  width: number,
+  height: number,
+  center: Point,
+  radius: number,
+  feather: number,
+  inverted = false,
+  ellipse?: RadialGradientEllipseOptions
+): Uint8ClampedArray {
+  return generateRadialGradientMaskWithBounds(
+    width,
+    height,
+    center,
+    radius,
+    feather,
+    inverted,
+    ellipse
+  ).rgba;
 }
 
 /**
@@ -1226,11 +1317,18 @@ export function applyRadialGradientToCanvas(
   if (width <= 0 || height <= 0) {
     return { dirtyRect: null, nextBounds: null };
   }
-  const rgba = generateRadialGradientMaskRgba(width, height, center, radius, feather, inverted, ellipse);
+  const { rgba, nextBounds } = generateRadialGradientMaskWithBounds(
+    width,
+    height,
+    center,
+    radius,
+    feather,
+    inverted,
+    ellipse
+  );
   const img = ctx.createImageData(width, height);
   img.data.set(rgba);
   ctx.putImageData(img, 0, 0);
   const full: Rect = { x: 0, y: 0, w: width, h: height };
-  const nextBounds = computeMaskBoundsFromRgba(rgba, width, height);
   return { dirtyRect: full, nextBounds };
 }

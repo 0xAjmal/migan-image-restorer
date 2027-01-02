@@ -46,8 +46,10 @@ import {
 import { verifyIntegrity } from "../utils/sha256";
 import {
   decodeSamLogitsToMaskPatch,
+  decodeSamLogitsToPreviewPatch,
   preprocessRgbaForSam,
   SAM_IMAGE_SIZE,
+  SAM_MASK_SIZE,
   scalePromptPointsForSam,
   selectBestSamMaskIndex,
   type SegmentPromptPoint
@@ -392,8 +394,17 @@ interface SegmentDecodeRequest {
   engine: Engine;
   imageVersion: number;
   points: SegmentPromptPoint[];
+  previewMode?: boolean;
+  maxDecodeDim?: number;
   sessionCreateTimeoutMs?: number;
   inferenceTimeoutMs?: number;
+}
+
+interface SegmentMaterializeRequest {
+  type: "segmentMaterialize";
+  requestId: number;
+  imageVersion: number;
+  decodeId?: number;
 }
 
 interface ClearSegmentEmbeddingRequest {
@@ -432,6 +443,7 @@ type WorkerRequest =
   | CutoutRequest
   | SegmentEncodeRequest
   | SegmentDecodeRequest
+  | SegmentMaterializeRequest
   | ClearSegmentEmbeddingRequest
   | ClearCacheRequest
   | PrefetchModelRequest
@@ -476,9 +488,26 @@ interface CachedSegmentEmbedding {
   imagePositionalEmbeddings: ort.Tensor;
 }
 
+interface CachedSegmentLogitPlane {
+  imageVersion: number;
+  decodeId: number;
+  logits: Float32Array;
+  maskW: number;
+  maskH: number;
+  resizedW: number;
+  resizedH: number;
+  width: number;
+  height: number;
+  iouScore: number;
+  engine: Engine;
+}
+
 let cachedSegmentEmbedding: CachedSegmentEmbedding | null = null;
+let cachedSegmentLogits: CachedSegmentLogitPlane | null = null;
+let segmentDecodeSeq = 0;
 
 function disposeSegmentEmbedding(): void {
+  cachedSegmentLogits = null;
   if (!cachedSegmentEmbedding) return;
   for (const tensor of [
     cachedSegmentEmbedding.imageEmbeddings,
@@ -2345,11 +2374,15 @@ async function handleSegmentDecode(
   }
 
   if (!points || points.length === 0) {
+    cachedSegmentLogits = null;
     self.postMessage({
       type: "segmentDecoded",
       requestId,
       imageVersion,
       patch: null,
+      destRect: null,
+      isPreview: false,
+      decodeId: 0,
       iouScore: 0,
       engine: msg.engine
     });
@@ -2457,19 +2490,77 @@ async function handleSegmentDecode(
       SAM_IMAGE_SIZE
     );
     const iouScore = Number(iouScores[bestIdx] ?? 0);
+    const planeLen = maskW * maskH;
+    const planeOffset = bestIdx * planeLen;
+    const winningLogits =
+      planeOffset >= 0 && planeOffset + planeLen <= predMasks.length
+        ? predMasks.slice(planeOffset, planeOffset + planeLen)
+        : null;
 
-    const patch = decodeSamLogitsToMaskPatch(
-      predMasks,
-      bestIdx,
-      maskW,
-      maskH,
-      cached.resizedW,
-      cached.resizedH,
-      cached.width,
-      cached.height,
-      0,
-      SAM_IMAGE_SIZE
-    );
+    const decodeId = ++segmentDecodeSeq;
+    cachedSegmentLogits = winningLogits
+      ? {
+          imageVersion,
+          decodeId,
+          logits: winningLogits,
+          maskW,
+          maskH,
+          resizedW: cached.resizedW,
+          resizedH: cached.resizedH,
+          width: cached.width,
+          height: cached.height,
+          iouScore,
+          engine: effectiveEngine
+        }
+      : null;
+
+    const previewMaxDim =
+      typeof msg.maxDecodeDim === "number" && msg.maxDecodeDim > 0
+        ? msg.maxDecodeDim
+        : msg.previewMode
+        ? SAM_MASK_SIZE
+        : undefined;
+
+    let patch: { rect: { x: number; y: number; w: number; h: number }; data: Uint8Array } | null = null;
+    let destRect: { x: number; y: number; w: number; h: number } | null = null;
+    let isPreview = false;
+
+    if (winningLogits) {
+      if (previewMaxDim !== undefined) {
+        const previewDecoded = decodeSamLogitsToPreviewPatch(
+          winningLogits,
+          0,
+          maskW,
+          maskH,
+          cached.resizedW,
+          cached.resizedH,
+          cached.width,
+          cached.height,
+          previewMaxDim,
+          0,
+          SAM_IMAGE_SIZE
+        );
+        if (previewDecoded) {
+          patch = previewDecoded.patch;
+          destRect = previewDecoded.destRect;
+          isPreview = previewDecoded.isPreview;
+        }
+      } else {
+        patch = decodeSamLogitsToMaskPatch(
+          winningLogits,
+          0,
+          maskW,
+          maskH,
+          cached.resizedW,
+          cached.resizedH,
+          cached.width,
+          cached.height,
+          0,
+          SAM_IMAGE_SIZE
+        );
+        destRect = patch ? patch.rect : null;
+      }
+    }
 
     throwIfCancelled(requestId);
     if (patch) {
@@ -2479,6 +2570,9 @@ async function handleSegmentDecode(
           requestId,
           imageVersion,
           patch: { rect: patch.rect, data: patch.data.buffer },
+          destRect: destRect ?? patch.rect,
+          isPreview,
+          decodeId,
           iouScore,
           engine: effectiveEngine
         },
@@ -2490,6 +2584,9 @@ async function handleSegmentDecode(
         requestId,
         imageVersion,
         patch: null,
+        destRect: null,
+        isPreview: false,
+        decodeId,
         iouScore,
         engine: effectiveEngine
       });
@@ -2506,6 +2603,63 @@ async function handleSegmentDecode(
         }
       }
     }
+  }
+}
+
+async function handleSegmentMaterialize(msg: SegmentMaterializeRequest) {
+  const { requestId, imageVersion, decodeId } = msg;
+  throwIfCancelled(requestId);
+
+  const cached = cachedSegmentLogits;
+  if (
+    !cached ||
+    cached.imageVersion !== imageVersion ||
+    (decodeId !== undefined && cached.decodeId !== decodeId)
+  ) {
+    throw new Error("Cached SAM mask logits are missing or stale for this image.");
+  }
+
+  const patch = decodeSamLogitsToMaskPatch(
+    cached.logits,
+    0,
+    cached.maskW,
+    cached.maskH,
+    cached.resizedW,
+    cached.resizedH,
+    cached.width,
+    cached.height,
+    0,
+    SAM_IMAGE_SIZE
+  );
+
+  throwIfCancelled(requestId);
+  if (patch) {
+    self.postMessage(
+      {
+        type: "segmentDecoded",
+        requestId,
+        imageVersion,
+        patch: { rect: patch.rect, data: patch.data.buffer },
+        destRect: patch.rect,
+        isPreview: false,
+        decodeId: cached.decodeId,
+        iouScore: cached.iouScore,
+        engine: cached.engine
+      },
+      { transfer: [patch.data.buffer] }
+    );
+  } else {
+    self.postMessage({
+      type: "segmentDecoded",
+      requestId,
+      imageVersion,
+      patch: null,
+      destRect: null,
+      isPreview: false,
+      decodeId: cached.decodeId,
+      iouScore: cached.iouScore,
+      engine: cached.engine
+    });
   }
 }
 
@@ -2625,6 +2779,10 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     operation = "segment";
     modelKey = "samDecoder";
     activeEngine = msg.engine;
+  } else if (msg.type === "segmentMaterialize") {
+    operation = "segment";
+    modelKey = "samDecoder";
+    activeEngine = cachedSegmentLogits?.engine ?? "wasm";
   }
 
   const onEngineResolved = (resolved: Engine) => {
@@ -2660,6 +2818,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleSegmentEncode(msg, onEngineResolved);
     } else if (msg.type === "segmentDecode") {
       await handleSegmentDecode(msg, onEngineResolved);
+    } else if (msg.type === "segmentMaterialize") {
+      await handleSegmentMaterialize(msg);
     } else if (msg.type === "clearCache") {
       await handleClearCache(msg);
     } else if (msg.type === "prefetchModel") {
