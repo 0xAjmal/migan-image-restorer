@@ -180,6 +180,15 @@ describe("ExportOptionsFields", () => {
     expect(slotHtml).not.toContain('type="color"');
   });
 
+  it("derives the Background / Alpha select accessible name from its visible label without an aria-label override", () => {
+    const html = renderOptions({ bgMode: "white" });
+    const bgLabelMatch = html.match(
+      /<label class="field">Background \/ Alpha<select([^>]*)>/
+    );
+    expect(bgLabelMatch).not.toBeNull();
+    expect(bgLabelMatch?.[1]).not.toContain("aria-label=");
+  });
+
   it("renders metadata policy options and format-specific policy hints", () => {
     for (const policy of METADATA_POLICY_OPTIONS) {
       const html = renderOptions({
