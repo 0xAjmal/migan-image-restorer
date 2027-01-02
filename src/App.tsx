@@ -13985,17 +13985,30 @@ export default function App() {
   }
 
   const updateBatchItem = useCallback((itemId: string, patch: BatchItemUpdate) => {
-    setBatchItems(prev =>
-      prev.map(it => {
+    setBatchItems(prev => {
+      let found = false;
+      const next = prev.map(it => {
         if (it.id !== itemId) return it;
+        found = true;
         let nextOutputThumb = it.outputThumbnailUrl;
-        if (patch.outputBlob) {
-          if (it.outputThumbnailUrl) URL.revokeObjectURL(it.outputThumbnailUrl);
-          nextOutputThumb = URL.createObjectURL(patch.outputBlob);
+        if ("outputThumbnailUrl" in patch) {
+          if (it.outputThumbnailUrl && it.outputThumbnailUrl !== patch.outputThumbnailUrl) {
+            URL.revokeObjectURL(it.outputThumbnailUrl);
+          }
+          nextOutputThumb = patch.outputThumbnailUrl;
+        } else if (patch.outputBlob) {
+          if (it.outputThumbnailUrl) {
+            URL.revokeObjectURL(it.outputThumbnailUrl);
+          }
+          nextOutputThumb = undefined;
         }
         return { ...it, ...patch, outputThumbnailUrl: nextOutputThumb };
-      })
-    );
+      });
+      if (!found && patch.outputThumbnailUrl) {
+        URL.revokeObjectURL(patch.outputThumbnailUrl);
+      }
+      return found ? next : prev;
+    });
   }, []);
 
   async function executeBatchRun(

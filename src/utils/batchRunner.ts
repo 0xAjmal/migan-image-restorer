@@ -321,6 +321,11 @@ export interface BatchRunnerDeps {
     recipe: BatchRecipe,
     metadata?: ExtractedMetadata | null
   ) => Promise<{ blob: Blob; width: number; height: number }>;
+  encodeOutputThumbnail?: (
+    canvas: HTMLCanvasElement,
+    effectiveBg: string,
+    maxDim: number
+  ) => Promise<string>;
   applyColor?: (canvas: HTMLCanvasElement, adj: AdjustmentValues) => HTMLCanvasElement;
   hydrateLut?: (id: string) => Promise<unknown>;
   applySharpen?: (
@@ -574,11 +579,14 @@ export async function decodeFileToCanvas(
   return decoded.canvas;
 }
 
+export const BATCH_OUTPUT_THUMBNAIL_MAX_DIM = 96;
+
 function drawThumbnailCanvas(
   source: CanvasImageSource,
   w: number,
   h: number,
-  maxDim: number
+  maxDim: number,
+  fillBg?: string
 ): HTMLCanvasElement {
   const scale = Math.min(1, maxDim / Math.max(1, w, h));
   const tw = Math.max(1, Math.round(w * scale));
@@ -588,6 +596,10 @@ function drawThumbnailCanvas(
   thumbCanvas.height = th;
   const ctx = thumbCanvas.getContext("2d");
   if (ctx) {
+    if (fillBg && fillBg !== "transparent") {
+      ctx.fillStyle = fillBg;
+      ctx.fillRect(0, 0, tw, th);
+    }
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "medium";
     ctx.drawImage(source, 0, 0, tw, th);
@@ -598,7 +610,9 @@ function drawThumbnailCanvas(
 function encodeCanvasThumbnail(
   thumbCanvas: HTMLCanvasElement,
   width: number,
-  height: number
+  height: number,
+  mimeType: "image/jpeg" | "image/png" = "image/jpeg",
+  quality = 0.75
 ): Promise<{ width: number; height: number; thumbnailUrl: string }> {
   return new Promise(resolve => {
     thumbCanvas.toBlob(
@@ -607,10 +621,46 @@ function encodeCanvasThumbnail(
         const thumbnailUrl = blob ? URL.createObjectURL(blob) : "";
         resolve({ width, height, thumbnailUrl });
       },
-      "image/jpeg",
-      0.75
+      mimeType,
+      mimeType === "image/jpeg" ? quality : undefined
     );
   });
+}
+
+async function defaultEncodeOutputThumbnail(
+  canvas: HTMLCanvasElement,
+  effectiveBg: string,
+  maxDim = BATCH_OUTPUT_THUMBNAIL_MAX_DIM
+): Promise<string> {
+  if (typeof document === "undefined" || typeof document.createElement !== "function") {
+    return "";
+  }
+  const w = canvas.width;
+  const h = canvas.height;
+  if (!(w > 0 && h > 0)) return "";
+  let thumbCanvas: HTMLCanvasElement | null = null;
+  try {
+    const isTransparent = effectiveBg === "transparent";
+    thumbCanvas = drawThumbnailCanvas(
+      canvas,
+      w,
+      h,
+      maxDim,
+      isTransparent ? undefined : effectiveBg
+    );
+    const encoded = await encodeCanvasThumbnail(
+      thumbCanvas,
+      w,
+      h,
+      isTransparent ? "image/png" : "image/jpeg",
+      0.75
+    );
+    thumbCanvas = null;
+    return encoded.thumbnailUrl;
+  } catch {
+    releaseCanvas(thumbCanvas);
+    return "";
+  }
 }
 
 function revokeObjectUrlSafely(url: string | undefined): void {
@@ -1186,6 +1236,8 @@ export class BatchQueueRunner {
           r.export.avifSpeed,
           signal
         ));
+    const encodeOutputThumbnailFn =
+      this.deps.encodeOutputThumbnail ?? defaultEncodeOutputThumbnail;
 
     const activeEnhancementSteps = recipe.enhancement.enabled
       ? recipe.enhancement.steps.filter(step => step.enabled)
@@ -1231,6 +1283,7 @@ export class BatchQueueRunner {
       });
 
       let workingCanvas: HTMLCanvasElement | null = null;
+      let pendingOutputThumbUrl: string | undefined;
 
       try {
         // Guard source pixel limit before decoding full bitmap
@@ -1526,6 +1579,25 @@ export class BatchQueueRunner {
         const encoded = await encodeOutputFn(workingCanvas, recipe, itemMetadata);
         if (signal.aborted) throw new BatchCancelledError();
 
+        let outputThumbnailUrl = "";
+        try {
+          outputThumbnailUrl = await encodeOutputThumbnailFn(
+            workingCanvas,
+            effectiveBg,
+            BATCH_OUTPUT_THUMBNAIL_MAX_DIM
+          );
+        } catch {
+          outputThumbnailUrl = "";
+        }
+        if (outputThumbnailUrl) {
+          pendingOutputThumbUrl = outputThumbnailUrl;
+        }
+        if (signal.aborted) {
+          revokeObjectUrlSafely(pendingOutputThumbUrl);
+          pendingOutputThumbUrl = undefined;
+          throw new BatchCancelledError();
+        }
+
         const rawOutputName = buildTemplatedOutputPath({
           originalName: item.name,
           template: effectiveTemplate,
@@ -1542,12 +1614,16 @@ export class BatchQueueRunner {
         const outputName = deduplicatedRunNames[deduplicatedRunNames.length - 1];
         resolvedNamesInRun.push(outputName);
 
+        const handoffOutputThumbUrl = pendingOutputThumbUrl;
+        pendingOutputThumbUrl = undefined;
+
         onItemUpdate(item.id, {
           status: "done",
           progress: 100,
           stageLabel: completionLabel,
           error: undefined,
           outputBlob: encoded.blob,
+          outputThumbnailUrl: handoffOutputThumbUrl,
           outputName,
           outputWidth: encoded.width,
           outputHeight: encoded.height,
@@ -1556,6 +1632,8 @@ export class BatchQueueRunner {
         });
         completed += 1;
       } catch (err) {
+        revokeObjectUrlSafely(pendingOutputThumbUrl);
+        pendingOutputThumbUrl = undefined;
         if (err instanceof BatchCancelledError || signal.aborted) {
           onItemUpdate(item.id, {
             status: "cancelled",
