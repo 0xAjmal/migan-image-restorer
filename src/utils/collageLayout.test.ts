@@ -5,6 +5,7 @@ import {
   COLLAGE_DEFAULT_HERO_SPLIT,
   COLLAGE_MAX_IMAGES,
   COLLAGE_MIN_TRACK_SHARE,
+  COLLAGE_THUMB_MAX_DIM,
   DEFAULT_COLLAGE_OPTIONS,
   applyCollageDividerDrag,
   computeCollageCanvasDimensions,
@@ -12,6 +13,7 @@ import {
   computeCollageDividers,
   computeCollageGridCells,
   computeCollageProxyDimensions,
+  computeCollageThumbDimensions,
   computeContactSheetGrid,
   findFittingCollagePreset,
   getCollageActiveSlotCapacity,
@@ -21,6 +23,8 @@ import {
   normalizeHeroSplit,
   normalizeTrackWeights,
   renderCollageFullResCanvas,
+  renderCollagePreviewBaseToCanvas,
+  renderCollagePreviewOverlayToCanvas,
   renderCollagePreviewToCanvas,
   resetCollageDivider,
   swapCollageItems,
@@ -575,5 +579,109 @@ describe("collageLayout", () => {
     expect(findFittingCollagePreset(10, "3x3")?.id).toBe("contact-sheet");
     expect(findFittingCollagePreset(4, "2x2")).toBeNull();
     expect(findFittingCollagePreset(16, "contact-sheet")).toBeNull();
+  });
+
+  it("splits base cell rendering from overlay rendering so hover and selection never redraw cells", () => {
+    const makeMockCtx = () => ({
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      font: "",
+      shadowColor: "",
+      shadowBlur: 0,
+      textBaseline: "alphabetic",
+      textAlign: "start",
+      save: vi.fn(),
+      restore: vi.fn(),
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      beginPath: vi.fn(),
+      rect: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      closePath: vi.fn(),
+      clip: vi.fn(),
+      setLineDash: vi.fn(),
+      drawImage: vi.fn(),
+      measureText: vi.fn(() => ({ width: 40 })),
+      fillText: vi.fn()
+    });
+
+    const baseCtx = makeMockCtx();
+    const overlayCtx = makeMockCtx();
+    const baseCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => baseCtx)
+    } as unknown as HTMLCanvasElement;
+    const overlayCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => overlayCtx)
+    } as unknown as HTMLCanvasElement;
+
+    const fakeProxy = { width: 400, height: 300 } as HTMLCanvasElement;
+    const items = Array.from({ length: 6 }, (_, i) => makeItem(`p-${i}`));
+    const opts: CollageLayoutOptions = { ...DEFAULT_COLLAGE_OPTIONS, preset: "3x2" };
+
+    const { cells, dividers } = renderCollagePreviewBaseToCanvas(
+      baseCanvas,
+      items,
+      opts,
+      () => ({ source: fakeProxy, width: 400, height: 300 })
+    );
+
+    expect(cells).toHaveLength(6);
+    expect(dividers.length).toBeGreaterThan(0);
+    expect(baseCtx.drawImage).toHaveBeenCalledTimes(6);
+    // Base renderer draws cells only, never selection strokes or divider handles
+    expect(baseCtx.stroke).not.toHaveBeenCalled();
+
+    const baseDrawCallsBeforeOverlay = baseCtx.drawImage.mock.calls.length;
+
+    // Paint overlay for selection + swap target + hovered divider
+    renderCollagePreviewOverlayToCanvas(
+      overlayCanvas,
+      baseCanvas.width,
+      baseCanvas.height,
+      cells,
+      dividers,
+      opts,
+      0,
+      2,
+      { hoveredId: dividers[0].id, activeId: null }
+    );
+
+    expect(overlayCanvas.width).toBe(baseCanvas.width);
+    expect(overlayCanvas.height).toBe(baseCanvas.height);
+    expect(overlayCtx.clearRect).toHaveBeenCalledWith(0, 0, baseCanvas.width, baseCanvas.height);
+    // Overlay never calls drawImage on cells
+    expect(overlayCtx.drawImage).not.toHaveBeenCalled();
+    expect(baseCtx.drawImage).toHaveBeenCalledTimes(baseDrawCallsBeforeOverlay);
+    // 2 cell outlines (selected + dragTarget) + 1 divider pill border stroke = 3 strokes
+    expect(overlayCtx.stroke).toHaveBeenCalledTimes(3);
+    // Divider handle fills: highlight line + grip pill + readout pill backdrop = 3 fills
+    expect(overlayCtx.fill).toHaveBeenCalledTimes(3);
+    expect(overlayCtx.fillText).toHaveBeenCalledTimes(1);
+  });
+
+  it("caps tray thumbnail dimensions at 128x128 px while preserving aspect ratio and avoiding upscaling", () => {
+    expect(COLLAGE_THUMB_MAX_DIM).toBe(128);
+    expect(computeCollageThumbDimensions(768, 576)).toEqual({ width: 128, height: 96 });
+    expect(computeCollageThumbDimensions(576, 768)).toEqual({ width: 96, height: 128 });
+    expect(computeCollageThumbDimensions(768, 768)).toEqual({ width: 128, height: 128 });
+    // Small images are not upscaled
+    expect(computeCollageThumbDimensions(80, 60)).toEqual({ width: 80, height: 60 });
+    // Extreme aspect ratio stays >= 1 px on short edge and <= 128 px on long edge
+    const panorama = computeCollageThumbDimensions(4000, 20);
+    expect(panorama.width).toBe(128);
+    expect(panorama.height).toBe(1);
+    // 16 thumbnails decoded as RGBA stay well within 1.05 MB
+    const maxBytes16 = 16 * COLLAGE_THUMB_MAX_DIM * COLLAGE_THUMB_MAX_DIM * 4;
+    expect(maxBytes16).toBeLessThanOrEqual(1_048_576);
   });
 });

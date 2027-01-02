@@ -13,6 +13,8 @@ import {
   poissonHealRoi
 } from "./healing";
 import {
+  applyDabToTileCache,
+  applyStrokeSegmentToTileCache,
   createBufferTileReader,
   RETOUCH_TILE_SIZE,
   RetouchTileCache,
@@ -345,5 +347,267 @@ describe("RetouchTileCache", () => {
     // Total allocated memory is a small fraction of full-canvas 13 bytes/px (~108 MB)
     const fullCanvasStrokeBytes = w * h * 13;
     expect(cache.allocatedBytes).toBeLessThan(fullCanvasStrokeBytes * 0.15);
+  });
+});
+
+describe("applyDabToTileCache", () => {
+  it("returns null without reading or allocating tiles for invalid or out-of-bounds inputs", () => {
+    const w = 128;
+    const h = 128;
+    const base = makeDeterministicRgba(w, h, 7);
+    const cache = new RetouchTileCache(w, h, createBufferTileReader(base, w, h));
+    const noopBlend = () => {};
+
+    expect(
+      applyDabToTileCache(cache, {
+        dstX: 32,
+        dstY: 32,
+        radius: 0,
+        hardness: 50,
+        strength: 100,
+        blendPixel: noopBlend
+      })
+    ).toBeNull();
+
+    expect(
+      applyDabToTileCache(cache, {
+        dstX: 32,
+        dstY: 32,
+        radius: 10,
+        hardness: 50,
+        strength: 0,
+        blendPixel: noopBlend
+      })
+    ).toBeNull();
+
+    expect(
+      applyDabToTileCache(cache, {
+        dstX: -50,
+        dstY: -50,
+        radius: 10,
+        hardness: 50,
+        strength: 100,
+        blendPixel: noopBlend
+      })
+    ).toBeNull();
+
+    // Custom bounds that do not overlap the dab circle
+    expect(
+      applyDabToTileCache(cache, {
+        dstX: 32,
+        dstY: 32,
+        radius: 10,
+        hardness: 50,
+        strength: 100,
+        minX: 80,
+        maxX: 120,
+        blendPixel: noopBlend
+      })
+    ).toBeNull();
+
+    // Empty cache
+    const emptyCache = new RetouchTileCache(0, 0, createBufferTileReader(new Uint8ClampedArray(0), 0, 0));
+    expect(
+      applyDabToTileCache(emptyCache, {
+        dstX: 0,
+        dstY: 0,
+        radius: 10,
+        hardness: 50,
+        strength: 100,
+        blendPixel: noopBlend
+      })
+    ).toBeNull();
+
+    expect(cache.preStrokeTileCount).toBe(0);
+    expect(cache.workingTileCount).toBe(0);
+    expect(cache.maskTileCount).toBe(0);
+  });
+
+  it("culls corner tiles outside the dab circle and preserves alpha, smoothstep falloff, and monotonic mask capping", () => {
+    const w = 256;
+    const h = 256;
+    const base = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      base[i * 4] = 100;
+      base[i * 4 + 1] = 100;
+      base[i * 4 + 2] = 100;
+      base[i * 4 + 3] = 255;
+    }
+    // Make one pixel inside the dab transparent and one semi-transparent
+    base[(120 * w + 121) * 4 + 3] = 0;
+    base[(120 * w + 122) * 4 + 3] = 140;
+
+    const cache = new RetouchTileCache(w, h, createBufferTileReader(base, w, h));
+
+    // Circle centered at (120, 120) with radius 10:
+    // Intersects tiles (0,0), (1,0), and (0,1), but nearest point of tile (1,1) is (128,128)
+    // whose squared distance is 8^2 + 8^2 = 128 > 100, so tile (1,1) must be culled.
+    const dirty1 = applyDabToTileCache(cache, {
+      dstX: 120,
+      dstY: 120,
+      radius: 10,
+      hardness: 0,
+      strength: 50,
+      blendPixel(baseTile, workingTile, dstOff, effectiveW) {
+        workingTile[dstOff] = Math.round(baseTile[dstOff] + 100 * effectiveW);
+        workingTile[dstOff + 1] = baseTile[dstOff + 1];
+        workingTile[dstOff + 2] = baseTile[dstOff + 2];
+        // Deliberately write wrong alpha to verify helper restores dstA
+        workingTile[dstOff + 3] = 1;
+      }
+    });
+
+    expect(dirty1).toEqual({ x: 111, y: 111, w: 19, h: 19 });
+    expect(cache.preStrokeTileCount).toBe(3);
+    expect(cache.workingTileCount).toBe(3);
+    expect(cache.maskTileCount).toBe(3);
+
+    // Center pixel has full falloff (1.0 * 0.5 -> nextMask = 128 -> effectiveW = 128/255)
+    const center = cache.readWorkingRect({ x: 120, y: 120, w: 1, h: 1 });
+    expect(center[0]).toBe(Math.round(100 + 100 * (128 / 255)));
+    expect(center[3]).toBe(255);
+
+    // Transparent pixel skipped
+    const transparent = cache.readWorkingRect({ x: 121, y: 120, w: 1, h: 1 });
+    expect(transparent[0]).toBe(100);
+    expect(transparent[3]).toBe(0);
+
+    // Semi-transparent pixel blended and its alpha preserved
+    const semi = cache.readWorkingRect({ x: 122, y: 120, w: 1, h: 1 });
+    expect(semi[0]).toBeGreaterThan(100);
+    expect(semi[3]).toBe(140);
+
+    // Edge pixel has lower smoothstep weight than center
+    const edge = cache.readWorkingRect({ x: 128, y: 120, w: 1, h: 1 });
+    expect(edge[0]).toBeGreaterThan(100);
+    expect(edge[0]).toBeLessThan(center[0]);
+
+    // Repeating with equal or lower strength does nothing (monotonic mask capping)
+    const dirtyRepeat = applyDabToTileCache(cache, {
+      dstX: 120,
+      dstY: 120,
+      radius: 10,
+      hardness: 0,
+      strength: 50,
+      blendPixel(_baseTile, workingTile, dstOff) {
+        workingTile[dstOff] = 255;
+      }
+    });
+    expect(dirtyRepeat).toBeNull();
+    expect(cache.readWorkingRect({ x: 120, y: 120, w: 1, h: 1 })[0]).toBe(center[0]);
+
+    // Painting with higher strength updates pixels monotonically
+    const dirtyHigher = applyDabToTileCache(cache, {
+      dstX: 120,
+      dstY: 120,
+      radius: 10,
+      hardness: 0,
+      strength: 100,
+      blendPixel(baseTile, workingTile, dstOff, effectiveW) {
+        workingTile[dstOff] = Math.round(baseTile[dstOff] + 100 * effectiveW);
+        workingTile[dstOff + 1] = baseTile[dstOff + 1];
+        workingTile[dstOff + 2] = baseTile[dstOff + 2];
+      }
+    });
+    expect(dirtyHigher).toEqual(dirty1);
+    expect(cache.readWorkingRect({ x: 120, y: 120, w: 1, h: 1 })[0]).toBe(200);
+  });
+
+  it("applies custom bounds, onRowStart hooks, and getWeightScale filtering/scaling", () => {
+    const w = 64;
+    const h = 64;
+    const base = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      base[i * 4] = 20;
+      base[i * 4 + 1] = 20;
+      base[i * 4 + 2] = 20;
+      base[i * 4 + 3] = 255;
+    }
+
+    const cache = new RetouchTileCache(w, h, createBufferTileReader(base, w, h));
+    const visitedRows: number[] = [];
+
+    const dirty = applyDabToTileCache(cache, {
+      dstX: 32,
+      dstY: 32,
+      radius: 6,
+      hardness: 100,
+      strength: 100,
+      minX: 30,
+      maxX: 34,
+      minY: 31,
+      maxY: 33,
+      onRowStart(y) {
+        visitedRows.push(y);
+      },
+      getWeightScale(x) {
+        if (x === 31) return 0; // skip x=31
+        if (x === 32) return 0.5; // half weight at x=32
+        return 1;
+      },
+      blendPixel(baseTile, workingTile, dstOff, effectiveW) {
+        workingTile[dstOff] = Math.round(baseTile[dstOff] + 200 * effectiveW);
+        workingTile[dstOff + 1] = baseTile[dstOff + 1];
+        workingTile[dstOff + 2] = baseTile[dstOff + 2];
+      }
+    });
+
+    expect(visitedRows).toEqual([31, 32, 33]);
+    expect(dirty).toEqual({ x: 30, y: 31, w: 5, h: 3 });
+
+    // x=31 skipped by getWeightScale === 0
+    expect(cache.readWorkingRect({ x: 31, y: 32, w: 1, h: 1 })[0]).toBe(20);
+    // x=32 scaled by 0.5 -> nextMask = 128
+    expect(cache.readWorkingRect({ x: 32, y: 32, w: 1, h: 1 })[0]).toBe(
+      Math.round(20 + 200 * (128 / 255))
+    );
+    // x=33 full weight -> nextMask = 255
+    expect(cache.readWorkingRect({ x: 33, y: 32, w: 1, h: 1 })[0]).toBe(220);
+  });
+});
+
+describe("applyStrokeSegmentToTileCache", () => {
+  it("interpolates dab centers using Math.max(1, radius * 0.28) spacing and unions non-null dirty rects", () => {
+    const cache = new RetouchTileCache(200, 200, createBufferTileReader(new Uint8ClampedArray(200 * 200 * 4), 200, 200));
+    const centers: Array<{ cx: number; cy: number; radius: number }> = [];
+
+    const union = applyStrokeSegmentToTileCache(cache, {
+      x0: 10,
+      y0: 20,
+      x1: 30,
+      y1: 20,
+      brushDiameter: 20, // radius = 10, step = 2.8, dist = 20 -> steps = ceil(20 / 2.8) = 8
+      applyDab(cx, cy, radius) {
+        centers.push({ cx, cy, radius });
+        if (cx < 15) return null;
+        return { x: Math.floor(cx), y: Math.floor(cy) - 2, w: 3, h: 5 };
+      }
+    });
+
+    expect(centers).toHaveLength(9); // i = 0..8
+    expect(centers[0]).toEqual({ cx: 10, cy: 20, radius: 10 });
+    expect(centers[8]).toEqual({ cx: 30, cy: 20, radius: 10 });
+    expect(union).toEqual({ x: 15, y: 18, w: 18, h: 5 });
+  });
+
+  it("handles zero-length segments and returns null when no dab produces a dirty rect", () => {
+    const cache = new RetouchTileCache(64, 64, createBufferTileReader(new Uint8ClampedArray(64 * 64 * 4), 64, 64));
+    let calls = 0;
+
+    const union = applyStrokeSegmentToTileCache(cache, {
+      x0: 12,
+      y0: 12,
+      x1: 12,
+      y1: 12,
+      brushDiameter: 0.2, // radius clamped to 0.5
+      applyDab(_cx, _cy, radius) {
+        calls += 1;
+        expect(radius).toBe(0.5);
+        return null;
+      }
+    });
+
+    expect(calls).toBe(2); // steps = 1 -> i = 0, 1
+    expect(union).toBeNull();
   });
 });
