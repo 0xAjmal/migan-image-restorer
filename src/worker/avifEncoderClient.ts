@@ -1,3 +1,4 @@
+import { createAbortError } from "../utils/abortError";
 import type { AvifWorkerEncodeRequest, AvifWorkerEncodeResponse } from "./avifEncoderWorker";
 
 interface QueuedAvifJob {
@@ -18,15 +19,6 @@ let nextRequestId = 1;
 let activeJob: QueuedAvifJob | null = null;
 const pendingQueue: QueuedAvifJob[] = [];
 
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
-}
-
 function cleanupJobListener(job: QueuedAvifJob): void {
   if (job.signal && job.onAbort) {
     job.signal.removeEventListener("abort", job.onAbort);
@@ -36,10 +28,12 @@ function cleanupJobListener(job: QueuedAvifJob): void {
 
 function getWorker(): Worker {
   if (!workerInstance) {
-    workerInstance = new Worker(new URL("./avifEncoderWorker.ts", import.meta.url), {
+    const worker = new Worker(new URL("./avifEncoderWorker.ts", import.meta.url), {
       type: "module"
     });
-    workerInstance.onmessage = (event: MessageEvent<AvifWorkerEncodeResponse>) => {
+    workerInstance = worker;
+    worker.onmessage = (event: MessageEvent<AvifWorkerEncodeResponse>) => {
+      if (worker !== workerInstance) return;
       const { id, avifBuffer, error } = event.data;
       if (activeJob && activeJob.id === id) {
         const job = activeJob;
@@ -57,7 +51,8 @@ function getWorker(): Worker {
       }
       pumpQueue();
     };
-    workerInstance.onerror = (event: ErrorEvent) => {
+    worker.onerror = (event: ErrorEvent) => {
+      if (worker !== workerInstance) return;
       const err = new Error(event.message || "AVIF WebAssembly worker crashed.");
       if (activeJob) {
         const job = activeJob;
@@ -67,7 +62,9 @@ function getWorker(): Worker {
           job.reject(err);
         }
       }
-      workerInstance?.terminate();
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.terminate();
       workerInstance = null;
       while (pendingQueue.length > 0) {
         const queued = pendingQueue.shift()!;
@@ -79,6 +76,15 @@ function getWorker(): Worker {
     };
   }
   return workerInstance;
+}
+
+function terminateActiveWorker(): void {
+  if (!workerInstance) return;
+  const worker = workerInstance;
+  workerInstance = null;
+  worker.onmessage = null;
+  worker.onerror = null;
+  worker.terminate();
 }
 
 function pumpQueue(): void {
@@ -135,6 +141,13 @@ export function encodeRgbaToAvifInWorker(params: {
     if (params.signal) {
       const onAbort = () => {
         cleanupJobListener(job);
+        if (activeJob === job) {
+          activeJob = null;
+          terminateActiveWorker();
+          job.reject(createAbortError());
+          pumpQueue();
+          return;
+        }
         const idx = pendingQueue.indexOf(job);
         if (idx >= 0) {
           pendingQueue.splice(idx, 1);
@@ -148,4 +161,19 @@ export function encodeRgbaToAvifInWorker(params: {
     pendingQueue.push(job);
     pumpQueue();
   });
+}
+
+/**
+ * Test-only helper to terminate any active worker and clear queued state.
+ */
+export function _resetAvifEncoderClientForTests(): void {
+  if (activeJob) {
+    cleanupJobListener(activeJob);
+    activeJob = null;
+  }
+  while (pendingQueue.length > 0) {
+    cleanupJobListener(pendingQueue.shift()!);
+  }
+  terminateActiveWorker();
+  nextRequestId = 1;
 }

@@ -71,6 +71,8 @@ export interface VerifiedAssetEntry {
   byteLength: number;
 }
 
+export const GENERATE_DOWNLOAD_TIMEOUT_MS = 120_000;
+
 let latestGenerateRequestId = 0;
 const cancelledRequestIds = new Set<number>();
 const activeBatchControllers = new Map<number, Set<AbortController>>();
@@ -198,6 +200,7 @@ function postProgress(
   variationTotal?: number
 ): void {
   if (isCancelled(requestId)) return;
+  if (typeof self === "undefined" || typeof self.postMessage !== "function") return;
   self.postMessage({
     type: "progress",
     requestId,
@@ -448,16 +451,21 @@ export async function runConcurrentBatch<T extends readonly unknown[]>(
 
 /**
  * Reads a streaming Fetch Response into a single contiguous Uint8Array while
- * minimizing transient peak memory.
+ * minimizing transient peak memory and enforcing a hard byte cap.
+ *
+ * When Content-Length is known and reasonable (<= maxBytes), chunks are
+ * copied directly into a single preallocated buffer instead of holding both
+ * `chunks[]` and a concatenated copy simultaneously.
  */
 export async function readStreamedResponseBytes(
   res: Response,
   expectedLength: number,
-  maxPreallocBytes: number,
+  maxBytes: number,
   shouldAbort: () => boolean,
   onProgress?: (loaded: number, total: number) => void,
   signal?: AbortSignal
 ): Promise<Uint8Array<ArrayBuffer>> {
+  const hasByteCap = Number.isFinite(maxBytes);
   const isAborted = (): boolean => shouldAbort() || Boolean(signal?.aborted);
 
   if (!res.body) {
@@ -467,6 +475,9 @@ export async function readStreamedResponseBytes(
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (isAborted()) {
       throw new DOMException("Generation cancelled", "AbortError");
+    }
+    if (hasByteCap && bytes.byteLength > maxBytes) {
+      throw new Error(`Download exceeds maximum allowed size (${bytes.byteLength} > ${maxBytes} bytes)`);
     }
     onProgress?.(bytes.byteLength, expectedLength);
     return bytes;
@@ -487,7 +498,7 @@ export async function readStreamedResponseBytes(
   const canPrealloc =
     Number.isFinite(expectedLength) &&
     expectedLength > 0 &&
-    expectedLength <= maxPreallocBytes;
+    (!hasByteCap || expectedLength <= maxBytes);
 
   let prealloc: Uint8Array<ArrayBuffer> | null = canPrealloc
     ? new Uint8Array(new ArrayBuffer(expectedLength))
@@ -513,7 +524,15 @@ export async function readStreamedResponseBytes(
       if (done) break;
       if (!value || value.byteLength === 0) continue;
 
-      if (prealloc && loaded + value.byteLength <= prealloc.byteLength) {
+      const nextLoaded = loaded + value.byteLength;
+      if (hasByteCap && nextLoaded > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        prealloc = null;
+        overflowChunks.length = 0;
+        throw new Error(`Download exceeds maximum allowed size (> ${maxBytes} bytes)`);
+      }
+
+      if (prealloc && nextLoaded <= prealloc.byteLength) {
         prealloc.set(value, loaded);
       } else {
         if (prealloc) {
@@ -525,13 +544,11 @@ export async function readStreamedResponseBytes(
         overflowChunks.push(value);
       }
 
-      loaded += value.byteLength;
+      loaded = nextLoaded;
       onProgress?.(loaded, expectedLength);
     }
   } finally {
-    if (signal) {
-      signal.removeEventListener("abort", onSignalAbort);
-    }
+    signal?.removeEventListener("abort", onSignalAbort);
   }
 
   if (prealloc) {
@@ -555,6 +572,7 @@ export interface FetchAndCacheAssetOptions {
   progressTracker?: DownloadProgressTracker;
   signal?: AbortSignal;
   shouldAbort?: () => boolean;
+  timeoutMs?: number;
 }
 
 export async function fetchAndCacheAsset(
@@ -626,31 +644,98 @@ export async function fetchAndCacheAsset(
     });
 
   tracker.registerAsset(asset.url, asset.label, asset.maxBytes);
-  const res = await fetch(asset.url, {
-    mode: "cors",
-    credentials: "omit",
-    signal: options?.signal
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to download ${asset.label} (HTTP ${res.status})`);
+
+  const timeoutMs = options?.timeoutMs ?? GENERATE_DOWNLOAD_TIMEOUT_MS;
+  const controller = new AbortController();
+  registerBatchController(requestId, controller);
+  const externalSignal = options?.signal;
+  const onExternalAbort = (): void => {
+    controller.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
   }
+  let timedOut = false;
+  const timer =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
 
-  const contentLenHeader = res.headers.get("Content-Length");
-  const parsedLen = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : 0;
-  const totalBytes = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : asset.maxBytes;
-  tracker.updateAssetTotal(asset.url, totalBytes);
-  const maxPreallocBytes = Math.max(asset.maxBytes * 2, 16 * 1024 * 1024);
+  let bytes: Uint8Array<ArrayBuffer>;
+  try {
+    const res = await fetch(asset.url, {
+      mode: "cors",
+      credentials: "omit",
+      signal: controller.signal
+    });
+    if (checkAbort()) {
+      controller.abort();
+      void res.body?.cancel().catch(() => undefined);
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new Error(`Failed to download ${asset.label} (HTTP ${res.status})`);
+    }
 
-  const bytes = await readStreamedResponseBytes(
-    res,
-    Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : 0,
-    maxPreallocBytes,
-    checkAbort,
-    (loaded) => {
-      tracker.updateAssetLoaded(asset.url, loaded);
-    },
-    options?.signal
-  );
+    const rawEncoding = res.headers.get("Content-Encoding");
+    const hasContentEncoding = Boolean(
+      rawEncoding && rawEncoding.trim() !== "" && rawEncoding.trim().toLowerCase() !== "identity"
+    );
+    const contentLenHeader = res.headers.get("Content-Length");
+    const parsedLen =
+      contentLenHeader !== null && contentLenHeader.trim() !== ""
+        ? Number(contentLenHeader)
+        : NaN;
+
+    if (!hasContentEncoding && Number.isFinite(parsedLen) && parsedLen > asset.maxBytes) {
+      controller.abort();
+      void res.body?.cancel().catch(() => undefined);
+      throw new Error(
+        `${asset.label} exceeds maximum allowed size (${parsedLen} > ${asset.maxBytes} bytes)`
+      );
+    }
+
+    const expectedLength =
+      !hasContentEncoding && Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : 0;
+    const totalBytes = expectedLength > 0 ? expectedLength : asset.maxBytes;
+    tracker.updateAssetTotal(asset.url, totalBytes);
+
+    bytes = await readStreamedResponseBytes(
+      res,
+      expectedLength,
+      asset.maxBytes,
+      checkAbort,
+      (loaded) => {
+        tracker.updateAssetLoaded(asset.url, loaded);
+      },
+      controller.signal
+    );
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+    if (checkAbort()) {
+      throw new DOMException("Generation cancelled", "AbortError");
+    }
+    if (timedOut) {
+      throw new Error(`Download timed out for ${asset.label} after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+    unregisterBatchController(requestId, controller);
+  }
 
   tracker.completeAsset(asset.url, bytes.byteLength);
 
@@ -1554,10 +1639,11 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
       }
     },
     markLatestGenerate: (requestId) => {
-      if (latestGenerateRequestId !== 0 && latestGenerateRequestId !== requestId) {
-        abortActiveBatches(latestGenerateRequestId);
-      }
+      const previousId = latestGenerateRequestId;
       latestGenerateRequestId = requestId;
+      if (previousId !== 0 && previousId !== requestId) {
+        abortActiveBatches(previousId);
+      }
     },
     clearSessions: async () => {
       await releaseMiniT2iSession();

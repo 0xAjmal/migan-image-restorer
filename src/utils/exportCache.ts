@@ -16,6 +16,7 @@ export interface EncodeExportParams extends PrepareCanvasParams {
   format: ExportFormat;
   quality: number;
   avifSpeed?: AvifEncodingSpeed;
+  signal?: AbortSignal;
 }
 
 export interface FittedExportParams extends EncodeExportParams {
@@ -78,6 +79,18 @@ interface EncodedBlobEntry extends PreparedCanvasKey {
   effectiveQuality: number | undefined;
   effectiveAvifSpeed: AvifEncodingSpeed | undefined;
   promise: Promise<Blob>;
+  controller: AbortController;
+  activeSubscribers: number;
+  settled: boolean;
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
 }
 
 function normalizeCanvasKey(params: PrepareCanvasParams): PreparedCanvasKey {
@@ -154,7 +167,65 @@ export function createExportCache(deps: ExportCacheDeps = {}): ExportCache {
     return canvas;
   }
 
+  function subscribeToEntry(entry: EncodedBlobEntry, signal?: AbortSignal): Promise<Blob> {
+    if (signal?.aborted) {
+      return Promise.reject(createAbortError());
+    }
+    if (!signal) {
+      if (!entry.settled) {
+        entry.activeSubscribers += 1;
+      }
+      return entry.promise;
+    }
+    if (entry.settled) {
+      return entry.promise;
+    }
+
+    entry.activeSubscribers += 1;
+    return new Promise<Blob>((resolve, reject) => {
+      let done = false;
+
+      const cleanup = () => {
+        signal.removeEventListener("abort", onAbort);
+      };
+
+      const onAbort = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        entry.activeSubscribers = Math.max(0, entry.activeSubscribers - 1);
+        if (!entry.settled && entry.activeSubscribers === 0) {
+          if (blobEntry === entry) {
+            blobEntry = null;
+          }
+          entry.controller.abort();
+        }
+        reject(createAbortError());
+      };
+
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      entry.promise.then(
+        blob => {
+          if (done) return;
+          done = true;
+          cleanup();
+          resolve(blob);
+        },
+        err => {
+          if (done) return;
+          done = true;
+          cleanup();
+          reject(err);
+        }
+      );
+    });
+  }
+
   function getEncodedBlob(params: EncodeExportParams): Promise<Blob> {
+    if (params.signal?.aborted) {
+      return Promise.reject(createAbortError());
+    }
     syncFittedSourceCanvas(params.sourceCanvas);
     const key = normalizeCanvasKey(params);
     const effectiveQuality = params.format === "image/png" ? undefined : params.quality / 100;
@@ -168,14 +239,18 @@ export function createExportCache(deps: ExportCacheDeps = {}): ExportCache {
       blobEntry.effectiveQuality === effectiveQuality &&
       blobEntry.effectiveAvifSpeed === effectiveAvifSpeed
     ) {
-      return blobEntry.promise;
+      return subscribeToEntry(blobEntry, params.signal);
     }
 
     const canvas = getPreparedCanvas(params);
+    const controller = new AbortController();
     let promise: Promise<Blob>;
     try {
       promise = effectiveAvifSpeed
-        ? encode(canvas, params.format, effectiveQuality, { avifSpeed: effectiveAvifSpeed })
+        ? encode(canvas, params.format, effectiveQuality, {
+            avifSpeed: effectiveAvifSpeed,
+            signal: controller.signal
+          })
         : encode(canvas, params.format, effectiveQuality);
     } catch (err) {
       return Promise.reject(err);
@@ -186,17 +261,26 @@ export function createExportCache(deps: ExportCacheDeps = {}): ExportCache {
       format: params.format,
       effectiveQuality,
       effectiveAvifSpeed,
-      promise
+      promise,
+      controller,
+      activeSubscribers: 0,
+      settled: false
     };
     blobEntry = entry;
 
-    promise.catch(() => {
-      if (blobEntry === entry) {
-        blobEntry = null;
+    promise.then(
+      () => {
+        entry.settled = true;
+      },
+      () => {
+        entry.settled = true;
+        if (blobEntry === entry) {
+          blobEntry = null;
+        }
       }
-    });
+    );
 
-    return promise;
+    return subscribeToEntry(entry, params.signal);
   }
 
   function getFittedResult(params: FittedExportParams): CachedFittedExportResult | undefined {
