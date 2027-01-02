@@ -171,5 +171,9 @@ describe("CollageWorkspace accessibility", () => {
     expect(html).toContain(">Move Later</button>");
     expect(html).toContain('aria-label="Swap with cell"');
     expect(html).toContain(">Cell #2</option>");
+    // Stacked base and transparent overlay preview canvases
+    expect(html).toContain('class="collage-preview-stack"');
+    expect(html).toContain('class="collage-preview-overlay-canvas"');
+    expect(html).toMatch(/<canvas[^>]*class="collage-preview-overlay-canvas"[^>]*aria-hidden="true"/);
   });
 });

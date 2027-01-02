@@ -33,6 +33,9 @@ const { extractRoiClusters } = await import("../src/utils/maskRoi.ts");
 const { RequestCancelledError, WorkerRequestController } = await import(
   "../src/worker/requestController.ts"
 );
+const { BatchQueueRunner, DEFAULT_BATCH_RECIPE } = await import(
+  "../src/utils/batchRunner.ts"
+);
 
 async function measureMaxTimerGapMs(fn) {
   let maxGapMs = 0;
@@ -531,10 +534,126 @@ async function runWorkerCancelBenchmark() {
   recordResult("WorkerRequestController.cancel ack", cancelAckMs, 1500);
 }
 
+async function runBatchCutoutMainThreadBenchmark() {
+  const w = isSmoke ? 64 : 3840;
+  const h = isSmoke ? 64 : 2160;
+  const label = isSmoke ? "64x64 smoke" : "4K 3840x2160";
+  console.log(`\n=== 5. Batch Cutout Step 1 Main-Thread Offload Budget (< 50 ms on ${label}) ===`);
+
+  const srcBytes = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < srcBytes.length; i += 4) {
+    srcBytes[i] = 200;
+    srcBytes[i + 1] = 80;
+    srcBytes[i + 2] = 60;
+    srcBytes[i + 3] = 255;
+  }
+  const workerOutBytes = new Uint8ClampedArray(w * h * 4);
+  workerOutBytes.set(srcBytes);
+
+  const recipe = {
+    ...DEFAULT_BATCH_RECIPE,
+    cutout: {
+      enabled: true,
+      threshold: 50,
+      feather: 1,
+      shiftEdge: 1,
+      decontaminate: 80,
+      outline: { enabled: true, width: 4, color: "#ffffff", opacity: 100 },
+      trimToSubject: { enabled: true, padding: 16 }
+    },
+    enhancement: { enabled: false, steps: [] }
+  };
+
+  const makeItem = () => ({
+    id: "bench-4k-1",
+    file: new File([new Uint8Array([1])], "photo-4k.png", { type: "image/png" }),
+    name: "photo-4k.png",
+    size: srcBytes.byteLength,
+    width: w,
+    height: h,
+    status: "queued",
+    progress: 0,
+    stageLabel: ""
+  });
+
+  const makeMockCanvas = (cw, ch) => ({
+    width: cw,
+    height: ch,
+    getContext: () => ({ clearRect: () => {} })
+  });
+
+  const runOnce = async () => {
+    const srcBuf = srcBytes.buffer;
+    const outBuf = workerOutBytes.buffer;
+    let receivedBuf = null;
+    let mainThreadSyncMs = 0;
+    let tBeforeWorker = 0;
+    let tAfterWorker = 0;
+    let tCanvasCreated = 0;
+
+    const runner = new BatchQueueRunner({
+      decodeFile: async () => makeMockCanvas(w, h),
+      extractRgbaBuffer: () => {
+        tBeforeWorker = performance.now();
+        return srcBuf;
+      },
+      runCutoutWorker: async ({ imageRgba, postProcess }) => {
+        mainThreadSyncMs += performance.now() - tBeforeWorker;
+        receivedBuf = imageRgba;
+        if (!postProcess || postProcess.decontaminate !== 80) {
+          throw new Error("Expected postProcess options to be forwarded to runCutoutWorker");
+        }
+        // Yield once to simulate async worker round-trip
+        await new Promise(resolve => setTimeout(resolve, 0));
+        tAfterWorker = performance.now();
+        return { rgba: outBuf, width: w, height: h };
+      },
+      runEnhanceWorker: async () => {
+        throw new Error("should not call enhance");
+      },
+      createCanvasFromRgba: (rgba, cw, ch) => {
+        tCanvasCreated = performance.now();
+        mainThreadSyncMs += tCanvasCreated - tAfterWorker;
+        if (rgba !== outBuf) {
+          throw new Error("Expected createCanvasFromRgba to receive worker rgba buffer directly");
+        }
+        return makeMockCanvas(cw, ch);
+      },
+      encodeOutput: async canvas => ({
+        blob: new Blob([new Uint8Array([1])], { type: "image/png" }),
+        width: canvas.width,
+        height: canvas.height
+      })
+    });
+
+    const summary = await runner.run([makeItem()], recipe, () => {}, new AbortController().signal);
+    if (summary.completed !== 1 || summary.failed !== 0) {
+      throw new Error(`Unexpected batch cutout benchmark summary: ${JSON.stringify(summary)}`);
+    }
+    if (receivedBuf !== srcBuf) {
+      throw new Error("Expected zero-copy srcBuf handoff to runCutoutWorker without cloning");
+    }
+    return mainThreadSyncMs;
+  };
+
+  if (!isSmoke) {
+    await runOnce();
+  }
+
+  let step1SyncMs = 0;
+  const maxGapMs = await measureMaxTimerGapMs(async () => {
+    step1SyncMs = await runOnce();
+  });
+
+  recordResult(`BatchQueueRunner Step 1 main-thread sync (${label})`, step1SyncMs, 50);
+  recordResult(`BatchQueueRunner Step 1 max timer gap (${label})`, maxGapMs, 50);
+}
+
 await runZipAndArchiveYieldBenchmarks();
 runMaskSelectionBenchmarks();
 runMaskRoiBenchmarks();
 await runWorkerCancelBenchmark();
+await runBatchCutoutMainThreadBenchmark();
 
 if (isSmoke) {
   console.log(`\nSmoke summary: ${results.length}/${results.length} functional checks passed.`);

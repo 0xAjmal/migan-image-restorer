@@ -7,7 +7,6 @@ import {
   doesAlignedFaceOverlapMask,
   estimateSimilarityTransform,
   extractAlignedFaceTensor,
-  faceOverlapsMask,
   FFHQ_TEMPLATE_512,
   hitTestDetectedFace,
   invertAffine2x3,
@@ -240,7 +239,8 @@ describe("mask-overlap pre-filtering", () => {
     const h = 128;
     const mask = makeUnmaskedBuffer(w, h);
     const face = makeFaceAt(64, 64, 24);
-    expect(faceOverlapsMask(face, mask, w, h)).toBe(false);
+    const srcToAligned = estimateSimilarityTransform(face.landmarks, FFHQ_TEMPLATE_512, face);
+    expect(doesAlignedFaceOverlapMask(srcToAligned, mask, w, h)).toBe(false);
   });
 
   it("returns true when a masked pixel (R<255) falls inside the feathered face footprint", () => {
@@ -249,7 +249,8 @@ describe("mask-overlap pre-filtering", () => {
     const mask = makeUnmaskedBuffer(w, h);
     const face = makeFaceAt(32, 32, 16);
     paintMaskPixel(mask, w, 32, 32, 128);
-    expect(faceOverlapsMask(face, mask, w, h)).toBe(true);
+    const srcToAligned = estimateSimilarityTransform(face.landmarks, FFHQ_TEMPLATE_512, face);
+    expect(doesAlignedFaceOverlapMask(srcToAligned, mask, w, h)).toBe(true);
   });
 
   it("returns false when masked pixels lie outside the face's inverse-warp footprint", () => {
@@ -264,8 +265,10 @@ describe("mask-overlap pre-filtering", () => {
         paintMaskPixel(mask, w, x, y, 0);
       }
     }
-    expect(faceOverlapsMask(leftFace, mask, w, h)).toBe(false);
-    expect(faceOverlapsMask(rightFace, mask, w, h)).toBe(true);
+    const leftAligned = estimateSimilarityTransform(leftFace.landmarks, FFHQ_TEMPLATE_512, leftFace);
+    const rightAligned = estimateSimilarityTransform(rightFace.landmarks, FFHQ_TEMPLATE_512, rightFace);
+    expect(doesAlignedFaceOverlapMask(leftAligned, mask, w, h)).toBe(false);
+    expect(doesAlignedFaceOverlapMask(rightAligned, mask, w, h)).toBe(true);
   });
 
   it("ignores masked pixels strictly on the zero-feather outer border of the aligned crop", () => {
@@ -302,18 +305,15 @@ describe("mask-overlap pre-filtering", () => {
 
     // Unmasked sub-rectangle covering the face returns false
     expect(doesAlignedFaceOverlapMask(srcToAligned, cropMask(50, 44, 60, 56), 60, 56, 512, 50, 44)).toBe(false);
-    expect(faceOverlapsMask(face, cropMask(50, 44, 60, 56), 60, 56, 512, 50, 44)).toBe(false);
 
     // Paint a single masked pixel inside the face's feathered region at (84, 76)
     paintMaskPixel(fullMask, w, 84, 76, 100);
 
     // Sub-rectangle containing (84, 76) returns true
     expect(doesAlignedFaceOverlapMask(srcToAligned, cropMask(80, 70, 16, 16), 16, 16, 512, 80, 70)).toBe(true);
-    expect(faceOverlapsMask(face, cropMask(80, 70, 16, 16), 16, 16, 512, 80, 70)).toBe(true);
 
     // Sub-rectangle not containing (84, 76) returns false
     expect(doesAlignedFaceOverlapMask(srcToAligned, cropMask(60, 52, 16, 16), 16, 16, 512, 60, 52)).toBe(false);
-    expect(faceOverlapsMask(face, cropMask(60, 52, 16, 16), 16, 16, 512, 60, 52)).toBe(false);
 
     // Sub-rectangle completely outside face bounds returns false
     expect(doesAlignedFaceOverlapMask(srcToAligned, cropMask(0, 0, 20, 20), 20, 20, 512, 0, 0)).toBe(false);
