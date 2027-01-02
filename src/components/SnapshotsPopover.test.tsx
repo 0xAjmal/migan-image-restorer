@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ProjectSnapshot } from "../types/document";
@@ -41,8 +43,21 @@ describe("SnapshotsPopover", () => {
 
   it("resolves Escape priority from create form -> rename -> close popover", () => {
     expect(resolveSnapshotsEscapeAction({ creating: true, renamingId: null })).toBe("cancel-create");
+    expect(resolveSnapshotsEscapeAction({ creating: true, renamingId: "s1" })).toBe("cancel-create");
     expect(resolveSnapshotsEscapeAction({ creating: false, renamingId: "s1" })).toBe("cancel-rename");
     expect(resolveSnapshotsEscapeAction({ creating: false, renamingId: null })).toBe("close-popover");
+  });
+
+  it("delegates outside-click and Escape dismissal to usePopoverDismiss", () => {
+    const source = readFileSync(
+      resolve(process.cwd(), "src/components/SnapshotsPopover.tsx"),
+      "utf8"
+    );
+
+    expect(source).toContain('from "../utils/usePopoverDismiss"');
+    expect(source).toContain("usePopoverDismiss(");
+    expect(source).not.toContain('addEventListener("mousedown"');
+    expect(source).not.toContain('addEventListener("keydown"');
   });
 
   it("renders count badge, budget bar, pinned badge, and comparison highlights when open", () => {

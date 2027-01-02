@@ -901,6 +901,84 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(miganSession.release).not.toHaveBeenCalled();
   });
 
+  it("streams tileProgress during lensBlur and cancels cleanly mid-render", async () => {
+    await loadWorker({ webgpuAvailable: false });
+
+    const w = 64;
+    const h = 48;
+    const src = new Uint8ClampedArray(w * h * 4);
+    const depth = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        src[idx] = (x * 4) & 255;
+        src[idx + 1] = (y * 5) & 255;
+        src[idx + 2] = 180;
+        src[idx + 3] = 255;
+        depth[y * w + x] = x < 32 ? 0.1 : 0.9;
+      }
+    }
+
+    // Complete run emits multiple tileProgress events and a final result
+    await workerSelf.onmessage!({
+      data: {
+        type: "lensBlur",
+        requestId: 601,
+        width: w,
+        height: h,
+        imageRgba: src.slice().buffer,
+        depthMap: depth.slice().buffer,
+        depthWidth: w,
+        depthHeight: h,
+        aperturePct: 80,
+        focusDepthPct: 10,
+        focusRangePct: 15,
+        bokehBoostPct: 40,
+        rowsPerChunk: 12
+      }
+    } as MessageEvent);
+
+    const progressMsgs = postedMessages.filter(m => m.requestId === 601 && m.type === "tileProgress");
+    expect(progressMsgs.length).toBeGreaterThanOrEqual(4);
+    expect(progressMsgs[progressMsgs.length - 1]).toMatchObject({ current: h, total: h });
+    const resultMsg = postedMessages.find(m => m.requestId === 601 && m.type === "result");
+    expect(resultMsg).toBeDefined();
+    expect(resultMsg?.width).toBe(w);
+    expect(resultMsg?.height).toBe(h);
+
+    // Mid-render cancel stops without posting a result
+    let cancelledOnce = false;
+    workerSelf.postMessage.mockImplementation((msg: Record<string, unknown>) => {
+      postedMessages.push(msg);
+      if (msg.type === "tileProgress" && msg.requestId === 602 && !cancelledOnce) {
+        cancelledOnce = true;
+        void workerSelf.onmessage!({ data: { type: "cancel", requestId: 602 } } as MessageEvent);
+      }
+    });
+
+    await workerSelf.onmessage!({
+      data: {
+        type: "lensBlur",
+        requestId: 602,
+        width: w,
+        height: h,
+        imageRgba: src.slice().buffer,
+        depthMap: depth.slice().buffer,
+        depthWidth: w,
+        depthHeight: h,
+        aperturePct: 80,
+        focusDepthPct: 10,
+        focusRangePct: 15,
+        bokehBoostPct: 40,
+        rowsPerChunk: 8
+      }
+    } as MessageEvent);
+
+    expect(postedMessages.some(m => m.requestId === 602 && m.type === "tileProgress")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 602 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 602 && m.type === "result")).toBe(false);
+  });
+
   it("handles heal requests on CPU without loading ONNX sessions", async () => {
     await loadWorker({ webgpuAvailable: true });
     const w = 24;
@@ -2683,6 +2761,82 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
       type: "modelPrefetched",
       requestId: 101,
       modelKey: "denoise",
+      sizeBytes: payload.byteLength
+    });
+  });
+
+  it("skips same-origin /models/ fetch when prefetching a remoteOnly model", async () => {
+    vi.resetModules();
+    vi.doMock("onnxruntime-web", () => ({
+      env: { wasm: { wasmPaths: "", numThreads: 1, proxy: false } },
+      InferenceSession: { create: vi.fn() },
+      Tensor: class {}
+    }));
+
+    const { MODEL_CATALOG } = await import("../utils/modelCache");
+    const payload = new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2]);
+    const cacheStore = new Map<string, Response>();
+    const cachePut = vi.fn(async (url: string, res: Response) => {
+      cacheStore.set(url, res);
+    });
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => ["migan-model-v2"]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => cacheStore.get(url)),
+        put: cachePut,
+        delete: vi.fn(async (url: string) => cacheStore.delete(url))
+      }))
+    });
+
+    vi.spyOn(crypto.subtle, "digest").mockImplementation(async () => {
+      return hexToBytes(MODEL_CATALOG.dl2TextEncoder.sha256).buffer;
+    });
+
+    const requestedUrls: string[] = [];
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      requestedUrls.push(url);
+      return Promise.resolve(
+        new Response(payload, {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(payload.byteLength)
+          }
+        })
+      );
+    });
+
+    const posted: Array<Record<string, unknown>> = [];
+    const workerSelf: {
+      crossOriginIsolated: boolean;
+      postMessage: ReturnType<typeof vi.fn>;
+      onmessage: ((event: MessageEvent) => Promise<void>) | null;
+    } = {
+      crossOriginIsolated: false,
+      postMessage: vi.fn((msg: Record<string, unknown>) => posted.push(msg)),
+      onmessage: null
+    };
+    vi.stubGlobal("self", workerSelf);
+
+    await import("./inpaintWorker");
+    await workerSelf.onmessage!({
+      data: {
+        type: "prefetchModel",
+        requestId: 102,
+        ortPath: "https://example.test/ort/",
+        modelKey: "dl2TextEncoder"
+      }
+    } as MessageEvent);
+
+    expect(requestedUrls).toEqual([MODEL_CATALOG.dl2TextEncoder.url]);
+    expect(cachePut).toHaveBeenCalledTimes(1);
+    expect(cachePut.mock.calls[0][0]).toBe(MODEL_CATALOG.dl2TextEncoder.url);
+    expect(posted).toContainEqual({
+      type: "modelPrefetched",
+      requestId: 102,
+      modelKey: "dl2TextEncoder",
       sizeBytes: payload.byteLength
     });
   });
