@@ -274,6 +274,8 @@ import {
   CUTOUT_CANVAS_PRESETS,
   DEFAULT_CUTOUT_OUTLINE,
   DEFAULT_CUTOUT_TRANSFORM,
+  CUTOUT_SHADOW_COLOR_SWATCHES,
+  CUTOUT_SHADOW_PRESETS,
   DEFAULT_CUTOUT_TRIM,
   decontaminateForegroundRgba,
   isIdentityCutoutTransform,
@@ -293,6 +295,7 @@ import {
   type CutoutCanvasPresetCategory,
   type CutoutCanvasPresetDefinition,
   type CutoutCompositeOptions,
+  type CutoutDropShadowStyle,
   type CutoutGradientType,
   type CutoutOutlineOptions,
   type CutoutPreviewContext,
@@ -1575,10 +1578,25 @@ export default function App() {
   const [cutoutBgName, setCutoutBgName] = useState("");
   const [cutoutBgVersion, setCutoutBgVersion] = useState(0);
   const [cutoutShadowEnabled, setCutoutShadowEnabled] = useState(false);
-  const [cutoutShadowBlur, setCutoutShadowBlur] = useState(16);
-  const [cutoutShadowOpacity, setCutoutShadowOpacity] = useState(35);
-  const [cutoutShadowOffsetX, setCutoutShadowOffsetX] = useState(0);
-  const [cutoutShadowOffsetY, setCutoutShadowOffsetY] = useState(12);
+  const [cutoutShadowStyle, setCutoutShadowStyle] = useState<CutoutDropShadowStyle>("soft");
+  const [cutoutShadowBlur, setCutoutShadowBlur] = useState(CUTOUT_SHADOW_PRESETS.soft.blur);
+  const [cutoutShadowOpacity, setCutoutShadowOpacity] = useState(CUTOUT_SHADOW_PRESETS.soft.opacity);
+  const [cutoutShadowOffsetX, setCutoutShadowOffsetX] = useState(CUTOUT_SHADOW_PRESETS.soft.offsetX);
+  const [cutoutShadowOffsetY, setCutoutShadowOffsetY] = useState(CUTOUT_SHADOW_PRESETS.soft.offsetY);
+  const [cutoutShadowElevation, setCutoutShadowElevation] = useState(CUTOUT_SHADOW_PRESETS.soft.elevation);
+  const [cutoutShadowSpread, setCutoutShadowSpread] = useState(CUTOUT_SHADOW_PRESETS.soft.spread);
+  const [cutoutShadowColor, setCutoutShadowColor] = useState("#000000");
+
+  const applyCutoutShadowPreset = useCallback((style: CutoutDropShadowStyle) => {
+    const preset = CUTOUT_SHADOW_PRESETS[style];
+    setCutoutShadowStyle(style);
+    setCutoutShadowOpacity(preset.opacity);
+    setCutoutShadowBlur(preset.blur);
+    setCutoutShadowOffsetX(preset.offsetX);
+    setCutoutShadowOffsetY(preset.offsetY);
+    setCutoutShadowElevation(preset.elevation);
+    setCutoutShadowSpread(preset.spread);
+  }, []);
   const [cutoutMaskTarget, setCutoutMaskTarget] = useState<CutoutMaskTarget>("edit");
   const [cutoutFeather, setCutoutFeather] = useState(2);
   const [cutoutThreshold, setCutoutThreshold] = useState(50);
@@ -1619,7 +1637,17 @@ export default function App() {
 
   const cutoutOptionsRef = useRef<CutoutCompositeOptions>({
     backdrop: { mode: "transparent" },
-    shadow: { enabled: false, opacity: 35, blur: 16, offsetX: 0, offsetY: 12, color: "#000000" },
+    shadow: {
+      enabled: false,
+      style: "soft",
+      opacity: CUTOUT_SHADOW_PRESETS.soft.opacity,
+      blur: CUTOUT_SHADOW_PRESETS.soft.blur,
+      offsetX: CUTOUT_SHADOW_PRESETS.soft.offsetX,
+      offsetY: CUTOUT_SHADOW_PRESETS.soft.offsetY,
+      elevation: CUTOUT_SHADOW_PRESETS.soft.elevation,
+      spread: CUTOUT_SHADOW_PRESETS.soft.spread,
+      color: "#000000"
+    },
     transform: { ...DEFAULT_CUTOUT_TRANSFORM },
     outline: { ...DEFAULT_CUTOUT_OUTLINE },
     trim: { ...DEFAULT_CUTOUT_TRIM }
@@ -1636,11 +1664,14 @@ export default function App() {
     },
     shadow: {
       enabled: cutoutShadowEnabled,
+      style: cutoutShadowStyle,
       opacity: cutoutShadowOpacity,
       blur: cutoutShadowBlur,
       offsetX: cutoutShadowOffsetX,
       offsetY: cutoutShadowOffsetY,
-      color: "#000000"
+      elevation: cutoutShadowElevation,
+      spread: cutoutShadowSpread,
+      color: cutoutShadowColor
     },
     transform: cutoutTransform,
     outline: cutoutOutline,
@@ -3597,10 +3628,14 @@ export default function App() {
     cutoutBlurRadius,
     cutoutBgVersion,
     cutoutShadowEnabled,
+    cutoutShadowStyle,
     cutoutShadowBlur,
     cutoutShadowOpacity,
     cutoutShadowOffsetX,
     cutoutShadowOffsetY,
+    cutoutShadowElevation,
+    cutoutShadowSpread,
+    cutoutShadowColor,
     cutoutTransform,
     cutoutOutline,
     cutoutTrim,
@@ -19711,7 +19746,7 @@ export default function App() {
                     </p>
                     <ul className="cutout-prerun-list">
                       <li><strong>Backdrop</strong> — Transparent, solid, gradient, image, or blur</li>
-                      <li><strong>Drop Shadow</strong> — Blur, opacity, and X/Y offset</li>
+                      <li><strong>Drop Shadow</strong> — Soft, Hard, Floating &amp; Drop presets with custom tint</li>
                       <li><strong>Edge Refinement</strong> — Edge feather and alpha threshold</li>
                       <li><strong>Touch-up Brush</strong> — Paint to keep or remove details</li>
                       <li><strong>Use as Mask</strong> — Send subject or background to Edit, Restore, or Enhance</li>
@@ -20420,56 +20455,159 @@ export default function App() {
                   </div>
                   {cutoutShadowEnabled && (
                     <div className="cutout-mode-panel">
-                      <label className="slider-field">
-                        <span>Blur <b>{cutoutShadowBlur}px</b></span>
-                        <input
-                          type="range"
-                          aria-label="Drop shadow blur"
-                          min={0}
-                          max={48}
-                          value={cutoutShadowBlur}
-                          onChange={e => setCutoutShadowBlur(Number(e.target.value))}
-                          disabled={cutoutControlsDisabled}
-                        />
-                      </label>
-                      <label className="slider-field">
-                        <span>Opacity <b>{cutoutShadowOpacity}%</b></span>
-                        <input
-                          type="range"
-                          aria-label="Drop shadow opacity"
-                          min={0}
-                          max={100}
-                          value={cutoutShadowOpacity}
-                          onChange={e => setCutoutShadowOpacity(Number(e.target.value))}
-                          disabled={cutoutControlsDisabled}
-                        />
-                      </label>
-                      <div className="cutout-offset-grid">
-                        <label className="slider-field">
-                          <span>Offset X <b>{cutoutShadowOffsetX}px</b></span>
-                          <input
-                            type="range"
-                            aria-label="Drop shadow X offset"
-                            min={-48}
-                            max={48}
-                            value={cutoutShadowOffsetX}
-                            onChange={e => setCutoutShadowOffsetX(Number(e.target.value))}
+                      <div className="cutout-shadow-styles" role="group" aria-label="Shadow style preset">
+                        {(["soft", "hard", "floating", "drop"] as CutoutDropShadowStyle[]).map(styleId => (
+                          <button
+                            key={styleId}
+                            type="button"
+                            className={`cutout-shadow-style-btn ${cutoutShadowStyle === styleId ? "active" : ""}`}
+                            aria-pressed={cutoutShadowStyle === styleId}
+                            onClick={() => applyCutoutShadowPreset(styleId)}
                             disabled={cutoutControlsDisabled}
-                          />
-                        </label>
-                        <label className="slider-field">
-                          <span>Offset Y <b>{cutoutShadowOffsetY}px</b></span>
-                          <input
-                            type="range"
-                            aria-label="Drop shadow Y offset"
-                            min={-48}
-                            max={48}
-                            value={cutoutShadowOffsetY}
-                            onChange={e => setCutoutShadowOffsetY(Number(e.target.value))}
-                            disabled={cutoutControlsDisabled}
-                          />
-                        </label>
+                          >
+                            {CUTOUT_SHADOW_PRESETS[styleId].label}
+                          </button>
+                        ))}
                       </div>
+
+                      <div className="cutout-shadow-color-row">
+                        <span className="cutout-shadow-color-label">Tint</span>
+                        <div className="cutout-shadow-swatches" role="group" aria-label="Shadow color presets">
+                          {CUTOUT_SHADOW_COLOR_SWATCHES.map(swatch => {
+                            const isSelected = cutoutShadowColor.toLowerCase() === swatch.hex.toLowerCase();
+                            return (
+                              <button
+                                key={swatch.hex}
+                                type="button"
+                                className={`cutout-shadow-swatch ${isSelected ? "active" : ""}`}
+                                style={{ backgroundColor: swatch.hex }}
+                                title={`${swatch.label} (${swatch.hex})`}
+                                aria-label={`Shadow color ${swatch.label}`}
+                                aria-pressed={isSelected}
+                                onClick={() => setCutoutShadowColor(swatch.hex)}
+                                disabled={cutoutControlsDisabled}
+                              />
+                            );
+                          })}
+                          <label className="cutout-shadow-color-picker" title={`Custom shadow color (${cutoutShadowColor.toUpperCase()})`}>
+                            <input
+                              type="color"
+                              aria-label="Custom shadow color"
+                              value={cutoutShadowColor}
+                              onChange={e => setCutoutShadowColor(e.target.value)}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                        </div>
+                      </div>
+
+                      {cutoutShadowStyle === "drop" ? (
+                        <>
+                          <label className="slider-field">
+                            <span>Blur <b>{cutoutShadowBlur}px</b></span>
+                            <input
+                              type="range"
+                              aria-label="Drop shadow blur"
+                              min={0}
+                              max={48}
+                              value={cutoutShadowBlur}
+                              onChange={e => setCutoutShadowBlur(Number(e.target.value))}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                          <label className="slider-field">
+                            <span>Opacity <b>{cutoutShadowOpacity}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Drop shadow opacity"
+                              min={0}
+                              max={100}
+                              value={cutoutShadowOpacity}
+                              onChange={e => setCutoutShadowOpacity(Number(e.target.value))}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                          <div className="cutout-offset-grid">
+                            <label className="slider-field">
+                              <span>Offset X <b>{cutoutShadowOffsetX}px</b></span>
+                              <input
+                                type="range"
+                                aria-label="Drop shadow X offset"
+                                min={-48}
+                                max={48}
+                                value={cutoutShadowOffsetX}
+                                onChange={e => setCutoutShadowOffsetX(Number(e.target.value))}
+                                disabled={cutoutControlsDisabled}
+                              />
+                            </label>
+                            <label className="slider-field">
+                              <span>Offset Y <b>{cutoutShadowOffsetY}px</b></span>
+                              <input
+                                type="range"
+                                aria-label="Drop shadow Y offset"
+                                min={-48}
+                                max={48}
+                                value={cutoutShadowOffsetY}
+                                onChange={e => setCutoutShadowOffsetY(Number(e.target.value))}
+                                disabled={cutoutControlsDisabled}
+                              />
+                            </label>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <label className="slider-field">
+                            <span>Opacity <b>{cutoutShadowOpacity}%</b></span>
+                            <input
+                              type="range"
+                              aria-label="Drop shadow opacity"
+                              min={0}
+                              max={100}
+                              value={cutoutShadowOpacity}
+                              onChange={e => setCutoutShadowOpacity(Number(e.target.value))}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                          {cutoutShadowStyle === "floating" && (
+                            <label className="slider-field">
+                              <span>Elevation <b>{cutoutShadowElevation}px</b></span>
+                              <input
+                                type="range"
+                                aria-label="Floor shadow elevation"
+                                min={4}
+                                max={80}
+                                value={cutoutShadowElevation}
+                                onChange={e => setCutoutShadowElevation(Number(e.target.value))}
+                                disabled={cutoutControlsDisabled}
+                              />
+                            </label>
+                          )}
+                          <label className="slider-field">
+                            <span>Blur <b>{cutoutShadowBlur}px</b></span>
+                            <input
+                              type="range"
+                              aria-label="Drop shadow blur"
+                              min={0}
+                              max={48}
+                              value={cutoutShadowBlur}
+                              onChange={e => setCutoutShadowBlur(Number(e.target.value))}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                          <label className="slider-field">
+                            <span>Spread <b>{cutoutShadowSpread > 0 ? `+${cutoutShadowSpread}` : cutoutShadowSpread}px</b></span>
+                            <input
+                              type="range"
+                              aria-label="Floor shadow spread"
+                              min={cutoutShadowStyle === "floating" ? -32 : -24}
+                              max={cutoutShadowStyle === "floating" ? 32 : 48}
+                              value={cutoutShadowSpread}
+                              onChange={e => setCutoutShadowSpread(Number(e.target.value))}
+                              disabled={cutoutControlsDisabled}
+                            />
+                          </label>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
