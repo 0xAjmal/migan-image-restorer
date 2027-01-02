@@ -1,6 +1,6 @@
 /**
  * Reproducible Node 22 performance benchmark suite for relocated latency budgets:
- *   - 50 ms main-thread timer gap budgets for ZIP packaging, ZIP reading, and .kroma archive deserialization
+ *   - 50 ms main-thread timer gap budgets for ZIP packaging, ZIP reading, and .kroma archive serialization/deserialization
  *   - 150 ms budgets for 2048x2048 mask flood-fill and morphological grow
  *   - 500 ms budget for 2048x2048 ROI cluster extraction with ~3,600 scattered specks
  *   - 1500 ms budget for WorkerRequestController cooperative cancellation acknowledgment
@@ -176,17 +176,33 @@ async function runZipAndArchiveYieldBenchmarks() {
   });
   recordResult(`readZipBlob (${archiveLabel})`, readBytesGapMs, 50);
 
-  // .kroma project archive deserialization
+  // .kroma project archive serialization & deserialization
   const stateCount = isSmoke ? 2 : 8;
   const stateSize = isSmoke ? 4 * 1024 : 4 * 1024 * 1024;
-  const patchDim = isSmoke ? 16 : 1024;
-  const patchSize = isSmoke ? patchDim * patchDim : 1024 * 1024 + 333;
+  const canvasW = isSmoke ? 256 : 4096;
+  const canvasH = isSmoke ? 256 : 2048;
+  const patchW = isSmoke ? 16 : 4096;
+  const patchH = isSmoke ? 16 : 2048;
+  const patchSize = patchW * patchH; // 8 MiB in full mode
+  const strokeCount = isSmoke ? 2 : 40;
+  const pointsPerStroke = isSmoke ? 10 : 500;
   const checkpointSize = isSmoke ? 1024 : 512 * 1024;
   const thumbSize = isSmoke ? 512 : 64 * 1024;
   const patchData = new Uint8Array(patchSize);
   for (let i = 0; i < patchSize; i += 197) {
     patchData[i] = (i * 17 + 3) & 0xff;
   }
+  const strokeCommands = Array.from({ length: strokeCount }, (_, sIdx) => ({
+    kind: "stroke",
+    eraser: sIdx % 5 === 0,
+    brush: 24,
+    hardness: 80,
+    opacity: 100,
+    points: Array.from({ length: pointsPerStroke }, (_, pIdx) => ({
+      x: (sIdx * 37 + pIdx * 3) % canvasW,
+      y: (sIdx * 29 + pIdx * 2) % canvasH
+    }))
+  }));
 
   const writePngHeader = (buf, width, height) => {
     buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
@@ -236,57 +252,70 @@ async function runZipAndArchiveYieldBenchmarks() {
       id: "benchmark-project",
       original: {
         fileName: "large-scan.png",
-        width: 2048,
-        height: 1536,
+        width: canvasW,
+        height: canvasH,
         format: "image/png"
       },
-      working: { width: 2048, height: 1536 },
+      working: { width: canvasW, height: canvasH },
       operations: [],
       mask: {
         commands: [
+          ...strokeCommands,
           {
             kind: "patch",
-            rect: { x: 0, y: 0, w: patchDim, h: patchDim },
+            rect: { x: 0, y: 0, w: patchW, h: patchH },
             data: patchData,
             mode: "add"
           }
         ],
-        commandIdx: 1,
-        checkpointBlob: new Blob([writePngHeader(new Uint8Array(checkpointSize), 2048, 1536)], {
+        commandIdx: strokeCount + 1,
+        checkpointBlob: new Blob([writePngHeader(new Uint8Array(checkpointSize), canvasW, canvasH)], {
           type: "image/png"
         })
       }
     },
     editStates: Array.from({ length: stateCount }, (_, idx) => {
-      const bytes = writePngHeader(new Uint8Array(stateSize), 2048, 1536);
+      const bytes = writePngHeader(new Uint8Array(stateSize), canvasW, canvasH);
       bytes[25] = idx;
       bytes[stateSize - 1] = 255 - idx;
       return {
         imageBlob: new Blob([bytes], { type: "image/png" }),
-        width: 2048,
-        height: 1536
+        width: canvasW,
+        height: canvasH
       };
     }),
     editStateIdx: stateCount - 1,
     result: {
-      blob: new Blob([writeWebpHeader(new Uint8Array(stateSize), 2048, 1536)], {
+      blob: new Blob([writeWebpHeader(new Uint8Array(stateSize), canvasW, canvasH)], {
         type: "image/webp"
       }),
-      width: 2048,
-      height: 1536,
+      width: canvasW,
+      height: canvasH,
       showResult: true
     },
     thumbnailBlob: new Blob([writeJpegHeader(new Uint8Array(thumbSize), 96, 72)], {
       type: "image/jpeg"
     }),
-    imgInfo: "PNG · 2048×1536"
+    imgInfo: `PNG · ${canvasW}×${canvasH}`
   };
 
-  const archiveBlob = await serializeProjectArchive(session);
   if (!isSmoke) {
-    // Warmup deserialize
-    await deserializeProjectArchive(archiveBlob);
+    // Warmup serialize & deserialize
+    const warmupArchive = await serializeProjectArchive(session);
+    await deserializeProjectArchive(warmupArchive);
   }
+
+  let archiveBlob;
+  const serializeGapMs = await measureMaxTimerGapMs(async () => {
+    archiveBlob = await serializeProjectArchive(session);
+  });
+  recordResult(
+    isSmoke
+      ? "serializeProjectArchive (smoke .kroma)"
+      : "serializeProjectArchive (large .kroma, 8 MiB patch)",
+    serializeGapMs,
+    50
+  );
 
   const deserializeGapMs = await measureMaxTimerGapMs(async () => {
     const restored = await deserializeProjectArchive(archiveBlob);
@@ -296,11 +325,15 @@ async function runZipAndArchiveYieldBenchmarks() {
     if (restored.schemaVersion !== SESSION_SCHEMA_VERSION) {
       throw new Error(`Expected schemaVersion ${SESSION_SCHEMA_VERSION}, got ${restored.schemaVersion}`);
     }
+    const restoredPatch = restored.document.mask.commands[strokeCount];
+    if (!restoredPatch || restoredPatch.kind !== "patch" || restoredPatch.data.byteLength !== patchSize) {
+      throw new Error(`Expected restored mask patch of ${patchSize} bytes`);
+    }
   });
   recordResult(
     isSmoke
       ? "deserializeProjectArchive (smoke .kroma)"
-      : "deserializeProjectArchive (large .kroma)",
+      : "deserializeProjectArchive (large .kroma, 8 MiB patch)",
     deserializeGapMs,
     50
   );

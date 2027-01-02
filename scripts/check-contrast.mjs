@@ -95,6 +95,56 @@ function findBatchCardOffOpacityViolations(source, definedTokens) {
   return violations;
 }
 
+function findDuplicateColorDeclarations(source) {
+  const cleaned = stripComments(source);
+  const violations = [];
+  const ruleRegex = /([^{}]+)\{([^{}]*)\}/g;
+  const targetProps = new Set(["color", "background", "background-color"]);
+  const progressiveFallbackRegex =
+    /(?:^|[\s,(])(?:color-mix|oklch|oklab|lab|lch|hwb|light-dark)\(|(?:^|\s)-(?:webkit|moz)-/i;
+
+  for (const match of cleaned.matchAll(ruleRegex)) {
+    const rawSelector = match[1];
+    const declarations = match[2];
+    const trimmedSelector = rawSelector.trim().replace(/\s+/g, " ");
+    const braceIndex = match[0].indexOf("{");
+    const declBlockStart = match.index + braceIndex + 1;
+    const seen = new Map();
+
+    let offset = 0;
+    for (const part of declarations.split(";")) {
+      const partStart = declBlockStart + offset;
+      offset += part.length + 1;
+      const propMatch = part.match(/^\s*([a-z-]+)\s*:\s*([\s\S]+?)\s*$/i);
+      if (!propMatch) continue;
+      const prop = propMatch[1].toLowerCase();
+      if (!targetProps.has(prop)) continue;
+      const value = propMatch[2].trim();
+      const leadingWs = part.length - part.trimStart().length;
+      const declLine = cleaned.slice(0, partStart + leadingWs).split("\n").length;
+
+      if (seen.has(prop)) {
+        const previous = seen.get(prop);
+        // Allow intentional progressive-enhancement fallback pairs (e.g. legacy color then color-mix/oklch)
+        if (!progressiveFallbackRegex.test(previous.value) && progressiveFallbackRegex.test(value)) {
+          seen.set(prop, { line: declLine, value });
+          continue;
+        }
+        violations.push({
+          line: declLine,
+          previousLine: previous.line,
+          selector: trimmedSelector,
+          property: prop,
+          previousValue: previous.value,
+          value,
+        });
+      }
+      seen.set(prop, { line: declLine, value });
+    }
+  }
+  return violations;
+}
+
 function hexToRgb(hex) {
   const clean = hex.replace(/^#/, "");
   if (!/^[0-9a-f]{6}$/i.test(clean)) {
@@ -219,6 +269,8 @@ const checks = [
   { label: ".generate-bundle-list (--text-muted on --surface-card)", fg: "--text-muted", bg: "--surface-card", min: 4.5 },
   { label: ".generate-bundle-cache (--text-secondary on --surface-card)", fg: "--text-secondary", bg: "--surface-card", min: 4.5 },
   { label: ".generate-error-text (--status-error-text on --surface-card)", fg: "--status-error-text", bg: "--surface-card", min: 4.5 },
+  { label: ".gen-shortcut-badge (--text-on-accent on --surface-accent-badge over --accent-primary)", fg: "--text-on-accent", bg: "--surface-accent-badge", bgBase: "--accent-primary", min: 4.5 },
+  { label: ".gen-shortcut-badge:hover (--text-on-accent on --surface-accent-badge over --accent-primary-hover)", fg: "--text-on-accent", bg: "--surface-accent-badge", bgBase: "--accent-primary-hover", min: 4.5 },
 
   // Overlay controls (.overlay-*) & Collage Workspace (.collage-*) contrast
   { label: ".overlay-layer-name (--text-primary on --surface-input)", fg: "--text-primary", bg: "--surface-input", min: 4.5 },
@@ -231,71 +283,102 @@ const checks = [
   { label: ".collage-empty-dropzone border (--border-control vs --surface-card)", fg: "--border-control", bg: "--surface-card", min: 3.0 },
 ];
 
-let failures = 0;
+export {
+  checks,
+  compositeHexOver,
+  contrastRatio,
+  findBatchCardOffOpacityViolations,
+  findDuplicateColorDeclarations,
+  findRawHexOutsideRoot,
+  findUndefinedTokenRefs,
+  parseRootTokens,
+  stripComments,
+};
 
-// 1. Audit undefined var(--...) references across src/style.css
-const undefinedRefs = findUndefinedTokenRefs(css, tokens);
-if (undefinedRefs.length > 0) {
-  for (const ref of undefinedRefs) {
-    console.error(`FAIL  src/style.css:${ref.line} references undefined CSS token "${ref.token}"`);
-    failures++;
-  }
-} else {
-  console.log("PASS  All CSS var(--...) references resolve to :root tokens.");
-}
+function runAudit() {
+  let failures = 0;
 
-// 2. Audit raw hex color literals outside :root blocks
-const rawHexes = findRawHexOutsideRoot(css);
-if (rawHexes.length > 0) {
-  for (const finding of rawHexes) {
-    console.error(`FAIL  src/style.css:${finding.line} contains raw hex literal "${finding.value}" outside :root`);
-    failures++;
+  // 1. Audit undefined var(--...) references across src/style.css
+  const undefinedRefs = findUndefinedTokenRefs(css, tokens);
+  if (undefinedRefs.length > 0) {
+    for (const ref of undefinedRefs) {
+      console.error(`FAIL  src/style.css:${ref.line} references undefined CSS token "${ref.token}"`);
+      failures++;
+    }
+  } else {
+    console.log("PASS  All CSS var(--...) references resolve to :root tokens.");
   }
-} else {
-  console.log("PASS  Zero raw hex color literals outside :root.");
-}
 
-// 3. Audit .batch-card-off rules for container/descendant opacity below 1
-const batchCardOffOpacityViolations = findBatchCardOffOpacityViolations(css, tokens);
-if (batchCardOffOpacityViolations.length > 0) {
-  for (const violation of batchCardOffOpacityViolations) {
-    console.error(
-      `FAIL  src/style.css:${violation.line} "${violation.selector}" sets opacity "${violation.value}" (< 1), which dims text/controls below WCAG contrast thresholds`
-    );
-    failures++;
+  // 2. Audit raw hex color literals outside :root blocks
+  const rawHexes = findRawHexOutsideRoot(css);
+  if (rawHexes.length > 0) {
+    for (const finding of rawHexes) {
+      console.error(`FAIL  src/style.css:${finding.line} contains raw hex literal "${finding.value}" outside :root`);
+      failures++;
+    }
+  } else {
+    console.log("PASS  Zero raw hex color literals outside :root.");
   }
-} else {
-  console.log("PASS  Zero .batch-card-off rules reduce opacity below 1.");
-}
 
-// 4. Audit WCAG contrast ratios for token pairs
-for (const check of checks) {
-  const fgHex = tokens[check.fg];
-  let bgHex = tokens[check.bg];
-  if (!fgHex || !bgHex) {
-    console.error(`FAIL  Missing token(s) for ${check.label}: ${check.fg}=${fgHex}, ${check.bg}=${bgHex}`);
-    failures++;
-    continue;
+  // 3. Audit .batch-card-off rules for container/descendant opacity below 1
+  const batchCardOffOpacityViolations = findBatchCardOffOpacityViolations(css, tokens);
+  if (batchCardOffOpacityViolations.length > 0) {
+    for (const violation of batchCardOffOpacityViolations) {
+      console.error(
+        `FAIL  src/style.css:${violation.line} "${violation.selector}" sets opacity "${violation.value}" (< 1), which dims text/controls below WCAG contrast thresholds`
+      );
+      failures++;
+    }
+  } else {
+    console.log("PASS  Zero .batch-card-off rules reduce opacity below 1.");
   }
-  if (check.bgBase) {
-    const baseHex = tokens[check.bgBase];
-    if (!baseHex) {
-      console.error(`FAIL  Missing base token for ${check.label}: ${check.bgBase}=${baseHex}`);
+
+  // 4. Audit CSS rules for duplicate color/background declarations
+  const duplicateColorDecls = findDuplicateColorDeclarations(css);
+  if (duplicateColorDecls.length > 0) {
+    for (const violation of duplicateColorDecls) {
+      console.error(
+        `FAIL  src/style.css:${violation.line} "${violation.selector}" duplicates "${violation.property}" ("${violation.previousValue}" at line ${violation.previousLine} overridden by "${violation.value}")`
+      );
+      failures++;
+    }
+  } else {
+    console.log("PASS  Zero duplicate color/background declarations in CSS rules.");
+  }
+
+  // 5. Audit WCAG contrast ratios for token pairs
+  for (const check of checks) {
+    const fgHex = tokens[check.fg];
+    let bgHex = tokens[check.bg];
+    if (!fgHex || !bgHex) {
+      console.error(`FAIL  Missing token(s) for ${check.label}: ${check.fg}=${fgHex}, ${check.bg}=${bgHex}`);
       failures++;
       continue;
     }
-    bgHex = compositeHexOver(bgHex, baseHex);
+    if (check.bgBase) {
+      const baseHex = tokens[check.bgBase];
+      if (!baseHex) {
+        console.error(`FAIL  Missing base token for ${check.label}: ${check.bgBase}=${baseHex}`);
+        failures++;
+        continue;
+      }
+      bgHex = compositeHexOver(bgHex, baseHex);
+    }
+    const ratio = contrastRatio(fgHex, bgHex);
+    const passed = ratio >= check.min;
+    const status = passed ? "PASS" : "FAIL";
+    console.log(`${status}  ${ratio.toFixed(2)}:1 (min ${check.min.toFixed(1)}:1)  ${check.label} [${fgHex} / ${bgHex}]`);
+    if (!passed) failures++;
   }
-  const ratio = contrastRatio(fgHex, bgHex);
-  const passed = ratio >= check.min;
-  const status = passed ? "PASS" : "FAIL";
-  console.log(`${status}  ${ratio.toFixed(2)}:1 (min ${check.min.toFixed(1)}:1)  ${check.label} [${fgHex} / ${bgHex}]`);
-  if (!passed) failures++;
+
+  if (failures > 0) {
+    console.error(`\nContrast check failed with ${failures} violation(s).`);
+    process.exit(1);
+  }
+
+  console.log(`\nAll ${checks.length} WCAG contrast checks and token integrity audits passed.`);
 }
 
-if (failures > 0) {
-  console.error(`\nContrast check failed with ${failures} violation(s).`);
-  process.exit(1);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  runAudit();
 }
-
-console.log(`\nAll ${checks.length} WCAG contrast checks and token integrity audits passed.`);

@@ -17,6 +17,7 @@ export interface PopoverKeyEventLike {
 
 export interface HandlePopoverKeyDownOptions {
   trigger?: FocusableElementLike | null;
+  fallbackTrigger?: FocusableElementLike | null;
   onDismiss: () => void;
   onBeforeEscape?: () => boolean;
 }
@@ -30,13 +31,14 @@ export interface UsePopoverDismissOptions {
   open: boolean;
   containerRef: RefObject<HTMLElement | null>;
   triggerRef: RefObject<HTMLElement | null>;
+  fallbackTriggerRef?: RefObject<HTMLElement | null>;
   onDismiss: () => void;
   onBeforeEscape?: () => boolean;
 }
 
 export function handlePopoverKeyDown(
   event: PopoverKeyEventLike,
-  { trigger, onDismiss, onBeforeEscape }: HandlePopoverKeyDownOptions
+  { trigger, fallbackTrigger, onDismiss, onBeforeEscape }: HandlePopoverKeyDownOptions
 ): boolean {
   if (event.key !== "Escape") return false;
   event.preventDefault();
@@ -47,7 +49,7 @@ export function handlePopoverKeyDown(
   }
 
   onDismiss();
-  resolveReturnFocusTarget(trigger)?.focus();
+  resolveReturnFocusTarget(trigger, fallbackTrigger)?.focus();
   return true;
 }
 
@@ -65,6 +67,7 @@ export function usePopoverDismiss({
   open,
   containerRef,
   triggerRef,
+  fallbackTriggerRef,
   onDismiss,
   onBeforeEscape
 }: UsePopoverDismissOptions): void {
@@ -81,6 +84,7 @@ export function usePopoverDismiss({
     const onKeyDown = (event: KeyboardEvent) => {
       handlePopoverKeyDown(event, {
         trigger: triggerRef.current,
+        fallbackTrigger: fallbackTriggerRef?.current,
         onDismiss,
         onBeforeEscape
       });
@@ -92,5 +96,5 @@ export function usePopoverDismiss({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, containerRef, triggerRef, onDismiss, onBeforeEscape]);
+  }, [open, containerRef, triggerRef, fallbackTriggerRef, onDismiss, onBeforeEscape]);
 }

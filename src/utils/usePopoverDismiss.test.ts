@@ -111,6 +111,23 @@ describe("handlePopoverKeyDown", () => {
     expect(handlePopoverKeyDown(createKeyEvent("Escape"), { trigger: null, onDismiss })).toBe(true);
     expect(onDismiss).toHaveBeenCalledTimes(3);
   });
+
+  it("restores focus to fallbackTrigger when trigger is hidden or unavailable", () => {
+    const hiddenTrigger = createMockTrigger({ hidden: true });
+    const fallbackTrigger = createMockTrigger();
+    const onDismiss = vi.fn<() => void>();
+
+    expect(
+      handlePopoverKeyDown(createKeyEvent("Escape"), {
+        trigger: hiddenTrigger,
+        fallbackTrigger,
+        onDismiss
+      })
+    ).toBe(true);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(hiddenTrigger.focus).not.toHaveBeenCalled();
+    expect(fallbackTrigger.focus).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("handlePopoverOutsidePointerDown", () => {

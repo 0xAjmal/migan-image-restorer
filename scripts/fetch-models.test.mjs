@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -94,5 +94,44 @@ describe("fetchModels", () => {
 
     await expect(fetchModels({ manifestPath, outDir, fetchImpl })).rejects.toThrow(/HTTP 404/);
     await expect(stat(path.join(outDir, "missing.onnx"))).rejects.toThrow();
+  });
+
+  it("skips remoteOnly models without fetching and deletes any stale local file", async () => {
+    const dir = await makeTempDir();
+    const payload = Buffer.from("bundled-model-payload");
+    const digest = createHash("sha256").update(payload).digest("hex");
+
+    const manifestPath = path.join(dir, "manifest.json");
+    const outDir = path.join(dir, "public", "models");
+    await mkdir(outDir, { recursive: true });
+    const stalePath = path.join(outDir, "remote-only.onnx");
+    await writeFile(stalePath, Buffer.from("stale-local-copy"));
+
+    await writeFile(
+      manifestPath,
+      JSON.stringify({
+        remoteModel: {
+          localFile: "remote-only.onnx",
+          url: "https://example.com/remote-only.onnx",
+          sha256: "b".repeat(64),
+          remoteOnly: true
+        },
+        bundledModel: {
+          localFile: "bundled.onnx",
+          url: "https://example.com/bundled.onnx",
+          sha256: digest
+        }
+      })
+    );
+
+    const fetchImpl = vi.fn(async () => new Response(payload, { status: 200 }));
+
+    await fetchModels({ manifestPath, outDir, fetchImpl });
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledWith("https://example.com/bundled.onnx");
+    await expect(stat(stalePath)).rejects.toThrow();
+    const written = await readFile(path.join(outDir, "bundled.onnx"));
+    expect(written.equals(payload)).toBe(true);
   });
 });
