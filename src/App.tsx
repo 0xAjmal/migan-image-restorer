@@ -536,10 +536,14 @@ import {
   type SegmentPromptPoint
 } from "./utils/segmentMask";
 import {
+  canvasToRadialLocal,
   drawLinearGradientOverlay,
   drawRadialGradientOverlay,
   hitTestLinearGradientHandle,
   hitTestRadialGradientHandle,
+  MIN_RADIAL_RADIUS,
+  normalizeRotationDeg,
+  resolveRadialGeometry,
   type EditMaskTool,
   type LinearGradientSpec,
   type LinearHandleTarget,
@@ -7274,15 +7278,21 @@ export default function App() {
 
     if (editRadialGradientRef.current) {
       const rg = editRadialGradientRef.current;
+      const geom = resolveRadialGeometry(rg);
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
       const res = applyRadialGradientToCanvas(
         bctx,
         canvases.base.width,
         canvases.base.height,
         rg.center,
-        rg.radius,
-        rg.feather,
-        Boolean(rg.inverted)
+        Math.max(geom.rx, geom.ry),
+        geom.feather,
+        Boolean(rg.inverted),
+        {
+          radiusX: geom.rx,
+          radiusY: geom.ry,
+          rotationDeg: geom.rotationDeg
+        }
       );
       editMaskProxyBaseSyncedRef.current = false;
       syncEditMaskOutput(0, res.nextBounds);
@@ -7374,9 +7384,14 @@ export default function App() {
             lastLinear = { start: cmd.start, end: cmd.end, inverted: Boolean(cmd.inverted) };
             lastRadial = null;
           } else if (cmd.kind === "radialGradient") {
+            const rx = Math.max(MIN_RADIAL_RADIUS, cmd.radiusX ?? cmd.radius);
+            const ry = Math.max(MIN_RADIAL_RADIUS, cmd.radiusY ?? cmd.radius);
             lastRadial = {
               center: cmd.center,
-              radius: cmd.radius,
+              radius: Math.max(rx, ry),
+              radiusX: rx,
+              radiusY: ry,
+              rotationDeg: normalizeRotationDeg(cmd.rotationDeg ?? 0),
               feather: cmd.feather,
               inverted: Boolean(cmd.inverted)
             };
@@ -7555,7 +7570,12 @@ export default function App() {
             nextRad.center,
             nextRad.radius,
             nextRad.feather,
-            Boolean(nextRad.inverted)
+            Boolean(nextRad.inverted),
+            {
+              radiusX: nextRad.radiusX,
+              radiusY: nextRad.radiusY,
+              rotationDeg: nextRad.rotationDeg
+            }
           );
           editMaskBoundsRef.current = res.nativeBounds;
           setHasEditMask(Boolean(res.nativeBounds));
@@ -7631,10 +7651,14 @@ export default function App() {
     editMaskFeatherCommittedRef.current = val;
     if (editRadialGradientRef.current) {
       const rg = editRadialGradientRef.current;
+      const geom = resolveRadialGeometry(rg);
       pushEditMaskCommand({
         kind: "radialGradient",
         center: rg.center,
-        radius: rg.radius,
+        radius: Math.max(geom.rx, geom.ry),
+        radiusX: geom.rx,
+        radiusY: geom.ry,
+        rotationDeg: geom.rotationDeg,
         feather: val,
         inverted: Boolean(rg.inverted)
       });
@@ -7651,6 +7675,53 @@ export default function App() {
       pushEditMaskCommand({ kind: "feather", radius: val });
     }
   }, [flushPendingEditMaskFullResCommit, pushEditMaskCommand]);
+
+  const resetEditRadialRotation = useCallback(() => {
+    const cur = editRadialGradientRef.current;
+    const img = imageCanvas.current;
+    if (!cur || !img || img.width <= 0 || img.height <= 0) return;
+    const geom = resolveRadialGeometry(cur);
+    if (Math.abs(geom.rotationDeg) < 1e-4) return;
+    const nextRad: RadialGradientSpec = {
+      ...cur,
+      radius: Math.max(geom.rx, geom.ry),
+      radiusX: geom.rx,
+      radiusY: geom.ry,
+      rotationDeg: 0
+    };
+    editRadialGradientRef.current = nextRad;
+    setEditRadialGradient(nextRad);
+    const canvases = ensureEditMaskCanvases(img.width, img.height);
+    if (!canvases) return;
+    const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
+    const res = applyRadialGradientToCanvas(
+      bctx,
+      canvases.base.width,
+      canvases.base.height,
+      nextRad.center,
+      nextRad.radius,
+      nextRad.feather,
+      Boolean(nextRad.inverted),
+      {
+        radiusX: geom.rx,
+        radiusY: geom.ry,
+        rotationDeg: 0
+      }
+    );
+    pushEditMaskCommand({
+      kind: "radialGradient",
+      center: nextRad.center,
+      radius: nextRad.radius,
+      radiusX: geom.rx,
+      radiusY: geom.ry,
+      rotationDeg: 0,
+      feather: nextRad.feather,
+      inverted: Boolean(nextRad.inverted)
+    });
+    editMaskProxyBaseSyncedRef.current = false;
+    editMaskFullResDirtyRef.current = false;
+    syncEditMaskOutput(0, res.nextBounds);
+  }, [ensureEditMaskCanvases, pushEditMaskCommand, syncEditMaskOutput]);
 
   const showEditMaskOverlay =
     workspace === "edit" &&
@@ -10046,14 +10117,18 @@ export default function App() {
       if (editMaskTool === "radial") {
         const hit = hitTestRadialGradientHandle(p, editRadialGradientRef.current, renderedScale);
         if (hit && editRadialGradientRef.current) {
+          const geom = resolveRadialGeometry(editRadialGradientRef.current);
           editMaskDragRef.current = {
             kind: "radial",
             target: hit,
             startPt: p,
             origGrad: {
               center: { ...editRadialGradientRef.current.center },
-              radius: editRadialGradientRef.current.radius,
-              feather: editRadialGradientRef.current.feather,
+              radius: Math.max(geom.rx, geom.ry),
+              radiusX: geom.rx,
+              radiusY: geom.ry,
+              rotationDeg: geom.rotationDeg,
+              feather: geom.feather,
               inverted: Boolean(editRadialGradientRef.current.inverted)
             }
           };
@@ -10061,7 +10136,10 @@ export default function App() {
         } else {
           const initial: RadialGradientSpec = {
             center: p,
-            radius: 4,
+            radius: MIN_RADIAL_RADIUS,
+            radiusX: MIN_RADIAL_RADIUS,
+            radiusY: MIN_RADIAL_RADIUS,
+            rotationDeg: 0,
             feather: editMaskFeatherRef.current,
             inverted: false
           };
@@ -10732,25 +10810,86 @@ export default function App() {
       if (editMaskTool === "radial") {
         const drag = editMaskDragRef.current;
         if (!drag || drag.kind !== "radial" || !drag.origGrad) return;
+        const orig = drag.origGrad;
+        const geom = resolveRadialGeometry(orig);
+        const localPt = canvasToRadialLocal(p, orig.center, geom.rotationRad);
         let nextGrad: RadialGradientSpec;
-        if (drag.target === "create" || drag.target === "radius") {
-          const r = Math.max(4, Math.hypot(p.x - drag.origGrad.center.x, p.y - drag.origGrad.center.y));
-          nextGrad = { ...drag.origGrad, radius: r };
+
+        if (drag.target === "create") {
+          if (e.shiftKey) {
+            const r = Math.max(MIN_RADIAL_RADIUS, Math.hypot(p.x - orig.center.x, p.y - orig.center.y));
+            nextGrad = { ...orig, radius: r, radiusX: r, radiusY: r, rotationDeg: 0 };
+          } else {
+            const rx = Math.max(MIN_RADIAL_RADIUS, Math.abs(p.x - orig.center.x));
+            const ry = Math.max(MIN_RADIAL_RADIUS, Math.abs(p.y - orig.center.y));
+            nextGrad = { ...orig, radius: Math.max(rx, ry), radiusX: rx, radiusY: ry, rotationDeg: 0 };
+          }
+        } else if (drag.target === "axis-left" || drag.target === "axis-right") {
+          const nextRx = Math.max(MIN_RADIAL_RADIUS, Math.abs(localPt.x));
+          const nextRy = e.shiftKey ? nextRx : geom.ry;
+          nextGrad = {
+            ...orig,
+            radius: Math.max(nextRx, nextRy),
+            radiusX: nextRx,
+            radiusY: nextRy
+          };
+        } else if (drag.target === "axis-top" || drag.target === "axis-bottom") {
+          const nextRy = Math.max(MIN_RADIAL_RADIUS, Math.abs(localPt.y));
+          const nextRx = e.shiftKey ? nextRy : geom.rx;
+          nextGrad = {
+            ...orig,
+            radius: Math.max(nextRx, nextRy),
+            radiusX: nextRx,
+            radiusY: nextRy
+          };
+        } else if (drag.target === "radius") {
+          if (e.shiftKey) {
+            const r = Math.max(MIN_RADIAL_RADIUS, Math.hypot(localPt.x, localPt.y));
+            nextGrad = { ...orig, radius: r, radiusX: r, radiusY: r };
+          } else {
+            const startLocal = canvasToRadialLocal(drag.startPt, orig.center, geom.rotationRad);
+            const startK = Math.max(0.05, Math.hypot(startLocal.x / geom.rx, startLocal.y / geom.ry));
+            const curK = Math.hypot(localPt.x / geom.rx, localPt.y / geom.ry);
+            const scale = curK / startK;
+            const nextRx = Math.max(MIN_RADIAL_RADIUS, geom.rx * scale);
+            const nextRy = Math.max(MIN_RADIAL_RADIUS, geom.ry * scale);
+            nextGrad = {
+              ...orig,
+              radius: Math.max(nextRx, nextRy),
+              radiusX: nextRx,
+              radiusY: nextRy
+            };
+          }
         } else if (drag.target === "center") {
           const dx = p.x - drag.startPt.x;
           const dy = p.y - drag.startPt.y;
           nextGrad = {
-            ...drag.origGrad,
-            center: { x: drag.origGrad.center.x + dx, y: drag.origGrad.center.y + dy }
+            ...orig,
+            center: { x: orig.center.x + dx, y: orig.center.y + dy }
+          };
+        } else if (drag.target === "rotate") {
+          const startAngle = Math.atan2(drag.startPt.y - orig.center.y, drag.startPt.x - orig.center.x);
+          const curAngle = Math.atan2(p.y - orig.center.y, p.x - orig.center.x);
+          const deltaDeg = ((curAngle - startAngle) * 180) / Math.PI;
+          let nextDeg = normalizeRotationDeg(geom.rotationDeg + deltaDeg);
+          if (e.shiftKey) {
+            nextDeg = normalizeRotationDeg(Math.round(nextDeg / 15) * 15);
+          }
+          nextGrad = {
+            ...orig,
+            rotationDeg: nextDeg
           };
         } else {
-          // Dragging outer feather ring updates radial feather span & slider in sync
-          const dist = Math.hypot(p.x - drag.origGrad.center.x, p.y - drag.origGrad.center.y);
-          const nextFeather = Math.max(0, Math.min(100, Math.round(dist - drag.origGrad.radius)));
+          // Dragging outer feather pin/ring updates radial feather span & slider in sync
+          const dist = Math.hypot(localPt.x, localPt.y);
+          const k = Math.hypot(localPt.x / geom.rx, localPt.y / geom.ry);
+          const innerRayR = k > 1e-6 ? dist / k : Math.min(geom.rx, geom.ry);
+          const nextFeather = Math.max(0, Math.min(100, Math.round(dist - innerRayR)));
           editMaskFeatherRef.current = nextFeather;
           setEditMaskFeather(nextFeather);
-          nextGrad = { ...drag.origGrad, feather: nextFeather };
+          nextGrad = { ...orig, feather: nextFeather };
         }
+
         editRadialGradientRef.current = nextGrad;
         setEditRadialGradient(nextGrad);
         editMaskFullResDirtyRef.current = true;
@@ -10772,7 +10911,12 @@ export default function App() {
               cur.center,
               cur.radius,
               cur.feather,
-              Boolean(cur.inverted)
+              Boolean(cur.inverted),
+              {
+                radiusX: cur.radiusX,
+                radiusY: cur.radiusY,
+                rotationDeg: cur.rotationDeg
+              }
             );
             editMaskBoundsRef.current = res.nativeBounds;
             setHasEditMask(Boolean(res.nativeBounds));
@@ -11139,24 +11283,33 @@ export default function App() {
         editMaskDragRef.current = null;
         const cur = editRadialGradientRef.current;
         if (drag && cur && canvases) {
+          const geom = resolveRadialGeometry(cur);
           const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
           const res = applyRadialGradientToCanvas(
             bctx,
             canvases.base.width,
             canvases.base.height,
             cur.center,
-            cur.radius,
-            cur.feather,
-            Boolean(cur.inverted)
+            Math.max(geom.rx, geom.ry),
+            geom.feather,
+            Boolean(cur.inverted),
+            {
+              radiusX: geom.rx,
+              radiusY: geom.ry,
+              rotationDeg: geom.rotationDeg
+            }
           );
           pushEditMaskCommand({
             kind: "radialGradient",
             center: cur.center,
-            radius: cur.radius,
-            feather: cur.feather,
+            radius: Math.max(geom.rx, geom.ry),
+            radiusX: geom.rx,
+            radiusY: geom.ry,
+            rotationDeg: geom.rotationDeg,
+            feather: geom.feather,
             inverted: Boolean(cur.inverted)
           });
-          editMaskFeatherCommittedRef.current = cur.feather;
+          editMaskFeatherCommittedRef.current = geom.feather;
           editMaskProxyBaseSyncedRef.current = false;
           editMaskFullResDirtyRef.current = false;
           syncEditMaskOutput(0, res.nextBounds);
@@ -17044,6 +17197,8 @@ export default function App() {
                     ? "EDIT · SIDE-BY-SIDE"
                     : workspace === "cutout"
                     ? "CUTOUT · PREVIEW"
+                    : canEditMask && editMaskTool
+                    ? `${getWorkspaceTabLabel(workspace).toUpperCase()} · ${editMaskTool.toUpperCase()}`
                     : `${getWorkspaceTabLabel(workspace).toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool === "dustScratch" ? "DUST & SCRATCHES" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
@@ -19744,6 +19899,29 @@ export default function App() {
                                 onBlur={commitEditMaskFeather}
                               />
                             </label>
+
+                            {editMaskTool === "radial" && (() => {
+                              const rawDeg = editRadialGradient?.rotationDeg ?? 0;
+                              const roundedDeg = Math.round(rawDeg);
+                              const displayDeg = Object.is(roundedDeg, -0) ? 0 : roundedDeg;
+                              const isRotated = Math.abs(rawDeg) >= 0.01;
+                              return (
+                                <div className="local-mask-angle-row" aria-label="Radial mask rotation angle">
+                                  <span className="local-mask-angle-label">Angle</span>
+                                  <span className={`local-mask-angle-value ${isRotated ? "changed" : ""}`}>
+                                    {displayDeg}&deg;
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="local-mask-btn local-mask-angle-reset"
+                                    disabled={!fileName || busy || !editRadialGradient || !isRotated}
+                                    onClick={resetEditRadialRotation}
+                                  >
+                                    Reset
+                                  </button>
+                                </div>
+                              );
+                            })()}
 
                             <div className="local-mask-actions">
                               <button
