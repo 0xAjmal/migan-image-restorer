@@ -375,8 +375,51 @@ describe("GenerateWorkspace initial layout", () => {
     expect(html).toContain(">Choose PNG</button>");
     expect(html).not.toContain('data-testid="generate-import-banner"');
     expect(html).not.toContain('data-testid="generate-drop-overlay"');
+    expect(html).not.toContain(">Unload Model</button>");
     // Never renders hardcoded "Cached locally" before Cache Storage confirms all files
     expect(html).not.toContain("Cached locally");
+  });
+
+  it("renders Clear History button and SAVED LOCALLY indicator in Session History header", () => {
+    const history = makeBatchHistory(4, "batch-4", 418201);
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={history}
+        initialVariations={4}
+      />
+    );
+
+    expect(html).toContain("SESSION HISTORY (4) · SAVED LOCALLY");
+    expect(html).toContain(">Reuse Prompt &amp; Seed</button>");
+    expect(html).toContain(">Clear History</button>");
+    expect(html).not.toContain(">Unload Model</button>");
+    expect(html).not.toContain("Model warm in memory");
+  });
+
+  it("renders Unload Model button and Model warm in memory indicator when a model session is loaded", () => {
+    const history = makeBatchHistory(4, "batch-4", 418201);
+    const html = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        initialHistory={history}
+        initialVariations={4}
+        initialModelLoaded={true}
+      />
+    );
+
+    expect(html).toContain(">Unload Model</button>");
+    expect(html).toContain("Model warm in memory");
+  });
+
+  it("lazy-mounts GenerateWorkspace in App.tsx and keeps it mounted with display: none and inert across tab switches", () => {
+    const appSrc = readFileSync(resolve(__dirname, "../App.tsx"), "utf8");
+    expect(appSrc).toContain("const [generateVisited, setGenerateVisited] = useState<boolean>");
+    expect(appSrc).toContain('{(generateVisited || workspace === "generate") && (');
+    expect(appSrc).toContain('style={{ display: workspace === "generate" ? "contents" : "none" }}');
+    expect(appSrc).toContain('inert={workspace !== "generate" || showProjectsDrawer}');
   });
 
   it("renders live uncached, partial, and cached MODEL BUNDLE states with per-file indicators and Download bundle action", () => {
