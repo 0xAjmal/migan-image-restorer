@@ -118,6 +118,86 @@ export function getBatchZipExportPlan(
   };
 }
 
+export interface BatchVisibleSelection {
+  visibleSelectedIds: string[];
+  visibleSelectedCount: number;
+  allVisibleSelected: boolean;
+  someVisibleSelected: boolean;
+  includableSelectedIds: string[];
+  skippableSelectedIds: string[];
+}
+
+export function pruneBatchSelection(
+  selectedIds: readonly string[],
+  validIds: ReadonlySet<string>
+): string[] {
+  let changed = false;
+  const seen = new Set<string>();
+  const next: string[] = [];
+  for (const id of selectedIds) {
+    if (!validIds.has(id) || seen.has(id)) {
+      changed = true;
+      continue;
+    }
+    seen.add(id);
+    next.push(id);
+  }
+  return changed ? next : (selectedIds as string[]);
+}
+
+export function toggleBatchSelectionId(
+  selectedIds: readonly string[],
+  id: string
+): string[] {
+  if (selectedIds.includes(id)) {
+    return selectedIds.filter(existingId => existingId !== id);
+  }
+  return [...selectedIds, id];
+}
+
+export function toggleVisibleBatchSelection(
+  selectedIds: readonly string[],
+  visibleItems: readonly Pick<BatchQueueItem, "id">[]
+): string[] {
+  if (visibleItems.length === 0) return [];
+  const selectedSet = new Set(selectedIds);
+  const allVisibleSelected = visibleItems.every(item => selectedSet.has(item.id));
+  if (allVisibleSelected) {
+    return [];
+  }
+  return visibleItems.map(item => item.id);
+}
+
+export function computeVisibleBatchSelection(
+  visibleItems: readonly BatchQueueItem[],
+  selectedIds: readonly string[]
+): BatchVisibleSelection {
+  const selectedSet = new Set(selectedIds);
+  const visibleSelectedIds: string[] = [];
+  const includableSelectedIds: string[] = [];
+  const skippableSelectedIds: string[] = [];
+
+  for (const item of visibleItems) {
+    if (!selectedSet.has(item.id)) continue;
+    visibleSelectedIds.push(item.id);
+    if (isBatchItemIncluded(item)) {
+      skippableSelectedIds.push(item.id);
+    } else {
+      includableSelectedIds.push(item.id);
+    }
+  }
+
+  const visibleSelectedCount = visibleSelectedIds.length;
+  return {
+    visibleSelectedIds,
+    visibleSelectedCount,
+    allVisibleSelected: visibleItems.length > 0 && visibleSelectedCount === visibleItems.length,
+    someVisibleSelected: visibleSelectedCount > 0 && visibleSelectedCount < visibleItems.length,
+    includableSelectedIds,
+    skippableSelectedIds
+  };
+}
+
 export function restoreRemovedBatchItems(
   currentItems: readonly BatchQueueItem[],
   removedEntries: readonly BatchRemovedEntry[]

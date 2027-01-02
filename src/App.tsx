@@ -237,13 +237,18 @@ import {
 } from "./utils/healing";
 import {
   createLensBlurContext,
+  DEFAULT_LENS_BLUR_BRUSH_PARAMS,
   DEFAULT_LENS_BLUR_PARAMS,
   findForegroundFocusPoint,
   formatFocusDepthLabel,
+  hasNonZeroRefinement,
   LENS_BLUR_PROXY_MAX_EDGE,
   renderDepthMapPreview,
   sampleDepthAt,
-  type LensBlurContext
+  stampLensBlurRefinementDab,
+  stampLensBlurRefinementStroke,
+  type LensBlurContext,
+  type LensBlurTool
 } from "./utils/lensBlur";
 import { createCanvasTileReader, RetouchTileCache } from "./utils/retouchTileCache";
 import {
@@ -421,6 +426,7 @@ import {
   composeGeometryHomography,
   computeHorizonAngleDeg,
   createDefaultDewarpQuad,
+  hasLensCorrection,
   hitTestPerspectiveHandle,
   isAffineHomography,
   isDewarpQuadModified,
@@ -430,6 +436,7 @@ import {
   validateQuad,
   warpPerspectiveCanvas,
   type EdgeFillMode,
+  type LensCorrectionParams,
   type Matrix3x3,
   type PerspectiveCornerKey,
   type Quad,
@@ -477,6 +484,7 @@ import {
   BRUSH_SIZE_STEP,
   canTriggerExportShortcut,
   CUTOUT_BRUSH_MAX_SIZE,
+  cycleLiveEditCompareLayout,
   formatCharacterShortcutHint,
   formatEditHistoryTooltip,
   formatShortcutBarCombo,
@@ -488,6 +496,7 @@ import {
   loadSingleKeyShortcutMode,
   resolveBeforeAfterShortcut,
   resolveBrushShortcut,
+  resolveEditCompareShortcut,
   resolveHelpShortcut,
   resolveOverlayKeyboardAction,
   resolveToolShortcut,
@@ -495,8 +504,12 @@ import {
   resolveZoomShortcut,
   saveSingleKeyShortcutMode,
   resolveCropShortcut,
+  toggleBeforeEditCompareMode,
+  toggleLiveEditCompareMode,
   TOOL_SHORTCUT_KEYS,
+  type EditCompareMode,
   type EditorTool,
+  type LiveEditCompareMode,
   type SingleKeyShortcutMode,
   type UndoRedoDirection
 } from "./utils/keyboardShortcuts";
@@ -641,7 +654,7 @@ const DEFAULT_TONAL_RETOUCH_SETTINGS: TonalRetouchSettings = {
 function isTonalBrushTool(t: Tool): t is TonalBrushTool {
   return t === "dodge" || t === "burn" || t === "sponge";
 }
-type EditSection = "crop" | "resize" | "rotate" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
+type EditSection = "crop" | "resize" | "rotate" | "lens" | "color" | "text" | "overlay" | "frame" | "annotate" | "redact";
 type ProcRes = "2048" | "1024" | "4096";
 type CompareLayout = "slider" | "side";
 type ComparisonSource = "restore" | "expand" | "enhance" | "cutout" | "snapshot" | null;
@@ -1387,6 +1400,12 @@ export default function App() {
   >(null);
   const [verticalKeystone, setVerticalKeystone] = useState(0);
   const [horizontalKeystone, setHorizontalKeystone] = useState(0);
+  const [lensDistortion, setLensDistortion] = useState(0);
+  const [lensEdgeCurvature, setLensEdgeCurvature] = useState(0);
+  const [lensCaRedCyan, setLensCaRedCyan] = useState(0);
+  const [lensCaBlueYellow, setLensCaBlueYellow] = useState(0);
+  const [lensVignette, setLensVignette] = useState(0);
+  const [lensShowGrid, setLensShowGrid] = useState(false);
   const [edgeFill, setEdgeFill] = useState<EdgeFillMode>("auto-crop");
   const [horizonMode, setHorizonMode] = useState(false);
   const [horizonLine, setHorizonLine] = useState<{ start: Point; end: Point } | null>(null);
@@ -1432,6 +1451,7 @@ export default function App() {
     dstToSrc: Matrix3x3;
     outWidth: number;
     outHeight: number;
+    lens?: LensCorrectionParams;
     baseWidth: number;
     baseHeight: number;
     epoch: number;
@@ -1480,7 +1500,31 @@ export default function App() {
   const showPinnedHistogram = showEditColorChrome && !(activeEditSection === "color" && colorTab === "levels");
   const editInspScrollRef = useRef<HTMLDivElement | null>(null);
   const editSectionCardRefs = useRef<Partial<Record<EditSection, HTMLDivElement | null>>>({});
-  const [editShowBefore, setEditShowBefore] = useState(false);
+  const [editCompareMode, setEditCompareMode] = useState<EditCompareMode>("off");
+  const [editSplit, setEditSplit] = useState(50);
+  const editSlidingRef = useRef(false);
+  const lastLiveEditCompareRef = useRef<LiveEditCompareMode>("split");
+  const preBeforeEditCompareRef = useRef<Exclude<EditCompareMode, "before">>("off");
+  const editSideBeforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editShowBefore = editCompareMode === "before";
+
+  const selectEditCompareMode = useCallback((next: EditCompareMode) => {
+    setEditCompareMode(prev => {
+      if (next === "split" || next === "side") {
+        lastLiveEditCompareRef.current = next;
+        preBeforeEditCompareRef.current = next;
+      } else if (next === "off") {
+        preBeforeEditCompareRef.current = "off";
+      } else if (prev !== "before") {
+        preBeforeEditCompareRef.current = prev;
+      }
+      return next;
+    });
+  }, []);
+
+  const exitEditBeforeMode = useCallback(() => {
+    setEditCompareMode(mode => (mode === "before" ? "off" : mode));
+  }, []);
   const [eyedropperTarget, setEyedropperTarget] = useState<EyedropperTarget>(null);
   const [customPresets, setCustomPresets] = useState<ColorPreset[]>(() => loadCustomPresets());
   const [presetEditorMode, setPresetEditorMode] = useState<"save" | "rename" | null>(null);
@@ -1691,6 +1735,14 @@ export default function App() {
   const [lensBlurBokehBoost, setLensBlurBokehBoost] = useState(DEFAULT_LENS_BLUR_PARAMS.bokehBoostPct);
   const [lensBlurShowDepthMap, setLensBlurShowDepthMap] = useState(false);
   const [lensBlurFocusPoint, setLensBlurFocusPoint] = useState<{ x: number; y: number } | null>(null);
+  const [lensBlurTool, setLensBlurTool] = useState<LensBlurTool>("rack");
+  const [lensBlurBrushAmount, setLensBlurBrushAmount] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.amountPct);
+  const [lensBlurBrushSize, setLensBlurBrushSize] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.sizePx);
+  const [lensBlurBrushFeather, setLensBlurBrushFeather] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.featherPct);
+  const [lensBlurBrushFlow, setLensBlurBrushFlow] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.flowPct);
+  const [lensBlurAutoMask, setLensBlurAutoMask] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.autoMask);
+  const [lensBlurHasRefinements, setLensBlurHasRefinements] = useState(false);
+  const [lensBlurRefineVersion, setLensBlurRefineVersion] = useState(0);
   const [depthMapReady, setDepthMapReady] = useState(false);
   const depthMapRef = useRef<{
     depth: Float32Array;
@@ -1698,6 +1750,8 @@ export default function App() {
     height: number;
     imageVersion: number;
   } | null>(null);
+  const lensBlurRefineMaskRef = useRef<Float32Array | null>(null);
+  const lensBlurLastBrushPtRef = useRef<{ x: number; y: number } | null>(null);
   const lensBlurProxyRef = useRef<{
     rgba: Uint8ClampedArray;
     width: number;
@@ -1857,6 +1911,7 @@ export default function App() {
   const [progress, setProgress] = useState<number | null>(null);
   const [inferenceError, setInferenceError] = useState<InferenceErrorState | null>(null);
   const [modelCacheRefreshToken, setModelCacheRefreshToken] = useState(0);
+  const [generateCacheRefreshToken, setGenerateCacheRefreshToken] = useState(0);
   const [prefetchingModel, setPrefetchingModel] = useState(false);
 
   const [showResult, setShowResult] = useState(false);
@@ -2094,11 +2149,16 @@ export default function App() {
       lensBlurRafRef.current = null;
     }
     depthMapRef.current = null;
+    lensBlurRefineMaskRef.current = null;
+    lensBlurLastBrushPtRef.current = null;
     lensBlurProxyRef.current = null;
     lensBlurDraggingRef.current = false;
     setDepthMapReady(false);
     setLensBlurFocusPoint(null);
     setLensBlurShowDepthMap(false);
+    setLensBlurTool("rack");
+    setLensBlurHasRefinements(false);
+    setLensBlurRefineVersion(0);
     requestControllerRef.current?.postNotification({ type: "clearSegmentEmbedding" });
     if (maskWorkerRef.current) {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
@@ -2850,7 +2910,7 @@ export default function App() {
       disposePreviewContext();
       clearEditPreviewCanvas();
       setHistogram(null);
-      setEditShowBefore(false);
+      selectEditCompareMode("off");
       return;
     }
     const state = docStatesRef.current[docStateIdxRef.current];
@@ -2876,12 +2936,26 @@ export default function App() {
     };
   }, [workspace, showResult, fileName, docVersion, disposePreviewContext, clearEditPreviewCanvas]);
 
+  const resetLensDraft = useCallback(() => {
+    setLensDistortion(0);
+    setLensEdgeCurvature(0);
+    setLensCaRedCyan(0);
+    setLensCaBlueYellow(0);
+    setLensVignette(0);
+    setGeometryShowBefore(false);
+  }, []);
+
   const resetGeometryDraft = useCallback((keepModes = false) => {
     setStraightenDeg(0);
     setStraightenDraft("0");
     setPendingCardinalTransform(null);
     setVerticalKeystone(0);
     setHorizontalKeystone(0);
+    setLensDistortion(0);
+    setLensEdgeCurvature(0);
+    setLensCaRedCyan(0);
+    setLensCaBlueYellow(0);
+    setLensVignette(0);
     setHorizonLine(null);
     setGeometryShowBefore(false);
     setGeometryError(null);
@@ -2907,23 +2981,36 @@ export default function App() {
     geometryProxySourceRef.current = null;
   }, [fileName, docVersion, resetGeometryDraft]);
 
+  const lensParams = useMemo<LensCorrectionParams>(
+    () => ({
+      distortion: lensDistortion,
+      edgeCurvature: lensEdgeCurvature,
+      caRedCyan: lensCaRedCyan,
+      caBlueYellow: lensCaBlueYellow,
+      vignette: lensVignette
+    }),
+    [lensDistortion, lensEdgeCurvature, lensCaRedCyan, lensCaBlueYellow, lensVignette]
+  );
   const committedGeoCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? null;
   const hasModifiedDewarp =
     dewarpEnabled &&
     Boolean(committedGeoCanvas) &&
     isDewarpQuadModified(dewarpQuad, committedGeoCanvas!.width, committedGeoCanvas!.height);
-  const hasGeometryDraft =
+  const hasRotatePerspectiveDraft =
     Boolean(fileName) &&
     (Math.abs(straightenDeg) > 1e-6 ||
       Math.abs(verticalKeystone) > 1e-6 ||
       Math.abs(horizontalKeystone) > 1e-6 ||
       hasModifiedDewarp);
+  const hasLensDraft = Boolean(fileName) && hasLensCorrection(lensParams);
+  const hasGeometryDraft = hasRotatePerspectiveDraft || hasLensDraft;
+  const showLensAlignmentGrid = lensShowGrid && activeEditSection === "lens";
   const showGeometryOverlay =
     workspace === "edit" &&
     !showResult &&
     Boolean(fileName) &&
     !geometryShowBefore &&
-    (hasGeometryDraft || dewarpEnabled || horizonMode);
+    (hasGeometryDraft || dewarpEnabled || horizonMode || showLensAlignmentGrid);
 
   const getGeometryWorker = useCallback((): Worker => {
     if (!geometryWorkerRef.current) {
@@ -2978,6 +3065,7 @@ export default function App() {
       outHeight: number,
       requestId: number,
       recycleBuffer?: ArrayBuffer | null,
+      lens?: LensCorrectionParams,
       retried = false
     ): Promise<{ rgba: ArrayBuffer; width: number; height: number }> => {
       return new Promise((resolve, reject) => {
@@ -3006,6 +3094,7 @@ export default function App() {
                 outHeight,
                 retryId,
                 null,
+                lens,
                 true
               ).then(resolve, reject);
             } else {
@@ -3034,6 +3123,7 @@ export default function App() {
               dstToSrc,
               outWidth: outW,
               outHeight: outH,
+              ...(lens ? { lens } : {}),
               recycleBuffer: recycleBuffer!
             }
           : {
@@ -3043,7 +3133,8 @@ export default function App() {
               sourceKey,
               dstToSrc,
               outWidth: outW,
-              outHeight: outH
+              outHeight: outH,
+              ...(lens ? { lens } : {})
             };
         if (canRecycle) {
           worker.postMessage(payload, [recycleBuffer!]);
@@ -3134,7 +3225,8 @@ export default function App() {
         job.outWidth,
         job.outHeight,
         requestId,
-        passedRecycle
+        passedRecycle,
+        job.lens
       );
       if (job.epoch !== geometryPreviewEpochRef.current) {
         geometryPreviewRecycleBufRef.current = res.rgba;
@@ -3164,6 +3256,24 @@ export default function App() {
   }, [drawGeometryResultToPreview, getGeometryPreviewScratch, runGeometryWorkerWarp]);
 
   // Live preview of ALL Edit adjustments and Geometry transforms on a dedicated non-destructive preview canvas layer
+  const isEditSplitActive = workspace === "edit" && Boolean(fileName) && !showResult && editCompareMode === "split";
+  const isEditSideActive = workspace === "edit" && Boolean(fileName) && !showResult && editCompareMode === "side";
+
+  useEffect(() => {
+    if (!isEditSideActive) return;
+    const beforeEl = editSideBeforeCanvasRef.current;
+    const src = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!beforeEl || !src || src.width <= 0 || src.height <= 0) return;
+    if (beforeEl.width !== src.width || beforeEl.height !== src.height) {
+      beforeEl.width = src.width;
+      beforeEl.height = src.height;
+    }
+    const ctx = beforeEl.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, beforeEl.width, beforeEl.height);
+    ctx.drawImage(src, 0, 0);
+  }, [isEditSideActive, docVersion, fileName]);
+
   useEffect(() => {
     if (workspace !== "edit" || showResult || !fileName) {
       cancelPreviewFrame();
@@ -3287,13 +3397,15 @@ export default function App() {
         const scaleX = sourceForGeo.width / Math.max(1, currentState.canvas.width);
         const scaleY = sourceForGeo.height / Math.max(1, currentState.canvas.height);
         const proxyQuad = dewarpEnabled && dewarpQuad ? scaleQuad(dewarpQuad, scaleX, scaleY) : null;
+        const activeLens = hasLensDraft ? lensParams : undefined;
         const composed = composeGeometryHomography(sourceForGeo.width, sourceForGeo.height, {
           straightenDeg,
           verticalKeystone,
           horizontalKeystone,
           dewarpEnabled,
           dewarpQuad: proxyQuad,
-          edgeFill
+          edgeFill,
+          lens: activeLens
         });
         if (!composed.valid) {
           setGeometryError(composed.error ?? "Invalid perspective corners.");
@@ -3301,7 +3413,7 @@ export default function App() {
         }
         setGeometryError(null);
 
-        const isPureAffine = isAffineHomography(composed.srcToDst);
+        const isPureAffine = isAffineHomography(composed.srcToDst) && !activeLens;
         if (isPureAffine || typeof Worker === "undefined") {
           // Cancel any stale projective worker preview before painting synchronously
           geometryPreviewEpochRef.current += 1;
@@ -3313,7 +3425,8 @@ export default function App() {
             composed.outHeight,
             {
               srcToDst: composed.srcToDst,
-              scratch: getGeometryPreviewScratch()
+              scratch: getGeometryPreviewScratch(),
+              lens: activeLens
             }
           );
           drawGeometryResultToPreview(
@@ -3325,13 +3438,14 @@ export default function App() {
           return;
         }
 
-        // Projective preview: coalesce in single-flight geometry worker
+        // Projective or optical lens preview: coalesce in single-flight geometry worker
         pendingGeometryPreviewRef.current = {
           sourceCanvas: sourceForGeo,
           sourceKey: geoSourceKey,
           dstToSrc: composed.dstToSrc,
           outWidth: composed.outWidth,
           outHeight: composed.outHeight,
+          lens: activeLens,
           baseWidth: currentState.canvas.width,
           baseHeight: currentState.canvas.height,
           epoch: geometryPreviewEpochRef.current
@@ -3359,6 +3473,8 @@ export default function App() {
     editMaskVersion,
     editShowBefore,
     hasGeometryDraft,
+    hasLensDraft,
+    lensParams,
     geometryShowBefore,
     straightenDeg,
     verticalKeystone,
@@ -3996,6 +4112,7 @@ export default function App() {
     const resetViewportHoldState = () => {
       resetSpacePan();
       slidingRef.current = false;
+      editSlidingRef.current = false;
       setHoldingOriginal(false);
       setAltDown(false);
     };
@@ -4335,9 +4452,41 @@ export default function App() {
           if (showResult) {
             setHoldingOriginal(v => !v);
           } else {
-            setEditShowBefore(v => !v);
+            setEditCompareMode(prev => {
+              if (prev !== "before") {
+                preBeforeEditCompareRef.current = prev;
+              }
+              return toggleBeforeEditCompareMode(prev, preBeforeEditCompareRef.current);
+            });
           }
           return;
+        }
+        if (workspace === "edit" && Boolean(fileName) && !busy && !showResult) {
+          const editCompareAction = resolveEditCompareShortcut(e, singleKeyShortcutMode);
+          if (editCompareAction) {
+            e.preventDefault();
+            if (e.repeat) return;
+            if (editCompareAction === "toggle-live") {
+              setEditCompareMode(prev => {
+                const next = toggleLiveEditCompareMode(prev, lastLiveEditCompareRef.current);
+                if (next === "split" || next === "side") {
+                  lastLiveEditCompareRef.current = next;
+                  preBeforeEditCompareRef.current = next;
+                } else if (next === "off") {
+                  preBeforeEditCompareRef.current = "off";
+                }
+                return next;
+              });
+            } else {
+              setEditCompareMode(prev => {
+                const next = cycleLiveEditCompareLayout(prev);
+                lastLiveEditCompareRef.current = next;
+                preBeforeEditCompareRef.current = next;
+                return next;
+              });
+            }
+            return;
+          }
         }
         if (workspace === "restore" && Boolean(fileName) && !busy && !showResult) {
           const nextTool = resolveToolShortcut(e, singleKeyShortcutMode);
@@ -4595,6 +4744,7 @@ export default function App() {
         }
         panningRef.current = false;
         slidingRef.current = false;
+        editSlidingRef.current = false;
 
         const [p1, p2] = Array.from(activeTouchPointersRef.current.values());
         const { distance, midpoint } = getTouchMetrics(p1, p2, getStageCenter());
@@ -5136,7 +5286,7 @@ export default function App() {
       cancelPreviewFrame();
       clearEditPreviewCanvas();
       setAdj(DEFAULT_ADJUSTMENTS);
-      setEditShowBefore(false);
+      selectEditCompareMode("off");
       setEyedropperTarget(null);
     }
     if (cropMode || cropRect) {
@@ -5189,7 +5339,7 @@ export default function App() {
         const out = applyCanvasAdjustments(state.canvas, adj, mask);
         pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
         setAdj(DEFAULT_ADJUSTMENTS);
-        setEditShowBefore(false);
+        selectEditCompareMode("off");
         setEyedropperTarget(null);
       }
     }
@@ -6192,7 +6342,47 @@ export default function App() {
     Boolean(fileName) &&
     depthMapReady;
 
+  const isLensBlurBrushActive = isLensBlurOverlayActive && lensBlurTool !== "rack";
+
   const hasLensBlurPreview = isLensBlurOverlayActive;
+
+  const ensureLensBlurProxy = useCallback(() => {
+    const baseCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!baseCanvas) return null;
+    const imgVer = sourceImageVersionRef.current;
+    let proxy = lensBlurProxyRef.current;
+    if (!proxy || proxy.imageVersion !== imgVer) {
+      const longest = Math.max(baseCanvas.width, baseCanvas.height);
+      const scale = longest > LENS_BLUR_PROXY_MAX_EDGE ? LENS_BLUR_PROXY_MAX_EDGE / longest : 1;
+      const pw = Math.max(1, Math.round(baseCanvas.width * scale));
+      const ph = Math.max(1, Math.round(baseCanvas.height * scale));
+      const tmp = document.createElement("canvas");
+      tmp.width = pw;
+      tmp.height = ph;
+      const tctx = tmp.getContext("2d", { willReadFrequently: true });
+      if (!tctx) return null;
+      tctx.drawImage(baseCanvas, 0, 0, pw, ph);
+      proxy = {
+        rgba: tctx.getImageData(0, 0, pw, ph).data,
+        width: pw,
+        height: ph,
+        imageVersion: imgVer,
+        context: createLensBlurContext(),
+        outputImageData: null
+      };
+      lensBlurProxyRef.current = proxy;
+    }
+    return proxy;
+  }, []);
+
+  const clearLensBlurRefinements = useCallback(() => {
+    const mask = lensBlurRefineMaskRef.current;
+    if (mask) {
+      mask.fill(0);
+    }
+    setLensBlurHasRefinements(false);
+    setLensBlurRefineVersion(v => v + 1);
+  }, []);
 
   useEffect(() => {
     if (!hasLensBlurPreview) {
@@ -6218,33 +6408,11 @@ export default function App() {
     lensBlurRafRef.current = requestAnimationFrame(() => {
       lensBlurRafRef.current = null;
       const depthSnap = depthMapRef.current;
-      const baseCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
       const currentPreview = previewCanvas.current;
-      if (!depthSnap || !baseCanvas || !currentPreview) return;
+      if (!depthSnap || !currentPreview) return;
 
-      const imgVer = sourceImageVersionRef.current;
-      let proxy = lensBlurProxyRef.current;
-      if (!proxy || proxy.imageVersion !== imgVer) {
-        const longest = Math.max(baseCanvas.width, baseCanvas.height);
-        const scale = longest > LENS_BLUR_PROXY_MAX_EDGE ? LENS_BLUR_PROXY_MAX_EDGE / longest : 1;
-        const pw = Math.max(1, Math.round(baseCanvas.width * scale));
-        const ph = Math.max(1, Math.round(baseCanvas.height * scale));
-        const tmp = document.createElement("canvas");
-        tmp.width = pw;
-        tmp.height = ph;
-        const tctx = tmp.getContext("2d", { willReadFrequently: true });
-        if (!tctx) return;
-        tctx.drawImage(baseCanvas, 0, 0, pw, ph);
-        proxy = {
-          rgba: tctx.getImageData(0, 0, pw, ph).data,
-          width: pw,
-          height: ph,
-          imageVersion: imgVer,
-          context: createLensBlurContext(),
-          outputImageData: null
-        };
-        lensBlurProxyRef.current = proxy;
-      }
+      const proxy = ensureLensBlurProxy();
+      if (!proxy) return;
 
       if (currentPreview.width !== proxy.width || currentPreview.height !== proxy.height) {
         currentPreview.width = proxy.width;
@@ -6253,13 +6421,19 @@ export default function App() {
       const pctx = currentPreview.getContext("2d");
       if (!pctx) return;
 
+      const refineMask = lensBlurRefineMaskRef.current;
       if (lensBlurShowDepthMap) {
         const outRgba = renderDepthMapPreview(
           depthSnap.depth,
           depthSnap.width,
           depthSnap.height,
           proxy.width,
-          proxy.height
+          proxy.height,
+          {
+            focusDepthPct: lensBlurFocusDepth,
+            focusRangePct: lensBlurFocusRange
+          },
+          refineMask
         );
         pctx.putImageData(new ImageData(outRgba, proxy.width, proxy.height), 0, 0);
       } else {
@@ -6275,7 +6449,9 @@ export default function App() {
             focusDepthPct: lensBlurFocusDepth,
             focusRangePct: lensBlurFocusRange,
             bokehBoostPct: lensBlurBokehBoost
-          }
+          },
+          undefined,
+          refineMask
         );
         if (!proxy.outputImageData || proxy.outputImageData.data !== outRgba) {
           proxy.outputImageData = new ImageData(outRgba, proxy.width, proxy.height);
@@ -6299,6 +6475,8 @@ export default function App() {
     lensBlurFocusRange,
     lensBlurBokehBoost,
     lensBlurShowDepthMap,
+    lensBlurRefineVersion,
+    ensureLensBlurProxy,
     clearEditPreviewCanvas
   ]);
 
@@ -6581,7 +6759,9 @@ export default function App() {
       });
     } else if (isLensBlurOverlayActive) {
       paintOverlay(null, (ctx, cw, ch) => {
-        drawLensBlurOverlay(ctx, cw, ch, lensBlurFocusPoint, lensBlurFocusDepth);
+        if (lensBlurTool === "rack") {
+          drawLensBlurOverlay(ctx, cw, ch, lensBlurFocusPoint, lensBlurFocusDepth);
+        }
       });
     } else if (workspace === "enhance" && !showResult && fileName) {
       paintOverlay(null);
@@ -6589,6 +6769,7 @@ export default function App() {
   }, [
     isFacePickerOverlayActive,
     isLensBlurOverlayActive,
+    lensBlurTool,
     lensBlurFocusPoint,
     lensBlurFocusDepth,
     workspace,
@@ -6739,6 +6920,32 @@ export default function App() {
         ctx.strokeStyle = "#0b0f15";
         ctx.stroke();
       }
+    } else if (showLensAlignmentGrid) {
+      // Fine rectilinear alignment grid for optical lens distortion calibration
+      const cols = Math.max(6, Math.min(16, Math.round(cw / 72)));
+      const rows = Math.max(6, Math.min(16, Math.round(ch / 72)));
+      ctx.strokeStyle = gridColor;
+      ctx.lineWidth = Math.max(0.75, invScale);
+      ctx.beginPath();
+      for (let i = 1; i < cols; i++) {
+        const gx = (cw * i) / cols;
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, ch);
+      }
+      for (let j = 1; j < rows; j++) {
+        const gy = (ch * j) / rows;
+        ctx.moveTo(0, gy);
+        ctx.lineTo(cw, gy);
+      }
+      ctx.stroke();
+
+      ctx.strokeStyle = crossColor;
+      ctx.beginPath();
+      ctx.moveTo(cw / 2, 0);
+      ctx.lineTo(cw / 2, ch);
+      ctx.moveTo(0, ch / 2);
+      ctx.lineTo(cw, ch / 2);
+      ctx.stroke();
     } else if (hasGeometryDraft || horizonMode) {
       // Alignment grid over the canvas during live straighten/keystone/horizon leveling
       ctx.strokeStyle = gridColor;
@@ -7476,6 +7683,7 @@ export default function App() {
     editShowBefore,
     paintEditMaskOverlay,
     hasGeometryDraft,
+    showLensAlignmentGrid,
     dewarpEnabled,
     dewarpQuad,
     horizonMode,
@@ -8393,6 +8601,7 @@ export default function App() {
     tool,
     cutoutActive: cutoutActive && cutoutInteractionMode === "brush",
     editMaskTool: canEditMask ? editMaskTool : null,
+    lensBlurBrushActive: isLensBlurBrushActive,
     hasImage: Boolean(fileName),
     busy,
     showResult,
@@ -8422,6 +8631,7 @@ export default function App() {
       tool,
       cutoutActive: cutoutActive && cutoutInteractionMode === "brush",
       editMaskTool: canEditMask ? editMaskTool : null,
+      lensBlurBrushActive: isLensBlurBrushActive,
       hasImage: Boolean(fileName),
       busy,
       showResult,
@@ -8441,7 +8651,9 @@ export default function App() {
         ? cutoutBrushSize
         : canEditMask
           ? editMaskBrushSize
-          : brush;
+          : isLensBlurBrushActive
+            ? lensBlurBrushSize
+            : brush;
     const canvasRect = canvas.getBoundingClientRect();
     const diameter = computeBrushCursorDiameter(activeBrushSize, canvas.width, canvasRect.width);
     if (diameter <= 0) {
@@ -8457,7 +8669,7 @@ export default function App() {
     ring.style.height = `${diameter}px`;
     ring.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
     ring.style.display = "block";
-  }, [activeBrushSize, altDown, brush, busy, canEditMask, cutoutActive, cutoutBrushSize, cutoutInteractionMode, editMaskBrushSize, editMaskTool, fileName, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
+  }, [altDown, brush, busy, canEditMask, cutoutActive, cutoutBrushSize, cutoutInteractionMode, editMaskBrushSize, editMaskTool, fileName, isLensBlurBrushActive, lensBlurBrushSize, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
 
   syncBrushCursorRef.current = syncBrushCursor;
 
@@ -9149,7 +9361,7 @@ export default function App() {
         );
         setActiveEditSection("color");
         setAdj(a => ({ ...a, temperature, tint }));
-        setEditShowBefore(false);
+        exitEditBeforeMode();
         setMessage(
           `White balance calibrated from canvas (Temp ${formatSignedValue(temperature)}, Tint ${formatSignedValue(tint)}).`
         );
@@ -9295,7 +9507,7 @@ export default function App() {
             intensity: prev.lut ? prev.lut.intensity : 100
           }
         }));
-        setEditShowBefore(false);
+        exitEditBeforeMode();
       }
 
       setMessage(
@@ -9381,7 +9593,7 @@ export default function App() {
       setLutCacheVersion(v => v + 1);
       if (result.importedPresets.length > 0) {
         setAdj(sanitizeAdjustments(result.importedPresets[0].adjustments));
-        setEditShowBefore(false);
+        exitEditBeforeMode();
       }
       const missingNote =
         result.missingLutIds.length > 0
@@ -9468,11 +9680,47 @@ export default function App() {
       } catch {
         // Ignore capture errors on synthetic events
       }
-      setLensBlurFocusPoint({ x: normX, y: normY });
       const cached = depthMapRef.current;
-      if (cached) {
-        const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
-        setLensBlurFocusDepth(Math.round(sampled * 100));
+      if (lensBlurTool === "rack") {
+        setLensBlurFocusPoint({ x: normX, y: normY });
+        if (cached) {
+          const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
+          setLensBlurFocusDepth(Math.round(sampled * 100));
+        }
+      } else if (cached) {
+        let mask = lensBlurRefineMaskRef.current;
+        if (!mask || mask.length !== cached.width * cached.height) {
+          mask = new Float32Array(cached.width * cached.height);
+          lensBlurRefineMaskRef.current = mask;
+        }
+        const proxy = lensBlurAutoMask ? ensureLensBlurProxy() : null;
+        lensBlurLastBrushPtRef.current = { x: normX, y: normY };
+        const changed = stampLensBlurRefinementDab(
+          mask,
+          cached.width,
+          cached.height,
+          cw,
+          ch,
+          normX,
+          normY,
+          lensBlurTool,
+          {
+            amountPct: lensBlurBrushAmount,
+            sizePx: lensBlurBrushSize,
+            featherPct: lensBlurBrushFeather,
+            flowPct: lensBlurBrushFlow,
+            autoMask: lensBlurAutoMask
+          },
+          proxy?.rgba,
+          proxy?.width,
+          proxy?.height
+        );
+        if (changed) {
+          if (lensBlurTool !== "erase") {
+            setLensBlurHasRefinements(true);
+          }
+          setLensBlurRefineVersion(v => v + 1);
+        }
       }
       return;
     }
@@ -10057,11 +10305,50 @@ export default function App() {
       const ch = Math.max(1, maskCanvas.current.height);
       const normX = Math.max(0, Math.min(1, p.x / cw));
       const normY = Math.max(0, Math.min(1, p.y / ch));
-      setLensBlurFocusPoint({ x: normX, y: normY });
       const cached = depthMapRef.current;
-      if (cached) {
-        const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
-        setLensBlurFocusDepth(Math.round(sampled * 100));
+      if (lensBlurTool === "rack") {
+        setLensBlurFocusPoint({ x: normX, y: normY });
+        if (cached) {
+          const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
+          setLensBlurFocusDepth(Math.round(sampled * 100));
+        }
+      } else if (cached) {
+        let mask = lensBlurRefineMaskRef.current;
+        if (!mask || mask.length !== cached.width * cached.height) {
+          mask = new Float32Array(cached.width * cached.height);
+          lensBlurRefineMaskRef.current = mask;
+        }
+        const prevPt = lensBlurLastBrushPtRef.current ?? { x: normX, y: normY };
+        const proxy = lensBlurAutoMask ? ensureLensBlurProxy() : null;
+        const changed = stampLensBlurRefinementStroke(
+          mask,
+          cached.width,
+          cached.height,
+          cw,
+          ch,
+          prevPt.x,
+          prevPt.y,
+          normX,
+          normY,
+          lensBlurTool,
+          {
+            amountPct: lensBlurBrushAmount,
+            sizePx: lensBlurBrushSize,
+            featherPct: lensBlurBrushFeather,
+            flowPct: lensBlurBrushFlow,
+            autoMask: lensBlurAutoMask
+          },
+          proxy?.rgba,
+          proxy?.width,
+          proxy?.height
+        );
+        lensBlurLastBrushPtRef.current = { x: normX, y: normY };
+        if (changed) {
+          if (lensBlurTool !== "erase") {
+            setLensBlurHasRefinements(true);
+          }
+          setLensBlurRefineVersion(v => v + 1);
+        }
       }
       return;
     }
@@ -10744,6 +11031,10 @@ export default function App() {
   function endPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (lensBlurDraggingRef.current) {
       lensBlurDraggingRef.current = false;
+      lensBlurLastBrushPtRef.current = null;
+      if (lensBlurTool === "erase") {
+        setLensBlurHasRefinements(hasNonZeroRefinement(lensBlurRefineMaskRef.current));
+      }
       return;
     }
     if (activeDrawingPointerIdRef.current === e.pointerId) {
@@ -11317,7 +11608,7 @@ export default function App() {
     setPendingSwitch(null);
     if (draft.kind === "color") {
       setAdj(DEFAULT_ADJUSTMENTS);
-      setEditShowBefore(false);
+      selectEditCompareMode("off");
     }
     switchWorkspace(targetTab);
   }
@@ -11358,7 +11649,7 @@ export default function App() {
 
     setEyedropperTarget(null);
     setPresetEditorMode(null);
-    if (nextTab !== "edit") setEditShowBefore(false);
+    if (nextTab !== "edit") selectEditCompareMode("off");
 
     cancelPreviewFrame();
     clearEditPreviewCanvas();
@@ -11675,13 +11966,15 @@ export default function App() {
     const base = getCommittedCanvas();
     if (!base || !hasGeometryDraft || busy) return false;
 
+    const activeLens = hasLensDraft ? lensParams : undefined;
     const composed = composeGeometryHomography(base.width, base.height, {
       straightenDeg,
       verticalKeystone,
       horizontalKeystone,
       dewarpEnabled,
       dewarpQuad,
-      edgeFill
+      edgeFill,
+      lens: activeLens
     });
     if (!composed.valid) {
       setGeometryError(composed.error ?? "Invalid perspective corners.");
@@ -11696,20 +11989,20 @@ export default function App() {
     let warped: HTMLCanvasElement;
     let setBusyForWarp = false;
 
-    if (isAffineHomography(composed.srcToDst) || typeof Worker === "undefined") {
+    if ((isAffineHomography(composed.srcToDst) && !activeLens) || typeof Worker === "undefined") {
       warped = warpPerspectiveCanvas(
         base,
         composed.dstToSrc,
         composed.outWidth,
         composed.outHeight,
-        { srcToDst: composed.srcToDst }
+        { srcToDst: composed.srcToDst, lens: activeLens }
       );
     } else {
       setBusyForWarp = true;
       setBusy(true);
       setStatus("loading");
       setProgress(null);
-      setMessage("Applying geometry transform…");
+      setMessage(activeLens ? "Applying lens correction…" : "Applying geometry transform…");
       try {
         const applyKey = `apply:${sourceImageVersionRef.current}:${base.width}x${base.height}`;
         const reqId = ++geometryReqIdRef.current;
@@ -11720,7 +12013,9 @@ export default function App() {
           composed.dstToSrc,
           composed.outWidth,
           composed.outHeight,
-          reqId
+          reqId,
+          null,
+          activeLens
         );
         if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) {
           setBusy(false);
@@ -11754,6 +12049,9 @@ export default function App() {
     }
     if (hasModifiedDewarp) {
       parts.push("4-Corner Dewarp");
+    }
+    if (hasLensDraft) {
+      parts.push("Lens correction");
     }
     const opLabel = parts.length > 0 ? parts.join(" + ") : "Geometry transform";
 
@@ -11918,7 +12216,7 @@ export default function App() {
       temperature: auto.temperature,
       tint: auto.tint
     }));
-    setEditShowBefore(false);
+    exitEditBeforeMode();
     setEyedropperTarget(null);
     setMessage("Auto tone & white balance applied. Refine in Levels or Basic, then click Apply.");
   }
@@ -11934,7 +12232,7 @@ export default function App() {
     const out = applyCanvasAdjustments(state.canvas, adj, activeEditMask);
     pushDocumentState(out, { id: String(Date.now()), kind: "enhance", label: "Color/Tone adjustments", scale: 1 });
     setAdj(DEFAULT_ADJUSTMENTS);
-    setEditShowBefore(false);
+    selectEditCompareMode("off");
     setEyedropperTarget(null);
     setEditMaskTool(null);
     setMessage("Adjustments applied to working image.");
@@ -12521,6 +12819,7 @@ export default function App() {
     }
 
     setModelCacheRefreshToken(t => t + 1);
+    setGenerateCacheRefreshToken(t => t + 1);
     if (announce) {
       const label = modelKey ? MODEL_CATALOG[modelKey]?.name ?? modelKey : "All cached AI models";
       setMessage(modelKey ? `Cleared ${label} from local model cache.` : `${label} cleared from local cache.`);
@@ -12574,6 +12873,7 @@ export default function App() {
       if (!options?.suppressCacheRefresh) {
         setModelCacheRefreshToken(t => t + 1);
       }
+      setGenerateCacheRefreshToken(t => t + 1);
       setStatus("ready");
       setMessage(`Cached ${modelName} for offline use.`);
       return sizeBytes;
@@ -12585,6 +12885,7 @@ export default function App() {
         setStatus("error");
         setMessage(err instanceof Error ? err.message : `Failed to download ${modelName}.`);
       }
+      setGenerateCacheRefreshToken(t => t + 1);
       throw err;
     } finally {
       setProgress(null);
@@ -13410,6 +13711,7 @@ export default function App() {
     });
     if (removedEntries.length === 0) return;
     clearBatchRemoveUndo(true);
+    batchItemsRef.current = remaining;
     setBatchItems(remaining);
     const nextUndo = {
       id: ++batchUndoIdRef.current,
@@ -13442,13 +13744,7 @@ export default function App() {
   }
 
   function removeBatchItem(id: string) {
-    removedBatchIdsRef.current.add(id);
-    setBatchItems(prev => {
-      const target = prev.find(item => item.id === id);
-      if (target?.thumbnailUrl) URL.revokeObjectURL(target.thumbnailUrl);
-      if (target?.outputThumbnailUrl) URL.revokeObjectURL(target.outputThumbnailUrl);
-      return prev.filter(item => item.id !== id);
-    });
+    removeSelectedBatchItems([id]);
   }
 
   function clearBatchQueue() {
@@ -14140,6 +14436,10 @@ export default function App() {
           height: res.height,
           imageVersion: startImageVersion
         };
+        lensBlurRefineMaskRef.current = new Float32Array(res.width * res.height);
+        lensBlurLastBrushPtRef.current = null;
+        setLensBlurHasRefinements(false);
+        setLensBlurRefineVersion(v => v + 1);
         const fg = findForegroundFocusPoint(depthArray, res.width, res.height);
         setLensBlurFocusPoint({ x: fg.x, y: fg.y });
         setLensBlurFocusDepth(Math.round(fg.depth * 100));
@@ -14177,6 +14477,17 @@ export default function App() {
       const h = source.height;
       const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
       const depthCopy = new Float32Array(cached.depth);
+      const activeRefine = lensBlurRefineMaskRef.current;
+      const refineCopy =
+        activeRefine &&
+        activeRefine.length === cached.width * cached.height &&
+        hasNonZeroRefinement(activeRefine)
+          ? new Float32Array(activeRefine)
+          : null;
+      const transferables: Transferable[] = [imgBuf, depthCopy.buffer];
+      if (refineCopy) {
+        transferables.push(refineCopy.buffer);
+      }
 
       await runSingleImageInference(
         activeDocId,
@@ -14200,9 +14511,10 @@ export default function App() {
               aperturePct: lensBlurAperture,
               focusDepthPct: lensBlurFocusDepth,
               focusRangePct: lensBlurFocusRange,
-              bokehBoostPct: lensBlurBokehBoost
+              bokehBoostPct: lensBlurBokehBoost,
+              ...(refineCopy ? { refineMask: refineCopy.buffer } : {})
             },
-            [imgBuf, depthCopy.buffer]
+            transferables
           );
           if (docIdRef.current !== activeDocId) return;
 
@@ -14813,6 +15125,15 @@ export default function App() {
     setSplit(Math.max(0, Math.min(100, pct)));
   }
 
+  function updateEditSplit(clientX: number) {
+    const canvas = imageCanvas.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    setEditSplit(Math.max(0, Math.min(100, pct)));
+  }
+
   function zoomToActualPixels() {
     if (showResult) {
       const preferredCanvas = compareLayout === "side" ? sideAfterCanvasRef.current : compareAfterCanvasRef.current;
@@ -14924,20 +15245,23 @@ export default function App() {
           )
         : base;
     if (hasGeometryPreview) {
+      const activeLens = hasLensDraft ? lensParams : undefined;
       const composed = composeGeometryHomography(output.width, output.height, {
         straightenDeg,
         verticalKeystone,
         horizontalKeystone,
         dewarpEnabled,
         dewarpQuad,
-        edgeFill
+        edgeFill,
+        lens: activeLens
       });
       if (composed.valid) {
         output = warpPerspectiveCanvas(
           output,
           composed.dstToSrc,
           composed.outWidth,
-          composed.outHeight
+          composed.outHeight,
+          { srcToDst: composed.srcToDst, lens: activeLens }
         );
       }
     }
@@ -14961,6 +15285,8 @@ export default function App() {
     dewarpEnabled,
     dewarpQuad,
     edgeFill,
+    hasLensDraft,
+    lensParams,
     redactRegions,
     redactStyle,
     redactStrength,
@@ -15737,6 +16063,14 @@ export default function App() {
               </b>{" "}
               Before / After (Edit / Compare)
             </span>
+            <span>
+              <b className={singleKeyShortcutMode === "off" ? "shortcut-key-off" : undefined}>
+                {singleKeyShortcutMode === "single"
+                  ? "Y / Shift+Y"
+                  : formatShortcutBarCombo("Y", singleKeyShortcutMode)}
+              </b>{" "}
+              Split / Side-by-side (Edit)
+            </span>
             <span><b>Space + Drag</b> Pan canvas</span>
             <span><b>Scroll</b> Zoom toward cursor</span>
           </div>
@@ -16480,6 +16814,14 @@ export default function App() {
           <GenerateWorkspace
             defaultEngine={engine}
             onModelChange={setActiveGenerateModel}
+            refreshToken={generateCacheRefreshToken}
+            externalBusy={anyBusy}
+            onDownloadModel={downloadModel}
+            onCancelDownload={cancelModelDownload}
+            onModelCacheUpdated={() => {
+              setModelCacheRefreshToken(t => t + 1);
+              setGenerateCacheRefreshToken(t => t + 1);
+            }}
             onHandoffToWorkspace={(file, targetTab) => {
               if (openImage(file, false, targetTab)) {
                 applyWorkspaceHandoffTarget(targetTab);
@@ -16503,34 +16845,81 @@ export default function App() {
                     ? "COMPARISON"
                     : eyedropperTarget
                     ? `${getWorkspaceTabLabel(workspace).toUpperCase()} · EYEDROPPER`
-                    : workspace === "edit" && editShowBefore
+                    : workspace === "edit" && editCompareMode === "before"
                     ? "EDIT · BEFORE"
+                    : workspace === "edit" && editCompareMode === "split"
+                    ? "EDIT · SPLIT"
+                    : workspace === "edit" && editCompareMode === "side"
+                    ? "EDIT · SIDE-BY-SIDE"
                     : workspace === "cutout"
                     ? "CUTOUT · PREVIEW"
                     : `${getWorkspaceTabLabel(workspace).toUpperCase()} · ${canPaint ? (tool === "colorRange" ? "COLOR RANGE" : tool === "dustScratch" ? "DUST & SCRATCHES" : tool.toUpperCase()) : canCrop ? (cropPanMode ? "CROP · PAN" : "CROP") : "PREVIEW"}`}
                 </span>
                 <div className="head-right">
                   {workspace === "edit" && fileName && !showResult && (() => {
+                    const liveToggleHint = formatCharacterShortcutHint("Y", singleKeyShortcutMode);
+                    const cycleLayoutHint = singleKeyShortcutMode === "single" ? "Shift+Y" : null;
                     const beforeAfterHint = formatCharacterShortcutHint("\\", singleKeyShortcutMode);
                     return (
-                      <button
-                        type="button"
-                        className={`subtle small-btn header-toggle-btn ${editShowBefore ? "active" : ""}`}
-                        aria-pressed={editShowBefore}
-                        onClick={() => setEditShowBefore(v => !v)}
-                        disabled={busy}
-                        title={
-                          beforeAfterHint
-                            ? `Toggle between original committed image and live preview (${beforeAfterHint})`
-                            : "Toggle between original committed image and live preview"
-                        }
-                      >
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                          <path d="M8 7h12m0 0-4-4m4 4-4 4m0 6H4m0 0 4 4m-4-4 4-4" />
-                        </svg>
-                        Before / After
-                        {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
-                      </button>
+                      <div className="zoom-pill" role="group" aria-label="Edit comparison mode">
+                        <button
+                          type="button"
+                          className={editCompareMode === "off" ? "active-mini" : ""}
+                          aria-pressed={editCompareMode === "off"}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => selectEditCompareMode("off")}
+                          disabled={busy}
+                          title="Single live preview"
+                        >
+                          Single
+                        </button>
+                        <button
+                          type="button"
+                          className={editCompareMode === "split" ? "active-mini" : ""}
+                          aria-pressed={editCompareMode === "split"}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => selectEditCompareMode("split")}
+                          disabled={busy}
+                          title={
+                            liveToggleHint
+                              ? `Live split-wipe comparison (${liveToggleHint})`
+                              : "Live split-wipe comparison"
+                          }
+                        >
+                          Split
+                        </button>
+                        <button
+                          type="button"
+                          className={editCompareMode === "side" ? "active-mini" : ""}
+                          aria-pressed={editCompareMode === "side"}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => selectEditCompareMode("side")}
+                          disabled={busy}
+                          title={
+                            cycleLayoutHint
+                              ? `Live side-by-side comparison (${cycleLayoutHint})`
+                              : "Live side-by-side comparison"
+                          }
+                        >
+                          Side-by-side
+                        </button>
+                        <button
+                          type="button"
+                          className={editCompareMode === "before" ? "active-mini" : ""}
+                          aria-pressed={editCompareMode === "before"}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => selectEditCompareMode("before")}
+                          disabled={busy}
+                          title={
+                            beforeAfterHint
+                              ? `Show full-frame original committed image (${beforeAfterHint})`
+                              : "Show full-frame original committed image"
+                          }
+                        >
+                          Before
+                          {beforeAfterHint && <kbd className="zoom-key-hint" aria-hidden="true">{beforeAfterHint}</kbd>}
+                        </button>
+                      </div>
                     );
                   })()}
                   {workspace === "cutout" && cutoutActive && !showResult && (
@@ -16666,7 +17055,7 @@ export default function App() {
                 }}
               >
                 <div
-                  className="canvas-viewport"
+                  className={`canvas-viewport${isEditSideActive ? " is-edit-side" : ""}`}
                   style={
                     {
                       transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
@@ -16675,22 +17064,40 @@ export default function App() {
                   }
                 >
                   <canvas ref={maskCanvas} hidden />
-                  <canvas
-                    ref={imageCanvas}
-                    className="base-canvas"
-                    style={{
-                      display: fileName && !showResult ? "block" : "none"
-                    }}
-                  />
-                  <canvas
-                    ref={previewCanvas}
-                    className="preview-canvas"
-                    style={{
-                      display: hasEditPreview || hasLensBlurPreview ? "block" : "none"
-                    }}
-                  />
-                  <canvas
-                    ref={overlayCanvas}
+                  <div
+                    className={`live-stage-grid${isEditSideActive ? " is-side-by-side" : ""}`}
+                    style={{ display: fileName && !showResult ? undefined : "none" }}
+                  >
+                    {isEditSideActive && (
+                      <div className="edit-side-pane edit-side-before">
+                        <canvas
+                          ref={editSideBeforeCanvasRef}
+                          className="base-canvas"
+                          role="img"
+                          aria-label="Before"
+                        />
+                        <span className="compare-tag left">BEFORE</span>
+                      </div>
+                    )}
+                    <div className={`live-canvas-pane${isEditSideActive ? " edit-side-pane edit-side-after" : ""}`}>
+                      <canvas
+                        ref={imageCanvas}
+                        className="base-canvas"
+                        style={{
+                          display: fileName && !showResult ? "block" : "none",
+                          clipPath: isEditSplitActive && hasEditPreview ? `inset(0 ${100 - editSplit}% 0 0)` : undefined
+                        }}
+                      />
+                      <canvas
+                        ref={previewCanvas}
+                        className="preview-canvas"
+                        style={{
+                          display: hasEditPreview || hasLensBlurPreview ? "block" : "none",
+                          clipPath: isEditSplitActive ? `inset(0 0 0 ${editSplit}%)` : undefined
+                        }}
+                      />
+                      <canvas
+                        ref={overlayCanvas}
                     className={`overlay-canvas ${
                       (eyedropperTarget || (isSourceRetouchTool && (pickingRetouchSource || altDown))) && !spaceDown
                         ? "eyedropper"
@@ -16723,7 +17130,7 @@ export default function App() {
                             ? 1
                             : 0,
                       cursor:
-                        isLensBlurOverlayActive && !spaceDown && !isHandPan
+                        isLensBlurOverlayActive && !isLensBlurBrushActive && !spaceDown && !isHandPan
                           ? "crosshair"
                           : isFacePickerOverlayActive && !spaceDown && !isHandPan && hoveredFaceId !== null
                             ? "pointer"
@@ -16923,6 +17330,59 @@ export default function App() {
                       </div>
                     );
                   })()}
+                  {isEditSplitActive && (() => {
+                    const dividerInteractive = !spaceDown && !isHandPan && !busy && !eyedropperTarget;
+                    return (
+                      <div className="edit-split-overlay" data-testid="edit-split-overlay">
+                        <span className="compare-tag left">BEFORE</span>
+                        <span className="compare-tag right">AFTER</span>
+                        <div
+                          className={`edit-split-divider${dividerInteractive ? "" : " passthrough"}`}
+                          data-testid="edit-split-divider"
+                          role="slider"
+                          tabIndex={0}
+                          aria-label="Before and after split position"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={Math.round(editSplit)}
+                          style={{ left: `${editSplit}%` }}
+                          onPointerDown={e => {
+                            if (e.button !== 0 || !dividerInteractive) return;
+                            e.stopPropagation();
+                            editSlidingRef.current = true;
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            updateEditSplit(e.clientX);
+                          }}
+                          onPointerMove={e => {
+                            if (!editSlidingRef.current) return;
+                            e.stopPropagation();
+                            updateEditSplit(e.clientX);
+                          }}
+                          onPointerUp={e => {
+                            if (!editSlidingRef.current) return;
+                            e.stopPropagation();
+                            editSlidingRef.current = false;
+                          }}
+                          onPointerCancel={() => { editSlidingRef.current = false; }}
+                          onLostPointerCapture={() => { editSlidingRef.current = false; }}
+                          onKeyDown={e => {
+                            if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const step = e.shiftKey ? 10 : 2;
+                              setEditSplit(v => Math.max(0, Math.min(100, v + (e.key === "ArrowRight" ? step : -step))));
+                            }
+                          }}
+                        >
+                          <div className="edit-split-line" aria-hidden="true" />
+                          <div className="compare-handle" aria-hidden="true">⇄</div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                  {isEditSideActive && <span className="compare-tag left">AFTER</span>}
+                    </div>
+                  </div>
                   {showResult && compareRevision > 0 && compareLayout === "slider" && (
                     <div
                       className={`compare-box ${holdingOriginal ? "holding-original" : ""}`}
@@ -17008,13 +17468,37 @@ export default function App() {
                 <div
                   ref={brushCursorRef}
                   className={`brush-cursor-ring ${
-                    (workspace === "cutout" ? cutoutBrushMode === "remove" : tool === "eraser")
+                    (workspace === "cutout"
+                      ? cutoutBrushMode === "remove"
+                      : isLensBlurBrushActive
+                        ? lensBlurTool === "erase"
+                        : tool === "eraser")
                       ? "eraser"
                       : "brush"
                   }`}
                   aria-hidden="true"
                   style={{ display: "none" }}
                 />
+                {isLensBlurOverlayActive && (
+                  <div
+                    className="depth-legend-pill"
+                    data-testid="depth-legend-pill"
+                    aria-label="Depth overlay legend"
+                  >
+                    <span className="depth-legend-item">
+                      <span className="depth-legend-dot near" aria-hidden="true" />
+                      Near
+                    </span>
+                    <span className="depth-legend-item">
+                      <span className="depth-legend-dot focus" aria-hidden="true" />
+                      In Focus
+                    </span>
+                    <span className="depth-legend-item">
+                      <span className="depth-legend-dot far" aria-hidden="true" />
+                      Far
+                    </span>
+                  </div>
+                )}
                 {workspace === "restore" &&
                   fileName &&
                   !showResult &&
@@ -18285,7 +18769,7 @@ export default function App() {
                   >
                     <span className="insp-title">
                       Rotate &amp; Perspective
-                      {hasGeometryDraft && <span className="edit-unsaved-dot" style={{ display: "inline-block", marginLeft: 6 }} aria-hidden="true" />}
+                      {hasRotatePerspectiveDraft && <span className="edit-unsaved-dot" style={{ display: "inline-block", marginLeft: 6 }} aria-hidden="true" />}
                     </span>
                     <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "rotate" ? "▾" : "▸"}</span>
                   </button>
@@ -18519,6 +19003,221 @@ export default function App() {
                   )}
                 </div>
 
+                <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.lens = el; }}>
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={activeEditSection === "lens"}
+                    onClick={() => toggleEditSection("lens")}
+                  >
+                    <span className="insp-title">
+                      Lens Correction
+                      {hasLensDraft && <span className="edit-unsaved-dot" style={{ display: "inline-block", marginLeft: 6 }} aria-hidden="true" />}
+                    </span>
+                    <span className="accordion-chevron" aria-hidden="true">{activeEditSection === "lens" ? "▾" : "▸"}</span>
+                  </button>
+                  {activeEditSection === "lens" && (
+                    <div className="accordion-body">
+                      <div className="lens-grid-toggle-row">
+                        <button
+                          type="button"
+                          className={`geo-toggle-btn lens-grid-toggle ${lensShowGrid ? "active" : ""}`}
+                          aria-pressed={lensShowGrid}
+                          disabled={!fileName || busy}
+                          onClick={() => setLensShowGrid(prev => !prev)}
+                        >
+                          Show Grid
+                        </button>
+                      </div>
+
+                      <label className="slider-field">
+                        <span title="Double-click to reset" onDoubleClick={() => setLensDistortion(0)}>
+                          Distortion
+                          <b className={lensDistortion !== 0 ? "changed" : ""}>{formatSignedValue(lensDistortion)}</b>
+                        </span>
+                        <input
+                          id="lens-distortion-slider"
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={lensDistortion}
+                          disabled={!fileName || busy}
+                          title="Double-click to reset"
+                          onChange={e => setLensDistortion(Number(e.target.value))}
+                          onDoubleClick={() => setLensDistortion(0)}
+                        />
+                      </label>
+
+                      <label className="slider-field">
+                        <span title="Double-click to reset" onDoubleClick={() => setLensEdgeCurvature(0)}>
+                          Edge Curvature
+                          <b className={lensEdgeCurvature !== 0 ? "changed" : ""}>{formatSignedValue(lensEdgeCurvature)}</b>
+                        </span>
+                        <input
+                          id="lens-curvature-slider"
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={lensEdgeCurvature}
+                          disabled={!fileName || busy}
+                          title="Double-click to reset"
+                          onChange={e => setLensEdgeCurvature(Number(e.target.value))}
+                          onDoubleClick={() => setLensEdgeCurvature(0)}
+                        />
+                      </label>
+
+                      <label className="slider-field">
+                        <span title="Double-click to reset" onDoubleClick={() => setLensCaRedCyan(0)}>
+                          Red / Cyan
+                          <b className={lensCaRedCyan !== 0 ? "changed" : ""}>{formatSignedValue(lensCaRedCyan)}</b>
+                        </span>
+                        <input
+                          id="lens-ca-red-cyan-slider"
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={lensCaRedCyan}
+                          disabled={!fileName || busy}
+                          title="Double-click to reset"
+                          onChange={e => setLensCaRedCyan(Number(e.target.value))}
+                          onDoubleClick={() => setLensCaRedCyan(0)}
+                        />
+                      </label>
+
+                      <label className="slider-field">
+                        <span title="Double-click to reset" onDoubleClick={() => setLensCaBlueYellow(0)}>
+                          Blue / Yellow
+                          <b className={lensCaBlueYellow !== 0 ? "changed" : ""}>{formatSignedValue(lensCaBlueYellow)}</b>
+                        </span>
+                        <input
+                          id="lens-ca-blue-yellow-slider"
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={lensCaBlueYellow}
+                          disabled={!fileName || busy}
+                          title="Double-click to reset"
+                          onChange={e => setLensCaBlueYellow(Number(e.target.value))}
+                          onDoubleClick={() => setLensCaBlueYellow(0)}
+                        />
+                      </label>
+
+                      <label className="slider-field">
+                        <span title="Double-click to reset" onDoubleClick={() => setLensVignette(0)}>
+                          Optical Vignette
+                          <b className={lensVignette !== 0 ? "changed" : ""}>{formatSignedValue(lensVignette)}</b>
+                        </span>
+                        <input
+                          id="lens-vignette-slider"
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={lensVignette}
+                          disabled={!fileName || busy}
+                          title="Double-click to reset"
+                          onChange={e => setLensVignette(Number(e.target.value))}
+                          onDoubleClick={() => setLensVignette(0)}
+                        />
+                      </label>
+
+                      <div className="slider-field">
+                        <span>Edge Fill</span>
+                        <div className="seg-toggle seg-toggle-3" role="group" aria-label="Lens Edge Fill mode">
+                          <button
+                            type="button"
+                            className={edgeFill === "auto-crop" ? "active" : ""}
+                            aria-pressed={edgeFill === "auto-crop"}
+                            disabled={!fileName || busy}
+                            onClick={() => setEdgeFill("auto-crop")}
+                          >
+                            Auto-crop
+                          </button>
+                          <button
+                            type="button"
+                            className={edgeFill === "ai-fill" ? "active" : ""}
+                            aria-pressed={edgeFill === "ai-fill"}
+                            disabled={!fileName || busy}
+                            onClick={() => setEdgeFill("ai-fill")}
+                          >
+                            AI Fill
+                          </button>
+                          <button
+                            type="button"
+                            className={edgeFill === "transparent" ? "active" : ""}
+                            aria-pressed={edgeFill === "transparent"}
+                            disabled={!fileName || busy}
+                            onClick={() => setEdgeFill("transparent")}
+                          >
+                            Transparent
+                          </button>
+                        </div>
+                        {edgeFill === "ai-fill" && hasGeometryDraft && (
+                          <div className="hint-text" role="status">
+                            AI Fill runs when you click Apply; direct Export leaves exposed corners transparent.
+                          </div>
+                        )}
+                      </div>
+
+                      {geometryError && (
+                        <div className="geo-error-note" role="alert">
+                          {geometryError}
+                        </div>
+                      )}
+
+                      <div className="geo-action-bar">
+                        <div className="geo-action-left">
+                          <button
+                            type="button"
+                            className={`subtle small-btn geo-before-btn ${geometryShowBefore ? "active" : ""}`}
+                            aria-pressed={geometryShowBefore}
+                            disabled={!fileName || busy || !hasGeometryDraft}
+                            onPointerDown={() => setGeometryShowBefore(true)}
+                            onPointerUp={() => setGeometryShowBefore(false)}
+                            onPointerLeave={() => setGeometryShowBefore(false)}
+                            onPointerCancel={() => setGeometryShowBefore(false)}
+                            onKeyDown={e => {
+                              if (e.key === " " || e.key === "Enter") {
+                                e.preventDefault();
+                                setGeometryShowBefore(true);
+                              }
+                            }}
+                            onKeyUp={e => {
+                              if (e.key === " " || e.key === "Enter") {
+                                e.preventDefault();
+                                setGeometryShowBefore(false);
+                              }
+                            }}
+                            onBlur={() => setGeometryShowBefore(false)}
+                          >
+                            Before
+                          </button>
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            disabled={!fileName || busy || !hasLensDraft}
+                            onClick={resetLensDraft}
+                          >
+                            Reset
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          className="primary small-btn"
+                          disabled={!fileName || busy || !hasGeometryDraft || Boolean(geometryError)}
+                          onClick={() => { void applyGeometry(); }}
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.color = el; }}>
                   <button
                     type="button"
@@ -18545,7 +19244,7 @@ export default function App() {
                             const found = allPresets.find(p => p.id === id);
                             if (found) {
                               setAdj(sanitizeAdjustments(found.adjustments));
-                              setEditShowBefore(false);
+                              exitEditBeforeMode();
                             }
                           }}
                         >
@@ -18974,8 +19673,8 @@ export default function App() {
                                 <input type="range" min={-100} max={100} value={adj.tint} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, tint: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("tint")} />
                               </label>
                               <label className="slider-field">
-                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("vignette")}>Vignette <b className={adj.vignette !== 0 ? "changed" : ""}>{adj.vignette}%</b></span>
-                                <input type="range" min={0} max={100} value={adj.vignette} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("vignette")} />
+                                <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("vignette")}>Vignette <b className={adj.vignette !== 0 ? "changed" : ""}>{formatSignedValue(adj.vignette)}%</b></span>
+                                <input type="range" min={-100} max={100} value={adj.vignette} title="Double-click to reset" onChange={e => setAdj(a => ({ ...a, vignette: Number(e.target.value) }))} onDoubleClick={() => resetAdjSlider("vignette")} />
                               </label>
                               <label className="slider-field">
                                 <span title="Double-click to reset" onDoubleClick={() => resetAdjSlider("blur")}>Blur <b className={adj.blur !== 0 ? "changed" : ""}>{adj.blur}px</b></span>
@@ -18999,7 +19698,7 @@ export default function App() {
                           onChannelChange={setColorChannel}
                           onLevelsChange={levels => {
                             setAdj(a => ({ ...a, levels }));
-                            setEditShowBefore(false);
+                            exitEditBeforeMode();
                           }}
                         />
                       )}
@@ -19012,7 +19711,7 @@ export default function App() {
                           onChannelChange={setColorChannel}
                           onCurvesChange={curves => {
                             setAdj(a => ({ ...a, curves }));
-                            setEditShowBefore(false);
+                            exitEditBeforeMode();
                           }}
                         />
                       )}
@@ -19022,7 +19721,7 @@ export default function App() {
                           hsl={adj.hsl}
                           onHslChange={hsl => {
                             setAdj(a => ({ ...a, hsl }));
-                            setEditShowBefore(false);
+                            exitEditBeforeMode();
                           }}
                         />
                       )}
@@ -19105,7 +19804,7 @@ export default function App() {
                                         intensity: prev.lut ? prev.lut.intensity : 100
                                       }
                                     }));
-                                    setEditShowBefore(false);
+                                    exitEditBeforeMode();
                                   }
                                 }}
                               >
@@ -19178,7 +19877,7 @@ export default function App() {
                                       ? { ...prev, lut: { ...prev.lut, intensity: nextVal } }
                                       : prev
                                   );
-                                  setEditShowBefore(false);
+                                  exitEditBeforeMode();
                                 }}
                               />
                             </label>
@@ -19944,7 +20643,7 @@ export default function App() {
                         className="subtle small-btn"
                         onClick={() => {
                           setAdj(DEFAULT_ADJUSTMENTS);
-                          setEditShowBefore(false);
+                          selectEditCompareMode("off");
                         }}
                         disabled={busy || !hasUncommittedAdj}
                       >
@@ -20266,16 +20965,127 @@ export default function App() {
                               onChange={e => setLensBlurBokehBoost(Number(e.target.value))}
                             />
                           </label>
-                          <label className={`check-pill ${!fileName || busy ? "disabled" : ""}`}>
-                            <input
-                              type="checkbox"
-                              checked={lensBlurShowDepthMap}
+                          <div className="lens-blur-toggle-row">
+                            <div className="lens-blur-toggle-copy">
+                              <span className="lens-blur-toggle-title">Visualize Depth</span>
+                              <span className="lens-blur-toggle-sub">Preview depth map overlay</span>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-label="Visualize Depth"
+                              aria-checked={lensBlurShowDepthMap}
+                              className={`lens-blur-switch ${lensBlurShowDepthMap ? "on" : ""}`}
                               disabled={!fileName || busy}
-                              onChange={e => setLensBlurShowDepthMap(e.target.checked)}
-                            />
-                            Show Depth Map
-                          </label>
-                          <small className="hint-text">Click anywhere on the canvas to rack focus</small>
+                              onClick={() => setLensBlurShowDepthMap(v => !v)}
+                            >
+                              <span className="lens-blur-switch-thumb" aria-hidden="true" />
+                            </button>
+                          </div>
+                          <div className="lens-blur-refine" data-testid="lens-blur-refine">
+                            <span className="lens-blur-section-title">Refine</span>
+                            <div
+                              className="lens-blur-segmented"
+                              role="group"
+                              aria-label="Lens Blur refinement tools"
+                            >
+                              {(
+                                [
+                                  { id: "rack", label: "Rack Focus" },
+                                  { id: "focus", label: "Focus" },
+                                  { id: "blur", label: "Blur" },
+                                  { id: "erase", label: "Erase" }
+                                ] as const
+                              ).map(opt => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  aria-pressed={lensBlurTool === opt.id}
+                                  className={`lens-blur-seg-btn ${lensBlurTool === opt.id ? "active" : ""}`}
+                                  disabled={busy}
+                                  onClick={() => setLensBlurTool(opt.id)}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                            {lensBlurTool === "rack" ? (
+                              <small className="hint-text">Click anywhere on the canvas to rack focus</small>
+                            ) : (
+                              <>
+                                <label className="slider-field">
+                                  <span>Amount <b>{lensBlurBrushAmount}%</b></span>
+                                  <input
+                                    type="range"
+                                    aria-label="Brush Amount"
+                                    min={0}
+                                    max={100}
+                                    value={lensBlurBrushAmount}
+                                    disabled={busy}
+                                    onChange={e => setLensBlurBrushAmount(Number(e.target.value))}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Size <b>{lensBlurBrushSize} px</b></span>
+                                  <input
+                                    type="range"
+                                    aria-label="Brush Size"
+                                    min={4}
+                                    max={200}
+                                    value={lensBlurBrushSize}
+                                    disabled={busy}
+                                    onChange={e => setLensBlurBrushSize(Number(e.target.value))}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Feather <b>{lensBlurBrushFeather}%</b></span>
+                                  <input
+                                    type="range"
+                                    aria-label="Brush Feather"
+                                    min={0}
+                                    max={100}
+                                    value={lensBlurBrushFeather}
+                                    disabled={busy}
+                                    onChange={e => setLensBlurBrushFeather(Number(e.target.value))}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Flow <b>{lensBlurBrushFlow}%</b></span>
+                                  <input
+                                    type="range"
+                                    aria-label="Brush Flow"
+                                    min={1}
+                                    max={100}
+                                    value={lensBlurBrushFlow}
+                                    disabled={busy}
+                                    onChange={e => setLensBlurBrushFlow(Number(e.target.value))}
+                                  />
+                                </label>
+                                <div className="lens-blur-toggle-row compact">
+                                  <span className="lens-blur-toggle-title">Auto Mask</span>
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-label="Auto Mask"
+                                    aria-checked={lensBlurAutoMask}
+                                    className={`lens-blur-switch ${lensBlurAutoMask ? "on" : ""}`}
+                                    disabled={busy}
+                                    onClick={() => setLensBlurAutoMask(v => !v)}
+                                  >
+                                    <span className="lens-blur-switch-thumb" aria-hidden="true" />
+                                  </button>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="lens-blur-clear-btn"
+                                  disabled={busy || !lensBlurHasRefinements}
+                                  onClick={clearLensBlurRefinements}
+                                >
+                                  Clear Refinements
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </>
                       )}
                     </div>
