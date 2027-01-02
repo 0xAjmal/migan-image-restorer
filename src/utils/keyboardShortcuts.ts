@@ -456,7 +456,6 @@ export interface ExportShortcutContext {
   showProjectsDrawer?: boolean;
   textActive?: boolean;
   pendingSwitch?: boolean;
-  pendingWorkspaceTab?: boolean;
 }
 
 export function isExportShortcut(e: KeyEventLike): boolean {
@@ -475,8 +474,7 @@ export function canTriggerExportShortcut(ctx: ExportShortcutContext): boolean {
     ctx.showExport ||
     ctx.showProjectsDrawer ||
     ctx.textActive ||
-    ctx.pendingSwitch ||
-    ctx.pendingWorkspaceTab
+    ctx.pendingSwitch
   ) {
     return false;
   }
