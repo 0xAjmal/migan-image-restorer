@@ -1,4 +1,5 @@
 import type { WorkspaceTab } from "../types/document";
+import { resolveStorage, type StorageLike } from "./localStorage";
 
 export type EditorTool =
   | "object"
@@ -29,7 +30,7 @@ export type SingleKeyShortcutMode = "single" | "alt-shift" | "off";
 export const DEFAULT_SINGLE_KEY_SHORTCUT_MODE: SingleKeyShortcutMode = "single";
 export const SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY = "kroma:keyboard:single-key-mode:v1";
 
-export type ShortcutStorageLike = Pick<Storage, "getItem" | "setItem">;
+export type ShortcutStorageLike = StorageLike;
 
 export interface KeyEventLike {
   key: string;
@@ -95,18 +96,6 @@ const CODE_TO_TOOL: Record<string, EditorTool> = {
   KeyP: "sponge"
 };
 
-function resolveShortcutStorage(storage?: ShortcutStorageLike | null): ShortcutStorageLike | null {
-  if (storage !== undefined) return storage;
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      return window.localStorage;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 export function sanitizeSingleKeyShortcutMode(value: unknown): SingleKeyShortcutMode {
   if (value === "single" || value === "alt-shift" || value === "off") {
     return value;
@@ -115,7 +104,7 @@ export function sanitizeSingleKeyShortcutMode(value: unknown): SingleKeyShortcut
 }
 
 export function loadSingleKeyShortcutMode(storage?: ShortcutStorageLike | null): SingleKeyShortcutMode {
-  const store = resolveShortcutStorage(storage);
+  const store = resolveStorage(storage);
   if (!store) return DEFAULT_SINGLE_KEY_SHORTCUT_MODE;
   try {
     return sanitizeSingleKeyShortcutMode(store.getItem(SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY));
@@ -128,7 +117,7 @@ export function saveSingleKeyShortcutMode(
   mode: SingleKeyShortcutMode,
   storage?: ShortcutStorageLike | null
 ): void {
-  const store = resolveShortcutStorage(storage);
+  const store = resolveStorage(storage);
   if (!store) return;
   try {
     store.setItem(SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY, sanitizeSingleKeyShortcutMode(mode));
