@@ -2889,7 +2889,6 @@ export function BatchWorkspace({
                   avifSpeedAriaLabel="Batch AVIF encoding speed"
                   targetSizeLabel="Target file size"
                   targetSizeAriaLabel="Target file size"
-                  bgModeAriaLabel="Background fill"
                   bgOptionLabels={{
                     white: "White (#FFFFFF)",
                     black: "Black (#000000)",
@@ -2938,10 +2937,9 @@ export function BatchWorkspace({
 
                   <div className="batch-seq-grid">
                     <label className="field">
-                      Start at
+                      Start at<SrOnly> sequence number</SrOnly>
                       <input
                         type="number"
-                        aria-label="Sequence start"
                         min={0}
                         max={999999}
                         step={1}

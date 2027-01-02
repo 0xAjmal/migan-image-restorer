@@ -330,7 +330,9 @@ describe("BatchWorkspace step button target size and responsive wrapping", () =>
     expect(html).toContain("+ W×H");
     expect(html).toContain("+ Format");
     // Sequence controls
-    expect(html).toContain('aria-label="Sequence start"');
+    expect(html).toContain('Start at<span class="sr-only"> sequence number</span>');
+    expect(html).not.toContain('aria-label="Sequence start"');
+    expect(html).not.toContain('aria-label="Background fill"');
     expect(html).toContain('aria-label="Sequence padding"');
     // Live ZIP path preview resolves first queued item's name, sequence, preset, and dimensions
     expect(html).toContain("e-commerce-cutout/sneaker-front_005_1200x900.webp");

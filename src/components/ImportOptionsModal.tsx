@@ -369,9 +369,12 @@ export function ImportOptionsModal({
                 />
               ) : (
                 <div className="import-modal-preview-placeholder">
-                  {previewError || inspectError ? (
-                    <span className="import-modal-error-text">{previewError || inspectError}</span>
-                  ) : (
+                  <div role="alert" aria-atomic="true">
+                    {(previewError || inspectError) && (
+                      <span className="import-modal-error-text">{previewError || inspectError}</span>
+                    )}
+                  </div>
+                  {!(previewError || inspectError) && (
                     <span>Decoding preview locally…</span>
                   )}
                 </div>
@@ -459,29 +462,34 @@ export function ImportOptionsModal({
             {kind === "tiff" && (
               <>
                 <div className="import-field">
-                  <label className="import-field-label" htmlFor="import-tiff-page">
-                    TIFF Page
-                  </label>
                   {inspection?.pages && inspection.pages.length > 1 ? (
-                    <select
-                      id="import-tiff-page"
-                      className="import-select"
-                      value={pageIndex}
-                      onChange={e => setPageIndex(Number(e.target.value))}
-                    >
-                      {inspection.pages.map(p => (
-                        <option key={p.index} value={p.index}>
-                          Page {p.index + 1} of {inspection.pages!.length} — {p.width} × {p.height}
-                        </option>
-                      ))}
-                    </select>
+                    <>
+                      <label className="import-field-label" htmlFor="import-tiff-page">
+                        TIFF Page
+                      </label>
+                      <select
+                        id="import-tiff-page"
+                        className="import-select"
+                        value={pageIndex}
+                        onChange={e => setPageIndex(Number(e.target.value))}
+                      >
+                        {inspection.pages.map(p => (
+                          <option key={p.index} value={p.index}>
+                            Page {p.index + 1} of {inspection.pages!.length} — {p.width} × {p.height}
+                          </option>
+                        ))}
+                      </select>
+                    </>
                   ) : (
-                    <div className="import-info-box">
-                      Single-page TIFF
-                      {activeTiffPage
-                        ? ` · ${activeTiffPage.width} × ${activeTiffPage.height}`
-                        : ""}
-                    </div>
+                    <>
+                      <span className="import-field-label">TIFF Page</span>
+                      <div className="import-info-box">
+                        Single-page TIFF
+                        {activeTiffPage
+                          ? ` · ${activeTiffPage.width} × ${activeTiffPage.height}`
+                          : ""}
+                      </div>
+                    </>
                   )}
                 </div>
 

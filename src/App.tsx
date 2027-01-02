@@ -20767,7 +20767,7 @@ export default function App() {
                                   step={1}
                                   value={upscaleCustomWidthDraft}
                                   disabled={!fileName || busy}
-                                  aria-label="Custom output width in pixels"
+                                  aria-label="Custom output width (px)"
                                   onChange={e => setUpscaleCustomWidthDraft(e.target.value)}
                                   onBlur={() => setUpscaleCustomWidthDraft(String(upscalePlan.targetWidth))}
                                 />
@@ -21714,7 +21714,7 @@ export default function App() {
                         <span>Bokeh blur <b>{cutoutBlurRadius}px</b></span>
                         <input
                           type="range"
-                          aria-label="Blur original radius"
+                          aria-label="Bokeh blur radius"
                           min={2}
                           max={40}
                           value={cutoutBlurRadius}
@@ -21842,7 +21842,7 @@ export default function App() {
                             <span>Offset X <b>{ox > 0 ? `+${ox}` : ox}px</b></span>
                             <input
                               type="range"
-                              aria-label="Subject X offset"
+                              aria-label="Subject Offset X"
                               min={-maxOffX}
                               max={maxOffX}
                               value={Math.max(-maxOffX, Math.min(maxOffX, ox))}
@@ -21857,7 +21857,7 @@ export default function App() {
                             <span>Offset Y <b>{oy > 0 ? `+${oy}` : oy}px</b></span>
                             <input
                               type="range"
-                              aria-label="Subject Y offset"
+                              aria-label="Subject Offset Y"
                               min={-maxOffY}
                               max={maxOffY}
                               value={Math.max(-maxOffY, Math.min(maxOffY, oy))}
@@ -22094,7 +22094,7 @@ export default function App() {
                               <span>Offset X <b>{cutoutShadowOffsetX}px</b></span>
                               <input
                                 type="range"
-                                aria-label="Drop shadow X offset"
+                                aria-label="Drop shadow Offset X"
                                 min={-48}
                                 max={48}
                                 value={cutoutShadowOffsetX}
@@ -22106,7 +22106,7 @@ export default function App() {
                               <span>Offset Y <b>{cutoutShadowOffsetY}px</b></span>
                               <input
                                 type="range"
-                                aria-label="Drop shadow Y offset"
+                                aria-label="Drop shadow Offset Y"
                                 min={-48}
                                 max={48}
                                 value={cutoutShadowOffsetY}
