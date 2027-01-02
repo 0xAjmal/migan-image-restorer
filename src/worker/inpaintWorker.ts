@@ -335,6 +335,7 @@ interface LensBlurRequest {
   focusDepthPct: number;
   focusRangePct: number;
   bokehBoostPct: number;
+  refineMask?: ArrayBuffer;
   rowsPerChunk?: number;
 }
 
@@ -537,7 +538,8 @@ export async function streamDownload(
   url: string,
   label: string,
   maxBytes: number,
-  timeoutMs: number = MODEL_DOWNLOAD_TIMEOUT_MS
+  timeoutMs: number = MODEL_DOWNLOAD_TIMEOUT_MS,
+  onProgress?: (loaded: number, total: number) => void
 ): Promise<Uint8Array<ArrayBuffer>> {
   throwIfCancelled(requestId);
   const controller = new AbortController();
@@ -613,7 +615,10 @@ export async function streamDownload(
       }
       chunks.push(value);
       loaded = nextLoaded;
-      if (typeof self !== "undefined" && typeof self.postMessage === "function") {
+      if (onProgress) {
+        const reportedTotal = total > 0 && loaded <= total ? total : 0;
+        onProgress(loaded, reportedTotal);
+      } else if (typeof self !== "undefined" && typeof self.postMessage === "function") {
         const reportedTotal = total > 0 && loaded <= total ? total : 0;
         self.postMessage({ type: "progress", requestId, loaded, total: reportedTotal, label });
       }
@@ -643,7 +648,15 @@ export async function streamDownload(
   }
 }
 
-async function fetchModelWithProgress(requestId: number, ortPath: string, asset: ModelAsset): Promise<Uint8Array<ArrayBuffer>> {
+async function fetchModelWithProgress(
+  requestId: number,
+  ortPath: string,
+  asset: ModelAsset,
+  onProgress?: (loaded: number, total: number) => void
+): Promise<Uint8Array<ArrayBuffer>> {
+  const contentType = asset.localFile.endsWith(".json")
+    ? "application/json"
+    : "application/octet-stream";
   if (typeof caches !== "undefined") {
     try {
       const keys = await caches.keys();
@@ -663,7 +676,7 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
                 asset.url,
                 new Response(bytes, {
                   headers: {
-                    "Content-Type": "application/octet-stream",
+                    "Content-Type": contentType,
                     "Content-Length": String(bytes.byteLength)
                   }
                 })
@@ -686,7 +699,14 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
 
   self.postMessage({ type: "status", requestId, message: `Downloading ${asset.label}…` });
   if (asset.remoteOnly) {
-    merged = await streamDownload(requestId, asset.url, asset.label, asset.maxBytes);
+    merged = await streamDownload(
+      requestId,
+      asset.url,
+      asset.label,
+      asset.maxBytes,
+      MODEL_DOWNLOAD_TIMEOUT_MS,
+      onProgress
+    );
     throwIfCancelled(requestId);
     self.postMessage({ type: "status", requestId, message: `Verifying ${asset.label} SHA-256…` });
     await verifyIntegrity(merged, asset.sha256, asset.label);
@@ -694,7 +714,14 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
     // Prefer same-origin hosted models (e.g. GitHub Pages ./models/) before falling back to Hugging Face.
     const sameOriginUrl = new URL(`../models/${asset.localFile}`, ortPath).href;
     try {
-      const candidate = await streamDownload(requestId, sameOriginUrl, asset.label, asset.maxBytes);
+      const candidate = await streamDownload(
+        requestId,
+        sameOriginUrl,
+        asset.label,
+        asset.maxBytes,
+        MODEL_DOWNLOAD_TIMEOUT_MS,
+        onProgress
+      );
       throwIfCancelled(requestId);
       await verifyIntegrity(candidate, asset.sha256, asset.label);
       merged = candidate;
@@ -702,7 +729,14 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
       if (err instanceof WorkerCancelledError || isCancelled(requestId)) {
         throw new WorkerCancelledError(requestId);
       }
-      merged = await streamDownload(requestId, asset.url, asset.label, asset.maxBytes);
+      merged = await streamDownload(
+        requestId,
+        asset.url,
+        asset.label,
+        asset.maxBytes,
+        MODEL_DOWNLOAD_TIMEOUT_MS,
+        onProgress
+      );
       throwIfCancelled(requestId);
       self.postMessage({ type: "status", requestId, message: `Verifying ${asset.label} SHA-256…` });
       await verifyIntegrity(merged, asset.sha256, asset.label);
@@ -718,7 +752,7 @@ async function fetchModelWithProgress(requestId: number, ortPath: string, asset:
         asset.url,
         new Response(merged, {
           headers: {
-            "Content-Type": "application/octet-stream",
+            "Content-Type": contentType,
             "Content-Length": String(merged.byteLength)
           }
         })
@@ -1989,6 +2023,7 @@ async function handleLensBlur(msg: LensBlurRequest) {
 
   const srcRgba = new Uint8ClampedArray(msg.imageRgba);
   const depth = new Float32Array(msg.depthMap);
+  const refineMask = msg.refineMask ? new Float32Array(msg.refineMask) : undefined;
 
   try {
     const outRgba = await renderDepthLensBlurChunked(
@@ -2000,6 +2035,7 @@ async function handleLensBlur(msg: LensBlurRequest) {
       depthHeight,
       { aperturePct, focusDepthPct, focusRangePct, bokehBoostPct },
       {
+        refineMask,
         rowsPerChunk,
         shouldCancel: () => isCancelled(requestId),
         onProgress: (completedRows, totalRows) => {
@@ -2667,7 +2703,13 @@ async function handleClearCache(msg: ClearCacheRequest) {
   if (msg.modelKey) {
     const entry = MODEL_CATALOG[msg.modelKey];
     if (entry) {
-      await sessionCache.deleteByPredicate(key => key.endsWith(`:${entry.url}`));
+      const assetUrls = new Set(entry.assets.map(asset => asset.url));
+      await sessionCache.deleteByPredicate(key => {
+        for (const url of assetUrls) {
+          if (key.endsWith(`:${url}`)) return true;
+        }
+        return false;
+      });
       await deleteCachedModel(msg.modelKey);
     }
     if (msg.modelKey === "samEncoder" || msg.modelKey === "samDecoder") {
@@ -2691,20 +2733,54 @@ async function handlePrefetchModel(msg: PrefetchModelRequest) {
     throw new Error(`Unknown model key: ${String(msg.modelKey)}`);
   }
   throwIfCancelled(msg.requestId);
-  const bytes = await fetchModelWithProgress(msg.requestId, msg.ortPath, {
-    localFile: entry.localFile,
-    url: entry.url,
-    sha256: entry.sha256,
-    maxBytes: entry.maxBytes,
-    label: entry.label,
-    remoteOnly: entry.remoteOnly
-  });
+  const isBundle = entry.assets.length > 1;
+  const totalBundleBytes = entry.assets.reduce((sum, asset) => sum + asset.maxBytes, 0);
+  let completedBytes = 0;
+
+  for (const asset of entry.assets) {
+    throwIfCancelled(msg.requestId);
+    const bytes = await fetchModelWithProgress(
+      msg.requestId,
+      msg.ortPath,
+      {
+        localFile: asset.localFile,
+        url: asset.url,
+        sha256: asset.sha256,
+        maxBytes: asset.maxBytes,
+        label: asset.label,
+        remoteOnly: entry.remoteOnly
+      },
+      isBundle
+        ? loaded => {
+            const aggregateLoaded = Math.min(totalBundleBytes, completedBytes + loaded);
+            self.postMessage({
+              type: "progress",
+              requestId: msg.requestId,
+              loaded: aggregateLoaded,
+              total: totalBundleBytes,
+              label: entry.displayName
+            });
+          }
+        : undefined
+    );
+    throwIfCancelled(msg.requestId);
+    completedBytes += bytes.byteLength;
+    if (isBundle) {
+      self.postMessage({
+        type: "progress",
+        requestId: msg.requestId,
+        loaded: Math.min(totalBundleBytes, completedBytes),
+        total: totalBundleBytes,
+        label: entry.displayName
+      });
+    }
+  }
   throwIfCancelled(msg.requestId);
   self.postMessage({
     type: "modelPrefetched",
     requestId: msg.requestId,
     modelKey: msg.modelKey,
-    sizeBytes: bytes.byteLength
+    sizeBytes: completedBytes
   });
 }
 

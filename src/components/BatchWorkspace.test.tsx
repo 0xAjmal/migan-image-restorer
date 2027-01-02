@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { createBatchEnhanceStep, DEFAULT_BATCH_RECIPE, type BatchQueueItem, type BatchRecipe } from "../utils/batchRunner";
+import { type BatchStatusFilter } from "../utils/batchSelection";
 import {
   BatchWorkspace,
   handleBatchClearConfirmKeyDown,
@@ -42,7 +43,12 @@ function makeItem(
 
 function renderWorkspace(
   items: BatchQueueItem[],
-  overrides: { running?: boolean; busy?: boolean } = {}
+  overrides: {
+    running?: boolean;
+    busy?: boolean;
+    initialStatusFilter?: BatchStatusFilter;
+    initialSelectedIds?: string[];
+  } = {}
 ): string {
   return renderToStaticMarkup(
     <BatchWorkspace
@@ -77,6 +83,8 @@ function renderWorkspace(
       onCancelBatch={() => {}}
       onDownloadZip={() => {}}
       onOpenFilePicker={() => {}}
+      initialStatusFilter={overrides.initialStatusFilter}
+      initialSelectedIds={overrides.initialSelectedIds}
     />
   );
 }
@@ -513,7 +521,7 @@ describe("BatchWorkspace untimed clear queue confirmation", () => {
 });
 
 describe("BatchWorkspace inline selection, status filter bar, and scoped footer actions", () => {
-  it("renders filter bar counts, indeterminate state, row checkboxes, skipped rows, and scoped footer buttons", () => {
+  it("renders decoupled selection counts, per-row inclusion toggles, skipped rows, and scoped footer buttons", () => {
     const items = [
       makeItem("1", "shoe-01.png", "done", { included: true, appliedRecipeHash: "match" }),
       makeItem("2", "shoe-02.png", "done", { included: true, appliedRecipeHash: "match" }),
@@ -523,29 +531,64 @@ describe("BatchWorkspace inline selection, status filter bar, and scoped footer 
       makeItem("6", "corrupt.png", "error", { included: false })
     ];
 
-    const html = renderWorkspace(items);
-    expect(html).toContain("4 of 6 selected");
+    const html = renderWorkspace(items, { initialSelectedIds: ["1", "4", "5"] });
+    expect(html).toContain("3 of 6 selected");
     expect(html).toContain("All 6");
     expect(html).toContain("Queued 1");
     expect(html).toContain("Done 3");
     expect(html).toContain("Failed 1");
     expect(html).toContain("Skipped 2");
-    expect(html).toContain("Remove selected");
+    expect(html).toContain("Include (1)");
+    expect(html).toContain("Skip (2)");
+    expect(html).toContain("Remove (3)");
     expect(html).toContain('class="batch-checkbox indeterminate"');
-    expect(html).toContain('aria-label="Include shoe-01.png"');
+    expect(html).toContain('aria-label="Select shoe-01.png"');
+    expect(html).toContain('aria-label="Select lifestyle.png"');
+    expect(html).toContain('aria-label="Skip shoe-01.png"');
     expect(html).toContain('aria-label="Include lifestyle.png"');
     expect(html).toContain('class="batch-status-pill skipped">Skipped</span>');
     expect(html).toContain('class="batch-row   skipped"');
     expect(html).toContain("Run selected (4)");
   });
 
-  it("disables selection checkboxes and Remove selected while batch is running", () => {
+  it("enables Include (N) and Remove (N) for checked rows on the Skipped tab without changing skipped status", () => {
+    const items = [
+      makeItem("1", "included.png", "queued", { included: true }),
+      makeItem("2", "skip-a.png", "queued", { included: false }),
+      makeItem("3", "skip-b.png", "error", { included: false }),
+      makeItem("4", "skip-c.png", "queued", { included: false })
+    ];
+
+    const html = renderWorkspace(items, {
+      initialStatusFilter: "skipped",
+      initialSelectedIds: ["1", "2", "3"]
+    });
+    expect(html).toContain("2 of 3 selected");
+    expect(html).toContain("Include (2)");
+    expect(html).toContain("Skip (0)");
+    expect(html).toContain("Remove (2)");
+
+    const includeBtn = html.match(
+      /<button\b[^>]*class="[^"]*\bbatch-include-selected-btn\b[^"]*"[^>]*>/
+    );
+    const skipBtn = html.match(
+      /<button\b[^>]*class="[^"]*\bbatch-skip-selected-btn\b[^"]*"[^>]*>/
+    );
+    const removeBtn = html.match(
+      /<button\b[^>]*class="[^"]*\bbatch-remove-selected-btn\b[^"]*"[^>]*>/
+    );
+    expect(includeBtn?.[0]).not.toContain("disabled");
+    expect(skipBtn?.[0]).toContain("disabled");
+    expect(removeBtn?.[0]).not.toContain("disabled");
+  });
+
+  it("disables row checkboxes, inclusion toggles, per-row remove buttons, and bulk actions while batch is running", () => {
     const items = [
       makeItem("1", "a.png", "queued", { included: true }),
       makeItem("2", "b.png", "queued", { included: false })
     ];
 
-    const html = renderWorkspace(items, { running: true });
+    const html = renderWorkspace(items, { running: true, initialSelectedIds: ["1", "2"] });
     const rowCheckboxes = Array.from(
       html.matchAll(/<input\b[^>]*class="[^"]*\bbatch-row-checkbox\b[^"]*"[^>]*>/g),
       m => m[0]
@@ -554,10 +597,33 @@ describe("BatchWorkspace inline selection, status filter bar, and scoped footer 
     for (const cb of rowCheckboxes) {
       expect(cb).toContain("disabled");
     }
-    const removeSelectedBtn = html.match(
-      /<button\b[^>]*class="[^"]*\bbatch-remove-selected-btn\b[^"]*"[^>]*>/
+
+    const includeToggles = Array.from(
+      html.matchAll(/<button\b[^>]*class="[^"]*\bbatch-include-toggle-btn\b[^"]*"[^>]*>/g),
+      m => m[0]
     );
-    expect(removeSelectedBtn?.[0]).toContain("disabled");
+    expect(includeToggles).toHaveLength(2);
+    for (const toggle of includeToggles) {
+      expect(toggle).toContain("disabled");
+    }
+
+    const rowRemoveButtons = Array.from(
+      html.matchAll(/<button\b[^>]*class="[^"]*\bbatch-remove-btn\b[^"]*"[^>]*>/g),
+      m => m[0]
+    );
+    expect(rowRemoveButtons).toHaveLength(2);
+    for (const btn of rowRemoveButtons) {
+      expect(btn).toContain("disabled");
+    }
+
+    const bulkButtons = Array.from(
+      html.matchAll(/<button\b[^>]*class="[^"]*\bbatch-bulk-action-btn\b[^"]*"[^>]*>/g),
+      m => m[0]
+    );
+    expect(bulkButtons).toHaveLength(3);
+    for (const btn of bulkButtons) {
+      expect(btn).toContain("disabled");
+    }
   });
 
   it("disables Run selected and Download ZIP when zero items are included", () => {
