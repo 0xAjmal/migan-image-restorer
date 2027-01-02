@@ -17,16 +17,22 @@ import {
   isInteractiveSpaceTarget,
   loadSingleKeyShortcutMode,
   matchesCharacterShortcutMode,
+  OVERLAY_SCALE_STEP_PERCENT,
   resolveBeforeAfterShortcut,
   resolveBrushShortcut,
   resolveCropShortcut,
+  resolveEditCompareShortcut,
   resolveHelpShortcut,
+  resolveOverlayKeyboardAction,
   resolveToolShortcut,
   resolveUndoRedoAction,
   resolveZoomShortcut,
   sanitizeSingleKeyShortcutMode,
   saveSingleKeyShortcutMode,
   SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY,
+  toggleBeforeEditCompareMode,
+  toggleLiveEditCompareMode,
+  cycleLiveEditCompareLayout,
   TOOL_SHORTCUT_KEYS,
   type ExportShortcutContext,
   type ShortcutStorageLike,
@@ -193,6 +199,12 @@ describe("resolveToolShortcut", () => {
     expect(resolveToolShortcut({ key: "S" })).toBe("clone");
     expect(resolveToolShortcut({ key: "j" })).toBe("heal");
     expect(resolveToolShortcut({ key: "J" })).toBe("heal");
+    expect(resolveToolShortcut({ key: "g" })).toBe("dodge");
+    expect(resolveToolShortcut({ key: "G" })).toBe("dodge");
+    expect(resolveToolShortcut({ key: "u" })).toBe("burn");
+    expect(resolveToolShortcut({ key: "U" })).toBe("burn");
+    expect(resolveToolShortcut({ key: "p" })).toBe("sponge");
+    expect(resolveToolShortcut({ key: "P" })).toBe("sponge");
     expect(TOOL_SHORTCUT_KEYS).toEqual({
       object: "O",
       wand: "W",
@@ -204,7 +216,10 @@ describe("resolveToolShortcut", () => {
       hand: "H",
       dustScratch: "D",
       clone: "S",
-      heal: "J"
+      heal: "J",
+      dodge: "G",
+      burn: "U",
+      sponge: "P"
     });
   });
 
@@ -308,6 +323,66 @@ describe("resolveBeforeAfterShortcut", () => {
   });
 });
 
+describe("resolveEditCompareShortcut", () => {
+  it("resolves Y and Shift+Y in single mode while rejecting Ctrl/Cmd/Alt modifiers", () => {
+    expect(resolveEditCompareShortcut({ key: "y" })).toBe("toggle-live");
+    expect(resolveEditCompareShortcut({ key: "y" }, "single")).toBe("toggle-live");
+    expect(resolveEditCompareShortcut({ key: "Y", shiftKey: true }, "single")).toBe("cycle-layout");
+    expect(resolveEditCompareShortcut({ key: "y", shiftKey: true }, "single")).toBe("cycle-layout");
+
+    // Ctrl+Y and Cmd+Y must stay reserved for Redo
+    expect(resolveEditCompareShortcut({ key: "y", ctrlKey: true }, "single")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "y", metaKey: true }, "single")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "Y", ctrlKey: true, shiftKey: true }, "single")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "Y", metaKey: true, shiftKey: true }, "single")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "y", altKey: true }, "single")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "x" }, "single")).toBeNull();
+  });
+
+  it("requires Alt+Shift in alt-shift mode and supports KeyY code fallback", () => {
+    expect(resolveEditCompareShortcut({ key: "y", code: "KeyY" }, "alt-shift")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "Y", code: "KeyY", shiftKey: true }, "alt-shift")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "y", code: "KeyY", altKey: true }, "alt-shift")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "y", code: "KeyY", altKey: true, shiftKey: true, ctrlKey: true }, "alt-shift")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "y", code: "KeyY", altKey: true, shiftKey: true, metaKey: true }, "alt-shift")).toBeNull();
+
+    expect(resolveEditCompareShortcut({ key: "Y", altKey: true, shiftKey: true }, "alt-shift")).toBe("toggle-live");
+    expect(resolveEditCompareShortcut({ key: "Á", code: "KeyY", altKey: true, shiftKey: true }, "alt-shift")).toBe("toggle-live");
+    expect(resolveEditCompareShortcut({ key: "a", code: "KeyA", altKey: true, shiftKey: true }, "alt-shift")).toBeNull();
+  });
+
+  it("blocks Y and Shift+Y shortcuts in off mode", () => {
+    expect(resolveEditCompareShortcut({ key: "y" }, "off")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "Y", shiftKey: true }, "off")).toBeNull();
+    expect(resolveEditCompareShortcut({ key: "Y", code: "KeyY", altKey: true, shiftKey: true }, "off")).toBeNull();
+  });
+});
+
+describe("Edit compare mode transitions", () => {
+  it("toggles live comparison mode on and off while remembering the last live layout", () => {
+    expect(toggleLiveEditCompareMode("off", "split")).toBe("split");
+    expect(toggleLiveEditCompareMode("off", "side")).toBe("side");
+    expect(toggleLiveEditCompareMode("before", "side")).toBe("side");
+    expect(toggleLiveEditCompareMode("split", "split")).toBe("off");
+    expect(toggleLiveEditCompareMode("side", "side")).toBe("off");
+  });
+
+  it("cycles between split and side-by-side layouts", () => {
+    expect(cycleLiveEditCompareLayout("off")).toBe("side");
+    expect(cycleLiveEditCompareLayout("before")).toBe("side");
+    expect(cycleLiveEditCompareLayout("split")).toBe("side");
+    expect(cycleLiveEditCompareLayout("side")).toBe("split");
+  });
+
+  it("toggles full-frame before mode and restores prior non-before mode", () => {
+    expect(toggleBeforeEditCompareMode("off", "off")).toBe("before");
+    expect(toggleBeforeEditCompareMode("split", "split")).toBe("before");
+    expect(toggleBeforeEditCompareMode("before", "off")).toBe("off");
+    expect(toggleBeforeEditCompareMode("before", "split")).toBe("split");
+    expect(toggleBeforeEditCompareMode("before", "side")).toBe("side");
+  });
+});
+
 function createRoutingContext(overrides: Partial<UndoRedoRoutingContext> = {}): UndoRedoRoutingContext {
   return {
     workspace: "restore",
@@ -361,8 +436,8 @@ describe("resolveUndoRedoAction", () => {
     ).toBe("none");
   });
 
-  it("routes Ctrl+Z and Ctrl+Y directly to document edits in Restore for clone and heal tools even when mask steps exist", () => {
-    for (const tool of ["clone", "heal"] as const) {
+  it("routes Ctrl+Z and Ctrl+Y directly to document edits in Restore for retouch tools even when mask steps exist", () => {
+    for (const tool of ["clone", "heal", "dodge", "burn", "sponge"] as const) {
       expect(
         resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 2, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
       ).toBe("undo-edit");
@@ -381,8 +456,8 @@ describe("resolveUndoRedoAction", () => {
     }
   });
 
-  it("returns none instead of falling back to mask history for clone and heal when edit history is exhausted", () => {
-    for (const tool of ["clone", "heal"] as const) {
+  it("returns none instead of falling back to mask history for retouch tools when edit history is exhausted", () => {
+    for (const tool of ["clone", "heal", "dodge", "burn", "sponge"] as const) {
       expect(
         resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 2, commandCount: 2, docStateIdx: 0, docStateCount: 1 }))
       ).toBe("none");
@@ -393,8 +468,8 @@ describe("resolveUndoRedoAction", () => {
     }
   });
 
-  it("ignores clone and heal undo/redo in Restore when busy or when export/result overlays are open", () => {
-    for (const tool of ["clone", "heal"] as const) {
+  it("ignores retouch tool undo/redo in Restore when busy or when export/result overlays are open", () => {
+    for (const tool of ["clone", "heal", "dodge", "burn", "sponge"] as const) {
       const activeRetouch = { workspace: "restore" as const, tool, commandIdx: 1, commandCount: 2, docStateIdx: 1, docStateCount: 2 };
       expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeRetouch, busy: true }))).toBe("none");
       expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeRetouch, busy: true }))).toBe("none");
@@ -667,6 +742,121 @@ describe("resolveUndoRedoAction", () => {
       )
     ).toBe("undo-edit");
   });
+
+  it("routes Ctrl+Z and Ctrl+Y to Image Overlay stage history when active", () => {
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 2,
+          overlayHistoryCount: 3,
+          overlayHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-overlay");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 1,
+          overlayHistoryCount: 3,
+          overlayHasDrafts: true,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("redo-overlay");
+
+    // Allows undoing back to a deleted overlay even when current draft list is empty
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 1,
+          overlayHistoryCount: 2,
+          overlayHasDrafts: false,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-overlay");
+  });
+
+  it("blocks fallback to undo-edit while unapplied overlay drafts exist, but preserves document undo when none exist", () => {
+    // Active overlay section at history index 0 with drafts still present -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 0,
+          overlayHistoryCount: 1,
+          overlayHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 1,
+          overlayHistoryCount: 2,
+          overlayHasDrafts: true,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // On another Edit section while unapplied overlay drafts exist -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: false,
+          annotateActive: false,
+          redactActive: false,
+          overlayHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // Active overlay section at index 0 with NO unapplied drafts -> falls through to document undo-edit
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 0,
+          overlayHistoryCount: 1,
+          overlayHasDrafts: false,
+          annotateHasDrafts: false,
+          redactHasDrafts: false,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-edit");
+  });
 });
 
 describe("formatEditHistoryTooltip", () => {
@@ -689,8 +879,8 @@ describe("formatEditHistoryTooltip", () => {
     expect(formatEditHistoryTooltip("redo", undefined, "restore")).toBe("Redo edit (Ctrl+Alt+Y)");
   });
 
-  it("uses Ctrl+Z and Ctrl+Y in Restore when clone or heal is active and keeps Ctrl+Alt+Z/Y for mask tools", () => {
-    for (const tool of ["clone", "heal"] as const) {
+  it("uses Ctrl+Z and Ctrl+Y in Restore when a retouch tool is active and keeps Ctrl+Alt+Z/Y for mask tools", () => {
+    for (const tool of ["clone", "heal", "dodge", "burn", "sponge"] as const) {
       expect(formatEditHistoryTooltip("undo", "Clone Stamp", "restore", tool)).toBe("Undo edit: Clone Stamp (Ctrl+Z)");
       expect(formatEditHistoryTooltip("redo", "Healing Brush", "restore", tool)).toBe("Redo edit: Healing Brush (Ctrl+Y)");
       expect(formatEditHistoryTooltip("undo", null, "restore", tool)).toBe("Undo edit (Ctrl+Z)");
@@ -789,7 +979,7 @@ describe("character shortcut modes (single, alt-shift, off) and macOS event.code
   });
 
   it("blocks all 18 character shortcuts in off mode", () => {
-    const toolKeys = ["o", "w", "b", "e", "m", "l", "c", "h", "s", "j"];
+    const toolKeys = ["o", "w", "b", "e", "m", "l", "c", "h", "s", "j", "g", "u", "p"];
     for (const key of toolKeys) {
       expect(resolveToolShortcut({ key }, "off")).toBeNull();
       expect(resolveToolShortcut({ key, altKey: true, shiftKey: true }, "off")).toBeNull();
@@ -830,7 +1020,10 @@ describe("character shortcut modes (single, alt-shift, off) and macOS event.code
       { key: "C", macKey: "Ç", code: "KeyC", tool: "colorRange" },
       { key: "H", macKey: "Ó", code: "KeyH", tool: "hand" },
       { key: "S", macKey: "Í", code: "KeyS", tool: "clone" },
-      { key: "J", macKey: "Ô", code: "KeyJ", tool: "heal" }
+      { key: "J", macKey: "Ô", code: "KeyJ", tool: "heal" },
+      { key: "G", macKey: "˝", code: "KeyG", tool: "dodge" },
+      { key: "U", macKey: "¨", code: "KeyU", tool: "burn" },
+      { key: "P", macKey: "∏", code: "KeyP", tool: "sponge" }
     ];
 
     for (const c of cases) {
@@ -966,5 +1159,40 @@ describe("resolveCropShortcut", () => {
     expect(resolveCropShortcut({ key: "O", altKey: true, shiftKey: true }, "off")).toBeNull();
     expect(resolveCropShortcut({ key: "o", ctrlKey: true }, "off")).toBe("toggle-guide");
     expect(resolveCropShortcut({ key: "o", metaKey: true }, "off")).toBe("toggle-guide");
+  });
+});
+
+describe("resolveOverlayKeyboardAction", () => {
+  it("resolves arrow nudging (1px / 10px with Shift), +/- scaling, and Delete/Backspace removal", () => {
+    const buttonEl = createMockElement({ tagName: "BUTTON" });
+
+    expect(resolveOverlayKeyboardAction({ key: "ArrowLeft" }, buttonEl)).toEqual({ type: "nudge", dx: -1, dy: 0 });
+    expect(resolveOverlayKeyboardAction({ key: "ArrowRight", shiftKey: true }, buttonEl)).toEqual({ type: "nudge", dx: 10, dy: 0 });
+    expect(resolveOverlayKeyboardAction({ key: "ArrowUp" }, buttonEl)).toEqual({ type: "nudge", dx: 0, dy: -1 });
+    expect(resolveOverlayKeyboardAction({ key: "ArrowDown", shiftKey: true }, buttonEl)).toEqual({ type: "nudge", dx: 0, dy: 10 });
+
+    expect(resolveOverlayKeyboardAction({ key: "+" }, buttonEl)).toEqual({ type: "scale", deltaPercent: OVERLAY_SCALE_STEP_PERCENT });
+    expect(resolveOverlayKeyboardAction({ key: "=" }, buttonEl)).toEqual({ type: "scale", deltaPercent: OVERLAY_SCALE_STEP_PERCENT });
+    expect(resolveOverlayKeyboardAction({ key: "-" }, buttonEl)).toEqual({ type: "scale", deltaPercent: -OVERLAY_SCALE_STEP_PERCENT });
+    expect(resolveOverlayKeyboardAction({ key: "Delete" }, buttonEl)).toEqual({ type: "delete" });
+    expect(resolveOverlayKeyboardAction({ key: "Backspace" }, buttonEl)).toEqual({ type: "delete" });
+  });
+
+  it("guards against editable targets (inputs, sliders, textareas, selects) and modifier keys", () => {
+    const inputEl = createMockElement({ tagName: "INPUT" });
+    const textareaEl = createMockElement({ tagName: "TEXTAREA" });
+    const selectEl = createMockElement({ tagName: "SELECT" });
+    const editableDiv = createMockElement({ tagName: "DIV", isContentEditable: true });
+    const buttonEl = createMockElement({ tagName: "BUTTON" });
+
+    expect(resolveOverlayKeyboardAction({ key: "ArrowLeft" }, inputEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "+" }, inputEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "-" }, textareaEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "Backspace" }, selectEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "Delete" }, editableDiv)).toBeNull();
+
+    expect(resolveOverlayKeyboardAction({ key: "ArrowLeft", ctrlKey: true }, buttonEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "+", metaKey: true }, buttonEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "Delete", altKey: true }, buttonEl)).toBeNull();
   });
 });

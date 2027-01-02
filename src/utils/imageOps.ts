@@ -210,7 +210,7 @@ export interface AdjustmentValues {
   temperature: number; // -100..100
   tint: number; // -100..100
   grayscale: boolean;
-  vignette: number; // 0..100
+  vignette: number; // -100..100
   blur: number; // 0..20
   pixelate: number; // 1..40
   clarityRadius?: number; // optional proxy-scaled spatial radius (px)
@@ -1463,7 +1463,7 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
         }
       }
 
-      if (vigStrength > 0) {
+      if (vigStrength !== 0) {
         const d = Math.hypot(x - cx, y - cy) / maxDist;
         const factor = Math.max(0, 1 - vigStrength * d * d * 0.9);
         r *= factor;

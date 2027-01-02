@@ -25,7 +25,7 @@ export type MaskCommand =
 export type EditOperation =
   | { id: string; kind: "crop"; label: string; crop: Rect }
   | { id: string; kind: "restore"; label: string; regions: number }
-  | { id: string; kind: "retouch"; label: string; tool: "clone" | "heal" }
+  | { id: string; kind: "retouch"; label: string; tool: "clone" | "heal" | "dodge" | "burn" | "sponge" }
   | { id: string; kind: "enhance"; label: string; scale: number }
   | { id: string; kind: "cutout"; label: string }
   | { id: string; kind: "overlay"; label: string; count: number }
@@ -37,6 +37,7 @@ export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout" 
 
 export const SESSION_SCHEMA_VERSION = 1;
 export const MAX_SOURCE_PIXELS = 64_000_000;
+export const MAX_RESIZE_DECODE_PIXELS = MAX_SOURCE_PIXELS * 2;
 export const MAX_MASK_COMMANDS = 100;
 export const MAX_EDIT_STATES = 15;
 export const MAX_PROJECT_SNAPSHOTS = 12;

@@ -4,6 +4,7 @@ import {
   ExportOptionsFields,
   useAvifEncoderBackend
 } from "./ExportOptionsFields";
+import { HiddenFileInput } from "./HiddenFileInput";
 import { SrOnly } from "./SrOnly";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
@@ -32,8 +33,14 @@ import {
 } from "../utils/zipPackager";
 import {
   computeBatchFilterCounts,
+  computeVisibleBatchSelection,
+  getBatchRunCandidates,
+  getBatchZipExportPlan,
   isBatchItemIncluded,
   matchesBatchStatusFilter,
+  pruneBatchSelection,
+  toggleBatchSelectionId,
+  toggleVisibleBatchSelection,
   type BatchStatusFilter
 } from "../utils/batchSelection";
 import {
@@ -58,7 +65,7 @@ import {
   parseDimensionDraft
 } from "../utils/exportValidation";
 import { findMatchingPresetId, sanitizeAdjustments, type ColorPreset } from "../utils/colorPresets";
-import { isNativeRasterFile, isSupportedImageFile } from "../utils/fileImport";
+import { extractDroppedFiles, isNativeRasterFile, isSupportedImageFile } from "../utils/fileImport";
 import { renderImagePreviewUrl } from "../utils/imageDecoder";
 import {
   BATCH_CUTOUT_SUMMARY,
@@ -115,7 +122,10 @@ interface BatchWorkspaceProps {
   zipping: boolean;
   progressPct: number | null;
   etaLabel: string | null;
-  onAddFiles: (files: FileList | File[]) => void;
+  onAddFiles: (
+    files: FileList | File[],
+    options?: { fromDirectory?: boolean; truncated?: boolean; source?: "drop" | "picker" }
+  ) => void;
   onToggleItemIncluded?: (id: string) => void;
   onSetItemsIncluded?: (ids: string[], included: boolean) => void;
   onRemoveSelected?: (ids: string[]) => void;
@@ -137,7 +147,10 @@ interface BatchWorkspaceProps {
   onCancelBatch: () => void;
   onDownloadZip: () => void;
   onOpenFilePicker: () => void;
+  onOpenFolderPicker?: () => void;
   initialShowExportControls?: boolean;
+  initialStatusFilter?: BatchStatusFilter;
+  initialSelectedIds?: string[];
 }
 
 function summarizeAdjustments(adj: AdjustmentValues): string {
@@ -157,7 +170,7 @@ function summarizeAdjustments(adj: AdjustmentValues): string {
   if (adj.temperature !== 0) parts.push(`Warmth ${adj.temperature > 0 ? `+${adj.temperature}` : adj.temperature}`);
   if (adj.tint !== 0) parts.push(`Tint ${adj.tint > 0 ? `+${adj.tint}` : adj.tint}`);
   if (adj.grayscale) parts.push("Grayscale");
-  if (adj.vignette > 0) parts.push(`Vignette ${adj.vignette}%`);
+  if (adj.vignette !== 0) parts.push(`Vignette ${adj.vignette > 0 ? `+${adj.vignette}` : adj.vignette}%`);
   if (adj.blur > 0) parts.push(`Blur ${adj.blur}px`);
   if (adj.pixelate > 1) parts.push(`Pixelate ${adj.pixelate}px`);
   if (!isDefaultLevels(adj.levels)) parts.push("Levels");
@@ -236,7 +249,10 @@ export function BatchWorkspace({
   onCancelBatch,
   onDownloadZip,
   onOpenFilePicker,
-  initialShowExportControls = false
+  onOpenFolderPicker,
+  initialShowExportControls = false,
+  initialStatusFilter = "all",
+  initialSelectedIds = []
 }: BatchWorkspaceProps) {
   const [dragOver, setDragOver] = useState(false);
   const [showColorSliders, setShowColorSliders] = useState(false);
@@ -255,7 +271,8 @@ export function BatchWorkspace({
   const [recipeBundleError, setRecipeBundleError] = useState<string | null>(null);
   const [batchLutError, setBatchLutError] = useState<string | null>(null);
   const [confirmingClear, setConfirmingClear] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<BatchStatusFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<BatchStatusFilter>(initialStatusFilter);
+  const [selectedIds, setSelectedIds] = useState<string[]>(initialSelectedIds);
   const masterCheckboxRef = useRef<HTMLInputElement | null>(null);
   const clearQueueBtnRef = useRef<HTMLButtonElement | null>(null);
   const cancelClearBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -602,37 +619,62 @@ export function BatchWorkspace({
     () => items.filter(item => matchesBatchStatusFilter(item, statusFilter)),
     [items, statusFilter]
   );
-  const visibleIncludedCount = visibleItems.filter(isBatchItemIncluded).length;
-  const allVisibleIncluded = visibleItems.length > 0 && visibleIncludedCount === visibleItems.length;
-  const someVisibleIncluded =
-    visibleIncludedCount > 0 && visibleIncludedCount < visibleItems.length;
-  const visibleSelectedIds = visibleItems.filter(isBatchItemIncluded).map(item => item.id);
+  const visibleSelection = useMemo(
+    () => computeVisibleBatchSelection(visibleItems, selectedIds),
+    [visibleItems, selectedIds]
+  );
+  const {
+    visibleSelectedIds,
+    visibleSelectedCount,
+    allVisibleSelected,
+    someVisibleSelected,
+    includableSelectedIds,
+    skippableSelectedIds
+  } = visibleSelection;
+  const visibleSelectedIdSet = useMemo(() => new Set(visibleSelectedIds), [visibleSelectedIds]);
+
+  useEffect(() => {
+    const visibleIdSet = new Set(visibleItems.map(item => item.id));
+    setSelectedIds(prev => pruneBatchSelection(prev, visibleIdSet));
+  }, [visibleItems]);
 
   useEffect(() => {
     if (masterCheckboxRef.current) {
-      masterCheckboxRef.current.indeterminate = someVisibleIncluded;
+      masterCheckboxRef.current.indeterminate = someVisibleSelected;
     }
-  }, [someVisibleIncluded]);
+  }, [someVisibleSelected]);
 
-  const includedItems = items.filter(isBatchItemIncluded);
+  function handleStatusFilterChange(nextFilter: BatchStatusFilter) {
+    setStatusFilter(nextFilter);
+    const nextVisibleIds = new Set(
+      items.filter(item => matchesBatchStatusFilter(item, nextFilter)).map(item => item.id)
+    );
+    setSelectedIds(prev => pruneBatchSelection(prev, nextVisibleIds));
+  }
+
+  const runCandidates = useMemo(
+    () => getBatchRunCandidates(items, currentRecipeHash),
+    [items, currentRecipeHash]
+  );
+  const zipExportPlan = useMemo(
+    () => getBatchZipExportPlan(items, currentRecipeHash),
+    [items, currentRecipeHash]
+  );
+  const includedItems = runCandidates.includedItems;
   const includedCount = includedItems.length;
   const completedCount = filterCounts.done;
   const outdatedCount = items.filter(i => isBatchItemOutdated(i, currentRecipeHash)).length;
-  const includedCompletedCount = includedItems.filter(
-    i => i.status === "done" && Boolean(i.outputBlob)
-  ).length;
+  const includedCompletedCount = zipExportPlan.readyItems.length;
   const includedOutdatedCount = includedItems.filter(i =>
     isBatchItemOutdated(i, currentRecipeHash)
   ).length;
   const failedCount = filterCounts.failed;
-  const includedPendingCount = includedItems.filter(
-    i => i.status !== "done" || isBatchItemOutdated(i, currentRecipeHash)
-  ).length;
+  const includedPendingCount = runCandidates.pendingItems.length;
   const runCount = includedPendingCount > 0 ? includedPendingCount : includedCount;
   const allReadyForZip =
     includedCount > 0 &&
     includedCompletedCount === includedCount &&
-    includedOutdatedCount === 0 &&
+    !zipExportPlan.hasOutdatedIncluded &&
     !running;
   const actionsDisabled = running || busy;
 
@@ -771,7 +813,7 @@ export function BatchWorkspace({
         aria-label="Batch image queue"
         onDragOver={e => {
           e.preventDefault();
-          if (!running) setDragOver(true);
+          if (!running && !busy) setDragOver(true);
         }}
         onDragLeave={e => {
           if (e.currentTarget === e.target) setDragOver(false);
@@ -779,10 +821,16 @@ export function BatchWorkspace({
         onDrop={e => {
           e.preventDefault();
           setDragOver(false);
-          if (running) return;
-          if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            onAddFiles(e.dataTransfer.files);
-          }
+          if (running || busy) return;
+          void extractDroppedFiles(e.dataTransfer).then(result => {
+            if (result.files.length > 0 || result.fromDirectory) {
+              onAddFiles(result.files, {
+                fromDirectory: result.fromDirectory,
+                truncated: result.truncated,
+                source: "drop"
+              });
+            }
+          });
         }}
       >
         <div className="batch-stage-head">
@@ -844,19 +892,16 @@ export function BatchWorkspace({
                 <input
                   ref={masterCheckboxRef}
                   type="checkbox"
-                  className={`batch-checkbox${someVisibleIncluded ? " indeterminate" : ""}`}
-                  checked={allVisibleIncluded}
+                  className={`batch-checkbox${someVisibleSelected ? " indeterminate" : ""}`}
+                  checked={allVisibleSelected}
                   disabled={running || visibleItems.length === 0}
                   onChange={() => {
                     if (running || visibleItems.length === 0) return;
-                    onSetItemsIncluded(
-                      visibleItems.map(item => item.id),
-                      !allVisibleIncluded
-                    );
+                    setSelectedIds(prev => toggleVisibleBatchSelection(prev, visibleItems));
                   }}
                 />
                 <span>
-                  {includedCount} of {items.length} selected
+                  {visibleSelectedCount} of {visibleItems.length} selected
                 </span>
               </label>
 
@@ -879,7 +924,7 @@ export function BatchWorkspace({
                     type="button"
                     className={`batch-filter-pill${statusFilter === pill.key ? " active" : ""}`}
                     aria-pressed={statusFilter === pill.key}
-                    onClick={() => setStatusFilter(pill.key)}
+                    onClick={() => handleStatusFilterChange(pill.key)}
                   >
                     {pill.label} {pill.count}
                   </button>
@@ -887,14 +932,39 @@ export function BatchWorkspace({
               </div>
             </div>
 
-            <button
-              type="button"
-              className="batch-text-btn batch-remove-selected-btn"
-              onClick={() => onRemoveSelected(visibleSelectedIds)}
-              disabled={running || visibleSelectedIds.length === 0}
-            >
-              Remove selected
-            </button>
+            <div className="batch-bulk-actions" role="group" aria-label="Bulk actions for selected items">
+              <button
+                type="button"
+                className="batch-text-btn batch-bulk-action-btn batch-include-selected-btn"
+                aria-label={`Include ${includableSelectedIds.length} selected ${includableSelectedIds.length === 1 ? "item" : "items"}`}
+                onClick={() => onSetItemsIncluded(includableSelectedIds, true)}
+                disabled={running || includableSelectedIds.length === 0}
+              >
+                Include ({includableSelectedIds.length})
+              </button>
+              <button
+                type="button"
+                className="batch-text-btn batch-bulk-action-btn batch-skip-selected-btn"
+                aria-label={`Skip ${skippableSelectedIds.length} selected ${skippableSelectedIds.length === 1 ? "item" : "items"}`}
+                onClick={() => onSetItemsIncluded(skippableSelectedIds, false)}
+                disabled={running || skippableSelectedIds.length === 0}
+              >
+                Skip ({skippableSelectedIds.length})
+              </button>
+              <button
+                type="button"
+                className="batch-text-btn batch-bulk-action-btn batch-remove-selected-btn"
+                aria-label={`Remove ${visibleSelectedIds.length} selected ${visibleSelectedIds.length === 1 ? "item" : "items"}`}
+                onClick={() => {
+                  const removeSet = new Set(visibleSelectedIds);
+                  onRemoveSelected(visibleSelectedIds);
+                  setSelectedIds(prev => prev.filter(id => !removeSet.has(id)));
+                }}
+                disabled={running || visibleSelectedIds.length === 0}
+              >
+                Remove ({visibleSelectedIds.length})
+              </button>
+            </div>
           </div>
         )}
 
@@ -910,18 +980,36 @@ export function BatchWorkspace({
 
         <div className="batch-queue-list">
           {items.length === 0 ? (
-            <div
-              className="batch-empty"
-              onClick={onOpenFilePicker}
-              role="button"
-              tabIndex={0}
-              onKeyDown={e => {
-                if (e.key === "Enter" || e.key === " ") onOpenFilePicker();
-              }}
-            >
+            <div className="batch-empty" onClick={onOpenFilePicker}>
               <div className="upload-icon">↥</div>
-              <strong>Drop multiple images here</strong>
-              <span>or click + Add images above · PNG, JPG, WEBP, BMP, RAW, TIFF, SVG</span>
+              <strong>Drop images or folders here</strong>
+              <span>or click + Add images or Add folder above · PNG, JPG, WEBP, BMP, RAW, TIFF, SVG</span>
+              <div className="batch-empty-actions">
+                <button
+                  type="button"
+                  className="subtle batch-empty-action-btn"
+                  disabled={running}
+                  onClick={e => {
+                    e.stopPropagation();
+                    onOpenFilePicker();
+                  }}
+                >
+                  Choose images
+                </button>
+                {onOpenFolderPicker && (
+                  <button
+                    type="button"
+                    className="subtle batch-empty-action-btn"
+                    disabled={running}
+                    onClick={e => {
+                      e.stopPropagation();
+                      onOpenFolderPicker();
+                    }}
+                  >
+                    Choose folder
+                  </button>
+                )}
+              </div>
             </div>
           ) : visibleItems.length === 0 ? (
             <div className="batch-filter-empty" role="status">
@@ -929,7 +1017,7 @@ export function BatchWorkspace({
               <button
                 type="button"
                 className="subtle batch-filter-reset-btn"
-                onClick={() => setStatusFilter("all")}
+                onClick={() => handleStatusFilterChange("all")}
               >
                 Show all items
               </button>
@@ -937,6 +1025,7 @@ export function BatchWorkspace({
           ) : (
             visibleItems.map(item => {
               const isIncluded = isBatchItemIncluded(item);
+              const isSelected = visibleSelectedIdSet.has(item.id);
               const isProcessing = item.status === "processing";
               const isDone = item.status === "done" && Boolean(item.outputBlob);
               const isOutdated = isBatchItemOutdated(item, currentRecipeHash);
@@ -955,10 +1044,10 @@ export function BatchWorkspace({
                     <input
                       type="checkbox"
                       className="batch-checkbox batch-row-checkbox"
-                      checked={isIncluded}
+                      checked={isSelected}
                       disabled={running}
-                      aria-label={`Include ${item.name}`}
-                      onChange={() => onToggleItemIncluded(item.id)}
+                      aria-label={`Select ${item.name}`}
+                      onChange={() => setSelectedIds(prev => toggleBatchSelectionId(prev, item.id))}
                     />
                     {displayThumb ? (
                       <button
@@ -1112,11 +1201,25 @@ export function BatchWorkspace({
 
                     <button
                       type="button"
+                      className={`subtle batch-include-toggle-btn${!isIncluded ? " is-skipped" : ""}`}
+                      onClick={() => onToggleItemIncluded(item.id)}
+                      disabled={running}
+                      aria-label={isIncluded ? `Skip ${item.name}` : `Include ${item.name}`}
+                      title={isIncluded ? `Skip ${item.name} from batch run` : `Include ${item.name} in batch run`}
+                    >
+                      {isIncluded ? "Skip" : "Include"}
+                    </button>
+
+                    <button
+                      type="button"
                       className="batch-remove-btn"
                       aria-label={`Remove ${item.name}`}
-                      onClick={() => onRemoveItem(item.id)}
-                      disabled={isProcessing}
-                      title={isProcessing ? "Cancel batch to remove active item" : `Remove ${item.name}`}
+                      onClick={() => {
+                        onRemoveItem(item.id);
+                        setSelectedIds(prev => prev.filter(id => id !== item.id));
+                      }}
+                      disabled={running}
+                      title={running ? "Cancel batch to remove items" : `Remove ${item.name}`}
                     >
                       ×
                     </button>
@@ -1369,11 +1472,9 @@ export function BatchWorkspace({
           </div>
 
           <div className="batch-preset-transfer-row">
-            <input
+            <HiddenFileInput
               ref={recipeBundleInputRef}
-              type="file"
               accept=".json,application/json"
-              className="sr-only"
               aria-label="Import batch recipe JSON bundle"
               onChange={e => {
                 const file = e.target.files?.[0];
@@ -1981,11 +2082,9 @@ export function BatchWorkspace({
               const missingBatchLut = Boolean(activeBatchLut?.id && !matchedBatchLut);
               return (
                 <div className="batch-lut-box">
-                  <input
+                  <HiddenFileInput
                     ref={batchLutInputRef}
-                    type="file"
                     accept=".cube"
-                    className="sr-only"
                     aria-label="Import .cube 3D LUT for batch color"
                     onChange={e => {
                       const file = e.target.files?.[0];
@@ -1999,11 +2098,9 @@ export function BatchWorkspace({
                       });
                     }}
                   />
-                  <input
+                  <HiddenFileInput
                     ref={batchLutReattachInputRef}
-                    type="file"
                     accept=".cube"
-                    className="sr-only"
                     aria-label="Re-attach missing .cube LUT for batch color"
                     onChange={e => {
                       const file = e.target.files?.[0];
@@ -2203,8 +2300,8 @@ export function BatchWorkspace({
                     <input type="range" min={-100} max={100} value={recipe.color.adjustments.tint} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ tint: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("tint"); }} />
                   </label>
                   <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("vignette")}>
-                    Vignette <b>{recipe.color.adjustments.vignette}%</b>
-                    <input type="range" min={0} max={100} value={recipe.color.adjustments.vignette} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ vignette: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("vignette"); }} />
+                    Vignette <b>{recipe.color.adjustments.vignette > 0 ? `+${recipe.color.adjustments.vignette}` : recipe.color.adjustments.vignette}%</b>
+                    <input type="range" min={-100} max={100} value={recipe.color.adjustments.vignette} disabled={running} title="Double-click to reset" onChange={e => updateAdj({ vignette: Number(e.target.value) })} onDoubleClick={e => { e.stopPropagation(); resetBatchAdj("vignette"); }} />
                   </label>
                   <label title="Double-click to reset" onDoubleClick={() => resetBatchAdj("blur")}>
                     Blur <b>{recipe.color.adjustments.blur}px</b>
@@ -2390,12 +2487,10 @@ export function BatchWorkspace({
                   />
                 ) : (
                   <div className="batch-logo-picker">
-                    <input
+                    <HiddenFileInput
                       ref={logoInputRef}
-                      type="file"
                       accept="image/png,image/webp"
                       aria-label="Upload watermark logo"
-                      className="sr-only"
                       disabled={running}
                       onChange={e => {
                         const file = e.target.files?.[0] ?? null;

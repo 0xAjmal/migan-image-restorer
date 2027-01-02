@@ -10,6 +10,7 @@ import {
   hasStyleInPrompt,
   toggleStyleInPrompt
 } from "../utils/dreamlite2Config";
+import { MODEL_CATALOG, type ModelCacheEntryStatus } from "../utils/modelCache";
 import {
   crc32,
   embedPngTextChunks,
@@ -374,6 +375,100 @@ describe("GenerateWorkspace initial layout", () => {
     expect(html).toContain(">Choose PNG</button>");
     expect(html).not.toContain('data-testid="generate-import-banner"');
     expect(html).not.toContain('data-testid="generate-drop-overlay"');
+    // Never renders hardcoded "Cached locally" before Cache Storage confirms all files
+    expect(html).not.toContain("Cached locally");
+  });
+
+  it("renders live uncached, partial, and cached MODEL BUNDLE states with per-file indicators and Download bundle action", () => {
+    const miniCatalog = MODEL_CATALOG.minit2i;
+    const uncachedStatus: ModelCacheEntryStatus = {
+      ...miniCatalog,
+      status: "uncached",
+      cached: false,
+      sizeBytes: null,
+      assetCount: 3,
+      cachedAssetCount: 0,
+      assets: miniCatalog.assets.map(a => ({
+        localFile: a.localFile,
+        url: a.url,
+        label: a.label,
+        maxBytes: a.maxBytes,
+        cached: false,
+        sizeBytes: null
+      }))
+    };
+
+    const uncachedHtml = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        onDownloadModel={async () => {}}
+        initialBundleStatus={uncachedStatus}
+      />
+    );
+    expect(uncachedHtml).toContain("3 files");
+    expect(uncachedHtml).toContain("minit2i.onnx");
+    expect(uncachedHtml).toContain("minit2i.onnx.data");
+    expect(uncachedHtml).toContain("minit2i_vocab.json");
+    expect(uncachedHtml).toContain("Not cached locally · 0 B / 299.4 MB");
+    expect(uncachedHtml).toContain(">Download bundle</button>");
+    expect(uncachedHtml).not.toContain("Cached locally");
+
+    const partialStatus: ModelCacheEntryStatus = {
+      ...uncachedStatus,
+      status: "partial",
+      cached: false,
+      sizeBytes: miniCatalog.assets[0].maxBytes,
+      cachedAssetCount: 1,
+      assets: miniCatalog.assets.map((a, idx) => ({
+        localFile: a.localFile,
+        url: a.url,
+        label: a.label,
+        maxBytes: a.maxBytes,
+        cached: idx === 0,
+        sizeBytes: idx === 0 ? a.maxBytes : null
+      }))
+    };
+
+    const partialHtml = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        onDownloadModel={async () => {}}
+        initialBundleStatus={partialStatus}
+      />
+    );
+    expect(partialHtml).toContain("Partially cached · 2.2 MB / 299.4 MB");
+    expect(partialHtml).toContain(">Resume bundle</button>");
+    expect(partialHtml).not.toContain("Cached locally");
+
+    const cachedStatus: ModelCacheEntryStatus = {
+      ...uncachedStatus,
+      status: "cached",
+      cached: true,
+      sizeBytes: miniCatalog.maxBytes,
+      cachedAssetCount: 3,
+      assets: miniCatalog.assets.map(a => ({
+        localFile: a.localFile,
+        url: a.url,
+        label: a.label,
+        maxBytes: a.maxBytes,
+        cached: true,
+        sizeBytes: a.maxBytes
+      }))
+    };
+
+    const cachedHtml = renderToStaticMarkup(
+      <GenerateWorkspace
+        defaultEngine="wasm"
+        onHandoffToWorkspace={() => {}}
+        onDownloadModel={async () => {}}
+        initialBundleStatus={cachedStatus}
+      />
+    );
+    expect(cachedHtml).toContain("Cached locally · 299.4 MB");
+    expect(cachedHtml).not.toContain(">Download bundle</button>");
+    expect(cachedHtml).not.toContain(">Resume bundle</button>");
   });
 });
 

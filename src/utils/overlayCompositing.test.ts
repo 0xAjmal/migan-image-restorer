@@ -2,17 +2,24 @@ import { describe, expect, it, vi } from "vitest";
 import { MAX_SOURCE_PIXELS } from "../types/document";
 import {
   MIN_OVERLAY_SIZE,
+  centerOverlayItem,
   computeOverlayMetrics,
   computeOverlayProxyDimensions,
   createInitialOverlayPlacement,
+  getOverlayBounds,
+  getOverlayScalePercent,
+  getOverlayScaleRange,
   hitTestOverlay,
   mapBlendModeToCompositeOp,
   moveOverlayItem,
   normalizeRotationDeg,
   renderOverlaysToContext,
   reorderOverlayItem,
+  resetOverlaySize,
   resizeOverlayItem,
   rotateOverlayItem,
+  scaleOverlayItem,
+  setOverlayPosition,
   type OverlayItem
 } from "./overlayCompositing";
 
@@ -123,6 +130,36 @@ describe("overlayCompositing", () => {
     expect(normalizeRotationDeg(270)).toBe(-90);
   });
 
+  it("snaps rotation to 15-degree increments when Shift snapping is enabled, including across quadrant boundaries", () => {
+    const center = { x: 400, y: 300 };
+    const startTop = { x: 400, y: 200 }; // -90 deg in screen space
+    const pointerAtDelta = (deltaDeg: number) => {
+      const rad = ((-90 + deltaDeg) * Math.PI) / 180;
+      return { x: center.x + Math.cos(rad) * 100, y: center.y + Math.sin(rad) * 100 };
+    };
+
+    const orig = makeOverlay({ x: center.x, y: center.y, rotationDeg: 0 });
+    // Small positive rotation rounds to 15 deg (8 deg -> 15 deg) and 0 deg (7 deg -> 0 deg)
+    expect(rotateOverlayItem(orig, startTop, pointerAtDelta(8), true).rotationDeg).toBe(15);
+    expect(rotateOverlayItem(orig, startTop, pointerAtDelta(7), true).rotationDeg).toBe(0);
+    // Negative rotation rounds to -15 deg (-10 deg -> -15 deg)
+    expect(rotateOverlayItem(orig, startTop, pointerAtDelta(-10), true).rotationDeg).toBe(-15);
+    // Without snap flag, preserves fractional/un-snapped angle
+    expect(rotateOverlayItem(orig, startTop, pointerAtDelta(8), false).rotationDeg).toBeCloseTo(8, 1);
+
+    // Quadrant boundary wrap-around: 175 deg + 10 deg = 185 deg -> snaps to 180 deg
+    const nearPos180 = makeOverlay({ x: center.x, y: center.y, rotationDeg: 175 });
+    expect(rotateOverlayItem(nearPos180, startTop, pointerAtDelta(10), true).rotationDeg).toBe(180);
+    // 175 deg + 15 deg = 190 deg -> snaps to 195 deg -> normalized to -165 deg
+    expect(rotateOverlayItem(nearPos180, startTop, pointerAtDelta(15), true).rotationDeg).toBe(-165);
+
+    // Negative quadrant boundary wrap-around: -175 deg - 15 deg = -190 deg -> snaps to -195 deg -> normalized to 165 deg
+    const nearNeg180 = makeOverlay({ x: center.x, y: center.y, rotationDeg: -175 });
+    expect(rotateOverlayItem(nearNeg180, startTop, pointerAtDelta(-15), true).rotationDeg).toBe(165);
+    // -175 deg - 5 deg = -180 deg -> normalized to 180 deg
+    expect(rotateOverlayItem(nearNeg180, startTop, pointerAtDelta(-5), true).rotationDeg).toBe(180);
+  });
+
   it("reorders overlays in z-order cleanly", () => {
     const a = makeOverlay({ id: "a" });
     const b = makeOverlay({ id: "b" });
@@ -172,5 +209,53 @@ describe("overlayCompositing", () => {
     expect(ctx.rotate).toHaveBeenCalledTimes(1);
     expect(ctx.save).toHaveBeenCalledTimes(2);
     expect(ctx.restore).toHaveBeenCalledTimes(2);
+  });
+
+  it("sets position with clamping, scales preserving aspect ratio, centers, and resets size", () => {
+    const orig = makeOverlay({
+      x: 400,
+      y: 300,
+      width: 200,
+      height: 100,
+      naturalWidth: 400,
+      naturalHeight: 200
+    });
+
+    expect(getOverlayScalePercent(orig)).toBe(50);
+
+    const bounds = getOverlayBounds(orig, 1000, 800);
+    expect(bounds.minX).toBeLessThan(0);
+    expect(bounds.maxX).toBeGreaterThan(1000);
+
+    const positioned = setOverlayPosition(orig, 120, 90, 1000, 800);
+    expect(positioned.x).toBe(120);
+    expect(positioned.y).toBe(90);
+
+    const clampedPos = setOverlayPosition(orig, -9999, 9999, 1000, 800);
+    expect(clampedPos.x).toBeGreaterThanOrEqual(bounds.minX);
+    expect(clampedPos.y).toBeLessThanOrEqual(bounds.maxY);
+
+    const scaledUp = scaleOverlayItem(orig, 100, 1000, 800);
+    expect(scaledUp.width).toBe(400);
+    expect(scaledUp.height).toBe(200);
+    expect(scaledUp.width / scaledUp.height).toBeCloseTo(2, 2);
+
+    const scaledMin = scaleOverlayItem(orig, 1, 1000, 800);
+    expect(scaledMin.width).toBeGreaterThanOrEqual(MIN_OVERLAY_SIZE);
+    expect(scaledMin.height).toBeGreaterThanOrEqual(MIN_OVERLAY_SIZE);
+    expect(scaledMin.width / scaledMin.height).toBeCloseTo(2, 2);
+
+    const range = getOverlayScaleRange(orig, 1000, 800);
+    expect(range.min).toBeGreaterThanOrEqual(1);
+    expect(range.max).toBeGreaterThanOrEqual(range.min);
+
+    const centered = centerOverlayItem(positioned, 1000, 800);
+    expect(centered.x).toBe(500);
+    expect(centered.y).toBe(400);
+
+    const reset = resetOverlaySize(scaledUp, 1000, 800);
+    const initial = createInitialOverlayPlacement(400, 200, 1000, 800, 0);
+    expect(reset.width).toBe(initial.width);
+    expect(reset.height).toBe(initial.height);
   });
 });
