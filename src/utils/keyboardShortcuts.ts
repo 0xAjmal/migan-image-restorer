@@ -11,7 +11,10 @@ export type EditorTool =
   | "hand"
   | "dustScratch"
   | "clone"
-  | "heal";
+  | "heal"
+  | "dodge"
+  | "burn"
+  | "sponge";
 export type ZoomShortcutAction = "in" | "out" | "fit" | "actual";
 export type CropShortcutAction =
   | "swap-orientation"
@@ -50,7 +53,10 @@ export const TOOL_SHORTCUT_KEYS: Record<EditorTool, string> = {
   hand: "H",
   dustScratch: "D",
   clone: "S",
-  heal: "J"
+  heal: "J",
+  dodge: "G",
+  burn: "U",
+  sponge: "P"
 };
 
 const KEY_TO_TOOL: Record<string, EditorTool> = {
@@ -64,7 +70,10 @@ const KEY_TO_TOOL: Record<string, EditorTool> = {
   h: "hand",
   d: "dustScratch",
   s: "clone",
-  j: "heal"
+  j: "heal",
+  g: "dodge",
+  u: "burn",
+  p: "sponge"
 };
 
 const CODE_TO_TOOL: Record<string, EditorTool> = {
@@ -77,7 +86,10 @@ const CODE_TO_TOOL: Record<string, EditorTool> = {
   KeyC: "colorRange",
   KeyH: "hand",
   KeyS: "clone",
-  KeyJ: "heal"
+  KeyJ: "heal",
+  KeyG: "dodge",
+  KeyU: "burn",
+  KeyP: "sponge"
 };
 
 function resolveShortcutStorage(storage?: ShortcutStorageLike | null): ShortcutStorageLike | null {
@@ -167,6 +179,8 @@ export type UndoRedoAction =
   | "redo-mask"
   | "undo-cutout"
   | "redo-cutout"
+  | "undo-overlay"
+  | "redo-overlay"
   | "undo-annotate"
   | "redo-annotate"
   | "undo-redact"
@@ -186,6 +200,10 @@ export interface UndoRedoRoutingContext {
   cutoutActive?: boolean;
   cutoutCommandIdx?: number;
   cutoutCommandCount?: number;
+  overlayActive?: boolean;
+  overlayHistoryIdx?: number;
+  overlayHistoryCount?: number;
+  overlayHasDrafts?: boolean;
   annotateActive?: boolean;
   annotateHistoryIdx?: number;
   annotateHistoryCount?: number;
@@ -200,7 +218,7 @@ export interface UndoRedoRoutingContext {
 }
 
 export function isRetouchTool(tool?: EditorTool): boolean {
-  return tool === "clone" || tool === "heal";
+  return tool === "clone" || tool === "heal" || tool === "dodge" || tool === "burn" || tool === "sponge";
 }
 
 export function isEditableTarget(el: Element | null | undefined): boolean {
@@ -357,8 +375,18 @@ export function resolveUndoRedoAction(
     return "none";
   }
   if (ctx.workspace === "edit") {
-    const hasStageDrafts = Boolean(ctx.annotateHasDrafts || ctx.redactHasDrafts);
-    if (ctx.annotateActive) {
+    const hasStageDrafts = Boolean(ctx.annotateHasDrafts || ctx.redactHasDrafts || ctx.overlayHasDrafts);
+    if (ctx.overlayActive) {
+      const idx = ctx.overlayHistoryIdx ?? 0;
+      const count = ctx.overlayHistoryCount ?? 0;
+      if (direction === "undo") {
+        if (idx > 0) return "undo-overlay";
+        if (hasStageDrafts) return "none";
+      } else {
+        if (idx >= 0 && idx < count - 1) return "redo-overlay";
+        if (hasStageDrafts) return "none";
+      }
+    } else if (ctx.annotateActive) {
       const idx = ctx.annotateHistoryIdx ?? 0;
       const count = ctx.annotateHistoryCount ?? 0;
       if (direction === "undo") {

@@ -287,6 +287,8 @@ describe("getWorkspaceReadyMessage & getWorkspaceTabLabel", () => {
     expect(getWorkspaceTabLabel("enhance")).toBe("Enhance");
     expect(getWorkspaceTabLabel("cutout")).toBe("Cutout");
     expect(getWorkspaceTabLabel("batch")).toBe("Batch");
+    expect(getWorkspaceTabLabel("collage")).toBe("Collage");
+    expect(getWorkspaceTabLabel("generate")).toBe("Generate");
   });
 
   it("returns tab-scoped ready messages when an image is loaded", () => {
@@ -297,6 +299,8 @@ describe("getWorkspaceReadyMessage & getWorkspaceTabLabel", () => {
     expect(getWorkspaceReadyMessage("enhance", true)).toContain("Enhance");
     expect(getWorkspaceReadyMessage("cutout", true)).toContain("Cutout");
     expect(getWorkspaceReadyMessage("batch", false)).toContain("Batch");
+    expect(getWorkspaceReadyMessage("collage", false)).toContain("Collage");
+    expect(getWorkspaceReadyMessage("generate", false)).toContain("Generate");
   });
 
   it("returns tab-scoped empty-state messages when no image is loaded", () => {
