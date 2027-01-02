@@ -42,7 +42,7 @@ import {
   type StatusToastTone
 } from "./utils/statusToast";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
-import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
+import type { InferenceErrorState } from "./types/inference";
 import {
   MAX_EDIT_STATES,
   MAX_MASK_COMMANDS,
@@ -11540,6 +11540,57 @@ export default function App() {
     });
   }
 
+  async function encodeSegmentCanvas(params: {
+    base: HTMLCanvasElement;
+    ortPath: string;
+    activeEngine: Engine;
+    imageVersion: number;
+    runEpoch: number;
+    statusMessage: string;
+  }): Promise<boolean> {
+    const { base, ortPath, activeEngine, imageVersion, runEpoch, statusMessage } = params;
+    setMessage(statusMessage);
+    const bctx = base.getContext("2d", { willReadFrequently: true })!;
+    const imgData = bctx.getImageData(0, 0, base.width, base.height);
+    const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
+    await runSegmentEncodeTask(
+      {
+        type: "segmentEncode",
+        ortPath,
+        engine: activeEngine,
+        imageVersion,
+        width: base.width,
+        height: base.height,
+        imageRgba: rgbaCopy
+      },
+      [rgbaCopy]
+    );
+    if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) {
+      return false;
+    }
+    segmentEmbeddingVersionRef.current = imageVersion;
+    setSegmentEmbeddingCached(true);
+    setModelCacheRefreshToken(t => t + 1);
+    return true;
+  }
+
+  function reportSegmentError(
+    err: unknown,
+    activeEngine: Engine,
+    defaultModelKey: ModelKey
+  ) {
+    const resolved = resolveInferenceError(err, {
+      handleAbort: false,
+      operation: "segment",
+      defaultEngine: activeEngine,
+      defaultModelKey,
+      formatFailureMessage: detail => detail
+    });
+    setStatus("error");
+    setMessage(resolved.message);
+    setInferenceError(resolved.inferenceError);
+  }
+
   async function ensureSegmentEncoded(overrides?: { engine?: Engine }) {
     const base = imageCanvas.current;
     if (!base || base.width <= 0 || base.height <= 0 || busyRef.current) return;
@@ -11555,26 +11606,15 @@ export default function App() {
     const ortPath = new URL("ort/", window.location.href).href;
 
     try {
-      setMessage("Preparing Object Select (encoding image)…");
-      const bctx = base.getContext("2d", { willReadFrequently: true })!;
-      const imgData = bctx.getImageData(0, 0, base.width, base.height);
-      const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
-      await runSegmentEncodeTask(
-        {
-          type: "segmentEncode",
-          ortPath,
-          engine: activeEngine,
-          imageVersion,
-          width: base.width,
-          height: base.height,
-          imageRgba: rgbaCopy
-        },
-        [rgbaCopy]
-      );
-      if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
-      segmentEmbeddingVersionRef.current = imageVersion;
-      setSegmentEmbeddingCached(true);
-      setModelCacheRefreshToken(t => t + 1);
+      const encoded = await encodeSegmentCanvas({
+        base,
+        ortPath,
+        activeEngine,
+        imageVersion,
+        runEpoch,
+        statusMessage: "Preparing Object Select (encoding image)…"
+      });
+      if (!encoded) return;
       setStatus("ready");
       setMessage("Object Select ready · Hover over an object to preview, click to select.");
     } catch (err) {
@@ -11582,19 +11622,7 @@ export default function App() {
         setStatus("ready");
         return;
       }
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
-      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
-      const errModelKey = err instanceof WorkerInferenceError && err.modelKey ? err.modelKey : "samEncoder";
-      setStatus("error");
-      setMessage(rawMessage);
-      setInferenceError({
-        code: errCode,
-        operation: "segment",
-        modelKey: errModelKey,
-        engine: errEngine,
-        rawMessage
-      });
+      reportSegmentError(err, activeEngine, "samEncoder");
     } finally {
       setBusy(false);
       setProgress(null);
@@ -11711,26 +11739,15 @@ export default function App() {
     try {
       if (segmentEmbeddingVersionRef.current !== imageVersion) {
         activeModelKey = "samEncoder";
-        setMessage("Encoding local SAM image embedding…");
-        const bctx = base.getContext("2d", { willReadFrequently: true })!;
-        const imgData = bctx.getImageData(0, 0, base.width, base.height);
-        const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
-        await runSegmentEncodeTask(
-          {
-            type: "segmentEncode",
-            ortPath,
-            engine: activeEngine,
-            imageVersion,
-            width: base.width,
-            height: base.height,
-            imageRgba: rgbaCopy
-          },
-          [rgbaCopy]
-        );
-        if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
-        segmentEmbeddingVersionRef.current = imageVersion;
-        setSegmentEmbeddingCached(true);
-        setModelCacheRefreshToken(t => t + 1);
+        const encoded = await encodeSegmentCanvas({
+          base,
+          ortPath,
+          activeEngine,
+          imageVersion,
+          runEpoch,
+          statusMessage: "Encoding local SAM image embedding…"
+        });
+        if (!encoded) return;
       }
 
       activeModelKey = "samDecoder";
@@ -11766,19 +11783,7 @@ export default function App() {
       setSegmentPoints(prevPoints);
       segmentPreviewPatchRef.current = prevPatch;
       setSegmentPreviewPatch(prevPatch);
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
-      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
-      const errModelKey = err instanceof WorkerInferenceError && err.modelKey ? err.modelKey : activeModelKey;
-      setStatus("error");
-      setMessage(rawMessage);
-      setInferenceError({
-        code: errCode,
-        operation: "segment",
-        modelKey: errModelKey,
-        engine: errEngine,
-        rawMessage
-      });
+      reportSegmentError(err, activeEngine, activeModelKey);
     } finally {
       setBusy(false);
       setProgress(null);
