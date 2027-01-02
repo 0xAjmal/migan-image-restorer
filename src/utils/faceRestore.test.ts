@@ -282,6 +282,248 @@ describe("mask-overlap pre-filtering", () => {
     paintMaskPixel(mask, w, 32, 32, 0);
     expect(doesAlignedFaceOverlapMask(srcToAligned, mask, w, h, size)).toBe(true);
   });
+
+  it("matches full-canvas results when given cropped mask sub-rectangles with maskOffsetX/Y", () => {
+    const w = 128;
+    const h = 128;
+    const fullMask = makeUnmaskedBuffer(w, h);
+    const face = makeFaceAt(80, 72, 20);
+    const srcToAligned = estimateSimilarityTransform(face.landmarks, FFHQ_TEMPLATE_512, face, 512);
+
+    const cropMask = (rx: number, ry: number, rw: number, rh: number): Uint8ClampedArray => {
+      const sub = new Uint8ClampedArray(rw * rh * 4);
+      for (let y = 0; y < rh; y++) {
+        const srcOff = ((ry + y) * w + rx) * 4;
+        const dstOff = y * rw * 4;
+        sub.set(fullMask.subarray(srcOff, srcOff + rw * 4), dstOff);
+      }
+      return sub;
+    };
+
+    // Unmasked sub-rectangle covering the face returns false
+    expect(doesAlignedFaceOverlapMask(srcToAligned, cropMask(50, 44, 60, 56), 60, 56, 512, 50, 44)).toBe(false);
+    expect(faceOverlapsMask(face, cropMask(50, 44, 60, 56), 60, 56, 512, 50, 44)).toBe(false);
+
+    // Paint a single masked pixel inside the face's feathered region at (84, 76)
+    paintMaskPixel(fullMask, w, 84, 76, 100);
+
+    // Sub-rectangle containing (84, 76) returns true
+    expect(doesAlignedFaceOverlapMask(srcToAligned, cropMask(80, 70, 16, 16), 16, 16, 512, 80, 70)).toBe(true);
+    expect(faceOverlapsMask(face, cropMask(80, 70, 16, 16), 16, 16, 512, 80, 70)).toBe(true);
+
+    // Sub-rectangle not containing (84, 76) returns false
+    expect(doesAlignedFaceOverlapMask(srcToAligned, cropMask(60, 52, 16, 16), 16, 16, 512, 60, 52)).toBe(false);
+    expect(faceOverlapsMask(face, cropMask(60, 52, 16, 16), 16, 16, 512, 60, 52)).toBe(false);
+
+    // Sub-rectangle completely outside face bounds returns false
+    expect(doesAlignedFaceOverlapMask(srcToAligned, cropMask(0, 0, 20, 20), 20, 20, 512, 0, 0)).toBe(false);
+  });
+
+  it("ignores masked pixels in the zero-feather corner region (r >= 1.05) with rotated transforms", () => {
+    const w = 64;
+    const h = 64;
+    const size = 32;
+    const srcToAligned = { a: 1, b: 0, tx: -16, c: 0, d: 1, ty: -16 };
+    const mask = makeUnmaskedBuffer(w, h);
+    // Aligned (1, 1) has nx = ny = (1 - 15.5) / 15.5 = -0.9355 -> r^2 = 1.75 >= 1.1025 -> feather === 0
+    paintMaskPixel(mask, w, 17, 17, 0);
+    expect(computeFaceFeatherWeight(1, 1, size)).toBe(0);
+    expect(doesAlignedFaceOverlapMask(srcToAligned, mask, w, h, size)).toBe(false);
+    // Sub-rectangle covering (16..20, 16..20) also returns false
+    const sub = new Uint8ClampedArray(4 * 4 * 4).fill(255);
+    sub[(1 * 4 + 1) * 4] = 0; // maps to image (17, 17)
+    expect(doesAlignedFaceOverlapMask(srcToAligned, sub, 4, 4, size, 16, 16)).toBe(false);
+  });
+});
+
+describe("optimized feather weight and face blending equivalence", () => {
+  function referenceFeatherWeight(ux: number, uy: number, size: number): number {
+    const margin = size * 0.14;
+    const distEdge = Math.min(ux, uy, size - 1 - ux, size - 1 - uy);
+    if (distEdge <= 0) return 0;
+    const tEdge = Math.max(0, Math.min(1, distEdge / margin));
+    const edgeSmooth = tEdge * tEdge * (3 - 2 * tEdge);
+    const half = (size - 1) * 0.5;
+    const nx = (ux - half) / half;
+    const ny = (uy - half) / half;
+    const r = Math.hypot(nx, ny);
+    const tRad = Math.max(0, Math.min(1, (1.05 - r) / 0.2));
+    const radSmooth = tRad * tRad * (3 - 2 * tRad);
+    return edgeSmooth * radSmooth;
+  }
+
+  function referenceBlendRestoredFaceOntoImage(
+    dstRgba: Uint8ClampedArray,
+    dstW: number,
+    dstH: number,
+    restoredNchw: Float32Array,
+    srcToAligned: { a: number; b: number; tx: number; c: number; d: number; ty: number },
+    blendPct: number,
+    maskRgba?: Uint8ClampedArray,
+    cropSize = 512
+  ): void {
+    const blend = Math.max(0, Math.min(1, blendPct / 100));
+    if (blend <= 0) return;
+    const maxC = cropSize - 1;
+    const planeSize = cropSize * cropSize;
+    for (let y = 0; y < dstH; y++) {
+      for (let x = 0; x < dstW; x++) {
+        const ux = srcToAligned.a * x + srcToAligned.b * y + srcToAligned.tx;
+        const uy = srcToAligned.c * x + srcToAligned.d * y + srcToAligned.ty;
+        if (ux < 0 || uy < 0 || ux > maxC || uy > maxC) continue;
+        const feather = referenceFeatherWeight(ux, uy, cropSize);
+        if (feather <= 0) continue;
+        const dstIdx = (y * dstW + x) * 4;
+        const maskAlpha = maskRgba ? 1 - maskRgba[dstIdx] / 255 : 1;
+        const weight = feather * blend * maskAlpha;
+        if (weight <= 0) continue;
+        const cx0 = Math.floor(ux);
+        const cy0 = Math.floor(uy);
+        const cx1 = Math.min(maxC, cx0 + 1);
+        const cy1 = Math.min(maxC, cy0 + 1);
+        const fx = ux - cx0;
+        const fy = uy - cy0;
+        const wx0 = 1 - fx;
+        const wy0 = 1 - fy;
+        const p00 = cy0 * cropSize + cx0;
+        const p10 = cy0 * cropSize + cx1;
+        const p01 = cy1 * cropSize + cx0;
+        const p11 = cy1 * cropSize + cx1;
+        const w00 = wx0 * wy0;
+        const w10 = fx * wy0;
+        const w01 = wx0 * fy;
+        const w11 = fx * fy;
+        const clamp255 = (v: number) => (v < 0 ? 0 : v > 255 ? 255 : v);
+        const rr = clamp255(((restoredNchw[p00] * w00 + restoredNchw[p10] * w10 + restoredNchw[p01] * w01 + restoredNchw[p11] * w11) * 0.5 + 0.5) * 255);
+        const rg = clamp255(((restoredNchw[planeSize + p00] * w00 + restoredNchw[planeSize + p10] * w10 + restoredNchw[planeSize + p01] * w01 + restoredNchw[planeSize + p11] * w11) * 0.5 + 0.5) * 255);
+        const rb = clamp255(((restoredNchw[2 * planeSize + p00] * w00 + restoredNchw[2 * planeSize + p10] * w10 + restoredNchw[2 * planeSize + p01] * w01 + restoredNchw[2 * planeSize + p11] * w11) * 0.5 + 0.5) * 255);
+        const inv = 1 - weight;
+        dstRgba[dstIdx] = Math.round(dstRgba[dstIdx] * inv + rr * weight);
+        dstRgba[dstIdx + 1] = Math.round(dstRgba[dstIdx + 1] * inv + rg * weight);
+        dstRgba[dstIdx + 2] = Math.round(dstRgba[dstIdx + 2] * inv + rb * weight);
+      }
+    }
+  }
+
+  it("computeFaceFeatherWeight matches reference Math.hypot formula across all radial bands", () => {
+    for (const size of [32, 64, 512]) {
+      for (let i = 0; i <= 20; i++) {
+        for (let j = 0; j <= 20; j++) {
+          const ux = (i / 20) * (size - 1);
+          const uy = (j / 20) * (size - 1);
+          const actual = computeFaceFeatherWeight(ux, uy, size);
+          const expected = referenceFeatherWeight(ux, uy, size);
+          expect(actual).toBeCloseTo(expected, 10);
+        }
+      }
+    }
+  });
+
+  it("blendRestoredFaceOntoImage matches reference scalar math within 1 channel unit across rotated and masked faces", () => {
+    const dstW = 140;
+    const dstH = 120;
+    const baseDst = new Uint8ClampedArray(dstW * dstH * 4);
+    for (let y = 0; y < dstH; y++) {
+      for (let x = 0; x < dstW; x++) {
+        const idx = (y * dstW + x) * 4;
+        baseDst[idx] = (x * 3 + y) & 255;
+        baseDst[idx + 1] = (y * 5 + 40) & 255;
+        baseDst[idx + 2] = ((x + y) * 2) & 255;
+        baseDst[idx + 3] = 190 + ((x + y) % 60);
+      }
+    }
+
+    // Partial gradient mask (some masked-in R=0, some feathered R=128, some unmasked R=255)
+    const mask = new Uint8ClampedArray(dstW * dstH * 4).fill(255);
+    for (let y = 20; y < 100; y++) {
+      for (let x = 35; x < 110; x++) {
+        const idx = (y * dstW + x) * 4;
+        const m = x < 60 ? 0 : x < 85 ? 128 : 255;
+        mask[idx] = m;
+        mask[idx + 1] = m;
+        mask[idx + 2] = m;
+      }
+    }
+
+    for (const cropSize of [64, 512]) {
+      const restored = new Float32Array(3 * cropSize * cropSize);
+      const plane = cropSize * cropSize;
+      for (let y = 0; y < cropSize; y++) {
+        for (let x = 0; x < cropSize; x++) {
+          const i = y * cropSize + x;
+          restored[i] = (x / (cropSize - 1)) * 2 - 1;
+          restored[plane + i] = (y / (cropSize - 1)) * 2 - 1;
+          restored[2 * plane + i] = Math.sin((x + y) * 0.15);
+        }
+      }
+
+      // Rotated + scaled similarity transform mapping destination center (70, 60) -> crop center
+      const angle = 0.37;
+      const scale = (cropSize - 1) / 80;
+      const cos = Math.cos(angle) * scale;
+      const sin = Math.sin(angle) * scale;
+      const half = (cropSize - 1) * 0.5;
+      const srcToAligned = {
+        a: cos,
+        b: -sin,
+        tx: half - (cos * 70 - sin * 60),
+        c: sin,
+        d: cos,
+        ty: half - (sin * 70 + cos * 60)
+      };
+
+      for (const [blendPct, activeMask] of [
+        [100, undefined],
+        [70, mask],
+        [0, undefined]
+      ] as const) {
+        const actual = new Uint8ClampedArray(baseDst);
+        const expected = new Uint8ClampedArray(baseDst);
+
+        blendRestoredFaceOntoImage(actual, dstW, dstH, restored, srcToAligned, blendPct, activeMask, cropSize);
+        referenceBlendRestoredFaceOntoImage(expected, dstW, dstH, restored, srcToAligned, blendPct, activeMask, cropSize);
+
+        let maxDiff = 0;
+        for (let i = 0; i < actual.length; i += 4) {
+          for (let ch = 0; ch < 3; ch++) {
+            const diff = Math.abs(actual[i + ch] - expected[i + ch]);
+            if (diff > maxDiff) maxDiff = diff;
+          }
+          // Alpha must be preserved identically
+          expect(actual[i + 3]).toBe(baseDst[i + 3]);
+        }
+        expect(maxDiff).toBeLessThanOrEqual(1);
+      }
+    }
+  });
+
+  it("clamps out-of-range restoredNchw values to [0, 255] and preserves alpha", () => {
+    const size = 32;
+    const w = 48;
+    const h = 48;
+    const dst = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      dst[i * 4] = 100;
+      dst[i * 4 + 1] = 100;
+      dst[i * 4 + 2] = 100;
+      dst[i * 4 + 3] = 177;
+    }
+
+    const restored = new Float32Array(3 * size * size);
+    const plane = size * size;
+    restored.fill(2.5, 0, plane); // R > 1 -> clamps to 255
+    restored.fill(-2.5, plane, 2 * plane); // G < -1 -> clamps to 0
+    restored.fill(0.0, 2 * plane, 3 * plane); // B = 0 -> 128
+
+    const srcToAligned = { a: 1, b: 0, tx: -8, c: 0, d: 1, ty: -8 };
+    blendRestoredFaceOntoImage(dst, w, h, restored, srcToAligned, 100, undefined, size);
+
+    const centerIdx = (24 * w + 24) * 4;
+    expect(dst[centerIdx]).toBe(255);
+    expect(dst[centerIdx + 1]).toBe(0);
+    expect(dst[centerIdx + 2]).toBe(128);
+    expect(dst[centerIdx + 3]).toBe(177);
+  });
 });
 
 describe("hitTestDetectedFace", () => {

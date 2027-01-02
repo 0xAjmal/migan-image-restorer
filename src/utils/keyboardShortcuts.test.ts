@@ -913,7 +913,6 @@ function createExportContext(overrides: Partial<ExportShortcutContext> = {}): Ex
     showProjectsDrawer: false,
     textActive: false,
     pendingSwitch: false,
-    pendingWorkspaceTab: false,
     ...overrides
   };
 }
@@ -933,7 +932,6 @@ describe("canTriggerExportShortcut", () => {
     expect(canTriggerExportShortcut(createExportContext({ showProjectsDrawer: true }))).toBe(false);
     expect(canTriggerExportShortcut(createExportContext({ textActive: true }))).toBe(false);
     expect(canTriggerExportShortcut(createExportContext({ pendingSwitch: true }))).toBe(false);
-    expect(canTriggerExportShortcut(createExportContext({ pendingWorkspaceTab: true }))).toBe(false);
   });
 });
 
