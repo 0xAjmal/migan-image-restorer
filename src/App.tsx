@@ -1246,6 +1246,7 @@ export default function App() {
   const presetBundleInputRef = useRef<HTMLInputElement | null>(null);
   const [editMaskTool, setEditMaskTool] = useState<EditMaskTool | null>(null);
   const [editMaskBrushSize, setEditMaskBrushSize] = useState(48);
+  const [editMaskFlow, setEditMaskFlow] = useState(100);
   const [editMaskFeather, setEditMaskFeather] = useState(0);
   const [editMaskShowOverlay, setEditMaskShowOverlay] = useState(true);
   const [hasEditMask, setHasEditMask] = useState(false);
@@ -9083,7 +9084,8 @@ export default function App() {
       editMaskStrokePtsRef.current = [p];
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
       const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
-      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, editMaskTool === "eraser", brushHardness, 100);
+      const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
+      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, editMaskTool === "eraser", brushHardness, brushFlow);
       const r = Math.ceil(editMaskBrushSize / 2) + 2;
       const dirty: Rect = { x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 };
       const nextBaseBounds =
@@ -9642,7 +9644,8 @@ export default function App() {
       editMaskStrokePtsRef.current.push(p);
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
       const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
-      drawStrokePath(bctx, [prev, p], editMaskBrushSize, editMaskTool === "eraser", brushHardness, 100);
+      const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
+      drawStrokePath(bctx, [prev, p], editMaskBrushSize, editMaskTool === "eraser", brushHardness, brushFlow, true);
       const pad = Math.ceil(editMaskBrushSize / 2) + 2;
       const dirty: Rect = {
         x: Math.min(prev.x, p.x) - pad,
@@ -9967,12 +9970,13 @@ export default function App() {
       editMaskStrokePtsRef.current = [];
       if (pts.length > 0) {
         const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
+        const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
         pushEditMaskCommand({
           kind: "stroke",
           eraser: editMaskTool === "eraser",
           brush: editMaskBrushSize,
           hardness: brushHardness,
-          opacity: 100,
+          opacity: brushFlow,
           points: pts
         });
         syncEditMaskOutput(editMaskFeatherRef.current);
@@ -17486,19 +17490,37 @@ export default function App() {
                             </div>
 
                             {(editMaskTool === "brush" || editMaskTool === "eraser") && (
-                              <label className="slider-field">
-                                <span>
-                                  Brush Size <b>{editMaskBrushSize} px</b>
-                                </span>
-                                <input
-                                  type="range"
-                                  min={4}
-                                  max={200}
-                                  value={editMaskBrushSize}
-                                  disabled={!fileName || busy}
-                                  onChange={e => setEditMaskBrushSize(Number(e.target.value))}
-                                />
-                              </label>
+                              <>
+                                <label className="slider-field">
+                                  <span>
+                                    Brush Size <b>{editMaskBrushSize} px</b>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={4}
+                                    max={200}
+                                    value={editMaskBrushSize}
+                                    disabled={!fileName || busy}
+                                    onChange={e => setEditMaskBrushSize(Number(e.target.value))}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>
+                                    Flow <b className={editMaskFlow < 100 ? "changed" : ""}>{editMaskFlow}%</b>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={1}
+                                    max={100}
+                                    value={editMaskFlow}
+                                    disabled={!fileName || busy}
+                                    onChange={e => {
+                                      const next = Number(e.target.value);
+                                      setEditMaskFlow(Number.isFinite(next) ? Math.max(1, Math.min(100, Math.round(next))) : 100);
+                                    }}
+                                  />
+                                </label>
+                              </>
                             )}
 
                             <label className="slider-field">
