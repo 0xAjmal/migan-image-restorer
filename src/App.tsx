@@ -42,7 +42,7 @@ import {
   type StatusToastTone
 } from "./utils/statusToast";
 import { SAMPLE_IMAGES, fetchSampleAsFile, type SampleImage } from "./data/sampleImages";
-import { WorkerInferenceError, type InferenceErrorState } from "./types/inference";
+import type { InferenceErrorState } from "./types/inference";
 import {
   MAX_EDIT_STATES,
   MAX_MASK_COMMANDS,
@@ -1253,7 +1253,6 @@ export default function App() {
   const [editLinearGradient, setEditLinearGradient] = useState<LinearGradientSpec | null>(null);
   const [editRadialGradient, setEditRadialGradient] = useState<RadialGradientSpec | null>(null);
   const [editMaskCursor, setEditMaskCursor] = useState<string>("crosshair");
-  const [pendingWorkspaceTab, setPendingWorkspaceTab] = useState<WorkspaceTab | null>(null);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
   const changedAdjCount = useMemo(() => countModifiedAdjustments(adj), [adj]);
   const hasUncommittedAdj = changedAdjCount > 0;
@@ -3655,11 +3654,6 @@ export default function App() {
           setPendingCardinalTransform(null);
           return;
         }
-        if (pendingWorkspaceTab) {
-          e.preventDefault();
-          setPendingWorkspaceTab(null);
-          return;
-        }
         if (textActive) {
           e.preventDefault();
           setTextActive(false);
@@ -3734,8 +3728,7 @@ export default function App() {
             showExport,
             showProjectsDrawer,
             textActive,
-            pendingSwitch: Boolean(pendingSwitch),
-            pendingWorkspaceTab: Boolean(pendingWorkspaceTab || pendingCardinalTransform)
+            pendingSwitch: Boolean(pendingSwitch || pendingCardinalTransform)
           })
         ) {
           openExportModal();
@@ -4049,7 +4042,6 @@ export default function App() {
     fileName,
     textActive,
     showExport,
-    pendingWorkspaceTab,
     pendingCardinalTransform,
     pendingSwitch,
     showProjectsDrawer,
@@ -10243,7 +10235,9 @@ export default function App() {
       canApplyRedactDraft: redactRegions.some(r => r.active),
       overlayCount: overlayItems.length,
       hasSegmentDraft: segmentPointsRef.current.length > 0 || Boolean(segmentPreviewPatchRef.current),
-      canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy
+      canApplySegmentDraft: Boolean(segmentPreviewPatchRef.current) && !busy,
+      hasColorAdjustments: !isDefaultAdj(adj),
+      modifiedAdjustmentCount: changedAdjCount
     });
   }
 
@@ -10263,8 +10257,12 @@ export default function App() {
 
   function handleDiscardAndSwitch() {
     if (!pendingSwitch) return;
-    const { targetTab } = pendingSwitch;
+    const { targetTab, draft } = pendingSwitch;
     setPendingSwitch(null);
+    if (draft.kind === "color") {
+      setAdj(DEFAULT_ADJUSTMENTS);
+      setEditShowBefore(false);
+    }
     switchWorkspace(targetTab);
   }
 
@@ -10288,6 +10286,10 @@ export default function App() {
       void applyOverlays();
     } else if (draft.kind === "segment") {
       applySegmentMask();
+    } else if (draft.kind === "color") {
+      if (!applyAdjustments()) {
+        return;
+      }
     }
     switchWorkspace(targetTab, { skipDraftCleanup: true });
   }
@@ -10384,11 +10386,6 @@ export default function App() {
 
   function switchWorkspace(nextTab: WorkspaceTab, options?: { skipDraftCleanup?: boolean }) {
     if (nextTab === workspace) return;
-
-    if (workspace === "edit" && nextTab !== "edit" && fileName && !isDefaultAdj(adj)) {
-      setPendingWorkspaceTab(nextTab);
-      return;
-    }
 
     performWorkspaceSwitch(nextTab, options);
   }
@@ -11674,6 +11671,57 @@ export default function App() {
     });
   }
 
+  async function encodeSegmentCanvas(params: {
+    base: HTMLCanvasElement;
+    ortPath: string;
+    activeEngine: Engine;
+    imageVersion: number;
+    runEpoch: number;
+    statusMessage: string;
+  }): Promise<boolean> {
+    const { base, ortPath, activeEngine, imageVersion, runEpoch, statusMessage } = params;
+    setMessage(statusMessage);
+    const bctx = base.getContext("2d", { willReadFrequently: true })!;
+    const imgData = bctx.getImageData(0, 0, base.width, base.height);
+    const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
+    await runSegmentEncodeTask(
+      {
+        type: "segmentEncode",
+        ortPath,
+        engine: activeEngine,
+        imageVersion,
+        width: base.width,
+        height: base.height,
+        imageRgba: rgbaCopy
+      },
+      [rgbaCopy]
+    );
+    if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) {
+      return false;
+    }
+    segmentEmbeddingVersionRef.current = imageVersion;
+    setSegmentEmbeddingCached(true);
+    setModelCacheRefreshToken(t => t + 1);
+    return true;
+  }
+
+  function reportSegmentError(
+    err: unknown,
+    activeEngine: Engine,
+    defaultModelKey: ModelKey
+  ) {
+    const resolved = resolveInferenceError(err, {
+      handleAbort: false,
+      operation: "segment",
+      defaultEngine: activeEngine,
+      defaultModelKey,
+      formatFailureMessage: detail => detail
+    });
+    setStatus("error");
+    setMessage(resolved.message);
+    setInferenceError(resolved.inferenceError);
+  }
+
   async function ensureSegmentEncoded(overrides?: { engine?: Engine }) {
     const base = imageCanvas.current;
     if (!base || base.width <= 0 || base.height <= 0 || busyRef.current) return;
@@ -11689,26 +11737,15 @@ export default function App() {
     const ortPath = new URL("ort/", window.location.href).href;
 
     try {
-      setMessage("Preparing Object Select (encoding image)…");
-      const bctx = base.getContext("2d", { willReadFrequently: true })!;
-      const imgData = bctx.getImageData(0, 0, base.width, base.height);
-      const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
-      await runSegmentEncodeTask(
-        {
-          type: "segmentEncode",
-          ortPath,
-          engine: activeEngine,
-          imageVersion,
-          width: base.width,
-          height: base.height,
-          imageRgba: rgbaCopy
-        },
-        [rgbaCopy]
-      );
-      if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
-      segmentEmbeddingVersionRef.current = imageVersion;
-      setSegmentEmbeddingCached(true);
-      setModelCacheRefreshToken(t => t + 1);
+      const encoded = await encodeSegmentCanvas({
+        base,
+        ortPath,
+        activeEngine,
+        imageVersion,
+        runEpoch,
+        statusMessage: "Preparing Object Select (encoding image)…"
+      });
+      if (!encoded) return;
       setStatus("ready");
       setMessage("Object Select ready · Hover over an object to preview, click to select.");
     } catch (err) {
@@ -11716,19 +11753,7 @@ export default function App() {
         setStatus("ready");
         return;
       }
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
-      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
-      const errModelKey = err instanceof WorkerInferenceError && err.modelKey ? err.modelKey : "samEncoder";
-      setStatus("error");
-      setMessage(rawMessage);
-      setInferenceError({
-        code: errCode,
-        operation: "segment",
-        modelKey: errModelKey,
-        engine: errEngine,
-        rawMessage
-      });
+      reportSegmentError(err, activeEngine, "samEncoder");
     } finally {
       setBusy(false);
       setProgress(null);
@@ -11845,26 +11870,15 @@ export default function App() {
     try {
       if (segmentEmbeddingVersionRef.current !== imageVersion) {
         activeModelKey = "samEncoder";
-        setMessage("Encoding local SAM image embedding…");
-        const bctx = base.getContext("2d", { willReadFrequently: true })!;
-        const imgData = bctx.getImageData(0, 0, base.width, base.height);
-        const rgbaCopy = new Uint8ClampedArray(imgData.data).buffer;
-        await runSegmentEncodeTask(
-          {
-            type: "segmentEncode",
-            ortPath,
-            engine: activeEngine,
-            imageVersion,
-            width: base.width,
-            height: base.height,
-            imageRgba: rgbaCopy
-          },
-          [rgbaCopy]
-        );
-        if (cancelEpochRef.current !== runEpoch || sourceImageVersionRef.current !== imageVersion) return;
-        segmentEmbeddingVersionRef.current = imageVersion;
-        setSegmentEmbeddingCached(true);
-        setModelCacheRefreshToken(t => t + 1);
+        const encoded = await encodeSegmentCanvas({
+          base,
+          ortPath,
+          activeEngine,
+          imageVersion,
+          runEpoch,
+          statusMessage: "Encoding local SAM image embedding…"
+        });
+        if (!encoded) return;
       }
 
       activeModelKey = "samDecoder";
@@ -11900,19 +11914,7 @@ export default function App() {
       setSegmentPoints(prevPoints);
       segmentPreviewPatchRef.current = prevPatch;
       setSegmentPreviewPatch(prevPatch);
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const errCode = err instanceof WorkerInferenceError ? err.code : "inference_error";
-      const errEngine = err instanceof WorkerInferenceError && err.engine ? err.engine : activeEngine;
-      const errModelKey = err instanceof WorkerInferenceError && err.modelKey ? err.modelKey : activeModelKey;
-      setStatus("error");
-      setMessage(rawMessage);
-      setInferenceError({
-        code: errCode,
-        operation: "segment",
-        modelKey: errModelKey,
-        engine: errEngine,
-        rawMessage
-      });
+      reportSegmentError(err, activeEngine, activeModelKey);
     } finally {
       setBusy(false);
       setProgress(null);
@@ -20107,76 +20109,6 @@ export default function App() {
 
       <footer>{APP_FOOTER_COPY} {formatStudioFooterMetadataStatus(metadataPolicy)}</footer>
 
-      {pendingWorkspaceTab && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setPendingWorkspaceTab(null)}
-        >
-          <div
-            className="modal-card confirm-modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="uncommitted-edit-title"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <strong id="uncommitted-edit-title">Uncommitted Color & Tone edits</strong>
-              <button
-                type="button"
-                className="subtle small-btn"
-                onClick={() => setPendingWorkspaceTab(null)}
-                aria-label="Close dialog"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="confirm-modal-body">
-              <p>
-                You have {changedAdjCount === 1 ? "1 uncommitted color adjustment" : `${changedAdjCount} uncommitted color adjustments`}. Apply or discard before switching to{" "}
-                {getWorkspaceTabLabel(pendingWorkspaceTab)}?
-              </p>
-            </div>
-            <div className="modal-foot">
-              <div className="confirm-modal-actions">
-                <button
-                  type="button"
-                  className="subtle small-btn"
-                  onClick={() => setPendingWorkspaceTab(null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="subtle small-btn danger-link"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    setAdj(DEFAULT_ADJUSTMENTS);
-                    setEditShowBefore(false);
-                    setPendingWorkspaceTab(null);
-                    performWorkspaceSwitch(target);
-                  }}
-                >
-                  Discard
-                </button>
-                <button
-                  type="button"
-                  className="primary small-btn"
-                  onClick={() => {
-                    const target = pendingWorkspaceTab;
-                    const applied = applyAdjustments();
-                    setPendingWorkspaceTab(null);
-                    if (applied) {
-                      performWorkspaceSwitch(target);
-                    }
-                  }}
-                >
-                  Apply & switch
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
       {pendingCardinalTransform && (
         <div
           className="modal-backdrop"

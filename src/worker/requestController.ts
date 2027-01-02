@@ -35,7 +35,7 @@ function parseOperation(value: unknown): InferenceOperation | undefined {
 }
 
 function parseModelKey(value: unknown): ModelKey | undefined {
-  if (typeof value === "string" && Object.prototype.hasOwnProperty.call(MODEL_CATALOG, value)) {
+  if (typeof value === "string" && Object.hasOwn(MODEL_CATALOG, value)) {
     return value as ModelKey;
   }
   return undefined;
