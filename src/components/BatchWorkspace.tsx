@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ExportFormatField,
+  ExportOptionsFields,
+  useAvifEncoderBackend
+} from "./ExportOptionsFields";
 import { SrOnly } from "./SrOnly";
 import { type BatchPreset } from "../utils/batchPresets";
 import {
@@ -32,12 +37,6 @@ import {
   type BatchStatusFilter
 } from "../utils/batchSelection";
 import {
-  DEFAULT_AVIF_SPEED,
-  detectAvifEncoderBackend,
-  getCachedAvifEncoderBackend,
-  type AvifEncoderBackend
-} from "../utils/avifEncoder";
-import {
   encodeCanvas,
   extensionForFormat,
   formatBytes,
@@ -50,13 +49,11 @@ import {
   releaseCanvas
 } from "../utils/comparisonExport";
 import {
-  formatMetadataPolicyDescription,
   formatMetadataPolicyShortLabel,
   type MetadataPolicy
 } from "../utils/imageMetadata";
 import {
   isTargetSizeSupported,
-  isTransparencySupported,
   normalizeExportOptionsForFormat,
   parseDimensionDraft
 } from "../utils/exportValidation";
@@ -265,27 +262,7 @@ export function BatchWorkspace({
   const restoreClearFocusRef = useRef(false);
   const [widthDraft, setWidthDraft] = useState(String(recipe.transform.width));
   const [heightDraft, setHeightDraft] = useState(String(recipe.transform.height));
-  const [avifBackend, setAvifBackend] = useState<AvifEncoderBackend | null>(() =>
-    getCachedAvifEncoderBackend()
-  );
-
-  useEffect(() => {
-    if (recipe.export.format !== "image/avif") return;
-    const cached = getCachedAvifEncoderBackend();
-    if (cached) {
-      setAvifBackend(cached);
-      return;
-    }
-    let cancelled = false;
-    detectAvifEncoderBackend().then(backend => {
-      if (!cancelled) {
-        setAvifBackend(backend);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [recipe.export.format]);
+  const avifBackend = useAvifEncoderBackend(recipe.export.format);
 
   useEffect(() => {
     setWidthDraft(String(recipe.transform.width));
@@ -312,7 +289,6 @@ export function BatchWorkspace({
   }
 
   const targetSizeSupported = isTargetSizeSupported(recipe.export.format);
-  const transparencySupported = isTransparencySupported(recipe.export.format);
   const activePresetName = useMemo(
     () => presets.find(p => p.id === activePresetId)?.name,
     [presets, activePresetId]
@@ -2754,182 +2730,78 @@ export function BatchWorkspace({
 
             {showExportControls && (
               <div className="insp-sub">
-                <label className="field">
-                  Format
-                  <select
-                    aria-label="Export format"
-                    value={recipe.export.format}
-                    disabled={running}
-                    onChange={e => {
-                      const nextFormat = e.target.value as ExportFormat;
-                      const normalized = normalizeExportOptionsForFormat(nextFormat, {
-                        targetKb: recipe.export.targetKb,
-                        bgMode: recipe.export.bgMode
-                      });
-                      updateRecipe("export", {
-                        format: nextFormat,
-                        targetKb: normalized.targetKb,
-                        bgMode: normalized.bgMode
-                      });
-                    }}
-                  >
-                    <option value="image/webp">WebP (Modern · Alpha)</option>
-                    <option value="image/avif">AVIF (Smallest · Alpha)</option>
-                    <option value="image/jpeg">JPEG (Smallest photos)</option>
-                    <option value="image/png">PNG (Lossless · Alpha)</option>
-                  </select>
-                </label>
+                <ExportFormatField
+                  format={recipe.export.format}
+                  disabled={running}
+                  ariaLabel="Export format"
+                  onChange={nextFormat => {
+                    const normalized = normalizeExportOptionsForFormat(nextFormat, {
+                      targetKb: recipe.export.targetKb,
+                      bgMode: recipe.export.bgMode
+                    });
+                    updateRecipe("export", {
+                      format: nextFormat,
+                      targetKb: normalized.targetKb,
+                      bgMode: normalized.bgMode
+                    });
+                  }}
+                />
 
-                {recipe.export.format !== "image/png" && (
-                  <label className="slider-field">
-                    <span>
-                      Quality <b>{recipe.export.quality}%</b>
-                    </span>
-                    <input
-                      type="range"
-                      min={10}
-                      max={100}
-                      value={recipe.export.quality}
-                      disabled={running}
-                      onChange={e => updateRecipe("export", { quality: Number(e.target.value) })}
-                    />
-                  </label>
-                )}
-
-                {recipe.export.format === "image/avif" && (
-                  <div className="avif-encoder-panel">
-                    {avifBackend === "wasm" && (
-                      <div className="avif-speed-row">
-                        <span className="avif-speed-label">Encoding speed</span>
-                        <div
-                          className="seg-toggle seg-toggle-3 avif-speed-toggle"
-                          role="group"
-                          aria-label="Batch AVIF encoding speed"
-                        >
-                          {(["fast", "balanced", "smallest"] as const).map(speedOption => {
-                            const activeSpeed = recipe.export.avifSpeed ?? DEFAULT_AVIF_SPEED;
-                            return (
-                              <button
-                                key={speedOption}
-                                type="button"
-                                className={activeSpeed === speedOption ? "active" : undefined}
-                                aria-pressed={activeSpeed === speedOption}
-                                disabled={running}
-                                onClick={() => updateRecipe("export", { avifSpeed: speedOption })}
-                              >
-                                {speedOption === "fast"
-                                  ? "Fast"
-                                  : speedOption === "balanced"
-                                  ? "Balanced"
-                                  : "Smallest"}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-                    <span className="field-hint">
-                      {avifBackend === "wasm"
-                        ? "On-device WASM encoder · runs in background worker"
-                        : avifBackend === "native"
-                        ? "Native browser encoder"
-                        : "Detecting AVIF encoder…"}
-                    </span>
-                  </div>
-                )}
-
-                <label className={`field${!targetSizeSupported ? " field-disabled" : ""}`}>
-                  Target file size
-                  <select
-                    aria-label="Target file size"
-                    value={targetSizeSupported ? recipe.export.targetKb : ""}
-                    disabled={running || !targetSizeSupported}
-                    onChange={e => updateRecipe("export", { targetKb: e.target.value })}
-                  >
-                    <option value="">No limit</option>
-                    <option value="500">Under 500 KB</option>
-                    <option value="1024">Under 1 MB</option>
-                    <option value="2048">Under 2 MB</option>
-                  </select>
-                  {!targetSizeSupported && (
-                    <span className="field-hint">
-                      Lossless PNG does not support size limits. Switch to JPEG or WebP.
-                    </span>
+                <ExportOptionsFields
+                  format={recipe.export.format}
+                  quality={recipe.export.quality}
+                  onQualityChange={nextQuality => updateRecipe("export", { quality: nextQuality })}
+                  avifSpeed={recipe.export.avifSpeed}
+                  onAvifSpeedChange={nextSpeed => updateRecipe("export", { avifSpeed: nextSpeed })}
+                  avifBackend={avifBackend}
+                  targetKb={recipe.export.targetKb}
+                  onTargetKbChange={nextTargetKb => updateRecipe("export", { targetKb: nextTargetKb })}
+                  bgMode={recipe.export.bgMode}
+                  onBgModeChange={nextBgMode => updateRecipe("export", { bgMode: nextBgMode })}
+                  renderCustomColor={() => (
+                    <div className="row-inputs">
+                      <input
+                        type="color"
+                        aria-label="Custom backdrop color picker"
+                        className="batch-swatch-input"
+                        value={normalizeHexColor(recipe.export.customBg, "#f4f4f5")}
+                        disabled={running}
+                        onChange={e => updateRecipe("export", { customBg: e.target.value })}
+                      />
+                      <input
+                        type="text"
+                        aria-label="Custom backdrop hex input"
+                        value={customHexDraft}
+                        maxLength={7}
+                        disabled={running}
+                        placeholder="#F4F4F5"
+                        onChange={e => {
+                          setCustomHexDraft(e.target.value);
+                          if (/^#[0-9a-fA-F]{6}$/.test(e.target.value.trim())) {
+                            updateRecipe("export", { customBg: e.target.value.trim().toLowerCase() });
+                          }
+                        }}
+                        onBlur={() => commitCustomHex(customHexDraft)}
+                      />
+                    </div>
                   )}
-                </label>
-
-                <label className="field">
-                  Background / Alpha
-                  <select
-                    value={recipe.export.bgMode}
-                    disabled={running}
-                    onChange={e => updateRecipe("export", { bgMode: e.target.value as BatchBgMode })}
-                  >
-                    <option value="transparent" disabled={!transparencySupported}>
-                      Preserve transparency
-                    </option>
-                    <option value="white">White (#FFFFFF)</option>
-                    <option value="black">Black (#000000)</option>
-                    <option value="custom">Custom hex color</option>
-                  </select>
-                  {!transparencySupported && (
-                    <span className="field-hint">
-                      JPEG does not support transparency. Transparent areas use a solid fill.
-                    </span>
-                  )}
-                </label>
-
-                {recipe.export.bgMode === "custom" && (
-                  <div className="row-inputs">
-                    <input
-                      type="color"
-                      aria-label="Custom backdrop color picker"
-                      className="batch-swatch-input"
-                      value={normalizeHexColor(recipe.export.customBg, "#f4f4f5")}
-                      disabled={running}
-                      onChange={e => updateRecipe("export", { customBg: e.target.value })}
-                    />
-                    <input
-                      type="text"
-                      aria-label="Custom backdrop hex input"
-                      value={customHexDraft}
-                      maxLength={7}
-                      disabled={running}
-                      placeholder="#F4F4F5"
-                      onChange={e => {
-                        setCustomHexDraft(e.target.value);
-                        if (/^#[0-9a-fA-F]{6}$/.test(e.target.value.trim())) {
-                          updateRecipe("export", { customBg: e.target.value.trim().toLowerCase() });
-                        }
-                      }}
-                      onBlur={() => commitCustomHex(customHexDraft)}
-                    />
-                  </div>
-                )}
-
-                <label className="field">
-                  Metadata policy
-                  <select
-                    aria-label="Batch metadata policy"
-                    value={recipe.export.metadataPolicy}
-                    disabled={running}
-                    onChange={e =>
-                      updateRecipe("export", {
-                        metadataPolicy: e.target.value as MetadataPolicy
-                      })
-                    }
-                  >
-                    <option value="strip_gps">Strip GPS / Preserve Safe</option>
-                    <option value="preserve_all">Preserve All Metadata</option>
-                    <option value="strip_all">Strip All Metadata</option>
-                  </select>
-                  <span className="field-hint">
-                    {formatMetadataPolicyDescription(
-                      recipe.export.metadataPolicy,
-                      recipe.export.format
-                    )}
-                  </span>
-                </label>
+                  metadataPolicy={recipe.export.metadataPolicy}
+                  onMetadataPolicyChange={nextPolicy =>
+                    updateRecipe("export", { metadataPolicy: nextPolicy })
+                  }
+                  disabled={running}
+                  qualityVariant="slider"
+                  avifSpeedAriaLabel="Batch AVIF encoding speed"
+                  targetSizeLabel="Target file size"
+                  targetSizeAriaLabel="Target file size"
+                  bgOptionLabels={{
+                    white: "White (#FFFFFF)",
+                    black: "Black (#000000)",
+                    custom: "Custom hex color"
+                  }}
+                  metadataFieldClassName="field"
+                  metadataAriaLabel="Batch metadata policy"
+                />
 
                 <div className="batch-naming-builder">
                   <label className="field">

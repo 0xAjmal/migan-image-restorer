@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_AVIF_SPEED,
-  detectAvifEncoderBackend,
-  getCachedAvifEncoderBackend,
-  type AvifEncoderBackend,
   type AvifEncodingSpeed
 } from "../utils/avifEncoder";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
 import {
+  DEFAULT_SPLIT_PCT,
   MAX_SPLIT_PCT,
   MIN_SPLIT_PCT,
   clampSplitPercent,
@@ -42,7 +40,6 @@ import {
 } from "../utils/exportPack";
 import {
   DEFAULT_METADATA_POLICY,
-  formatMetadataPolicyDescription,
   formatMetadataPolicyStatus,
   type ExtractedMetadata,
   type MetadataPolicy
@@ -66,7 +63,6 @@ import {
   formatDimensionValue,
   formatPhysicalDimensions,
   isTargetSizeSupported,
-  isTransparencySupported,
   MAX_DPI,
   MIN_DPI,
   normalizeExportOptionsForFormat,
@@ -79,6 +75,11 @@ import {
   type PresetSelection
 } from "../utils/exportValidation";
 import { isAbortError } from "../worker/requestController";
+import {
+  ExportFormatField,
+  ExportOptionsFields,
+  useAvifEncoderBackend
+} from "./ExportOptionsFields";
 import { MetadataInspector } from "./MetadataInspector";
 
 export type { ExportFormat };
@@ -109,6 +110,178 @@ interface CachedExport {
 }
 
 const PRESET_CATEGORIES: ReadonlyArray<ExportPresetCategory> = ["digital", "print", "id"];
+
+export const SPLIT_COMMIT_DEBOUNCE_MS = 150;
+
+export function resolveEffectiveSplitPct(
+  layout: ComparisonLayout,
+  committedSplitPct: number
+): number {
+  return layout === "split" ? committedSplitPct : DEFAULT_SPLIT_PCT;
+}
+
+export interface ComparisonCompositionInputs {
+  originalCanvas: HTMLCanvasElement;
+  sourceCanvas: HTMLCanvasElement;
+  layout: ComparisonLayout;
+  splitPct: number;
+  showLabels: boolean;
+  bgColor: string;
+}
+
+export function areComparisonInputsEqual(
+  a: ComparisonCompositionInputs | null,
+  b: ComparisonCompositionInputs
+): boolean {
+  return Boolean(
+    a &&
+      a.originalCanvas === b.originalCanvas &&
+      a.sourceCanvas === b.sourceCanvas &&
+      a.layout === b.layout &&
+      a.splitPct === b.splitPct &&
+      a.showLabels === b.showLabels &&
+      a.bgColor === b.bgColor
+  );
+}
+
+export interface ComparisonCanvasSlot {
+  canvas: HTMLCanvasElement | null;
+  inputs: ComparisonCompositionInputs | null;
+}
+
+export function syncComparisonCanvasSlot(
+  slot: ComparisonCanvasSlot,
+  inputs: ComparisonCompositionInputs,
+  exportCache: Pick<ExportCache, "clear"> | null,
+  composeFn: typeof composeComparisonCanvas = composeComparisonCanvas
+): { canvas: HTMLCanvasElement; composed: boolean } {
+  if (slot.canvas && areComparisonInputsEqual(slot.inputs, inputs)) {
+    return { canvas: slot.canvas, composed: false };
+  }
+
+  const nextCanvas = composeFn(inputs.originalCanvas, inputs.sourceCanvas, {
+    layout: inputs.layout,
+    splitPct: inputs.splitPct,
+    showLabels: inputs.showLabels,
+    bgColor: inputs.bgColor
+  });
+
+  const prevCanvas = slot.canvas;
+  slot.canvas = nextCanvas;
+  slot.inputs = inputs;
+  exportCache?.clear();
+  if (prevCanvas) {
+    releaseCanvas(prevCanvas);
+  }
+  return { canvas: nextCanvas, composed: true };
+}
+
+export interface SplitCommitControllerOptions {
+  initialSplitPct: number;
+  debounceMs?: number;
+  onLiveChange: (nextSplitPct: number) => void;
+  onCommit: (committedSplitPct: number) => void;
+}
+
+export interface SplitCommitController {
+  readonly isDragging: boolean;
+  readonly liveSplitPct: number;
+  readonly committedSplitPct: number;
+  handlePointerDown: () => void;
+  handleChange: (rawValue: number) => number;
+  commitNow: () => number;
+  flushForExport: () => { flushed: boolean; splitPct: number };
+  cancelPending: (syncCommitted?: boolean) => void;
+}
+
+export function createSplitCommitController({
+  initialSplitPct,
+  debounceMs = SPLIT_COMMIT_DEBOUNCE_MS,
+  onLiveChange,
+  onCommit
+}: SplitCommitControllerOptions): SplitCommitController {
+  const initial = clampSplitPercent(initialSplitPct);
+  let isDragging = false;
+  let liveSplitPct = initial;
+  let committedSplitPct = initial;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearTimer() {
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+  }
+
+  function handlePointerDown() {
+    isDragging = true;
+    clearTimer();
+  }
+
+  function handleChange(rawValue: number): number {
+    const next = clampSplitPercent(rawValue);
+    liveSplitPct = next;
+    onLiveChange(next);
+    if (!isDragging) {
+      clearTimer();
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        if (committedSplitPct !== liveSplitPct) {
+          committedSplitPct = liveSplitPct;
+          onCommit(committedSplitPct);
+        }
+      }, debounceMs);
+    }
+    return next;
+  }
+
+  function commitNow(): number {
+    clearTimer();
+    isDragging = false;
+    if (committedSplitPct !== liveSplitPct) {
+      committedSplitPct = liveSplitPct;
+      onCommit(committedSplitPct);
+    }
+    return committedSplitPct;
+  }
+
+  function flushForExport(): { flushed: boolean; splitPct: number } {
+    clearTimer();
+    isDragging = false;
+    if (committedSplitPct !== liveSplitPct) {
+      committedSplitPct = liveSplitPct;
+      onCommit(committedSplitPct);
+      return { flushed: true, splitPct: committedSplitPct };
+    }
+    return { flushed: false, splitPct: committedSplitPct };
+  }
+
+  function cancelPending(syncCommitted = false) {
+    clearTimer();
+    isDragging = false;
+    if (syncCommitted && committedSplitPct !== liveSplitPct) {
+      committedSplitPct = liveSplitPct;
+      onCommit(committedSplitPct);
+    }
+  }
+
+  return {
+    get isDragging() {
+      return isDragging;
+    },
+    get liveSplitPct() {
+      return liveSplitPct;
+    },
+    get committedSplitPct() {
+      return committedSplitPct;
+    },
+    handlePointerDown,
+    handleChange,
+    commitNow,
+    flushForExport,
+    cancelPending
+  };
+}
 
 function formatLabel(format: ExportFormat): string {
   if (format === "image/jpeg") return "JPEG";
@@ -155,6 +328,7 @@ export function ExportModal({
       : "side-by-side"
   );
   const [splitPct, setSplitPct] = useState<number>(() => clampSplitPercent(initialSplitPct));
+  const [committedSplitPct, setCommittedSplitPct] = useState<number>(() => clampSplitPercent(initialSplitPct));
   const [showLabels, setShowLabels] = useState<boolean>(true);
   const [originalCanvas, setOriginalCanvas] = useState<HTMLCanvasElement | null>(null);
   const [decodingOriginal, setDecodingOriginal] = useState(false);
@@ -176,9 +350,7 @@ export function ExportModal({
   const [resizeMode, setResizeMode] = useState<ResizeMode>(initialPrefs.resizeMode);
   const [quality, setQuality] = useState(initialPrefs.quality);
   const [avifSpeed, setAvifSpeed] = useState<AvifEncodingSpeed>(DEFAULT_AVIF_SPEED);
-  const [avifBackend, setAvifBackend] = useState<AvifEncoderBackend | null>(() =>
-    getCachedAvifEncoderBackend()
-  );
+  const avifBackend = useAvifEncoderBackend(format);
   const [bgMode, setBgMode] = useState<ExportBgMode>(initialPrefs.bgMode);
   const [customBg, setCustomBg] = useState(initialPrefs.customBg);
   const [targetKb, setTargetKb] = useState<ExportTargetKb>(initialPrefs.targetKb);
@@ -218,8 +390,20 @@ export function ExportModal({
   const lastEditedAxisRef = useRef<"width" | "height" | null>(null);
   const decodedOriginalRef = useRef<{ blob: Blob; canvas: HTMLCanvasElement } | null>(null);
   const comparisonCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const comparisonSlotRef = useRef<ComparisonCanvasSlot>({ canvas: null, inputs: null });
+  const isDraggingSplitRef = useRef(false);
+  const splitDragCleanupRef = useRef<(() => void) | null>(null);
+  const splitControllerRef = useRef<SplitCommitController | null>(null);
+  if (!splitControllerRef.current) {
+    splitControllerRef.current = createSplitCommitController({
+      initialSplitPct,
+      onLiveChange: setSplitPct,
+      onCommit: setCommittedSplitPct
+    });
+  }
 
   const isCompareMode = exportMode === "single" && canCompare && outputMode === "compare";
+  const effectiveSplitPct = resolveEffectiveSplitPct(comparisonLayout, committedSplitPct);
   const activeSourceCanvas = isCompareMode && comparisonCanvas ? comparisonCanvas : sourceCanvas;
   const comparePending = isCompareMode && !comparisonCanvas;
 
@@ -228,7 +412,6 @@ export function ExportModal({
     [activeSourceCanvas]
   );
   const targetSizeSupported = isTargetSizeSupported(format);
-  const transparencySupported = isTransparencySupported(format);
   const effectiveBg =
     format === "image/jpeg" && bgMode === "transparent"
       ? "#ffffff"
@@ -290,7 +473,7 @@ export function ExportModal({
       JSON.stringify([
         isCompareMode ? "compare" : "result",
         isCompareMode ? comparisonLayout : "",
-        isCompareMode ? splitPct : 0,
+        isCompareMode ? effectiveSplitPct : 0,
         isCompareMode ? showLabels : false,
         previewWidth,
         previewHeight,
@@ -306,7 +489,7 @@ export function ExportModal({
     [
       isCompareMode,
       comparisonLayout,
-      splitPct,
+      effectiveSplitPct,
       showLabels,
       previewWidth,
       previewHeight,
@@ -340,10 +523,47 @@ export function ExportModal({
     onClose();
   }, [onClose]);
 
+  const detachWindowSplitDragListeners = useCallback(() => {
+    if (splitDragCleanupRef.current) {
+      splitDragCleanupRef.current();
+      splitDragCleanupRef.current = null;
+    }
+  }, []);
+
+  const commitSplitPct = useCallback(() => {
+    detachWindowSplitDragListeners();
+    isDraggingSplitRef.current = false;
+    splitControllerRef.current?.commitNow();
+  }, [detachWindowSplitDragListeners]);
+
+  const handleSplitPointerDown = useCallback(() => {
+    isDraggingSplitRef.current = true;
+    splitControllerRef.current?.handlePointerDown();
+    detachWindowSplitDragListeners();
+    if (typeof window !== "undefined") {
+      const onWindowPointerEnd = () => {
+        commitSplitPct();
+      };
+      window.addEventListener("pointerup", onWindowPointerEnd);
+      window.addEventListener("pointercancel", onWindowPointerEnd);
+      splitDragCleanupRef.current = () => {
+        window.removeEventListener("pointerup", onWindowPointerEnd);
+        window.removeEventListener("pointercancel", onWindowPointerEnd);
+      };
+    }
+  }, [commitSplitPct, detachWindowSplitDragListeners]);
+
+  const handleSplitChange = useCallback((rawValue: number) => {
+    splitControllerRef.current?.handleChange(rawValue);
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      detachWindowSplitDragListeners();
+      isDraggingSplitRef.current = false;
+      splitControllerRef.current?.cancelPending(false);
       packAbortControllerRef.current?.abort();
       packAbortControllerRef.current = null;
       if (previewUrlRef.current) {
@@ -355,12 +575,21 @@ export function ExportModal({
         releaseCanvas(comparisonCanvasRef.current);
         comparisonCanvasRef.current = null;
       }
+      comparisonSlotRef.current = { canvas: null, inputs: null };
       if (decodedOriginalRef.current) {
         releaseCanvas(decodedOriginalRef.current.canvas);
         decodedOriginalRef.current = null;
       }
     };
-  }, []);
+  }, [detachWindowSplitDragListeners]);
+
+  useEffect(() => {
+    if (!isCompareMode || comparisonLayout !== "split") {
+      detachWindowSplitDragListeners();
+      isDraggingSplitRef.current = false;
+      splitControllerRef.current?.cancelPending(true);
+    }
+  }, [isCompareMode, comparisonLayout, detachWindowSplitDragListeners]);
 
   // Lazily decode originalBlob only when comparison mode is activated.
   useEffect(() => {
@@ -406,7 +635,7 @@ export function ExportModal({
     };
   }, [isCompareMode, originalBlob]);
 
-  // Composite comparison canvas whenever comparison settings change.
+  // Composite comparison canvas whenever committed comparison settings change.
   useEffect(() => {
     if (!isCompareMode || !originalCanvas) {
       if (comparisonCanvasRef.current) {
@@ -414,25 +643,28 @@ export function ExportModal({
         releaseCanvas(comparisonCanvasRef.current);
         comparisonCanvasRef.current = null;
       }
+      comparisonSlotRef.current = { canvas: null, inputs: null };
       setComparisonCanvas(null);
       return;
     }
 
-    const nextCanvas = composeComparisonCanvas(originalCanvas, sourceCanvas, {
-      layout: comparisonLayout,
-      splitPct,
-      showLabels,
-      bgColor: effectiveBg
-    });
-
-    const prevCanvas = comparisonCanvasRef.current;
+    const { canvas: nextCanvas, composed } = syncComparisonCanvasSlot(
+      comparisonSlotRef.current,
+      {
+        originalCanvas,
+        sourceCanvas,
+        layout: comparisonLayout,
+        splitPct: effectiveSplitPct,
+        showLabels,
+        bgColor: effectiveBg
+      },
+      exportCacheRef.current
+    );
     comparisonCanvasRef.current = nextCanvas;
-    exportCacheRef.current?.clear();
-    if (prevCanvas) {
-      releaseCanvas(prevCanvas);
+    if (composed) {
+      setComparisonCanvas(nextCanvas);
     }
-    setComparisonCanvas(nextCanvas);
-  }, [isCompareMode, originalCanvas, sourceCanvas, comparisonLayout, splitPct, showLabels, effectiveBg]);
+  }, [isCompareMode, originalCanvas, sourceCanvas, comparisonLayout, effectiveSplitPct, showLabels, effectiveBg]);
 
   // Keep "Current working size" preset synchronized when switching between Result only and Before / After layouts.
   useEffect(() => {
@@ -482,25 +714,6 @@ export function ExportModal({
       cache?.clear();
     };
   }, []);
-
-  // Lazily probe native AVIF canvas support only when AVIF format is selected.
-  useEffect(() => {
-    if (format !== "image/avif") return;
-    const cached = getCachedAvifEncoderBackend();
-    if (cached) {
-      setAvifBackend(cached);
-      return;
-    }
-    let cancelled = false;
-    detectAvifEncoderBackend().then(backend => {
-      if (!cancelled && isMountedRef.current) {
-        setAvifBackend(backend);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [format]);
 
   useEffect(() => {
     if (comparePending) {
@@ -849,17 +1062,55 @@ export function ExportModal({
     }
   }
 
+  function resolveLatestComparisonCanvas(): HTMLCanvasElement {
+    detachWindowSplitDragListeners();
+    isDraggingSplitRef.current = false;
+    const flushResult = splitControllerRef.current?.flushForExport();
+    const latestSplitPct = flushResult ? flushResult.splitPct : splitPct;
+    if (
+      !isCompareMode ||
+      comparisonLayout !== "split" ||
+      !originalCanvas ||
+      (!flushResult?.flushed && latestSplitPct === committedSplitPct)
+    ) {
+      return activeSourceCanvas;
+    }
+
+    const { canvas: nextCanvas, composed } = syncComparisonCanvasSlot(
+      comparisonSlotRef.current,
+      {
+        originalCanvas,
+        sourceCanvas,
+        layout: comparisonLayout,
+        splitPct: latestSplitPct,
+        showLabels,
+        bgColor: effectiveBg
+      },
+      exportCacheRef.current
+    );
+    comparisonCanvasRef.current = nextCanvas;
+    if (composed) {
+      setComparisonCanvas(nextCanvas);
+    }
+    return nextCanvas;
+  }
+
   async function handleExport() {
     if (exportMode === "pack") {
       await handlePackExport();
       return;
     }
     if (comparePending) return;
+    const exportSourceCanvas = resolveLatestComparisonCanvas();
     const { width: exportWidth, height: exportHeight } = commitPendingDimensions();
+    const exportSplitPct = resolveEffectiveSplitPct(
+      comparisonLayout,
+      splitControllerRef.current?.liveSplitPct ?? splitPct
+    );
     const exportKey = JSON.stringify([
       isCompareMode ? "compare" : "result",
       isCompareMode ? comparisonLayout : "",
-      isCompareMode ? splitPct : 0,
+      isCompareMode ? exportSplitPct : 0,
       isCompareMode ? showLabels : false,
       exportWidth,
       exportHeight,
@@ -876,12 +1127,12 @@ export function ExportModal({
     try {
       const cached = cachedExportRef.current;
       let result: PrepareExportResult;
-      if (cached && cached.key === exportKey && cached.sourceCanvas === activeSourceCanvas) {
+      if (cached && cached.key === exportKey && cached.sourceCanvas === exportSourceCanvas) {
         result = cached.result;
       } else {
         result = await prepareExportBlob(
           {
-            sourceCanvas: activeSourceCanvas,
+            sourceCanvas: exportSourceCanvas,
             width: exportWidth,
             height: exportHeight,
             resizeMode,
@@ -897,7 +1148,7 @@ export function ExportModal({
           { cache: exportCacheRef.current! }
         );
         if (isMountedRef.current) {
-          applyPreparedResult(exportKey, activeSourceCanvas, result);
+          applyPreparedResult(exportKey, exportSourceCanvas, result);
         }
       }
 
@@ -922,6 +1173,8 @@ export function ExportModal({
 
   async function handleCopyPng() {
     if (exportMode !== "pack" && comparePending) return;
+    const copySourceCanvas =
+      exportMode === "pack" ? activeSourceCanvas : resolveLatestComparisonCanvas();
     const { width: exportWidth, height: exportHeight } =
       exportMode === "pack"
         ? { width: previewWidth, height: previewHeight }
@@ -939,7 +1192,7 @@ export function ExportModal({
           ? "#000000"
           : customBg;
       const outCanvas = exportCacheRef.current!.getPreparedCanvas({
-        sourceCanvas: activeSourceCanvas,
+        sourceCanvas: copySourceCanvas,
         width: exportWidth,
         height: exportHeight,
         resizeMode,
@@ -1203,7 +1456,11 @@ export function ExportModal({
                       min={MIN_SPLIT_PCT}
                       max={MAX_SPLIT_PCT}
                       value={splitPct}
-                      onChange={e => setSplitPct(clampSplitPercent(Number(e.target.value)))}
+                      onPointerDown={handleSplitPointerDown}
+                      onChange={e => handleSplitChange(Number(e.target.value))}
+                      onPointerUp={commitSplitPct}
+                      onPointerCancel={commitSplitPct}
+                      onBlur={commitSplitPct}
                     />
                   </label>
                 )}
@@ -1334,19 +1591,12 @@ export function ExportModal({
                   </select>
                 </label>
 
-                <label className="field">Format
-                  <select value={format} onChange={e => handleFormatChange(e.target.value as ExportFormat)}>
-                    <option value="image/png">PNG (Lossless · Alpha)</option>
-                    <option value="image/jpeg">JPEG (Smallest photos)</option>
-                    <option value="image/webp">WebP (Modern · Alpha)</option>
-                    <option value="image/avif">AVIF (Smallest · Alpha)</option>
-                  </select>
-                  {showWebpPrintHint && (
-                    <span className="field-hint">
-                      WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs.
-                    </span>
-                  )}
-                </label>
+                <ExportFormatField
+                  format={format}
+                  disabled={exporting}
+                  showWebpPrintHint={showWebpPrintHint}
+                  onChange={handleFormatChange}
+                />
 
                 <div className="modal-dims-block">
                   <div className="modal-dims-header">
@@ -1459,19 +1709,12 @@ export function ExportModal({
             )}
 
             {exportMode === "pack" && (
-              <label className="field">Format
-                <select value={format} disabled={exporting} onChange={e => handleFormatChange(e.target.value as ExportFormat)}>
-                  <option value="image/png">PNG (Lossless · Alpha)</option>
-                  <option value="image/jpeg">JPEG (Smallest photos)</option>
-                  <option value="image/webp">WebP (Modern · Alpha)</option>
-                  <option value="image/avif">AVIF (Smallest · Alpha)</option>
-                </select>
-                {showWebpPrintHint && (
-                  <span className="field-hint">
-                    WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs.
-                  </span>
-                )}
-              </label>
+              <ExportFormatField
+                format={format}
+                disabled={exporting}
+                showWebpPrintHint={showWebpPrintHint}
+                onChange={handleFormatChange}
+              />
             )}
 
             <label className="field">Resize mode
@@ -1502,106 +1745,24 @@ export function ExportModal({
               </div>
             )}
 
-            {format !== "image/png" && (
-              <label className="field full">Quality ({quality}%)
-                <input type="range" min={10} max={100} value={quality} disabled={exporting} onChange={e => setQuality(Number(e.target.value))} />
-              </label>
-            )}
-
-            {format === "image/avif" && (
-              <div className="avif-encoder-panel">
-                {avifBackend === "wasm" && (
-                  <div className="avif-speed-row">
-                    <span className="avif-speed-label">Encoding speed</span>
-                    <div
-                      className="seg-toggle seg-toggle-3 avif-speed-toggle"
-                      role="group"
-                      aria-label="Encoding speed"
-                    >
-                      {(["fast", "balanced", "smallest"] as const).map(speedOption => (
-                        <button
-                          key={speedOption}
-                          type="button"
-                          className={avifSpeed === speedOption ? "active" : undefined}
-                          aria-pressed={avifSpeed === speedOption}
-                          disabled={exporting}
-                          onClick={() => setAvifSpeed(speedOption)}
-                        >
-                          {speedOption === "fast"
-                            ? "Fast"
-                            : speedOption === "balanced"
-                            ? "Balanced"
-                            : "Smallest"}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                <span className="field-hint">
-                  {avifBackend === "wasm"
-                    ? "On-device WASM encoder · runs in background worker"
-                    : avifBackend === "native"
-                    ? "Native browser encoder"
-                    : "Detecting AVIF encoder…"}
-                </span>
-              </div>
-            )}
-
-            <label className={`field${!targetSizeSupported ? " field-disabled" : ""}`}>Target file size (KB, optional)
-              <select
-                value={targetSizeSupported ? targetKb : ""}
-                disabled={!targetSizeSupported || exporting}
-                onChange={e => setTargetKb(e.target.value as ExportTargetKb)}
-              >
-                <option value="">No limit</option>
-                <option value="500">Under 500 KB</option>
-                <option value="1024">Under 1 MB</option>
-                <option value="2048">Under 2 MB</option>
-              </select>
-              {!targetSizeSupported && (
-                <span className="field-hint">
-                  Lossless PNG does not support size limits. Switch to JPEG or WebP.
-                </span>
-              )}
-            </label>
-
-            <label className="field">Background / Alpha
-              <select value={bgMode} disabled={exporting} onChange={e => setBgMode(e.target.value as ExportBgMode)}>
-                <option value="transparent" disabled={!transparencySupported}>
-                  {sourceHasTransparency ? "Preserve transparency" : "Keep rendered backdrop"}
-                </option>
-                <option value="white">White</option>
-                <option value="black">Black</option>
-                <option value="custom">Custom color</option>
-              </select>
-              {!transparencySupported && (
-                <span className="field-hint">
-                  JPEG does not support transparency. Transparent areas use a solid fill.
-                </span>
-              )}
-            </label>
-
-            {bgMode === "custom" && (
-              <label className="field">Custom color
-                <input type="color" value={customBg} disabled={exporting} onChange={e => setCustomBg(e.target.value)} />
-              </label>
-            )}
-
-            <label className="field full">Metadata policy
-              <select
-                aria-label="Metadata policy"
-                value={metadataPolicy}
-                disabled={exporting}
-                onChange={e => handleMetadataPolicyChange(e.target.value as MetadataPolicy)}
-              >
-                <option value="strip_gps">Strip GPS / Preserve Safe</option>
-                <option value="preserve_all">Preserve All Metadata</option>
-                <option value="strip_all">Strip All Metadata</option>
-              </select>
-              <span className="field-hint">
-                {formatMetadataPolicyDescription(metadataPolicy, format)}
-              </span>
-            </label>
+            <ExportOptionsFields
+              format={format}
+              quality={quality}
+              onQualityChange={setQuality}
+              avifSpeed={avifSpeed}
+              onAvifSpeedChange={setAvifSpeed}
+              avifBackend={avifBackend}
+              targetKb={targetKb}
+              onTargetKbChange={setTargetKb}
+              bgMode={bgMode}
+              onBgModeChange={setBgMode}
+              customBg={customBg}
+              onCustomBgChange={setCustomBg}
+              metadataPolicy={metadataPolicy}
+              onMetadataPolicyChange={handleMetadataPolicyChange}
+              disabled={exporting}
+              sourceHasTransparency={sourceHasTransparency}
+            />
 
             <label className="field full">Filename
               <input type="text" value={fileName} disabled={exporting} onChange={e => setFileName(e.target.value)} />

@@ -4,7 +4,7 @@ This document describes the local verification commands, CI parity gates, and te
 
 ## Runtime & Setup
 
-- **Node.js**: Node 22 (matches `.github/workflows/deploy.yml`).
+- **Node.js**: Supported range is `^20.19.0 || >=22.12.0` (`engines.node` in `package.json`). `.github/workflows/deploy.yml` runs the `verify` job matrix on Node 20 and Node 22, while `.nvmrc` pins Node 22 for local development and release builds (`build` job in `.github/workflows/deploy.yml`).
 - **Install dependencies**:
   ```bash
   npm ci
@@ -12,13 +12,27 @@ This document describes the local verification commands, CI parity gates, and te
 
 ## Local & CI Verification Commands
 
-Run these commands locally before opening or updating a pull request:
+Run these commands locally before opening or updating a pull request (listed in the order executed by the `verify` job in `.github/workflows/deploy.yml`):
+
+- **Dependency vulnerability audit** (mandatory PR & `main` CI gate):
+  ```bash
+  npm run audit
+  ```
+  Runs `npm audit --audit-level=high` to block high or critical vulnerabilities.
+
+  > Note: `npm run audit` requires npm registry network access and can fail in offline environments.
 
 - **Unit tests** (mandatory PR & `main` CI gate):
   ```bash
   npm test
   ```
   Runs the full Vitest suite in parallel (`vitest run`).
+
+- **CSS syntax & conflict-marker check** (mandatory PR & `main` CI gate):
+  ```bash
+  npm run check:css
+  ```
+  Runs `node scripts/check-css.mjs` to check `src/style.css` for merge conflict markers and balanced braces.
 
 - **Design-token & WCAG contrast audit** (mandatory PR & `main` CI gate):
   ```bash
@@ -36,7 +50,10 @@ Run these commands locally before opening or updating a pull request:
   ```bash
   npm run benchmark:smoke
   ```
-  Runs `scripts/benchmark-perf.mjs --smoke` and `scripts/benchmark-preview.mjs --smoke` on Node 22 using the shared `scripts/ts-loader.mjs` resolver hook with reduced single-pass inputs and deterministic functional invariants (skipping wall-clock thresholds).
+  Runs `scripts/benchmark-perf.mjs --smoke` and `scripts/benchmark-preview.mjs --smoke` on Node 22 using the shared `scripts/ts-loader.mjs` resolver hook with reduced single-pass inputs and deterministic functional invariants (skipping wall-clock thresholds). Requires Node 22 (`.github/workflows/deploy.yml` runs this step only on Node 22).
+
+- **GitHub Pages `dist/` size budget** (mandatory `main` deploy CI gate in `.github/workflows/deploy.yml`):
+  After `npm run fetch-models` and `npm run build`, the `build` job verifies that the uncompressed `dist/` directory is at most `950,000,000` bytes (950 MB, leaving a 50 MB margin below GitHub Pages' 1 GB limit). Models marked `"remoteOnly": true` in `src/models/manifest.json` (such as `dl2TextEncoder`, `dl2Transformer`, and `dl2VaeDecoder`) are skipped by `scripts/fetch-models.mjs` and fetched directly from Hugging Face at runtime.
 
 - **Performance & latency benchmarks** (local verification, non-blocking in CI):
   ```bash
