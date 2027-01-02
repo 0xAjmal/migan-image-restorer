@@ -74,7 +74,8 @@ describe("buildUrlForState and getSeoMetaForState", () => {
 
     const generateSeo = getSeoMetaForState({ workspace: "generate" });
     expect(generateSeo.title).toContain("MiniT2I");
-    expect(generateSeo.title).toContain("Nitro-E");
+    expect(generateSeo.title).toContain("DreamLite2");
+    expect(generateSeo.title).not.toMatch(/Nitro-E/i);
     expect(generateSeo.title).not.toMatch(/Object Removal/i);
   });
 });

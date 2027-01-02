@@ -10,7 +10,8 @@ export type WorkspaceDraftKind =
   | "text"
   | "annotate"
   | "redact"
-  | "overlay";
+  | "overlay"
+  | "color";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
 
@@ -41,6 +42,8 @@ export interface WorkspaceDraftInspectionInput {
   overlayCount?: number;
   hasSegmentDraft?: boolean;
   canApplySegmentDraft?: boolean;
+  hasColorAdjustments?: boolean;
+  modifiedAdjustmentCount?: number;
 }
 
 export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
@@ -179,6 +182,23 @@ export function inspectWorkspaceDraft(
       canApply: true
     };
   }
+
+  const modifiedAdjustmentCount = input.modifiedAdjustmentCount ?? 0;
+  const hasColorAdjustments = Boolean(input.hasColorAdjustments) || modifiedAdjustmentCount > 0;
+  if (input.workspace === "edit" && hasColorAdjustments) {
+    const summary =
+      modifiedAdjustmentCount === 1
+        ? "You have 1 uncommitted color adjustment."
+        : modifiedAdjustmentCount > 1
+        ? `You have ${modifiedAdjustmentCount} uncommitted color adjustments.`
+        : "You have uncommitted Color & Tone adjustments.";
+    return {
+      kind: "color",
+      title: "Uncommitted Color & Tone edits",
+      description: `${summary} Apply or discard before switching tabs.`,
+      canApply: true
+    };
+  }
   return null;
 }
 
@@ -261,6 +281,7 @@ export interface ApplyDraftHandlers {
   applyRedact: () => void | boolean | Promise<void | boolean>;
   applyOverlay: () => boolean | Promise<boolean>;
   applySegment: () => void | boolean | Promise<void | boolean>;
+  applyColor: () => boolean | Promise<boolean>;
 }
 
 /**
@@ -290,6 +311,8 @@ export async function executeApplyAndSwitch(
       applied = await handlers.applyOverlay();
     } else if (draftKind === "segment") {
       applied = await handlers.applySegment();
+    } else if (draftKind === "color") {
+      applied = await handlers.applyColor();
     }
   } catch {
     return false;
