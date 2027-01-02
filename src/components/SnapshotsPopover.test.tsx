@@ -101,4 +101,68 @@ describe("SnapshotsPopover", () => {
     expect(html).toContain("snapshot-pinned-badge");
     expect(html).toContain("snapshot-row compare-primary");
   });
+
+  it("renders a plain-language live-preview notice and Apply & save option when uncommitted previews are active", () => {
+    const htmlWithApply = renderToStaticMarkup(
+      <SnapshotsPopover
+        snapshots={[]}
+        totalUsedBytes={0}
+        budgetBytes={50 * 1024 * 1024}
+        disabled={false}
+        hasDocument={true}
+        defaultCheckpointName="Checkpoint 1"
+        activeCompareBeforeId={null}
+        activeCompareAfterId={null}
+        hasUncommittedPreview={true}
+        uncommittedPreviewLabel="Color & Tone, Local Mask"
+        canApplyBeforeSave={true}
+        defaultCreating={true}
+        open={true}
+        onOpenChange={() => {}}
+        onCreateSnapshot={() => {}}
+        onRenameSnapshot={() => {}}
+        onTogglePinSnapshot={() => {}}
+        onCompareSnapshot={() => {}}
+        onRestoreSnapshot={() => {}}
+        onDeleteSnapshot={() => {}}
+      />
+    );
+
+    expect(htmlWithApply).toContain("snapshots-preview-notice");
+    expect(htmlWithApply).toContain("Checkpoints save the committed canvas.");
+    expect(htmlWithApply).toContain("Color &amp; Tone, Local Mask");
+    expect(htmlWithApply).toContain("excluded unless applied first");
+    expect(htmlWithApply).toContain("Save base");
+    expect(htmlWithApply).toContain("Apply &amp; save");
+
+    const htmlMaskOnly = renderToStaticMarkup(
+      <SnapshotsPopover
+        snapshots={[]}
+        totalUsedBytes={0}
+        budgetBytes={50 * 1024 * 1024}
+        disabled={false}
+        hasDocument={true}
+        defaultCheckpointName="Checkpoint 1"
+        activeCompareBeforeId={null}
+        activeCompareAfterId={null}
+        hasUncommittedPreview={true}
+        uncommittedPreviewLabel="Local Mask"
+        canApplyBeforeSave={false}
+        defaultCreating={true}
+        open={true}
+        onOpenChange={() => {}}
+        onCreateSnapshot={() => {}}
+        onRenameSnapshot={() => {}}
+        onTogglePinSnapshot={() => {}}
+        onCompareSnapshot={() => {}}
+        onRestoreSnapshot={() => {}}
+        onDeleteSnapshot={() => {}}
+      />
+    );
+
+    expect(htmlMaskOnly).toContain("snapshots-preview-notice");
+    expect(htmlMaskOnly).toContain("Local Mask");
+    expect(htmlMaskOnly).not.toContain("Apply &amp; save");
+    expect(htmlMaskOnly).not.toContain("Save base");
+  });
 });
