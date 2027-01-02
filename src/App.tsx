@@ -2,6 +2,12 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { BatchWorkspace } from "./components/BatchWorkspace";
 import { CollageWorkspace, type CollageWorkspaceItem } from "./components/CollageWorkspace";
 import { GenerateWorkspace } from "./components/GenerateWorkspace";
+import {
+  EdgeFillControl,
+  GeometryApplyButton,
+  GeometryBeforeButton,
+  GeometryErrorAlert
+} from "./components/GeometryDraftControls";
 import { DraftSwitchModal } from "./components/DraftSwitchModal";
 import { CurvesEditor } from "./components/CurvesEditor";
 import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
@@ -19487,43 +19493,13 @@ export default function App() {
                         </button>
                       </div>
 
-                      <div className="slider-field">
-                        <span>Edge Fill</span>
-                        <div className="seg-toggle seg-toggle-3" role="group" aria-label="Edge Fill mode">
-                          <button
-                            type="button"
-                            className={edgeFill === "auto-crop" ? "active" : ""}
-                            aria-pressed={edgeFill === "auto-crop"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("auto-crop")}
-                          >
-                            Auto-crop
-                          </button>
-                          <button
-                            type="button"
-                            className={edgeFill === "ai-fill" ? "active" : ""}
-                            aria-pressed={edgeFill === "ai-fill"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("ai-fill")}
-                          >
-                            AI Fill
-                          </button>
-                          <button
-                            type="button"
-                            className={edgeFill === "transparent" ? "active" : ""}
-                            aria-pressed={edgeFill === "transparent"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("transparent")}
-                          >
-                            Transparent
-                          </button>
-                        </div>
-                        {edgeFill === "ai-fill" && hasGeometryDraft && (
-                          <div className="hint-text" role="status">
-                            AI Fill runs when you click Apply; direct Export leaves exposed corners transparent.
-                          </div>
-                        )}
-                      </div>
+                      <EdgeFillControl
+                        ariaLabel="Edge Fill mode"
+                        value={edgeFill}
+                        disabled={!fileName || busy}
+                        showAiFillHint={hasGeometryDraft}
+                        onChange={setEdgeFill}
+                      />
 
                       <div className="geo-subgroup">
                         <span className="geo-subgroup-title">Perspective</span>
@@ -19575,39 +19551,15 @@ export default function App() {
                           </svg>
                           <span>4-Corner Dewarp</span>
                         </button>
-                        {geometryError && (
-                          <div className="geo-error-note" role="alert">
-                            {geometryError}
-                          </div>
-                        )}
+                        <GeometryErrorAlert error={geometryError} />
                       </div>
 
                       <div className="geo-action-bar">
-                        <button
-                          type="button"
-                          className={`subtle small-btn geo-before-btn ${geometryShowBefore ? "active" : ""}`}
-                          aria-pressed={geometryShowBefore}
+                        <GeometryBeforeButton
+                          active={geometryShowBefore}
                           disabled={!fileName || busy || !hasGeometryDraft}
-                          onPointerDown={() => setGeometryShowBefore(true)}
-                          onPointerUp={() => setGeometryShowBefore(false)}
-                          onPointerLeave={() => setGeometryShowBefore(false)}
-                          onPointerCancel={() => setGeometryShowBefore(false)}
-                          onKeyDown={e => {
-                            if (e.key === " " || e.key === "Enter") {
-                              e.preventDefault();
-                              setGeometryShowBefore(true);
-                            }
-                          }}
-                          onKeyUp={e => {
-                            if (e.key === " " || e.key === "Enter") {
-                              e.preventDefault();
-                              setGeometryShowBefore(false);
-                            }
-                          }}
-                          onBlur={() => setGeometryShowBefore(false)}
-                        >
-                          Before
-                        </button>
+                          onShowBeforeChange={setGeometryShowBefore}
+                        />
                         <div className="geo-action-right">
                           <button
                             type="button"
@@ -19617,14 +19569,10 @@ export default function App() {
                           >
                             Reset
                           </button>
-                          <button
-                            type="button"
-                            className="primary small-btn"
+                          <GeometryApplyButton
                             disabled={!fileName || busy || !hasGeometryDraft || Boolean(geometryError)}
-                            onClick={() => { void applyGeometry(); }}
-                          >
-                            Apply
-                          </button>
+                            onApply={() => { void applyGeometry(); }}
+                          />
                         </div>
                       </div>
                     </div>
@@ -19753,77 +19701,23 @@ export default function App() {
                         />
                       </label>
 
-                      <div className="slider-field">
-                        <span>Edge Fill</span>
-                        <div className="seg-toggle seg-toggle-3" role="group" aria-label="Lens Edge Fill mode">
-                          <button
-                            type="button"
-                            className={edgeFill === "auto-crop" ? "active" : ""}
-                            aria-pressed={edgeFill === "auto-crop"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("auto-crop")}
-                          >
-                            Auto-crop
-                          </button>
-                          <button
-                            type="button"
-                            className={edgeFill === "ai-fill" ? "active" : ""}
-                            aria-pressed={edgeFill === "ai-fill"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("ai-fill")}
-                          >
-                            AI Fill
-                          </button>
-                          <button
-                            type="button"
-                            className={edgeFill === "transparent" ? "active" : ""}
-                            aria-pressed={edgeFill === "transparent"}
-                            disabled={!fileName || busy}
-                            onClick={() => setEdgeFill("transparent")}
-                          >
-                            Transparent
-                          </button>
-                        </div>
-                        {edgeFill === "ai-fill" && hasGeometryDraft && (
-                          <div className="hint-text" role="status">
-                            AI Fill runs when you click Apply; direct Export leaves exposed corners transparent.
-                          </div>
-                        )}
-                      </div>
+                      <EdgeFillControl
+                        ariaLabel="Lens Edge Fill mode"
+                        value={edgeFill}
+                        disabled={!fileName || busy}
+                        showAiFillHint={hasGeometryDraft}
+                        onChange={setEdgeFill}
+                      />
 
-                      {geometryError && (
-                        <div className="geo-error-note" role="alert">
-                          {geometryError}
-                        </div>
-                      )}
+                      <GeometryErrorAlert error={geometryError} />
 
                       <div className="geo-action-bar">
                         <div className="geo-action-left">
-                          <button
-                            type="button"
-                            className={`subtle small-btn geo-before-btn ${geometryShowBefore ? "active" : ""}`}
-                            aria-pressed={geometryShowBefore}
+                          <GeometryBeforeButton
+                            active={geometryShowBefore}
                             disabled={!fileName || busy || !hasGeometryDraft}
-                            onPointerDown={() => setGeometryShowBefore(true)}
-                            onPointerUp={() => setGeometryShowBefore(false)}
-                            onPointerLeave={() => setGeometryShowBefore(false)}
-                            onPointerCancel={() => setGeometryShowBefore(false)}
-                            onKeyDown={e => {
-                              if (e.key === " " || e.key === "Enter") {
-                                e.preventDefault();
-                                setGeometryShowBefore(true);
-                              }
-                            }}
-                            onKeyUp={e => {
-                              if (e.key === " " || e.key === "Enter") {
-                                e.preventDefault();
-                                setGeometryShowBefore(false);
-                              }
-                            }}
-                            onBlur={() => setGeometryShowBefore(false)}
-                          >
-                            Before
-                          </button>
+                            onShowBeforeChange={setGeometryShowBefore}
+                          />
                           <button
                             type="button"
                             className="subtle small-btn"
@@ -19833,14 +19727,10 @@ export default function App() {
                             Reset
                           </button>
                         </div>
-                        <button
-                          type="button"
-                          className="primary small-btn"
+                        <GeometryApplyButton
                           disabled={!fileName || busy || !hasGeometryDraft || Boolean(geometryError)}
-                          onClick={() => { void applyGeometry(); }}
-                        >
-                          Apply
-                        </button>
+                          onApply={() => { void applyGeometry(); }}
+                        />
                       </div>
                     </div>
                   )}
