@@ -1,12 +1,6 @@
 import { MAX_SOURCE_PIXELS } from "../types/document";
 
 export const SUPPORTED_NATIVE_RASTER_EXTENSION_RE = /\.(png|jpe?g|webp|bmp|gif|avif)$/i;
-export const SUPPORTED_TIFF_EXTENSION_RE = /\.tiff?$/i;
-export const SUPPORTED_SVG_EXTENSION_RE = /\.svg$/i;
-export const SUPPORTED_RAW_EXTENSION_RE = /\.(cr2|cr3|nef|nrw|arw|srf|sr2|dng|orf|rw2|raf|pef|srw|raw)$/i;
-
-export const SUPPORTED_IMAGE_EXTENSION_RE =
-  /\.(png|jpe?g|webp|bmp|gif|avif|tiff?|svg|cr2|cr3|nef|nrw|arw|srf|sr2|dng|orf|rw2|raf|pef|srw|raw)$/i;
 
 export const SUPPORTED_NATIVE_RASTER_MIME_TYPES = [
   "image/png",
@@ -44,15 +38,6 @@ export const SUPPORTED_RAW_MIME_TYPES = [
   "image/raw"
 ] as const;
 
-export const SUPPORTED_RASTER_IMAGE_MIME_TYPES = [
-  ...SUPPORTED_NATIVE_RASTER_MIME_TYPES,
-  ...SUPPORTED_TIFF_MIME_TYPES,
-  ...SUPPORTED_SVG_MIME_TYPES,
-  ...SUPPORTED_RAW_MIME_TYPES
-] as const;
-
-export type SupportedRasterImageMimeType = (typeof SUPPORTED_RASTER_IMAGE_MIME_TYPES)[number];
-
 export const RAW_EXTENSION_LABELS: Record<string, string> = {
   cr2: "Canon RAW (CR2)",
   cr3: "Canon RAW (CR3)",
@@ -88,9 +73,6 @@ const SUPPORTED_NATIVE_RASTER_MIME_SET: ReadonlySet<string> = new Set(
 const SUPPORTED_TIFF_MIME_SET: ReadonlySet<string> = new Set(SUPPORTED_TIFF_MIME_TYPES);
 const SUPPORTED_SVG_MIME_SET: ReadonlySet<string> = new Set(SUPPORTED_SVG_MIME_TYPES);
 const SUPPORTED_RAW_MIME_SET: ReadonlySet<string> = new Set(SUPPORTED_RAW_MIME_TYPES);
-const SUPPORTED_RASTER_IMAGE_MIME_SET: ReadonlySet<string> = new Set(
-  SUPPORTED_RASTER_IMAGE_MIME_TYPES
-);
 
 export type ImageImportKind = "native" | "raw" | "tiff" | "svg";
 
