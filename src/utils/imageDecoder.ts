@@ -353,10 +353,17 @@ async function decodeTiffBlob(
   const buffer = await blob.arrayBuffer();
   if (options.signal?.aborted) throw createAbortError();
 
+  const effectiveMaxPixels =
+    typeof options.maxPixels === "number" &&
+    Number.isFinite(options.maxPixels) &&
+    options.maxPixels > 0
+      ? options.maxPixels
+      : MAX_SOURCE_PIXELS;
+
   try {
     const decoded = await decodeTiffBuffer(buffer, {
       pageIndex: options.tiff?.pageIndex ?? 0,
-      maxPixels: options.maxPixels,
+      maxPixels: effectiveMaxPixels,
       maxDim: options.maxDim,
       signal: options.signal,
       transferBuffer: true
@@ -373,8 +380,8 @@ async function decodeTiffBlob(
       bitDepth: decoded.bitsPerSample
     };
   } catch (err) {
-    if (err instanceof TiffOversizedError && options.maxPixels) {
-      throw new OversizedImageError(err.sourceWidth, err.sourceHeight, options.maxPixels);
+    if (err instanceof TiffOversizedError) {
+      throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
     }
     throw err;
   }
@@ -390,10 +397,17 @@ async function decodeRawBlob(
   const buffer = await blob.arrayBuffer();
   if (options.signal?.aborted) throw createAbortError();
 
+  const effectiveMaxPixels =
+    typeof options.maxPixels === "number" &&
+    Number.isFinite(options.maxPixels) &&
+    options.maxPixels > 0
+      ? options.maxPixels
+      : MAX_SOURCE_PIXELS;
+
   try {
     const decoded = await decodeRawBuffer(buffer, {
       develop: options.raw,
-      maxPixels: options.maxDim ? undefined : options.maxPixels,
+      maxPixels: effectiveMaxPixels,
       maxDim: options.maxDim,
       signal: options.signal,
       transferBuffer: true
@@ -410,8 +424,8 @@ async function decodeRawBlob(
       bitDepth: decoded.bitDepth
     };
   } catch (err) {
-    if (err instanceof RawOversizedError && options.maxPixels) {
-      throw new OversizedImageError(err.sourceWidth, err.sourceHeight, options.maxPixels);
+    if (err instanceof RawOversizedError) {
+      throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
     }
     throw err;
   }
@@ -544,6 +558,7 @@ export async function renderImagePreviewUrl(
   const decodeOpts: DecodeImageOptions = {
     maxDim: 1200,
     ...options,
+    maxPixels: options.maxPixels ?? MAX_SOURCE_PIXELS,
     raw:
       kind === "raw"
         ? {
@@ -778,48 +793,76 @@ export function createImportSession(
       const effectiveSignal = signal ?? options.signal;
       if (effectiveSignal?.aborted || closed) throw createAbortError();
       const maxDim = options.maxDim ?? 960;
+      const effectiveMaxPixels =
+        typeof options.maxPixels === "number" &&
+        Number.isFinite(options.maxPixels) &&
+        options.maxPixels > 0
+          ? options.maxPixels
+          : MAX_SOURCE_PIXELS;
 
       if (kind === "tiff") {
-        const s = await ensureTiffSession(effectiveSignal);
-        const decoded = await s.decode({
-          pageIndex: options.tiff?.pageIndex ?? 0,
-          maxDim,
-          signal: effectiveSignal
-        });
-        return {
-          kind: "tiff",
-          width: decoded.width,
-          height: decoded.height,
-          sourceWidth: decoded.sourceWidth,
-          sourceHeight: decoded.sourceHeight,
-          rgba: decoded.rgba,
-          pageCount: decoded.pageCount,
-          bitDepth: decoded.bitsPerSample
-        };
+        const [{ TiffOversizedError }, s] = await Promise.all([
+          import("../worker/tiffDecoderClient"),
+          ensureTiffSession(effectiveSignal)
+        ]);
+        try {
+          const decoded = await s.decode({
+            pageIndex: options.tiff?.pageIndex ?? 0,
+            maxPixels: effectiveMaxPixels,
+            maxDim,
+            signal: effectiveSignal
+          });
+          return {
+            kind: "tiff",
+            width: decoded.width,
+            height: decoded.height,
+            sourceWidth: decoded.sourceWidth,
+            sourceHeight: decoded.sourceHeight,
+            rgba: decoded.rgba,
+            pageCount: decoded.pageCount,
+            bitDepth: decoded.bitsPerSample
+          };
+        } catch (err) {
+          if (err instanceof TiffOversizedError) {
+            throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
+          }
+          throw err;
+        }
       }
 
       if (kind === "raw") {
-        const s = await ensureRawSession(effectiveSignal);
-        const decoded = await s.decode({
-          develop: {
-            whiteBalance: "camera",
-            exposureEv: 0,
-            colorSpace: "srgb",
-            halfSize: true,
-            ...options.raw
-          },
-          maxDim,
-          signal: effectiveSignal
-        });
-        return {
-          kind: "raw",
-          width: decoded.width,
-          height: decoded.height,
-          sourceWidth: decoded.sourceWidth,
-          sourceHeight: decoded.sourceHeight,
-          rgba: decoded.rgba,
-          bitDepth: decoded.bitDepth
-        };
+        const [{ RawOversizedError }, s] = await Promise.all([
+          import("../worker/rawDecoderClient"),
+          ensureRawSession(effectiveSignal)
+        ]);
+        try {
+          const decoded = await s.decode({
+            develop: {
+              whiteBalance: "camera",
+              exposureEv: 0,
+              colorSpace: "srgb",
+              halfSize: true,
+              ...options.raw
+            },
+            maxPixels: effectiveMaxPixels,
+            maxDim,
+            signal: effectiveSignal
+          });
+          return {
+            kind: "raw",
+            width: decoded.width,
+            height: decoded.height,
+            sourceWidth: decoded.sourceWidth,
+            sourceHeight: decoded.sourceHeight,
+            rgba: decoded.rgba,
+            bitDepth: decoded.bitDepth
+          };
+        } catch (err) {
+          if (err instanceof RawOversizedError) {
+            throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
+          }
+          throw err;
+        }
       }
 
       // SVG preview: rasterize from cached sanitized markup directly to canvas
@@ -827,7 +870,6 @@ export function createImportSession(
       const { prepareSvgForRasterization } = await import("./svgSanitizer");
       if (effectiveSignal?.aborted || closed) throw createAbortError();
 
-      const effectiveMaxPixels = options.maxPixels ?? MAX_SOURCE_PIXELS;
       const target = resolveSvgTargetDimensions(
         sanitized.width,
         sanitized.height,
@@ -883,6 +925,13 @@ export function createImportSession(
       const effectiveSignal = signal ?? options.signal;
       if (effectiveSignal?.aborted || closed) throw createAbortError();
 
+      const effectiveMaxPixels =
+        typeof options.maxPixels === "number" &&
+        Number.isFinite(options.maxPixels) &&
+        options.maxPixels > 0
+          ? options.maxPixels
+          : MAX_SOURCE_PIXELS;
+
       if (kind === "tiff") {
         const [{ TiffOversizedError }, s] = await Promise.all([
           import("../worker/tiffDecoderClient"),
@@ -891,7 +940,7 @@ export function createImportSession(
         try {
           const decoded = await s.decode({
             pageIndex: options.tiff?.pageIndex ?? 0,
-            maxPixels: options.maxPixels,
+            maxPixels: effectiveMaxPixels,
             maxDim: options.maxDim,
             signal: effectiveSignal
           });
@@ -907,8 +956,8 @@ export function createImportSession(
             bitDepth: decoded.bitsPerSample
           };
         } catch (err) {
-          if (err instanceof TiffOversizedError && options.maxPixels) {
-            throw new OversizedImageError(err.sourceWidth, err.sourceHeight, options.maxPixels);
+          if (err instanceof TiffOversizedError) {
+            throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
           }
           throw err;
         }
@@ -922,7 +971,7 @@ export function createImportSession(
         try {
           const decoded = await s.decode({
             develop: options.raw,
-            maxPixels: options.maxDim ? undefined : options.maxPixels,
+            maxPixels: effectiveMaxPixels,
             maxDim: options.maxDim,
             signal: effectiveSignal
           });
@@ -938,8 +987,8 @@ export function createImportSession(
             bitDepth: decoded.bitDepth
           };
         } catch (err) {
-          if (err instanceof RawOversizedError && options.maxPixels) {
-            throw new OversizedImageError(err.sourceWidth, err.sourceHeight, options.maxPixels);
+          if (err instanceof RawOversizedError) {
+            throw new OversizedImageError(err.sourceWidth, err.sourceHeight, effectiveMaxPixels);
           }
           throw err;
         }
