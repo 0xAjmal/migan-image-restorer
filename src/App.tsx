@@ -210,13 +210,14 @@ import {
   type HealBlendMode
 } from "./utils/healing";
 import {
+  createLensBlurContext,
   DEFAULT_LENS_BLUR_PARAMS,
   findForegroundFocusPoint,
   formatFocusDepthLabel,
   LENS_BLUR_PROXY_MAX_EDGE,
-  renderDepthLensBlur,
   renderDepthMapPreview,
-  sampleDepthAt
+  sampleDepthAt,
+  type LensBlurContext
 } from "./utils/lensBlur";
 import { createCanvasTileReader, RetouchTileCache } from "./utils/retouchTileCache";
 import {
@@ -1466,6 +1467,8 @@ export default function App() {
     width: number;
     height: number;
     imageVersion: number;
+    context: LensBlurContext;
+    outputImageData: ImageData | null;
   } | null>(null);
   const lensBlurRafRef = useRef<number | null>(null);
   const lensBlurDraggingRef = useRef(false);
@@ -5679,33 +5682,12 @@ export default function App() {
           rgba: tctx.getImageData(0, 0, pw, ph).data,
           width: pw,
           height: ph,
-          imageVersion: imgVer
+          imageVersion: imgVer,
+          context: createLensBlurContext(),
+          outputImageData: null
         };
         lensBlurProxyRef.current = proxy;
       }
-
-      const outRgba = lensBlurShowDepthMap
-        ? renderDepthMapPreview(
-            depthSnap.depth,
-            depthSnap.width,
-            depthSnap.height,
-            proxy.width,
-            proxy.height
-          )
-        : renderDepthLensBlur(
-            proxy.rgba,
-            proxy.width,
-            proxy.height,
-            depthSnap.depth,
-            depthSnap.width,
-            depthSnap.height,
-            {
-              aperturePct: lensBlurAperture,
-              focusDepthPct: lensBlurFocusDepth,
-              focusRangePct: lensBlurFocusRange,
-              bokehBoostPct: lensBlurBokehBoost
-            }
-          );
 
       if (currentPreview.width !== proxy.width || currentPreview.height !== proxy.height) {
         currentPreview.width = proxy.width;
@@ -5713,7 +5695,36 @@ export default function App() {
       }
       const pctx = currentPreview.getContext("2d");
       if (!pctx) return;
-      pctx.putImageData(new ImageData(outRgba, proxy.width, proxy.height), 0, 0);
+
+      if (lensBlurShowDepthMap) {
+        const outRgba = renderDepthMapPreview(
+          depthSnap.depth,
+          depthSnap.width,
+          depthSnap.height,
+          proxy.width,
+          proxy.height
+        );
+        pctx.putImageData(new ImageData(outRgba, proxy.width, proxy.height), 0, 0);
+      } else {
+        const outRgba = proxy.context.render(
+          proxy.rgba,
+          proxy.width,
+          proxy.height,
+          depthSnap.depth,
+          depthSnap.width,
+          depthSnap.height,
+          {
+            aperturePct: lensBlurAperture,
+            focusDepthPct: lensBlurFocusDepth,
+            focusRangePct: lensBlurFocusRange,
+            bokehBoostPct: lensBlurBokehBoost
+          }
+        );
+        if (!proxy.outputImageData || proxy.outputImageData.data !== outRgba) {
+          proxy.outputImageData = new ImageData(outRgba, proxy.width, proxy.height);
+        }
+        pctx.putImageData(proxy.outputImageData, 0, 0);
+      }
     });
 
     return () => {
