@@ -2687,6 +2687,85 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
     });
   });
 
+  it("skips same-origin /models/ fetch when prefetching a remoteOnly model", async () => {
+    vi.resetModules();
+    vi.doMock("onnxruntime-web", () => ({
+      env: { wasm: { wasmPaths: "", numThreads: 1, proxy: false } },
+      InferenceSession: { create: vi.fn() },
+      Tensor: class {}
+    }));
+
+    const { MODEL_CATALOG } = await import("../utils/modelCache");
+    const payload = new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2]);
+    const cacheStore = new Map<string, Response>();
+    const cachePut = vi.fn(async (url: string, res: Response) => {
+      cacheStore.set(url, res);
+    });
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => ["migan-model-v2"]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => cacheStore.get(url)),
+        put: cachePut,
+        delete: vi.fn(async (url: string) => cacheStore.delete(url))
+      }))
+    });
+
+    const bundleAssets = MODEL_CATALOG.dreamlite2.assets;
+    let assetIndex = 0;
+    vi.spyOn(crypto.subtle, "digest").mockImplementation(async () => {
+      const asset = bundleAssets[assetIndex++];
+      return hexToBytes(asset.sha256).buffer;
+    });
+
+    const requestedUrls: string[] = [];
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      requestedUrls.push(url);
+      return Promise.resolve(
+        new Response(payload, {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(payload.byteLength)
+          }
+        })
+      );
+    });
+
+    const posted: Array<Record<string, unknown>> = [];
+    const workerSelf: {
+      crossOriginIsolated: boolean;
+      postMessage: ReturnType<typeof vi.fn>;
+      onmessage: ((event: MessageEvent) => Promise<void>) | null;
+    } = {
+      crossOriginIsolated: false,
+      postMessage: vi.fn((msg: Record<string, unknown>) => posted.push(msg)),
+      onmessage: null
+    };
+    vi.stubGlobal("self", workerSelf);
+
+    await import("./inpaintWorker");
+    await workerSelf.onmessage!({
+      data: {
+        type: "prefetchModel",
+        requestId: 102,
+        ortPath: "https://example.test/ort/",
+        modelKey: "dreamlite2"
+      }
+    } as MessageEvent);
+
+    expect(requestedUrls).toEqual(bundleAssets.map(asset => asset.url));
+    expect(cachePut).toHaveBeenCalledTimes(bundleAssets.length);
+    expect(cachePut.mock.calls.map(call => call[0])).toEqual(bundleAssets.map(asset => asset.url));
+    expect(posted).toContainEqual({
+      type: "modelPrefetched",
+      requestId: 102,
+      modelKey: "dreamlite2",
+      sizeBytes: payload.byteLength * bundleAssets.length
+    });
+  });
+
   it("aborts an in-flight prefetchModel on cancel and writes no partial entry to Cache Storage", async () => {
     vi.resetModules();
     vi.doMock("onnxruntime-web", () => ({

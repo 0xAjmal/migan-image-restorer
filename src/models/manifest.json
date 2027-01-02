@@ -60,6 +60,7 @@
     "sha256": "eca72971aea64216d767c70c534160de53b5435b588d362bac6dbd5a73f9bf1e"
   },
   "minit2i": {
+    "remoteOnly": true,
     "assets": [
       {
         "id": "graph",
@@ -88,6 +89,7 @@
     ]
   },
   "dreamlite2": {
+    "remoteOnly": true,
     "assets": [
       {
         "id": "textEncoderGraph",

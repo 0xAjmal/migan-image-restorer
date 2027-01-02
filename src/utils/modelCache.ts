@@ -38,6 +38,7 @@ export interface ModelCatalogEntry {
   localFile: string;
   url: string;
   sha256: string;
+  remoteOnly?: boolean;
   maxBytes: number;
   assets: readonly ModelCatalogAsset[];
 }
@@ -245,6 +246,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     localFile: MINIT2I_BUNDLE_ASSETS[0].localFile,
     url: MINIT2I_BUNDLE_ASSETS[0].url,
     sha256: MINIT2I_BUNDLE_ASSETS[0].sha256,
+    remoteOnly: modelManifest.minit2i.remoteOnly,
     maxBytes: MINIT2I_BUNDLE_MAX_BYTES,
     assets: MINIT2I_BUNDLE_ASSETS
   },
@@ -260,6 +262,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
     localFile: DREAMLITE2_BUNDLE_ASSETS[0].localFile,
     url: DREAMLITE2_BUNDLE_ASSETS[0].url,
     sha256: DREAMLITE2_BUNDLE_ASSETS[0].sha256,
+    remoteOnly: modelManifest.dreamlite2.remoteOnly,
     maxBytes: DREAMLITE2_BUNDLE_MAX_BYTES,
     assets: DREAMLITE2_BUNDLE_ASSETS
   }

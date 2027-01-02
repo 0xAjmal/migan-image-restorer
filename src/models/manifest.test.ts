@@ -25,9 +25,10 @@ type ManifestAsset = {
   url: string;
   sha256: string;
   maxBytes?: number;
+  remoteOnly?: boolean;
 };
 
-type ManifestEntry = ManifestAsset | { assets: readonly ManifestAsset[] };
+type ManifestEntry = ManifestAsset | { remoteOnly?: boolean; assets: readonly ManifestAsset[] };
 
 describe("model manifest", () => {
   it("defines all required model and bundle entries", () => {
@@ -40,6 +41,10 @@ describe("model manifest", () => {
     const seenLocalFiles = new Set<string>();
 
     for (const [key, rawEntry] of Object.entries(manifest) as Array<[string, ManifestEntry]>) {
+      if ("remoteOnly" in rawEntry && rawEntry.remoteOnly !== undefined) {
+        expect(typeof rawEntry.remoteOnly, `${key}.remoteOnly`).toBe("boolean");
+      }
+
       const assets = "assets" in rawEntry ? rawEntry.assets : [rawEntry];
       expect(assets.length, `${key} has assets`).toBeGreaterThan(0);
 
@@ -66,7 +71,14 @@ describe("model manifest", () => {
           expect(typeof asset.maxBytes, `${key}.${asset.localFile}.maxBytes`).toBe("number");
           expect(asset.maxBytes, `${key}.${asset.localFile}.maxBytes positive`).toBeGreaterThan(0);
         }
+
+        if ("remoteOnly" in asset && asset.remoteOnly !== undefined) {
+          expect(typeof asset.remoteOnly, `${key}.${asset.localFile}.remoteOnly`).toBe("boolean");
+        }
       }
     }
+
+    expect(manifest.minit2i.remoteOnly).toBe(true);
+    expect(manifest.dreamlite2.remoteOnly).toBe(true);
   });
 });
