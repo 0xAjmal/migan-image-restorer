@@ -773,14 +773,11 @@ export function exportAdjustmentsToCubeLut(
  */
 export function encodeLutDataBase64(data: Float32Array): string {
   const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  if (typeof btoa !== "function") {
-    return Buffer.from(bytes).toString("base64");
-  }
   const chunkSize = 0x2000;
   const parts: string[] = new Array(Math.ceil(bytes.length / chunkSize));
   for (let i = 0, p = 0; i < bytes.length; i += chunkSize, p++) {
     const end = Math.min(bytes.length, i + chunkSize);
-    parts[p] = String.fromCharCode.apply(null, bytes.subarray(i, end) as unknown as number[]);
+    parts[p] = String.fromCharCode(...bytes.subarray(i, end));
   }
   return btoa(parts.join(""));
 }
@@ -799,7 +796,7 @@ export function decodeLutDataBase64(base64: string, expectedFloatLength: number)
   const expectedByteLength = expectedFloatLength * 4;
   const expectedBase64Length = Math.ceil(expectedByteLength / 3) * 4;
 
-  // Guard raw string length before scanning/stripping whitespace or invoking atob()/Buffer.from()
+  // Guard raw string length before scanning/stripping whitespace or invoking atob()
   if (base64.length < expectedBase64Length || base64.length > expectedBase64Length * 2) {
     throw new Error(
       `Invalid embedded LUT payload size: expected ${expectedBase64Length} base64 characters for ${expectedByteLength} bytes, got ${base64.length}.`
@@ -813,16 +810,10 @@ export function decodeLutDataBase64(base64: string, expectedFloatLength: number)
     );
   }
 
-  let bytes: Uint8Array;
-  if (typeof atob === "function") {
-    const binary = atob(normalized);
-    bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-  } else {
-    const buf = Buffer.from(normalized, "base64");
-    bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  const binary = atob(normalized);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
   }
 
   if (bytes.byteLength !== expectedByteLength) {
