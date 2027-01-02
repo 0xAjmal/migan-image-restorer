@@ -209,6 +209,7 @@ describe("prepareExportBlob", () => {
     expect(encode).toHaveBeenCalledTimes(1);
     expect(res.effectiveQuality).toBeNull();
     expect(res.note).toContain("lossless PNG cannot target file size");
+    expect(res.note).toContain("JPEG, WebP, or AVIF");
     expect(res.note).toContain("900 KB");
   });
 

@@ -64,6 +64,20 @@ describe("ExportFormatField", () => {
       "WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs."
     );
   });
+
+  it("renders capability-driven print DPI hint when printDpiHint is provided", () => {
+    const html = renderToStaticMarkup(
+      <ExportFormatField
+        format="image/avif"
+        printDpiHint="AVIF has no embedded DPI header. Use JPEG or PNG for print labs."
+        onChange={() => {}}
+      />
+    );
+
+    expect(html).toContain(
+      "AVIF has no embedded DPI header. Use JPEG or PNG for print labs."
+    );
+  });
 });
 
 describe("ExportOptionsFields", () => {
@@ -73,7 +87,7 @@ describe("ExportOptionsFields", () => {
     expect(html).not.toContain('type="range"');
     expect(html).toContain('class="field field-disabled"');
     expect(html).toContain(
-      "Lossless PNG does not support size limits. Switch to JPEG or WebP."
+      "Lossless PNG does not support size limits. Switch to JPEG, WebP, or AVIF."
     );
     const targetSelect = html.match(/<select[^>]*>[\s\S]*?No limit[\s\S]*?<\/select>/);
     expect(targetSelect?.[0]).toContain("disabled");
@@ -111,6 +125,14 @@ describe("ExportOptionsFields", () => {
     expect(sliderHtml).toContain("<span>Quality <b>76%</b></span>");
     expect(sliderHtml).toContain(
       '<option value="transparent" disabled="">Preserve transparency</option>'
+    );
+
+    const jpegTransparentFallbackHtml = renderOptions({
+      format: "image/jpeg",
+      bgMode: "transparent"
+    });
+    expect(jpegTransparentFallbackHtml).toContain(
+      '<option value="white" selected="">White</option>'
     );
   });
 

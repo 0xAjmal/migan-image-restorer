@@ -7,11 +7,15 @@ import {
 } from "./batchRunner";
 import {
   computeBatchFilterCounts,
+  computeVisibleBatchSelection,
   getBatchRunCandidates,
   getBatchZipExportPlan,
   isBatchItemIncluded,
   matchesBatchStatusFilter,
-  restoreRemovedBatchItems
+  pruneBatchSelection,
+  restoreRemovedBatchItems,
+  toggleBatchSelectionId,
+  toggleVisibleBatchSelection
 } from "./batchSelection";
 
 function makeItem(
@@ -219,5 +223,71 @@ describe("batchSelection helpers", () => {
     // Calling restore again with an item already present should not duplicate
     const deduped = restoreRemovedBatchItems(restored, [{ item: a, index: 0 }]);
     expect(deduped.map(i => i.id)).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("restores a single removed item at its original index with thumbnail and output intact", () => {
+    const a = makeItem("a", { status: "done", thumbnailUrl: "blob:thumb-a", outputThumbnailUrl: "blob:out-a" });
+    const b = makeItem("b", { status: "done", thumbnailUrl: "blob:thumb-b", outputThumbnailUrl: "blob:out-b", included: false });
+    const c = makeItem("c", { status: "queued", thumbnailUrl: "blob:thumb-c" });
+
+    // Remove single item b (index 1), leaving [a, c]
+    const restored = restoreRemovedBatchItems([a, c], [{ item: b, index: 1 }]);
+    expect(restored.map(i => i.id)).toEqual(["a", "b", "c"]);
+    expect(restored[1].thumbnailUrl).toBe("blob:thumb-b");
+    expect(restored[1].outputThumbnailUrl).toBe("blob:out-b");
+    expect(restored[1].included).toBe(false);
+  });
+
+  it("decouples selection helpers from included state and scopes counts to visible items", () => {
+    const items = [
+      makeItem("1", { status: "queued", included: true }),
+      makeItem("2", { status: "done", outputBlob: new Blob(["2"]), included: true }),
+      makeItem("3", { status: "queued", included: false }),
+      makeItem("4", { status: "error", error: "Decode failed", included: false }),
+      makeItem("5", { status: "queued", included: false })
+    ];
+
+    // Toggle individual selection IDs without mutating item.included
+    let selected = toggleBatchSelectionId([], "3");
+    selected = toggleBatchSelectionId(selected, "4");
+    expect(selected).toEqual(["3", "4"]);
+    expect(items[2].included).toBe(false);
+    expect(items[3].included).toBe(false);
+
+    // On the Skipped tab (3 skipped items), 2 of 3 are selected: Include (2) and Remove (2) enabled, Skip (0)
+    const skippedVisible = items.filter(item => matchesBatchStatusFilter(item, "skipped"));
+    const skippedSelection = computeVisibleBatchSelection(skippedVisible, selected);
+    expect(skippedSelection).toEqual({
+      visibleSelectedIds: ["3", "4"],
+      visibleSelectedCount: 2,
+      allVisibleSelected: false,
+      someVisibleSelected: true,
+      includableSelectedIds: ["3", "4"],
+      skippableSelectedIds: []
+    });
+
+    // Master checkbox on Skipped tab selects only visible skipped items, then deselects all
+    const allSkippedSelected = toggleVisibleBatchSelection(selected, skippedVisible);
+    expect(allSkippedSelected).toEqual(["3", "4", "5"]);
+    expect(toggleVisibleBatchSelection(allSkippedSelected, skippedVisible)).toEqual([]);
+
+    // Mixed selection on All tab reports exact affected counts for Include, Skip, and Remove
+    const mixedSelection = computeVisibleBatchSelection(items, ["1", "2", "3"]);
+    expect(mixedSelection).toEqual({
+      visibleSelectedIds: ["1", "2", "3"],
+      visibleSelectedCount: 3,
+      allVisibleSelected: false,
+      someVisibleSelected: true,
+      includableSelectedIds: ["3"],
+      skippableSelectedIds: ["1", "2"]
+    });
+
+    // Pruning removes hidden or deleted IDs and preserves reference when unchanged
+    const failedVisibleIds = new Set(
+      items.filter(item => matchesBatchStatusFilter(item, "failed")).map(item => item.id)
+    );
+    const prunedForFailed = pruneBatchSelection(["1", "3", "4", "missing"], failedVisibleIds);
+    expect(prunedForFailed).toEqual(["4"]);
+    expect(pruneBatchSelection(prunedForFailed, failedVisibleIds)).toBe(prunedForFailed);
   });
 });
