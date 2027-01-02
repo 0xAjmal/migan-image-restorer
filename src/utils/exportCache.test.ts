@@ -388,4 +388,153 @@ describe("createExportCache", () => {
     cache.clear();
     expect(cache.getFittedResult(paramsA)).toBeUndefined();
   });
+
+  it("cancels and evicts an in-flight AVIF encode when its single caller aborts", async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const resolvers: Array<(blob: Blob) => void> = [];
+    const resize = vi.fn<ResizeCanvasFn>((_s, w, h) => makeCanvas(w, h, "resized"));
+    const encode = vi.fn<EncodeCanvasFn>((_c, _fmt, _q, opts) => {
+      signals.push(opts?.signal);
+      return new Promise<Blob>((resolve, reject) => {
+        resolvers.push(resolve);
+        opts?.signal?.addEventListener(
+          "abort",
+          () => {
+            const err = new Error("The operation was aborted.");
+            err.name = "AbortError";
+            reject(err);
+          },
+          { once: true }
+        );
+      });
+    });
+    const cache = createExportCache({ resize, encode });
+
+    const base = {
+      sourceCanvas: makeCanvas(1920, 1080),
+      width: 1920,
+      height: 1080,
+      resizeMode: "fit" as const,
+      effectiveBg: "transparent",
+      format: "image/avif" as const,
+      quality: 82,
+      avifSpeed: "balanced" as const
+    };
+
+    const controller = new AbortController();
+    const firstPromise = cache.getEncodedBlob({ ...base, signal: controller.signal });
+    expect(encode).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    controller.abort();
+    await expect(firstPromise).rejects.toMatchObject({ name: "AbortError" });
+    expect(signals[0]?.aborted).toBe(true);
+
+    // Cache entry was evicted so a fresh call starts a new encode.
+    const secondPromise = cache.getEncodedBlob(base);
+    expect(encode).toHaveBeenCalledTimes(2);
+    const secondBlob = makeBlob("fresh-avif", "image/avif");
+    resolvers[1](secondBlob);
+    expect(await secondPromise).toBe(secondBlob);
+  });
+
+  it("rejects only the aborted caller when two callers share an in-flight AVIF encode, and cancels only if all abort", async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const resolvers: Array<(blob: Blob) => void> = [];
+    const resize = vi.fn<ResizeCanvasFn>((_s, w, h) => makeCanvas(w, h, "resized"));
+    const encode = vi.fn<EncodeCanvasFn>((_c, _fmt, _q, opts) => {
+      signals.push(opts?.signal);
+      return new Promise<Blob>((resolve, reject) => {
+        resolvers.push(resolve);
+        opts?.signal?.addEventListener(
+          "abort",
+          () => {
+            const err = new Error("The operation was aborted.");
+            err.name = "AbortError";
+            reject(err);
+          },
+          { once: true }
+        );
+      });
+    });
+    const cache = createExportCache({ resize, encode });
+
+    const base = {
+      sourceCanvas: makeCanvas(1920, 1080),
+      width: 1920,
+      height: 1080,
+      resizeMode: "fit" as const,
+      effectiveBg: "transparent",
+      format: "image/avif" as const,
+      quality: 82,
+      avifSpeed: "fast" as const
+    };
+
+    const previewController = new AbortController();
+    const downloadController = new AbortController();
+
+    const previewPromise = cache.getEncodedBlob({ ...base, signal: previewController.signal });
+    const downloadPromise = cache.getEncodedBlob({ ...base, signal: downloadController.signal });
+    expect(encode).toHaveBeenCalledTimes(1);
+
+    // Aborting only the preview caller rejects previewPromise but keeps the encode alive for download.
+    previewController.abort();
+    await expect(previewPromise).rejects.toMatchObject({ name: "AbortError" });
+    expect(signals[0]?.aborted).toBe(false);
+
+    const avifBlob = makeBlob("shared-avif", "image/avif");
+    resolvers[0](avifBlob);
+    expect(await downloadPromise).toBe(avifBlob);
+
+    // Now test both callers aborting a fresh in-flight encode.
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = cache.getEncodedBlob({ ...base, quality: 75, signal: c1.signal });
+    const p2 = cache.getEncodedBlob({ ...base, quality: 75, signal: c2.signal });
+    expect(encode).toHaveBeenCalledTimes(2);
+
+    c1.abort();
+    await expect(p1).rejects.toMatchObject({ name: "AbortError" });
+    expect(signals[1]?.aborted).toBe(false);
+
+    c2.abort();
+    await expect(p2).rejects.toMatchObject({ name: "AbortError" });
+    expect(signals[1]?.aborted).toBe(true);
+  });
+
+  it("keeps a shared AVIF encode alive when a signaled preview caller aborts while an unsignaled download caller awaits", async () => {
+    let innerSignal: AbortSignal | undefined;
+    let resolveEncode!: (blob: Blob) => void;
+    const resize = vi.fn<ResizeCanvasFn>((_s, w, h) => makeCanvas(w, h, "resized"));
+    const encode = vi.fn<EncodeCanvasFn>((_c, _fmt, _q, opts) => {
+      innerSignal = opts?.signal;
+      return new Promise<Blob>(resolve => {
+        resolveEncode = resolve;
+      });
+    });
+    const cache = createExportCache({ resize, encode });
+
+    const base = {
+      sourceCanvas: makeCanvas(1920, 1080),
+      width: 1920,
+      height: 1080,
+      resizeMode: "fit" as const,
+      effectiveBg: "transparent",
+      format: "image/avif" as const,
+      quality: 80
+    };
+
+    const previewController = new AbortController();
+    const previewPromise = cache.getEncodedBlob({ ...base, signal: previewController.signal });
+    const downloadPromise = cache.getEncodedBlob(base);
+    expect(encode).toHaveBeenCalledTimes(1);
+
+    previewController.abort();
+    await expect(previewPromise).rejects.toMatchObject({ name: "AbortError" });
+    expect(innerSignal?.aborted).toBe(false);
+
+    const blob = makeBlob("download-ok", "image/avif");
+    resolveEncode(blob);
+    expect(await downloadPromise).toBe(blob);
+  });
 });

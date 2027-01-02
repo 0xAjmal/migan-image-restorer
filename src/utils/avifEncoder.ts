@@ -1,3 +1,5 @@
+import { createAbortError } from "./abortError";
+
 export type AvifEncodingSpeed = "fast" | "balanced" | "smallest";
 export type AvifEncoderBackend = "native" | "wasm";
 
@@ -28,15 +30,6 @@ export type AvifWorkerEncodeFn = (params: AvifWorkerEncodeParams) => Promise<Blo
 let nativeSupportPromise: Promise<boolean> | null = null;
 let cachedNativeSupport: boolean | null = null;
 let workerEncodeOverride: AvifWorkerEncodeFn | null = null;
-
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
-}
 
 function encodeCanvasNative(
   canvas: HTMLCanvasElement,
@@ -108,8 +101,13 @@ async function encodeAvifWithWasmWorker(
   }
 
   const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const rgbaCopy = new Uint8Array(imageData.data.byteLength);
-  rgbaCopy.set(imageData.data);
+  const { data } = imageData;
+  const rgbaBuffer: ArrayBuffer =
+    data.buffer instanceof ArrayBuffer &&
+    data.byteOffset === 0 &&
+    data.byteLength === data.buffer.byteLength
+      ? data.buffer
+      : data.slice().buffer;
 
   const qualityPct =
     typeof quality === "number" && Number.isFinite(quality)
@@ -122,10 +120,14 @@ async function encodeAvifWithWasmWorker(
     workerEncodeOverride ??
     (await import("../worker/avifEncoderClient")).encodeRgbaToAvifInWorker;
 
+  if (options?.signal?.aborted) {
+    throw createAbortError();
+  }
+
   return encodeInWorker({
     width: canvas.width,
     height: canvas.height,
-    rgbaBuffer: rgbaCopy.buffer,
+    rgbaBuffer,
     quality: qualityPct,
     speed: speedValue,
     signal: options?.signal

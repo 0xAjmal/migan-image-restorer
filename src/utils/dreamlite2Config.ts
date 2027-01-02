@@ -9,7 +9,7 @@ export interface BinaryAsset {
 }
 
 export const DL2_HF_REPO = "ajmalpy575/dreamlite2-mobile-webgpu-onnx";
-export const DL2_HF_COMMIT = "3cd5bd7e06955259797151b819f309e4fe2b2f29";
+export const DL2_HF_COMMIT = "7696423b40c88f18f19a224c59c077107deabc0e";
 export const DL2_LICENSE = "CC BY-NC 4.0";
 
 export const DL2_RESOLUTION = 512;
@@ -42,29 +42,29 @@ export const DL2_ASSETS = {
     localFile: modelManifest.dl2TextEncoder.localFile,
     url: modelManifest.dl2TextEncoder.url,
     sha256: modelManifest.dl2TextEncoder.sha256,
-    maxBytes: 5_911_621,
+    maxBytes: 5_916_245,
     label: "DreamLite2 Text Encoder Graph (~5.9 MB)"
   },
   textEncoderWeights: {
     localFile: "text_encoder.onnx.data",
     url: `https://huggingface.co/${DL2_HF_REPO}/resolve/${DL2_HF_COMMIT}/text_encoder.onnx.data`,
-    sha256: "c777320bc309b4defb9d5e51105aba40c4f5dfe395feac9225a05ed607618951",
-    maxBytes: 357_675_320,
-    label: "Qwen3.5-0.8B GPTQ INT4 Weights (~357.7 MB)"
+    sha256: "b07ed391f05f5afa28f462388db1ad7914ce00a5e89d952e0f3c4d02586c0bd4",
+    maxBytes: 401_523_824,
+    label: "Qwen3.5-0.8B GPTQ INT4 Weights (~401.5 MB)"
   },
   transformerGraph: {
     localFile: modelManifest.dl2Transformer.localFile,
     url: modelManifest.dl2Transformer.url,
     sha256: modelManifest.dl2Transformer.sha256,
-    maxBytes: 2_062_728,
+    maxBytes: 2_062_974,
     label: "DreamLite2 DiT Graph (~2.1 MB)"
   },
   transformerWeights: {
     localFile: "transformer.onnx.data",
     url: `https://huggingface.co/${DL2_HF_REPO}/resolve/${DL2_HF_COMMIT}/transformer.onnx.data`,
-    sha256: "e9214d54d737c848d889fc2b7e3d3753ad8b4b05341d311393aea4747da9c1fa",
-    maxBytes: 283_603_968,
-    label: "DreamLite2 0.39B DiT GPTQ INT4 (~283.6 MB)"
+    sha256: "20ddb3fedf812786e6896cc92c3f214e80c37d5487f36fe184b6afb144e1eb00",
+    maxBytes: 310_560_768,
+    label: "DreamLite2 0.39B DiT GPTQ INT4 (~310.6 MB)"
   },
   vaeDecoder: {
     localFile: modelManifest.dl2VaeDecoder.localFile,
