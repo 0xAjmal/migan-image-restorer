@@ -12,7 +12,7 @@ import {
 import { isAbortError } from "../worker/requestController";
 import { RUNTIME_COPY } from "../utils/uiCopy";
 import { resolveReturnFocusTarget } from "../utils/focusTrap";
-import { usePopoverDismiss } from "../utils/usePopoverDismiss";
+import { resolvePopoverFocusTarget, usePopoverDismiss } from "../utils/usePopoverDismiss";
 
 export interface ModelDownloadProgress {
   loaded: number;
@@ -226,6 +226,37 @@ export function resolvePopoverEscapeAction(
   return confirmingClear !== null ? "cancel-confirm" : "close-popover";
 }
 
+export type ModelRowAction =
+  | "download"
+  | "clear"
+  | "clearing"
+  | "cancel-download"
+  | "confirm-clear"
+  | "cancel-clear";
+
+export function formatModelRowActionAriaLabel(
+  action: ModelRowAction,
+  displayName: string,
+  sizeText?: string
+): string {
+  switch (action) {
+    case "download":
+      return `Download ${displayName}`;
+    case "clear":
+      return `Clear ${displayName}`;
+    case "clearing":
+      return `Clearing… ${displayName}`;
+    case "cancel-download":
+      return `Cancel ${displayName} download`;
+    case "confirm-clear":
+      return sizeText
+        ? `Confirm clear ${displayName} (${sizeText})`
+        : `Confirm clear ${displayName}`;
+    case "cancel-clear":
+      return `Cancel clearing ${displayName}`;
+  }
+}
+
 export type RuntimeEngine = "webgpu" | "wasm";
 export type RuntimeProcRes = "2048" | "1024" | "4096";
 
@@ -245,6 +276,10 @@ interface ModelCachePopoverProps {
     options?: ModelDownloadOptions
   ) => Promise<number | null | void>;
   onCancelDownload: () => void;
+  defaultOpen?: boolean;
+  initialInspection?: ModelCacheInspection | null;
+  initialConfirmingClear?: ConfirmingClearTarget;
+  initialActiveDownload?: ActiveModelDownload | null;
 }
 
 export function ModelCachePopover({
@@ -258,22 +293,42 @@ export function ModelCachePopover({
   onClearModel,
   onClearAll,
   onDownloadModel,
-  onCancelDownload
+  onCancelDownload,
+  defaultOpen = false,
+  initialInspection = null,
+  initialConfirmingClear = null,
+  initialActiveDownload = null
 }: ModelCachePopoverProps) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [loading, setLoading] = useState(false);
   const [clearingKey, setClearingKey] = useState<ModelKey | "all" | null>(null);
-  const [confirmingClear, setConfirmingClear] = useState<ConfirmingClearTarget>(null);
-  const [activeDownload, setActiveDownload] = useState<ActiveModelDownload | null>(null);
+  const [confirmingClear, setConfirmingClear] = useState<ConfirmingClearTarget>(initialConfirmingClear);
+  const [activeDownload, setActiveDownload] = useState<ActiveModelDownload | null>(initialActiveDownload);
   const [downloadBatch, setDownloadBatch] = useState<DownloadBatchStep | null>(null);
   const [downloadingAll, setDownloadingAll] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
-  const [inspection, setInspection] = useState<ModelCacheInspection | null>(null);
+  const [inspection, setInspection] = useState<ModelCacheInspection | null>(initialInspection);
   const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
   const [mobilePopoverStyle, setMobilePopoverStyle] = useState<CSSProperties | undefined>(undefined);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const confirmCancelBtnRef = useRef<HTMLButtonElement>(null);
+  const clearAllBtnRef = useRef<HTMLButtonElement>(null);
+  const rowActionBtnRefs = useRef<Map<ModelKey, HTMLButtonElement | null>>(new Map());
+  const pendingFocusTargetRef = useRef<ConfirmingClearTarget>(null);
   const cancelAllRef = useRef(false);
+
+  const setRowActionBtnRef = useCallback((key: ModelKey) => {
+    return (el: HTMLButtonElement | null) => {
+      if (el) {
+        rowActionBtnRefs.current.set(key, el);
+      } else {
+        rowActionBtnRefs.current.delete(key);
+      }
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -287,6 +342,7 @@ export function ModelCachePopover({
 
   useEffect(() => {
     if (!open) {
+      pendingFocusTargetRef.current = null;
       setConfirmingClear(null);
       return;
     }
@@ -297,23 +353,52 @@ export function ModelCachePopover({
     if (!open || !confirmingClear || !inspection) return;
     if (confirmingClear === "all") {
       if (!inspection.entries.some(e => e.cached)) {
+        pendingFocusTargetRef.current = "all";
         setConfirmingClear(null);
       }
       return;
     }
     const target = inspection.entries.find(e => e.key === confirmingClear);
     if (!target || !target.cached) {
+      pendingFocusTargetRef.current = confirmingClear;
       setConfirmingClear(null);
     }
   }, [open, confirmingClear, inspection]);
 
+  useEffect(() => {
+    if (!open) return;
+    if (confirmingClear !== null) {
+      resolvePopoverFocusTarget(confirmCancelBtnRef.current, popoverRef.current)?.focus();
+      return;
+    }
+    const pendingTarget = pendingFocusTargetRef.current;
+    if (!pendingTarget) return;
+    if (clearingKey !== null) {
+      resolvePopoverFocusTarget(popoverRef.current)?.focus();
+      return;
+    }
+    pendingFocusTargetRef.current = null;
+    const primary =
+      pendingTarget === "all"
+        ? clearAllBtnRef.current
+        : rowActionBtnRefs.current.get(pendingTarget);
+    resolvePopoverFocusTarget(primary, popoverRef.current)?.focus();
+  }, [open, confirmingClear, clearingKey, inspection]);
+
   const dismissPopover = useCallback(() => {
+    pendingFocusTargetRef.current = null;
     setConfirmingClear(null);
     setOpen(false);
   }, []);
 
+  const cancelClearConfirmation = useCallback((target: Exclude<ConfirmingClearTarget, null>) => {
+    pendingFocusTargetRef.current = target;
+    setConfirmingClear(null);
+  }, []);
+
   const handleBeforeEscape = useCallback(() => {
-    if (resolvePopoverEscapeAction(confirmingClear) === "cancel-confirm") {
+    if (resolvePopoverEscapeAction(confirmingClear) === "cancel-confirm" && confirmingClear !== null) {
+      pendingFocusTargetRef.current = confirmingClear;
       setConfirmingClear(null);
       return true;
     }
@@ -324,6 +409,7 @@ export function ModelCachePopover({
     open,
     containerRef: wrapRef,
     triggerRef,
+    initialFocusRef: closeBtnRef,
     onDismiss: dismissPopover,
     onBeforeEscape: handleBeforeEscape
   });
@@ -357,6 +443,7 @@ export function ModelCachePopover({
   }, [open]);
 
   const handleClearOne = async (key: ModelKey) => {
+    pendingFocusTargetRef.current = key;
     setConfirmingClear(null);
     setDownloadError(null);
     setClearingKey(key);
@@ -369,6 +456,7 @@ export function ModelCachePopover({
   };
 
   const handleClearAll = async () => {
+    pendingFocusTargetRef.current = "all";
     setConfirmingClear(null);
     setDownloadError(null);
     setClearingKey("all");
@@ -537,10 +625,12 @@ export function ModelCachePopover({
 
       {open && (
         <div
+          ref={popoverRef}
           id="models-cache-popover"
           className="models-popover"
           role="dialog"
           aria-label="Engine and AI models"
+          tabIndex={-1}
           style={mobilePopoverStyle}
         >
           <div className="models-popover-head">
@@ -557,6 +647,7 @@ export function ModelCachePopover({
               </span>
             </div>
             <button
+              ref={closeBtnRef}
               type="button"
               className="models-popover-close"
               onClick={() => {
@@ -619,7 +710,7 @@ export function ModelCachePopover({
             </div>
           )}
 
-          <div className="models-popover-list">
+          <ul className="models-popover-list" aria-label="AI models">
             {(inspection?.entries ?? []).map(entry => {
               const isRowDownloading = activeDownload?.key === entry.key;
               const isRowConfirming = confirmingClear === entry.key;
@@ -641,7 +732,7 @@ export function ModelCachePopover({
                 : "";
 
               return (
-                <div
+                <li
                   className={`models-popover-row ${isRowDownloading ? "downloading" : ""}`}
                   key={entry.key}
                 >
@@ -674,9 +765,11 @@ export function ModelCachePopover({
                     <div className="models-row-actions">
                       {isRowDownloading ? (
                         <button
+                          ref={setRowActionBtnRef(entry.key)}
                           type="button"
                           className="subtle small-btn models-cancel-btn"
                           onClick={handleCancelDownload}
+                          aria-label={formatModelRowActionAriaLabel("cancel-download", entry.displayName)}
                         >
                           Cancel
                         </button>
@@ -688,36 +781,45 @@ export function ModelCachePopover({
                               className="small-btn models-confirm-clear-btn"
                               onClick={() => void handleClearOne(entry.key)}
                               disabled={isActionLocked}
-                              aria-label={`Confirm clear ${entry.name} (${sizeText})`}
+                              aria-label={formatModelRowActionAriaLabel("confirm-clear", entry.displayName, sizeText)}
                               title={`Free ${sizeText} from local cache`}
                             >
                               Confirm clear
                             </button>
                             <button
+                              ref={confirmCancelBtnRef}
                               type="button"
                               className="subtle small-btn models-confirm-cancel-btn"
-                              onClick={() => setConfirmingClear(null)}
+                              onClick={() => cancelClearConfirmation(entry.key)}
                               disabled={isActionLocked}
+                              aria-label={formatModelRowActionAriaLabel("cancel-clear", entry.displayName)}
                             >
                               Cancel
                             </button>
                           </>
                         ) : (
                           <button
+                            ref={setRowActionBtnRef(entry.key)}
                             type="button"
                             className="subtle small-btn models-clear-btn"
                             onClick={() => setConfirmingClear(entry.key)}
                             disabled={isActionLocked}
+                            aria-label={formatModelRowActionAriaLabel(
+                              clearingKey === entry.key ? "clearing" : "clear",
+                              entry.displayName
+                            )}
                           >
                             {clearingKey === entry.key ? "Clearing…" : "Clear"}
                           </button>
                         )
                       ) : (
                         <button
+                          ref={setRowActionBtnRef(entry.key)}
                           type="button"
                           className="subtle small-btn models-download-btn"
                           onClick={() => void handleDownloadOne(entry.key)}
                           disabled={!inspection?.supported || isActionLocked}
+                          aria-label={formatModelRowActionAriaLabel("download", entry.displayName)}
                         >
                           Download
                         </button>
@@ -742,10 +844,10 @@ export function ModelCachePopover({
                       <span className="models-row-progress-text">{progressDetail}</span>
                     </div>
                   )}
-                </div>
+                </li>
               );
             })}
-          </div>
+          </ul>
 
           <div className="models-tech-section">
             <button
@@ -800,9 +902,10 @@ export function ModelCachePopover({
                     Confirm clear
                   </button>
                   <button
+                    ref={confirmCancelBtnRef}
                     type="button"
                     className="subtle small-btn models-confirm-cancel-btn"
-                    onClick={() => setConfirmingClear(null)}
+                    onClick={() => cancelClearConfirmation("all")}
                     disabled={isActionLocked}
                   >
                     Cancel
@@ -824,6 +927,7 @@ export function ModelCachePopover({
                     {downloadAllCopy.label}
                   </button>
                   <button
+                    ref={clearAllBtnRef}
                     type="button"
                     className="subtle small-btn models-clear-all-btn"
                     onClick={() => setConfirmingClear("all")}

@@ -5,6 +5,7 @@ import {
   DEFAULT_TRIGGER_TITLE,
   formatClearAllPrompt,
   formatDownloadAllLabel,
+  formatModelRowActionAriaLabel,
   formatTriggerDownloadSummary,
   ModelCachePopover,
   resolvePopoverEscapeAction,
@@ -257,5 +258,141 @@ describe("ModelCachePopover markup", () => {
     expect(html).toContain('aria-haspopup="dialog"');
     expect(html).not.toContain(MODEL_CACHE_NAME);
     expect(html).not.toContain("models-trigger-badge");
+  });
+
+  it("formats model-specific row button aria-labels starting with visible button text (WCAG 2.5.3)", () => {
+    const displayName = MODEL_CATALOG.migan.displayName;
+    const cases: Array<{
+      visibleText: string;
+      actual: string;
+      expected: string;
+    }> = [
+      {
+        visibleText: "Download",
+        actual: formatModelRowActionAriaLabel("download", displayName),
+        expected: `Download ${displayName}`
+      },
+      {
+        visibleText: "Clear",
+        actual: formatModelRowActionAriaLabel("clear", displayName),
+        expected: `Clear ${displayName}`
+      },
+      {
+        visibleText: "Clearing…",
+        actual: formatModelRowActionAriaLabel("clearing", displayName),
+        expected: `Clearing… ${displayName}`
+      },
+      {
+        visibleText: "Cancel",
+        actual: formatModelRowActionAriaLabel("cancel-download", displayName),
+        expected: `Cancel ${displayName} download`
+      },
+      {
+        visibleText: "Confirm clear",
+        actual: formatModelRowActionAriaLabel("confirm-clear", displayName, "26.8 MB"),
+        expected: `Confirm clear ${displayName} (26.8 MB)`
+      },
+      {
+        visibleText: "Cancel",
+        actual: formatModelRowActionAriaLabel("cancel-clear", displayName),
+        expected: `Cancel clearing ${displayName}`
+      }
+    ];
+
+    for (const c of cases) {
+      expect(c.actual).toBe(c.expected);
+      expect(c.actual.startsWith(c.visibleText)).toBe(true);
+    }
+  });
+
+  it("renders semantic ul/li list, dialog tabIndex=-1, and model-specific row aria-labels when open", () => {
+    const inspection: ModelCacheInspection = {
+      supported: true,
+      entries: MODEL_CATALOG_LIST.slice(0, 3).map((entry, idx) => ({
+        key: entry.key,
+        name: entry.name,
+        description: entry.description,
+        displayName: entry.displayName,
+        taskSummary: entry.taskSummary,
+        technicalName: entry.technicalName,
+        approxSize: entry.approxSize,
+        label: entry.label,
+        url: entry.url,
+        maxBytes: entry.maxBytes,
+        cached: idx < 2,
+        sizeBytes: idx < 2 ? entry.maxBytes : null
+      })),
+      totalCachedBytes: MODEL_CATALOG_LIST[0].maxBytes + MODEL_CATALOG_LIST[1].maxBytes
+    };
+
+    const html = renderToStaticMarkup(
+      <ModelCachePopover
+        busy={false}
+        refreshToken={0}
+        engine="wasm"
+        webGpuSupported={false}
+        onEngineChange={() => {}}
+        procRes="2048"
+        onProcResChange={() => {}}
+        onClearModel={async () => {}}
+        onClearAll={async () => {}}
+        onDownloadModel={async () => {}}
+        onCancelDownload={() => {}}
+        defaultOpen={true}
+        initialInspection={inspection}
+        initialConfirmingClear={inspection.entries[0].key}
+      />
+    );
+
+    expect(html).toContain('id="models-cache-popover"');
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain('tabindex="-1"');
+    expect(html).toContain('<ul class="models-popover-list" aria-label="AI models">');
+    expect(html).toContain('<li class="models-popover-row ">');
+
+    // Row 0: cached & confirming clear
+    expect(html).toContain(
+      `aria-label="Confirm clear ${inspection.entries[0].displayName} (26.8 MB)"`
+    );
+    expect(html).toContain(
+      `aria-label="Cancel clearing ${inspection.entries[0].displayName}"`
+    );
+
+    // Row 1: cached & idle Clear button
+    expect(html).toContain(
+      `aria-label="Clear ${inspection.entries[1].displayName.replaceAll("&", "&amp;")}"`
+    );
+
+    // Row 2: uncached Download button
+    expect(html).toContain(`aria-label="Download ${inspection.entries[2].displayName}"`);
+
+    // Downloading row Cancel button
+    const downloadingHtml = renderToStaticMarkup(
+      <ModelCachePopover
+        busy={false}
+        refreshToken={0}
+        engine="wasm"
+        webGpuSupported={false}
+        onEngineChange={() => {}}
+        procRes="2048"
+        onProcResChange={() => {}}
+        onClearModel={async () => {}}
+        onClearAll={async () => {}}
+        onDownloadModel={async () => {}}
+        onCancelDownload={() => {}}
+        defaultOpen={true}
+        initialInspection={inspection}
+        initialActiveDownload={{
+          key: inspection.entries[2].key,
+          loaded: 512_000,
+          total: 1_024_000,
+          statusText: "Downloading…"
+        }}
+      />
+    );
+
+    expect(downloadingHtml).toContain(
+      `aria-label="Cancel ${inspection.entries[2].displayName} download"`
+    );
   });
 });
