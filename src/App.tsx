@@ -6,6 +6,7 @@ import { DraftSwitchModal } from "./components/DraftSwitchModal";
 import { CurvesEditor } from "./components/CurvesEditor";
 import { EmptyCanvasDropzone } from "./components/EmptyCanvasDropzone";
 import { ExportModal } from "./components/ExportModal";
+import { HiddenFileInput } from "./components/HiddenFileInput";
 import { HistogramView } from "./components/HistogramView";
 import { HslPanel } from "./components/HslPanel";
 import { InferenceErrorBanner } from "./components/InferenceErrorBanner";
@@ -14972,12 +14973,10 @@ export default function App() {
             <div className="file-control">
               <button className="primary" onClick={() => batchFileRef.current?.click()} disabled={batchRunning}>＋ Add images</button>
               <button className="subtle" onClick={() => batchFolderRef.current?.click()} disabled={batchRunning}>Add folder</button>
-              <input
+              <HiddenFileInput
                 ref={batchFileRef}
-                type="file"
                 multiple
                 accept={SUPPORTED_RASTER_IMAGE_ACCEPT}
-                hidden
                 onChange={e => {
                   if (e.target.files && e.target.files.length > 0) {
                     void addBatchFiles(e.target.files);
@@ -14985,12 +14984,10 @@ export default function App() {
                   e.target.value = "";
                 }}
               />
-              <input
+              <HiddenFileInput
                 ref={batchFolderRef}
-                type="file"
                 multiple
                 webkitdirectory=""
-                hidden
                 onChange={e => {
                   if (e.target.files && e.target.files.length > 0) {
                     void addBatchFiles(e.target.files, 0, {
@@ -15023,12 +15020,10 @@ export default function App() {
               >
                 ＋ Add images
               </button>
-              <input
+              <HiddenFileInput
                 ref={collageFileRef}
-                type="file"
                 multiple
                 accept="image/png,image/jpeg,image/webp,image/bmp"
-                hidden
                 onChange={e => {
                   if (e.target.files && e.target.files.length > 0) {
                     void addCollageFiles(e.target.files);
@@ -15104,21 +15099,17 @@ export default function App() {
                     : "Projects"}
                 </span>
               </button>
-              <input
+              <HiddenFileInput
                 ref={fileRef}
-                type="file"
                 accept={`${SUPPORTED_RASTER_IMAGE_ACCEPT},.kroma`}
-                hidden
                 onChange={e => {
                   openImage(e.target.files?.[0]);
                   e.target.value = "";
                 }}
               />
-              <input
+              <HiddenFileInput
                 ref={kromaFileRef}
-                type="file"
                 accept=".kroma"
-                hidden
                 onChange={e => {
                   void importKromaArchive(e.target.files?.[0]);
                   e.target.value = "";
@@ -17185,11 +17176,9 @@ export default function App() {
                       <button className="subtle small-btn" onClick={selectAllMask} disabled={!fileName || busy || showResult}>Select all</button>
                       <button className="subtle small-btn" onClick={saveMaskPng} disabled={!fileName || !hasMask || busy}>Save PNG</button>
                       <button className="subtle small-btn" onClick={() => maskFileRef.current?.click()} disabled={!fileName || busy || showResult}>Load PNG</button>
-                      <input
+                      <HiddenFileInput
                         ref={maskFileRef}
-                        type="file"
                         accept="image/png,image/webp"
-                        hidden
                         onChange={e => {
                           loadMaskPng(e.target.files?.[0]);
                           e.target.value = "";
@@ -17871,11 +17860,9 @@ export default function App() {
                       )}
 
                       <div className="preset-transfer-row">
-                        <input
+                        <HiddenFileInput
                           ref={presetBundleInputRef}
-                          type="file"
                           accept=".json,application/json"
-                          className="sr-only"
                           aria-label="Import color preset JSON bundle"
                           onChange={e => {
                             const file = e.target.files?.[0];
@@ -18239,11 +18226,9 @@ export default function App() {
                               }
                             }}
                           >
-                            <input
+                            <HiddenFileInput
                               ref={lutFileInputRef}
-                              type="file"
                               accept=".cube"
-                              className="sr-only"
                               aria-label="Import .cube 3D LUT file"
                               onChange={e => {
                                 const file = e.target.files?.[0];
@@ -18253,11 +18238,9 @@ export default function App() {
                                 }
                               }}
                             />
-                            <input
+                            <HiddenFileInput
                               ref={lutReattachInputRef}
-                              type="file"
                               accept=".cube"
-                              className="sr-only"
                               aria-label="Re-attach missing .cube 3D LUT file"
                               onChange={e => {
                                 const file = e.target.files?.[0];
@@ -18466,12 +18449,10 @@ export default function App() {
                     const selectedOverlay = overlayItems.find(i => i.id === overlaySelectedId) ?? null;
                     return (
                       <div className="accordion-body">
-                        <input
+                        <HiddenFileInput
                           ref={overlayFileInputRef}
-                          type="file"
                           multiple
                           accept="image/png,image/jpeg,image/webp"
-                          className="sr-only"
                           aria-label="Import foreground overlay image"
                           onChange={e => {
                             if (e.target.files && e.target.files.length > 0) {
@@ -20068,11 +20049,9 @@ export default function App() {
 
                   {cutoutBackdrop === "image" && (
                     <div className="cutout-mode-panel">
-                      <input
+                      <HiddenFileInput
                         ref={cutoutBgFileRef}
-                        type="file"
                         accept={SUPPORTED_RASTER_IMAGE_ACCEPT}
-                        hidden
                         disabled={cutoutControlsDisabled}
                         onChange={e => {
                           handleUploadCutoutBg(e.target.files?.[0]);
