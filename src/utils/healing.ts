@@ -694,13 +694,20 @@ function compositeNormalResult(
   }
 }
 
-/**
- * Deterministic gradient-domain Poisson seamless healing solver over an ROI.
- * Solves discrete Poisson equation with Gauss-Seidel SOR on the interior pixels where
- * `maskAlpha > 0`, `targetRgba.a > 0`, and `sourceRgba.a > 0`, preserving transparency
- * and blending seamlessly across lighting/color gradients.
- */
-export function poissonHealRoi(input: PoissonHealInput): Uint8ClampedArray<ArrayBuffer> {
+type PreparedPoissonSolve =
+  | {
+      out: Uint8ClampedArray<ArrayBuffer>;
+      hasInterior: false;
+    }
+  | {
+      out: Uint8ClampedArray<ArrayBuffer>;
+      hasInterior: true;
+      iters: number;
+      runSweep: () => number;
+      composite: () => void;
+    };
+
+function preparePoissonSolve(input: PoissonHealInput): PreparedPoissonSolve {
   const {
     targetRgba,
     sourceRgba,
@@ -708,20 +715,18 @@ export function poissonHealRoi(input: PoissonHealInput): Uint8ClampedArray<Array
     width: w,
     height: h,
     blendMode,
-    maxIterations = DEFAULT_MAX_ITERATIONS,
-    shouldCancel,
-    onProgress
+    maxIterations = DEFAULT_MAX_ITERATIONS
   } = input;
 
   const pixels = w * h;
   const out = new Uint8ClampedArray(targetRgba);
   if (pixels <= 0 || w <= 0 || h <= 0) {
-    return out;
+    return { out, hasInterior: false };
   }
 
   const interior = collectInteriorPixels(targetRgba, sourceRgba, maskAlpha, pixels);
   if (!interior) {
-    return out;
+    return { out, hasInterior: false };
   }
 
   const { inside, interiorIndices, interiorCount } = interior;
@@ -740,31 +745,15 @@ export function poissonHealRoi(input: PoissonHealInput): Uint8ClampedArray<Array
       interiorCount
     );
 
-    for (let iter = 0; iter < iters; iter++) {
-      if (iter % PROGRESS_STEP_ITERS === 0) {
-        if (shouldCancel?.()) throw new HealCancelledError();
-        if (iter > 0) onProgress?.(iter, iters);
-      }
-
-      const maxDelta = sweepLuminanceSor(
-        solY,
-        rhsY,
-        deg,
-        neighborMask,
-        interiorIndices,
-        interiorCount,
-        w,
-        omega
-      );
-
-      if (maxDelta < CONVERGENCE_EPSILON) break;
-    }
-
-    if (shouldCancel?.()) throw new HealCancelledError();
-    onProgress?.(iters, iters);
-
-    compositeLuminanceResult(out, targetRgba, maskAlpha, solY, interiorIndices, interiorCount);
-    return out;
+    return {
+      out,
+      hasInterior: true,
+      iters,
+      runSweep: () =>
+        sweepLuminanceSor(solY, rhsY, deg, neighborMask, interiorIndices, interiorCount, w, omega),
+      composite: () =>
+        compositeLuminanceResult(out, targetRgba, maskAlpha, solY, interiorIndices, interiorCount)
+    };
   }
 
   const { solR, solG, solB, rhsR, rhsG, rhsB, deg, neighborMask } = prepareNormalSolve(
@@ -778,34 +767,59 @@ export function poissonHealRoi(input: PoissonHealInput): Uint8ClampedArray<Array
     interiorCount
   );
 
+  return {
+    out,
+    hasInterior: true,
+    iters,
+    runSweep: () =>
+      sweepNormalSor(
+        solR,
+        solG,
+        solB,
+        rhsR,
+        rhsG,
+        rhsB,
+        deg,
+        neighborMask,
+        interiorIndices,
+        interiorCount,
+        w,
+        omega
+      ),
+    composite: () =>
+      compositeNormalResult(out, targetRgba, maskAlpha, solR, solG, solB, interiorIndices, interiorCount)
+  };
+}
+
+/**
+ * Deterministic gradient-domain Poisson seamless healing solver over an ROI.
+ * Solves discrete Poisson equation with Gauss-Seidel SOR on the interior pixels where
+ * `maskAlpha > 0`, `targetRgba.a > 0`, and `sourceRgba.a > 0`, preserving transparency
+ * and blending seamlessly across lighting/color gradients.
+ */
+export function poissonHealRoi(input: PoissonHealInput): Uint8ClampedArray<ArrayBuffer> {
+  const prepared = preparePoissonSolve(input);
+  if (!prepared.hasInterior) {
+    return prepared.out;
+  }
+
+  const { shouldCancel, onProgress } = input;
+  const { out, iters, runSweep, composite } = prepared;
+
   for (let iter = 0; iter < iters; iter++) {
     if (iter % PROGRESS_STEP_ITERS === 0) {
       if (shouldCancel?.()) throw new HealCancelledError();
       if (iter > 0) onProgress?.(iter, iters);
     }
 
-    const maxDelta = sweepNormalSor(
-      solR,
-      solG,
-      solB,
-      rhsR,
-      rhsG,
-      rhsB,
-      deg,
-      neighborMask,
-      interiorIndices,
-      interiorCount,
-      w,
-      omega
-    );
-
+    const maxDelta = runSweep();
     if (maxDelta < CONVERGENCE_EPSILON) break;
   }
 
   if (shouldCancel?.()) throw new HealCancelledError();
   onProgress?.(iters, iters);
 
-  compositeNormalResult(out, targetRgba, maskAlpha, solR, solG, solB, interiorIndices, interiorCount);
+  composite();
   return out;
 }
 
@@ -817,93 +831,15 @@ export function poissonHealRoi(input: PoissonHealInput): Uint8ClampedArray<Array
 export async function poissonHealRoiChunked(
   input: PoissonHealInput
 ): Promise<Uint8ClampedArray<ArrayBuffer>> {
-  const {
-    targetRgba,
-    sourceRgba,
-    maskAlpha,
-    width: w,
-    height: h,
-    blendMode,
-    maxIterations = DEFAULT_MAX_ITERATIONS,
-    shouldCancel,
-    onProgress
-  } = input;
-
+  const { shouldCancel, onProgress } = input;
   if (shouldCancel?.()) throw new HealCancelledError();
 
-  const pixels = w * h;
-  const out = new Uint8ClampedArray(targetRgba);
-  if (pixels <= 0 || w <= 0 || h <= 0) {
-    return out;
+  const prepared = preparePoissonSolve(input);
+  if (!prepared.hasInterior) {
+    return prepared.out;
   }
 
-  const interior = collectInteriorPixels(targetRgba, sourceRgba, maskAlpha, pixels);
-  if (!interior) {
-    return out;
-  }
-
-  const { inside, interiorIndices, interiorCount } = interior;
-  const iters = Math.max(1, Math.floor(maxIterations));
-  const omega = DEFAULT_OMEGA;
-
-  if (blendMode === "luminance") {
-    const { solY, rhsY, deg, neighborMask } = prepareLuminanceSolve(
-      targetRgba,
-      sourceRgba,
-      w,
-      h,
-      pixels,
-      inside,
-      interiorIndices,
-      interiorCount
-    );
-
-    let lastYieldAt = nowMs();
-    for (let iter = 0; iter < iters; iter++) {
-      const isProgressStep = iter % PROGRESS_STEP_ITERS === 0;
-      if (iter > 0 && (isProgressStep || nowMs() - lastYieldAt >= CHUNK_TIME_BUDGET_MS)) {
-        await yieldToEventLoop();
-        lastYieldAt = nowMs();
-        if (shouldCancel?.()) throw new HealCancelledError();
-        if (isProgressStep) {
-          onProgress?.(iter, iters);
-          if (shouldCancel?.()) throw new HealCancelledError();
-        }
-      } else if (isProgressStep) {
-        if (shouldCancel?.()) throw new HealCancelledError();
-      }
-
-      const maxDelta = sweepLuminanceSor(
-        solY,
-        rhsY,
-        deg,
-        neighborMask,
-        interiorIndices,
-        interiorCount,
-        w,
-        omega
-      );
-
-      if (maxDelta < CONVERGENCE_EPSILON) break;
-    }
-
-    if (shouldCancel?.()) throw new HealCancelledError();
-    onProgress?.(iters, iters);
-
-    compositeLuminanceResult(out, targetRgba, maskAlpha, solY, interiorIndices, interiorCount);
-    return out;
-  }
-
-  const { solR, solG, solB, rhsR, rhsG, rhsB, deg, neighborMask } = prepareNormalSolve(
-    targetRgba,
-    sourceRgba,
-    w,
-    h,
-    pixels,
-    inside,
-    interiorIndices,
-    interiorCount
-  );
+  const { out, iters, runSweep, composite } = prepared;
 
   let lastYieldAt = nowMs();
   for (let iter = 0; iter < iters; iter++) {
@@ -920,27 +856,13 @@ export async function poissonHealRoiChunked(
       if (shouldCancel?.()) throw new HealCancelledError();
     }
 
-    const maxDelta = sweepNormalSor(
-      solR,
-      solG,
-      solB,
-      rhsR,
-      rhsG,
-      rhsB,
-      deg,
-      neighborMask,
-      interiorIndices,
-      interiorCount,
-      w,
-      omega
-    );
-
+    const maxDelta = runSweep();
     if (maxDelta < CONVERGENCE_EPSILON) break;
   }
 
   if (shouldCancel?.()) throw new HealCancelledError();
   onProgress?.(iters, iters);
 
-  compositeNormalResult(out, targetRgba, maskAlpha, solR, solG, solB, interiorIndices, interiorCount);
+  composite();
   return out;
 }

@@ -49,6 +49,20 @@ export interface OverlayHit {
   handle: OverlayHandle;
 }
 
+export interface TransformHandleGeometry {
+  /** Four transformed bounding-box corner coordinates [tl, tr, br, bl]. */
+  corners: readonly Point2D[];
+  topMid: Point2D;
+  rotHandle: Point2D;
+}
+
+export interface TransformHandleStyle {
+  /** Accent stroke color for the bounding box, rotation stem, knob, and corner handles. Defaults to "#70dfb9". */
+  strokeColor?: string;
+  /** Fill color for the rotation knob and corner handles. Defaults to "#f4f4f5". */
+  fillColor?: string;
+}
+
 export const OVERLAY_BLEND_MODES: ReadonlyArray<{ id: OverlayBlendMode; label: string }> = [
   { id: "normal", label: "Normal" },
   { id: "multiply", label: "Multiply" },
@@ -494,19 +508,22 @@ export function renderOverlaysToContext(
   }
 }
 
-export function renderOverlaySelectionHandles(
+export function renderTransformSelectionHandles(
   ctx: CanvasRenderingContext2D,
-  item: OverlayItem | null | undefined,
-  displayScale = 1
+  geometry: TransformHandleGeometry,
+  displayScale = 1,
+  style?: TransformHandleStyle
 ): void {
-  if (!item) return;
+  const { corners, topMid, rotHandle } = geometry;
+  if (corners.length < 4) return;
   const safeScale = Math.max(0.05, displayScale);
   const invScale = 1 / safeScale;
-  const { corners, topMid, rotHandle } = computeOverlayMetrics(item, safeScale);
+  const strokeColor = style?.strokeColor ?? "#70dfb9";
+  const fillColor = style?.fillColor ?? "#f4f4f5";
 
   ctx.save();
-  // Crisp mint-green bounding box
-  ctx.strokeStyle = "#70dfb9";
+  // Bounding box outline
+  ctx.strokeStyle = strokeColor;
   ctx.lineWidth = Math.max(1, 1.5 * invScale);
   ctx.beginPath();
   ctx.moveTo(corners[0].x, corners[0].y);
@@ -525,22 +542,33 @@ export function renderOverlaySelectionHandles(
   const rotRadius = 5.5 * invScale;
   ctx.beginPath();
   ctx.arc(rotHandle.x, rotHandle.y, rotRadius, 0, Math.PI * 2);
-  ctx.fillStyle = "#f4f4f5";
+  ctx.fillStyle = fillColor;
   ctx.fill();
   ctx.lineWidth = Math.max(1.2, 2 * invScale);
-  ctx.strokeStyle = "#70dfb9";
+  ctx.strokeStyle = strokeColor;
   ctx.stroke();
 
   // Four square corner resize handles
   const handleHalf = 4.5 * invScale;
   ctx.lineWidth = Math.max(1, 1.5 * invScale);
   for (const c of corners) {
-    ctx.fillStyle = "#f4f4f5";
-    ctx.strokeStyle = "#70dfb9";
+    ctx.fillStyle = fillColor;
+    ctx.strokeStyle = strokeColor;
     ctx.fillRect(c.x - handleHalf, c.y - handleHalf, handleHalf * 2, handleHalf * 2);
     ctx.strokeRect(c.x - handleHalf, c.y - handleHalf, handleHalf * 2, handleHalf * 2);
   }
   ctx.restore();
+}
+
+export function renderOverlaySelectionHandles(
+  ctx: CanvasRenderingContext2D,
+  item: OverlayItem | null | undefined,
+  displayScale = 1
+): void {
+  if (!item) return;
+  const safeScale = Math.max(0.05, displayScale);
+  const metrics = computeOverlayMetrics(item, safeScale);
+  renderTransformSelectionHandles(ctx, metrics, safeScale);
 }
 
 /**

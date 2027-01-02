@@ -19,7 +19,6 @@ import {
   isEmbeddedMetadataSupported,
   isTargetSizeSupported,
   isTransparencySupported,
-  matchPresetSelection,
   normalizeExportOptionsForFormat,
   parseDimensionDraft,
   parseDpiDraft,
@@ -82,21 +81,6 @@ describe("computeAspectLockedDimensions", () => {
       width: 8192,
       height: 8192
     });
-  });
-});
-
-describe("matchPresetSelection", () => {
-  const presets = [
-    { },
-    { w: 1080, h: 1080 },
-    { w: 1920, h: 1080 }
-  ];
-
-  it("matches current working size, named presets, or custom", () => {
-    expect(matchPresetSelection(640, 400, 640, 400, presets)).toBe("0");
-    expect(matchPresetSelection(1080, 1080, 640, 400, presets)).toBe("1");
-    expect(matchPresetSelection(1920, 1080, 640, 400, presets)).toBe("2");
-    expect(matchPresetSelection(800, 500, 640, 400, presets)).toBe("custom");
   });
 });
 

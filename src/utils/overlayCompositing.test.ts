@@ -14,7 +14,9 @@ import {
   materializeLiveEditExportCanvas,
   moveOverlayItem,
   normalizeRotationDeg,
+  renderOverlaySelectionHandles,
   renderOverlaysToContext,
+  renderTransformSelectionHandles,
   reorderOverlayItem,
   resetOverlaySize,
   resizeOverlayItem,
@@ -421,5 +423,171 @@ describe("overlayCompositing", () => {
     const initial = createInitialOverlayPlacement(400, 200, 1000, 800, 0);
     expect(reset.width).toBe(initial.width);
     expect(reset.height).toBe(initial.height);
+  });
+
+  it("renders transform selection handles with default colors, exact geometry, and context state restoration", () => {
+    const strokeColors: string[] = [];
+    const fillColors: string[] = [];
+    const lineWidths: number[] = [];
+    const ctx = {
+      strokeStyle: "#000000",
+      fillStyle: "#000000",
+      lineWidth: 1,
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      closePath: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(() => {
+        fillColors.push(ctx.fillStyle);
+      }),
+      stroke: vi.fn(() => {
+        strokeColors.push(ctx.strokeStyle);
+        lineWidths.push(ctx.lineWidth);
+      }),
+      fillRect: vi.fn(() => {
+        fillColors.push(ctx.fillStyle);
+      }),
+      strokeRect: vi.fn(() => {
+        strokeColors.push(ctx.strokeStyle);
+        lineWidths.push(ctx.lineWidth);
+      })
+    };
+
+    const geometry = {
+      corners: [
+        { x: 100, y: 50 },
+        { x: 300, y: 50 },
+        { x: 300, y: 150 },
+        { x: 100, y: 150 }
+      ] as const,
+      topMid: { x: 200, y: 50 },
+      rotHandle: { x: 200, y: 24 }
+    };
+
+    renderTransformSelectionHandles(ctx as unknown as CanvasRenderingContext2D, geometry, 1);
+
+    expect(ctx.save).toHaveBeenCalledTimes(1);
+    expect(ctx.restore).toHaveBeenCalledTimes(1);
+    expect(ctx.moveTo).toHaveBeenNthCalledWith(1, 100, 50);
+    expect(ctx.lineTo).toHaveBeenNthCalledWith(1, 300, 50);
+    expect(ctx.lineTo).toHaveBeenNthCalledWith(2, 300, 150);
+    expect(ctx.lineTo).toHaveBeenNthCalledWith(3, 100, 150);
+    expect(ctx.closePath).toHaveBeenCalledTimes(1);
+    expect(ctx.moveTo).toHaveBeenNthCalledWith(2, 200, 50);
+    expect(ctx.lineTo).toHaveBeenNthCalledWith(4, 200, 24);
+    expect(ctx.arc).toHaveBeenCalledWith(200, 24, 5.5, 0, Math.PI * 2);
+    expect(ctx.fillRect).toHaveBeenCalledTimes(4);
+    expect(ctx.strokeRect).toHaveBeenCalledTimes(4);
+    expect(ctx.fillRect).toHaveBeenNthCalledWith(1, 100 - 4.5, 50 - 4.5, 9, 9);
+    expect(ctx.strokeRect).toHaveBeenNthCalledWith(4, 100 - 4.5, 150 - 4.5, 9, 9);
+
+    // 3 stroke() calls (box, stem, rot knob) + 4 strokeRect() calls (corners)
+    expect(strokeColors).toEqual([
+      "#70dfb9",
+      "#70dfb9",
+      "#70dfb9",
+      "#70dfb9",
+      "#70dfb9",
+      "#70dfb9",
+      "#70dfb9"
+    ]);
+    // 1 fill() call (rot knob) + 4 fillRect() calls (corners)
+    expect(fillColors).toEqual(["#f4f4f5", "#f4f4f5", "#f4f4f5", "#f4f4f5", "#f4f4f5"]);
+    expect(lineWidths).toEqual([1.5, 1.5, 2, 1.5, 1.5, 1.5, 1.5]);
+  });
+
+  it("supports custom stroke/fill styles and clamps displayScale to 0.05", () => {
+    const strokeColors: string[] = [];
+    const fillColors: string[] = [];
+    const lineWidths: number[] = [];
+    const ctx = {
+      strokeStyle: "",
+      fillStyle: "",
+      lineWidth: 0,
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      closePath: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(() => {
+        fillColors.push(ctx.fillStyle);
+      }),
+      stroke: vi.fn(() => {
+        strokeColors.push(ctx.strokeStyle);
+        lineWidths.push(ctx.lineWidth);
+      }),
+      fillRect: vi.fn(() => {
+        fillColors.push(ctx.fillStyle);
+      }),
+      strokeRect: vi.fn(() => {
+        strokeColors.push(ctx.strokeStyle);
+        lineWidths.push(ctx.lineWidth);
+      })
+    };
+
+    const geometry = {
+      corners: [
+        { x: 0, y: 0 },
+        { x: 100, y: 0 },
+        { x: 100, y: 100 },
+        { x: 0, y: 100 }
+      ],
+      topMid: { x: 50, y: 0 },
+      rotHandle: { x: 50, y: -520 }
+    };
+
+    // Scale 0.01 clamps to 0.05 => invScale = 20
+    renderTransformSelectionHandles(ctx as unknown as CanvasRenderingContext2D, geometry, 0.01, {
+      strokeColor: "#10b981",
+      fillColor: "#ffffff"
+    });
+
+    expect(ctx.save).toHaveBeenCalledTimes(1);
+    expect(ctx.restore).toHaveBeenCalledTimes(1);
+    expect(ctx.arc).toHaveBeenCalledWith(50, -520, 5.5 * 20, 0, Math.PI * 2);
+    expect(ctx.fillRect).toHaveBeenNthCalledWith(1, -4.5 * 20, -4.5 * 20, 9 * 20, 9 * 20);
+    expect(strokeColors.every(c => c === "#10b981")).toBe(true);
+    expect(fillColors.every(c => c === "#ffffff")).toBe(true);
+    expect(lineWidths).toEqual([30, 30, 40, 30, 30, 30, 30]);
+  });
+
+  it("delegates renderOverlaySelectionHandles to renderTransformSelectionHandles and ignores null items", () => {
+    const ctx = {
+      strokeStyle: "",
+      fillStyle: "",
+      lineWidth: 0,
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      closePath: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn()
+    };
+
+    renderOverlaySelectionHandles(ctx as unknown as CanvasRenderingContext2D, null, 1);
+    renderOverlaySelectionHandles(ctx as unknown as CanvasRenderingContext2D, undefined, 1);
+    expect(ctx.save).not.toHaveBeenCalled();
+
+    const item = makeOverlay({ x: 400, y: 300, width: 200, height: 100, rotationDeg: 0 });
+    renderOverlaySelectionHandles(ctx as unknown as CanvasRenderingContext2D, item, 2);
+
+    expect(ctx.save).toHaveBeenCalledTimes(1);
+    expect(ctx.restore).toHaveBeenCalledTimes(1);
+    expect(ctx.strokeStyle).toBe("#70dfb9");
+    expect(ctx.fillStyle).toBe("#f4f4f5");
+    // At displayScale = 2, invScale = 0.5 => rotRadius = 2.75, stemPx = 13 => rotHandle = (400, 237)
+    expect(ctx.arc).toHaveBeenCalledWith(400, 237, 2.75, 0, Math.PI * 2);
+    expect(ctx.fillRect).toHaveBeenCalledTimes(4);
+    expect(ctx.strokeRect).toHaveBeenCalledTimes(4);
   });
 });

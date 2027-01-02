@@ -56,10 +56,7 @@ import {
   decodeBlobToCanvas,
   releaseCanvas
 } from "../utils/comparisonExport";
-import {
-  formatMetadataPolicyShortLabel,
-  type MetadataPolicy
-} from "../utils/imageMetadata";
+import { formatMetadataPolicyShortLabel } from "../utils/imageMetadata";
 import {
   isTargetSizeSupported,
   normalizeExportOptionsForFormat,
