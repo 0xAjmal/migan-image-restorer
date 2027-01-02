@@ -145,4 +145,78 @@ describe("AVIF extension, capability probing, and WASM fallback routing", () => 
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(workerSpy).not.toHaveBeenCalled();
   });
+
+  it("transfers imageData.data.buffer directly with zero extra allocation when unoffset and full-length", async () => {
+    const wasmBlob = new Blob([new Uint8Array([1, 2, 3])], { type: "image/avif" });
+    const workerSpy = vi.fn(async (_params: AvifWorkerEncodeParams) => wasmBlob);
+    _resetAvifEncoderForTests(workerSpy);
+
+    vi.stubGlobal("document", {
+      createElement: vi.fn(() =>
+        makeFakeCanvas(cb => cb(new Blob([new Uint8Array([1])], { type: "image/png" })), 2, 2)
+      )
+    });
+
+    const width = 4;
+    const height = 3;
+    const rgba = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0; i < rgba.length; i++) {
+      rgba[i] = i % 251;
+    }
+    const canvas = {
+      width,
+      height,
+      toBlob: vi.fn(cb => cb(null)),
+      getContext: vi.fn(() => ({
+        getImageData: vi.fn(() => ({ data: rgba, width, height }))
+      }))
+    } as unknown as HTMLCanvasElement;
+
+    const result = await encodeAvifCanvas(canvas, 0.82);
+
+    expect(result).toBe(wasmBlob);
+    expect(workerSpy).toHaveBeenCalledTimes(1);
+    const transferred = workerSpy.mock.calls[0][0].rgbaBuffer;
+    expect(transferred).toBe(rgba.buffer);
+    expect(transferred.byteLength).toBe(width * height * 4);
+  });
+
+  it("falls back to slicing a standalone ArrayBuffer when getImageData returns a sub-view Uint8ClampedArray", async () => {
+    const wasmBlob = new Blob([new Uint8Array([4, 5, 6])], { type: "image/avif" });
+    const workerSpy = vi.fn(async (_params: AvifWorkerEncodeParams) => wasmBlob);
+    _resetAvifEncoderForTests(workerSpy);
+
+    vi.stubGlobal("document", {
+      createElement: vi.fn(() =>
+        makeFakeCanvas(cb => cb(new Blob([new Uint8Array([1])], { type: "image/png" })), 2, 2)
+      )
+    });
+
+    const width = 2;
+    const height = 2;
+    const pixelBytes = width * height * 4;
+    const backing = new ArrayBuffer(pixelBytes + 16);
+    const subView = new Uint8ClampedArray(backing, 8, pixelBytes);
+    for (let i = 0; i < subView.length; i++) {
+      subView[i] = (i * 7 + 13) % 256;
+    }
+
+    const canvas = {
+      width,
+      height,
+      toBlob: vi.fn(cb => cb(null)),
+      getContext: vi.fn(() => ({
+        getImageData: vi.fn(() => ({ data: subView, width, height }))
+      }))
+    } as unknown as HTMLCanvasElement;
+
+    const result = await encodeAvifCanvas(canvas, 0.75);
+
+    expect(result).toBe(wasmBlob);
+    expect(workerSpy).toHaveBeenCalledTimes(1);
+    const transferred = workerSpy.mock.calls[0][0].rgbaBuffer;
+    expect(transferred).not.toBe(backing);
+    expect(transferred.byteLength).toBe(pixelBytes);
+    expect(Array.from(new Uint8ClampedArray(transferred))).toEqual(Array.from(subView));
+  });
 });

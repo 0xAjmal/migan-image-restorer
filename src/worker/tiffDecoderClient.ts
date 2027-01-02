@@ -1,3 +1,4 @@
+import { createAbortError } from "../utils/abortError";
 import type {
   TiffPageSummary,
   TiffWorkerRequest,
@@ -46,15 +47,6 @@ export class TiffOversizedError extends Error {
     this.pageCount = pageCount;
     this.bitsPerSample = bitsPerSample;
   }
-}
-
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const err = new Error("The operation was aborted.");
-  err.name = "AbortError";
-  return err;
 }
 
 interface QueuedTiffJob {

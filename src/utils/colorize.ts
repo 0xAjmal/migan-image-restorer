@@ -10,12 +10,10 @@ export const COLORIZE_INPUT_SIZE = 512;
 
 // CIE D65 reference white point
 const XN = 0.95047;
-const YN = 1.0;
 const ZN = 1.08883;
 const LAB_EPSILON = 216 / 24389; // (6/29)^3
 const LAB_KAPPA = 24389 / 27; // (29/3)^3
 const LAB_DELTA = 6 / 29;
-const LAB_OFFSET = 16 / 116;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -50,33 +48,6 @@ function labF(t: number): number {
   return t > LAB_EPSILON ? Math.cbrt(t) : (LAB_KAPPA * t + 16) / 116;
 }
 
-function labFInv(t: number): number {
-  return t > LAB_DELTA ? t * t * t : (116 * t - 16) / LAB_KAPPA;
-}
-
-/**
- * Converts sRGB channels in [0, 255] to CIE 1976 L*a*b* (D65).
- * L* in [0, 100], a* and b* roughly in [-128, 127].
- */
-export function rgbToLab(r: number, g: number, b: number): [number, number, number] {
-  const rl = srgbToLinear(r / 255);
-  const gl = srgbToLinear(g / 255);
-  const bl = srgbToLinear(b / 255);
-
-  const x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / XN;
-  const y = (0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl) / YN;
-  const z = (0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl) / ZN;
-
-  const fx = labF(x);
-  const fy = labF(y);
-  const fz = labF(z);
-
-  const L = 116 * fy - 16;
-  const a = 500 * (fx - fy);
-  const bStar = 200 * (fy - fz);
-  return [L, a, bStar];
-}
-
 /**
  * Computes only CIE LAB L* luminance [0, 100] from sRGB channels in [0, 255].
  */
@@ -86,29 +57,6 @@ export function rgbToLabL(r: number, g: number, b: number): number {
   const bl = srgbToLinear(b / 255);
   const y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
   return 116 * labF(y) - 16;
-}
-
-/**
- * Converts CIE 1976 L*a*b* (D65) to clamped sRGB uint8 channels [0, 255].
- */
-export function labToRgb(L: number, a: number, b: number): [number, number, number] {
-  const fy = (L + 16) / 116;
-  const fx = fy + a / 500;
-  const fz = fy - b / 200;
-
-  const x = XN * labFInv(fx);
-  const y = YN * (L > LAB_KAPPA * LAB_EPSILON ? fy * fy * fy : L / LAB_KAPPA);
-  const z = ZN * labFInv(fz);
-
-  const rl = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
-  const gl = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
-  const bl = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
-
-  return [
-    Math.round(linearToSrgb(rl) * 255),
-    Math.round(linearToSrgb(gl) * 255),
-    Math.round(linearToSrgb(bl) * 255)
-  ];
 }
 
 /**
@@ -321,6 +269,3 @@ export function applyColorizeAbToRgba(
 
   return out;
 }
-
-// Re-export constant for convenience in tests/diagnostics
-export { LAB_OFFSET };
