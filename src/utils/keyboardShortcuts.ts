@@ -21,6 +21,9 @@ export type CropShortcutAction =
   | "cycle-guide-next"
   | "cycle-guide-prev"
   | "toggle-guide";
+export type EditCompareMode = "off" | "split" | "side" | "before";
+export type LiveEditCompareMode = "split" | "side";
+export type EditCompareShortcutAction = "toggle-live" | "cycle-layout";
 export type SingleKeyShortcutMode = "single" | "alt-shift" | "off";
 
 export const DEFAULT_SINGLE_KEY_SHORTCUT_MODE: SingleKeyShortcutMode = "single";
@@ -321,6 +324,44 @@ export function resolveBeforeAfterShortcut(
   if (e.key === "\\") return true;
   if (mode === "alt-shift" && (e.key === "|" || e.code === "Backslash")) return true;
   return false;
+}
+
+export function resolveEditCompareShortcut(
+  e: KeyEventLike,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): EditCompareShortcutAction | null {
+  if (!matchesCharacterShortcutMode(e, mode)) return null;
+  const key = e.key.toLowerCase();
+  if (key === "y" || (mode === "alt-shift" && e.code === "KeyY")) {
+    if (mode === "single" && e.shiftKey) {
+      return "cycle-layout";
+    }
+    return "toggle-live";
+  }
+  return null;
+}
+
+export function toggleLiveEditCompareMode(
+  current: EditCompareMode,
+  lastLive: LiveEditCompareMode = "split"
+): EditCompareMode {
+  if (current === "split" || current === "side") {
+    return "off";
+  }
+  return lastLive;
+}
+
+export function cycleLiveEditCompareLayout(
+  current: EditCompareMode
+): LiveEditCompareMode {
+  return current === "side" ? "split" : "side";
+}
+
+export function toggleBeforeEditCompareMode(
+  current: EditCompareMode,
+  previousNonBefore: Exclude<EditCompareMode, "before"> = "off"
+): EditCompareMode {
+  return current === "before" ? previousNonBefore : "before";
 }
 
 export function resolveCropShortcut(

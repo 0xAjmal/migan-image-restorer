@@ -9,8 +9,11 @@ import {
 import type { ExportFormat } from "../utils/exportImage";
 import type { ExportTargetKb } from "../utils/exportPrefs";
 import {
+  formatTargetSizeSupportedFormatsList,
+  getPrintDpiHint,
   isTargetSizeSupported,
   isTransparencySupported,
+  resolveEffectiveBgMode,
   type ExportBgMode
 } from "../utils/exportValidation";
 import { formatMetadataPolicyDescription, type MetadataPolicy } from "../utils/imageMetadata";
@@ -80,6 +83,7 @@ export interface ExportFormatFieldProps {
   format: ExportFormat;
   onChange: (format: ExportFormat) => void;
   disabled?: boolean;
+  printDpiHint?: string | null;
   showWebpPrintHint?: boolean;
   ariaLabel?: string;
 }
@@ -88,9 +92,17 @@ export function ExportFormatField({
   format,
   onChange,
   disabled = false,
+  printDpiHint,
   showWebpPrintHint = false,
   ariaLabel
 }: ExportFormatFieldProps) {
+  const resolvedPrintDpiHint =
+    printDpiHint !== undefined
+      ? printDpiHint
+      : showWebpPrintHint
+      ? getPrintDpiHint(format)
+      : null;
+
   return (
     <label className="field">
       Format
@@ -106,9 +118,9 @@ export function ExportFormatField({
           </option>
         ))}
       </select>
-      {showWebpPrintHint && (
+      {resolvedPrintDpiHint && (
         <span className="field-hint">
-          WebP has no native DPI header and relies on optional EXIF metadata. Use JPEG or PNG for print labs.
+          {resolvedPrintDpiHint}
         </span>
       )}
     </label>
@@ -179,6 +191,8 @@ export function ExportOptionsFields({
   const activeAvifSpeed = avifSpeed ?? DEFAULT_AVIF_SPEED;
   const targetSizeSupported = isTargetSizeSupported(format);
   const transparencySupported = isTransparencySupported(format);
+  const targetSizeFormatsList = formatTargetSizeSupportedFormatsList();
+  const effectiveBgMode = resolveEffectiveBgMode(format, bgMode);
 
   return (
     <>
@@ -262,7 +276,7 @@ export function ExportOptionsFields({
         </select>
         {!targetSizeSupported && (
           <span className="field-hint">
-            Lossless PNG does not support size limits. Switch to JPEG or WebP.
+            Lossless PNG does not support size limits. Switch to {targetSizeFormatsList}.
           </span>
         )}
       </label>
@@ -270,7 +284,7 @@ export function ExportOptionsFields({
       <label className="field">
         Background / Alpha
         <select
-          value={bgMode}
+          value={effectiveBgMode}
           disabled={disabled}
           onChange={e => onBgModeChange(e.target.value as ExportBgMode)}
         >
@@ -288,7 +302,7 @@ export function ExportOptionsFields({
         )}
       </label>
 
-      {bgMode === "custom" &&
+      {effectiveBgMode === "custom" &&
         (renderCustomColor ? (
           renderCustomColor()
         ) : (
