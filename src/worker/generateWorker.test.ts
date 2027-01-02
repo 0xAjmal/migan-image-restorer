@@ -1,14 +1,24 @@
+import * as ort from "onnxruntime-web";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DL2_ASSETS, type BinaryAsset } from "../utils/dreamlite2Config";
+import { MINIT2I_ASSETS } from "../utils/minit2iConfig";
+import * as sha256Module from "../utils/sha256";
 import { sha256Hex } from "../utils/sha256";
-import type { BinaryAsset } from "../utils/dreamlite2Config";
 import {
   checkTensorHealth,
+  clearVerifiedSessionCacheForTesting,
+  createDownloadProgressTracker,
   createGenerateWorkerMessageHandler,
   createSerialCommandQueue,
+  ensureDl2Sessions,
+  ensureMiniT2iSession,
   fetchAndCacheAsset,
   GENERATE_DOWNLOAD_TIMEOUT_MS,
+  getVerifiedSessionEntryForTesting,
   isDegenerateImage,
   readStreamedResponseBytes,
+  resetWorkerStateForTesting,
+  runConcurrentBatch,
   runWithWebGpuFallback
 } from "./generateWorker";
 
@@ -487,6 +497,543 @@ describe("fetchAndCacheAsset", () => {
     ).rejects.toThrow(/timed out/i);
     expect(capturedSignal?.aborted).toBe(true);
     expect(cancelled).toBe(true);
+  });
+});
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createInMemoryCacheStorage() {
+  const store = new Map<string, Uint8Array>();
+  const cacheObj = {
+    match: vi.fn(async (url: string) => {
+      const data = store.get(url);
+      if (!data) return undefined;
+      return new Response(data.slice());
+    }),
+    put: vi.fn(async (url: string, res: Response) => {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      store.set(url, buf);
+    }),
+    delete: vi.fn(async (url: string) => store.delete(url))
+  };
+  const cacheStorage = {
+    open: vi.fn(async () => cacheObj)
+  };
+  return { store, cacheObj, cacheStorage };
+}
+
+const MINIMAL_QWEN_TOKENIZER_JSON = JSON.stringify({
+  model: {
+    vocab: { a: 0 },
+    merges: []
+  }
+});
+
+describe("createDownloadProgressTracker", () => {
+  it("caps progress emissions to at most 101 monotonic steps across a multi-MB 16 KB chunk stream", () => {
+    const events: Array<{ message: string; pct: number | null }> = [];
+    const tracker = createDownloadProgressTracker({
+      emit: (message, pct) => events.push({ message, pct })
+    });
+
+    const chunkSize = 16 * 1024;
+    const totalChunks = 256; // 4 MB
+    const totalBytes = chunkSize * totalChunks;
+
+    tracker.registerAsset("https://example.test/vae.onnx", "TAEF2 Decoder", totalBytes);
+    for (let i = 1; i <= totalChunks; i++) {
+      tracker.updateAssetLoaded("https://example.test/vae.onnx", i * chunkSize);
+    }
+    tracker.completeAsset("https://example.test/vae.onnx", totalBytes);
+
+    expect(events.length).toBeLessThanOrEqual(101);
+    expect(events[0].pct).toBe(0);
+    expect(events[events.length - 1].pct).toBe(100);
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].pct!).toBeGreaterThan(events[i - 1].pct!);
+    }
+  });
+
+  it("aggregates loaded and expected bytes monotonically across concurrent downloads", () => {
+    const events: Array<{ message: string; pct: number | null }> = [];
+    const tracker = createDownloadProgressTracker({
+      emit: (message, pct) => events.push({ message, pct })
+    });
+
+    tracker.registerAsset("a", "Asset A", 1000);
+    tracker.registerAsset("b", "Asset B", 3000);
+
+    tracker.updateAssetLoaded("a", 500);
+    tracker.updateAssetLoaded("b", 500);
+    tracker.completeAsset("a", 1000);
+    tracker.updateAssetLoaded("b", 2000);
+    tracker.completeAsset("b", 3000);
+
+    expect(events.length).toBeLessThanOrEqual(101);
+    expect(events[0].pct).toBe(0);
+    expect(events[events.length - 1].pct).toBe(100);
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].pct!).toBeGreaterThan(events[i - 1].pct!);
+    }
+  });
+
+  it("throttles progress updates to 100 ms intervals when total byte length is unknown", () => {
+    let nowMs = 1000;
+    const events: Array<{ message: string; pct: number | null }> = [];
+    const tracker = createDownloadProgressTracker({
+      emit: (message, pct) => events.push({ message, pct }),
+      now: () => nowMs
+    });
+
+    tracker.registerAsset("u", "Unknown Size", 0);
+    expect(events).toHaveLength(1);
+    expect(events[0].pct).toBeNull();
+
+    // Rapid updates within 100 ms should be suppressed
+    for (let t = 10; t < 100; t += 10) {
+      nowMs = 1000 + t;
+      tracker.updateAssetLoaded("u", t * 1024);
+    }
+    expect(events).toHaveLength(1);
+
+    // At 100 ms elapsed, next update emits
+    nowMs = 1100;
+    tracker.updateAssetLoaded("u", 200 * 1024);
+    expect(events).toHaveLength(2);
+    expect(events[1].pct).toBeNull();
+  });
+});
+
+describe("fetchAndCacheAsset session hash reuse and throttling", () => {
+  afterEach(async () => {
+    await resetWorkerStateForTesting(1);
+    clearVerifiedSessionCacheForTesting();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("verifies SHA-256 once per session and skips re-hashing on subsequent cache hits only when sha256 and byteLength match", async () => {
+    await resetWorkerStateForTesting(1);
+    const payload = new Uint8Array(64 * 1024);
+    for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
+    const digest = await sha256Module.sha256Hex(payload);
+
+    const asset: BinaryAsset = {
+      localFile: "test.bin",
+      url: "https://example.test/model.bin",
+      sha256: digest,
+      maxBytes: payload.byteLength,
+      label: "Test Model"
+    };
+
+    const { store, cacheStorage } = createInMemoryCacheStorage();
+    vi.stubGlobal("caches", cacheStorage);
+    const postMessageMock = vi.fn();
+    vi.stubGlobal("self", { postMessage: postMessageMock });
+    const fetchMock = vi.fn(async () => {
+      const chunks: Uint8Array[] = [];
+      for (let off = 0; off < payload.byteLength; off += 16 * 1024) {
+        chunks.push(payload.subarray(off, off + 16 * 1024));
+      }
+      return makeStreamResponse(chunks, { "Content-Length": String(payload.byteLength) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const verifySpy = vi.spyOn(sha256Module, "verifyIntegrity");
+
+    // 1. First load: network download -> verifyIntegrity called once
+    const first = await fetchAndCacheAsset(asset, 1, { allowSessionVerifiedSkip: true });
+    expect(first.byteLength).toBe(payload.byteLength);
+    expect(verifySpy).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getVerifiedSessionEntryForTesting(asset.url)).toEqual({
+      sha256: digest,
+      byteLength: payload.byteLength
+    });
+
+    // 2. Subsequent cache hit with matching sha256 + byteLength -> skips verifyIntegrity
+    const second = await fetchAndCacheAsset(asset, 1, { allowSessionVerifiedSkip: true });
+    expect(second.byteLength).toBe(payload.byteLength);
+    expect(verifySpy).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 3. Mismatched byteLength in CacheStorage -> must NOT skip verifyIntegrity, evicts & re-fetches
+    store.set(asset.url, new Uint8Array([1, 2, 3]));
+    const third = await fetchAndCacheAsset(asset, 1, { allowSessionVerifiedSkip: true });
+    expect(third.byteLength).toBe(payload.byteLength);
+    // Called once for corrupted cache entry (throws) + once for re-downloaded payload
+    expect(verifySpy).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 4. Mismatched expected sha256 on asset metadata -> must NOT skip verifyIntegrity
+    const wrongShaAsset: BinaryAsset = { ...asset, sha256: "0".repeat(64) };
+    await expect(
+      fetchAndCacheAsset(wrongShaAsset, 1, { allowSessionVerifiedSkip: true })
+    ).rejects.toThrow("Integrity check failed");
+    expect(getVerifiedSessionEntryForTesting(asset.url)).toBeUndefined();
+
+    // 5. Cache miss clears any previously recorded session entry
+    await fetchAndCacheAsset(asset, 1, { allowSessionVerifiedSkip: true });
+    expect(getVerifiedSessionEntryForTesting(asset.url)).toBeDefined();
+    store.delete(asset.url);
+    fetchMock.mockRejectedValueOnce(new Error("offline"));
+    await expect(
+      fetchAndCacheAsset(asset, 1, { allowSessionVerifiedSkip: true })
+    ).rejects.toThrow("offline");
+    expect(getVerifiedSessionEntryForTesting(asset.url)).toBeUndefined();
+  });
+
+  it("emits at most 101 progress messages across a multi-megabyte stream with 16 KB chunks", async () => {
+    await resetWorkerStateForTesting(1);
+    const chunkSize = 16 * 1024;
+    const numChunks = 256; // 4 MB
+    const payload = new Uint8Array(chunkSize * numChunks);
+    const digest = await sha256Module.sha256Hex(payload);
+
+    const asset: BinaryAsset = {
+      localFile: "large.onnx",
+      url: "https://example.test/large.onnx",
+      sha256: digest,
+      maxBytes: payload.byteLength,
+      label: "Large Model"
+    };
+
+    const { cacheStorage } = createInMemoryCacheStorage();
+    vi.stubGlobal("caches", cacheStorage);
+    const posted: Array<{ type: string; pct: number | null }> = [];
+    vi.stubGlobal("self", {
+      postMessage: vi.fn((msg: { type: string; pct: number | null }) => {
+        posted.push(msg);
+      })
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        const chunks: Uint8Array[] = [];
+        for (let i = 0; i < numChunks; i++) {
+          chunks.push(payload.subarray(i * chunkSize, (i + 1) * chunkSize));
+        }
+        return makeStreamResponse(chunks, { "Content-Length": String(payload.byteLength) });
+      })
+    );
+
+    await fetchAndCacheAsset(asset, 1, { allowSessionVerifiedSkip: true });
+
+    const progressMsgs = posted.filter((m) => m.type === "progress");
+    expect(progressMsgs.length).toBeLessThanOrEqual(101);
+    expect(progressMsgs[0].pct).toBe(0);
+    expect(progressMsgs[progressMsgs.length - 1].pct).toBe(100);
+  });
+});
+
+describe("runConcurrentBatch and concurrent asset cancellation", () => {
+  it("overlaps concurrent tasks in time", async () => {
+    const events: string[] = [];
+    const gateA = createDeferred<void>();
+    const gateB = createDeferred<void>();
+
+    const batchPromise = runConcurrentBatch(null, () => [
+      (async () => {
+        events.push("start-A");
+        await gateA.promise;
+        events.push("end-A");
+        gateB.resolve();
+        return "A";
+      })(),
+      (async () => {
+        events.push("start-B");
+        gateA.resolve();
+        await gateB.promise;
+        events.push("end-B");
+        return "B";
+      })()
+    ]);
+
+    const [resA, resB] = await batchPromise;
+    expect(resA).toBe("A");
+    expect(resB).toBe("B");
+    expect(events).toEqual(["start-A", "start-B", "end-A", "end-B"]);
+  });
+
+  it("cancels sibling stream readers cleanly when shouldAbort flips true", async () => {
+    let siblingCancelled = false;
+    let shouldAbortFlag = false;
+    let siblingReads = 0;
+
+    const siblingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        siblingReads += 1;
+        if (siblingReads === 1) {
+          controller.enqueue(new Uint8Array([1, 2, 3]));
+        }
+        // Leave subsequent pull pending until cancelled
+      },
+      cancel() {
+        siblingCancelled = true;
+      }
+    });
+
+    const failingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        shouldAbortFlag = true;
+        controller.enqueue(new Uint8Array([9]));
+      }
+    });
+
+    const progressCalls: number[] = [];
+
+    await expect(
+      runConcurrentBatch(null, (signal) => [
+        readStreamedResponseBytes(
+          new Response(failingStream),
+          100,
+          1024,
+          () => shouldAbortFlag,
+          (loaded) => progressCalls.push(loaded),
+          signal
+        ),
+        readStreamedResponseBytes(
+          new Response(siblingStream),
+          100,
+          1024,
+          () => false,
+          (loaded) => progressCalls.push(loaded),
+          signal
+        )
+      ])
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    expect(siblingCancelled).toBe(true);
+  });
+});
+
+describe("parallel MiniT2I and pipelined DreamLite2 asset loading", () => {
+  afterEach(async () => {
+    await resetWorkerStateForTesting(1);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("overlaps MiniT2I vocab, graph, and weights loads concurrently in ensureMiniT2iSession", async () => {
+    await resetWorkerStateForTesting(1);
+    const { cacheStorage } = createInMemoryCacheStorage();
+    vi.stubGlobal("caches", cacheStorage);
+    vi.stubGlobal("self", { postMessage: vi.fn() });
+
+    const startedUrls: string[] = [];
+    const gates = new Map<string, ReturnType<typeof createDeferred<void>>>([
+      [MINIT2I_ASSETS.vocab.url, createDeferred<void>()],
+      [MINIT2I_ASSETS.graph.url, createDeferred<void>()],
+      [MINIT2I_ASSETS.weights.url, createDeferred<void>()]
+    ]);
+
+    const payloads = new Map<string, Uint8Array>([
+      [MINIT2I_ASSETS.vocab.url, new TextEncoder().encode(JSON.stringify([["▁hello", -1]]))],
+      [MINIT2I_ASSETS.graph.url, new Uint8Array([1, 2, 3, 4])],
+      [MINIT2I_ASSETS.weights.url, new Uint8Array([5, 6, 7, 8])]
+    ]);
+
+    vi.spyOn(sha256Module, "verifyIntegrity").mockResolvedValue(true);
+    const fakeSession = {
+      release: vi.fn(async () => undefined),
+      outputNames: ["image"],
+      run: vi.fn()
+    } as unknown as ort.InferenceSession;
+    vi.spyOn(ort.InferenceSession, "create").mockResolvedValue(fakeSession);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        startedUrls.push(url);
+        const gate = gates.get(url);
+        if (gate) await gate.promise;
+        const body = payloads.get(url) ?? new Uint8Array([0]);
+        return makeStreamResponse([body], { "Content-Length": String(body.byteLength) });
+      })
+    );
+
+    const sessionPromise = ensureMiniT2iSession(1, "wasm");
+
+    // Wait for all 3 fetches to be initiated before any of them completes
+    await vi.waitFor(() => {
+      expect(startedUrls).toHaveLength(3);
+    });
+    expect(new Set(startedUrls)).toEqual(
+      new Set([MINIT2I_ASSETS.vocab.url, MINIT2I_ASSETS.graph.url, MINIT2I_ASSETS.weights.url])
+    );
+
+    for (const gate of gates.values()) gate.resolve();
+    const engine = await sessionPromise;
+    expect(engine).toBe("wasm");
+  });
+
+  it("overlaps DreamLite2 TE assets, DiT assets, and pipelines VAE fetch with DiT compilation in ensureDl2Sessions", async () => {
+    await resetWorkerStateForTesting(1);
+    const { cacheStorage } = createInMemoryCacheStorage();
+    vi.stubGlobal("caches", cacheStorage);
+    vi.stubGlobal("self", { postMessage: vi.fn() });
+
+    const teStarted: string[] = [];
+    const teGates = new Map<string, ReturnType<typeof createDeferred<void>>>([
+      [DL2_ASSETS.tokenizer.url, createDeferred<void>()],
+      [DL2_ASSETS.textEncoderGraph.url, createDeferred<void>()],
+      [DL2_ASSETS.textEncoderWeights.url, createDeferred<void>()]
+    ]);
+
+    const ditStarted: string[] = [];
+    const ditGates = new Map<string, ReturnType<typeof createDeferred<void>>>([
+      [DL2_ASSETS.transformerGraph.url, createDeferred<void>()],
+      [DL2_ASSETS.transformerWeights.url, createDeferred<void>()]
+    ]);
+
+    const payloads = new Map<string, Uint8Array>([
+      [DL2_ASSETS.tokenizer.url, new TextEncoder().encode(MINIMAL_QWEN_TOKENIZER_JSON)],
+      [DL2_ASSETS.textEncoderGraph.url, new Uint8Array([1, 2, 3])],
+      [DL2_ASSETS.textEncoderWeights.url, new Uint8Array([4, 5, 6])],
+      [DL2_ASSETS.transformerGraph.url, new Uint8Array([10, 20, 30])],
+      [DL2_ASSETS.transformerWeights.url, new Uint8Array([31, 32, 33])],
+      [DL2_ASSETS.vaeDecoder.url, new Uint8Array([40, 50, 60])]
+    ]);
+
+    vi.spyOn(sha256Module, "verifyIntegrity").mockResolvedValue(true);
+
+    const events: string[] = [];
+    const ditCompileGate = createDeferred<void>();
+    const vaeFetchGate = createDeferred<void>();
+
+    const fakeSession = {
+      release: vi.fn(async () => undefined),
+      outputNames: ["out"],
+      run: vi.fn()
+    } as unknown as ort.InferenceSession;
+
+    let ortCreateCount = 0;
+    vi.spyOn(ort.InferenceSession, "create").mockImplementation(async () => {
+      ortCreateCount += 1;
+      if (ortCreateCount === 1) {
+        events.push("te-compile");
+      } else if (ortCreateCount === 2) {
+        events.push("dit-compile-start");
+        await ditCompileGate.promise;
+        events.push("dit-compile-end");
+      } else {
+        events.push("vae-compile");
+      }
+      return fakeSession;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (teGates.has(url)) {
+          teStarted.push(url);
+          await teGates.get(url)!.promise;
+        } else if (ditGates.has(url)) {
+          ditStarted.push(url);
+          await ditGates.get(url)!.promise;
+        } else if (url === DL2_ASSETS.vaeDecoder.url) {
+          events.push("vae-fetch-start");
+          await vaeFetchGate.promise;
+          events.push("vae-fetch-end");
+        }
+        const body = payloads.get(url) ?? new Uint8Array([0]);
+        return makeStreamResponse([body], { "Content-Length": String(body.byteLength) });
+      })
+    );
+
+    const sessionsPromise = ensureDl2Sessions(1, "wasm");
+
+    // 1. All 3 Text Encoder + Tokenizer assets start concurrently before any resolves
+    await vi.waitFor(() => {
+      expect(teStarted).toHaveLength(3);
+    });
+    expect(new Set(teStarted)).toEqual(
+      new Set([
+        DL2_ASSETS.tokenizer.url,
+        DL2_ASSETS.textEncoderGraph.url,
+        DL2_ASSETS.textEncoderWeights.url
+      ])
+    );
+    // DiT weights have NOT started yet (bounded peak memory)
+    expect(ditStarted).toHaveLength(0);
+    for (const gate of teGates.values()) gate.resolve();
+
+    // 2. After TE compiles, both DiT assets start concurrently
+    await vi.waitFor(() => {
+      expect(ditStarted).toHaveLength(2);
+    });
+    expect(new Set(ditStarted)).toEqual(
+      new Set([DL2_ASSETS.transformerGraph.url, DL2_ASSETS.transformerWeights.url])
+    );
+    for (const gate of ditGates.values()) gate.resolve();
+
+    // 3. VAE fetch starts AFTER DiT compilation begins and overlaps with it
+    await vi.waitFor(() => {
+      expect(events).toContain("dit-compile-start");
+      expect(events).toContain("vae-fetch-start");
+    });
+
+    expect(events.indexOf("te-compile")).toBeLessThan(events.indexOf("dit-compile-start"));
+    expect(events.indexOf("dit-compile-start")).toBeLessThan(events.indexOf("vae-fetch-start"));
+    expect(events).not.toContain("dit-compile-end");
+    expect(events).not.toContain("vae-fetch-end");
+
+    ditCompileGate.resolve();
+    vaeFetchGate.resolve();
+    const engine = await sessionsPromise;
+    expect(engine).toBe("wasm");
+    expect(events).toContain("vae-compile");
+  });
+
+  it("skips redundant SHA-256 verification when switching between MiniT2I and DreamLite2 in the same session", async () => {
+    await resetWorkerStateForTesting(1);
+    const { store, cacheStorage } = createInMemoryCacheStorage();
+    vi.stubGlobal("caches", cacheStorage);
+    vi.stubGlobal("self", { postMessage: vi.fn() });
+
+    // Pre-populate CacheStorage with all MiniT2I and DreamLite2 assets
+    store.set(MINIT2I_ASSETS.vocab.url, new TextEncoder().encode(JSON.stringify([["▁hello", -1]])));
+    store.set(MINIT2I_ASSETS.graph.url, new Uint8Array([1, 2, 3, 4]));
+    store.set(MINIT2I_ASSETS.weights.url, new Uint8Array([5, 6, 7, 8, 9]));
+
+    store.set(DL2_ASSETS.tokenizer.url, new TextEncoder().encode(MINIMAL_QWEN_TOKENIZER_JSON));
+    store.set(DL2_ASSETS.textEncoderGraph.url, new Uint8Array([10, 11, 12]));
+    store.set(DL2_ASSETS.textEncoderWeights.url, new Uint8Array([13, 14, 15, 16]));
+    store.set(DL2_ASSETS.transformerGraph.url, new Uint8Array([17, 18, 19]));
+    store.set(DL2_ASSETS.transformerWeights.url, new Uint8Array([20, 21, 22, 23, 24]));
+    store.set(DL2_ASSETS.vaeDecoder.url, new Uint8Array([25, 26, 27, 28, 29, 30]));
+
+    const verifySpy = vi.spyOn(sha256Module, "verifyIntegrity").mockResolvedValue(true);
+    const fakeSession = {
+      release: vi.fn(async () => undefined),
+      outputNames: ["out"],
+      run: vi.fn()
+    } as unknown as ort.InferenceSession;
+    vi.spyOn(ort.InferenceSession, "create").mockResolvedValue(fakeSession);
+
+    // 1. First load of MiniT2I: verifies vocab, graph, weights once each (3 calls)
+    await ensureMiniT2iSession(1, "wasm");
+    expect(verifySpy).toHaveBeenCalledTimes(3);
+
+    // 2. First load of DreamLite2 (releases MiniT2I): verifies 6 DL2 assets once each (total 9 calls)
+    await ensureDl2Sessions(1, "wasm");
+    expect(verifySpy).toHaveBeenCalledTimes(9);
+
+    // 3. Switch back to MiniT2I (releases DreamLite2, re-reads graph & weights from CacheStorage): 0 new hashes!
+    await ensureMiniT2iSession(1, "wasm");
+    expect(verifySpy).toHaveBeenCalledTimes(9);
+
+    // 4. Switch back to DreamLite2 (releases MiniT2I, re-reads TE/DiT/VAE from CacheStorage): 0 new hashes!
+    await ensureDl2Sessions(1, "wasm");
+    expect(verifySpy).toHaveBeenCalledTimes(9);
   });
 });
 

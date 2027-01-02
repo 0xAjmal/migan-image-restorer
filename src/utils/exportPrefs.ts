@@ -1,5 +1,5 @@
 import type { ExportFormat } from "./exportImage";
-import { normalizeExportOptionsForFormat, type ExportBgMode } from "./exportValidation";
+import { isTargetSizeSupported, type ExportBgMode } from "./exportValidation";
 import type { ResizeMode } from "./imageOps";
 
 export const EXPORT_PREFS_STORAGE_KEY = "kroma:export:prefs:v1";
@@ -81,19 +81,14 @@ export function sanitizeExportPrefs(raw: unknown): ExportPrefs {
     ? (root.targetKb as ExportTargetKb)
     : DEFAULT_EXPORT_PREFS.targetKb;
 
-  const normalized = normalizeExportOptionsForFormat(format, {
-    targetKb: rawTargetKb,
-    bgMode: rawBgMode
-  });
-
-  const targetKb: ExportTargetKb = VALID_TARGET_KBS.has(normalized.targetKb as ExportTargetKb)
-    ? (normalized.targetKb as ExportTargetKb)
+  const targetKb: ExportTargetKb = isTargetSizeSupported(format)
+    ? rawTargetKb
     : DEFAULT_EXPORT_PREFS.targetKb;
 
   return {
     format,
     quality: sanitizeQuality(root.quality),
-    bgMode: normalized.bgMode,
+    bgMode: rawBgMode,
     customBg: sanitizeCustomBg(root.customBg),
     resizeMode,
     targetKb

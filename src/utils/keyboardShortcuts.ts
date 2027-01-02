@@ -21,6 +21,9 @@ export type CropShortcutAction =
   | "cycle-guide-next"
   | "cycle-guide-prev"
   | "toggle-guide";
+export type EditCompareMode = "off" | "split" | "side" | "before";
+export type LiveEditCompareMode = "split" | "side";
+export type EditCompareShortcutAction = "toggle-live" | "cycle-layout";
 export type SingleKeyShortcutMode = "single" | "alt-shift" | "off";
 
 export const DEFAULT_SINGLE_KEY_SHORTCUT_MODE: SingleKeyShortcutMode = "single";
@@ -323,6 +326,44 @@ export function resolveBeforeAfterShortcut(
   return false;
 }
 
+export function resolveEditCompareShortcut(
+  e: KeyEventLike,
+  mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
+): EditCompareShortcutAction | null {
+  if (!matchesCharacterShortcutMode(e, mode)) return null;
+  const key = e.key.toLowerCase();
+  if (key === "y" || (mode === "alt-shift" && e.code === "KeyY")) {
+    if (mode === "single" && e.shiftKey) {
+      return "cycle-layout";
+    }
+    return "toggle-live";
+  }
+  return null;
+}
+
+export function toggleLiveEditCompareMode(
+  current: EditCompareMode,
+  lastLive: LiveEditCompareMode = "split"
+): EditCompareMode {
+  if (current === "split" || current === "side") {
+    return "off";
+  }
+  return lastLive;
+}
+
+export function cycleLiveEditCompareLayout(
+  current: EditCompareMode
+): LiveEditCompareMode {
+  return current === "side" ? "split" : "side";
+}
+
+export function toggleBeforeEditCompareMode(
+  current: EditCompareMode,
+  previousNonBefore: Exclude<EditCompareMode, "before"> = "off"
+): EditCompareMode {
+  return current === "before" ? previousNonBefore : "before";
+}
+
 export function resolveCropShortcut(
   e: KeyEventLike,
   mode: SingleKeyShortcutMode = DEFAULT_SINGLE_KEY_SHORTCUT_MODE
@@ -466,4 +507,48 @@ export function canTriggerExportShortcut(ctx: ExportShortcutContext): boolean {
     return false;
   }
   return true;
+}
+
+export type OverlayKeyboardAction =
+  | { type: "nudge"; dx: number; dy: number }
+  | { type: "scale"; deltaPercent: number }
+  | { type: "delete" };
+
+export const OVERLAY_SCALE_STEP_PERCENT = 5;
+
+/**
+ * Resolves keyboard shortcuts for the currently selected staged Image Overlay:
+ * - Arrow keys: nudge by 1 px (Shift + Arrow: 10 px)
+ * - `+` / `=` / NumpadAdd: scale up by 5%
+ * - `-` / `_` / NumpadSubtract: scale down by 5%
+ * - `Delete` / `Backspace`: remove selected overlay
+ *
+ * Guarded by `isEditableTarget(activeElement)` and modifier keys so inputs
+ * and range sliders are never hijacked.
+ */
+export function resolveOverlayKeyboardAction(
+  e: KeyEventLike,
+  activeElement?: Element | null
+): OverlayKeyboardAction | null {
+  if (isEditableTarget(activeElement)) return null;
+  if (hasShortcutModifier(e)) return null;
+
+  const step = e.shiftKey ? 10 : 1;
+  if (e.key === "ArrowLeft") return { type: "nudge", dx: -step, dy: 0 };
+  if (e.key === "ArrowRight") return { type: "nudge", dx: step, dy: 0 };
+  if (e.key === "ArrowUp") return { type: "nudge", dx: 0, dy: -step };
+  if (e.key === "ArrowDown") return { type: "nudge", dx: 0, dy: step };
+
+  if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") {
+    return { type: "scale", deltaPercent: OVERLAY_SCALE_STEP_PERCENT };
+  }
+  if (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract") {
+    return { type: "scale", deltaPercent: -OVERLAY_SCALE_STEP_PERCENT };
+  }
+
+  if (e.key === "Delete" || e.key === "Backspace") {
+    return { type: "delete" };
+  }
+
+  return null;
 }
