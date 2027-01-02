@@ -167,6 +167,8 @@ export type UndoRedoAction =
   | "redo-mask"
   | "undo-cutout"
   | "redo-cutout"
+  | "undo-overlay"
+  | "redo-overlay"
   | "undo-annotate"
   | "redo-annotate"
   | "undo-redact"
@@ -186,6 +188,10 @@ export interface UndoRedoRoutingContext {
   cutoutActive?: boolean;
   cutoutCommandIdx?: number;
   cutoutCommandCount?: number;
+  overlayActive?: boolean;
+  overlayHistoryIdx?: number;
+  overlayHistoryCount?: number;
+  overlayHasDrafts?: boolean;
   annotateActive?: boolean;
   annotateHistoryIdx?: number;
   annotateHistoryCount?: number;
@@ -357,8 +363,18 @@ export function resolveUndoRedoAction(
     return "none";
   }
   if (ctx.workspace === "edit") {
-    const hasStageDrafts = Boolean(ctx.annotateHasDrafts || ctx.redactHasDrafts);
-    if (ctx.annotateActive) {
+    const hasStageDrafts = Boolean(ctx.annotateHasDrafts || ctx.redactHasDrafts || ctx.overlayHasDrafts);
+    if (ctx.overlayActive) {
+      const idx = ctx.overlayHistoryIdx ?? 0;
+      const count = ctx.overlayHistoryCount ?? 0;
+      if (direction === "undo") {
+        if (idx > 0) return "undo-overlay";
+        if (hasStageDrafts) return "none";
+      } else {
+        if (idx >= 0 && idx < count - 1) return "redo-overlay";
+        if (hasStageDrafts) return "none";
+      }
+    } else if (ctx.annotateActive) {
       const idx = ctx.annotateHistoryIdx ?? 0;
       const count = ctx.annotateHistoryCount ?? 0;
       if (direction === "undo") {

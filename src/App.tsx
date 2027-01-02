@@ -1306,6 +1306,22 @@ export default function App() {
   const overlayItemsRef = useRef<OverlayItem[]>([]);
   const [overlaySelectedId, setOverlaySelectedId] = useState<string | null>(null);
   const overlaySelectedIdRef = useRef<string | null>(null);
+  const overlayHistoryRef = useRef<OverlayItem[][]>([[]]);
+  const overlayHistoryIdxRef = useRef(0);
+  const [overlayCanUndo, setOverlayCanUndo] = useState(false);
+  const [overlayCanRedo, setOverlayCanRedo] = useState(false);
+  const overlaySliderDirtyRef = useRef(false);
+  const overlayActionsRef = useRef<{
+    undoOverlay: () => void;
+    redoOverlay: () => void;
+    deleteOverlay: () => void;
+    nudgeOverlay: (dx: number, dy: number) => void;
+  }>({
+    undoOverlay: () => {},
+    redoOverlay: () => {},
+    deleteOverlay: () => {},
+    nudgeOverlay: () => {}
+  });
   const [overlayCursor, setOverlayCursor] = useState("default");
   const [overlayApplying, setOverlayApplying] = useState(false);
   const overlayFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -2346,10 +2362,15 @@ export default function App() {
       setCropWInput("");
       setCropHInput("");
       overlayDragRef.current = null;
+      overlaySliderDirtyRef.current = false;
       overlayItemsRef.current = [];
       setOverlayItems([]);
       overlaySelectedIdRef.current = null;
       setOverlaySelectedId(null);
+      overlayHistoryRef.current = [[]];
+      overlayHistoryIdxRef.current = 0;
+      setOverlayCanUndo(false);
+      setOverlayCanRedo(false);
       for (const asset of overlayAssetsRef.current.values()) {
         releaseCanvas(asset.proxyCanvas);
         URL.revokeObjectURL(asset.thumbUrl);
@@ -3836,6 +3857,28 @@ export default function App() {
         }
       }
       if (
+        (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !(busy || batchRunning || overlayApplying) &&
+        !showExport &&
+        !showProjectsDrawer &&
+        !(showResult || showResultRef.current) &&
+        workspace === "edit" &&
+        activeEditSection === "overlay" &&
+        Boolean(fileName) &&
+        Boolean(overlaySelectedIdRef.current)
+      ) {
+        const step = e.shiftKey ? 10 : 1;
+        e.preventDefault();
+        if (e.key === "ArrowLeft") overlayActionsRef.current.nudgeOverlay(-step, 0);
+        else if (e.key === "ArrowRight") overlayActionsRef.current.nudgeOverlay(step, 0);
+        else if (e.key === "ArrowUp") overlayActionsRef.current.nudgeOverlay(0, -step);
+        else if (e.key === "ArrowDown") overlayActionsRef.current.nudgeOverlay(0, step);
+        return;
+      }
+      if (
         (e.key === "Delete" || e.key === "Backspace") &&
         !e.ctrlKey &&
         !e.metaKey &&
@@ -3848,6 +3891,11 @@ export default function App() {
         workspace === "edit" &&
         Boolean(fileName)
       ) {
+        if (activeEditSection === "overlay" && overlaySelectedIdRef.current && !overlayApplying) {
+          e.preventDefault();
+          overlayActionsRef.current.deleteOverlay();
+          return;
+        }
         if (activeEditSection === "annotate" && annotateSelectedIdRef.current) {
           e.preventDefault();
           annotateRedactActionsRef.current.deleteAnnotation();
@@ -3897,14 +3945,16 @@ export default function App() {
             return;
           }
         }
+        const isOverlayStage = workspace === "edit" && activeEditSection === "overlay" && !resultOpen && Boolean(fileName);
         const isAnnotateStage = workspace === "edit" && activeEditSection === "annotate" && !resultOpen && Boolean(fileName);
         const isRedactStage = workspace === "edit" && activeEditSection === "redact" && !resultOpen && Boolean(fileName);
+        const hasOverlayDrafts = overlayItemsRef.current.length > 0;
         const hasAnnotateDrafts = annotateItemsRef.current.length > 0;
         const hasRedactDrafts = redactRegionsRef.current.length > 0;
         const action = resolveUndoRedoAction(direction, {
           workspace,
           tool,
-          busy: busy || batchRunning,
+          busy: busy || batchRunning || overlayApplying,
           showExport,
           showResult: resultOpen,
           commandIdx: commandIdxRef.current,
@@ -3912,6 +3962,10 @@ export default function App() {
           cutoutActive,
           cutoutCommandIdx: cutoutCommandIdxRef.current,
           cutoutCommandCount: cutoutCommandsRef.current.length,
+          overlayActive: isOverlayStage,
+          overlayHistoryIdx: overlayHistoryIdxRef.current,
+          overlayHistoryCount: overlayHistoryRef.current.length,
+          overlayHasDrafts: hasOverlayDrafts,
           annotateActive: isAnnotateStage,
           annotateHistoryIdx: annotateHistoryIdxRef.current,
           annotateHistoryCount: annotateHistoryRef.current.length,
@@ -3930,6 +3984,8 @@ export default function App() {
           else if (action === "redo-mask") redo();
           else if (action === "undo-cutout") undoCutoutTouchup();
           else if (action === "redo-cutout") redoCutoutTouchup();
+          else if (action === "undo-overlay") overlayActionsRef.current.undoOverlay();
+          else if (action === "redo-overlay") overlayActionsRef.current.redoOverlay();
           else if (action === "undo-annotate") annotateRedactActionsRef.current.undoAnnotate();
           else if (action === "redo-annotate") annotateRedactActionsRef.current.redoAnnotate();
           else if (action === "undo-redact") annotateRedactActionsRef.current.undoRedact();
@@ -3940,14 +3996,14 @@ export default function App() {
           workspace === "edit" &&
           !e.altKey &&
           direction === "undo" &&
-          !(busy || batchRunning) &&
+          !(busy || batchRunning || overlayApplying) &&
           !showExport &&
           !resultOpen &&
-          (hasAnnotateDrafts || hasRedactDrafts) &&
+          (hasOverlayDrafts || hasAnnotateDrafts || hasRedactDrafts) &&
           docStateIdxRef.current > 0
         ) {
           e.preventDefault();
-          setMessage("No more stage steps to undo. Apply or cancel Annotate/Redact drafts before undoing document edits.");
+          setMessage("No more stage steps to undo. Apply or cancel Overlay/Annotate/Redact drafts before undoing document edits.");
         } else if (
           workspace === "restore" &&
           tool !== "clone" &&
@@ -4087,6 +4143,7 @@ export default function App() {
     redoEdit,
     busy,
     batchRunning,
+    overlayApplying,
     fileName,
     textActive,
     showExport,
@@ -5187,16 +5244,103 @@ export default function App() {
     if (added.length > 0) {
       const next = [...overlayItemsRef.current, ...added];
       const newestId = added[added.length - 1].id;
-      overlayItemsRef.current = next;
-      setOverlayItems(next);
-      overlaySelectedIdRef.current = newestId;
-      setOverlaySelectedId(newestId);
+      commitOverlayStage(next, newestId);
       setMessage(`Added ${added.length} foreground ${added.length === 1 ? "overlay" : "overlays"}. Drag handles to position, then click Apply Overlay.`);
     }
   }
 
   const addOverlayFilesRef = useRef(addOverlayFiles);
   addOverlayFilesRef.current = addOverlayFiles;
+
+  function syncOverlayHistoryFlags() {
+    setOverlayCanUndo(overlayHistoryIdxRef.current > 0);
+    setOverlayCanRedo(overlayHistoryIdxRef.current < overlayHistoryRef.current.length - 1);
+  }
+
+  function commitOverlayStage(nextItems: OverlayItem[], nextSelectedId: string | null) {
+    overlaySliderDirtyRef.current = false;
+    const snapshot = nextItems.map(item => ({ ...item }));
+    const nextStack = overlayHistoryRef.current.slice(0, overlayHistoryIdxRef.current + 1);
+    nextStack.push(snapshot);
+    if (nextStack.length > 50) nextStack.shift();
+    overlayHistoryRef.current = nextStack;
+    overlayHistoryIdxRef.current = nextStack.length - 1;
+    overlayItemsRef.current = snapshot;
+    setOverlayItems(snapshot);
+    overlaySelectedIdRef.current = nextSelectedId;
+    setOverlaySelectedId(nextSelectedId);
+    syncOverlayHistoryFlags();
+  }
+
+  function commitPendingOverlaySlider() {
+    if (!overlaySliderDirtyRef.current) return;
+    overlaySliderDirtyRef.current = false;
+    commitOverlayStage(overlayItemsRef.current, overlaySelectedIdRef.current);
+  }
+
+  function undoOverlayStage() {
+    if (overlayHistoryIdxRef.current <= 0) return;
+    overlaySliderDirtyRef.current = false;
+    overlayHistoryIdxRef.current -= 1;
+    const snap = (overlayHistoryRef.current[overlayHistoryIdxRef.current] ?? []).map(item => ({ ...item }));
+    overlayItemsRef.current = snap;
+    setOverlayItems(snap);
+    const currentSel = overlaySelectedIdRef.current;
+    const nextSel =
+      currentSel && snap.some(i => i.id === currentSel)
+        ? currentSel
+        : snap.length > 0
+        ? snap[snap.length - 1].id
+        : null;
+    overlaySelectedIdRef.current = nextSel;
+    setOverlaySelectedId(nextSel);
+    syncOverlayHistoryFlags();
+  }
+
+  function redoOverlayStage() {
+    if (overlayHistoryIdxRef.current >= overlayHistoryRef.current.length - 1) return;
+    overlaySliderDirtyRef.current = false;
+    overlayHistoryIdxRef.current += 1;
+    const snap = (overlayHistoryRef.current[overlayHistoryIdxRef.current] ?? []).map(item => ({ ...item }));
+    overlayItemsRef.current = snap;
+    setOverlayItems(snap);
+    const currentSel = overlaySelectedIdRef.current;
+    const nextSel =
+      currentSel && snap.some(i => i.id === currentSel)
+        ? currentSel
+        : snap.length > 0
+        ? snap[snap.length - 1].id
+        : null;
+    overlaySelectedIdRef.current = nextSel;
+    setOverlaySelectedId(nextSel);
+    syncOverlayHistoryFlags();
+  }
+
+  function deleteSelectedOverlay() {
+    const selId = overlaySelectedIdRef.current;
+    if (!selId) return;
+    removeOverlayItem(selId);
+  }
+
+  function nudgeSelectedOverlay(dx: number, dy: number) {
+    const selId = overlaySelectedIdRef.current;
+    if (!selId) return;
+    const target = overlayItemsRef.current.find(i => i.id === selId);
+    if (!target) return;
+    const base = maskCanvas.current ?? docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!base || base.width <= 0 || base.height <= 0) return;
+    const moved = moveOverlayItem(target, dx, dy, base.width, base.height);
+    if (moved.x === target.x && moved.y === target.y) return;
+    const next = overlayItemsRef.current.map(i => (i.id === selId ? moved : i));
+    commitOverlayStage(next, selId);
+  }
+
+  overlayActionsRef.current = {
+    undoOverlay: undoOverlayStage,
+    redoOverlay: redoOverlayStage,
+    deleteOverlay: deleteSelectedOverlay,
+    nudgeOverlay: nudgeSelectedOverlay
+  };
 
   async function handlePasteOverlayImage() {
     if (busy || !fileName) return;
@@ -5209,41 +5353,44 @@ export default function App() {
     }
   }
 
-  function updateSelectedOverlay(patch: Partial<OverlayItem>) {
+  function updateSelectedOverlay(patch: Partial<OverlayItem>, commit = true) {
     const selId = overlaySelectedIdRef.current;
     if (!selId) return;
     const next = overlayItemsRef.current.map(item =>
       item.id === selId ? { ...item, ...patch } : item
     );
-    overlayItemsRef.current = next;
-    setOverlayItems(next);
+    if (commit) {
+      commitOverlayStage(next, selId);
+    } else {
+      overlayItemsRef.current = next;
+      setOverlayItems(next);
+      overlaySliderDirtyRef.current = true;
+    }
   }
 
   function removeOverlayItem(id: string) {
-    const asset = overlayAssetsRef.current.get(id);
-    if (asset) {
-      releaseCanvas(asset.proxyCanvas);
-      URL.revokeObjectURL(asset.thumbUrl);
-      overlayAssetsRef.current.delete(id);
-    }
     const next = overlayItemsRef.current.filter(i => i.id !== id);
-    overlayItemsRef.current = next;
-    setOverlayItems(next);
-    if (overlaySelectedIdRef.current === id) {
-      const fallback = next.length > 0 ? next[next.length - 1].id : null;
-      overlaySelectedIdRef.current = fallback;
-      setOverlaySelectedId(fallback);
-    }
+    if (next.length === overlayItemsRef.current.length) return;
+    const nextSel =
+      overlaySelectedIdRef.current === id
+        ? next.length > 0
+          ? next[next.length - 1].id
+          : null
+        : overlaySelectedIdRef.current;
+    commitOverlayStage(next, nextSel);
   }
 
   function moveOverlayZOrder(id: string, direction: "up" | "down") {
-    const next = reorderOverlayItem(overlayItemsRef.current, id, direction);
-    overlayItemsRef.current = next;
-    setOverlayItems(next);
+    const prev = overlayItemsRef.current;
+    const next = reorderOverlayItem(prev, id, direction);
+    const changed = next.some((item, idx) => item.id !== prev[idx]?.id);
+    if (!changed) return;
+    commitOverlayStage(next, overlaySelectedIdRef.current);
   }
 
   function cancelOverlayStage() {
     overlayDragRef.current = null;
+    overlaySliderDirtyRef.current = false;
     for (const asset of overlayAssetsRef.current.values()) {
       releaseCanvas(asset.proxyCanvas);
       URL.revokeObjectURL(asset.thumbUrl);
@@ -5253,6 +5400,9 @@ export default function App() {
     setOverlayItems([]);
     overlaySelectedIdRef.current = null;
     setOverlaySelectedId(null);
+    overlayHistoryRef.current = [[]];
+    overlayHistoryIdxRef.current = 0;
+    syncOverlayHistoryFlags();
     if (isDefaultAdj(adj)) {
       clearEditPreviewCanvas();
     }
@@ -9572,7 +9722,7 @@ export default function App() {
       if (drag.mode === "move") {
         updated = moveOverlayItem(drag.origItem, p.x - drag.startPoint.x, p.y - drag.startPoint.y, cw, ch);
       } else if (drag.mode === "rotate") {
-        updated = rotateOverlayItem(drag.origItem, drag.startPoint, p);
+        updated = rotateOverlayItem(drag.origItem, drag.startPoint, p, e.shiftKey);
       } else {
         updated = resizeOverlayItem(drag.origItem, drag.handle, p, cw, ch);
       }
@@ -9881,7 +10031,20 @@ export default function App() {
       const drag = overlayDragRef.current;
       overlayDragRef.current = null;
       if (!drag) return;
-      setOverlayItems([...overlayItemsRef.current]);
+      const finalItem = overlayItemsRef.current.find(i => i.id === drag.id);
+      const changed = Boolean(
+        finalItem &&
+          (finalItem.x !== drag.origItem.x ||
+            finalItem.y !== drag.origItem.y ||
+            finalItem.width !== drag.origItem.width ||
+            finalItem.height !== drag.origItem.height ||
+            finalItem.rotationDeg !== drag.origItem.rotationDeg)
+      );
+      if (changed) {
+        commitOverlayStage(overlayItemsRef.current, drag.id);
+      } else {
+        setOverlayItems([...overlayItemsRef.current]);
+      }
       setOverlayCursor("default");
       return;
     }
@@ -10916,10 +11079,14 @@ export default function App() {
         URL.revokeObjectURL(asset.thumbUrl);
       }
       overlayAssetsRef.current.clear();
+      overlaySliderDirtyRef.current = false;
       overlayItemsRef.current = [];
       setOverlayItems([]);
       overlaySelectedIdRef.current = null;
       setOverlaySelectedId(null);
+      overlayHistoryRef.current = [[]];
+      overlayHistoryIdxRef.current = 0;
+      syncOverlayHistoryFlags();
       const overlay = overlayCanvas.current;
       if (overlay) {
         overlay.getContext("2d")?.clearRect(0, 0, overlay.width, overlay.height);
@@ -17889,7 +18056,11 @@ export default function App() {
                                   min={0}
                                   max={100}
                                   value={Math.round(selectedOverlay.opacity)}
-                                  onChange={e => updateSelectedOverlay({ opacity: Number(e.target.value) })}
+                                  onChange={e => updateSelectedOverlay({ opacity: Number(e.target.value) }, false)}
+                                  onPointerUp={commitPendingOverlaySlider}
+                                  onPointerCancel={commitPendingOverlaySlider}
+                                  onKeyUp={commitPendingOverlaySlider}
+                                  onBlur={commitPendingOverlaySlider}
                                 />
                               </label>
                               <label className="slider-field">
@@ -17899,7 +18070,11 @@ export default function App() {
                                   min={-180}
                                   max={180}
                                   value={Math.round(selectedOverlay.rotationDeg)}
-                                  onChange={e => updateSelectedOverlay({ rotationDeg: Number(e.target.value) })}
+                                  onChange={e => updateSelectedOverlay({ rotationDeg: Number(e.target.value) }, false)}
+                                  onPointerUp={commitPendingOverlaySlider}
+                                  onPointerCancel={commitPendingOverlaySlider}
+                                  onKeyUp={commitPendingOverlaySlider}
+                                  onBlur={commitPendingOverlaySlider}
                                 />
                               </label>
                             </div>
@@ -17934,6 +18109,42 @@ export default function App() {
                               </button>
                             </div>
                           </>
+                        )}
+
+                        <div className="row-inputs">
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            onClick={undoOverlayStage}
+                            disabled={!overlayCanUndo || busy || overlayApplying}
+                            title={`Undo overlay change (${primaryMod}+Z)`}
+                          >
+                            Undo
+                          </button>
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            onClick={redoOverlayStage}
+                            disabled={!overlayCanRedo || busy || overlayApplying}
+                            title={`Redo overlay change (${primaryMod}+Y)`}
+                          >
+                            Redo
+                          </button>
+                          <button
+                            type="button"
+                            className="subtle small-btn"
+                            onClick={deleteSelectedOverlay}
+                            disabled={!overlaySelectedId || busy || overlayApplying}
+                            title="Delete selected overlay (Delete / Backspace)"
+                          >
+                            Delete
+                          </button>
+                        </div>
+
+                        {overlayItems.length > 0 && (
+                          <p className="hint-text" style={{ margin: 0 }}>
+                            Arrows nudge 1px (Shift: 10px) · Shift+rotate snaps 15° · Del removes
+                          </p>
                         )}
 
                         <div className="row-inputs overlay-footer-row">

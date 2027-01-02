@@ -667,6 +667,121 @@ describe("resolveUndoRedoAction", () => {
       )
     ).toBe("undo-edit");
   });
+
+  it("routes Ctrl+Z and Ctrl+Y to Image Overlay stage history when active", () => {
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 2,
+          overlayHistoryCount: 3,
+          overlayHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-overlay");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 1,
+          overlayHistoryCount: 3,
+          overlayHasDrafts: true,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("redo-overlay");
+
+    // Allows undoing back to a deleted overlay even when current draft list is empty
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 1,
+          overlayHistoryCount: 2,
+          overlayHasDrafts: false,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-overlay");
+  });
+
+  it("blocks fallback to undo-edit while unapplied overlay drafts exist, but preserves document undo when none exist", () => {
+    // Active overlay section at history index 0 with drafts still present -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 0,
+          overlayHistoryCount: 1,
+          overlayHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    expect(
+      resolveUndoRedoAction(
+        "redo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 1,
+          overlayHistoryCount: 2,
+          overlayHasDrafts: true,
+          docStateIdx: 0,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // On another Edit section while unapplied overlay drafts exist -> blocked
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: false,
+          annotateActive: false,
+          redactActive: false,
+          overlayHasDrafts: true,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("none");
+
+    // Active overlay section at index 0 with NO unapplied drafts -> falls through to document undo-edit
+    expect(
+      resolveUndoRedoAction(
+        "undo",
+        createRoutingContext({
+          workspace: "edit",
+          overlayActive: true,
+          overlayHistoryIdx: 0,
+          overlayHistoryCount: 1,
+          overlayHasDrafts: false,
+          annotateHasDrafts: false,
+          redactHasDrafts: false,
+          docStateIdx: 2,
+          docStateCount: 3
+        })
+      )
+    ).toBe("undo-edit");
+  });
 });
 
 describe("formatEditHistoryTooltip", () => {
