@@ -551,14 +551,81 @@ export type CutoutBackdropMode = "transparent" | "solid" | "gradient" | "image" 
 export type CutoutGradientType = "linear" | "radial";
 export type MaskHandoffSelection = "subject" | "background";
 
+export type CutoutDropShadowStyle = "soft" | "hard" | "floating" | "drop";
+
 export interface CutoutDropShadowOptions {
   enabled: boolean;
+  style?: CutoutDropShadowStyle;
   opacity: number;
   blur: number;
   offsetX: number;
   offsetY: number;
+  elevation?: number;
+  spread?: number;
   color?: string;
 }
+
+export interface CutoutShadowPresetDefaults {
+  style: CutoutDropShadowStyle;
+  label: string;
+  opacity: number;
+  blur: number;
+  offsetX: number;
+  offsetY: number;
+  elevation: number;
+  spread: number;
+}
+
+export const CUTOUT_SHADOW_PRESETS: Record<CutoutDropShadowStyle, CutoutShadowPresetDefaults> = {
+  soft: {
+    style: "soft",
+    label: "Soft",
+    opacity: 42,
+    blur: 18,
+    offsetX: 0,
+    offsetY: 0,
+    elevation: 0,
+    spread: 6
+  },
+  hard: {
+    style: "hard",
+    label: "Hard",
+    opacity: 52,
+    blur: 6,
+    offsetX: 0,
+    offsetY: 0,
+    elevation: 0,
+    spread: 2
+  },
+  floating: {
+    style: "floating",
+    label: "Floating",
+    opacity: 34,
+    blur: 24,
+    offsetX: 0,
+    offsetY: 0,
+    elevation: 28,
+    spread: -6
+  },
+  drop: {
+    style: "drop",
+    label: "Drop",
+    opacity: 35,
+    blur: 16,
+    offsetX: 0,
+    offsetY: 12,
+    elevation: 0,
+    spread: 0
+  }
+};
+
+export const CUTOUT_SHADOW_COLOR_SWATCHES: ReadonlyArray<{ hex: string; label: string }> = [
+  { hex: "#000000", label: "Pure Black" },
+  { hex: "#1E293B", label: "Cool Slate" },
+  { hex: "#3B2820", label: "Warm Umber" },
+  { hex: "#2D2640", label: "Studio Plum" },
+  { hex: "#1B3A36", label: "Deep Pine" }
+];
 
 export interface CutoutBackdropOptions {
   mode: CutoutBackdropMode;
@@ -2452,10 +2519,13 @@ export function createCutoutPreviewContext(
       const scaledShadow: CutoutDropShadowOptions | undefined = rawShadow
         ? {
             enabled: rawShadow.enabled,
+            style: rawShadow.style,
             opacity: rawShadow.opacity,
             blur: scaleFeatherForProxy(rawShadow.blur, outScale),
             offsetX: rawShadow.offsetX * outScale,
             offsetY: rawShadow.offsetY * outScale,
+            elevation: rawShadow.elevation !== undefined ? rawShadow.elevation * outScale : undefined,
+            spread: rawShadow.spread !== undefined ? rawShadow.spread * outScale : undefined,
             color: rawShadow.color
           }
         : undefined;
@@ -2700,8 +2770,31 @@ export function createCutoutPreviewContext(
 }
 
 /**
- * Generates an offset, blurred single-channel [0..255] drop shadow alpha buffer into caller-supplied `outAlpha`
- * without per-frame allocations when `scratch.blurTmp` and `scratch.blurDst` are provided.
+ * Bilinearly samples a single-channel [0..255] alpha matte at floating-point coordinates.
+ */
+function sampleMatteBilinear(matte: Uint8ClampedArray, w: number, h: number, fx: number, fy: number): number {
+  if (fx < -0.5 || fx > w - 0.5 || fy < -0.5 || fy > h - 0.5) return 0;
+  const cx = Math.max(0, Math.min(w - 1, fx));
+  const cy = Math.max(0, Math.min(h - 1, fy));
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
+  const x1 = x0 + 1 < w ? x0 + 1 : x0;
+  const y1 = y0 + 1 < h ? y0 + 1 : y0;
+  const tx = cx - x0;
+  const ty = cy - y0;
+  const row0 = y0 * w;
+  const row1 = y1 * w;
+  const a00 = matte[row0 + x0];
+  const a10 = matte[row0 + x1];
+  const a01 = matte[row1 + x0];
+  const a11 = matte[row1 + x1];
+  return (a00 * (1 - tx) + a10 * tx) * (1 - ty) + (a01 * (1 - tx) + a11 * tx) * ty;
+}
+
+/**
+ * Generates an offset, blurred single-channel [0..255] drop shadow or grounded floor shadow alpha buffer
+ * into caller-supplied `outAlpha` without per-frame allocations when `scratch.blurTmp` and `scratch.blurDst`
+ * are provided.
  */
 export function createDropShadowAlphaInto(
   matte: Uint8ClampedArray,
@@ -2718,30 +2811,204 @@ export function createDropShadowAlphaInto(
     return outAlpha;
   }
 
-  const ox = Math.round(shadow.offsetX);
-  const oy = Math.round(shadow.offsetY);
+  const style: CutoutDropShadowStyle = shadow.style ?? "drop";
 
-  for (let y = 0; y < h; y++) {
-    const sy = y - oy;
-    if (sy < 0 || sy >= h) continue;
+  if (style === "drop") {
+    const ox = Math.round(shadow.offsetX);
+    const oy = Math.round(shadow.offsetY);
+
+    for (let y = 0; y < h; y++) {
+      const sy = y - oy;
+      if (sy < 0 || sy >= h) continue;
+      const dstRow = y * w;
+      const srcRow = sy * w;
+      for (let x = 0; x < w; x++) {
+        const sx = x - ox;
+        if (sx < 0 || sx >= w) continue;
+        outAlpha[dstRow + x] = matte[srcRow + sx];
+      }
+    }
+
+    const blurPx = Math.max(0, shadow.blur);
+    if (blurPx > 0) {
+      const passRadius = Math.max(1, Math.round(blurPx * 0.65));
+      const tmp =
+        scratch?.blurTmp && scratch.blurTmp.length >= total ? scratch.blurTmp : new Uint8ClampedArray(total);
+      const pass1 =
+        scratch?.blurDst && scratch.blurDst.length >= total ? scratch.blurDst : new Uint8ClampedArray(total);
+      boxBlurAlphaInto(outAlpha, tmp, pass1, w, h, passRadius);
+      boxBlurAlphaInto(pass1, tmp, outAlpha, w, h, passRadius);
+    }
+
+    if (opacityScale < 1) {
+      for (let i = 0; i < total; i++) {
+        outAlpha[i] = Math.round(outAlpha[i] * opacityScale);
+      }
+    }
+
+    return outAlpha;
+  }
+
+  // Grounded floor shadow presets: "soft" | "hard" | "floating"
+  const bounds = computeMatteBounds(matte, w, h, 1);
+  if (!bounds) {
+    return outAlpha;
+  }
+
+  const minX = bounds.x;
+  const minY = bounds.y;
+  const maxX = bounds.x + bounds.width - 1;
+  const maxY = bounds.y + bounds.height - 1;
+  const subjW = bounds.width;
+  const subjH = bounds.height;
+  const cx = minX + (subjW - 1) * 0.5;
+  const halfW = Math.max(0.5, subjW * 0.5);
+
+  const blurPx = Math.max(0, Number.isFinite(shadow.blur) ? shadow.blur : 0);
+  const spreadPx = Number.isFinite(shadow.spread) ? shadow.spread! : 0;
+  const rawElevation = Number.isFinite(shadow.elevation)
+    ? Math.max(0, shadow.elevation!)
+    : style === "floating"
+      ? Math.max(2, subjH * 0.14)
+      : 0;
+  const ox = Number.isFinite(shadow.offsetX) ? shadow.offsetX : 0;
+  const oy = Number.isFinite(shadow.offsetY) ? shadow.offsetY : 0;
+
+  let floorScaleY: number;
+  let floorWeight: number;
+  let contactWeight: number;
+  let floorBlurScale: number;
+  let contactBlurScale: number;
+  let effectiveSpread = spreadPx;
+  let effectiveBlur = blurPx;
+
+  if (style === "hard") {
+    floorScaleY = 0.16;
+    floorWeight = 0.82;
+    contactWeight = 0.9;
+    floorBlurScale = 0.42;
+    contactBlurScale = 0.14;
+  } else if (style === "floating") {
+    floorScaleY = 0.22;
+    floorWeight = 0.98;
+    const contactFadeDist = Math.max(4, subjH * 0.06);
+    contactWeight = rawElevation < contactFadeDist ? 0.45 * (1 - rawElevation / contactFadeDist) : 0;
+    floorBlurScale = 0.68;
+    contactBlurScale = 0.22;
+    effectiveSpread = spreadPx - rawElevation * 0.14;
+    effectiveBlur = blurPx > 0 ? blurPx + rawElevation * 0.12 : 0;
+  } else {
+    // "soft"
+    floorScaleY = 0.26;
+    floorWeight = 0.68;
+    contactWeight = 0.78;
+    floorBlurScale = 0.65;
+    contactBlurScale = 0.2;
+  }
+
+  const floorCenterY = maxY + rawElevation + oy;
+  const projHalfH = Math.max(1, subjH * floorScaleY * 0.5 + Math.max(0, effectiveSpread * 0.22));
+  const targetHalfW = Math.max(Math.max(1, halfW * 0.3), halfW + effectiveSpread);
+  const invTargetHalfW = halfW / targetHalfW;
+  const floorTopY = floorCenterY - projHalfH;
+  const invProjH = 1 / (2 * projHalfH);
+
+  const yStart = Math.max(0, Math.floor(floorTopY));
+  const yEnd = Math.min(h - 1, Math.ceil(floorCenterY + projHalfH));
+  const xStart = Math.max(0, Math.floor(cx + ox - targetHalfW - 1));
+  const xEnd = Math.min(w - 1, Math.ceil(cx + ox + targetHalfW + 1));
+
+  // Stage A: Vertically foreshortened matte-base floor projection -> outAlpha
+  for (let y = yStart; y <= yEnd; y++) {
+    const v = (y - floorTopY) * invProjH;
+    if (v < 0 || v > 1) continue;
+    // Smooth elliptical falloff along the ground-plane depth axis (peaks at center)
+    const dv = 2 * v - 1;
+    const depthSq = 1 - dv * dv;
+    if (depthSq <= 0) continue;
+    const depthFalloff = Math.sqrt(depthSq);
+    const sy = minY + v * Math.max(0, subjH - 1);
     const dstRow = y * w;
-    const srcRow = sy * w;
-    for (let x = 0; x < w; x++) {
-      const sx = x - ox;
-      if (sx < 0 || sx >= w) continue;
-      outAlpha[dstRow + x] = matte[srcRow + sx];
+    for (let x = xStart; x <= xEnd; x++) {
+      const sx = cx + (x - ox - cx) * invTargetHalfW;
+      if (sx < minX - 1 || sx > maxX + 1) continue;
+      const sample = sampleMatteBilinear(matte, w, h, sx, sy);
+      if (sample > 0) {
+        outAlpha[dstRow + x] = Math.round(sample * depthFalloff * floorWeight);
+      }
     }
   }
 
-  const blurPx = Math.max(0, shadow.blur);
-  if (blurPx > 0) {
-    const passRadius = Math.max(1, Math.round(blurPx * 0.65));
-    const tmp =
-      scratch?.blurTmp && scratch.blurTmp.length >= total ? scratch.blurTmp : new Uint8ClampedArray(total);
-    const pass1 =
-      scratch?.blurDst && scratch.blurDst.length >= total ? scratch.blurDst : new Uint8ClampedArray(total);
-    boxBlurAlphaInto(outAlpha, tmp, pass1, w, h, passRadius);
-    boxBlurAlphaInto(pass1, tmp, outAlpha, w, h, passRadius);
+  const floorBlurRadius = effectiveBlur > 0 ? Math.max(1, Math.round(effectiveBlur * floorBlurScale)) : 0;
+  const contactBlurRadius =
+    contactWeight > 0 && blurPx > 0 ? Math.max(1, Math.round(blurPx * contactBlurScale)) : 0;
+
+  let tmp: Uint8ClampedArray | null = null;
+  let pass1: Uint8ClampedArray | null = null;
+
+  if (floorBlurRadius > 0 || contactBlurRadius > 0) {
+    tmp = scratch?.blurTmp && scratch.blurTmp.length >= total ? scratch.blurTmp : new Uint8ClampedArray(total);
+  }
+  if (floorBlurRadius > 0 || contactWeight > 0) {
+    pass1 = scratch?.blurDst && scratch.blurDst.length >= total ? scratch.blurDst : new Uint8ClampedArray(total);
+  }
+
+  if (floorBlurRadius > 0 && tmp && pass1) {
+    boxBlurAlphaInto(outAlpha, tmp, pass1, w, h, floorBlurRadius);
+    boxBlurAlphaInto(pass1, tmp, outAlpha, w, h, floorBlurRadius);
+  }
+
+  // Stage B: Tight contact-occlusion band along the subject base -> pass1 (zero extra buffers)
+  if (contactWeight > 0 && pass1) {
+    pass1.fill(0, 0, total);
+    const contactSliceRows = Math.max(1, Math.min(subjH, Math.round(subjH * 0.14)));
+    const sliceStartY = Math.max(minY, maxY - contactSliceRows + 1);
+    const contactHalfH = Math.max(1, subjH * (style === "hard" ? 0.022 : 0.032));
+    const contactCenterY = maxY + oy;
+    const cYStart = Math.max(0, Math.floor(contactCenterY - contactHalfH));
+    const cYEnd = Math.min(h - 1, Math.ceil(contactCenterY + contactHalfH));
+    const cXStart = Math.max(0, Math.floor(minX + ox));
+    const cXEnd = Math.min(w - 1, Math.ceil(maxX + ox));
+
+    for (let x = cXStart; x <= cXEnd; x++) {
+      const sx = Math.round(x - ox);
+      if (sx < minX || sx > maxX) continue;
+      let baseAlpha = 0;
+      for (let sy = sliceStartY; sy <= maxY; sy++) {
+        const a = matte[sy * w + sx];
+        if (a > 0) {
+          const proximity = 0.45 + 0.55 * (1 - (maxY - sy) / contactSliceRows);
+          const weighted = a * proximity;
+          if (weighted > baseAlpha) baseAlpha = weighted;
+        }
+      }
+      if (baseAlpha <= 0) continue;
+      for (let y = cYStart; y <= cYEnd; y++) {
+        const dyNorm = (y - contactCenterY) / (contactHalfH + 0.5);
+        const vFalloff = Math.max(0, 1 - dyNorm * dyNorm);
+        if (vFalloff <= 0) continue;
+        const val = Math.round(baseAlpha * vFalloff * contactWeight);
+        if (val > pass1[y * w + x]) {
+          pass1[y * w + x] = val;
+        }
+      }
+    }
+
+    if (contactBlurRadius > 0 && tmp) {
+      // boxBlurAlphaInto reads pass1 -> tmp -> pass1 safely in-place without touching outAlpha
+      boxBlurAlphaInto(pass1, tmp, pass1, w, h, contactBlurRadius);
+      boxBlurAlphaInto(pass1, tmp, pass1, w, h, contactBlurRadius);
+    }
+
+    // Combine floor projection (outAlpha) and contact occlusion (pass1) with screen/Porter-Duff alpha union
+    for (let i = 0; i < total; i++) {
+      const fa = outAlpha[i];
+      const ca = pass1[i];
+      if (fa === 0 && ca === 0) continue;
+      const combined = fa + ca - (fa * ca) * INV_255;
+      outAlpha[i] = Math.round(combined * opacityScale);
+    }
+    return outAlpha;
   }
 
   if (opacityScale < 1) {

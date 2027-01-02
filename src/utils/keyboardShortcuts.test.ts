@@ -17,10 +17,12 @@ import {
   isInteractiveSpaceTarget,
   loadSingleKeyShortcutMode,
   matchesCharacterShortcutMode,
+  OVERLAY_SCALE_STEP_PERCENT,
   resolveBeforeAfterShortcut,
   resolveBrushShortcut,
   resolveCropShortcut,
   resolveHelpShortcut,
+  resolveOverlayKeyboardAction,
   resolveToolShortcut,
   resolveUndoRedoAction,
   resolveZoomShortcut,
@@ -1224,5 +1226,40 @@ describe("resolveCropShortcut", () => {
     expect(resolveCropShortcut({ key: "O", altKey: true, shiftKey: true }, "off")).toBeNull();
     expect(resolveCropShortcut({ key: "o", ctrlKey: true }, "off")).toBe("toggle-guide");
     expect(resolveCropShortcut({ key: "o", metaKey: true }, "off")).toBe("toggle-guide");
+  });
+});
+
+describe("resolveOverlayKeyboardAction", () => {
+  it("resolves arrow nudging (1px / 10px with Shift), +/- scaling, and Delete/Backspace removal", () => {
+    const buttonEl = createMockElement({ tagName: "BUTTON" });
+
+    expect(resolveOverlayKeyboardAction({ key: "ArrowLeft" }, buttonEl)).toEqual({ type: "nudge", dx: -1, dy: 0 });
+    expect(resolveOverlayKeyboardAction({ key: "ArrowRight", shiftKey: true }, buttonEl)).toEqual({ type: "nudge", dx: 10, dy: 0 });
+    expect(resolveOverlayKeyboardAction({ key: "ArrowUp" }, buttonEl)).toEqual({ type: "nudge", dx: 0, dy: -1 });
+    expect(resolveOverlayKeyboardAction({ key: "ArrowDown", shiftKey: true }, buttonEl)).toEqual({ type: "nudge", dx: 0, dy: 10 });
+
+    expect(resolveOverlayKeyboardAction({ key: "+" }, buttonEl)).toEqual({ type: "scale", deltaPercent: OVERLAY_SCALE_STEP_PERCENT });
+    expect(resolveOverlayKeyboardAction({ key: "=" }, buttonEl)).toEqual({ type: "scale", deltaPercent: OVERLAY_SCALE_STEP_PERCENT });
+    expect(resolveOverlayKeyboardAction({ key: "-" }, buttonEl)).toEqual({ type: "scale", deltaPercent: -OVERLAY_SCALE_STEP_PERCENT });
+    expect(resolveOverlayKeyboardAction({ key: "Delete" }, buttonEl)).toEqual({ type: "delete" });
+    expect(resolveOverlayKeyboardAction({ key: "Backspace" }, buttonEl)).toEqual({ type: "delete" });
+  });
+
+  it("guards against editable targets (inputs, sliders, textareas, selects) and modifier keys", () => {
+    const inputEl = createMockElement({ tagName: "INPUT" });
+    const textareaEl = createMockElement({ tagName: "TEXTAREA" });
+    const selectEl = createMockElement({ tagName: "SELECT" });
+    const editableDiv = createMockElement({ tagName: "DIV", isContentEditable: true });
+    const buttonEl = createMockElement({ tagName: "BUTTON" });
+
+    expect(resolveOverlayKeyboardAction({ key: "ArrowLeft" }, inputEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "+" }, inputEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "-" }, textareaEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "Backspace" }, selectEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "Delete" }, editableDiv)).toBeNull();
+
+    expect(resolveOverlayKeyboardAction({ key: "ArrowLeft", ctrlKey: true }, buttonEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "+", metaKey: true }, buttonEl)).toBeNull();
+    expect(resolveOverlayKeyboardAction({ key: "Delete", altKey: true }, buttonEl)).toBeNull();
   });
 });
