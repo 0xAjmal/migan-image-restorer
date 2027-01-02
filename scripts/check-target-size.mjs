@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 const MIN_TARGET_PX = 24;
 const COARSE_MIN_TARGET_PX = 28;
@@ -305,10 +304,9 @@ export function checkTargetSizes(cssSource, options = {}) {
   };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename;
 if (isMain) {
-  const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const cssPath = path.resolve(__dirname, "../src/style.css");
+  const cssPath = path.resolve(import.meta.dirname, "../src/style.css");
   const cssSource = fs.readFileSync(cssPath, "utf8");
   const result = checkTargetSizes(cssSource);
 
