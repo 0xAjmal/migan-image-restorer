@@ -545,7 +545,7 @@ import {
   type SingleKeyShortcutMode,
   type UndoRedoDirection
 } from "./utils/keyboardShortcuts";
-import { extractRoiClusters, type Rect } from "./utils/maskRoi";
+import { extractRoiClusters, resolveInpaintTransferDimensions, type Rect } from "./utils/maskRoi";
 import {
   clearAllCachedModels,
   deleteCachedModel,
@@ -12345,71 +12345,75 @@ export default function App() {
                 `AI Fill failed: ${detail}. Try Auto-crop or Transparent edge mode, or switch to WASM.`
             },
             async () => {
-              const warpedFilled = document.createElement("canvas");
-              warpedFilled.width = warped.width;
-              warpedFilled.height = warped.height;
-              const wfCtx = warpedFilled.getContext("2d", { willReadFrequently: true })!;
-              wfCtx.drawImage(warped, 0, 0);
-              const wfData = wfCtx.getImageData(0, 0, warpedFilled.width, warpedFilled.height);
-              fillTransparentForInpaint(wfData, "edge");
-              wfCtx.putImageData(wfData, 0, 0);
-
               for (let i = 0; i < clusters.length; i++) {
                 if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
                 const { roi, inferW, inferH } = clusters[i];
+                const { width: txW, height: txH } = resolveInpaintTransferDimensions("lama", inferW, inferH);
                 setMessage(`AI filling exposed corners (${i + 1} / ${clusters.length})…`);
 
-                const roiImgCanvas = document.createElement("canvas");
-                roiImgCanvas.width = inferW;
-                roiImgCanvas.height = inferH;
-                const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
-                roiImgCtx.drawImage(warpedFilled, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+                let roiImgCanvas: HTMLCanvasElement | null = null;
+                let roiMaskCanvas: HTMLCanvasElement | null = null;
+                let rawRoi: HTMLCanvasElement | null = null;
+                let roiScaled: HTMLCanvasElement | null = null;
+                try {
+                  roiImgCanvas = document.createElement("canvas");
+                  roiImgCanvas.width = txW;
+                  roiImgCanvas.height = txH;
+                  const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
+                  roiImgCtx.drawImage(warped, roi.x, roi.y, roi.w, roi.h, 0, 0, txW, txH);
 
-                const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
+                  const roiImgData = roiImgCtx.getImageData(0, 0, txW, txH);
+                  fillTransparentForInpaint(roiImgData, "edge");
 
-                const roiMaskCanvas = document.createElement("canvas");
-                roiMaskCanvas.width = inferW;
-                roiMaskCanvas.height = inferH;
-                const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
-                rmCtx.imageSmoothingEnabled = false;
-                rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+                  roiMaskCanvas = document.createElement("canvas");
+                  roiMaskCanvas.width = txW;
+                  roiMaskCanvas.height = txH;
+                  const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+                  rmCtx.imageSmoothingEnabled = false;
+                  rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, txW, txH);
 
-                const imgBuf = roiImgData.data.buffer;
-                const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
+                  const imgBuf = roiImgData.data.buffer;
+                  const maskBuf = rmCtx.getImageData(0, 0, txW, txH).data.buffer;
 
-                const res = await runWorkerTask(
-                  { type: "run", ortPath, engine, modelKey: "lama", width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
-                  [imgBuf, maskBuf]
-                );
-                if (docIdRef.current !== activeDocId) return;
+                  const res = await runWorkerTask(
+                    { type: "run", ortPath, engine, modelKey: "lama", width: txW, height: txH, imageRgba: imgBuf, maskRgba: maskBuf },
+                    [imgBuf, maskBuf]
+                  );
+                  if (docIdRef.current !== activeDocId) return;
 
-                const rawRoi = document.createElement("canvas");
-                rawRoi.width = res.width;
-                rawRoi.height = res.height;
-                rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(
-                  new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
-                  0,
-                  0
-                );
+                  rawRoi = document.createElement("canvas");
+                  rawRoi.width = res.width;
+                  rawRoi.height = res.height;
+                  rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(
+                    new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+                    0,
+                    0
+                  );
 
-                const roiScaled = document.createElement("canvas");
-                roiScaled.width = roi.w;
-                roiScaled.height = roi.h;
-                roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
+                  roiScaled = document.createElement("canvas");
+                  roiScaled.width = roi.w;
+                  roiScaled.height = roi.h;
+                  roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
 
-                const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
-                const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
-                const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
+                  const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
+                  const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
+                  const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
 
-                for (let p = 0; p < origRoi.data.length; p += 4) {
-                  if (rawMaskRoi.data[p] < 128) {
-                    origRoi.data[p] = repRoi.data[p];
-                    origRoi.data[p + 1] = repRoi.data[p + 1];
-                    origRoi.data[p + 2] = repRoi.data[p + 2];
-                    origRoi.data[p + 3] = 255;
+                  for (let p = 0; p < origRoi.data.length; p += 4) {
+                    if (rawMaskRoi.data[p] < 128) {
+                      origRoi.data[p] = repRoi.data[p];
+                      origRoi.data[p + 1] = repRoi.data[p + 1];
+                      origRoi.data[p + 2] = repRoi.data[p + 2];
+                      origRoi.data[p + 3] = 255;
+                    }
                   }
+                  outCtx.putImageData(origRoi, roi.x, roi.y);
+                } finally {
+                  releaseCanvas(roiImgCanvas);
+                  releaseCanvas(roiMaskCanvas);
+                  releaseCanvas(rawRoi);
+                  releaseCanvas(roiScaled);
                 }
-                outCtx.putImageData(origRoi, roi.x, roi.y);
               }
               succeeded = true;
             }
@@ -14500,22 +14504,6 @@ export default function App() {
     const outCtx = outCanvas.getContext("2d", { willReadFrequently: true })!;
     outCtx.drawImage(image, 0, 0);
 
-    // Pre-fill transparent expanded borders across the full image BEFORE any ROI/tile
-    // downscale so anti-aliased transparent black never bleeds into edges and empty
-    // tiles never feed all-zero (0,0,0,0) black into the inpainting model.
-    let inpaintSource: HTMLCanvasElement = image;
-    if (isOutpaint) {
-      const filledCanvas = document.createElement("canvas");
-      filledCanvas.width = image.width;
-      filledCanvas.height = image.height;
-      const filledCtx = filledCanvas.getContext("2d", { willReadFrequently: true })!;
-      filledCtx.drawImage(image, 0, 0);
-      const fullImgData = filledCtx.getImageData(0, 0, filledCanvas.width, filledCanvas.height);
-      fillTransparentForInpaint(fullImgData, expandBg, expandSolid);
-      filledCtx.putImageData(fullImgData, 0, 0);
-      inpaintSource = filledCanvas;
-    }
-
     const ortPath = new URL("ort/", window.location.href).href;
 
     await runSingleImageInference(
@@ -14531,69 +14519,82 @@ export default function App() {
         for (let i = 0; i < clusters.length; i++) {
           if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
           const { roi, writeRect, inferW, inferH, downscaled } = clusters[i];
+          const { width: txW, height: txH } = resolveInpaintTransferDimensions(inpaintModelKey, inferW, inferH);
+          const effectiveDownscaled = downscaled || txW < roi.w || txH < roi.h;
           setMessage(
-            `${isOutpaint ? "Outpainting" : "Restoring"} region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`
+            `${isOutpaint ? "Outpainting" : "Restoring"} region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${effectiveDownscaled ? ` → ${txW}×${txH} budget` : ""})…`
           );
 
-          const roiImgCanvas = document.createElement("canvas");
-          roiImgCanvas.width = inferW;
-          roiImgCanvas.height = inferH;
-          const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
-          roiImgCtx.drawImage(inpaintSource, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+          let roiImgCanvas: HTMLCanvasElement | null = null;
+          let roiMaskCanvas: HTMLCanvasElement | null = null;
+          let rawRoi: HTMLCanvasElement | null = null;
+          let roiScaled: HTMLCanvasElement | null = null;
+          let featherMaskCanvas: HTMLCanvasElement | null = null;
+          try {
+            roiImgCanvas = document.createElement("canvas");
+            roiImgCanvas.width = txW;
+            roiImgCanvas.height = txH;
+            const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
+            roiImgCtx.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, txW, txH);
 
-          const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
-          if (!isOutpaint) {
+            const roiImgData = roiImgCtx.getImageData(0, 0, txW, txH);
             fillTransparentForInpaint(roiImgData, expandBg, expandSolid);
+
+            roiMaskCanvas = document.createElement("canvas");
+            roiMaskCanvas.width = txW;
+            roiMaskCanvas.height = txH;
+            const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+            rmCtx.imageSmoothingEnabled = false;
+            rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, txW, txH);
+
+            const imgBuf = roiImgData.data.buffer;
+            const maskBuf = rmCtx.getImageData(0, 0, txW, txH).data.buffer;
+
+            const res = await runWorkerTask(
+              { type: "run", ortPath, engine: activeEngine, modelKey: inpaintModelKey, width: txW, height: txH, imageRgba: imgBuf, maskRgba: maskBuf },
+              [imgBuf, maskBuf]
+            );
+            if (docIdRef.current !== activeDocId) return;
+
+            rawRoi = document.createElement("canvas");
+            rawRoi.width = res.width;
+            rawRoi.height = res.height;
+            rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+
+            roiScaled = document.createElement("canvas");
+            roiScaled.width = roi.w;
+            roiScaled.height = roi.h;
+            roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
+
+            featherMaskCanvas = document.createElement("canvas");
+            featherMaskCanvas.width = roi.w;
+            featherMaskCanvas.height = roi.h;
+            const fmCtx = featherMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+            if (featherPx > 0) fmCtx.filter = `blur(${featherPx}px)`;
+            fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
+            fmCtx.filter = "none";
+
+            const target = writeRect ?? roi;
+            const localX = target.x - roi.x;
+            const localY = target.y - roi.y;
+
+            const origRoi = outCtx.getImageData(target.x, target.y, target.w, target.h);
+            const repRoi = roiScaled.getContext("2d")!.getImageData(localX, localY, target.w, target.h);
+            const rawMaskRoi = mask.getContext("2d")!.getImageData(target.x, target.y, target.w, target.h);
+            const maskRoi = fmCtx.getImageData(localX, localY, target.w, target.h);
+            // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
+            for (let p = 0; p < maskRoi.data.length; p += 4) {
+              if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
+            }
+            const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
+            outCtx.putImageData(new ImageData(blended, target.w, target.h), target.x, target.y);
+          } finally {
+            releaseCanvas(roiImgCanvas);
+            releaseCanvas(roiMaskCanvas);
+            releaseCanvas(rawRoi);
+            releaseCanvas(roiScaled);
+            releaseCanvas(featherMaskCanvas);
           }
-
-          const roiMaskCanvas = document.createElement("canvas");
-          roiMaskCanvas.width = inferW;
-          roiMaskCanvas.height = inferH;
-          const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
-          rmCtx.imageSmoothingEnabled = false;
-          rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
-
-          const imgBuf = roiImgData.data.buffer;
-          const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
-
-          const res = await runWorkerTask(
-            { type: "run", ortPath, engine: activeEngine, modelKey: inpaintModelKey, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
-            [imgBuf, maskBuf]
-          );
-          if (docIdRef.current !== activeDocId) return;
-
-          const rawRoi = document.createElement("canvas");
-          rawRoi.width = res.width;
-          rawRoi.height = res.height;
-          rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-
-          const roiScaled = document.createElement("canvas");
-          roiScaled.width = roi.w;
-          roiScaled.height = roi.h;
-          roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
-
-          const featherMaskCanvas = document.createElement("canvas");
-          featherMaskCanvas.width = roi.w;
-          featherMaskCanvas.height = roi.h;
-          const fmCtx = featherMaskCanvas.getContext("2d", { willReadFrequently: true })!;
-          if (featherPx > 0) fmCtx.filter = `blur(${featherPx}px)`;
-          fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
-          fmCtx.filter = "none";
-
-          const target = writeRect ?? roi;
-          const localX = target.x - roi.x;
-          const localY = target.y - roi.y;
-
-          const origRoi = outCtx.getImageData(target.x, target.y, target.w, target.h);
-          const repRoi = roiScaled.getContext("2d")!.getImageData(localX, localY, target.w, target.h);
-          const rawMaskRoi = mask.getContext("2d")!.getImageData(target.x, target.y, target.w, target.h);
-          const maskRoi = fmCtx.getImageData(localX, localY, target.w, target.h);
-          // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
-          for (let p = 0; p < maskRoi.data.length; p += 4) {
-            if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
-          }
-          const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
-          outCtx.putImageData(new ImageData(blended, target.w, target.h), target.x, target.y);
         }
 
         if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
