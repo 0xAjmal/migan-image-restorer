@@ -17386,6 +17386,7 @@ export default function App() {
           >
             <GenerateWorkspace
               defaultEngine={engine}
+              webGpuSupported={webGpuSupported}
               refreshToken={generateCacheRefreshToken}
               externalBusy={anyBusy}
               onDownloadModel={downloadModel}
