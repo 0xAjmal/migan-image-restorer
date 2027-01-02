@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef } from "react";
 import type { WorkspaceTab } from "../types/document";
+import { resolveReturnFocusTarget, trapFocusOnTab } from "../utils/focusTrap";
 import {
   getWorkspaceTabLabel,
   type ActiveWorkspaceDraft,
@@ -14,9 +15,6 @@ interface DraftSwitchModalProps {
   onDiscardAndSwitch: () => void;
   onApplyAndSwitch: () => void;
 }
-
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function DraftSwitchModal({
   draft,
@@ -59,9 +57,7 @@ export function DraftSwitchModal({
     initialFocus?.focus();
 
     return () => {
-      if (previouslyFocused && document.contains(previouslyFocused)) {
-        previouslyFocused.focus();
-      }
+      resolveReturnFocusTarget(previouslyFocused)?.focus();
     };
   }, [draft.canApply]);
 
@@ -91,28 +87,7 @@ export function DraftSwitchModal({
       }
 
       if (e.key === "Tab") {
-        const dialog = dialogRef.current;
-        if (!dialog) return;
-        const focusables = Array.from(
-          dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
-        );
-        if (focusables.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement;
-
-        if (e.shiftKey) {
-          if (active === first || !dialog.contains(active)) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (active === last || !dialog.contains(active)) {
-          e.preventDefault();
-          first.focus();
-        }
+        trapFocusOnTab(e, dialogRef.current);
       }
     };
 

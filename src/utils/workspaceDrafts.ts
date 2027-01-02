@@ -11,7 +11,7 @@ export type WorkspaceDraftKind =
   | "annotate"
   | "redact"
   | "overlay"
-  | "adjustments"
+  | "color"
   | "editMask";
 
 export type DraftComparisonSource = "restore" | "expand" | "enhance" | "cutout" | null;
@@ -51,6 +51,7 @@ export interface WorkspaceDraftInspectionInput {
   hasSegmentDraft?: boolean;
   canApplySegmentDraft?: boolean;
   hasColorAdjustments?: boolean;
+  modifiedAdjustmentCount?: number;
   hasEditMask?: boolean;
   context?: DraftGuardContext;
 }
@@ -231,16 +232,24 @@ export function inspectWorkspaceDraft(
     };
   }
 
-  if (input.hasColorAdjustments) {
+  const modifiedAdjustmentCount = input.modifiedAdjustmentCount ?? 0;
+  const hasColorAdjustments = Boolean(input.hasColorAdjustments) || modifiedAdjustmentCount > 0;
+  if ((input.workspace === "edit" || context === "restore") && hasColorAdjustments) {
+    const summary =
+      modifiedAdjustmentCount === 1
+        ? "You have 1 uncommitted color adjustment."
+        : modifiedAdjustmentCount > 1
+        ? `You have ${modifiedAdjustmentCount} uncommitted color adjustments.`
+        : "You have uncommitted Color & Tone adjustments.";
     return {
-      kind: "adjustments",
+      kind: "color",
       title: "Uncommitted Color & Tone edits",
-      description: `You have unapplied Color & Tone slider adjustments on the canvas. Apply them to document history or discard them ${actionPhrase}.`,
+      description: `${summary} Apply or discard ${actionPhrase}.`,
       canApply: true
     };
   }
 
-  if (input.hasEditMask) {
+  if ((input.workspace === "edit" || context === "restore") && input.hasEditMask) {
     return {
       kind: "editMask",
       title: "Unapplied Edit local mask",

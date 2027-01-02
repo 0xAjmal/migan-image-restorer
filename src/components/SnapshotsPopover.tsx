@@ -9,6 +9,7 @@ import {
   estimateSnapshotsBytes,
   formatRelativeTime
 } from "../utils/sessionStorage";
+import { usePopoverDismiss } from "../utils/usePopoverDismiss";
 
 export function formatSnapshotStorageMb(bytes: number): string {
   if (bytes <= 0) return "0 MB";
@@ -153,34 +154,30 @@ export function SnapshotsPopover({
     }
   }, [renamingId]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        onOpenChange(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopPropagation();
-      const action = resolveSnapshotsEscapeAction({ creating, renamingId });
-      if (action === "cancel-create") {
-        setCreating(false);
-      } else if (action === "cancel-rename") {
-        setRenamingId(null);
-      } else {
-        onOpenChange(false);
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [open, creating, renamingId, onOpenChange]);
+  const dismissPopover = useCallback(() => {
+    onOpenChange(false);
+  }, [onOpenChange]);
+
+  const handleBeforeEscape = useCallback(() => {
+    const action = resolveSnapshotsEscapeAction({ creating, renamingId });
+    if (action === "cancel-create") {
+      setCreating(false);
+      return true;
+    }
+    if (action === "cancel-rename") {
+      setRenamingId(null);
+      return true;
+    }
+    return false;
+  }, [creating, renamingId]);
+
+  usePopoverDismiss({
+    open,
+    containerRef: wrapRef,
+    triggerRef,
+    onDismiss: dismissPopover,
+    onBeforeEscape: handleBeforeEscape
+  });
 
   const sorted = sortSnapshotsReverseChrono(snapshots);
   const atCap = snapshots.length >= MAX_PROJECT_SNAPSHOTS;

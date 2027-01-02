@@ -19,6 +19,7 @@ import {
   drawTextOnCanvas,
   evaluateMonotoneCurve,
   expandCanvasForOutpaint,
+  fillTransparentForInpaint,
   getDefaultAdjustmentValue,
   isDefaultAdjustments,
   MAX_PREVIEW_PROXY_EDGE,
@@ -1422,6 +1423,42 @@ describe("expandCanvasForOutpaint", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("fillTransparentForInpaint ignores semi-transparent black fringes, fills zero-opaque buffers neutral gray, and forces alpha=255", () => {
+    // 4x1 row: [transparent black, alpha=20 dark fringe, opaque red, opaque red]
+    const edgeData = {
+      width: 4,
+      height: 1,
+      data: new Uint8ClampedArray([
+        0, 0, 0, 0,
+        5, 5, 5, 20,
+        220, 40, 20, 255,
+        220, 40, 20, 255
+      ])
+    } as unknown as ImageData;
+    fillTransparentForInpaint(edgeData, "edge");
+    expect(Array.from(edgeData.data.slice(0, 4))).toEqual([220, 40, 20, 255]);
+    expect(Array.from(edgeData.data.slice(4, 8))).toEqual([220, 40, 20, 255]);
+
+    // All-transparent buffer falls back to neutral mid-gray (never all-zero black)
+    const emptyData = {
+      width: 2,
+      height: 1,
+      data: new Uint8ClampedArray([0, 0, 0, 0, 0, 0, 0, 0])
+    } as unknown as ImageData;
+    fillTransparentForInpaint(emptyData, "edge");
+    expect(Array.from(emptyData.data)).toEqual([128, 128, 128, 255, 128, 128, 128, 255]);
+
+    // Solid mode fills semi-transparent pixels and forces alpha=255
+    const solidData = {
+      width: 2,
+      height: 1,
+      data: new Uint8ClampedArray([10, 10, 10, 40, 100, 150, 200, 255])
+    } as unknown as ImageData;
+    fillTransparentForInpaint(solidData, "solid", "#336699");
+    expect(Array.from(solidData.data.slice(0, 4))).toEqual([0x33, 0x66, 0x99, 255]);
+    expect(Array.from(solidData.data.slice(4, 8))).toEqual([100, 150, 200, 255]);
   });
 });
 

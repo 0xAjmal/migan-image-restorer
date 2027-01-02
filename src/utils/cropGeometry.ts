@@ -174,24 +174,6 @@ export function cursorForCropTarget(target: CropHitTarget, dragging = false): st
   }
 }
 
-export function clampCropRect(
-  rect: Rect,
-  imageW: number,
-  imageH: number,
-  minSize: number = MIN_CROP_SIZE
-): Rect {
-  const safeW = Math.max(1, Math.round(imageW));
-  const safeH = Math.max(1, Math.round(imageH));
-  const effMinW = Math.min(minSize, safeW);
-  const effMinH = Math.min(minSize, safeH);
-
-  const w = Math.round(clamp(rect.w, effMinW, safeW));
-  const h = Math.round(clamp(rect.h, effMinH, safeH));
-  const x = Math.round(clamp(rect.x, 0, safeW - w));
-  const y = Math.round(clamp(rect.y, 0, safeH - h));
-  return { x, y, w, h };
-}
-
 function ratioMinDims(ratio: number, effMinW: number, effMinH: number): { minW: number; minH: number } {
   if (ratio >= 1) {
     const minH = effMinH;
