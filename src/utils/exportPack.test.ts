@@ -7,6 +7,7 @@ import {
   EXPORT_PRESETS,
   exportImagePack,
   PRINT_PACK_PRESET_IDS,
+  resolveOrientedPresetDimensions,
   summarizePackTargetNotes,
   type ExportPackProgress,
   type ExportPackVariant
@@ -235,6 +236,78 @@ describe("exportPack helpers", () => {
     expect(shopify).toMatchObject({ w: 2048, h: 2048, aspectLabel: "1:1" });
     expect(ebay).toMatchObject({ w: 1600, h: 1600, aspectLabel: "1:1" });
     expect(depop).toMatchObject({ w: 1080, h: 1080, aspectLabel: "1:1" });
+  });
+
+  it("orients print presets to match landscape sources while keeping portrait, square, id, and digital presets fixed", () => {
+    const print4x6 = EXPORT_PRESETS.find(p => p.id === "print-4x6")!;
+    const printA4 = EXPORT_PRESETS.find(p => p.id === "print-a4")!;
+    const idEuPassport = EXPORT_PRESETS.find(p => p.id === "id-eu-passport")!;
+    const igPortrait = EXPORT_PRESETS.find(p => p.id === "ig-portrait")!;
+    const fullHd = EXPORT_PRESETS.find(p => p.id === "full-hd")!;
+
+    // Landscape source swaps print preset pixel and physical dimensions
+    expect(resolveOrientedPresetDimensions(print4x6, 1600, 1200)).toEqual({
+      w: 1800,
+      h: 1200,
+      physicalWidth: 6,
+      physicalHeight: 4
+    });
+    expect(resolveOrientedPresetDimensions(printA4, 4000, 3000)).toEqual({
+      w: 3508,
+      h: 2480,
+      physicalWidth: 297,
+      physicalHeight: 210
+    });
+
+    // Portrait source keeps print presets in portrait orientation
+    expect(resolveOrientedPresetDimensions(print4x6, 1200, 1600)).toEqual({
+      w: 1200,
+      h: 1800,
+      physicalWidth: 4,
+      physicalHeight: 6
+    });
+    expect(resolveOrientedPresetDimensions(printA4, 2000, 3000)).toEqual({
+      w: 2480,
+      h: 3508,
+      physicalWidth: 210,
+      physicalHeight: 297
+    });
+
+    // Square source keeps print presets in portrait orientation
+    expect(resolveOrientedPresetDimensions(print4x6, 1200, 1200)).toEqual({
+      w: 1200,
+      h: 1800,
+      physicalWidth: 4,
+      physicalHeight: 6
+    });
+    expect(resolveOrientedPresetDimensions(printA4, 2400, 2400)).toEqual({
+      w: 2480,
+      h: 3508,
+      physicalWidth: 210,
+      physicalHeight: 297
+    });
+
+    // Passport / ID presets always keep fixed portrait orientation even for landscape sources
+    expect(resolveOrientedPresetDimensions(idEuPassport, 1600, 1200)).toEqual({
+      w: 413,
+      h: 531,
+      physicalWidth: 35,
+      physicalHeight: 45
+    });
+
+    // Digital presets always keep fixed orientation regardless of source orientation
+    expect(resolveOrientedPresetDimensions(igPortrait, 1920, 1080)).toEqual({
+      w: 1080,
+      h: 1350,
+      physicalWidth: undefined,
+      physicalHeight: undefined
+    });
+    expect(resolveOrientedPresetDimensions(fullHd, 1080, 1920)).toEqual({
+      w: 1920,
+      h: 1080,
+      physicalWidth: undefined,
+      physicalHeight: undefined
+    });
   });
 
   it("builds deterministic variant filenames with base name, slug, dimensions, and extension", () => {

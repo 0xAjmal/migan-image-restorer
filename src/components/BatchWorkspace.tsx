@@ -58,7 +58,7 @@ import {
   parseDimensionDraft
 } from "../utils/exportValidation";
 import { findMatchingPresetId, sanitizeAdjustments, type ColorPreset } from "../utils/colorPresets";
-import { isNativeRasterFile, isSupportedImageFile } from "../utils/fileImport";
+import { extractDroppedFiles, isNativeRasterFile, isSupportedImageFile } from "../utils/fileImport";
 import { renderImagePreviewUrl } from "../utils/imageDecoder";
 import {
   BATCH_CUTOUT_SUMMARY,
@@ -115,7 +115,10 @@ interface BatchWorkspaceProps {
   zipping: boolean;
   progressPct: number | null;
   etaLabel: string | null;
-  onAddFiles: (files: FileList | File[]) => void;
+  onAddFiles: (
+    files: FileList | File[],
+    options?: { fromDirectory?: boolean; truncated?: boolean; source?: "drop" | "picker" }
+  ) => void;
   onToggleItemIncluded?: (id: string) => void;
   onSetItemsIncluded?: (ids: string[], included: boolean) => void;
   onRemoveSelected?: (ids: string[]) => void;
@@ -137,6 +140,7 @@ interface BatchWorkspaceProps {
   onCancelBatch: () => void;
   onDownloadZip: () => void;
   onOpenFilePicker: () => void;
+  onOpenFolderPicker?: () => void;
   initialShowExportControls?: boolean;
 }
 
@@ -236,6 +240,7 @@ export function BatchWorkspace({
   onCancelBatch,
   onDownloadZip,
   onOpenFilePicker,
+  onOpenFolderPicker,
   initialShowExportControls = false
 }: BatchWorkspaceProps) {
   const [dragOver, setDragOver] = useState(false);
@@ -771,7 +776,7 @@ export function BatchWorkspace({
         aria-label="Batch image queue"
         onDragOver={e => {
           e.preventDefault();
-          if (!running) setDragOver(true);
+          if (!running && !busy) setDragOver(true);
         }}
         onDragLeave={e => {
           if (e.currentTarget === e.target) setDragOver(false);
@@ -779,10 +784,16 @@ export function BatchWorkspace({
         onDrop={e => {
           e.preventDefault();
           setDragOver(false);
-          if (running) return;
-          if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            onAddFiles(e.dataTransfer.files);
-          }
+          if (running || busy) return;
+          void extractDroppedFiles(e.dataTransfer).then(result => {
+            if (result.files.length > 0 || result.fromDirectory) {
+              onAddFiles(result.files, {
+                fromDirectory: result.fromDirectory,
+                truncated: result.truncated,
+                source: "drop"
+              });
+            }
+          });
         }}
       >
         <div className="batch-stage-head">
@@ -910,18 +921,36 @@ export function BatchWorkspace({
 
         <div className="batch-queue-list">
           {items.length === 0 ? (
-            <div
-              className="batch-empty"
-              onClick={onOpenFilePicker}
-              role="button"
-              tabIndex={0}
-              onKeyDown={e => {
-                if (e.key === "Enter" || e.key === " ") onOpenFilePicker();
-              }}
-            >
+            <div className="batch-empty" onClick={onOpenFilePicker}>
               <div className="upload-icon">↥</div>
-              <strong>Drop multiple images here</strong>
-              <span>or click + Add images above · PNG, JPG, WEBP, BMP, RAW, TIFF, SVG</span>
+              <strong>Drop images or folders here</strong>
+              <span>or click + Add images or Add folder above · PNG, JPG, WEBP, BMP, RAW, TIFF, SVG</span>
+              <div className="batch-empty-actions">
+                <button
+                  type="button"
+                  className="subtle batch-empty-action-btn"
+                  disabled={running}
+                  onClick={e => {
+                    e.stopPropagation();
+                    onOpenFilePicker();
+                  }}
+                >
+                  Choose images
+                </button>
+                {onOpenFolderPicker && (
+                  <button
+                    type="button"
+                    className="subtle batch-empty-action-btn"
+                    disabled={running}
+                    onClick={e => {
+                      e.stopPropagation();
+                      onOpenFolderPicker();
+                    }}
+                  >
+                    Choose folder
+                  </button>
+                )}
+              </div>
             </div>
           ) : visibleItems.length === 0 ? (
             <div className="batch-filter-empty" role="status">
