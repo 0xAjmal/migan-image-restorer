@@ -170,6 +170,7 @@ import {
 } from "./utils/collageLayout";
 import {
   OVERLAY_BLEND_MODES,
+  OVERLAY_ROTATION_STEM_PX,
   centerOverlayItem,
   compositeOverlaysSequentially,
   computeOverlayProxyDimensions,
@@ -181,6 +182,7 @@ import {
   moveOverlayItem,
   renderOverlaySelectionHandles,
   renderOverlaysToContext,
+  renderTransformSelectionHandles,
   reorderOverlayItem,
   resetOverlaySize,
   resizeOverlayItem,
@@ -8185,7 +8187,7 @@ export default function App() {
       const nx = topMid.x - center.x;
       const ny = topMid.y - center.y;
       const nLen = Math.hypot(nx, ny) || 1;
-      const stemPx = 26 / Math.max(0.05, renderedScale);
+      const stemPx = OVERLAY_ROTATION_STEM_PX / Math.max(0.05, renderedScale);
       const rotHandle: Point = {
         x: topMid.x + (nx / nLen) * stemPx,
         y: topMid.y + (ny / nLen) * stemPx
@@ -8299,41 +8301,9 @@ export default function App() {
         ctx.restore();
       }
 
-      // Bounding box outline
-      ctx.strokeStyle = "#10b981";
-      ctx.lineWidth = Math.max(1, 1.5 * invScale);
-      ctx.beginPath();
-      ctx.moveTo(corners[0].x, corners[0].y);
-      ctx.lineTo(corners[1].x, corners[1].y);
-      ctx.lineTo(corners[2].x, corners[2].y);
-      ctx.lineTo(corners[3].x, corners[3].y);
-      ctx.closePath();
-      ctx.stroke();
-
-      // Rotation stem + circular handle
-      ctx.beginPath();
-      ctx.moveTo(topMid.x, topMid.y);
-      ctx.lineTo(rotHandle.x, rotHandle.y);
-      ctx.stroke();
-
-      const rotRadius = 5.5 * invScale;
-      ctx.beginPath();
-      ctx.arc(rotHandle.x, rotHandle.y, rotRadius, 0, Math.PI * 2);
-      ctx.fillStyle = "#f4f4f5";
-      ctx.fill();
-      ctx.lineWidth = Math.max(1.2, 2 * invScale);
-      ctx.strokeStyle = "#10b981";
-      ctx.stroke();
-
-      // 4 corner scale handles
-      const handleHalf = 4.5 * invScale;
-      ctx.lineWidth = Math.max(1, 1.5 * invScale);
-      for (const c of corners) {
-        ctx.fillStyle = "#f4f4f5";
-        ctx.strokeStyle = "#10b981";
-        ctx.fillRect(c.x - handleHalf, c.y - handleHalf, handleHalf * 2, handleHalf * 2);
-        ctx.strokeRect(c.x - handleHalf, c.y - handleHalf, handleHalf * 2, handleHalf * 2);
-      }
+      renderTransformSelectionHandles(ctx, { corners, topMid, rotHandle }, renderedScale, {
+        strokeColor: "#10b981"
+      });
     }
 
     ctx.restore();
