@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../utils/sha256";
 import {
+  buildLamaInputTensor,
   classifyWorkerError,
   COLORIZE_MODEL,
   CUTOUT_MODEL,
   ENHANCE_MODELS,
   FACE_DETECT_MODEL,
   FACE_RESTORE_MODEL,
+  LAMA_INPUT_SIZE,
+  LAMA_MODEL,
+  lamaOutputToRgba,
   MIGAN_MODEL,
   SAM_DECODER_MODEL,
   SAM_ENCODER_MODEL,
@@ -3184,5 +3188,243 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
       modelKey: "faceDetect",
       sizeBytes: 256
     });
+  });
+});
+
+describe("LaMa tensor preparation, output conversion, and native 512x512 worker result", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  it("buildLamaInputTensor 1:1 fast path at 512x512 matches bilinear reference within 1 LSB and zeroes masked RGB", () => {
+    const size = LAMA_INPUT_SIZE;
+    const pixels = size * size;
+    const img = new Uint8ClampedArray(pixels * 4);
+    const mask = new Uint8ClampedArray(pixels * 4);
+
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const idx = y * size + x;
+        const p = idx * 4;
+        img[p] = (x * 7 + y * 3) & 255;
+        img[p + 1] = (x * 5 + y * 11) & 255;
+        img[p + 2] = (x * 13 + y * 17) & 255;
+        img[p + 3] = 255;
+        const isHole = (x + y) % 9 === 0;
+        const mv = isHole ? 0 : 255;
+        mask[p] = mv;
+        mask[p + 1] = mv;
+        mask[p + 2] = mv;
+        mask[p + 3] = 255;
+      }
+    }
+
+    const tensor = buildLamaInputTensor(img, mask, size, size, size);
+    expect(tensor.length).toBe(4 * pixels);
+
+    // Compare against bilinear reference formula at scale = 1
+    for (let idx = 0; idx < pixels; idx += 37) {
+      const p = idx * 4;
+      const isHole = mask[p] < 128;
+      expect(tensor[3 * pixels + idx]).toBe(isHole ? 1.0 : 0.0);
+      if (isHole) {
+        expect(tensor[idx]).toBe(0);
+        expect(tensor[pixels + idx]).toBe(0);
+        expect(tensor[2 * pixels + idx]).toBe(0);
+      } else {
+        expect(Math.abs(tensor[idx] * 255 - img[p])).toBeLessThanOrEqual(1e-4);
+        expect(Math.abs(tensor[pixels + idx] * 255 - img[p + 1])).toBeLessThanOrEqual(1e-4);
+        expect(Math.abs(tensor[2 * pixels + idx] * 255 - img[p + 2])).toBeLessThanOrEqual(1e-4);
+      }
+    }
+  });
+
+  it("buildLamaInputTensor bilinear path still resamples non-512 inputs cleanly", () => {
+    const srcW = 300;
+    const srcH = 512;
+    const img = new Uint8ClampedArray(srcW * srcH * 4);
+    const mask = new Uint8ClampedArray(srcW * srcH * 4).fill(255);
+    for (let i = 0; i < srcW * srcH; i++) {
+      img[i * 4] = 102;
+      img[i * 4 + 1] = 153;
+      img[i * 4 + 2] = 204;
+      img[i * 4 + 3] = 255;
+    }
+    const tensor = buildLamaInputTensor(img, mask, srcW, srcH, LAMA_INPUT_SIZE);
+    const plane = LAMA_INPUT_SIZE * LAMA_INPUT_SIZE;
+    expect(tensor.length).toBe(4 * plane);
+    expect(Math.abs(tensor[0] * 255 - 102)).toBeLessThanOrEqual(1);
+    expect(Math.abs(tensor[plane] * 255 - 153)).toBeLessThanOrEqual(1);
+    expect(Math.abs(tensor[2 * plane] * 255 - 204)).toBeLessThanOrEqual(1);
+    expect(tensor[3 * plane]).toBe(0);
+  });
+
+  it("lamaOutputToRgba 1:1 fast path returns exact 512x512 RGBA matching bilinear output within 1 LSB and clamps invalid floats", () => {
+    const size = LAMA_INPUT_SIZE;
+    const plane = size * size;
+    const chw = new Float32Array(3 * plane);
+    for (let idx = 0; idx < plane; idx++) {
+      chw[idx] = (idx % 256) / 255;
+      chw[plane + idx] = ((idx * 3) % 256) / 255;
+      chw[2 * plane + idx] = ((idx * 7) % 256) / 255;
+    }
+    // Inject out-of-range and non-finite edge cases
+    chw[0] = -0.5;
+    chw[plane] = 1.5;
+    chw[2 * plane] = Number.NaN;
+    chw[1] = Number.POSITIVE_INFINITY;
+
+    const rgba = lamaOutputToRgba(chw, size, size, size);
+    expect(rgba.byteLength).toBe(size * size * 4);
+
+    // Check clamped/non-finite edge cases
+    expect(rgba[0]).toBe(0);
+    expect(rgba[1]).toBe(255);
+    expect(rgba[2]).toBe(0);
+    expect(rgba[3]).toBe(255);
+    expect(rgba[4]).toBe(0);
+    expect(rgba[7]).toBe(255);
+
+    // Verify finite interior pixels match exact expected 8-bit values within 1 LSB
+    for (let idx = 2; idx < plane; idx += 53) {
+      const dst = idx * 4;
+      const expR = Math.round(chw[idx] * 255);
+      const expG = Math.round(chw[plane + idx] * 255);
+      const expB = Math.round(chw[2 * plane + idx] * 255);
+      expect(Math.abs(rgba[dst] - expR)).toBeLessThanOrEqual(1);
+      expect(Math.abs(rgba[dst + 1] - expG)).toBeLessThanOrEqual(1);
+      expect(Math.abs(rgba[dst + 2] - expB)).toBeLessThanOrEqual(1);
+      expect(rgba[dst + 3]).toBe(255);
+    }
+  });
+
+  it("handleLamaInpaint posts native 512x512 RGBA (512 * 512 * 4 bytes) without upsampling to request dimensions", async () => {
+    vi.resetModules();
+
+    const lamaRun = vi.fn(async () => {
+      const plane = LAMA_INPUT_SIZE * LAMA_INPUT_SIZE;
+      const data = new Float32Array(3 * plane);
+      data.fill(0.25, 0, plane);
+      data.fill(0.5, plane, 2 * plane);
+      data.fill(0.75, 2 * plane, 3 * plane);
+      return {
+        output: {
+          type: "float32",
+          dims: [1, 3, LAMA_INPUT_SIZE, LAMA_INPUT_SIZE],
+          data,
+          dispose: vi.fn()
+        }
+      };
+    });
+
+    const mockSession = {
+      inputNames: ["input"],
+      outputNames: ["output"],
+      run: lamaRun,
+      release: vi.fn(async () => {})
+    };
+
+    vi.doMock("onnxruntime-web", () => ({
+      env: { wasm: { wasmPaths: "", numThreads: 1, proxy: false } },
+      InferenceSession: { create: vi.fn(async () => mockSession) },
+      Tensor: class {
+        type: string;
+        data: ArrayBufferView;
+        dims: number[];
+        dispose = vi.fn();
+        constructor(type: string, data: ArrayBufferView, dims: number[]) {
+          this.type = type;
+          this.data = data;
+          this.dims = dims;
+        }
+      }
+    }));
+
+    const payload = new Uint8Array(64).fill(1);
+    const cacheStore = new Map<string, Response>([
+      [
+        LAMA_MODEL.url,
+        new Response(payload, {
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(payload.byteLength)
+          }
+        })
+      ]
+    ]);
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => ["migan-model-v2"]),
+      delete: vi.fn(async () => true),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => cacheStore.get(url)?.clone()),
+        put: vi.fn(async () => {}),
+        delete: vi.fn(async () => true)
+      }))
+    });
+    vi.spyOn(crypto.subtle, "digest").mockResolvedValue(hexToBytes(LAMA_MODEL.sha256).buffer);
+
+    const posted: Array<Record<string, unknown>> = [];
+    const workerSelf: {
+      crossOriginIsolated: boolean;
+      postMessage: ReturnType<typeof vi.fn>;
+      onmessage: ((event: MessageEvent) => Promise<void>) | null;
+    } = {
+      crossOriginIsolated: false,
+      postMessage: vi.fn((msg: Record<string, unknown>) => posted.push(msg)),
+      onmessage: null
+    };
+    vi.stubGlobal("self", workerSelf);
+
+    await import("./inpaintWorker");
+
+    // 1) Capped 512x512 request
+    const img512 = new Uint8ClampedArray(512 * 512 * 4).fill(200);
+    const mask512 = new Uint8ClampedArray(512 * 512 * 4).fill(255);
+    await workerSelf.onmessage!({
+      data: {
+        type: "run",
+        requestId: 501,
+        ortPath: "https://example.test/ort/",
+        engine: "wasm",
+        modelKey: "lama",
+        width: 512,
+        height: 512,
+        imageRgba: img512.buffer,
+        maskRgba: mask512.buffer
+      }
+    } as MessageEvent);
+
+    const res501 = posted.find(m => m.type === "result" && m.requestId === 501);
+    expect(res501).toBeDefined();
+    expect(res501!.width).toBe(LAMA_INPUT_SIZE);
+    expect(res501!.height).toBe(LAMA_INPUT_SIZE);
+    expect((res501!.rgba as ArrayBuffer).byteLength).toBe(LAMA_INPUT_SIZE * LAMA_INPUT_SIZE * 4);
+    const out501 = new Uint8ClampedArray(res501!.rgba as ArrayBuffer);
+    expect(Array.from(out501.slice(0, 4))).toEqual([64, 128, 191, 255]);
+
+    // 2) Non-square 300x512 request still returns native 512x512 output
+    const img300 = new Uint8ClampedArray(300 * 512 * 4).fill(180);
+    const mask300 = new Uint8ClampedArray(300 * 512 * 4).fill(255);
+    await workerSelf.onmessage!({
+      data: {
+        type: "run",
+        requestId: 502,
+        ortPath: "https://example.test/ort/",
+        engine: "wasm",
+        modelKey: "lama",
+        width: 300,
+        height: 512,
+        imageRgba: img300.buffer,
+        maskRgba: mask300.buffer
+      }
+    } as MessageEvent);
+
+    const res502 = posted.find(m => m.type === "result" && m.requestId === 502);
+    expect(res502).toBeDefined();
+    expect(res502!.width).toBe(LAMA_INPUT_SIZE);
+    expect(res502!.height).toBe(LAMA_INPUT_SIZE);
+    expect((res502!.rgba as ArrayBuffer).byteLength).toBe(LAMA_INPUT_SIZE * LAMA_INPUT_SIZE * 4);
   });
 });
