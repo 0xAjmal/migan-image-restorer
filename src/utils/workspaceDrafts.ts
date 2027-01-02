@@ -322,12 +322,14 @@ export interface EditDraftDiscardHandlers {
   resetRedact: () => void;
   hasOverlay: boolean;
   cancelOverlay: () => void;
+  hasEditMask?: boolean;
+  clearEditMask?: () => void;
 }
 
 /**
  * Shared Edit draft discard helper invoked on workspace switch when draft
- * cleanup is not skipped, ensuring Annotate, Redact, and Overlay stages all
- * release their state and resources consistently.
+ * cleanup is not skipped, ensuring Annotate, Redact, Overlay, and local Edit
+ * mask stages all release their state and resources consistently.
  */
 export function discardEditDraftStages(handlers: EditDraftDiscardHandlers): void {
   if (handlers.hasAnnotate) {
@@ -338,6 +340,9 @@ export function discardEditDraftStages(handlers: EditDraftDiscardHandlers): void
   }
   if (handlers.hasOverlay) {
     handlers.cancelOverlay();
+  }
+  if (handlers.hasEditMask && handlers.clearEditMask) {
+    handlers.clearEditMask();
   }
 }
 

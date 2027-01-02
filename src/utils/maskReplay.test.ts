@@ -338,6 +338,94 @@ describe("replayMaskCommands and drawCommand bounds tracking", () => {
     expect(edgeVal).toBeLessThan(255);
   });
 
+  it("replays replaceMask from a compact single-channel Uint8Array with exact bounds and undo recovery", () => {
+    const width = 40;
+    const height = 30;
+    const canvas = createMockMaskCanvas(width, height);
+    (canvas.ctx as unknown as { createImageData: (w: number, h: number) => ImageData }).createImageData = (
+      w: number,
+      h: number
+    ) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }) as ImageData;
+
+    const copied = new Uint8Array(width * height).fill(255);
+    // Mark a 10x8 region at (5, 4) with partial feather values and solid core
+    for (let y = 4; y < 12; y++) {
+      for (let x = 5; x < 15; x++) {
+        copied[y * width + x] = x === 5 ? 128 : 0;
+      }
+    }
+
+    const commands: MaskCommand[] = [
+      { kind: "box", rect: { x: 20, y: 15, w: 10, h: 10 } },
+      { kind: "replaceMask", width, height, data: copied }
+    ];
+
+    // Full replay applies replaceMask over the prior box without extra getImageData calls
+    const replacedBounds = replayMaskCommands(canvas.ctx, width, height, commands);
+    expect(replacedBounds).toEqual({ x: 5, y: 4, w: 10, h: 8 });
+    expect(replacedBounds).toEqual(computeMaskBoundsFromRgba(canvas.data, width, height));
+    expect(canvas.data[(4 * width + 5) * 4]).toBe(128);
+    expect(canvas.data[(6 * width + 8) * 4]).toBe(0);
+    // Prior box area is overwritten to unselected (255)
+    expect(canvas.data[(20 * width + 25) * 4]).toBe(255);
+    expect(canvas.getImageDataCalls).toHaveLength(0);
+
+    // Simulating undo (replaying prefix before replaceMask) restores the prior local mask
+    const undoneBounds = replayMaskCommands(canvas.ctx, width, height, commands.slice(0, 1));
+    expect(undoneBounds).toEqual({ x: 20, y: 15, w: 10, h: 10 });
+    expect(canvas.data[(20 * width + 25) * 4]).toBe(0);
+    expect(canvas.data[(6 * width + 8) * 4]).toBe(255);
+  });
+
+  it("handles empty or mismatched-dimension replaceMask buffers safely", () => {
+    const width = 20;
+    const height = 20;
+    const canvas = createMockMaskCanvas(width, height);
+    (canvas.ctx as unknown as { createImageData: (w: number, h: number) => ImageData }).createImageData = (
+      w: number,
+      h: number
+    ) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }) as ImageData;
+
+    const emptyBounds = replayMaskCommands(canvas.ctx, width, height, [
+      { kind: "replaceMask", width, height, data: new Uint8Array(width * height).fill(255) }
+    ]);
+    expect(emptyBounds).toBeNull();
+
+    const smaller = new Uint8Array(6 * 6).fill(255);
+    smaller[2 * 6 + 3] = 0;
+    const clampedBounds = replayMaskCommands(canvas.ctx, width, height, [
+      { kind: "replaceMask", width: 6, height: 6, data: smaller }
+    ]);
+    expect(clampedBounds).toEqual({ x: 3, y: 2, w: 1, h: 1 });
+  });
+
+  it("inverts a feathered linearGradient cleanly without extra blur when replayed", () => {
+    const width = 60;
+    const height = 60;
+    const direct = createMockMaskCanvas(width, height);
+    const inverted = createMockMaskCanvas(width, height);
+    for (const c of [direct, inverted]) {
+      (c.ctx as unknown as { createImageData: (w: number, h: number) => ImageData }).createImageData = (
+        w: number,
+        h: number
+      ) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }) as ImageData;
+    }
+
+    const gradCmd: MaskCommand = {
+      kind: "linearGradient",
+      start: { x: 0, y: 15 },
+      end: { x: 0, y: 45 },
+      feather: 12
+    };
+    replayMaskCommands(direct.ctx, width, height, [gradCmd]);
+    replayMaskCommands(inverted.ctx, width, height, [gradCmd, { kind: "invert" }]);
+
+    // Every pixel in the inverted feathered linear gradient must be exact 255 - direct[i] (no secondary blur)
+    for (let i = 0; i < direct.data.length; i += 4) {
+      expect(inverted.data[i]).toBe(255 - direct.data[i]);
+    }
+  });
+
   it("replays rotated elliptical radialGradient commands and preserves legacy scalar radius fallback", () => {
     const width = 100;
     const height = 100;

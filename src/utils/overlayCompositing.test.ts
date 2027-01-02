@@ -24,6 +24,7 @@ import {
   rotateOverlayItem,
   scaleOverlayItem,
   setOverlayPosition,
+  compositeOverlaysSequentially,
   type OverlayItem
 } from "./overlayCompositing";
 
@@ -423,6 +424,132 @@ describe("overlayCompositing", () => {
     const initial = createInitialOverlayPlacement(400, 200, 1000, 800, 0);
     expect(reset.width).toBe(initial.width);
     expect(reset.height).toBe(initial.height);
+  });
+
+  it("composites full-resolution overlays sequentially with exact RGBA output and releases temporary canvases", async () => {
+    const createSoftwareCanvas = (w: number, h: number, fill?: [number, number, number, number]) => {
+      let cw = w;
+      let ch = h;
+      let rgba = new Uint8ClampedArray(cw * ch * 4);
+      if (fill) {
+        for (let i = 0; i < rgba.length; i += 4) {
+          rgba[i] = fill[0];
+          rgba[i + 1] = fill[1];
+          rgba[i + 2] = fill[2];
+          rgba[i + 3] = fill[3];
+        }
+      }
+      const stateStack: Array<{ alpha: number; op: GlobalCompositeOperation; tx: number; ty: number }> = [];
+      let tx = 0;
+      let ty = 0;
+      const ctx = {
+        globalAlpha: 1,
+        globalCompositeOperation: "source-over" as GlobalCompositeOperation,
+        save() {
+          stateStack.push({ alpha: ctx.globalAlpha, op: ctx.globalCompositeOperation, tx, ty });
+        },
+        restore() {
+          const prev = stateStack.pop();
+          if (prev) {
+            ctx.globalAlpha = prev.alpha;
+            ctx.globalCompositeOperation = prev.op;
+            tx = prev.tx;
+            ty = prev.ty;
+          }
+        },
+        translate(dx: number, dy: number) {
+          tx += dx;
+          ty += dy;
+        },
+        rotate: vi.fn(),
+        scale: vi.fn(),
+        drawImage(src: { __rgba: Uint8ClampedArray; width: number; height: number }, dx: number, dy: number, dw?: number, dh?: number) {
+          const targetW = Math.round(dw ?? src.width);
+          const targetH = Math.round(dh ?? src.height);
+          const ox = Math.round(tx + dx);
+          const oy = Math.round(ty + dy);
+          for (let y = 0; y < targetH; y++) {
+            const dstY = oy + y;
+            if (dstY < 0 || dstY >= ch) continue;
+            const srcY = Math.min(src.height - 1, Math.floor((y * src.height) / Math.max(1, targetH)));
+            for (let x = 0; x < targetW; x++) {
+              const dstX = ox + x;
+              if (dstX < 0 || dstX >= cw) continue;
+              const srcX = Math.min(src.width - 1, Math.floor((x * src.width) / Math.max(1, targetW)));
+              const sIdx = (srcY * src.width + srcX) * 4;
+              const dIdx = (dstY * cw + dstX) * 4;
+              const a = (src.__rgba[sIdx + 3] / 255) * ctx.globalAlpha;
+              if (ctx.globalCompositeOperation === "multiply") {
+                for (let c = 0; c < 3; c++) {
+                  const blended = Math.round((rgba[dIdx + c] * src.__rgba[sIdx + c]) / 255);
+                  rgba[dIdx + c] = Math.round(rgba[dIdx + c] * (1 - a) + blended * a);
+                }
+              } else {
+                for (let c = 0; c < 3; c++) {
+                  rgba[dIdx + c] = Math.round(rgba[dIdx + c] * (1 - a) + src.__rgba[sIdx + c] * a);
+                }
+              }
+              rgba[dIdx + 3] = 255;
+            }
+          }
+        }
+      };
+      return {
+        get width() { return cw; },
+        set width(nw: number) { cw = nw; rgba = new Uint8ClampedArray(cw * ch * 4); },
+        get height() { return ch; },
+        set height(nh: number) { ch = nh; rgba = new Uint8ClampedArray(cw * ch * 4); },
+        get __rgba() { return rgba; },
+        getContext: () => ctx
+      };
+    };
+
+    const outCanvas = createSoftwareCanvas(0, 0);
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => {
+        if (tag === "canvas") return outCanvas as unknown as HTMLCanvasElement;
+        throw new Error(`Unexpected tag: ${tag}`);
+      }
+    });
+
+    try {
+      const base = createSoftwareCanvas(8, 8, [100, 160, 200, 255]);
+      const fg1 = createSoftwareCanvas(4, 4, [200, 100, 50, 255]);
+      const fg2 = createSoftwareCanvas(4, 4, [128, 128, 255, 255]);
+      const items: OverlayItem[] = [
+        makeOverlay({ id: "fg-1", x: 4, y: 4, width: 4, height: 4, naturalWidth: 4, naturalHeight: 4, opacity: 50, blendMode: "normal" }),
+        makeOverlay({ id: "fg-2", x: 4, y: 4, width: 4, height: 4, naturalWidth: 4, naturalHeight: 4, opacity: 100, blendMode: "multiply" })
+      ];
+
+      // Reference full-res direct composite
+      const expected = createSoftwareCanvas(8, 8);
+      const ectx = expected.getContext() as unknown as CanvasRenderingContext2D;
+      ectx.drawImage(base as unknown as CanvasImageSource, 0, 0);
+      renderOverlaysToContext(ectx, items, item => (item.id === "fg-1" ? fg1 : fg2) as unknown as CanvasImageSource);
+
+      const result = await compositeOverlaysSequentially(
+        base as unknown as HTMLCanvasElement,
+        items,
+        async item => {
+          const temp = item.id === "fg-1" ? fg1 : fg2;
+          return {
+            source: temp as unknown as CanvasImageSource,
+            tempCanvas: temp as unknown as HTMLCanvasElement
+          };
+        }
+      );
+
+      expect(result.width).toBe(8);
+      expect(result.height).toBe(8);
+      expect(Array.from((result as unknown as { __rgba: Uint8ClampedArray }).__rgba)).toEqual(
+        Array.from(expected.__rgba)
+      );
+      // Verify sequential decode released each temporary full-res canvas
+      expect(fg1.width).toBe(0);
+      expect(fg2.width).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("renders transform selection handles with default colors, exact geometry, and context state restoration", () => {

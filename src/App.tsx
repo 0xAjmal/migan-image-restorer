@@ -212,6 +212,15 @@ import {
   type OverlayItem
 } from "./utils/overlayCompositing";
 import {
+  createOverlayRenderScheduler,
+  ensureOverlayBaseProxy,
+  releaseOverlayBaseProxy,
+  renderOverlayPreviewToCanvas,
+  type OverlayBaseProxyCache,
+  type OverlayRenderScheduleOptions,
+  type OverlayRenderScheduler
+} from "./utils/overlayPreview";
+import {
   computeBrushCursorDiameter,
   isBrushCursorClamped,
   shouldShowBrushCursor
@@ -550,7 +559,7 @@ import {
   type SingleKeyShortcutMode,
   type UndoRedoDirection
 } from "./utils/keyboardShortcuts";
-import { extractRoiClusters, type Rect } from "./utils/maskRoi";
+import { extractRoiClusters, resolveInpaintTransferDimensions, type Rect } from "./utils/maskRoi";
 import {
   clearAllCachedModels,
   deleteCachedModel,
@@ -1012,6 +1021,7 @@ export default function App() {
   const editRadialGradientRef = useRef<RadialGradientSpec | null>(null);
   const editMaskFeatherRef = useRef<number>(0);
   const editMaskFeatherCommittedRef = useRef<number>(0);
+  const editMaskBaseBakedFeatherRef = useRef<boolean>(false);
   const editMaskShowOverlayRef = useRef<boolean>(true);
   const editMaskDragRef = useRef<
     | { kind: "linear"; target: LinearHandleTarget | "create"; startPt: Point; origGrad: LinearGradientSpec | null }
@@ -1205,6 +1215,8 @@ export default function App() {
   const [urlError, setUrlError] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [docVersion, setDocVersion] = useState(0);
+  const docVersionRef = useRef(docVersion);
+  docVersionRef.current = docVersion;
   const [maskVersion, setMaskVersion] = useState(0);
   const [clearingSession, setClearingSession] = useState(false);
   const [confirmClearAllStorage, setConfirmClearAllStorage] = useState(false);
@@ -1560,16 +1572,49 @@ export default function App() {
   const [overlayCanUndo, setOverlayCanUndo] = useState(false);
   const [overlayCanRedo, setOverlayCanRedo] = useState(false);
   const overlaySliderDirtyRef = useRef(false);
+  const overlayKeyDirtyRef = useRef(false);
+  const overlayKeyCommitTimerRef = useRef<number | null>(null);
+  const overlayBaseProxyRef = useRef<OverlayBaseProxyCache | null>(null);
+  const overlayRenderSchedulerRef = useRef<OverlayRenderScheduler | null>(null);
+  const overlayRenderHandlersRef = useRef<{ preview: () => void; handles: () => void }>({
+    preview: () => {},
+    handles: () => {}
+  });
+  const overlaySliderDomRefs = useRef<{
+    xInput: HTMLInputElement | null;
+    xLabel: HTMLElement | null;
+    yInput: HTMLInputElement | null;
+    yLabel: HTMLElement | null;
+    scaleInput: HTMLInputElement | null;
+    scaleLabel: HTMLElement | null;
+    opacityInput: HTMLInputElement | null;
+    opacityLabel: HTMLElement | null;
+    rotationInput: HTMLInputElement | null;
+    rotationLabel: HTMLElement | null;
+  }>({
+    xInput: null,
+    xLabel: null,
+    yInput: null,
+    yLabel: null,
+    scaleInput: null,
+    scaleLabel: null,
+    opacityInput: null,
+    opacityLabel: null,
+    rotationInput: null,
+    rotationLabel: null
+  });
   const overlayActionsRef = useRef<{
     undoOverlay: () => void;
     redoOverlay: () => void;
     deleteOverlay: () => void;
     nudgeOverlay: (dx: number, dy: number) => void;
+    commitPendingKey: () => void;
   }>({
     undoOverlay: () => {},
     redoOverlay: () => {},
     deleteOverlay: () => {},
-    nudgeOverlay: () => {}
+    nudgeOverlay: () => {},
+    commitPendingKey: () => {}
   });
   const [overlayCursor, setOverlayCursor] = useState("default");
   const [overlayApplying, setOverlayApplying] = useState(false);
@@ -2036,6 +2081,8 @@ export default function App() {
 
   const disposePreviewContext = useCallback(() => {
     cancelPreviewFrame();
+    overlayRenderSchedulerRef.current?.cancel();
+    overlayBaseProxyRef.current = releaseOverlayBaseProxy(overlayBaseProxyRef.current);
     if (previewCtxRef.current) {
       previewCtxRef.current.dispose();
       previewCtxRef.current = null;
@@ -2712,6 +2759,7 @@ export default function App() {
       editRadialGradientRef.current = null;
       editMaskFeatherRef.current = 0;
       editMaskFeatherCommittedRef.current = 0;
+      editMaskBaseBakedFeatherRef.current = false;
       editMaskDragRef.current = null;
       setEditLinearGradient(null);
       setEditRadialGradient(null);
@@ -3475,21 +3523,20 @@ export default function App() {
         const baseBuf = previewCtxRef.current.baseBuffer;
         setHistogram(baseBuf ? computeHistogram(baseBuf) : null);
 
-        if (
-          currentPreview.width !== currentState.canvas.width ||
-          currentPreview.height !== currentState.canvas.height
-        ) {
-          currentPreview.width = currentState.canvas.width;
-          currentPreview.height = currentState.canvas.height;
-        }
-        const pCtx = currentPreview.getContext("2d", { willReadFrequently: true });
-        if (pCtx) {
-          pCtx.imageSmoothingEnabled = true;
-          pCtx.imageSmoothingQuality = "high";
-          pCtx.clearRect(0, 0, currentPreview.width, currentPreview.height);
-          pCtx.drawImage(currentState.canvas, 0, 0);
-          renderOverlaysToContext(
-            pCtx,
+        const cached = ensureOverlayBaseProxy(
+          overlayBaseProxyRef.current,
+          currentState.canvas,
+          docVersionRef.current,
+          width,
+          height
+        );
+        overlayBaseProxyRef.current = cached;
+        if (cached) {
+          renderOverlayPreviewToCanvas(
+            currentPreview,
+            currentState.canvas.width,
+            currentState.canvas.height,
+            cached.canvas,
             overlayItemsRef.current,
             item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null
           );
@@ -4393,6 +4440,7 @@ export default function App() {
       editSlidingRef.current = false;
       setHoldingOriginal(false);
       setAltDown(false);
+      overlayActionsRef.current.commitPendingKey();
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (pendingSwitch) return;
@@ -4611,32 +4659,16 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && (undoRedoKey === "z" || (undoRedoKey === "y" && !e.shiftKey))) {
         const direction: UndoRedoDirection = undoRedoKey === "y" || e.shiftKey ? "redo" : "undo";
         const resultOpen = showResult || showResultRef.current;
-        if (
-          workspace === "edit" &&
-          activeEditSection === "color" &&
-          editMaskTool !== null &&
-          !e.altKey &&
-          !(busy || batchRunning) &&
-          !showExport &&
-          !resultOpen
-        ) {
-          if (direction === "undo" && editMaskCommandIdxRef.current > 0) {
-            e.preventDefault();
-            undoEditMaskRef.current();
-            return;
-          }
-          if (direction === "redo" && editMaskCommandIdxRef.current < editMaskCommandsRef.current.length) {
-            e.preventDefault();
-            redoEditMaskRef.current();
-            return;
-          }
-        }
+        const isColorStage = workspace === "edit" && activeEditSection === "color" && !resultOpen && Boolean(fileName);
         const isOverlayStage = workspace === "edit" && activeEditSection === "overlay" && !resultOpen && Boolean(fileName);
         const isAnnotateStage = workspace === "edit" && activeEditSection === "annotate" && !resultOpen && Boolean(fileName);
         const isRedactStage = workspace === "edit" && activeEditSection === "redact" && !resultOpen && Boolean(fileName);
         const hasOverlayDrafts = overlayItemsRef.current.length > 0;
         const hasAnnotateDrafts = annotateItemsRef.current.length > 0;
         const hasRedactDrafts = redactRegionsRef.current.length > 0;
+        const hasEditMaskNow = hasEditMask || Boolean(editMaskBoundsRef.current);
+        const editMaskCount = isColorStage ? editMaskCommandsRef.current.length : 0;
+        const editMaskIdx = isColorStage ? editMaskCommandIdxRef.current : 0;
         const action = resolveUndoRedoAction(direction, {
           workspace,
           tool,
@@ -4648,6 +4680,10 @@ export default function App() {
           cutoutActive,
           cutoutCommandIdx: cutoutCommandIdxRef.current,
           cutoutCommandCount: cutoutCommandsRef.current.length,
+          editMaskActive: isColorStage && editMaskTool !== null,
+          editMaskCommandIdx: editMaskIdx,
+          editMaskCommandCount: editMaskCount,
+          editMaskHasMask: hasEditMaskNow,
           overlayActive: isOverlayStage,
           overlayHistoryIdx: overlayHistoryIdxRef.current,
           overlayHistoryCount: overlayHistoryRef.current.length,
@@ -4668,6 +4704,8 @@ export default function App() {
           e.preventDefault();
           if (action === "undo-mask") undo();
           else if (action === "redo-mask") redo();
+          else if (action === "undo-edit-mask") undoEditMaskRef.current();
+          else if (action === "redo-edit-mask") redoEditMaskRef.current();
           else if (action === "undo-cutout") undoCutoutTouchup();
           else if (action === "redo-cutout") redoCutoutTouchup();
           else if (action === "undo-overlay") overlayActionsRef.current.undoOverlay();
@@ -4678,6 +4716,19 @@ export default function App() {
           else if (action === "redo-redact") annotateRedactActionsRef.current.redoRedact();
           else if (action === "undo-edit") undoEdit();
           else if (action === "redo-edit") redoEdit();
+        } else if (
+          workspace === "edit" &&
+          !e.altKey &&
+          direction === "undo" &&
+          !(busy || batchRunning || overlayApplying) &&
+          !showExport &&
+          !resultOpen &&
+          (hasEditMaskNow || (isColorStage && (editMaskTool !== null || editMaskCount > 0))) &&
+          !(isOverlayStage || isAnnotateStage || isRedactStage) &&
+          docStateIdxRef.current > 0
+        ) {
+          e.preventDefault();
+          setMessage("No more local mask steps to undo. Clear the local mask before undoing document edits.");
         } else if (
           workspace === "edit" &&
           !e.altKey &&
@@ -4856,6 +4907,16 @@ export default function App() {
         resetSpacePan();
       } else if (e.key === "Alt") {
         setAltDown(false);
+      } else if (
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowRight" ||
+        e.key === "ArrowUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "+" ||
+        e.key === "=" ||
+        e.key === "-"
+      ) {
+        overlayActionsRef.current.commitPendingKey();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -4888,6 +4949,8 @@ export default function App() {
     cropRect,
     workspace,
     activeEditSection,
+    editMaskTool,
+    hasEditMask,
     cutoutActive,
     hasLensBlurPreview,
     showResult,
@@ -5570,6 +5633,9 @@ export default function App() {
       selectEditCompareMode("off");
       setEyedropperTarget(null);
     }
+    if (hasEditMask) {
+      clearEditMask();
+    }
     if (cropMode || cropRect) {
       cancelCrop();
     }
@@ -6045,8 +6111,72 @@ export default function App() {
     setOverlayCanRedo(overlayHistoryIdxRef.current < overlayHistoryRef.current.length - 1);
   }
 
+  function clearPendingOverlayKeyTimer() {
+    if (overlayKeyCommitTimerRef.current !== null) {
+      window.clearTimeout(overlayKeyCommitTimerRef.current);
+      overlayKeyCommitTimerRef.current = null;
+    }
+  }
+
+  function syncOverlaySliderDom(item: OverlayItem | null) {
+    if (!item) return;
+    const refs = overlaySliderDomRefs.current;
+    const roundedX = Math.round(item.x);
+    const roundedY = Math.round(item.y);
+    const scalePct = getOverlayScalePercent(item);
+    const roundedOpacity = Math.round(item.opacity);
+    const roundedRotation = Math.round(item.rotationDeg);
+    if (refs.xInput && refs.xInput.value !== String(roundedX)) {
+      refs.xInput.value = String(roundedX);
+    }
+    if (refs.xLabel) {
+      refs.xLabel.textContent = `${roundedX} px`;
+    }
+    if (refs.yInput && refs.yInput.value !== String(roundedY)) {
+      refs.yInput.value = String(roundedY);
+    }
+    if (refs.yLabel) {
+      refs.yLabel.textContent = `${roundedY} px`;
+    }
+    if (refs.scaleInput) {
+      const minScale = Number(refs.scaleInput.min) || 1;
+      const maxScale = Number(refs.scaleInput.max) || scalePct;
+      const clampedScale = Math.max(minScale, Math.min(maxScale, scalePct));
+      if (refs.scaleInput.value !== String(clampedScale)) {
+        refs.scaleInput.value = String(clampedScale);
+      }
+    }
+    if (refs.scaleLabel) {
+      refs.scaleLabel.textContent = `${scalePct}%`;
+    }
+    if (refs.opacityInput && refs.opacityInput.value !== String(roundedOpacity)) {
+      refs.opacityInput.value = String(roundedOpacity);
+    }
+    if (refs.opacityLabel) {
+      refs.opacityLabel.textContent = `${roundedOpacity}%`;
+    }
+    if (refs.rotationInput && refs.rotationInput.value !== String(roundedRotation)) {
+      refs.rotationInput.value = String(roundedRotation);
+    }
+    if (refs.rotationLabel) {
+      refs.rotationLabel.textContent = `${roundedRotation}°`;
+    }
+  }
+
+  function scheduleOverlayRenderFromRef(opts: OverlayRenderScheduleOptions) {
+    if (!overlayRenderSchedulerRef.current) {
+      overlayRenderSchedulerRef.current = createOverlayRenderScheduler(
+        () => overlayRenderHandlersRef.current.preview(),
+        () => overlayRenderHandlersRef.current.handles()
+      );
+    }
+    overlayRenderSchedulerRef.current.schedule(opts);
+  }
+
   function commitOverlayStage(nextItems: OverlayItem[], nextSelectedId: string | null) {
     overlaySliderDirtyRef.current = false;
+    overlayKeyDirtyRef.current = false;
+    clearPendingOverlayKeyTimer();
     const snapshot = nextItems.map(item => ({ ...item }));
     const nextStack = overlayHistoryRef.current.slice(0, overlayHistoryIdxRef.current + 1);
     nextStack.push(snapshot);
@@ -6066,9 +6196,25 @@ export default function App() {
     commitOverlayStage(overlayItemsRef.current, overlaySelectedIdRef.current);
   }
 
+  function commitPendingOverlayKey() {
+    clearPendingOverlayKeyTimer();
+    if (!overlayKeyDirtyRef.current) return;
+    overlayKeyDirtyRef.current = false;
+    const selId = overlaySelectedIdRef.current;
+    commitOverlayStage(overlayItemsRef.current, selId);
+    const updated = selId ? overlayItemsRef.current.find(i => i.id === selId) : null;
+    if (updated) {
+      setOverlayAnnouncement(
+        `Updated ${updated.name} to X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px, scale ${getOverlayScalePercent(updated)}%.`
+      );
+    }
+  }
+
   function undoOverlayStage() {
     if (overlayHistoryIdxRef.current <= 0) return;
     overlaySliderDirtyRef.current = false;
+    overlayKeyDirtyRef.current = false;
+    clearPendingOverlayKeyTimer();
     overlayHistoryIdxRef.current -= 1;
     const snap = (overlayHistoryRef.current[overlayHistoryIdxRef.current] ?? []).map(item => ({ ...item }));
     overlayItemsRef.current = snap;
@@ -6088,6 +6234,8 @@ export default function App() {
   function redoOverlayStage() {
     if (overlayHistoryIdxRef.current >= overlayHistoryRef.current.length - 1) return;
     overlaySliderDirtyRef.current = false;
+    overlayKeyDirtyRef.current = false;
+    clearPendingOverlayKeyTimer();
     overlayHistoryIdxRef.current += 1;
     const snap = (overlayHistoryRef.current[overlayHistoryIdxRef.current] ?? []).map(item => ({ ...item }));
     overlayItemsRef.current = snap;
@@ -6120,14 +6268,22 @@ export default function App() {
     const moved = moveOverlayItem(target, dx, dy, base.width, base.height);
     if (moved.x === target.x && moved.y === target.y) return;
     const next = overlayItemsRef.current.map(i => (i.id === selId ? moved : i));
-    commitOverlayStage(next, selId);
+    overlayItemsRef.current = next;
+    overlayKeyDirtyRef.current = true;
+    syncOverlaySliderDom(moved);
+    scheduleOverlayRenderFromRef({ preview: true, handles: true });
+    clearPendingOverlayKeyTimer();
+    overlayKeyCommitTimerRef.current = window.setTimeout(() => {
+      overlayActionsRef.current.commitPendingKey();
+    }, 350);
   }
 
   overlayActionsRef.current = {
     undoOverlay: undoOverlayStage,
     redoOverlay: redoOverlayStage,
     deleteOverlay: deleteSelectedOverlay,
-    nudgeOverlay: nudgeSelectedOverlay
+    nudgeOverlay: nudgeSelectedOverlay,
+    commitPendingKey: commitPendingOverlayKey
   };
 
   async function handlePasteOverlayImage() {
@@ -6171,28 +6327,40 @@ export default function App() {
     if (!updatedItem) return;
     if (commit) {
       commitOverlayStage(next, selId);
+      if (announcement) {
+        setOverlayAnnouncement(announcement(updatedItem));
+      }
     } else {
       overlayItemsRef.current = next;
-      setOverlayItems(next);
       overlaySliderDirtyRef.current = true;
-    }
-    if (announcement) {
-      setOverlayAnnouncement(announcement(updatedItem));
+      syncOverlaySliderDom(updatedItem);
+      scheduleOverlayRenderFromRef({ preview: true, handles: true });
     }
   }
 
   function updateSelectedOverlay(patch: Partial<OverlayItem>, commit = true) {
     const selId = overlaySelectedIdRef.current;
     if (!selId) return;
-    const next = overlayItemsRef.current.map(item =>
-      item.id === selId ? { ...item, ...patch } : item
-    );
+    let updatedItem: OverlayItem | null = null;
+    const next = overlayItemsRef.current.map(item => {
+      if (item.id !== selId) return item;
+      updatedItem = { ...item, ...patch };
+      return updatedItem;
+    });
+    if (!updatedItem) return;
     if (commit) {
       commitOverlayStage(next, selId);
     } else {
       overlayItemsRef.current = next;
-      setOverlayItems(next);
       overlaySliderDirtyRef.current = true;
+      syncOverlaySliderDom(updatedItem);
+      const affectsHandles =
+        patch.x !== undefined ||
+        patch.y !== undefined ||
+        patch.width !== undefined ||
+        patch.height !== undefined ||
+        patch.rotationDeg !== undefined;
+      scheduleOverlayRenderFromRef({ preview: true, handles: affectsHandles });
     }
   }
 
@@ -6235,16 +6403,27 @@ export default function App() {
   });
   overlayKeyActionsRef.current = {
     nudge: (dx, dy) => {
-      transformSelectedOverlay(
-        (item, cw, ch) => moveOverlayItem(item, dx, dy, cw, ch),
-        updated => `Moved ${updated.name} to X ${Math.round(updated.x)} px, Y ${Math.round(updated.y)} px.`
-      );
+      nudgeSelectedOverlay(dx, dy);
     },
     scaleByDelta: deltaPercent => {
-      transformSelectedOverlay(
-        (item, cw, ch) => scaleOverlayItem(item, getOverlayScalePercent(item) + deltaPercent, cw, ch),
-        updated => `Scaled ${updated.name} to ${getOverlayScalePercent(updated)}%.`
-      );
+      const selId = overlaySelectedIdRef.current;
+      if (!selId) return;
+      const { width: canvasW, height: canvasH } = getOverlayCanvasDimensions();
+      let updatedItem: OverlayItem | null = null;
+      const next = overlayItemsRef.current.map(item => {
+        if (item.id !== selId) return item;
+        updatedItem = scaleOverlayItem(item, getOverlayScalePercent(item) + deltaPercent, canvasW, canvasH);
+        return updatedItem;
+      });
+      if (!updatedItem) return;
+      overlayItemsRef.current = next;
+      overlayKeyDirtyRef.current = true;
+      syncOverlaySliderDom(updatedItem);
+      scheduleOverlayRenderFromRef({ preview: true, handles: true });
+      clearPendingOverlayKeyTimer();
+      overlayKeyCommitTimerRef.current = window.setTimeout(() => {
+        overlayActionsRef.current.commitPendingKey();
+      }, 350);
     },
     removeSelected: () => {
       const selId = overlaySelectedIdRef.current;
@@ -6262,6 +6441,10 @@ export default function App() {
       if (prev) releaseCanvas(prev);
       return null;
     });
+    overlayKeyDirtyRef.current = false;
+    clearPendingOverlayKeyTimer();
+    overlayRenderSchedulerRef.current?.cancel();
+    overlayBaseProxyRef.current = releaseOverlayBaseProxy(overlayBaseProxyRef.current);
     for (const asset of overlayAssetsRef.current.values()) {
       releaseCanvas(asset.proxyCanvas);
       URL.revokeObjectURL(asset.thumbUrl);
@@ -6276,6 +6459,14 @@ export default function App() {
     syncOverlayHistoryFlags();
     if (isDefaultAdj(adj) && !hasGeometryDraft && !redactRegionsRef.current.some(r => r.active)) {
       clearEditPreviewCanvas();
+      const pCanvas = previewCanvas.current;
+      const base = getCommittedCanvas();
+      if (pCanvas && base && base.width > 0 && base.height > 0) {
+        if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
+          pCanvas.width = base.width;
+          pCanvas.height = base.height;
+        }
+      }
     }
     const overlay = overlayCanvas.current;
     if (overlay) {
@@ -7780,6 +7971,7 @@ export default function App() {
           rotationDeg: geom.rotationDeg
         }
       );
+      editMaskBaseBakedFeatherRef.current = rg.feather > 0;
       editMaskProxyBaseSyncedRef.current = false;
       syncEditMaskOutput(0, res.nextBounds);
       return;
@@ -7797,12 +7989,14 @@ export default function App() {
         editMaskFeatherRef.current,
         Boolean(lg.inverted)
       );
+      editMaskBaseBakedFeatherRef.current = editMaskFeatherRef.current > 0;
       editMaskProxyBaseSyncedRef.current = false;
       syncEditMaskOutput(0, res.nextBounds);
       return;
     }
 
-    syncEditMaskOutput(editMaskFeatherRef.current, editMaskBaseBoundsRef.current);
+    const postFeather = editMaskBaseBakedFeatherRef.current ? 0 : editMaskFeatherRef.current;
+    syncEditMaskOutput(postFeather, editMaskBaseBoundsRef.current);
   }, [ensureEditMaskCanvases, syncEditMaskOutput]);
 
   flushEditMaskFullResRef.current = flushPendingEditMaskFullResCommit;
@@ -7860,15 +8054,20 @@ export default function App() {
       let targetFeather = 0;
       let lastLinear = null as LinearGradientSpec | null;
       let lastRadial = null as RadialGradientSpec | null;
+      let hasBakedGradientFeather = false;
 
       for (const cmd of cmds) {
         if (cmd.kind === "feather") {
           targetFeather = cmd.radius;
+          hasBakedGradientFeather = false;
         } else {
           nonFeatherCmds.push(cmd);
           if (cmd.kind === "linearGradient") {
+            const linFeather = cmd.feather ?? 0;
             lastLinear = { start: cmd.start, end: cmd.end, inverted: Boolean(cmd.inverted) };
             lastRadial = null;
+            targetFeather = linFeather;
+            hasBakedGradientFeather = linFeather > 0;
           } else if (cmd.kind === "radialGradient") {
             const rx = Math.max(MIN_RADIAL_RADIUS, cmd.radiusX ?? cmd.radius);
             const ry = Math.max(MIN_RADIAL_RADIUS, cmd.radiusY ?? cmd.radius);
@@ -7883,10 +8082,19 @@ export default function App() {
             };
             lastLinear = null;
             targetFeather = cmd.feather;
+            hasBakedGradientFeather = cmd.feather > 0;
           } else if (cmd.kind === "clear") {
             lastLinear = null;
             lastRadial = null;
             targetFeather = 0;
+            hasBakedGradientFeather = false;
+          } else if (cmd.kind === "replaceMask") {
+            lastLinear = null;
+            lastRadial = null;
+            hasBakedGradientFeather = false;
+          } else if (cmd.kind === "stroke") {
+            lastLinear = null;
+            lastRadial = null;
           } else if (cmd.kind === "invert") {
             const curLin: LinearGradientSpec | null = lastLinear;
             const curRad: RadialGradientSpec | null = lastRadial;
@@ -7904,13 +8112,14 @@ export default function App() {
       editMaskBaseBoundsRef.current = baseBounds;
       editLinearGradientRef.current = lastLinear;
       editRadialGradientRef.current = lastRadial;
+      editMaskBaseBakedFeatherRef.current = hasBakedGradientFeather;
       setEditLinearGradient(lastLinear);
       setEditRadialGradient(lastRadial);
       editMaskFeatherRef.current = targetFeather;
       editMaskFeatherCommittedRef.current = targetFeather;
       setEditMaskFeather(targetFeather);
-      // Radial gradient already encodes its own feather span; feather slider applies on top for non-radial masks
-      const postFeather = lastRadial ? 0 : targetFeather;
+      // Linear and radial gradients bake their own feather into canvases.base; skip post-blur to avoid double-feathering
+      const postFeather = lastRadial || lastLinear || hasBakedGradientFeather ? 0 : targetFeather;
       syncEditMaskOutput(postFeather, baseBounds);
       syncEditMaskHistoryFlags();
     },
@@ -7950,6 +8159,7 @@ export default function App() {
     bctx.fillRect(0, 0, canvases.base.width, canvases.base.height);
     editLinearGradientRef.current = null;
     editRadialGradientRef.current = null;
+    editMaskBaseBakedFeatherRef.current = false;
     setEditLinearGradient(null);
     setEditRadialGradient(null);
     editMaskFeatherRef.current = 0;
@@ -7982,7 +8192,10 @@ export default function App() {
       setEditRadialGradient(next);
     }
     pushEditMaskCommand({ kind: "invert" });
-    const postFeather = editRadialGradientRef.current ? 0 : editMaskFeatherRef.current;
+    const postFeather =
+      editRadialGradientRef.current || editLinearGradientRef.current || editMaskBaseBakedFeatherRef.current
+        ? 0
+        : editMaskFeatherRef.current;
     syncEditMaskOutput(postFeather, nextBaseBounds);
     setMessage("Local Edit mask inverted.");
   }, [ensureEditMaskCanvases, flushPendingEditMaskFullResCommit, pushEditMaskCommand, syncEditMaskOutput]);
@@ -7999,30 +8212,36 @@ export default function App() {
     if (!restoreMask || !img || !maskBoundsRef.current) return;
     const canvases = ensureEditMaskCanvases(img.width, img.height);
     if (!canvases) return;
-    // Duplicate Restore mask into an isolated offscreen canvas so Edit never mutates Restore
-    const cp = document.createElement("canvas");
-    cp.width = img.width;
-    cp.height = img.height;
-    cp.getContext("2d", { willReadFrequently: true })!.drawImage(restoreMask, 0, 0, img.width, img.height);
-    const copiedBounds =
-      restoreMask.width === img.width && restoreMask.height === img.height
-        ? clampRect(maskBoundsRef.current, img.width, img.height)
-        : scaleRectToProxy(maskBoundsRef.current, restoreMask.width, restoreMask.height, img.width, img.height);
-    editMaskCheckpointRef.current = cp;
-    editMaskCheckpointBoundsRef.current = copiedBounds;
-    editMaskBaseBoundsRef.current = copiedBounds;
-    editMaskCommandsRef.current = [];
-    editMaskCommandIdxRef.current = 0;
+    const w = img.width;
+    const h = img.height;
+    // Extract compact single-channel mask buffer from Restore mask so Edit never mutates Restore
+    let srcData: Uint8ClampedArray;
+    if (restoreMask.width === w && restoreMask.height === h) {
+      srcData = restoreMask.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data;
+    } else {
+      const tmp = document.createElement("canvas");
+      tmp.width = w;
+      tmp.height = h;
+      const tctx = tmp.getContext("2d", { willReadFrequently: true })!;
+      tctx.drawImage(restoreMask, 0, 0, w, h);
+      srcData = tctx.getImageData(0, 0, w, h).data;
+    }
+    const maskBytes = new Uint8Array(w * h);
+    for (let i = 0; i < maskBytes.length; i++) {
+      maskBytes[i] = srcData[i * 4];
+    }
     editLinearGradientRef.current = null;
     editRadialGradientRef.current = null;
+    editMaskBaseBakedFeatherRef.current = false;
     setEditLinearGradient(null);
     setEditRadialGradient(null);
+    const cmd: MaskCommand = { kind: "replaceMask", width: w, height: h, data: maskBytes };
     const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
-    bctx.drawImage(cp, 0, 0);
-    syncEditMaskOutput(editMaskFeatherRef.current, copiedBounds);
-    syncEditMaskHistoryFlags();
+    const res = drawCommand(bctx, cmd, w, h);
+    pushEditMaskCommand(cmd);
+    syncEditMaskOutput(editMaskFeatherRef.current, res.nextBounds ?? null);
     setMessage("Copied Restore mask into Edit. Local mask edits stay isolated from Restore.");
-  }, [ensureEditMaskCanvases, syncEditMaskHistoryFlags, syncEditMaskOutput]);
+  }, [ensureEditMaskCanvases, pushEditMaskCommand, syncEditMaskOutput]);
 
   const handleEditMaskFeatherChange = useCallback(
     (nextRadius: number) => {
@@ -8043,17 +8262,20 @@ export default function App() {
           const nextRad: RadialGradientSpec = { ...editRadialGradientRef.current, feather: clamped };
           editRadialGradientRef.current = nextRad;
           setEditRadialGradient(nextRad);
+          editMaskBaseBakedFeatherRef.current = nextRad.feather > 0;
           renderRadialEditMaskProxyPreview(img.width, img.height, nextRad);
           return;
         }
 
         if (editLinearGradientRef.current) {
           const lg = editLinearGradientRef.current;
+          editMaskBaseBakedFeatherRef.current = clamped > 0;
           renderLinearEditMaskProxyPreview(img.width, img.height, lg, clamped);
           return;
         }
 
         if (editMaskBaseBoundsRef.current || editMaskBoundsRef.current) {
+          editMaskBaseBakedFeatherRef.current = false;
           const canvases = ensureEditMaskCanvases(img.width, img.height);
           if (!canvases) return;
           renderFeatheredEditMaskProxyPreview(canvases.base, img.width, img.height, clamped);
@@ -8142,6 +8364,7 @@ export default function App() {
       feather: nextRad.feather,
       inverted: Boolean(nextRad.inverted)
     });
+    editMaskBaseBakedFeatherRef.current = nextRad.feather > 0;
     editMaskProxyBaseSyncedRef.current = false;
     editMaskFullResDirtyRef.current = false;
     syncEditMaskOutput(0, res.nextBounds);
@@ -8365,6 +8588,8 @@ export default function App() {
   const canCrop = workspace === "edit" && cropMode && !showResult;
   const canOutpaint = workspace === "expand" && Boolean(fileName) && !showResult;
   const canOverlay = workspace === "edit" && activeEditSection === "overlay" && !showResult && Boolean(fileName);
+  const hasActiveOverlayPreview =
+    workspace === "edit" && !showResult && !editShowBefore && overlayItems.length > 0;
   const canAnnotate = workspace === "edit" && activeEditSection === "annotate" && !showResult && Boolean(fileName);
   const canRedact = workspace === "edit" && activeEditSection === "redact" && !showResult && Boolean(fileName);
   const canGeometry =
@@ -8829,89 +9054,181 @@ export default function App() {
     deleteRedaction: deleteSelectedRedaction
   };
 
-  const renderImageOverlayStage = useCallback(
-    (items: readonly OverlayItem[], selectedId: string | null, options?: { paintPreview?: boolean }) => {
-      if (options?.paintPreview && !editShowBeforeRef.current) {
-        const pCanvas = previewCanvas.current;
-        const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
-        if (pCanvas && base && base.width > 0 && base.height > 0 && items.length > 0) {
-          if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
-            pCanvas.width = base.width;
-            pCanvas.height = base.height;
-          }
-          const pctx = pCanvas.getContext("2d");
-          if (pctx) {
-            pctx.imageSmoothingEnabled = true;
-            pctx.imageSmoothingQuality = "high";
-            pctx.clearRect(0, 0, pCanvas.width, pCanvas.height);
-            const preCache = editPreOverlayCanvasRef.current;
-            const preMeta = editPreOverlayMetaRef.current;
-            if (
-              preCache &&
-              preMeta &&
-              preMeta.baseWidth === base.width &&
-              preMeta.baseHeight === base.height &&
-              preCache.width > 0 &&
-              preCache.height > 0
-            ) {
-              if (preMeta.activeGeo) {
-                const fitScale = Math.min(
-                  pCanvas.width / Math.max(1, preCache.width),
-                  pCanvas.height / Math.max(1, preCache.height)
-                );
-                const drawW = preCache.width * fitScale;
-                const drawH = preCache.height * fitScale;
-                const drawX = (pCanvas.width - drawW) / 2;
-                const drawY = (pCanvas.height - drawH) / 2;
-                pctx.drawImage(preCache, 0, 0, preCache.width, preCache.height, drawX, drawY, drawW, drawH);
-              } else {
-                pctx.drawImage(preCache, 0, 0, preCache.width, preCache.height, 0, 0, pCanvas.width, pCanvas.height);
-              }
-            } else {
-              pctx.drawImage(base, 0, 0);
-            }
-            renderOverlaysToContext(pctx, items, item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null);
-          }
+  const cancelOverlayRenderFrame = useCallback(() => {
+    overlayRenderSchedulerRef.current?.cancel();
+  }, []);
+
+  const releaseOverlayProxy = useCallback(() => {
+    overlayBaseProxyRef.current = releaseOverlayBaseProxy(overlayBaseProxyRef.current);
+  }, []);
+
+  const renderOverlayPreview = useCallback((items: readonly OverlayItem[]) => {
+    if (editShowBeforeRef.current) return;
+    const pCanvas = previewCanvas.current;
+    const base = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!pCanvas || !base || base.width <= 0 || base.height <= 0) return;
+
+    if (items.length === 0) {
+      overlayBaseProxyRef.current = releaseOverlayBaseProxy(overlayBaseProxyRef.current);
+      if (
+        isDefaultAdj(adjRef.current) &&
+        !editPreOverlayMetaRef.current &&
+        !redactRegionsRef.current.some(r => r.active)
+      ) {
+        pCanvas.getContext("2d")?.clearRect(0, 0, pCanvas.width, pCanvas.height);
+        if (pCanvas.width !== base.width || pCanvas.height !== base.height) {
+          pCanvas.width = base.width;
+          pCanvas.height = base.height;
         }
+      }
+      return;
+    }
+
+    const preCache = editPreOverlayCanvasRef.current;
+    const preMeta = editPreOverlayMetaRef.current;
+    if (
+      preCache &&
+      preMeta &&
+      preMeta.baseWidth === base.width &&
+      preMeta.baseHeight === base.height &&
+      preCache.width > 0 &&
+      preCache.height > 0
+    ) {
+      if (!preMeta.activeGeo) {
+        renderOverlayPreviewToCanvas(
+          pCanvas,
+          base.width,
+          base.height,
+          preCache,
+          items,
+          item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null
+        );
+        return;
       }
 
-      if (!canOverlay) return;
-      const overlay = overlayCanvas.current;
-      if (!overlay) return;
-      const octx = overlay.getContext("2d");
-      if (!octx) return;
-      octx.clearRect(0, 0, overlay.width, overlay.height);
-      if (selectedId) {
-        const sel = items.find(i => i.id === selectedId);
-        if (sel) {
-          renderOverlaySelectionHandles(octx, sel, getOverlayRenderedScale());
-        }
+      const stage = stageRef.current;
+      const { width: proxyW, height: proxyH } = computePreviewProxyDimensions(
+        base.width,
+        base.height,
+        stage?.clientWidth,
+        stage?.clientHeight,
+        window.devicePixelRatio || 1
+      );
+      if (pCanvas.width !== proxyW || pCanvas.height !== proxyH) {
+        pCanvas.width = proxyW;
+        pCanvas.height = proxyH;
       }
-    },
-    [canOverlay, getOverlayRenderedScale]
-  );
+      const pctx = pCanvas.getContext("2d");
+      if (!pctx) return;
+      pctx.save();
+      pctx.imageSmoothingEnabled = true;
+      pctx.imageSmoothingQuality = "high";
+      pctx.clearRect(0, 0, proxyW, proxyH);
+      const fitScale = Math.min(
+        proxyW / Math.max(1, preCache.width),
+        proxyH / Math.max(1, preCache.height)
+      );
+      const drawW = preCache.width * fitScale;
+      const drawH = preCache.height * fitScale;
+      const drawX = (proxyW - drawW) / 2;
+      const drawY = (proxyH - drawH) / 2;
+      pctx.drawImage(preCache, 0, 0, preCache.width, preCache.height, drawX, drawY, drawW, drawH);
+      pctx.scale(proxyW / base.width, proxyH / base.height);
+      renderOverlaysToContext(
+        pctx,
+        items,
+        item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null
+      );
+      pctx.restore();
+      return;
+    }
+
+    const stage = stageRef.current;
+    const { width: proxyW, height: proxyH } = computePreviewProxyDimensions(
+      base.width,
+      base.height,
+      stage?.clientWidth,
+      stage?.clientHeight,
+      window.devicePixelRatio || 1
+    );
+
+    const cached = ensureOverlayBaseProxy(
+      overlayBaseProxyRef.current,
+      base,
+      docVersionRef.current,
+      proxyW,
+      proxyH
+    );
+    overlayBaseProxyRef.current = cached;
+    if (!cached) return;
+
+    renderOverlayPreviewToCanvas(
+      pCanvas,
+      base.width,
+      base.height,
+      cached.canvas,
+      items,
+      item => overlayAssetsRef.current.get(item.id)?.proxyCanvas ?? null
+    );
+  }, []);
+
+  const renderOverlayHandles = useCallback((items: readonly OverlayItem[], selectedId: string | null) => {
+    if (!canOverlay) return;
+    const overlay = overlayCanvas.current;
+    if (!overlay) return;
+    const octx = overlay.getContext("2d");
+    if (!octx) return;
+    octx.clearRect(0, 0, overlay.width, overlay.height);
+    if (selectedId) {
+      const sel = items.find(i => i.id === selectedId);
+      if (sel) {
+        renderOverlaySelectionHandles(octx, sel, getOverlayRenderedScale());
+      }
+    }
+  }, [canOverlay, getOverlayRenderedScale]);
+
+  overlayRenderHandlersRef.current = {
+    preview: () => renderOverlayPreview(overlayItemsRef.current),
+    handles: () => renderOverlayHandles(overlayItemsRef.current, overlaySelectedIdRef.current)
+  };
 
   useEffect(() => {
-    if (canOverlay) {
-      renderImageOverlayStage(overlayItems, overlaySelectedId);
-    } else if (canAnnotate) {
+    if (!hasActiveOverlayPreview) {
+      cancelOverlayRenderFrame();
+      releaseOverlayProxy();
+      return;
+    }
+    return () => {
+      cancelOverlayRenderFrame();
+    };
+  }, [hasActiveOverlayPreview, cancelOverlayRenderFrame, releaseOverlayProxy]);
+
+  useEffect(() => {
+    if (!canOverlay) return;
+    renderOverlayHandles(overlayItemsRef.current, overlaySelectedId);
+  }, [canOverlay, overlayItems, overlaySelectedId, canvasDisplayScale, zoom, renderOverlayHandles]);
+
+  useEffect(() => {
+    if (!canOverlay) return;
+    const sel = overlayItems.find(i => i.id === overlaySelectedId) ?? null;
+    syncOverlaySliderDom(sel);
+  }, [canOverlay, overlayItems, overlaySelectedId]);
+
+  useEffect(() => {
+    if (canAnnotate) {
       renderAnnotateOverlay(annotateItems, annotateSelectedId);
     } else if (canRedact) {
       renderRedactOverlayCanvas(redactRegions, redactSelectedId);
     }
   }, [
-    canOverlay,
     canAnnotate,
     canRedact,
-    overlayItems,
-    overlaySelectedId,
     annotateItems,
     annotateSelectedId,
     redactRegions,
     redactSelectedId,
     canvasDisplayScale,
     zoom,
-    renderImageOverlayStage,
     renderAnnotateOverlay,
     renderRedactOverlayCanvas
   ]);
@@ -10505,10 +10822,9 @@ export default function App() {
       editMaskLastPtRef.current = p;
       editMaskStrokePtsRef.current = [p];
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
-      const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
       const isEraser = editMaskTool === "eraser";
       const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
-      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, isEraser, brushHardness, brushFlow);
+      drawDab(bctx, p.x, p.y, editMaskBrushSize / 2, isEraser, 100, brushFlow);
       const r = Math.ceil(editMaskBrushSize / 2) + 2;
       const dirty = clampRect({ x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 }, cw, ch);
       if (!isEraser && dirty) {
@@ -10521,10 +10837,11 @@ export default function App() {
           const pbctx = synced.proxyBase.getContext("2d", { willReadFrequently: true })!;
           const pp = scalePointToProxy(p, cw, ch, synced.pw, synced.ph);
           const pr = Math.max(0.5, scaleRadiusToProxy(editMaskBrushSize / 2, cw, ch, synced.pw, synced.ph));
-          drawDab(pbctx, pp.x, pp.y, pr, isEraser, brushHardness, brushFlow);
+          drawDab(pbctx, pp.x, pp.y, pr, isEraser, 100, brushFlow);
         }
         editMaskFullResDirtyRef.current = true;
-        renderFeatheredEditMaskProxyPreview(canvases.base, cw, ch, editMaskFeatherRef.current);
+        const postFeather = editMaskBaseBakedFeatherRef.current ? 0 : editMaskFeatherRef.current;
+        renderFeatheredEditMaskProxyPreview(canvases.base, cw, ch, postFeather);
       }
       return;
     }
@@ -10586,13 +10903,11 @@ export default function App() {
             overlayDragRef.current = { mode: "resize", id: hit.id, handle: hit.handle, origItem: targetItem };
             setOverlayCursor(hit.handle === "nw" || hit.handle === "se" ? "nwse-resize" : "nesw-resize");
           }
-          renderImageOverlayStage(overlayItemsRef.current, hit.id);
           return;
         }
       }
       overlaySelectedIdRef.current = null;
       setOverlaySelectedId(null);
-      renderImageOverlayStage(overlayItemsRef.current, null);
       return;
     }
 
@@ -11074,6 +11389,7 @@ export default function App() {
             editMaskRafRef.current = null;
             const cur = editLinearGradientRef.current;
             if (!cur) return;
+            editMaskBaseBakedFeatherRef.current = editMaskFeatherRef.current > 0;
             renderLinearEditMaskProxyPreview(cw, ch, cur, editMaskFeatherRef.current);
           });
         }
@@ -11171,6 +11487,7 @@ export default function App() {
             editMaskRafRef.current = null;
             const cur = editRadialGradientRef.current;
             if (!cur) return;
+            editMaskBaseBakedFeatherRef.current = cur.feather > 0;
             renderRadialEditMaskProxyPreview(cw, ch, cur);
           });
         }
@@ -11185,10 +11502,9 @@ export default function App() {
       editMaskLastPtRef.current = p;
       editMaskStrokePtsRef.current.push(p);
       const bctx = canvases.base.getContext("2d", { willReadFrequently: true })!;
-      const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
       const isEraser = editMaskTool === "eraser";
       const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
-      drawStrokePath(bctx, [prev, p], editMaskBrushSize, isEraser, brushHardness, brushFlow, true);
+      drawStrokePath(bctx, [prev, p], editMaskBrushSize, isEraser, 100, brushFlow, true);
       const pad = Math.ceil(editMaskBrushSize / 2) + 2;
       const dirty = clampRect(
         {
@@ -11210,13 +11526,14 @@ export default function App() {
         const pPrev = scalePointToProxy(prev, cw, ch, synced.pw, synced.ph);
         const pCur = scalePointToProxy(p, cw, ch, synced.pw, synced.ph);
         const pBrush = Math.max(1, scaleRadiusToProxy(editMaskBrushSize, cw, ch, synced.pw, synced.ph));
-        drawStrokePath(pbctx, [pPrev, pCur], pBrush, isEraser, brushHardness, brushFlow, true);
+        drawStrokePath(pbctx, [pPrev, pCur], pBrush, isEraser, 100, brushFlow, true);
       }
       editMaskFullResDirtyRef.current = true;
       if (editMaskRafRef.current === null) {
         editMaskRafRef.current = requestAnimationFrame(() => {
           editMaskRafRef.current = null;
-          renderFeatheredEditMaskProxyPreview(canvases.base, cw, ch, editMaskFeatherRef.current);
+          const postFeather = editMaskBaseBakedFeatherRef.current ? 0 : editMaskFeatherRef.current;
+          renderFeatheredEditMaskProxyPreview(canvases.base, cw, ch, postFeather);
         });
       }
       return;
@@ -11285,7 +11602,8 @@ export default function App() {
       }
       const next = overlayItemsRef.current.map(i => (i.id === drag.id ? updated : i));
       overlayItemsRef.current = next;
-      renderImageOverlayStage(next, drag.id, { paintPreview: true });
+      syncOverlaySliderDom(updated);
+      scheduleOverlayRenderFromRef({ preview: true, handles: true });
       return;
     }
 
@@ -11491,6 +11809,7 @@ export default function App() {
             inverted: Boolean(cur.inverted)
           });
           editMaskFeatherCommittedRef.current = editMaskFeatherRef.current;
+          editMaskBaseBakedFeatherRef.current = editMaskFeatherRef.current > 0;
           editMaskProxyBaseSyncedRef.current = false;
           editMaskFullResDirtyRef.current = false;
           syncEditMaskOutput(0, res.nextBounds);
@@ -11531,6 +11850,7 @@ export default function App() {
             inverted: Boolean(cur.inverted)
           });
           editMaskFeatherCommittedRef.current = geom.feather;
+          editMaskBaseBakedFeatherRef.current = geom.feather > 0;
           editMaskProxyBaseSyncedRef.current = false;
           editMaskFullResDirtyRef.current = false;
           syncEditMaskOutput(0, res.nextBounds);
@@ -11544,13 +11864,12 @@ export default function App() {
       const pts = editMaskStrokePtsRef.current;
       editMaskStrokePtsRef.current = [];
       if (pts.length > 0 && canvases) {
-        const brushHardness = Math.max(0, 100 - editMaskFeatherRef.current);
         const brushFlow = Math.max(1, Math.min(100, Math.round(editMaskFlow)));
         pushEditMaskCommand({
           kind: "stroke",
           eraser: editMaskTool === "eraser",
           brush: editMaskBrushSize,
-          hardness: brushHardness,
+          hardness: 100,
           opacity: brushFlow,
           points: pts
         });
@@ -11564,7 +11883,8 @@ export default function App() {
           );
         }
         editMaskFullResDirtyRef.current = false;
-        syncEditMaskOutput(editMaskFeatherRef.current, editMaskBaseBoundsRef.current);
+        const postFeather = editMaskBaseBakedFeatherRef.current ? 0 : editMaskFeatherRef.current;
+        syncEditMaskOutput(postFeather, editMaskBaseBoundsRef.current);
       }
       return;
     }
@@ -11620,6 +11940,7 @@ export default function App() {
       const drag = overlayDragRef.current;
       overlayDragRef.current = null;
       if (!drag) return;
+      cancelOverlayRenderFrame();
       const finalItem = overlayItemsRef.current.find(i => i.id === drag.id);
       const changed = Boolean(
         finalItem &&
@@ -11631,8 +11952,6 @@ export default function App() {
       );
       if (changed) {
         commitOverlayStage(overlayItemsRef.current, drag.id);
-      } else {
-        setOverlayItems([...overlayItemsRef.current]);
       }
       setOverlayCursor("default");
       return;
@@ -12156,7 +12475,9 @@ export default function App() {
         hasRedact: redactRegionsRef.current.length > 0,
         resetRedact: resetRedactStage,
         hasOverlay: overlayItemsRef.current.length > 0 || overlayAssetsRef.current.size > 0,
-        cancelOverlay: cancelOverlayStage
+        cancelOverlay: cancelOverlayStage,
+        hasEditMask,
+        clearEditMask
       });
     }
 
@@ -12532,71 +12853,75 @@ export default function App() {
                 `AI Fill failed: ${detail}. Try Auto-crop or Transparent edge mode, or switch to WASM.`
             },
             async () => {
-              const warpedFilled = document.createElement("canvas");
-              warpedFilled.width = warped.width;
-              warpedFilled.height = warped.height;
-              const wfCtx = warpedFilled.getContext("2d", { willReadFrequently: true })!;
-              wfCtx.drawImage(warped, 0, 0);
-              const wfData = wfCtx.getImageData(0, 0, warpedFilled.width, warpedFilled.height);
-              fillTransparentForInpaint(wfData, "edge");
-              wfCtx.putImageData(wfData, 0, 0);
-
               for (let i = 0; i < clusters.length; i++) {
                 if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
                 const { roi, inferW, inferH } = clusters[i];
+                const { width: txW, height: txH } = resolveInpaintTransferDimensions("lama", inferW, inferH);
                 setMessage(`AI filling exposed corners (${i + 1} / ${clusters.length})…`);
 
-                const roiImgCanvas = document.createElement("canvas");
-                roiImgCanvas.width = inferW;
-                roiImgCanvas.height = inferH;
-                const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
-                roiImgCtx.drawImage(warpedFilled, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+                let roiImgCanvas: HTMLCanvasElement | null = null;
+                let roiMaskCanvas: HTMLCanvasElement | null = null;
+                let rawRoi: HTMLCanvasElement | null = null;
+                let roiScaled: HTMLCanvasElement | null = null;
+                try {
+                  roiImgCanvas = document.createElement("canvas");
+                  roiImgCanvas.width = txW;
+                  roiImgCanvas.height = txH;
+                  const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
+                  roiImgCtx.drawImage(warped, roi.x, roi.y, roi.w, roi.h, 0, 0, txW, txH);
 
-                const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
+                  const roiImgData = roiImgCtx.getImageData(0, 0, txW, txH);
+                  fillTransparentForInpaint(roiImgData, "edge");
 
-                const roiMaskCanvas = document.createElement("canvas");
-                roiMaskCanvas.width = inferW;
-                roiMaskCanvas.height = inferH;
-                const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
-                rmCtx.imageSmoothingEnabled = false;
-                rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+                  roiMaskCanvas = document.createElement("canvas");
+                  roiMaskCanvas.width = txW;
+                  roiMaskCanvas.height = txH;
+                  const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+                  rmCtx.imageSmoothingEnabled = false;
+                  rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, txW, txH);
 
-                const imgBuf = roiImgData.data.buffer;
-                const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
+                  const imgBuf = roiImgData.data.buffer;
+                  const maskBuf = rmCtx.getImageData(0, 0, txW, txH).data.buffer;
 
-                const res = await runWorkerTask(
-                  { type: "run", ortPath, engine, modelKey: "lama", width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
-                  [imgBuf, maskBuf]
-                );
-                if (docIdRef.current !== activeDocId) return;
+                  const res = await runWorkerTask(
+                    { type: "run", ortPath, engine, modelKey: "lama", width: txW, height: txH, imageRgba: imgBuf, maskRgba: maskBuf },
+                    [imgBuf, maskBuf]
+                  );
+                  if (docIdRef.current !== activeDocId) return;
 
-                const rawRoi = document.createElement("canvas");
-                rawRoi.width = res.width;
-                rawRoi.height = res.height;
-                rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(
-                  new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
-                  0,
-                  0
-                );
+                  rawRoi = document.createElement("canvas");
+                  rawRoi.width = res.width;
+                  rawRoi.height = res.height;
+                  rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(
+                    new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height),
+                    0,
+                    0
+                  );
 
-                const roiScaled = document.createElement("canvas");
-                roiScaled.width = roi.w;
-                roiScaled.height = roi.h;
-                roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
+                  roiScaled = document.createElement("canvas");
+                  roiScaled.width = roi.w;
+                  roiScaled.height = roi.h;
+                  roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
 
-                const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
-                const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
-                const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
+                  const origRoi = outCtx.getImageData(roi.x, roi.y, roi.w, roi.h);
+                  const repRoi = roiScaled.getContext("2d")!.getImageData(0, 0, roi.w, roi.h);
+                  const rawMaskRoi = mask.getContext("2d")!.getImageData(roi.x, roi.y, roi.w, roi.h);
 
-                for (let p = 0; p < origRoi.data.length; p += 4) {
-                  if (rawMaskRoi.data[p] < 128) {
-                    origRoi.data[p] = repRoi.data[p];
-                    origRoi.data[p + 1] = repRoi.data[p + 1];
-                    origRoi.data[p + 2] = repRoi.data[p + 2];
-                    origRoi.data[p + 3] = 255;
+                  for (let p = 0; p < origRoi.data.length; p += 4) {
+                    if (rawMaskRoi.data[p] < 128) {
+                      origRoi.data[p] = repRoi.data[p];
+                      origRoi.data[p + 1] = repRoi.data[p + 1];
+                      origRoi.data[p + 2] = repRoi.data[p + 2];
+                      origRoi.data[p + 3] = 255;
+                    }
                   }
+                  outCtx.putImageData(origRoi, roi.x, roi.y);
+                } finally {
+                  releaseCanvas(roiImgCanvas);
+                  releaseCanvas(roiMaskCanvas);
+                  releaseCanvas(rawRoi);
+                  releaseCanvas(roiScaled);
                 }
-                outCtx.putImageData(origRoi, roi.x, roi.y);
               }
               succeeded = true;
             }
@@ -12747,7 +13072,16 @@ export default function App() {
       });
       const count = items.length;
       liveEditExportReqIdRef.current += 1;
+      clearPendingOverlayKeyTimer();
+      overlayKeyDirtyRef.current = false;
+      cancelOverlayRenderFrame();
+      overlayBaseProxyRef.current = releaseOverlayBaseProxy(overlayBaseProxyRef.current);
       clearEditPreviewCanvas();
+      const pCanvas = previewCanvas.current;
+      if (pCanvas && (pCanvas.width !== base.width || pCanvas.height !== base.height)) {
+        pCanvas.width = base.width;
+        pCanvas.height = base.height;
+      }
       for (const asset of overlayAssetsRef.current.values()) {
         releaseCanvas(asset.proxyCanvas);
         URL.revokeObjectURL(asset.thumbUrl);
@@ -14690,22 +15024,6 @@ export default function App() {
     const outCtx = outCanvas.getContext("2d", { willReadFrequently: true })!;
     outCtx.drawImage(image, 0, 0);
 
-    // Pre-fill transparent expanded borders across the full image BEFORE any ROI/tile
-    // downscale so anti-aliased transparent black never bleeds into edges and empty
-    // tiles never feed all-zero (0,0,0,0) black into the inpainting model.
-    let inpaintSource: HTMLCanvasElement = image;
-    if (isOutpaint) {
-      const filledCanvas = document.createElement("canvas");
-      filledCanvas.width = image.width;
-      filledCanvas.height = image.height;
-      const filledCtx = filledCanvas.getContext("2d", { willReadFrequently: true })!;
-      filledCtx.drawImage(image, 0, 0);
-      const fullImgData = filledCtx.getImageData(0, 0, filledCanvas.width, filledCanvas.height);
-      fillTransparentForInpaint(fullImgData, expandBg, expandSolid);
-      filledCtx.putImageData(fullImgData, 0, 0);
-      inpaintSource = filledCanvas;
-    }
-
     const ortPath = new URL("ort/", window.location.href).href;
 
     await runSingleImageInference(
@@ -14721,69 +15039,82 @@ export default function App() {
         for (let i = 0; i < clusters.length; i++) {
           if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
           const { roi, writeRect, inferW, inferH, downscaled } = clusters[i];
+          const { width: txW, height: txH } = resolveInpaintTransferDimensions(inpaintModelKey, inferW, inferH);
+          const effectiveDownscaled = downscaled || txW < roi.w || txH < roi.h;
           setMessage(
-            `${isOutpaint ? "Outpainting" : "Restoring"} region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${downscaled ? ` → ${inferW}×${inferH} budget` : ""})…`
+            `${isOutpaint ? "Outpainting" : "Restoring"} region ${i + 1} / ${clusters.length} (${roi.w}×${roi.h}${effectiveDownscaled ? ` → ${txW}×${txH} budget` : ""})…`
           );
 
-          const roiImgCanvas = document.createElement("canvas");
-          roiImgCanvas.width = inferW;
-          roiImgCanvas.height = inferH;
-          const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
-          roiImgCtx.drawImage(inpaintSource, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
+          let roiImgCanvas: HTMLCanvasElement | null = null;
+          let roiMaskCanvas: HTMLCanvasElement | null = null;
+          let rawRoi: HTMLCanvasElement | null = null;
+          let roiScaled: HTMLCanvasElement | null = null;
+          let featherMaskCanvas: HTMLCanvasElement | null = null;
+          try {
+            roiImgCanvas = document.createElement("canvas");
+            roiImgCanvas.width = txW;
+            roiImgCanvas.height = txH;
+            const roiImgCtx = roiImgCanvas.getContext("2d", { willReadFrequently: true })!;
+            roiImgCtx.drawImage(image, roi.x, roi.y, roi.w, roi.h, 0, 0, txW, txH);
 
-          const roiImgData = roiImgCtx.getImageData(0, 0, inferW, inferH);
-          if (!isOutpaint) {
+            const roiImgData = roiImgCtx.getImageData(0, 0, txW, txH);
             fillTransparentForInpaint(roiImgData, expandBg, expandSolid);
+
+            roiMaskCanvas = document.createElement("canvas");
+            roiMaskCanvas.width = txW;
+            roiMaskCanvas.height = txH;
+            const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+            rmCtx.imageSmoothingEnabled = false;
+            rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, txW, txH);
+
+            const imgBuf = roiImgData.data.buffer;
+            const maskBuf = rmCtx.getImageData(0, 0, txW, txH).data.buffer;
+
+            const res = await runWorkerTask(
+              { type: "run", ortPath, engine: activeEngine, modelKey: inpaintModelKey, width: txW, height: txH, imageRgba: imgBuf, maskRgba: maskBuf },
+              [imgBuf, maskBuf]
+            );
+            if (docIdRef.current !== activeDocId) return;
+
+            rawRoi = document.createElement("canvas");
+            rawRoi.width = res.width;
+            rawRoi.height = res.height;
+            rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+
+            roiScaled = document.createElement("canvas");
+            roiScaled.width = roi.w;
+            roiScaled.height = roi.h;
+            roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
+
+            featherMaskCanvas = document.createElement("canvas");
+            featherMaskCanvas.width = roi.w;
+            featherMaskCanvas.height = roi.h;
+            const fmCtx = featherMaskCanvas.getContext("2d", { willReadFrequently: true })!;
+            if (featherPx > 0) fmCtx.filter = `blur(${featherPx}px)`;
+            fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
+            fmCtx.filter = "none";
+
+            const target = writeRect ?? roi;
+            const localX = target.x - roi.x;
+            const localY = target.y - roi.y;
+
+            const origRoi = outCtx.getImageData(target.x, target.y, target.w, target.h);
+            const repRoi = roiScaled.getContext("2d")!.getImageData(localX, localY, target.w, target.h);
+            const rawMaskRoi = mask.getContext("2d")!.getImageData(target.x, target.y, target.w, target.h);
+            const maskRoi = fmCtx.getImageData(localX, localY, target.w, target.h);
+            // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
+            for (let p = 0; p < maskRoi.data.length; p += 4) {
+              if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
+            }
+            const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
+            outCtx.putImageData(new ImageData(blended, target.w, target.h), target.x, target.y);
+          } finally {
+            releaseCanvas(roiImgCanvas);
+            releaseCanvas(roiMaskCanvas);
+            releaseCanvas(rawRoi);
+            releaseCanvas(roiScaled);
+            releaseCanvas(featherMaskCanvas);
           }
-
-          const roiMaskCanvas = document.createElement("canvas");
-          roiMaskCanvas.width = inferW;
-          roiMaskCanvas.height = inferH;
-          const rmCtx = roiMaskCanvas.getContext("2d", { willReadFrequently: true })!;
-          rmCtx.imageSmoothingEnabled = false;
-          rmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, inferW, inferH);
-
-          const imgBuf = roiImgData.data.buffer;
-          const maskBuf = rmCtx.getImageData(0, 0, inferW, inferH).data.buffer;
-
-          const res = await runWorkerTask(
-            { type: "run", ortPath, engine: activeEngine, modelKey: inpaintModelKey, width: inferW, height: inferH, imageRgba: imgBuf, maskRgba: maskBuf },
-            [imgBuf, maskBuf]
-          );
-          if (docIdRef.current !== activeDocId) return;
-
-          const rawRoi = document.createElement("canvas");
-          rawRoi.width = res.width;
-          rawRoi.height = res.height;
-          rawRoi.getContext("2d", { willReadFrequently: true })!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
-
-          const roiScaled = document.createElement("canvas");
-          roiScaled.width = roi.w;
-          roiScaled.height = roi.h;
-          roiScaled.getContext("2d", { willReadFrequently: true })!.drawImage(rawRoi, 0, 0, roi.w, roi.h);
-
-          const featherMaskCanvas = document.createElement("canvas");
-          featherMaskCanvas.width = roi.w;
-          featherMaskCanvas.height = roi.h;
-          const fmCtx = featherMaskCanvas.getContext("2d", { willReadFrequently: true })!;
-          if (featherPx > 0) fmCtx.filter = `blur(${featherPx}px)`;
-          fmCtx.drawImage(mask, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
-          fmCtx.filter = "none";
-
-          const target = writeRect ?? roi;
-          const localX = target.x - roi.x;
-          const localY = target.y - roi.y;
-
-          const origRoi = outCtx.getImageData(target.x, target.y, target.w, target.h);
-          const repRoi = roiScaled.getContext("2d")!.getImageData(localX, localY, target.w, target.h);
-          const rawMaskRoi = mask.getContext("2d")!.getImageData(target.x, target.y, target.w, target.h);
-          const maskRoi = fmCtx.getImageData(localX, localY, target.w, target.h);
-          // Keep 100% repair opacity everywhere inside the unfeathered mask so fake border pixels never bleed back in
-          for (let p = 0; p < maskRoi.data.length; p += 4) {
-            if (rawMaskRoi.data[p] < 128) maskRoi.data[p] = 0;
-          }
-          const blended = compositeMaskedRegion(origRoi.data, repRoi.data, maskRoi.data);
-          outCtx.putImageData(new ImageData(blended, target.w, target.h), target.x, target.y);
         }
 
         if (docIdRef.current !== activeDocId || cancelEpochRef.current !== runCancelEpoch) return;
@@ -15798,6 +16129,7 @@ export default function App() {
       getActiveDraftKinds({
         hasDocument: Boolean(fileName),
         hasEditAdjustments: !isDefaultAdj(adj),
+        hasEditMask,
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
@@ -15808,7 +16140,7 @@ export default function App() {
         hasCutoutDraft: cutoutActive,
         hasLensBlurDraft: depthMapReady
       }),
-    [fileName, adj, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, overlayItems.length, expandLeft, expandRight, expandTop, expandBottom, cutoutActive, depthMapReady]
+    [fileName, adj, hasEditMask, cropMode, cropRect, hasGeometryDraft, textActive, textInput, annotateItems, redactRegions, overlayItems.length, expandLeft, expandRight, expandTop, expandBottom, cutoutActive, depthMapReady]
   );
 
   const hasUnsavedChanges = useMemo(
@@ -15816,6 +16148,7 @@ export default function App() {
       computeHasUnsavedChanges({
         hasDocument: Boolean(fileName),
         hasEditAdjustments: !isDefaultAdj(adj),
+        hasEditMask,
         hasCropDraft: cropMode && Boolean(cropRect),
         hasGeometryDraft,
         hasTextDraft: textActive && textInput.trim().length > 0,
@@ -15834,6 +16167,7 @@ export default function App() {
     [
       fileName,
       adj,
+      hasEditMask,
       cropMode,
       cropRect,
       hasGeometryDraft,
@@ -15859,8 +16193,6 @@ export default function App() {
   const hasPendingEditAdjustments = Boolean(fileName) && !isDefaultAdj(adj);
   const hasGeometryPreview = workspace === "edit" && !showResult && hasGeometryDraft && !geometryShowBefore;
   const hasActiveRedactRegions = redactRegions.some(r => r.active);
-  const hasActiveOverlayPreview =
-    workspace === "edit" && !showResult && !editShowBefore && overlayItems.length > 0;
   const hasActiveRedactPreview =
     workspace === "edit" && !showResult && !editShowBefore && hasActiveRedactRegions;
   const hasEditPreview =
@@ -17763,7 +18095,9 @@ export default function App() {
                   Switch to {pendingOpenGuard.label}?{" "}
                   {hasCommittableDrafts(activeDrafts)
                     ? "Commit your active edits before switching, or discard them."
-                    : "Outpaint preview has not been generated yet — discard it to switch."}
+                    : activeDrafts.includes("outpaint") && !activeDrafts.includes("editMask")
+                      ? "Outpaint preview has not been generated yet — discard it to switch."
+                      : "Discard your active draft to switch."}
                 </span>
               </div>
             </div>
@@ -17887,8 +18221,9 @@ export default function App() {
             inert={workspace !== "generate" || showProjectsDrawer}
           >
             <GenerateWorkspace
-              defaultEngine={engine}
+              engine={engine}
               webGpuSupported={webGpuSupported}
+              onEngineChange={setEngine}
               refreshToken={generateCacheRefreshToken}
               externalBusy={anyBusy}
               onDownloadModel={downloadModel}
@@ -21089,12 +21424,14 @@ export default function App() {
                             <>
                               <div className="adj-sliders-col">
                                 <label className="slider-field">
-                                  <span>Position X <b>{Math.round(selectedOverlay.x)} px</b></span>
+                                  <span>Position X <b ref={el => { overlaySliderDomRefs.current.xLabel = el; }}>{Math.round(selectedOverlay.x)} px</b></span>
                                   <input
+                                    key={`overlay-x-${selectedOverlay.id}`}
+                                    ref={el => { overlaySliderDomRefs.current.xInput = el; }}
                                     type="range"
                                     min={bounds.minX}
                                     max={bounds.maxX}
-                                    value={Math.round(selectedOverlay.x)}
+                                    defaultValue={Math.round(selectedOverlay.x)}
                                     onChange={e => {
                                       const nextX = Number(e.target.value);
                                       transformSelectedOverlay(
@@ -21110,12 +21447,14 @@ export default function App() {
                                   />
                                 </label>
                                 <label className="slider-field">
-                                  <span>Position Y <b>{Math.round(selectedOverlay.y)} px</b></span>
+                                  <span>Position Y <b ref={el => { overlaySliderDomRefs.current.yLabel = el; }}>{Math.round(selectedOverlay.y)} px</b></span>
                                   <input
+                                    key={`overlay-y-${selectedOverlay.id}`}
+                                    ref={el => { overlaySliderDomRefs.current.yInput = el; }}
                                     type="range"
                                     min={bounds.minY}
                                     max={bounds.maxY}
-                                    value={Math.round(selectedOverlay.y)}
+                                    defaultValue={Math.round(selectedOverlay.y)}
                                     onChange={e => {
                                       const nextY = Number(e.target.value);
                                       transformSelectedOverlay(
@@ -21131,12 +21470,14 @@ export default function App() {
                                   />
                                 </label>
                                 <label className="slider-field">
-                                  <span>Scale <b>{scalePct}%</b></span>
+                                  <span>Scale <b ref={el => { overlaySliderDomRefs.current.scaleLabel = el; }}>{scalePct}%</b></span>
                                   <input
+                                    key={`overlay-scale-${selectedOverlay.id}`}
+                                    ref={el => { overlaySliderDomRefs.current.scaleInput = el; }}
                                     type="range"
                                     min={scaleRange.min}
                                     max={scaleRange.max}
-                                    value={clampedScale}
+                                    defaultValue={clampedScale}
                                     onChange={e => {
                                       const nextScale = Number(e.target.value);
                                       transformSelectedOverlay(
@@ -21182,12 +21523,14 @@ export default function App() {
 
                               <div className="adj-sliders-col">
                                 <label className="slider-field">
-                                  <span>Opacity <b>{Math.round(selectedOverlay.opacity)}%</b></span>
+                                  <span>Opacity <b ref={el => { overlaySliderDomRefs.current.opacityLabel = el; }}>{Math.round(selectedOverlay.opacity)}%</b></span>
                                   <input
+                                    key={`overlay-opacity-${selectedOverlay.id}`}
+                                    ref={el => { overlaySliderDomRefs.current.opacityInput = el; }}
                                     type="range"
                                     min={0}
                                     max={100}
-                                    value={Math.round(selectedOverlay.opacity)}
+                                    defaultValue={Math.round(selectedOverlay.opacity)}
                                     onChange={e => updateSelectedOverlay({ opacity: Number(e.target.value) }, false)}
                                     onPointerUp={commitPendingOverlaySlider}
                                     onPointerCancel={commitPendingOverlaySlider}
@@ -21196,12 +21539,14 @@ export default function App() {
                                   />
                                 </label>
                                 <label className="slider-field">
-                                  <span>Rotation <b>{Math.round(selectedOverlay.rotationDeg)}°</b></span>
+                                  <span>Rotation <b ref={el => { overlaySliderDomRefs.current.rotationLabel = el; }}>{Math.round(selectedOverlay.rotationDeg)}°</b></span>
                                   <input
+                                    key={`overlay-rotation-${selectedOverlay.id}`}
+                                    ref={el => { overlaySliderDomRefs.current.rotationInput = el; }}
                                     type="range"
                                     min={-180}
                                     max={180}
-                                    value={Math.round(selectedOverlay.rotationDeg)}
+                                    defaultValue={Math.round(selectedOverlay.rotationDeg)}
                                     onChange={e => updateSelectedOverlay({ rotationDeg: Number(e.target.value) }, false)}
                                     onPointerUp={commitPendingOverlaySlider}
                                     onPointerCancel={commitPendingOverlaySlider}
