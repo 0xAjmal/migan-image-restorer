@@ -37,48 +37,57 @@ export const DL2_SCHEDULER = {
   guidanceScale: 1.0
 } as const;
 
+const [
+  dl2TextEncoderGraph,
+  dl2TextEncoderWeights,
+  dl2TransformerGraph,
+  dl2TransformerWeights,
+  dl2VaeDecoder,
+  dl2Tokenizer
+] = modelManifest.dreamlite2.assets;
+
 export const DL2_ASSETS = {
   textEncoderGraph: {
-    localFile: modelManifest.dl2TextEncoder.localFile,
-    url: modelManifest.dl2TextEncoder.url,
-    sha256: modelManifest.dl2TextEncoder.sha256,
-    maxBytes: 5_916_245,
-    label: "DreamLite2 Text Encoder Graph (~5.9 MB)"
+    localFile: dl2TextEncoderGraph.localFile,
+    url: dl2TextEncoderGraph.url,
+    sha256: dl2TextEncoderGraph.sha256,
+    maxBytes: dl2TextEncoderGraph.maxBytes,
+    label: dl2TextEncoderGraph.label
   },
   textEncoderWeights: {
-    localFile: "text_encoder.onnx.data",
-    url: `https://huggingface.co/${DL2_HF_REPO}/resolve/${DL2_HF_COMMIT}/text_encoder.onnx.data`,
-    sha256: "b07ed391f05f5afa28f462388db1ad7914ce00a5e89d952e0f3c4d02586c0bd4",
-    maxBytes: 401_523_824,
-    label: "Qwen3.5-0.8B GPTQ INT4 Weights (~401.5 MB)"
+    localFile: dl2TextEncoderWeights.localFile,
+    url: dl2TextEncoderWeights.url,
+    sha256: dl2TextEncoderWeights.sha256,
+    maxBytes: dl2TextEncoderWeights.maxBytes,
+    label: dl2TextEncoderWeights.label
   },
   transformerGraph: {
-    localFile: modelManifest.dl2Transformer.localFile,
-    url: modelManifest.dl2Transformer.url,
-    sha256: modelManifest.dl2Transformer.sha256,
-    maxBytes: 2_062_974,
-    label: "DreamLite2 DiT Graph (~2.1 MB)"
+    localFile: dl2TransformerGraph.localFile,
+    url: dl2TransformerGraph.url,
+    sha256: dl2TransformerGraph.sha256,
+    maxBytes: dl2TransformerGraph.maxBytes,
+    label: dl2TransformerGraph.label
   },
   transformerWeights: {
-    localFile: "transformer.onnx.data",
-    url: `https://huggingface.co/${DL2_HF_REPO}/resolve/${DL2_HF_COMMIT}/transformer.onnx.data`,
-    sha256: "20ddb3fedf812786e6896cc92c3f214e80c37d5487f36fe184b6afb144e1eb00",
-    maxBytes: 310_560_768,
-    label: "DreamLite2 0.39B DiT GPTQ INT4 (~310.6 MB)"
+    localFile: dl2TransformerWeights.localFile,
+    url: dl2TransformerWeights.url,
+    sha256: dl2TransformerWeights.sha256,
+    maxBytes: dl2TransformerWeights.maxBytes,
+    label: dl2TransformerWeights.label
   },
   vaeDecoder: {
-    localFile: modelManifest.dl2VaeDecoder.localFile,
-    url: modelManifest.dl2VaeDecoder.url,
-    sha256: modelManifest.dl2VaeDecoder.sha256,
-    maxBytes: 2_710_714,
-    label: "TAEF2 Decoder FP16 (~2.7 MB)"
+    localFile: dl2VaeDecoder.localFile,
+    url: dl2VaeDecoder.url,
+    sha256: dl2VaeDecoder.sha256,
+    maxBytes: dl2VaeDecoder.maxBytes,
+    label: dl2VaeDecoder.label
   },
   tokenizer: {
-    localFile: "dl2_tokenizer.json",
-    url: `https://huggingface.co/${DL2_HF_REPO}/resolve/${DL2_HF_COMMIT}/tokenizer.json`,
-    sha256: "40898f8a68946c9e919f620d34f5da5a3240de1af9d034416c4a4771416061f0",
-    maxBytes: 3_772_861,
-    label: "Qwen3.5 English Tokenizer (~3.8 MB)"
+    localFile: dl2Tokenizer.localFile,
+    url: dl2Tokenizer.url,
+    sha256: dl2Tokenizer.sha256,
+    maxBytes: dl2Tokenizer.maxBytes,
+    label: dl2Tokenizer.label
   }
 } as const satisfies Record<string, BinaryAsset>;
 
