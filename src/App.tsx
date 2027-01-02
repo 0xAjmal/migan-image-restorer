@@ -237,13 +237,18 @@ import {
 } from "./utils/healing";
 import {
   createLensBlurContext,
+  DEFAULT_LENS_BLUR_BRUSH_PARAMS,
   DEFAULT_LENS_BLUR_PARAMS,
   findForegroundFocusPoint,
   formatFocusDepthLabel,
+  hasNonZeroRefinement,
   LENS_BLUR_PROXY_MAX_EDGE,
   renderDepthMapPreview,
   sampleDepthAt,
-  type LensBlurContext
+  stampLensBlurRefinementDab,
+  stampLensBlurRefinementStroke,
+  type LensBlurContext,
+  type LensBlurTool
 } from "./utils/lensBlur";
 import { createCanvasTileReader, RetouchTileCache } from "./utils/retouchTileCache";
 import {
@@ -1605,6 +1610,14 @@ export default function App() {
   const [lensBlurBokehBoost, setLensBlurBokehBoost] = useState(DEFAULT_LENS_BLUR_PARAMS.bokehBoostPct);
   const [lensBlurShowDepthMap, setLensBlurShowDepthMap] = useState(false);
   const [lensBlurFocusPoint, setLensBlurFocusPoint] = useState<{ x: number; y: number } | null>(null);
+  const [lensBlurTool, setLensBlurTool] = useState<LensBlurTool>("rack");
+  const [lensBlurBrushAmount, setLensBlurBrushAmount] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.amountPct);
+  const [lensBlurBrushSize, setLensBlurBrushSize] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.sizePx);
+  const [lensBlurBrushFeather, setLensBlurBrushFeather] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.featherPct);
+  const [lensBlurBrushFlow, setLensBlurBrushFlow] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.flowPct);
+  const [lensBlurAutoMask, setLensBlurAutoMask] = useState(DEFAULT_LENS_BLUR_BRUSH_PARAMS.autoMask);
+  const [lensBlurHasRefinements, setLensBlurHasRefinements] = useState(false);
+  const [lensBlurRefineVersion, setLensBlurRefineVersion] = useState(0);
   const [depthMapReady, setDepthMapReady] = useState(false);
   const depthMapRef = useRef<{
     depth: Float32Array;
@@ -1612,6 +1625,8 @@ export default function App() {
     height: number;
     imageVersion: number;
   } | null>(null);
+  const lensBlurRefineMaskRef = useRef<Float32Array | null>(null);
+  const lensBlurLastBrushPtRef = useRef<{ x: number; y: number } | null>(null);
   const lensBlurProxyRef = useRef<{
     rgba: Uint8ClampedArray;
     width: number;
@@ -2009,11 +2024,16 @@ export default function App() {
       lensBlurRafRef.current = null;
     }
     depthMapRef.current = null;
+    lensBlurRefineMaskRef.current = null;
+    lensBlurLastBrushPtRef.current = null;
     lensBlurProxyRef.current = null;
     lensBlurDraggingRef.current = false;
     setDepthMapReady(false);
     setLensBlurFocusPoint(null);
     setLensBlurShowDepthMap(false);
+    setLensBlurTool("rack");
+    setLensBlurHasRefinements(false);
+    setLensBlurRefineVersion(0);
     requestControllerRef.current?.postNotification({ type: "clearSegmentEmbedding" });
     if (maskWorkerRef.current) {
       maskWorkerRef.current.postMessage({ type: "clearSourceImage" });
@@ -6107,7 +6127,47 @@ export default function App() {
     Boolean(fileName) &&
     depthMapReady;
 
+  const isLensBlurBrushActive = isLensBlurOverlayActive && lensBlurTool !== "rack";
+
   const hasLensBlurPreview = isLensBlurOverlayActive;
+
+  const ensureLensBlurProxy = useCallback(() => {
+    const baseCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
+    if (!baseCanvas) return null;
+    const imgVer = sourceImageVersionRef.current;
+    let proxy = lensBlurProxyRef.current;
+    if (!proxy || proxy.imageVersion !== imgVer) {
+      const longest = Math.max(baseCanvas.width, baseCanvas.height);
+      const scale = longest > LENS_BLUR_PROXY_MAX_EDGE ? LENS_BLUR_PROXY_MAX_EDGE / longest : 1;
+      const pw = Math.max(1, Math.round(baseCanvas.width * scale));
+      const ph = Math.max(1, Math.round(baseCanvas.height * scale));
+      const tmp = document.createElement("canvas");
+      tmp.width = pw;
+      tmp.height = ph;
+      const tctx = tmp.getContext("2d", { willReadFrequently: true });
+      if (!tctx) return null;
+      tctx.drawImage(baseCanvas, 0, 0, pw, ph);
+      proxy = {
+        rgba: tctx.getImageData(0, 0, pw, ph).data,
+        width: pw,
+        height: ph,
+        imageVersion: imgVer,
+        context: createLensBlurContext(),
+        outputImageData: null
+      };
+      lensBlurProxyRef.current = proxy;
+    }
+    return proxy;
+  }, []);
+
+  const clearLensBlurRefinements = useCallback(() => {
+    const mask = lensBlurRefineMaskRef.current;
+    if (mask) {
+      mask.fill(0);
+    }
+    setLensBlurHasRefinements(false);
+    setLensBlurRefineVersion(v => v + 1);
+  }, []);
 
   useEffect(() => {
     if (!hasLensBlurPreview) {
@@ -6133,33 +6193,11 @@ export default function App() {
     lensBlurRafRef.current = requestAnimationFrame(() => {
       lensBlurRafRef.current = null;
       const depthSnap = depthMapRef.current;
-      const baseCanvas = docStatesRef.current[docStateIdxRef.current]?.canvas ?? imageCanvas.current;
       const currentPreview = previewCanvas.current;
-      if (!depthSnap || !baseCanvas || !currentPreview) return;
+      if (!depthSnap || !currentPreview) return;
 
-      const imgVer = sourceImageVersionRef.current;
-      let proxy = lensBlurProxyRef.current;
-      if (!proxy || proxy.imageVersion !== imgVer) {
-        const longest = Math.max(baseCanvas.width, baseCanvas.height);
-        const scale = longest > LENS_BLUR_PROXY_MAX_EDGE ? LENS_BLUR_PROXY_MAX_EDGE / longest : 1;
-        const pw = Math.max(1, Math.round(baseCanvas.width * scale));
-        const ph = Math.max(1, Math.round(baseCanvas.height * scale));
-        const tmp = document.createElement("canvas");
-        tmp.width = pw;
-        tmp.height = ph;
-        const tctx = tmp.getContext("2d", { willReadFrequently: true });
-        if (!tctx) return;
-        tctx.drawImage(baseCanvas, 0, 0, pw, ph);
-        proxy = {
-          rgba: tctx.getImageData(0, 0, pw, ph).data,
-          width: pw,
-          height: ph,
-          imageVersion: imgVer,
-          context: createLensBlurContext(),
-          outputImageData: null
-        };
-        lensBlurProxyRef.current = proxy;
-      }
+      const proxy = ensureLensBlurProxy();
+      if (!proxy) return;
 
       if (currentPreview.width !== proxy.width || currentPreview.height !== proxy.height) {
         currentPreview.width = proxy.width;
@@ -6168,13 +6206,19 @@ export default function App() {
       const pctx = currentPreview.getContext("2d");
       if (!pctx) return;
 
+      const refineMask = lensBlurRefineMaskRef.current;
       if (lensBlurShowDepthMap) {
         const outRgba = renderDepthMapPreview(
           depthSnap.depth,
           depthSnap.width,
           depthSnap.height,
           proxy.width,
-          proxy.height
+          proxy.height,
+          {
+            focusDepthPct: lensBlurFocusDepth,
+            focusRangePct: lensBlurFocusRange
+          },
+          refineMask
         );
         pctx.putImageData(new ImageData(outRgba, proxy.width, proxy.height), 0, 0);
       } else {
@@ -6190,7 +6234,9 @@ export default function App() {
             focusDepthPct: lensBlurFocusDepth,
             focusRangePct: lensBlurFocusRange,
             bokehBoostPct: lensBlurBokehBoost
-          }
+          },
+          undefined,
+          refineMask
         );
         if (!proxy.outputImageData || proxy.outputImageData.data !== outRgba) {
           proxy.outputImageData = new ImageData(outRgba, proxy.width, proxy.height);
@@ -6214,6 +6260,8 @@ export default function App() {
     lensBlurFocusRange,
     lensBlurBokehBoost,
     lensBlurShowDepthMap,
+    lensBlurRefineVersion,
+    ensureLensBlurProxy,
     clearEditPreviewCanvas
   ]);
 
@@ -6496,7 +6544,9 @@ export default function App() {
       });
     } else if (isLensBlurOverlayActive) {
       paintOverlay(null, (ctx, cw, ch) => {
-        drawLensBlurOverlay(ctx, cw, ch, lensBlurFocusPoint, lensBlurFocusDepth);
+        if (lensBlurTool === "rack") {
+          drawLensBlurOverlay(ctx, cw, ch, lensBlurFocusPoint, lensBlurFocusDepth);
+        }
       });
     } else if (workspace === "enhance" && !showResult && fileName) {
       paintOverlay(null);
@@ -6504,6 +6554,7 @@ export default function App() {
   }, [
     isFacePickerOverlayActive,
     isLensBlurOverlayActive,
+    lensBlurTool,
     lensBlurFocusPoint,
     lensBlurFocusDepth,
     workspace,
@@ -8308,6 +8359,7 @@ export default function App() {
     tool,
     cutoutActive: cutoutActive && cutoutInteractionMode === "brush",
     editMaskTool: canEditMask ? editMaskTool : null,
+    lensBlurBrushActive: isLensBlurBrushActive,
     hasImage: Boolean(fileName),
     busy,
     showResult,
@@ -8337,6 +8389,7 @@ export default function App() {
       tool,
       cutoutActive: cutoutActive && cutoutInteractionMode === "brush",
       editMaskTool: canEditMask ? editMaskTool : null,
+      lensBlurBrushActive: isLensBlurBrushActive,
       hasImage: Boolean(fileName),
       busy,
       showResult,
@@ -8356,7 +8409,9 @@ export default function App() {
         ? cutoutBrushSize
         : canEditMask
           ? editMaskBrushSize
-          : brush;
+          : isLensBlurBrushActive
+            ? lensBlurBrushSize
+            : brush;
     const canvasRect = canvas.getBoundingClientRect();
     const diameter = computeBrushCursorDiameter(activeBrushSize, canvas.width, canvasRect.width);
     if (diameter <= 0) {
@@ -8372,7 +8427,7 @@ export default function App() {
     ring.style.height = `${diameter}px`;
     ring.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
     ring.style.display = "block";
-  }, [activeBrushSize, altDown, brush, busy, canEditMask, cutoutActive, cutoutBrushSize, cutoutInteractionMode, editMaskBrushSize, editMaskTool, fileName, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
+  }, [altDown, brush, busy, canEditMask, cutoutActive, cutoutBrushSize, cutoutInteractionMode, editMaskBrushSize, editMaskTool, fileName, isLensBlurBrushActive, lensBlurBrushSize, pickingRetouchSource, showResult, spaceDown, tool, workspace]);
 
   syncBrushCursorRef.current = syncBrushCursor;
 
@@ -9383,11 +9438,47 @@ export default function App() {
       } catch {
         // Ignore capture errors on synthetic events
       }
-      setLensBlurFocusPoint({ x: normX, y: normY });
       const cached = depthMapRef.current;
-      if (cached) {
-        const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
-        setLensBlurFocusDepth(Math.round(sampled * 100));
+      if (lensBlurTool === "rack") {
+        setLensBlurFocusPoint({ x: normX, y: normY });
+        if (cached) {
+          const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
+          setLensBlurFocusDepth(Math.round(sampled * 100));
+        }
+      } else if (cached) {
+        let mask = lensBlurRefineMaskRef.current;
+        if (!mask || mask.length !== cached.width * cached.height) {
+          mask = new Float32Array(cached.width * cached.height);
+          lensBlurRefineMaskRef.current = mask;
+        }
+        const proxy = lensBlurAutoMask ? ensureLensBlurProxy() : null;
+        lensBlurLastBrushPtRef.current = { x: normX, y: normY };
+        const changed = stampLensBlurRefinementDab(
+          mask,
+          cached.width,
+          cached.height,
+          cw,
+          ch,
+          normX,
+          normY,
+          lensBlurTool,
+          {
+            amountPct: lensBlurBrushAmount,
+            sizePx: lensBlurBrushSize,
+            featherPct: lensBlurBrushFeather,
+            flowPct: lensBlurBrushFlow,
+            autoMask: lensBlurAutoMask
+          },
+          proxy?.rgba,
+          proxy?.width,
+          proxy?.height
+        );
+        if (changed) {
+          if (lensBlurTool !== "erase") {
+            setLensBlurHasRefinements(true);
+          }
+          setLensBlurRefineVersion(v => v + 1);
+        }
       }
       return;
     }
@@ -9972,11 +10063,50 @@ export default function App() {
       const ch = Math.max(1, maskCanvas.current.height);
       const normX = Math.max(0, Math.min(1, p.x / cw));
       const normY = Math.max(0, Math.min(1, p.y / ch));
-      setLensBlurFocusPoint({ x: normX, y: normY });
       const cached = depthMapRef.current;
-      if (cached) {
-        const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
-        setLensBlurFocusDepth(Math.round(sampled * 100));
+      if (lensBlurTool === "rack") {
+        setLensBlurFocusPoint({ x: normX, y: normY });
+        if (cached) {
+          const sampled = sampleDepthAt(cached.depth, cached.width, cached.height, normX, normY);
+          setLensBlurFocusDepth(Math.round(sampled * 100));
+        }
+      } else if (cached) {
+        let mask = lensBlurRefineMaskRef.current;
+        if (!mask || mask.length !== cached.width * cached.height) {
+          mask = new Float32Array(cached.width * cached.height);
+          lensBlurRefineMaskRef.current = mask;
+        }
+        const prevPt = lensBlurLastBrushPtRef.current ?? { x: normX, y: normY };
+        const proxy = lensBlurAutoMask ? ensureLensBlurProxy() : null;
+        const changed = stampLensBlurRefinementStroke(
+          mask,
+          cached.width,
+          cached.height,
+          cw,
+          ch,
+          prevPt.x,
+          prevPt.y,
+          normX,
+          normY,
+          lensBlurTool,
+          {
+            amountPct: lensBlurBrushAmount,
+            sizePx: lensBlurBrushSize,
+            featherPct: lensBlurBrushFeather,
+            flowPct: lensBlurBrushFlow,
+            autoMask: lensBlurAutoMask
+          },
+          proxy?.rgba,
+          proxy?.width,
+          proxy?.height
+        );
+        lensBlurLastBrushPtRef.current = { x: normX, y: normY };
+        if (changed) {
+          if (lensBlurTool !== "erase") {
+            setLensBlurHasRefinements(true);
+          }
+          setLensBlurRefineVersion(v => v + 1);
+        }
       }
       return;
     }
@@ -10659,6 +10789,10 @@ export default function App() {
   function endPointer(e: React.PointerEvent<HTMLCanvasElement>) {
     if (lensBlurDraggingRef.current) {
       lensBlurDraggingRef.current = false;
+      lensBlurLastBrushPtRef.current = null;
+      if (lensBlurTool === "erase") {
+        setLensBlurHasRefinements(hasNonZeroRefinement(lensBlurRefineMaskRef.current));
+      }
       return;
     }
     if (activeDrawingPointerIdRef.current === e.pointerId) {
@@ -14053,6 +14187,10 @@ export default function App() {
           height: res.height,
           imageVersion: startImageVersion
         };
+        lensBlurRefineMaskRef.current = new Float32Array(res.width * res.height);
+        lensBlurLastBrushPtRef.current = null;
+        setLensBlurHasRefinements(false);
+        setLensBlurRefineVersion(v => v + 1);
         const fg = findForegroundFocusPoint(depthArray, res.width, res.height);
         setLensBlurFocusPoint({ x: fg.x, y: fg.y });
         setLensBlurFocusDepth(Math.round(fg.depth * 100));
@@ -14090,6 +14228,17 @@ export default function App() {
       const h = source.height;
       const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
       const depthCopy = new Float32Array(cached.depth);
+      const activeRefine = lensBlurRefineMaskRef.current;
+      const refineCopy =
+        activeRefine &&
+        activeRefine.length === cached.width * cached.height &&
+        hasNonZeroRefinement(activeRefine)
+          ? new Float32Array(activeRefine)
+          : null;
+      const transferables: Transferable[] = [imgBuf, depthCopy.buffer];
+      if (refineCopy) {
+        transferables.push(refineCopy.buffer);
+      }
 
       await runSingleImageInference(
         activeDocId,
@@ -14113,9 +14262,10 @@ export default function App() {
               aperturePct: lensBlurAperture,
               focusDepthPct: lensBlurFocusDepth,
               focusRangePct: lensBlurFocusRange,
-              bokehBoostPct: lensBlurBokehBoost
+              bokehBoostPct: lensBlurBokehBoost,
+              ...(refineCopy ? { refineMask: refineCopy.buffer } : {})
             },
-            [imgBuf, depthCopy.buffer]
+            transferables
           );
           if (docIdRef.current !== activeDocId) return;
 
@@ -16629,7 +16779,7 @@ export default function App() {
                             ? 1
                             : 0,
                       cursor:
-                        isLensBlurOverlayActive && !spaceDown && !isHandPan
+                        isLensBlurOverlayActive && !isLensBlurBrushActive && !spaceDown && !isHandPan
                           ? "crosshair"
                           : isFacePickerOverlayActive && !spaceDown && !isHandPan && hoveredFaceId !== null
                             ? "pointer"
@@ -16914,13 +17064,37 @@ export default function App() {
                 <div
                   ref={brushCursorRef}
                   className={`brush-cursor-ring ${
-                    (workspace === "cutout" ? cutoutBrushMode === "remove" : tool === "eraser")
+                    (workspace === "cutout"
+                      ? cutoutBrushMode === "remove"
+                      : isLensBlurBrushActive
+                        ? lensBlurTool === "erase"
+                        : tool === "eraser")
                       ? "eraser"
                       : "brush"
                   }`}
                   aria-hidden="true"
                   style={{ display: "none" }}
                 />
+                {isLensBlurOverlayActive && (
+                  <div
+                    className="depth-legend-pill"
+                    data-testid="depth-legend-pill"
+                    aria-label="Depth overlay legend"
+                  >
+                    <span className="depth-legend-item">
+                      <span className="depth-legend-dot near" aria-hidden="true" />
+                      Near
+                    </span>
+                    <span className="depth-legend-item">
+                      <span className="depth-legend-dot focus" aria-hidden="true" />
+                      In Focus
+                    </span>
+                    <span className="depth-legend-item">
+                      <span className="depth-legend-dot far" aria-hidden="true" />
+                      Far
+                    </span>
+                  </div>
+                )}
                 {workspace === "restore" &&
                   fileName &&
                   !showResult &&
@@ -20172,16 +20346,127 @@ export default function App() {
                               onChange={e => setLensBlurBokehBoost(Number(e.target.value))}
                             />
                           </label>
-                          <label className={`check-pill ${!fileName || busy ? "disabled" : ""}`}>
-                            <input
-                              type="checkbox"
-                              checked={lensBlurShowDepthMap}
+                          <div className="lens-blur-toggle-row">
+                            <div className="lens-blur-toggle-copy">
+                              <span className="lens-blur-toggle-title">Visualize Depth</span>
+                              <span className="lens-blur-toggle-sub">Preview depth map overlay</span>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-label="Visualize Depth"
+                              aria-checked={lensBlurShowDepthMap}
+                              className={`lens-blur-switch ${lensBlurShowDepthMap ? "on" : ""}`}
                               disabled={!fileName || busy}
-                              onChange={e => setLensBlurShowDepthMap(e.target.checked)}
-                            />
-                            Show Depth Map
-                          </label>
-                          <small className="hint-text">Click anywhere on the canvas to rack focus</small>
+                              onClick={() => setLensBlurShowDepthMap(v => !v)}
+                            >
+                              <span className="lens-blur-switch-thumb" aria-hidden="true" />
+                            </button>
+                          </div>
+                          <div className="lens-blur-refine" data-testid="lens-blur-refine">
+                            <span className="lens-blur-section-title">Refine</span>
+                            <div
+                              className="lens-blur-segmented"
+                              role="group"
+                              aria-label="Lens Blur refinement tools"
+                            >
+                              {(
+                                [
+                                  { id: "rack", label: "Rack Focus" },
+                                  { id: "focus", label: "Focus" },
+                                  { id: "blur", label: "Blur" },
+                                  { id: "erase", label: "Erase" }
+                                ] as const
+                              ).map(opt => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  aria-pressed={lensBlurTool === opt.id}
+                                  className={`lens-blur-seg-btn ${lensBlurTool === opt.id ? "active" : ""}`}
+                                  disabled={busy}
+                                  onClick={() => setLensBlurTool(opt.id)}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                            {lensBlurTool === "rack" ? (
+                              <small className="hint-text">Click anywhere on the canvas to rack focus</small>
+                            ) : (
+                              <>
+                                <label className="slider-field">
+                                  <span>Amount <b>{lensBlurBrushAmount}%</b></span>
+                                  <input
+                                    type="range"
+                                    aria-label="Brush Amount"
+                                    min={0}
+                                    max={100}
+                                    value={lensBlurBrushAmount}
+                                    disabled={busy}
+                                    onChange={e => setLensBlurBrushAmount(Number(e.target.value))}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Size <b>{lensBlurBrushSize} px</b></span>
+                                  <input
+                                    type="range"
+                                    aria-label="Brush Size"
+                                    min={4}
+                                    max={200}
+                                    value={lensBlurBrushSize}
+                                    disabled={busy}
+                                    onChange={e => setLensBlurBrushSize(Number(e.target.value))}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Feather <b>{lensBlurBrushFeather}%</b></span>
+                                  <input
+                                    type="range"
+                                    aria-label="Brush Feather"
+                                    min={0}
+                                    max={100}
+                                    value={lensBlurBrushFeather}
+                                    disabled={busy}
+                                    onChange={e => setLensBlurBrushFeather(Number(e.target.value))}
+                                  />
+                                </label>
+                                <label className="slider-field">
+                                  <span>Flow <b>{lensBlurBrushFlow}%</b></span>
+                                  <input
+                                    type="range"
+                                    aria-label="Brush Flow"
+                                    min={1}
+                                    max={100}
+                                    value={lensBlurBrushFlow}
+                                    disabled={busy}
+                                    onChange={e => setLensBlurBrushFlow(Number(e.target.value))}
+                                  />
+                                </label>
+                                <div className="lens-blur-toggle-row compact">
+                                  <span className="lens-blur-toggle-title">Auto Mask</span>
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-label="Auto Mask"
+                                    aria-checked={lensBlurAutoMask}
+                                    className={`lens-blur-switch ${lensBlurAutoMask ? "on" : ""}`}
+                                    disabled={busy}
+                                    onClick={() => setLensBlurAutoMask(v => !v)}
+                                  >
+                                    <span className="lens-blur-switch-thumb" aria-hidden="true" />
+                                  </button>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="lens-blur-clear-btn"
+                                  disabled={busy || !lensBlurHasRefinements}
+                                  onClick={clearLensBlurRefinements}
+                                >
+                                  Clear Refinements
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </>
                       )}
                     </div>
